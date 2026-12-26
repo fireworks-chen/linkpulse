@@ -6,11 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
-use openssl::hash::MessageDigest;
+use openssl::encrypt::{Decrypter, Encrypter};
+use openssl::hash::{hash, MessageDigest};
 use openssl::pkcs12::Pkcs12;
 use openssl::pkey::{PKey, Private};
 use openssl::rand::rand_bytes;
-use openssl::rsa::Rsa;
+use openssl::rsa::{Padding, Rsa};
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier,
 };
@@ -140,6 +141,111 @@ impl ClientIdentity {
     pub fn cert_signature_bytes(&self) -> Result<Vec<u8>, StreamError> {
         let cert = self.cert_x509()?;
         Ok(cert.signature().as_slice().to_vec())
+    }
+
+    /// Returns the DER-encoded X.509 client certificate.
+    pub fn cert_der(&self) -> Result<Vec<u8>, StreamError> {
+        self.cert_x509()?
+            .to_der()
+            .map_err(|e| StreamError::Identity(format!("failed to encode client cert DER: {e}")))
+    }
+
+    /// Returns the PKCS#8 DER-encoded client private key (for `rustls` mTLS).
+    pub fn private_key_pkcs8_der(&self) -> Result<Vec<u8>, StreamError> {
+        self.private_key()?
+            .private_key_to_pkcs8()
+            .map_err(|e| StreamError::Identity(format!("failed to encode client key PKCS#8 DER: {e}")))
+    }
+
+    /// Computes this client certificate's canonical SPKI SHA-256 fingerprint (`"spki-<64hex>"`).
+    pub fn spki_sha256(&self) -> Result<String, StreamError> {
+        let cert = self.cert_x509()?;
+        let pubkey = cert
+            .public_key()
+            .map_err(|e| StreamError::Crypto(format!("failed to extract client pubkey: {e}")))?;
+        let spki_der = pubkey
+            .public_key_to_der()
+            .map_err(|e| StreamError::Crypto(format!("failed to encode client SPKI DER: {e}")))?;
+        let digest = hash(MessageDigest::sha256(), &spki_der)
+            .map_err(|e| StreamError::Crypto(format!("failed to hash client SPKI: {e}")))?;
+        Ok(format!("spki-{}", crate::apollo_http::hex_encode(&digest)))
+    }
+
+    /// Encrypts `plaintext` with RSA-OAEP (SHA-256 OAEP + SHA-256 MGF1) using the public key
+    /// extracted from a PEM-encoded X.509 certificate (`BEGIN CERTIFICATE`) or SPKI public key
+    /// (`BEGIN PUBLIC KEY`).
+    ///
+    /// Used by Track A LAN pairing to seal one-time OTP envelopes to the controller's identity.
+    pub fn encrypt_with_public_key_pem(
+        cert_pem: &str,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, StreamError> {
+        let pubkey = if cert_pem.contains("BEGIN PUBLIC KEY") {
+            PKey::public_key_from_pem(cert_pem.as_bytes()).map_err(|e| {
+                StreamError::Crypto(format!("failed to parse recipient public key PEM: {e}"))
+            })?
+        } else {
+            let cert = X509::from_pem(cert_pem.as_bytes()).map_err(|e| {
+                StreamError::Crypto(format!("failed to parse recipient certificate PEM: {e}"))
+            })?;
+            cert.public_key().map_err(|e| {
+                StreamError::Crypto(format!("failed to extract certificate public key: {e}"))
+            })?
+        };
+
+        let mut encrypter = Encrypter::new(&pubkey)
+            .map_err(|e| StreamError::Crypto(format!("RSA-OAEP Encrypter::new failed: {e}")))?;
+        encrypter
+            .set_rsa_padding(Padding::PKCS1_OAEP)
+            .map_err(|e| StreamError::Crypto(format!("set_rsa_padding(PKCS1_OAEP) failed: {e}")))?;
+        encrypter
+            .set_rsa_oaep_md(MessageDigest::sha256())
+            .map_err(|e| StreamError::Crypto(format!("set_rsa_oaep_md(sha256) failed: {e}")))?;
+        encrypter
+            .set_rsa_mgf1_md(MessageDigest::sha256())
+            .map_err(|e| StreamError::Crypto(format!("set_rsa_mgf1_md(sha256) failed: {e}")))?;
+
+        let buf_len = encrypter
+            .encrypt_len(plaintext)
+            .map_err(|e| StreamError::Crypto(format!("RSA-OAEP encrypt_len failed: {e}")))?;
+        let mut out = vec![0u8; buf_len];
+        let written = encrypter
+            .encrypt(plaintext, &mut out)
+            .map_err(|e| StreamError::Crypto(format!("RSA-OAEP encrypt failed: {e}")))?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// Decrypts RSA-OAEP (SHA-256 OAEP + SHA-256 MGF1) `ciphertext` using this identity's
+    /// RSA private key.
+    pub fn decrypt_with_private_key(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StreamError> {
+        if ciphertext.is_empty() {
+            return Err(StreamError::Crypto(
+                "RSA-OAEP ciphertext must not be empty".into(),
+            ));
+        }
+        let pkey = self.private_key()?;
+        let mut decrypter = Decrypter::new(&pkey)
+            .map_err(|e| StreamError::Crypto(format!("RSA-OAEP Decrypter::new failed: {e}")))?;
+        decrypter
+            .set_rsa_padding(Padding::PKCS1_OAEP)
+            .map_err(|e| StreamError::Crypto(format!("set_rsa_padding(PKCS1_OAEP) failed: {e}")))?;
+        decrypter
+            .set_rsa_oaep_md(MessageDigest::sha256())
+            .map_err(|e| StreamError::Crypto(format!("set_rsa_oaep_md(sha256) failed: {e}")))?;
+        decrypter
+            .set_rsa_mgf1_md(MessageDigest::sha256())
+            .map_err(|e| StreamError::Crypto(format!("set_rsa_mgf1_md(sha256) failed: {e}")))?;
+
+        let buf_len = decrypter
+            .decrypt_len(ciphertext)
+            .map_err(|e| StreamError::Crypto(format!("RSA-OAEP decrypt_len failed: {e}")))?;
+        let mut out = vec![0u8; buf_len];
+        let written = decrypter
+            .decrypt(ciphertext, &mut out)
+            .map_err(|e| StreamError::Crypto(format!("RSA-OAEP decrypt failed: {e}")))?;
+        out.truncate(written);
+        Ok(out)
     }
 
     /// Returns combined PEM (`client_cert.pem` + `client_key.pem`) for `reqwest` rustls mTLS.

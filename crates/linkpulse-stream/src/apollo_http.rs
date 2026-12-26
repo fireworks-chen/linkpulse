@@ -1,16 +1,19 @@
-//! Real GameStream / Apollo HTTP (port 47989) + mTLS HTTPS (port 47984) client.
+//! Real GameStream / Apollo HTTP + mTLS HTTPS client with strict SPKI certificate pinning.
 //!
 //! Implements:
-//! - `GET /serverinfo` (HTTPS mTLS with HTTP fallback)
-//! - Full 4-step GameStream `/pair` protocol + HTTPS mTLS `pairchallenge`
+//! - Strict `rustls` SPKI SHA-256 server certificate pinning (`SpkiPinServerCertVerifier`)
+//! - `GET /serverinfo` (pinned HTTPS mTLS with HTTP fallback) + Apollo extended metadata
+//! - Full 4-step GameStream `/pair` protocol + Apollo OTP pairing (`pair_with_otp`) + mTLS `pairchallenge`
 //!   (SHA-256 + AES-128-ECB + RSA-SHA256 matching Moonlight / Sunshine / Apollo)
 //! - `GET /applist` (mTLS) + desktop app selection
-//! - `GET /launch` & `GET /resume` (mTLS) with Apollo virtual display options
+//! - `GET /launch` & `GET /resume` (mTLS) with Apollo virtual display, `scaleFactor`, `appuuid`, fractional FPS
+//! - `GET/POST /actions/clipboard?type=text` (mTLS)
 //! - `GET /cancel` (mTLS)
 
 use std::collections::HashMap;
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::future::Future;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use openssl::hash::{hash, MessageDigest};
@@ -19,11 +22,17 @@ use openssl::rand::rand_bytes;
 use openssl::sign::{Signer, Verifier};
 use openssl::symm::{Cipher, Crypter, Mode};
 use openssl::x509::X509;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::Resumption;
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, OtherError,
+    SignatureScheme,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::ffi::{
-    self, AUDIO_CONFIGURATION_STEREO, SCM_H264,
-};
+use crate::ffi::{self, AUDIO_CONFIGURATION_STEREO, SCM_H264};
 use crate::identity::ClientIdentity;
 use crate::session::StreamConfig;
 use crate::StreamError;
@@ -52,6 +61,14 @@ pub struct ServerInfo {
     pub state: String,
     pub server_codec_mode_support: i32,
     pub max_luma_pixels_hevc: Option<u32>,
+    #[serde(default)]
+    pub permission: Option<u32>,
+    #[serde(default)]
+    pub virtual_display_capable: Option<bool>,
+    #[serde(default)]
+    pub virtual_display_driver_ready: Option<bool>,
+    #[serde(default)]
+    pub current_game_uuid: Option<String>,
 }
 
 /// Application entry returned by `GET /applist`.
@@ -62,11 +79,263 @@ pub struct ApolloApp {
     pub hdr_supported: bool,
 }
 
-/// Result returned by `ApolloClient::pair_with_pin_callback`.
+/// Result returned by `ApolloClient::pair_with_pin_callback` and `ApolloClient::pair_with_otp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingResult {
     pub pin: String,
     pub server_cert_pem: String,
+    pub server_spki_sha256: String,
+}
+
+/// Computes canonical `"spki-<64 lowercase hex>"` from a PEM-encoded X.509 certificate using OpenSSL
+/// (`X509::public_key()` -> `public_key_to_der()` -> SHA-256).
+pub fn server_spki_sha256_from_pem(cert_pem: &str) -> Result<String, StreamError> {
+    let cert = X509::from_pem(cert_pem.as_bytes())
+        .map_err(|e| StreamError::Crypto(format!("failed to parse X.509 PEM: {e}")))?;
+    spki_sha256_from_x509(&cert)
+}
+
+/// Computes canonical `"spki-<64 lowercase hex>"` from a DER-encoded X.509 certificate using OpenSSL
+/// (`X509::public_key()` -> `public_key_to_der()` -> SHA-256).
+pub fn server_spki_sha256_from_der(cert_der: &[u8]) -> Result<String, StreamError> {
+    let cert = X509::from_der(cert_der)
+        .map_err(|e| StreamError::Crypto(format!("failed to parse X.509 DER: {e}")))?;
+    spki_sha256_from_x509(&cert)
+}
+
+fn spki_sha256_from_x509(cert: &X509) -> Result<String, StreamError> {
+    let pubkey = cert
+        .public_key()
+        .map_err(|e| StreamError::Crypto(format!("failed to extract certificate public key: {e}")))?;
+    let spki_der = pubkey
+        .public_key_to_der()
+        .map_err(|e| StreamError::Crypto(format!("failed to encode SPKI DER: {e}")))?;
+    let digest = hash(MessageDigest::sha256(), &spki_der)
+        .map_err(|e| StreamError::Crypto(format!("SHA-256 over SPKI DER failed: {e}")))?;
+    Ok(format!("spki-{}", hex_encode(&digest)))
+}
+
+fn normalize_and_validate_spki(raw: &str) -> Result<String, StreamError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let Some(hex_part) = normalized.strip_prefix("spki-") else {
+        return Err(StreamError::InvalidArgument(format!(
+            "invalid SPKI fingerprint (must start with 'spki-'): {raw}"
+        )));
+    };
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StreamError::InvalidArgument(format!(
+            "invalid SPKI fingerprint (expected 64 hex chars after 'spki-'): {raw}"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn spki_matches_prefix(actual_spki: &str, expected_prefix: &str) -> Result<bool, StreamError> {
+    let trimmed = expected_prefix.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err(StreamError::InvalidArgument(
+            "expected SPKI prefix must not be empty".into(),
+        ));
+    }
+    let hex_prefix = trimmed.strip_prefix("spki-").unwrap_or(&trimmed);
+    if hex_prefix.is_empty()
+        || hex_prefix.len() > 64
+        || !hex_prefix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(StreamError::InvalidArgument(format!(
+            "invalid SPKI prefix: {expected_prefix}"
+        )));
+    }
+    let actual_hex = actual_spki.strip_prefix("spki-").unwrap_or(actual_spki);
+    Ok(actual_hex.starts_with(hex_prefix))
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone)]
+struct SpkiPinMismatchError {
+    expected: String,
+    actual: String,
+}
+
+impl Display for SpkiPinMismatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TLS server certificate SPKI pin mismatch (expected {}, actual {})",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for SpkiPinMismatchError {}
+
+/// Strict `rustls` `ServerCertVerifier` enforcing that the peer leaf certificate's SPKI SHA-256
+/// equals `expected_server_spki` (`"spki-<64hex>"`) AND verifying TLS 1.2/1.3 handshake signatures.
+#[derive(Debug)]
+pub struct SpkiPinServerCertVerifier {
+    expected_server_spki: String,
+    crypto_provider: Arc<CryptoProvider>,
+}
+
+impl SpkiPinServerCertVerifier {
+    /// Creates a new strict SPKI pin verifier using the `ring` crypto provider.
+    pub fn new(expected_server_spki: impl AsRef<str>) -> Result<Self, StreamError> {
+        let normalized = normalize_and_validate_spki(expected_server_spki.as_ref())?;
+        Ok(Self {
+            expected_server_spki: normalized,
+            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+        })
+    }
+
+    pub fn expected_server_spki(&self) -> &str {
+        &self.expected_server_spki
+    }
+}
+
+impl ServerCertVerifier for SpkiPinServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let actual_spki = server_spki_sha256_from_der(end_entity.as_ref())
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+
+        if constant_time_eq_bytes(actual_spki.as_bytes(), self.expected_server_spki.as_bytes()) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            tracing::warn!(
+                expected = %self.expected_server_spki,
+                actual = %actual_spki,
+                "Rejecting TLS connection due to SPKI certificate pin mismatch"
+            );
+            Err(TlsError::InvalidCertificate(CertificateError::Other(
+                OtherError(Arc::new(SpkiPinMismatchError {
+                    expected: self.expected_server_spki.clone(),
+                    actual: actual_spki,
+                })),
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.crypto_provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.crypto_provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.crypto_provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Unpaired discovery-only verifier that validates TLS 1.2/1.3 handshake signatures (proving
+/// private-key ownership) while capturing the server leaf certificate DER for SAS / QR checking.
+///
+/// Never used for trusted mTLS application requests.
+#[derive(Debug)]
+struct UnpairedCaptureServerCertVerifier {
+    crypto_provider: Arc<CryptoProvider>,
+    captured_cert_der: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl UnpairedCaptureServerCertVerifier {
+    fn new(captured_cert_der: Arc<Mutex<Option<Vec<u8>>>>) -> Self {
+        Self {
+            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            captured_cert_der,
+        }
+    }
+}
+
+impl ServerCertVerifier for UnpairedCaptureServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        // Ensure the leaf certificate is structurally valid X.509 DER before capturing.
+        let _ = server_spki_sha256_from_der(end_entity.as_ref())
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        if let Ok(mut slot) = self.captured_cert_der.lock() {
+            *slot = Some(end_entity.as_ref().to_vec());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.crypto_provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.crypto_provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.crypto_provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// Result returned by `ApolloClient::launch_or_resume` / `launch` / `resume`.
@@ -134,6 +403,24 @@ impl PairingCrypto {
         let mut key = [0u8; 16];
         key.copy_from_slice(&digest[..16]);
         Ok(key)
+    }
+
+    /// Computes Apollo's `otpauth` query parameter: uppercase hex `SHA-256(pin || salt_hex || passphrase)`.
+    ///
+    /// Matches Apollo `src/nvhttp.cpp`:
+    /// `util::hex(crypto::hash(one_time_pin + ptr->second.async_insert_pin.salt + otp_passphrase), true)`.
+    pub fn compute_otp_auth_hash(
+        pin: &str,
+        salt_hex: &str,
+        passphrase: &str,
+    ) -> Result<String, StreamError> {
+        let mut input = Vec::with_capacity(pin.len() + salt_hex.len() + passphrase.len());
+        input.extend_from_slice(pin.as_bytes());
+        input.extend_from_slice(salt_hex.as_bytes());
+        input.extend_from_slice(passphrase.as_bytes());
+        let digest = hash(MessageDigest::sha256(), &input)
+            .map_err(|e| StreamError::Crypto(format!("OTP auth SHA-256 failed: {e}")))?;
+        Ok(hex_encode_upper(&digest))
     }
 
     /// Encrypts block-aligned data using AES-128-ECB with padding disabled (matching `PltEncryptAesEcb`).
@@ -234,7 +521,7 @@ impl PairingCrypto {
     }
 }
 
-/// HTTP + mTLS HTTPS client for communicating with a Windows Apollo (Sunshine + SudoVDA) host.
+/// HTTP + pinned mTLS HTTPS client for communicating with an Apollo / Sunshine host.
 #[derive(Clone)]
 pub struct ApolloClient {
     host: String,
@@ -244,6 +531,7 @@ pub struct ApolloClient {
     identity: ClientIdentity,
     http_client: reqwest::Client,
     pin_dispatch_delay: Duration,
+    pinned_server_spki: Arc<RwLock<Option<String>>>,
 }
 
 impl ApolloClient {
@@ -264,6 +552,8 @@ impl ApolloClient {
 
         // Validate client mTLS identity upfront so misconfigured certs fail immediately.
         let _ = identity.reqwest_identity()?;
+        let _ = identity.cert_der()?;
+        let _ = identity.private_key_pkcs8_der()?;
 
         let http_client = reqwest::Client::builder()
             .no_proxy()
@@ -281,6 +571,7 @@ impl ApolloClient {
             identity,
             http_client,
             pin_dispatch_delay: DEFAULT_PIN_DISPATCH_DELAY,
+            pinned_server_spki: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -295,6 +586,81 @@ impl ApolloClient {
             DEFAULT_APOLLO_HTTPS_PORT,
             identity,
         )
+    }
+
+    /// Configures the strict server SPKI SHA-256 fingerprint (`"spki-<64hex>"`) pinned for all
+    /// trusted mTLS HTTPS connections.
+    pub fn with_pinned_server_spki(mut self, spki: impl Into<String>) -> Self {
+        let normalized = spki.into().trim().to_ascii_lowercase();
+        self.pinned_server_spki = Arc::new(RwLock::new(Some(normalized)));
+        self
+    }
+
+    /// Sets and validates the pinned server SPKI SHA-256 fingerprint on an existing client.
+    pub fn set_pinned_server_spki(&self, spki: impl AsRef<str>) -> Result<(), StreamError> {
+        let normalized = normalize_and_validate_spki(spki.as_ref())?;
+        let mut slot = self
+            .pinned_server_spki
+            .write()
+            .map_err(|_| StreamError::Http("pinned_server_spki lock poisoned".into()))?;
+        *slot = Some(normalized);
+        Ok(())
+    }
+
+    /// Returns the currently pinned server SPKI SHA-256 fingerprint, if configured.
+    pub fn pinned_server_spki(&self) -> Option<String> {
+        self.pinned_server_spki
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Computes canonical `"spki-<64 lowercase hex>"` from a PEM-encoded X.509 server certificate
+    /// using OpenSSL (`X509::public_key()` -> `public_key_to_der()` + SHA-256).
+    pub fn server_spki_sha256_from_pem(cert_pem: &str) -> Result<String, StreamError> {
+        server_spki_sha256_from_pem(cert_pem)
+    }
+
+    /// Computes canonical `"spki-<64 lowercase hex>"` from a DER-encoded X.509 server certificate.
+    pub fn server_spki_sha256_from_der(cert_der: &[u8]) -> Result<String, StreamError> {
+        server_spki_sha256_from_der(cert_der)
+    }
+
+    /// Explicitly probes an **unpaired** host over TLS to retrieve its live server certificate
+    /// and SPKI SHA-256 fingerprint `(spki_sha256, cert_pem)` for SAS / QR verification.
+    ///
+    /// The TLS handshake signature is still verified to prove private-key possession, and the
+    /// discovered certificate is **not** automatically trusted or pinned.
+    pub async fn probe_unpaired_server_spki(&self) -> Result<(String, String), StreamError> {
+        let captured = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let verifier = Arc::new(UnpairedCaptureServerCertVerifier::new(Arc::clone(&captured)));
+        let client = self.build_https_client_with_verifier(verifier)?;
+        let url = self.build_url(true, "/serverinfo", &[]);
+
+        let _ = client
+            .get(&url)
+            .header(reqwest::header::CONNECTION, "close")
+            .timeout(DEFAULT_HTTP_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_send_error("GET", &url, e))?;
+
+        let cert_der = captured
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| {
+                StreamError::Http("server did not present a TLS certificate during probe".into())
+            })?;
+        let spki = server_spki_sha256_from_der(&cert_der)?;
+        let cert_x509 = X509::from_der(&cert_der)
+            .map_err(|e| StreamError::Crypto(format!("failed to parse probed server cert: {e}")))?;
+        let cert_pem_bytes = cert_x509
+            .to_pem()
+            .map_err(|e| StreamError::Crypto(format!("failed to encode probed cert PEM: {e}")))?;
+        let cert_pem = String::from_utf8(cert_pem_bytes)
+            .map_err(|e| StreamError::Crypto(format!("probed cert PEM not UTF-8: {e}")))?;
+        Ok((spki, cert_pem))
     }
 
     /// Overrides the `devicename` query parameter sent during `/pair`.
@@ -424,7 +790,75 @@ impl ApolloClient {
 
         // From this point on, the host has started a pairing state machine; clean up with `/unpair` on error.
         let result = self
-            .complete_pairing_after_getservercert(&step1_body, &aes_key, &pin)
+            .complete_pairing_after_getservercert(&step1_body, &aes_key, &pin, None)
+            .await;
+
+        if result.is_err() {
+            let _ = self.unpair().await;
+        }
+        result
+    }
+
+    /// Executes Apollo's one-time-password (OTP) zero-restart pairing flow using a host-issued
+    /// `(pin, passphrase)` ticket.
+    ///
+    /// Computes `otpauth = UPPERCASE_HEX(SHA-256(pin || salt_hex || passphrase))` matching Apollo
+    /// `src/nvhttp.cpp`, validates the server certificate's SPKI against `expected_spki_prefix`
+    /// (and any already-pinned SPKI on this client), completes the 4-step GameStream pairing
+    /// exchange plus SPKI-pinned mTLS `pairchallenge`, and pins the verified server SPKI on success.
+    pub async fn pair_with_otp(
+        &self,
+        pin: &str,
+        passphrase: &str,
+        expected_spki_prefix: Option<&str>,
+    ) -> Result<PairingResult, StreamError> {
+        if pin.is_empty() {
+            return Err(StreamError::InvalidArgument(
+                "OTP pairing PIN must not be empty".into(),
+            ));
+        }
+        if passphrase.is_empty() {
+            return Err(StreamError::InvalidArgument(
+                "OTP pairing passphrase must not be empty".into(),
+            ));
+        }
+        if let Some(prefix) = expected_spki_prefix {
+            // Validate prefix syntax upfront before touching the network.
+            let _ = spki_matches_prefix(
+                "spki-0000000000000000000000000000000000000000000000000000000000000000",
+                prefix,
+            )?;
+        }
+
+        let salt = PairingCrypto::random_bytes::<16>()?;
+        let aes_key = PairingCrypto::derive_aes_key(&salt, pin)?;
+        let salt_hex = hex_encode(&salt);
+        let otp_auth = PairingCrypto::compute_otp_auth_hash(pin, &salt_hex, passphrase)?;
+        let client_cert_hex = hex_encode(self.identity.cert_pem().as_bytes());
+
+        let get_cert_url = self.build_pair_url(
+            false,
+            &[
+                ("phrase", "getservercert"),
+                ("salt", &salt_hex),
+                ("clientcert", &client_cert_hex),
+                ("otpauth", &otp_auth),
+            ],
+        );
+
+        let step1_body = match self
+            .get_text(false, &get_cert_url, Duration::from_secs(15))
+            .await
+        {
+            Ok(body) => body,
+            Err(err) => {
+                let _ = self.unpair().await;
+                return Err(err);
+            }
+        };
+
+        let result = self
+            .complete_pairing_after_getservercert(&step1_body, &aes_key, pin, expected_spki_prefix)
             .await;
 
         if result.is_err() {
@@ -438,6 +872,7 @@ impl ApolloClient {
         step1_body: &str,
         aes_key: &[u8; 16],
         pin: &str,
+        expected_spki_prefix: Option<&str>,
     ) -> Result<PairingResult, StreamError> {
         // Parse Step 1 response: <paired>1</paired><plaincert>...</plaincert>
         let step1 = parse_xml_root(step1_body)?;
@@ -454,6 +889,28 @@ impl ApolloClient {
         let server_cert = X509::from_pem(server_cert_pem.as_bytes()).map_err(|e| {
             StreamError::PairingFailed(format!("failed to parse server X.509 cert: {e}"))
         })?;
+        let server_spki = spki_sha256_from_x509(&server_cert)?;
+
+        // Enforce any pre-configured SPKI pin before continuing pairing.
+        if let Some(expected_pin) = self.pinned_server_spki() {
+            let expected_norm = normalize_and_validate_spki(&expected_pin)?;
+            if !constant_time_eq_bytes(server_spki.as_bytes(), expected_norm.as_bytes()) {
+                return Err(StreamError::CertificatePinMismatch {
+                    expected: expected_norm,
+                    actual: server_spki,
+                });
+            }
+        }
+
+        // Enforce caller-supplied SAS / QR SPKI prefix if provided.
+        if let Some(prefix) = expected_spki_prefix {
+            if !spki_matches_prefix(&server_spki, prefix)? {
+                return Err(StreamError::CertificatePinMismatch {
+                    expected: prefix.trim().to_ascii_lowercase(),
+                    actual: server_spki,
+                });
+            }
+        }
 
         // Step 2: clientchallenge = AES-128-ECB(aes_key, random_16)
         let client_challenge = PairingCrypto::random_bytes::<16>()?;
@@ -544,15 +1001,21 @@ impl ApolloClient {
         let step4 = parse_xml_root(&step4_body)?;
         check_paired_tag(&step4, 4)?;
 
-        // Step 5: HTTPS mTLS pairchallenge
+        // Step 5: HTTPS mTLS pairchallenge strictly pinned to the verified `plaincert` SPKI.
         let step5_url = self.build_pair_url(true, &[("phrase", "pairchallenge")]);
-        let step5_body = self.get_text(true, &step5_url, DEFAULT_HTTP_TIMEOUT).await?;
+        let step5_body = self
+            .get_text_https_pinned(&step5_url, &server_spki, DEFAULT_HTTP_TIMEOUT)
+            .await?;
         let step5 = parse_xml_root(&step5_body)?;
         check_paired_tag(&step5, 5)?;
+
+        // Persist the cryptographically verified SPKI pin onto this client for subsequent mTLS calls.
+        self.set_pinned_server_spki(&server_spki)?;
 
         Ok(PairingResult {
             pin: pin.to_string(),
             server_cert_pem,
+            server_spki_sha256: server_spki,
         })
     }
 
@@ -603,8 +1066,8 @@ impl ApolloClient {
 
     /// Launches or resumes `app_id` on Apollo over mTLS HTTPS, returning the RTSP `sessionUrl0`.
     ///
-    /// Inspects `server_info().current_game`:
-    /// - If `current_game == app_id as u32`, invokes `GET /resume`.
+    /// Inspects `server_info().current_game` (and `current_game_uuid` when `config.app_uuid` is set):
+    /// - If the requested app is already running, invokes `GET /resume`.
     /// - Otherwise invokes `GET /launch`.
     pub async fn launch_or_resume(
         &self,
@@ -614,7 +1077,16 @@ impl ApolloClient {
         rikey_id: u32,
     ) -> Result<LaunchResponse, StreamError> {
         let should_resume = match self.server_info().await {
-            Ok(info) => info.current_game != 0 && info.current_game == (app_id as u32),
+            Ok(info) => {
+                let id_match = info.current_game != 0 && info.current_game == (app_id as u32);
+                let uuid_match = config
+                    .app_uuid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|want| info.current_game_uuid.as_deref() == Some(want));
+                id_match || uuid_match
+            }
             Err(_) => false,
         };
 
@@ -659,8 +1131,26 @@ impl ApolloClient {
         Ok(root.get_tag("cancel").map(|v| v != "0").unwrap_or(true))
     }
 
-    /// Builds the full URL for `/launch` or `/resume`, including Apollo virtual display
-    /// parameters and `LiGetLaunchUrlQueryParameters()`.
+    /// Reads the remote host's text clipboard over pinned mTLS HTTPS
+    /// (`GET /actions/clipboard?type=text`).
+    pub async fn get_clipboard_text(&self) -> Result<String, StreamError> {
+        let url = self.build_url(true, "/actions/clipboard", &[("type", "text")]);
+        self.get_text(true, &url, DEFAULT_HTTP_TIMEOUT).await
+    }
+
+    /// Writes `text` to the remote host's clipboard over pinned mTLS HTTPS
+    /// (`POST /actions/clipboard?type=text`).
+    pub async fn set_clipboard_text(&self, text: &str) -> Result<(), StreamError> {
+        let url = self.build_url(true, "/actions/clipboard", &[("type", "text")]);
+        let _ = self
+            .post_text_https(&url, text, DEFAULT_HTTP_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// Builds the full URL for `/launch` or `/resume`, including Apollo virtual display,
+    /// `scaleFactor` (`100..=300`), `appuuid`, fractional FPS (`mode=WxHxFPSx1000`), and
+    /// `LiGetLaunchUrlQueryParameters()`.
     pub fn build_launch_or_resume_url(
         &self,
         path: &str,
@@ -670,7 +1160,11 @@ impl ApolloClient {
         rikey_id: u32,
     ) -> String {
         let app_id_s = app_id.to_string();
-        let mode = format!("{}x{}x{}", config.width, config.height, config.fps);
+        let mode_fps = config
+            .fractional_fps_x1000
+            .filter(|&v| v > 0)
+            .unwrap_or(config.fps);
+        let mode = format!("{}x{}x{}", config.width, config.height, mode_fps);
         let rikey_hex = hex_encode(rikey);
         let rikey_id_s = rikey_id.to_string();
         let local_audio = if config.local_audio_play_mode { "1" } else { "0" };
@@ -679,9 +1173,25 @@ impl ApolloClient {
                 .to_string();
         let hdr_mode = if config.hdr { "1" } else { "0" };
         let virtual_display = if config.virtual_display { "1" } else { "0" };
+        let scale_factor_s = config
+            .scale_factor
+            .map(|sf| sf.clamp(100, 300).to_string());
+        let app_uuid_s = config
+            .app_uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_query_value)
+            .filter(|s| !s.is_empty());
 
-        let mut params: Vec<(&str, &str)> = vec![
-            ("appid", &app_id_s),
+        let mut params: Vec<(&str, &str)> = Vec::with_capacity(16);
+        if app_id != 0 || app_uuid_s.is_none() {
+            params.push(("appid", &app_id_s));
+        }
+        if let Some(ref app_uuid) = app_uuid_s {
+            params.push(("appuuid", app_uuid.as_str()));
+        }
+        params.extend_from_slice(&[
             ("mode", &mode),
             ("additionalStates", "1"),
             ("sops", "0"),
@@ -693,10 +1203,13 @@ impl ApolloClient {
             ("gcmap", "0"),
             ("gcpersist", "0"),
             ("hdrMode", hdr_mode),
-        ];
+        ]);
 
         if config.virtual_display {
             params.push(("virtualDisplay", virtual_display));
+        }
+        if let Some(ref sf) = scale_factor_s {
+            params.push(("scaleFactor", sf.as_str()));
         }
 
         let mut url = self.build_url(true, path, &params);
@@ -742,55 +1255,157 @@ impl ApolloClient {
         url
     }
 
+    fn build_https_client_with_verifier(
+        &self,
+        verifier: Arc<dyn ServerCertVerifier>,
+    ) -> Result<reqwest::Client, StreamError> {
+        let cert_der = self.identity.cert_der()?;
+        let key_pkcs8_der = self.identity.private_key_pkcs8_der()?;
+        let cert_chain = vec![CertificateDer::from(cert_der)];
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der));
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| StreamError::Crypto(format!("rustls protocol versions error: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(cert_chain, key_der)
+            .map_err(|e| {
+                StreamError::Identity(format!("failed to configure rustls client mTLS cert: {e}"))
+            })?;
+
+        // Apollo/Sunshine rejects rustls TLS 1.3 session-ticket resumption because its
+        // OpenSSL mTLS verify callback requires a fresh client certificate presentation
+        // on each connection (preserve fix 57becb1).
+        tls_config.resumption = Resumption::disabled();
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        reqwest::Client::builder()
+            .no_proxy() // Bypass system proxy for LAN Apollo connections (preserve fix d3ebaa5).
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .connect_timeout(Duration::from_secs(5))
+            .use_preconfigured_tls(tls_config)
+            .build()
+            .map_err(|e| StreamError::Http(format!("failed to build mTLS HTTPS client: {e}")))
+    }
+
+    fn build_pinned_https_client(&self, expected_spki: &str) -> Result<reqwest::Client, StreamError> {
+        let verifier = Arc::new(SpkiPinServerCertVerifier::new(expected_spki)?);
+        self.build_https_client_with_verifier(verifier)
+    }
+
+    fn require_pinned_spki(&self) -> Result<String, StreamError> {
+        let raw = self
+            .pinned_server_spki()
+            .ok_or(StreamError::CertificatePinRequired)?;
+        normalize_and_validate_spki(&raw)
+    }
+
     async fn get_text(
         &self,
         use_https: bool,
         url: &str,
         timeout: Duration,
     ) -> Result<String, StreamError> {
-        let fresh_https;
-        let client = if use_https {
-            // Apollo/Sunshine rejects rustls TLS 1.3 session-ticket resumption because its
-            // OpenSSL mTLS verify callback requires a fresh client certificate presentation
-            // on each connection. Building an isolated client avoids stale session tickets.
-            let reqwest_id = self.identity.reqwest_identity()?;
-            fresh_https = reqwest::Client::builder()
-                .no_proxy()
-                .http1_only()
-                .pool_max_idle_per_host(0)
-                .connect_timeout(Duration::from_secs(5))
-                .danger_accept_invalid_certs(true)
-                .identity(reqwest_id)
-                .build()
-                .map_err(|e| StreamError::Http(format!("failed to build mTLS HTTPS client: {e}")))?;
-            &fresh_https
+        if use_https {
+            let expected_spki = self.require_pinned_spki()?;
+            self.get_text_https_pinned(url, &expected_spki, timeout)
+                .await
         } else {
-            &self.http_client
-        };
-        let resp = client
+            let resp = self
+                .http_client
+                .get(url)
+                .header(reqwest::header::CONNECTION, "close")
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_send_error("GET", url, e))?;
+            read_checked_response(url, resp).await
+        }
+    }
+
+    async fn get_text_https_pinned(
+        &self,
+        url: &str,
+        expected_spki: &str,
+        timeout: Duration,
+    ) -> Result<String, StreamError> {
+        // Build an isolated client per mTLS request alongside Resumption::disabled() to guarantee
+        // fresh client certificate presentation on every Apollo connection (preserve fix 57becb1).
+        let fresh_https = self.build_pinned_https_client(expected_spki)?;
+        let resp = fresh_https
             .get(url)
             .header(reqwest::header::CONNECTION, "close")
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| StreamError::Http(format!("GET {url} failed: {e:?}")))?;
-
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| StreamError::Http(format!("failed to read response body: {e}")))?;
-
-        if !status.is_success() {
-            return Err(StreamError::Http(format!(
-                "HTTP {} from {}: {}",
-                status.as_u16(),
-                url,
-                body.chars().take(200).collect::<String>()
-            )));
-        }
-        Ok(body)
+            .map_err(|e| map_reqwest_send_error("GET", url, e))?;
+        read_checked_response(url, resp).await
     }
+
+    async fn post_text_https(
+        &self,
+        url: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, StreamError> {
+        let expected_spki = self.require_pinned_spki()?;
+        let fresh_https = self.build_pinned_https_client(&expected_spki)?;
+        let resp = fresh_https
+            .post(url)
+            .header(reqwest::header::CONNECTION, "close")
+            .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(body.to_string())
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_send_error("POST", url, e))?;
+        read_checked_response(url, resp).await
+    }
+}
+
+async fn read_checked_response(url: &str, resp: reqwest::Response) -> Result<String, StreamError> {
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| StreamError::Http(format!("failed to read response body: {e}")))?;
+
+    if !status.is_success() {
+        return Err(StreamError::Http(format!(
+            "HTTP {} from {}: {}",
+            status.as_u16(),
+            url,
+            body.chars().take(200).collect::<String>()
+        )));
+    }
+    Ok(body)
+}
+
+fn map_reqwest_send_error(method: &str, url: &str, err: reqwest::Error) -> StreamError {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(e) = cur {
+        if let Some(mismatch) = e.downcast_ref::<SpkiPinMismatchError>() {
+            return StreamError::CertificatePinMismatch {
+                expected: mismatch.expected.clone(),
+                actual: mismatch.actual.clone(),
+            };
+        }
+        if let Some(TlsError::InvalidCertificate(CertificateError::Other(other))) =
+            e.downcast_ref::<TlsError>()
+        {
+            if let Some(mismatch) = other.0.as_ref().downcast_ref::<SpkiPinMismatchError>() {
+                return StreamError::CertificatePinMismatch {
+                    expected: mismatch.expected.clone(),
+                    actual: mismatch.actual.clone(),
+                };
+            }
+        }
+        cur = e.source();
+    }
+    StreamError::Http(format!("{method} {url} failed: {err:?}"))
 }
 
 /// Parses an Apollo / Sunshine / GameStream `/serverinfo` XML document.
@@ -837,6 +1452,23 @@ pub fn parse_server_info_xml(xml: &str) -> Result<ServerInfo, StreamError> {
         .get_tag_ci("MaxLumaPixelsHEVC")
         .and_then(|v| v.trim().parse::<u32>().ok());
 
+    let permission = root
+        .get_tag_ci("Permission")
+        .and_then(|v| parse_u32_dec_or_hex(v.trim()));
+
+    let virtual_display_capable = root
+        .get_tag_ci("VirtualDisplayCapable")
+        .and_then(parse_xml_bool);
+
+    let virtual_display_driver_ready = root
+        .get_tag_ci("VirtualDisplayDriverReady")
+        .and_then(parse_xml_bool);
+
+    let current_game_uuid = root
+        .get_tag_ci("currentgameuuid")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
     Ok(ServerInfo {
         hostname,
         appversion,
@@ -851,6 +1483,10 @@ pub fn parse_server_info_xml(xml: &str) -> Result<ServerInfo, StreamError> {
         state,
         server_codec_mode_support,
         max_luma_pixels_hevc,
+        permission,
+        virtual_display_capable,
+        virtual_display_driver_ready,
+        current_game_uuid,
     })
 }
 
@@ -1226,6 +1862,25 @@ fn parse_i32_dec_or_hex(s: &str) -> Option<i32> {
     }
 }
 
+fn parse_u32_dec_or_hex(s: &str) -> Option<u32> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+fn parse_xml_bool(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
@@ -1251,9 +1906,29 @@ fn sanitize_device_name(name: &str) -> String {
         .collect()
 }
 
+fn sanitize_query_value(val: &str) -> String {
+    val.chars()
+        .filter(|&c| {
+            c.is_ascii_graphic() && !matches!(c, '&' | '=' | '?' | '#' | '/' | '\\' | '%')
+        })
+        .take(128)
+        .collect()
+}
+
 /// Lowercase hexadecimal encoding helper.
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Uppercase hexadecimal encoding helper (used by Apollo `otpauth` SHA-256 verification).
+pub fn hex_encode_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
