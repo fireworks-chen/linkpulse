@@ -3,18 +3,52 @@
 //! Remote desktop video streams MUST NEVER be rendered inside the Tauri WebView.
 //! When the user clicks "进入桌面", the desktop shell invokes this crate so Rust directly
 //! creates an independent native GPU surface:
-//! - Windows: Win32 + Direct3D 11 + D3D11VA/NVDEC + Raw Input keyboard/mouse lock
-//! - macOS: NSWindow + Metal + VideoToolbox zero-copy CVPixelBuffer + CGEvent
+//! - macOS: NSWindow + CAMetalLayer (zero-copy NV12 IOSurface) + VideoToolbox + AudioToolbox + native NSView input capture
+//! - Windows: Win32 + Direct3D 11 + D3D11VA/NVDEC + Raw Input keyboard/mouse lock (stubbed on non-macOS builds)
 
-use linkpulse_proto::{QualityPreset, SessionRequest};
+pub mod annexb;
+pub mod geometry;
+pub mod keymap;
+
+#[cfg(target_os = "macos")]
+pub mod sys_macos;
+
+use std::fmt;
+use std::sync::Arc;
+
+use linkpulse_proto::{QualityPreset, SessionRequest, VideoCodec};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+pub use keymap::{
+    KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED, KEY_MODIFIER_META,
+    KEY_MODIFIER_SHIFT,
+};
+
+/// Moonlight/Sunshine compatible mouse button constants (matching `Limelight.h`).
+pub const MOUSE_BUTTON_LEFT: u8 = 0x01;
+pub const MOUSE_BUTTON_MIDDLE: u8 = 0x02;
+pub const MOUSE_BUTTON_RIGHT: u8 = 0x03;
+pub const MOUSE_BUTTON_X1: u8 = 0x04;
+pub const MOUSE_BUTTON_X2: u8 = 0x05;
 
 #[derive(Debug, Error)]
 pub enum NativePlayerError {
     #[error("native GPU player window failed to initialize: {0}")]
     InitFailed(String),
+    #[error("invalid native player configuration: {0}")]
+    InvalidConfig(String),
+    #[error("native player requires an IDR keyframe with parameter sets")]
+    NeedIdr,
+    #[error("native video decode failed: {0}")]
+    VideoDecodeFailed(String),
+    #[error("native audio decode failed: {0}")]
+    AudioDecodeFailed(String),
+    #[error("native player window is already closed")]
+    Closed,
+    #[error("native player window is not implemented on this platform: {0}")]
+    UnsupportedPlatform(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +69,93 @@ pub struct NativeSessionDescriptor {
     pub virtual_display: bool,
 }
 
+/// Hardware video codec accepted by the native GPU streaming player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeVideoCodec {
+    H264,
+    Hevc,
+}
+
+impl NativeVideoCodec {
+    /// Converts a `linkpulse_proto::VideoCodec` into a `NativeVideoCodec` if supported.
+    pub fn from_proto_codec(codec: VideoCodec) -> Option<Self> {
+        match codec {
+            VideoCodec::H264 => Some(Self::H264),
+            VideoCodec::Hevc => Some(Self::Hevc),
+            VideoCodec::Av1 => None,
+        }
+    }
+}
+
+/// Control actions emitted by the native floating HUD pill or native window lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerControlEvent {
+    Disconnect,
+    CycleQuality,
+    ToggleAudio(bool),
+    ToggleVirtualDisplay(bool),
+    WindowClosed,
+}
+
+/// Native keyboard, mouse, and scroll input events captured by the native GPU window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerInputEvent {
+    MouseMoveRelative {
+        dx: i16,
+        dy: i16,
+    },
+    MousePosition {
+        x: i16,
+        y: i16,
+        ref_width: i16,
+        ref_height: i16,
+    },
+    MouseButton {
+        button: u8,
+        pressed: bool,
+    },
+    Scroll {
+        vertical: i16,
+        horizontal: i16,
+    },
+    Key {
+        vk_code: i16,
+        pressed: bool,
+        modifiers: u8,
+    },
+}
+
+/// Configuration used to open a dedicated pure-native GPU streaming window.
+#[derive(Clone)]
+pub struct NativePlayerConfig {
+    pub session_id: Uuid,
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: NativeVideoCodec,
+    pub view_only: bool,
+    pub virtual_display: bool,
+    pub on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync>,
+    pub on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync>,
+}
+
+impl fmt::Debug for NativePlayerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativePlayerConfig")
+            .field("session_id", &self.session_id)
+            .field("device_name", &self.device_name)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("fps", &self.fps)
+            .field("codec", &self.codec)
+            .field("view_only", &self.view_only)
+            .field("virtual_display", &self.virtual_display)
+            .finish_non_exhaustive()
+    }
+}
+
 pub fn active_backend() -> NativeGpuBackend {
     #[cfg(target_os = "macos")]
     {
@@ -50,8 +171,7 @@ pub fn active_backend() -> NativeGpuBackend {
     }
 }
 
-/// Phase 0 scaffolds the session descriptor and native backend contract.
-/// Phase 2 replaces this with real NSWindow+Metal / Win32+D3D11 window creation.
+/// Prepares the session descriptor and selects the active native GPU backend contract.
 pub fn prepare_native_session(
     request: &SessionRequest,
 ) -> Result<NativeSessionDescriptor, NativePlayerError> {
@@ -73,4 +193,668 @@ pub fn prepare_native_session(
         view_only: request.view_only,
         virtual_display: request.virtual_display,
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+mod stub_backend {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{NativePlayerConfig, NativePlayerError, NativeVideoCodec};
+
+    pub(crate) struct StubPlayerInner {
+        closed: AtomicBool,
+    }
+
+    impl StubPlayerInner {
+        pub(crate) fn open(_config: NativePlayerConfig) -> Result<Self, NativePlayerError> {
+            Err(NativePlayerError::UnsupportedPlatform(
+                std::env::consts::OS.to_string(),
+            ))
+        }
+
+        pub(crate) fn submit_video_annex_b(
+            &self,
+            _codec: NativeVideoCodec,
+            _is_idr: bool,
+            _data: &[u8],
+            _pts_us: u64,
+        ) -> Result<(), NativePlayerError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(NativePlayerError::Closed);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn submit_opus_packet(&self, _data: &[u8]) -> Result<(), NativePlayerError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(NativePlayerError::Closed);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn update_telemetry(&self, _rtt_ms: u32, _fps: u32, _width: u32, _height: u32) {}
+
+        pub(crate) fn set_view_only(&self, _view_only: bool) {}
+
+        pub(crate) fn set_audio_enabled(&self, _enabled: bool) {}
+
+        pub(crate) fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+        }
+
+        pub(crate) fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+    }
+}
+
+/// Thread-safe handle to a pure-native OS GPU streaming window.
+///
+/// On macOS this owns an `NSWindow` backed by `CAMetalLayer` (zero-copy NV12 `CVPixelBuffer`
+/// via `CVMetalTextureCache`), a real-time `VTDecompressionSession`, an `AudioToolbox` Opus
+/// decoder + low-latency `AudioQueue`, a dark translucent native floating HUD pill, and native
+/// `NSView` mouse/keyboard capture.
+pub struct NativePlayerWindow {
+    session_id: Uuid,
+    #[cfg(target_os = "macos")]
+    inner: sys_macos::MacosPlayerInner,
+    #[cfg(not(target_os = "macos"))]
+    inner: stub_backend::StubPlayerInner,
+}
+
+impl fmt::Debug for NativePlayerWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativePlayerWindow")
+            .field("session_id", &self.session_id)
+            .field("backend", &active_backend())
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
+impl NativePlayerWindow {
+    /// Opens a dedicated native GPU streaming window for the remote desktop session.
+    pub fn open(config: NativePlayerConfig) -> Result<Self, NativePlayerError> {
+        if config.width == 0 || config.height == 0 {
+            return Err(NativePlayerError::InvalidConfig(
+                "video width and height must be non-zero".to_string(),
+            ));
+        }
+
+        let session_id = config.session_id;
+        tracing::info!(
+            %session_id,
+            device = %config.device_name,
+            width = config.width,
+            height = config.height,
+            fps = config.fps,
+            codec = ?config.codec,
+            view_only = config.view_only,
+            virtual_display = config.virtual_display,
+            backend = ?active_backend(),
+            "Opening pure-native GPU streaming window"
+        );
+
+        #[cfg(target_os = "macos")]
+        let inner = sys_macos::MacosPlayerInner::open(config)?;
+        #[cfg(not(target_os = "macos"))]
+        let inner = stub_backend::StubPlayerInner::open(config)?;
+
+        Ok(Self { session_id, inner })
+    }
+
+    /// Returns the session UUID associated with this player window.
+    pub fn session_id(&self) -> Uuid {
+        self.session_id
+    }
+
+    /// Returns `true` if `close()` has been called.
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    /// Submits an Annex-B H.264 or HEVC access unit to the native hardware decoder.
+    pub fn submit_video_annex_b(
+        &self,
+        codec: NativeVideoCodec,
+        is_idr: bool,
+        data: &[u8],
+        pts_us: u64,
+    ) -> Result<(), NativePlayerError> {
+        self.inner.submit_video_annex_b(codec, is_idr, data, pts_us)
+    }
+
+    /// Submits a 48kHz stereo Opus audio packet for low-latency native decoding and playback.
+    pub fn submit_opus_packet(&self, data: &[u8]) -> Result<(), NativePlayerError> {
+        self.inner.submit_opus_packet(data)
+    }
+
+    /// Updates the native floating HUD telemetry readout (`"{rtt}ms · {fps} FPS · {w}×{h}"`).
+    pub fn update_telemetry(&self, rtt_ms: u32, fps: u32, width: u32, height: u32) {
+        self.inner.update_telemetry(rtt_ms, fps, width, height);
+    }
+
+    /// Enables or disables view-only mode (suppressing remote mouse & keyboard forwarding).
+    pub fn set_view_only(&self, view_only: bool) {
+        self.inner.set_view_only(view_only);
+    }
+
+    /// Enables or mutes native remote audio playback.
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        self.inner.set_audio_enabled(enabled);
+    }
+
+    /// Closes the native player window and releases hardware decoder/audio resources.
+    /// Idempotent and safe to invoke from any thread.
+    pub fn close(&self) {
+        self.inner.close();
+    }
+}
+
+impl Drop for NativePlayerWindow {
+    fn drop(&mut self) {
+        self.inner.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annexb::{
+        annex_b_to_length_prefixed, extract_h264_parameter_sets, extract_hevc_parameter_sets,
+        nalus_to_length_prefixed, parse_access_unit, parse_annex_b_nalus, H264_NAL_IDR_SLICE,
+        H264_NAL_PPS, H264_NAL_SPS, HEVC_NAL_IDR_W_RADL, HEVC_NAL_PPS, HEVC_NAL_SPS, HEVC_NAL_VPS,
+    };
+    use crate::geometry::{compute_video_viewport, map_view_point_to_video};
+    use crate::keymap::{
+        mac_modifiers_to_moonlight, macos_keycode_to_vk, map_macos_key_event, MAC_MOD_COMMAND,
+        MAC_MOD_CONTROL, MAC_MOD_OPTION, MAC_MOD_SHIFT,
+    };
+
+    #[test]
+    fn backward_compatible_exports_work() {
+        let req = SessionRequest {
+            target_device_id: "win-workstation".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: true,
+            client_width: 2560,
+            client_height: 1440,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+        };
+        let desc = prepare_native_session(&req).expect("prepare_native_session should succeed");
+        assert_eq!(desc.target_device_id, "win-workstation");
+        assert_eq!(desc.quality, QualityPreset::Balanced);
+        assert_eq!(desc.backend, active_backend());
+        assert!(!desc.view_only);
+        assert!(desc.virtual_display);
+    }
+
+    #[test]
+    fn native_player_window_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<NativePlayerWindow>();
+        assert_send_sync::<NativePlayerConfig>();
+    }
+
+    #[test]
+    fn annex_b_h264_sps_pps_extraction_and_avcc_conversion() {
+        // Mixed 4-byte and 3-byte start codes + AUD + SPS + PPS + SEI + IDR slice
+        let mut bitstream = Vec::new();
+        // AUD (type 9) - should be skipped in sample output
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x09, 0xF0]);
+        // SPS (type 7) with 4-byte start code
+        let sps = [
+            0x67u8, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xEC, 0x04, 0x40,
+        ];
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&sps);
+        // PPS (type 8) with 3-byte start code
+        let pps = [0x68u8, 0xCE, 0x3C, 0x80];
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&pps);
+        // Extra zero_byte before 4-byte start code + IDR slice (type 5)
+        let idr = [0x65u8, 0x88, 0x84, 0x21, 0xA0, 0xFF];
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&idr);
+
+        let nalus = parse_annex_b_nalus(&bitstream);
+        assert_eq!(nalus.len(), 4);
+        assert_eq!(nalus[1].h264_type(), Some(H264_NAL_SPS));
+        assert_eq!(nalus[2].h264_type(), Some(H264_NAL_PPS));
+        assert_eq!(nalus[3].h264_type(), Some(H264_NAL_IDR_SLICE));
+
+        let (sps_list, pps_list) = extract_h264_parameter_sets(&bitstream);
+        assert_eq!(sps_list, vec![&sps[..]]);
+        assert_eq!(pps_list, vec![&pps[..]]);
+
+        let unit = parse_access_unit(NativeVideoCodec::H264, &bitstream);
+        assert!(unit.has_complete_parameter_sets());
+        assert!(unit.has_idr);
+        assert_eq!(unit.sample_nalus, vec![&idr[..]]);
+
+        let avcc = annex_b_to_length_prefixed(NativeVideoCodec::H264, &bitstream);
+        assert_eq!(avcc.len(), 4 + idr.len());
+        assert_eq!(&avcc[0..4], &(idr.len() as u32).to_be_bytes());
+        assert_eq!(&avcc[4..], &idr);
+    }
+
+    #[test]
+    fn annex_b_hevc_vps_sps_pps_extraction_and_hvcc_conversion() {
+        // HEVC NALU header: (nal_unit_type << 1) in byte 0, nuh_temporal_id_plus1 = 1 in byte 1
+        let vps = [(HEVC_NAL_VPS << 1), 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+        let sps = [
+            (HEVC_NAL_SPS << 1),
+            0x01,
+            0x01,
+            0x01,
+            0x60,
+            0x00,
+            0x00,
+            0x03,
+        ];
+        let pps = [(HEVC_NAL_PPS << 1), 0x01, 0xC1, 0x73, 0xD0, 0x89];
+        let slice1 = [(HEVC_NAL_IDR_W_RADL << 1), 0x01, 0xAF, 0x10, 0x20];
+        let slice2 = [(HEVC_NAL_IDR_W_RADL << 1), 0x01, 0x33, 0x44];
+
+        let mut bitstream = Vec::new();
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&vps);
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&sps);
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&pps);
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&slice1);
+        bitstream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        bitstream.extend_from_slice(&slice2);
+
+        let (vps_list, sps_list, pps_list) = extract_hevc_parameter_sets(&bitstream);
+        assert_eq!(vps_list, vec![&vps[..]]);
+        assert_eq!(sps_list, vec![&sps[..]]);
+        assert_eq!(pps_list, vec![&pps[..]]);
+
+        let unit = parse_access_unit(NativeVideoCodec::Hevc, &bitstream);
+        assert!(unit.has_complete_parameter_sets());
+        assert!(unit.has_idr);
+        assert_eq!(unit.sample_nalus.len(), 2);
+
+        let hvcc = unit.to_length_prefixed_sample();
+        let expected = nalus_to_length_prefixed(&[&slice1[..], &slice2[..]]);
+        assert_eq!(hvcc, expected);
+        assert_eq!(&hvcc[0..4], &(slice1.len() as u32).to_be_bytes());
+        assert_eq!(&hvcc[4..4 + slice1.len()], &slice1);
+        let second_off = 4 + slice1.len();
+        assert_eq!(
+            &hvcc[second_off..second_off + 4],
+            &(slice2.len() as u32).to_be_bytes()
+        );
+        assert_eq!(&hvcc[second_off + 4..], &slice2);
+    }
+
+    #[test]
+    fn macos_to_windows_vk_mapping_table_is_accurate() {
+        // Letters A-Z spot checks & full alphabet uniqueness
+        let letter_kvks: &[(u16, i16)] = &[
+            (0x00, 0x41), // A
+            (0x0B, 0x42), // B
+            (0x08, 0x43), // C
+            (0x02, 0x44), // D
+            (0x0E, 0x45), // E
+            (0x03, 0x46), // F
+            (0x05, 0x47), // G
+            (0x04, 0x48), // H
+            (0x22, 0x49), // I
+            (0x26, 0x4A), // J
+            (0x28, 0x4B), // K
+            (0x25, 0x4C), // L
+            (0x2E, 0x4D), // M
+            (0x2D, 0x4E), // N
+            (0x1F, 0x4F), // O
+            (0x23, 0x50), // P
+            (0x0C, 0x51), // Q
+            (0x0F, 0x52), // R
+            (0x01, 0x53), // S
+            (0x11, 0x54), // T
+            (0x20, 0x55), // U
+            (0x09, 0x56), // V
+            (0x0D, 0x57), // W
+            (0x07, 0x58), // X
+            (0x10, 0x59), // Y
+            (0x06, 0x5A), // Z
+        ];
+        for &(kvk, expected_vk) in letter_kvks {
+            let mapped = macos_keycode_to_vk(kvk).expect("letter kVK must map");
+            assert_eq!(mapped.vk_code, expected_vk);
+            assert!(!mapped.extended);
+        }
+
+        // Digits 0-9
+        let digit_kvks: &[(u16, i16)] = &[
+            (0x1D, 0x30),
+            (0x12, 0x31),
+            (0x13, 0x32),
+            (0x14, 0x33),
+            (0x15, 0x34),
+            (0x17, 0x35),
+            (0x16, 0x36),
+            (0x1A, 0x37),
+            (0x1C, 0x38),
+            (0x19, 0x39),
+        ];
+        for &(kvk, expected_vk) in digit_kvks {
+            assert_eq!(macos_keycode_to_vk(kvk).unwrap().vk_code, expected_vk);
+        }
+
+        // Control, arrows, modifiers, extended keys, and function keys
+        assert_eq!(macos_keycode_to_vk(0x24).unwrap().vk_code, 0x0D); // Return
+        assert_eq!(macos_keycode_to_vk(0x35).unwrap().vk_code, 0x1B); // Escape
+        assert_eq!(macos_keycode_to_vk(0x33).unwrap().vk_code, 0x08); // Backspace
+        assert_eq!(macos_keycode_to_vk(0x75).unwrap().vk_code, 0x2E); // ForwardDelete -> VK_DELETE
+        assert!(macos_keycode_to_vk(0x75).unwrap().extended);
+
+        // Arrow keys must set MODIFIER_EXTENDED
+        let (left_vk, left_mods) = map_macos_key_event(0x7B, MAC_MOD_SHIFT).unwrap();
+        assert_eq!(left_vk, 0x25);
+        assert_eq!(left_mods, KEY_MODIFIER_SHIFT | KEY_MODIFIER_EXTENDED);
+
+        // Numpad Enter vs Main Enter
+        assert!(!macos_keycode_to_vk(0x24).unwrap().extended);
+        assert!(macos_keycode_to_vk(0x4C).unwrap().extended);
+        assert_eq!(macos_keycode_to_vk(0x4C).unwrap().vk_code, 0x0D);
+
+        // Modifiers translation
+        let all_mods = mac_modifiers_to_moonlight(
+            MAC_MOD_SHIFT | MAC_MOD_CONTROL | MAC_MOD_OPTION | MAC_MOD_COMMAND,
+        );
+        assert_eq!(
+            all_mods,
+            KEY_MODIFIER_SHIFT | KEY_MODIFIER_CTRL | KEY_MODIFIER_ALT | KEY_MODIFIER_META
+        );
+
+        // Left/Right modifier distinction
+        assert_eq!(macos_keycode_to_vk(0x38).unwrap().vk_code, 0xA0); // VK_LSHIFT
+        assert_eq!(macos_keycode_to_vk(0x3C).unwrap().vk_code, 0xA1); // VK_RSHIFT
+        assert_eq!(macos_keycode_to_vk(0x3B).unwrap().vk_code, 0xA2); // VK_LCONTROL
+        assert_eq!(macos_keycode_to_vk(0x3E).unwrap().vk_code, 0xA3); // VK_RCONTROL
+        assert_eq!(macos_keycode_to_vk(0x3A).unwrap().vk_code, 0xA4); // VK_LMENU
+        assert_eq!(macos_keycode_to_vk(0x3D).unwrap().vk_code, 0xA5); // VK_RMENU
+        assert_eq!(macos_keycode_to_vk(0x37).unwrap().vk_code, 0x5B); // VK_LWIN
+        assert_eq!(macos_keycode_to_vk(0x36).unwrap().vk_code, 0x5C); // VK_RWIN
+
+        // F1-F12
+        assert_eq!(macos_keycode_to_vk(0x7A).unwrap().vk_code, 0x70); // F1
+        assert_eq!(macos_keycode_to_vk(0x6F).unwrap().vk_code, 0x7B); // F12
+        assert!(macos_keycode_to_vk(0xFFFF).is_none());
+    }
+
+    #[test]
+    fn video_aspect_ratio_letterbox_and_pillarbox_coordinate_mapping() {
+        // Case 1: 16:9 video (1920x1080) inside 16:10 MacBook window (1280x800) -> letterbox top/bottom
+        // Rendered video is 1280x720 centered vertically at y = 40..760.
+        let rect = compute_video_viewport(1280.0, 800.0, 1920, 1080).unwrap();
+        assert!((rect.x - 0.0).abs() < 1e-6);
+        assert!((rect.y - 40.0).abs() < 1e-6);
+        assert!((rect.width - 1280.0).abs() < 1e-6);
+        assert!((rect.height - 720.0).abs() < 1e-6);
+        assert!((rect.ndc_scale_x - 1.0).abs() < 1e-5);
+        assert!((rect.ndc_scale_y - 0.9).abs() < 1e-5);
+
+        // Top-left of video area (0, 40) -> (0, 0)
+        let tl = map_view_point_to_video(0.0, 40.0, 1280.0, 800.0, 1920, 1080).unwrap();
+        assert_eq!(
+            (tl.x, tl.y, tl.ref_width, tl.ref_height),
+            (0, 0, 1920, 1080)
+        );
+        assert!(tl.inside_video);
+
+        // Center of window (640, 400) -> center of 1920x1080
+        let center = map_view_point_to_video(640.0, 400.0, 1280.0, 800.0, 1920, 1080).unwrap();
+        assert!((center.x - 960).abs() <= 1);
+        assert!((center.y - 540).abs() <= 1);
+        assert!(center.inside_video);
+
+        // Bottom-right of video area (1280, 760) -> (1919, 1079)
+        let br = map_view_point_to_video(1280.0, 760.0, 1280.0, 800.0, 1920, 1080).unwrap();
+        assert_eq!((br.x, br.y), (1919, 1079));
+        assert!(br.inside_video);
+
+        // Inside top letterbox bar (640, 10) -> clamped to y=0, inside_video=false
+        let top_bar = map_view_point_to_video(640.0, 10.0, 1280.0, 800.0, 1920, 1080).unwrap();
+        assert_eq!(top_bar.y, 0);
+        assert!(!top_bar.inside_video);
+
+        // Case 2: 16:9 video (2560x1440) inside ultrawide window (2560x1080) -> pillarbox left/right
+        // Rendered video is 1920x1080 centered horizontally at x = 320..2240.
+        let wide_rect = compute_video_viewport(2560.0, 1080.0, 2560, 1440).unwrap();
+        assert!((wide_rect.x - 320.0).abs() < 1e-6);
+        assert!((wide_rect.y - 0.0).abs() < 1e-6);
+        assert!((wide_rect.width - 1920.0).abs() < 1e-6);
+        assert!((wide_rect.height - 1080.0).abs() < 1e-6);
+        assert!((wide_rect.ndc_scale_x - 0.75).abs() < 1e-5);
+        assert!((wide_rect.ndc_scale_y - 1.0).abs() < 1e-5);
+
+        let left_bar = map_view_point_to_video(100.0, 540.0, 2560.0, 1080.0, 2560, 1440).unwrap();
+        assert_eq!(left_bar.x, 0);
+        assert!((left_bar.y - 720).abs() <= 1);
+        assert!(!left_bar.inside_video);
+
+        let right_edge =
+            map_view_point_to_video(2240.0, 1080.0, 2560.0, 1080.0, 2560, 1440).unwrap();
+        assert_eq!((right_edge.x, right_edge.y), (2559, 1439));
+        assert!(right_edge.inside_video);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_objc_native_linkage_and_metal_audio_videotoolbox_probes() {
+        // 1. Verify Objective-C native library linkage & ABI version.
+        assert_eq!(sys_macos::native_abi_version(), 0x0001_0000);
+
+        // 2. Verify Metal device + inline NV12 MSL shader compilation + CVMetalTextureCache.
+        sys_macos::probe_metal_pipeline().expect(
+            "Metal NV12 shader pipeline and CVMetalTextureCache should initialize on macOS",
+        );
+
+        // 3. Verify AudioToolbox built-in Opus -> 48kHz stereo PCM converter & real Opus packet decode.
+        sys_macos::probe_audio_opus_converter()
+            .expect("AudioToolbox Opus -> LinearPCM converter should initialize on macOS");
+
+        // Standard RFC 6716 Opus 5ms stereo CELT silence packet (TOC 0xEC: config 29=5ms FB CELT, stereo, 1 frame)
+        let opus_5ms_stereo: &[u8] = &[0xEC, 0xFF, 0xFE];
+        let decoded_5ms = sys_macos::probe_audio_opus_decode(opus_5ms_stereo)
+            .expect("AudioToolbox should decode 5ms stereo Opus packet");
+        assert_eq!(decoded_5ms, 240);
+
+        // Standard RFC 6716 Opus 20ms stereo CELT silence packet (TOC 0xFC: config 31=20ms FB CELT, stereo, 1 frame)
+        let opus_20ms_stereo: &[u8] = &[0xFC, 0xFF, 0xFE];
+        let decoded_20ms = sys_macos::probe_audio_opus_decode(opus_20ms_stereo)
+            .expect("AudioToolbox should decode 20ms stereo Opus packet");
+        assert_eq!(decoded_20ms, 960);
+
+        // 4. Verify VideoToolbox H.264 Annex-B SPS+PPS -> CMVideoFormatDescription + VTDecompressionSession.
+        // Valid H.264 High Profile 1920x1080 SPS + PPS.
+        let h264_annex_b: &[u8] = &[
+            // 4-byte start code + SPS (1920x1080, High profile level 4.0)
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27,
+            0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C,
+            0x60, 0xC6, 0x58, // 4-byte start code + PPS
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0,
+        ];
+        let (w, h) = sys_macos::probe_videotoolbox_annex_b(NativeVideoCodec::H264, h264_annex_b)
+            .expect("VideoToolbox should create H.264 decompression session from Annex-B SPS/PPS");
+        assert_eq!((w, h), (1920, 1080));
+
+        // 5. Verify VideoToolbox HEVC Annex-B VPS+SPS+PPS -> CMVideoFormatDescription + VTDecompressionSession.
+        // Valid HEVC Main Profile 1920x1080 VPS + SPS + PPS.
+        let hevc_annex_b: &[u8] = &[
+            // VPS (NAL type 32)
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09,
+            // SPS (NAL type 33, 1920x1080)
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xA0, 0x03, 0xC0, 0x80, 0x10, 0xE5,
+            0x96, 0x56, 0x69, 0x24, 0xCA, 0xF0, 0x16, 0x9C, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20,
+            0x00, 0x00, 0x03, 0x07, 0x81, // PPS (NAL type 34)
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40,
+        ];
+        let (hw, hh) = sys_macos::probe_videotoolbox_annex_b(NativeVideoCodec::Hevc, hevc_annex_b)
+            .expect(
+                "VideoToolbox should create HEVC decompression session from Annex-B VPS/SPS/PPS",
+            );
+        assert_eq!((hw, hh), (1920, 1080));
+    }
+
+    #[test]
+    fn annex_b_edge_cases_and_pframe_handling() {
+        assert!(parse_annex_b_nalus(&[]).is_empty());
+        assert!(parse_annex_b_nalus(&[0x00, 0x00]).is_empty());
+        assert!(parse_annex_b_nalus(&[0xAA, 0xBB, 0xCC, 0xDD]).is_empty());
+
+        // P-frame without SPS/PPS
+        let pframe = [0x00u8, 0x00, 0x01, 0x41, 0x9A, 0x12, 0x34];
+        let unit = parse_access_unit(NativeVideoCodec::H264, &pframe);
+        assert!(!unit.has_complete_parameter_sets());
+        assert!(!unit.has_idr);
+        assert_eq!(unit.sample_nalus.len(), 1);
+        let avcc = unit.to_length_prefixed_sample();
+        assert_eq!(avcc, vec![0x00, 0x00, 0x00, 0x04, 0x41, 0x9A, 0x12, 0x34]);
+
+        // Codec conversion helper
+        assert_eq!(
+            NativeVideoCodec::from_proto_codec(VideoCodec::H264),
+            Some(NativeVideoCodec::H264)
+        );
+        assert_eq!(
+            NativeVideoCodec::from_proto_codec(VideoCodec::Hevc),
+            Some(NativeVideoCodec::Hevc)
+        );
+        assert_eq!(NativeVideoCodec::from_proto_codec(VideoCodec::Av1), None);
+    }
+
+    #[test]
+    fn geometry_edge_cases_and_4k_clamping() {
+        assert!(compute_video_viewport(0.0, 800.0, 1920, 1080).is_none());
+        assert!(compute_video_viewport(1280.0, -1.0, 1920, 1080).is_none());
+        assert!(compute_video_viewport(1280.0, 800.0, 0, 1080).is_none());
+
+        // Exact aspect match (16:9 inside 16:9)
+        let exact = compute_video_viewport(1280.0, 720.0, 3840, 2160).unwrap();
+        assert!((exact.x - 0.0).abs() < 1e-6);
+        assert!((exact.y - 0.0).abs() < 1e-6);
+        assert!((exact.ndc_scale_x - 1.0).abs() < 1e-5);
+        assert!((exact.ndc_scale_y - 1.0).abs() < 1e-5);
+
+        // Negative & oversized coordinates clamp cleanly to 4K bounds
+        let neg = map_view_point_to_video(-50.0, -20.0, 1280.0, 720.0, 3840, 2160).unwrap();
+        assert_eq!(
+            (neg.x, neg.y, neg.ref_width, neg.ref_height),
+            (0, 0, 3840, 2160)
+        );
+        assert!(!neg.inside_video);
+
+        let over = map_view_point_to_video(2000.0, 1000.0, 1280.0, 720.0, 3840, 2160).unwrap();
+        assert_eq!((over.x, over.y), (3839, 2159));
+        assert!(!over.inside_video);
+    }
+
+    #[test]
+    fn config_rejects_zero_dimensions() {
+        let err = NativePlayerWindow::open(NativePlayerConfig {
+            session_id: Uuid::new_v4(),
+            device_name: "TestPC".to_string(),
+            width: 0,
+            height: 1080,
+            fps: 60,
+            codec: NativeVideoCodec::Hevc,
+            view_only: false,
+            virtual_display: true,
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(|_| {}),
+        })
+        .expect_err("zero width should be rejected");
+        assert!(matches!(err, NativePlayerError::InvalidConfig(_)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_player_window_lifecycle_and_codec_reconfig() {
+        // Run on a worker thread so AppKit NSWindow creation is queued asynchronously
+        // without requiring an active WindowServer runloop during headless `cargo test`.
+        let handle = std::thread::spawn(|| {
+            let session_id = Uuid::new_v4();
+            let player = NativePlayerWindow::open(NativePlayerConfig {
+                session_id,
+                device_name: "主力工作站".to_string(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: NativeVideoCodec::H264,
+                view_only: false,
+                virtual_display: true,
+                on_input: Arc::new(|_| {}),
+                on_control: Arc::new(|_| {}),
+            })
+            .expect("NativePlayerWindow::open should succeed on macOS");
+
+            assert_eq!(player.session_id(), session_id);
+            assert!(!player.is_closed());
+
+            // 1. P-frame submitted before any SPS/PPS must request an IDR keyframe.
+            let pframe = [0x00u8, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x12, 0x34];
+            let res = player.submit_video_annex_b(NativeVideoCodec::H264, false, &pframe, 1000);
+            assert!(matches!(res, Err(NativePlayerError::NeedIdr)));
+
+            // 2. Submitting valid H.264 SPS+PPS initializes VTDecompressionSession cleanly.
+            let h264_params: &[u8] = &[
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27,
+                0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C,
+                0x60, 0xC6, 0x58, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0,
+            ];
+            player
+                .submit_video_annex_b(NativeVideoCodec::H264, true, h264_params, 2000)
+                .expect("H.264 parameter sets should initialize VideoToolbox session");
+
+            // 3. Switching mid-stream to HEVC VPS+SPS+PPS recreates VTDecompressionSession cleanly.
+            let hevc_params: &[u8] = &[
+                0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00,
+                0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09,
+                0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90,
+                0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xA0, 0x03, 0xC0, 0x80, 0x10, 0xE5,
+                0x96, 0x56, 0x69, 0x24, 0xCA, 0xF0, 0x16, 0x9C, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20,
+                0x00, 0x00, 0x03, 0x07, 0x81, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, 0xB4,
+                0x62, 0x40,
+            ];
+            player
+                .submit_video_annex_b(NativeVideoCodec::Hevc, true, hevc_params, 3000)
+                .expect("HEVC parameter sets should recreate VideoToolbox session mid-stream");
+
+            // 4. Runtime telemetry, view-only, and muted audio submission.
+            player.update_telemetry(4, 60, 2560, 1440);
+            player.set_view_only(true);
+            player.set_audio_enabled(false);
+            player
+                .submit_opus_packet(&[0xEC, 0xFF, 0xFE])
+                .expect("muted Opus packet submission should succeed cleanly");
+
+            // 5. Idempotent close and post-close rejection.
+            player.close();
+            player.close();
+            assert!(player.is_closed());
+            assert!(matches!(
+                player.submit_video_annex_b(NativeVideoCodec::Hevc, true, hevc_params, 4000),
+                Err(NativePlayerError::Closed)
+            ));
+            assert!(matches!(
+                player.submit_opus_packet(&[0xEC, 0xFF, 0xFE]),
+                Err(NativePlayerError::Closed)
+            ));
+        });
+        handle
+            .join()
+            .expect("player lifecycle test thread panicked");
+    }
 }
