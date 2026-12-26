@@ -124,13 +124,16 @@ jobs:
 
       - name: Import Apple Developer ID certificate (if configured)
         id: import_cert
-        if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
         run: |
           set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE_BASE64" ]]; then
+            echo "No APPLE_CERTIFICATE_BASE64 configured; will use ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/linkpulse-signing.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
           CERT_PATH="$RUNNER_TEMP/developer-id.p12"
@@ -186,9 +189,13 @@ jobs:
           INPUT_TAG: ${{ inputs.release_tag }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          SIGN_MODE: ${{ secrets.APPLE_SIGNING_IDENTITY != '' && 'Developer ID + Notarized' || 'Ad-hoc (Development)' }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
+          SIGN_MODE="Ad-hoc (Development)"
+          if [[ -n "$APPLE_SIGNING_IDENTITY" ]]; then
+            SIGN_MODE="Developer ID + Notarized"
+          fi
           TAG="$INPUT_TAG"
           if [[ -z "$TAG" ]]; then
             if [[ "$REF_TYPE" == "tag" ]]; then
