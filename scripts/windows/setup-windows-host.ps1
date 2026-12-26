@@ -1,4 +1,4 @@
-﻿﻿[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$Reconfigure
 )
@@ -124,21 +124,21 @@ if ($openUi -match "^[Yy]") {
     Read-Host "在网页中完成 Apollo 管理员账号密码设置后，按回车继续"
 }
 
-# 3. Configure Windows Firewall (Private profile)
+# 3. Configure Windows Firewall (Private/Domain profile)
 Write-Section "步骤 2/4：配置局域网防火墙放行规则"
 $fwAns = Read-Host "是否自动添加局域网专用网络防火墙放行规则（需弹出一次管理员授权）？[Y/n]"
 if ([string]::IsNullOrWhiteSpace($fwAns) -or $fwAns -match "^[Yy]") {
     $fwCmd = @"
-netsh advfirewall firewall delete rule name="LinkPulse Apollo TCP" >`$null 2>&1
-netsh advfirewall firewall delete rule name="LinkPulse Apollo UDP" >`$null 2>&1
-netsh advfirewall firewall add rule name="LinkPulse Apollo TCP" dir=in action=allow protocol=TCP localport=47984,47989 profile=private | Out-Null
-netsh advfirewall firewall add rule name="LinkPulse Apollo UDP" dir=in action=allow protocol=UDP localport=47990,47998-48010 profile=private | Out-Null
+netsh advfirewall firewall delete rule name="LinkPulse Stream TCP" >`$null 2>&1
+netsh advfirewall firewall delete rule name="LinkPulse Stream UDP" >`$null 2>&1
+netsh advfirewall firewall add rule name="LinkPulse Stream TCP" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 profile=private,domain | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48198-48200,48210,5353 profile=private,domain | Out-Null
 "@
     try {
         Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $fwCmd
-        Write-Ok "已放行局域网专用网络 TCP 47984/47989 与 UDP 47990, 47998-48010。"
+        Write-Ok "已放行局域网专用/域网络 TCP 48184,48189,48191,48210 与 UDP 48198-48200,48210,5353。"
     } catch {
-        Write-Warn "未完成管理员授权，已跳过防火墙配置（若 Mac 连不上请手动放行上述端口或切换网络为「专用网络」）。"
+        Write-Warn "未完成管理员授权，已跳过防火墙配置（若主控端连不上请手动放行上述端口或切换网络为「专用网络」）。"
     }
 }
 

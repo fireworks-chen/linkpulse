@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-windows-host:
-    name: Build Windows x64 One-Click Host Bundle
+    name: Build Windows x64 Host Service & CLI Bundle
     runs-on: windows-latest
 
     steps:
@@ -36,20 +36,21 @@ jobs:
       - name: Run Windows host unit and integration tests
         run: cargo test -p linkpulse-host-win --all-targets
 
-      - name: Build release linkpulse-host.exe
-        run: cargo build --release -p linkpulse-host-win --bin linkpulse-host
+      - name: Build release linkpulse-service.exe and linkpulse-host.exe
+        run: cargo build --release -p linkpulse-host-win --bin linkpulse-service --bin linkpulse-host
 
-      - name: Stage Windows one-click bundle
+      - name: Stage Windows host bundle
         shell: pwsh
         run: |
           $stage = "dist/LinkPulse-Windows-Host-x64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/linkpulse-service.exe" "$stage/linkpulse-service.exe"
           Copy-Item "target/release/linkpulse-host.exe" "$stage/linkpulse-host.exe"
           Copy-Item "scripts/windows/setup-windows-host.ps1" "$stage/setup-windows-host.ps1"
           Copy-Item "scripts/windows/1_一键安装并启动.bat" "$stage/1_一键安装并启动.bat"
           Copy-Item "scripts/windows/2_启动被控服务.bat" "$stage/2_启动被控服务.bat"
           Copy-Item "scripts/windows/3_环境自检.bat" "$stage/3_环境自检.bat"
-          Copy-Item "docs/windows-host-testing.md" "$stage/使用说明.md"
           Copy-Item "LICENSE" "$stage/LICENSE"
 
           $zipPath = "dist/LinkPulse-Windows-Host-x64.zip"
@@ -79,16 +80,14 @@ jobs:
           }
 
           $notes = @(
-            "## 瞬连 LinkPulse — Windows 11 被控端一键安装包 (x64)",
-            "",
-            "解压后直接双击 **1_一键安装并启动.bat**，向导会自动完成：",
-            "1. 检测或自动从 GitHub 下载安装 **Apollo**（含内置已签名 **SudoVDA** 虚拟显示器驱动）；",
-            "2. 一键放行 Windows 局域网专用网络防火墙端口（TCP 47984/47989、UDP 47990, 47998-48010）；",
-            "3. 绑定与 Mac 端相同的 LinkPulse 账号与 Apollo 本地 Web UI 凭据（仅首次配置，支持开机自启）；",
-            "4. 启动 linkpulse-host.exe，在 Mac 客户端点击「进入桌面」即可 **免 PIN 静默配对 + 纯原生 Metal GPU 串流**。",
-            "",
+            '## 瞬连 LinkPulse — Windows 11 被控服务与命令行工具包 (x64)',
+            '',
+            '包含 `linkpulse-service.exe`（Session 0 系统服务 + Named Pipe IPC + SudoVDA 驱动注册助手）与 `linkpulse-host.exe` CLI 工具。',
+            '桌面用户推荐直接使用一体化安装包 `LinkPulse-Setup-x64.exe`。',
+            '',
+            '- 局域网放行端口（Private/Domain）：TCP `48184,48189,48191,48210`；UDP `48198-48200,48210,5353`',
             "- Commit: ${{ github.sha }}",
-            "- License: GPL-3.0-or-later"
+            '- License: GPL-3.0-or-later'
           ) -join "`n"
           [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
 

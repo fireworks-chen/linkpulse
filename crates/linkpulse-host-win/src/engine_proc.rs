@@ -1,0 +1,1854 @@
+//! Lifecycle supervisor and loopback Bearer API client for the de-shelled
+//! `linkpulse-engine.exe` streaming engine (`HOST_CONTRACT_VERSION = 1`).
+//!
+//! Responsibilities:
+//! - In Windows Session 0 (`LinkPulseService`), spawns `linkpulse-engine.exe` into the active
+//!   console session using `WTSGetActiveConsoleSessionId` + `DuplicateTokenEx(LocalSystem)` +
+//!   `SetTokenInformation(TokenSessionId)` + `CreateProcessAsUserW` + `JobObject`
+//!   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`).
+//! - Outside Session 0 (dev / user mode / non-Windows tests), falls back to a hidden subprocess
+//!   (`CREATE_NO_WINDOW`).
+//! - Injects a per-launch random 256-bit `LINKPULSE_CORE_TOKEN` exclusively via process
+//!   environment (never written to disk) and parses the `LINKPULSE_CORE_READY {...}` stdout line.
+//! - Wraps the full loopback Bearer JSON control API (`/api/status`, `/api/pin`, `/api/otp`,
+//!   `/api/clients/list`, `/api/clients/update`, `/api/clients/unpair`,
+//!   `/api/clients/disconnect`, `/api/apps/close`, `/api/quit`).
+//! - Enforces the hard constraint that `set_allow_remote(false)` ALWAYS disconnects active
+//!   sessions first and then gracefully stops and reaps the engine process.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use chrono::{DateTime, Utc};
+use linkpulse_core::HostControlError;
+use linkpulse_proto::{
+    AudioCaptureMode, EngineOtpTicket, HostCapabilities, HostDegradationCode, HostRuntimeStatus,
+    HostSupportLevel, LinkPulsePermission, PairedEngineClient, VideoCodec,
+    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    DEFAULT_LINKPULSE_RTSP_PORT, ENGINE_READY_PREFIX, HOST_CONTRACT_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Child,
+    sync::Mutex,
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+use crate::{config::non_empty_env, sudovda::detect_sudovda_driver, WinHostError};
+
+/// Environment variable carrying the ephemeral per-launch 256-bit Bearer token.
+pub const ENV_CORE_TOKEN: &str = "LINKPULSE_CORE_TOKEN";
+/// Environment variable overriding the `linkpulse-engine.exe` binary path.
+pub const ENV_ENGINE_BIN: &str = "LINKPULSE_ENGINE_BIN";
+/// Environment variable overriding the engine state/data directory.
+pub const ENV_ENGINE_DATA_DIR: &str = "LINKPULSE_ENGINE_DATA_DIR";
+
+pub const DEFAULT_ENGINE_EXE_NAME: &str = "linkpulse-engine.exe";
+pub const DEFAULT_ENGINE_DATA_DIR: &str = r"C:\ProgramData\LinkPulse\engine";
+pub const DEFAULT_ENGINE_LOG_DIR: &str = r"C:\ProgramData\LinkPulse\logs";
+
+const ENGINE_LOG_FILENAME: &str = "engine.log";
+const ENGINE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const DEFAULT_CLIENT_NAME: &str = "LinkPulse Client";
+
+fn default_scheme() -> String {
+    "http".to_string()
+}
+
+fn default_http_port() -> u16 {
+    DEFAULT_LINKPULSE_HTTP_PORT
+}
+
+fn default_https_port() -> u16 {
+    DEFAULT_LINKPULSE_HTTPS_PORT
+}
+
+/// Parsed `LINKPULSE_CORE_READY {...}` stdout handshake line emitted by `linkpulse-engine.exe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedEngineReady {
+    #[serde(default = "default_scheme")]
+    pub scheme: String,
+    pub port: u16,
+    pub pid: u32,
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
+    #[serde(default = "default_https_port")]
+    pub https_port: u16,
+    #[serde(default)]
+    pub spki_sha256: String,
+}
+
+impl ParsedEngineReady {
+    /// Returns the loopback base URL (e.g. `http://127.0.0.1:54321` or `https://127.0.0.1:54321`).
+    pub fn base_url(&self) -> String {
+        let scheme = if self.scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://127.0.0.1:{}", self.port)
+    }
+}
+
+/// Parses a single stdout line containing `LINKPULSE_CORE_READY {...}`.
+///
+/// Tolerates optional log prefixes before `LINKPULSE_CORE_READY ` and defaults missing `scheme`
+/// to `"http"` while supporting both `"http"` and `"https"`.
+pub fn parse_engine_ready_line(line: &str) -> Option<ParsedEngineReady> {
+    let idx = line.find(ENGINE_READY_PREFIX)?;
+    let json_part = line[idx + ENGINE_READY_PREFIX.len()..].trim();
+    let mut parsed: ParsedEngineReady = serde_json::from_str(json_part).ok()?;
+    if parsed.port == 0 {
+        return None;
+    }
+    let normalized_scheme = parsed.scheme.trim().to_ascii_lowercase();
+    if normalized_scheme != "http" && normalized_scheme != "https" {
+        return None;
+    }
+    parsed.scheme = normalized_scheme;
+    Some(parsed)
+}
+
+/// Generates a fresh 256-bit cryptographically random lowercase hex token (64 hex chars).
+///
+/// Uses OS CSPRNG entropy via `Uuid::new_v4()` distilled through SHA-256 so the secret is
+/// never written to disk and has full 256-bit output width.
+pub fn generate_core_token() -> String {
+    let mut hasher = Sha256::new();
+    for _ in 0..3 {
+        hasher.update(Uuid::new_v4().as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Generates a cryptographically random OTP passphrase (`>= 16` chars, satisfying Apollo's
+/// `passphrase.size() >= 4` rule with high entropy).
+fn generate_otp_passphrase() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(Uuid::new_v4().as_bytes());
+    hasher.update(Uuid::new_v4().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Hardware encoder availability reported by `GET /api/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineEncoderCaps {
+    #[serde(default)]
+    pub h264: bool,
+    #[serde(default)]
+    pub hevc: bool,
+    #[serde(default)]
+    pub hevc_10bit: bool,
+    #[serde(default)]
+    pub av1: bool,
+    #[serde(default)]
+    pub yuv444: bool,
+}
+
+/// Payload returned by the headless engine's `GET /api/status` loopback endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineApiStatus {
+    #[serde(default, alias = "vdisplayReady", alias = "virtual_display_ready")]
+    pub vdisplay_ready: bool,
+    #[serde(default)]
+    pub encoders: EngineEncoderCaps,
+    #[serde(default, alias = "gpuAdapter")]
+    pub gpu_adapter: Option<String>,
+    #[serde(default, alias = "activeSessions")]
+    pub active_sessions: u32,
+    #[serde(default, alias = "httpPort")]
+    pub http_port: Option<u16>,
+    #[serde(default, alias = "httpsPort")]
+    pub https_port: Option<u16>,
+    #[serde(default, alias = "rtspPort")]
+    pub rtsp_port: Option<u16>,
+    #[serde(default, alias = "spkiSha256")]
+    pub spki_sha256: Option<String>,
+    #[serde(default)]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
+    pub max_fps: Option<u32>,
+}
+
+/// Loopback HTTP/HTTPS client speaking `Authorization: Bearer <LINKPULSE_CORE_TOKEN>`
+/// to the headless `linkpulse-engine.exe` management API.
+#[derive(Debug, Clone)]
+pub struct CoreLoopbackClient {
+    base_url: String,
+    token: String,
+    client: reqwest::Client,
+}
+
+impl CoreLoopbackClient {
+    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self, WinHostError> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("初始化引擎回环 HTTP 客户端失败: {err}"))
+            })?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token: token.into(),
+            client,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn bearer_value(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    /// `GET /api/status`
+    pub async fn get_status(&self) -> Result<EngineApiStatus, WinHostError> {
+        let resp = self
+            .client
+            .get(self.url("/api/status"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .send()
+            .await
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("请求引擎 /api/status 失败: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        check_bearer_http_status("/api/status", status, &body)?;
+        serde_json::from_str::<EngineApiStatus>(&body).map_err(|err| {
+            WinHostError::ApolloApiError(format!(
+                "解析引擎 /api/status JSON 失败: {err} (body: {})",
+                body.trim()
+            ))
+        })
+    }
+
+    /// `POST /api/pin`
+    pub async fn submit_pin(&self, pin: &str, client_name: &str) -> Result<(), WinHostError> {
+        let trimmed_pin = pin.trim();
+        if trimmed_pin.is_empty() {
+            return Err(WinHostError::ApolloPinRejected(
+                "PIN 码不能为空".to_string(),
+            ));
+        }
+        let effective_name = normalize_client_name(client_name);
+
+        let resp = self
+            .client
+            .post(self.url("/api/pin"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({
+                "pin": trimmed_pin,
+                "name": effective_name,
+            }))
+            .send()
+            .await
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("请求引擎 /api/pin 失败: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        check_bearer_http_status("/api/pin", status, &body)?;
+        parse_engine_ok_status("/api/pin", &body)
+    }
+
+    /// `POST /api/otp` — issues a 180-second one-time `{pin, passphrase}` ticket.
+    pub async fn issue_otp(
+        &self,
+        client_name: &str,
+        host_spki_sha256: Option<String>,
+    ) -> Result<EngineOtpTicket, WinHostError> {
+        let effective_name = normalize_client_name(client_name);
+        let passphrase = generate_otp_passphrase();
+
+        let resp = self
+            .client
+            .post(self.url("/api/otp"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({
+                "passphrase": passphrase,
+                "deviceName": effective_name,
+            }))
+            .send()
+            .await
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("请求引擎 /api/otp 失败: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        check_bearer_http_status("/api/otp", status, &body)?;
+
+        let doc: Value = serde_json::from_str(&body).map_err(|err| {
+            WinHostError::ApolloApiError(format!("解析引擎 /api/otp JSON 失败: {err}"))
+        })?;
+        if let Some(false) = extract_status_bool(&doc) {
+            let detail = extract_error_detail(&doc, &body);
+            return Err(WinHostError::ApolloApiError(format!(
+                "引擎拒绝签发 OTP: {detail}"
+            )));
+        }
+
+        let pin = doc
+            .get("otp")
+            .or_else(|| doc.get("pin"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WinHostError::ApolloApiError(format!(
+                    "引擎 /api/otp 响应缺少 otp 字段: {}",
+                    body.trim()
+                ))
+            })?;
+
+        let returned_passphrase = doc
+            .get("passphrase")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(passphrase);
+
+        Ok(EngineOtpTicket {
+            pin,
+            passphrase: returned_passphrase,
+            expires_at: Utc::now() + chrono::Duration::seconds(180),
+            host_spki_sha256,
+        })
+    }
+
+    /// `GET /api/clients/list`
+    pub async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, WinHostError> {
+        let resp = self
+            .client
+            .get(self.url("/api/clients/list"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .send()
+            .await
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("请求引擎 /api/clients/list 失败: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        check_bearer_http_status("/api/clients/list", status, &body)?;
+
+        let doc: Value = serde_json::from_str(&body).map_err(|err| {
+            WinHostError::ApolloApiError(format!("解析 /api/clients/list JSON 失败: {err}"))
+        })?;
+
+        let arr = doc
+            .get("named_certs")
+            .or_else(|| doc.get("clients"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut clients = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let uuid = obj
+                .get("uuid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if uuid.is_empty() {
+                continue;
+            }
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_CLIENT_NAME)
+                .to_string();
+            let perm_bits = obj
+                .get("perm")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or_else(|| LinkPulsePermission::view_only().to_apollo_bits());
+            let always_use_virtual_display = obj
+                .get("always_use_virtual_display")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let connected = obj
+                .get("connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let spki_sha256 = obj
+                .get("spki_sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let paired_at = obj
+                .get("paired_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+
+            clients.push(PairedEngineClient {
+                uuid,
+                name,
+                permission: LinkPulsePermission::from_apollo_bits(perm_bits),
+                always_use_virtual_display,
+                connected,
+                spki_sha256,
+                paired_at,
+            });
+        }
+
+        Ok(clients)
+    }
+
+    /// `POST /api/clients/update` — writes exact Apollo `crypto::PERM` bits and per-client
+    /// virtual display preference (preserves the client's existing display name so Apollo's
+    /// `update_device_info` never clears it, and fixes Apollo's 2nd-device `view|list` trap).
+    pub async fn update_client_permission(
+        &self,
+        uuid: &str,
+        perm: LinkPulsePermission,
+        always_vdisp: bool,
+    ) -> Result<bool, WinHostError> {
+        let trimmed_uuid = uuid.trim();
+        if trimmed_uuid.is_empty() {
+            return Err(WinHostError::ApolloApiError(
+                "客户端 uuid 不能为空".to_string(),
+            ));
+        }
+
+        // Preserve existing client name from /api/clients/list because Apollo's
+        // nvhttp::update_device_info overwrites `named_cert->name = name`.
+        let existing_name = self
+            .list_clients()
+            .await
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|c| c.uuid.eq_ignore_ascii_case(trimmed_uuid))
+                    .map(|c| c.name)
+            })
+            .unwrap_or_else(|| DEFAULT_CLIENT_NAME.to_string());
+
+        let perm_bits = perm.to_apollo_bits();
+        let resp = self
+            .client
+            .post(self.url("/api/clients/update"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({
+                "uuid": trimmed_uuid,
+                "name": existing_name,
+                "display_mode": "",
+                "enable_legacy_ordering": true,
+                "allow_client_commands": perm.server_cmd,
+                "always_use_virtual_display": always_vdisp,
+                "perm": perm_bits,
+            }))
+            .send()
+            .await
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("请求引擎 /api/clients/update 失败: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        check_bearer_http_status("/api/clients/update", status, &body)?;
+
+        if let Ok(doc) = serde_json::from_str::<Value>(&body) {
+            if let Some(ok) = extract_status_bool(&doc) {
+                return Ok(ok);
+            }
+        }
+        parse_engine_ok_status("/api/clients/update", &body).map(|()| true)
+    }
+
+    /// `POST /api/clients/unpair` — revokes client pairing (returns `false` if UUID not found).
+    pub async fn unpair_client(&self, uuid: &str) -> Result<bool, WinHostError> {
+        let trimmed_uuid = uuid.trim();
+        if trimmed_uuid.is_empty() {
+            return Err(WinHostError::ApolloApiError(
+                "客户端 uuid 不能为空".to_string(),
+            ));
+        }
+
+        let resp = self
+            .client
+            .post(self.url("/api/clients/unpair"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({ "uuid": trimmed_uuid }))
+            .send()
+            .await
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("请求引擎 /api/clients/unpair 失败: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        check_bearer_http_status("/api/clients/unpair", status, &body)?;
+
+        if let Ok(doc) = serde_json::from_str::<Value>(&body) {
+            if let Some(ok) = extract_status_bool(&doc) {
+                return Ok(ok);
+            }
+        }
+        parse_engine_ok_status("/api/clients/unpair", &body).map(|()| true)
+    }
+
+    /// `POST /api/clients/disconnect` for a specific UUID, or disconnects all active clients
+    /// and invokes `POST /api/apps/close` when `uuid` is `None`.
+    pub async fn disconnect_client(&self, uuid: Option<&str>) -> Result<(), WinHostError> {
+        if let Some(target_uuid) = uuid.map(str::trim).filter(|s| !s.is_empty()) {
+            let resp = self
+                .client
+                .post(self.url("/api/clients/disconnect"))
+                .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .json(&json!({ "uuid": target_uuid }))
+                .send()
+                .await
+                .map_err(|err| {
+                    WinHostError::ApolloApiError(format!(
+                        "请求引擎 /api/clients/disconnect 失败: {err}"
+                    ))
+                })?;
+
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            check_bearer_http_status("/api/clients/disconnect", status, &body)?;
+            return Ok(());
+        }
+
+        // Disconnect every active client session first, then terminate any running app session.
+        if let Ok(clients) = self.list_clients().await {
+            for client in clients.into_iter().filter(|c| c.connected) {
+                let _ = self
+                    .client
+                    .post(self.url("/api/clients/disconnect"))
+                    .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .json(&json!({ "uuid": client.uuid }))
+                    .send()
+                    .await;
+            }
+        }
+
+        self.close_apps().await
+    }
+
+    /// `POST /api/apps/close` — cleanly stops any running desktop/virtual-display stream session.
+    pub async fn close_apps(&self) -> Result<(), WinHostError> {
+        let resp = self
+            .client
+            .post(self.url("/api/apps/close"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|err| {
+                WinHostError::ApolloApiError(format!("请求引擎 /api/apps/close 失败: {err}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        check_bearer_http_status("/api/apps/close", status, &body)?;
+        Ok(())
+    }
+
+    /// `POST /api/quit` — requests graceful shutdown of `linkpulse-engine.exe`.
+    ///
+    /// Note: Apollo/LinkPulse engine may exit immediately upon handling `/api/quit` before
+    /// flushing the HTTP response, so a closed connection during `/api/quit` is treated as OK.
+    pub async fn quit(&self) -> Result<(), WinHostError> {
+        match self
+            .client
+            .post(self.url("/api/quit"))
+            .header(reqwest::header::AUTHORIZATION, self.bearer_value())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({}))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    let body = resp.text().await.unwrap_or_default();
+                    return check_bearer_http_status("/api/quit", status, &body);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // Connection reset / EOF right after sending /api/quit is expected when the
+                // process terminates immediately.
+                tracing::debug!(error = %err, "Engine closed connection while handling /api/quit");
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Configuration for [`EngineProcessManager`].
+#[derive(Debug, Clone)]
+pub struct EngineProcessConfig {
+    pub binary_path: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub log_dir: PathBuf,
+    /// `true` when running inside Windows Session 0 SCM service (`LinkPulseService`).
+    pub run_in_session_0_service: bool,
+    pub ready_timeout: Duration,
+}
+
+impl Default for EngineProcessConfig {
+    fn default() -> Self {
+        Self {
+            binary_path: discover_engine_binary(None),
+            data_dir: default_engine_data_dir(),
+            log_dir: default_engine_log_dir(),
+            run_in_session_0_service: false,
+            ready_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+impl EngineProcessConfig {
+    /// Builds the standard production configuration for `LinkPulseService.exe` (Session 0).
+    pub fn for_windows_service() -> Self {
+        Self {
+            binary_path: discover_engine_binary(None),
+            data_dir: default_engine_data_dir(),
+            log_dir: default_engine_log_dir(),
+            run_in_session_0_service: true,
+            ready_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Discovers the bundled de-shelled `linkpulse-engine.exe` binary path.
+pub fn discover_engine_binary(explicit: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = explicit {
+        if !path.as_os_str().is_empty() {
+            candidates.push(path.to_path_buf());
+        }
+    }
+    if let Some(env_bin) = non_empty_env(ENV_ENGINE_BIN) {
+        candidates.push(PathBuf::from(env_bin));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("core").join(DEFAULT_ENGINE_EXE_NAME));
+            candidates.push(parent.join(DEFAULT_ENGINE_EXE_NAME));
+        }
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\LinkPulse\core").join(DEFAULT_ENGINE_EXE_NAME));
+    if let Some(pf) = non_empty_env("ProgramFiles") {
+        candidates.push(
+            PathBuf::from(pf)
+                .join("LinkPulse")
+                .join("core")
+                .join(DEFAULT_ENGINE_EXE_NAME),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn default_engine_data_dir() -> PathBuf {
+    if let Some(env_dir) = non_empty_env(ENV_ENGINE_DATA_DIR) {
+        return PathBuf::from(env_dir);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pd) = non_empty_env("ProgramData") {
+            return PathBuf::from(pd).join("LinkPulse").join("engine");
+        }
+        PathBuf::from(DEFAULT_ENGINE_DATA_DIR)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::temp_dir().join("linkpulse-engine-data")
+    }
+}
+
+pub fn default_engine_log_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pd) = non_empty_env("ProgramData") {
+            return PathBuf::from(pd).join("LinkPulse").join("logs");
+        }
+        PathBuf::from(DEFAULT_ENGINE_LOG_DIR)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::temp_dir().join("linkpulse-engine-logs")
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct OwnedWinHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for OwnedWinHandle {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for OwnedWinHandle {}
+
+#[cfg(target_os = "windows")]
+impl OwnedWinHandle {
+    fn into_raw(self) -> windows::Win32::Foundation::HANDLE {
+        let h = self.0;
+        std::mem::forget(self);
+        h
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+enum ManagedProcess {
+    TokioChild(Child),
+    #[cfg(target_os = "windows")]
+    WinSession0 {
+        process_handle: OwnedWinHandle,
+        job_handle: OwnedWinHandle,
+    },
+    /// Attached external/mock loopback engine (used in automated integration tests).
+    ExternalMock,
+}
+
+impl ManagedProcess {
+    fn is_alive(&mut self) -> bool {
+        match self {
+            ManagedProcess::TokioChild(child) => matches!(child.try_wait(), Ok(None)),
+            #[cfg(target_os = "windows")]
+            ManagedProcess::WinSession0 { process_handle, .. } => {
+                use windows::Win32::Foundation::STILL_ACTIVE;
+                use windows::Win32::System::Threading::GetExitCodeProcess;
+
+                let mut code = 0u32;
+                if unsafe { GetExitCodeProcess(process_handle.0, &mut code) }.is_ok() {
+                    code == STILL_ACTIVE.0 as u32
+                } else {
+                    false
+                }
+            }
+            ManagedProcess::ExternalMock => true,
+        }
+    }
+
+    async fn wait_or_kill(&mut self, grace: Duration) {
+        let deadline = tokio::time::Instant::now() + grace;
+        match self {
+            ManagedProcess::TokioChild(child) => {
+                while tokio::time::Instant::now() < deadline {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+            #[cfg(target_os = "windows")]
+            ManagedProcess::WinSession0 {
+                process_handle,
+                job_handle,
+            } => {
+                use windows::Win32::Foundation::STILL_ACTIVE;
+                use windows::Win32::System::JobObjects::TerminateJobObject;
+                use windows::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess};
+
+                while tokio::time::Instant::now() < deadline {
+                    let mut code = 0u32;
+                    let running = unsafe { GetExitCodeProcess(process_handle.0, &mut code) }.is_ok()
+                        && code == STILL_ACTIVE.0 as u32;
+                    if !running {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                unsafe {
+                    let _ = TerminateJobObject(job_handle.0, 1);
+                    let _ = TerminateProcess(process_handle.0, 1);
+                }
+            }
+            ManagedProcess::ExternalMock => {}
+        }
+    }
+}
+
+struct RunningEngine {
+    pid: u32,
+    console_session_id: Option<u32>,
+    ready: ParsedEngineReady,
+    api: CoreLoopbackClient,
+    process: ManagedProcess,
+    log_drain_task: Option<JoinHandle<()>>,
+}
+
+struct EngineManagerState {
+    allow_remote: bool,
+    running: Option<RunningEngine>,
+}
+
+/// Manages the lifecycle and loopback API control plane of `linkpulse-engine.exe`.
+pub struct EngineProcessManager {
+    config: EngineProcessConfig,
+    state: Mutex<EngineManagerState>,
+}
+
+impl EngineProcessManager {
+    pub fn new(config: EngineProcessConfig) -> Self {
+        Self {
+            config,
+            state: Mutex::new(EngineManagerState {
+                allow_remote: false,
+                running: None,
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &EngineProcessConfig {
+        &self.config
+    }
+
+    /// Attaches an external or mock loopback Bearer engine (primarily for automated tests).
+    pub async fn attach_external_engine(
+        &self,
+        ready: ParsedEngineReady,
+        token: impl Into<String>,
+    ) -> Result<(), HostControlError> {
+        let api = CoreLoopbackClient::new(ready.base_url(), token)
+            .map_err(|err| HostControlError::Internal(err.to_string()))?;
+        let mut guard = self.state.lock().await;
+        guard.allow_remote = true;
+        guard.running = Some(RunningEngine {
+            pid: ready.pid,
+            console_session_id: None,
+            ready,
+            api,
+            process: ManagedProcess::ExternalMock,
+            log_drain_task: None,
+        });
+        Ok(())
+    }
+
+    /// Returns the live [`HostRuntimeStatus`] snapshot (`host.get_status`).
+    pub async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+        let (allow_remote, ready_opt, api_opt, binary_exists) = {
+            let mut guard = self.state.lock().await;
+            Self::reap_if_exited(&mut guard);
+            let binary_exists = self.resolved_binary_path().is_some();
+            match guard.running.as_ref() {
+                Some(running) => (
+                    guard.allow_remote,
+                    Some(running.ready.clone()),
+                    Some(running.api.clone()),
+                    binary_exists,
+                ),
+                None => (guard.allow_remote, None, None, binary_exists),
+            }
+        };
+
+        Ok(self
+            .assemble_status(allow_remote, ready_opt, api_opt, binary_exists)
+            .await)
+    }
+
+    /// Refreshes hardware/driver/engine probes (`host.probe`).
+    pub async fn probe(&self, allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+        if allow_remote {
+            let mut guard = self.state.lock().await;
+            Self::reap_if_exited(&mut guard);
+            guard.allow_remote = true;
+            if guard.running.is_none() {
+                if let Err(err) = self.start_engine_locked(&mut guard).await {
+                    tracing::warn!(error = %err, "Engine probe auto-start did not succeed");
+                }
+            }
+        }
+        self.status().await
+    }
+
+    /// Enables or disables remote hosting (`host.set_allow_remote`).
+    ///
+    /// Hard constraint (`Plan 00 §4.2`): when `allow == false`, this MUST disconnect all active
+    /// remote sessions first, request `/api/quit`, and wait for / terminate the engine process.
+    pub async fn set_allow_remote(
+        &self,
+        allow: bool,
+    ) -> Result<HostRuntimeStatus, HostControlError> {
+        {
+            let mut guard = self.state.lock().await;
+            Self::reap_if_exited(&mut guard);
+            guard.allow_remote = allow;
+            if allow {
+                if guard.running.is_none() {
+                    self.start_engine_locked(&mut guard).await?;
+                }
+            } else {
+                Self::stop_engine_locked(&mut guard).await;
+            }
+        }
+        self.status().await
+    }
+
+    /// Rebuilds the engine into `new_session_id` when Windows reports `WTS_CONSOLE_CONNECT`.
+    pub async fn handle_console_session_change(&self, new_session_id: u32) {
+        let mut guard = self.state.lock().await;
+        Self::reap_if_exited(&mut guard);
+        if !guard.allow_remote {
+            return;
+        }
+        if let Some(ref running) = guard.running {
+            if running.console_session_id == Some(new_session_id) {
+                return;
+            }
+        }
+        tracing::info!(
+            session_id = new_session_id,
+            "Active console session changed; recreating linkpulse-engine.exe in new session"
+        );
+        Self::stop_engine_locked(&mut guard).await;
+        if let Err(err) = self.start_engine_locked(&mut guard).await {
+            tracing::error!(
+                session_id = new_session_id,
+                error = %err,
+                "Failed recreating engine after console session change"
+            );
+        }
+    }
+
+    /// `host.issue_otp`
+    pub async fn issue_otp(&self, client_name: &str) -> Result<EngineOtpTicket, HostControlError> {
+        let (api, spki) = self.active_api_and_spki().await?;
+        api.issue_otp(client_name, spki).await.map_err(map_win_err)
+    }
+
+    /// `host.submit_pin`
+    pub async fn submit_pin(
+        &self,
+        pin: &str,
+        client_name: &str,
+    ) -> Result<(), HostControlError> {
+        let (api, _) = self.active_api_and_spki().await?;
+        api.submit_pin(pin, client_name).await.map_err(map_win_err)
+    }
+
+    /// `host.clients.list`
+    pub async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+        let (api, _) = self.active_api_and_spki().await?;
+        api.list_clients().await.map_err(map_win_err)
+    }
+
+    /// `host.clients.update_permission`
+    pub async fn update_client_permission(
+        &self,
+        uuid: &str,
+        perm: LinkPulsePermission,
+        always_vdisp: bool,
+    ) -> Result<(), HostControlError> {
+        let (api, _) = self.active_api_and_spki().await?;
+        let updated = api
+            .update_client_permission(uuid, perm, always_vdisp)
+            .await
+            .map_err(map_win_err)?;
+        if !updated {
+            return Err(HostControlError::ClientNotFound(uuid.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `host.clients.revoke` — disconnects active session first, then unpairs client.
+    pub async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
+        let (api, _) = self.active_api_and_spki().await?;
+        let _ = api.disconnect_client(Some(uuid)).await;
+        let removed = api.unpair_client(uuid).await.map_err(map_win_err)?;
+        if !removed {
+            return Err(HostControlError::ClientNotFound(uuid.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `host.session.disconnect`
+    pub async fn disconnect_session(&self, uuid: Option<&str>) -> Result<(), HostControlError> {
+        let (api, _) = self.active_api_and_spki().await?;
+        api.disconnect_client(uuid).await.map_err(map_win_err)
+    }
+
+    /// Cleanly shuts down the supervised engine process (disconnecting active sessions first).
+    pub async fn shutdown(&self) {
+        let mut guard = self.state.lock().await;
+        guard.allow_remote = false;
+        Self::stop_engine_locked(&mut guard).await;
+    }
+
+    async fn active_api_and_spki(
+        &self,
+    ) -> Result<(CoreLoopbackClient, Option<String>), HostControlError> {
+        let mut guard = self.state.lock().await;
+        Self::reap_if_exited(&mut guard);
+        let running = guard
+            .running
+            .as_ref()
+            .ok_or(HostControlError::EngineNotRunning)?;
+        let spki = if running.ready.spki_sha256.trim().is_empty() {
+            None
+        } else {
+            Some(running.ready.spki_sha256.clone())
+        };
+        Ok((running.api.clone(), spki))
+    }
+
+    fn resolved_binary_path(&self) -> Option<PathBuf> {
+        self.config
+            .binary_path
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(|| discover_engine_binary(None))
+    }
+
+    fn reap_if_exited(guard: &mut EngineManagerState) {
+        let dead = guard
+            .running
+            .as_mut()
+            .is_some_and(|running| !running.process.is_alive());
+        if dead {
+            if let Some(old) = guard.running.take() {
+                tracing::warn!(pid = old.pid, "Supervised linkpulse-engine.exe exited unexpectedly");
+                if let Some(task) = old.log_drain_task {
+                    task.abort();
+                }
+            }
+        }
+    }
+
+    async fn stop_engine_locked(guard: &mut EngineManagerState) {
+        let Some(mut running) = guard.running.take() else {
+            return;
+        };
+
+        tracing::info!(
+            pid = running.pid,
+            "Stopping linkpulse-engine.exe (disconnecting active sessions first)"
+        );
+
+        // 1. Hard constraint: disconnect every active session before shutting down.
+        if let Err(err) = running.api.disconnect_client(None).await {
+            tracing::debug!(error = %err, "disconnect_client(None) before quit returned error");
+        }
+
+        // 2. Request graceful quit via loopback Bearer API.
+        if let Err(err) = running.api.quit().await {
+            tracing::debug!(error = %err, "/api/quit returned error");
+        }
+
+        // 3. Wait briefly for clean exit, then force terminate & reap so zero processes leak.
+        running.process.wait_or_kill(Duration::from_secs(3)).await;
+
+        if let Some(task) = running.log_drain_task {
+            task.abort();
+        }
+    }
+
+    async fn start_engine_locked(
+        &self,
+        guard: &mut EngineManagerState,
+    ) -> Result<(), HostControlError> {
+        let binary_path = self.resolved_binary_path().ok_or_else(|| {
+            HostControlError::Unavailable(
+                "未找到去壳串流引擎 linkpulse-engine.exe，请使用瞬连 Windows 一体化安装包部署"
+                    .to_string(),
+            )
+        })?;
+
+        let _ = fs::create_dir_all(&self.config.data_dir);
+        let _ = fs::create_dir_all(&self.config.log_dir);
+
+        let token = generate_core_token();
+        let log_path = self.config.log_dir.join(ENGINE_LOG_FILENAME);
+
+        #[cfg(target_os = "windows")]
+        if self.config.run_in_session_0_service {
+            match spawn_engine_session_0(
+                &binary_path,
+                &self.config.data_dir,
+                &token,
+                log_path.clone(),
+                self.config.ready_timeout,
+            )
+            .await
+            {
+                Ok(running) => {
+                    guard.running = Some(running);
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Session 0 CreateProcessAsUserW launch failed; falling back to direct hidden process"
+                    );
+                }
+            }
+        }
+
+        let running = spawn_engine_direct(
+            &binary_path,
+            &self.config.data_dir,
+            &token,
+            log_path,
+            self.config.ready_timeout,
+        )
+        .await?;
+        guard.running = Some(running);
+        Ok(())
+    }
+
+    async fn assemble_status(
+        &self,
+        allow_remote: bool,
+        ready_opt: Option<ParsedEngineReady>,
+        api_opt: Option<CoreLoopbackClient>,
+        binary_exists: bool,
+    ) -> HostRuntimeStatus {
+        let sudovda = detect_sudovda_driver();
+        let engine_running = ready_opt.is_some();
+        let engine_installed = binary_exists || engine_running;
+
+        let api_status = match api_opt {
+            Some(api) => api.get_status().await.ok(),
+            None => None,
+        };
+
+        let vdisplay_ready =
+            sudovda.installed || api_status.as_ref().is_some_and(|s| s.vdisplay_ready);
+        let virtual_display = if vdisplay_ready {
+            linkpulse_proto::VirtualDisplayCapability::Ready
+        } else {
+            linkpulse_proto::VirtualDisplayCapability::DriverMissing
+        };
+
+        let mut codecs = Vec::new();
+        if let Some(ref st) = api_status {
+            if st.encoders.hevc {
+                codecs.push(VideoCodec::Hevc);
+            }
+            if st.encoders.av1 {
+                codecs.push(VideoCodec::Av1);
+            }
+            if st.encoders.h264 || codecs.is_empty() {
+                codecs.push(VideoCodec::H264);
+            }
+        } else {
+            codecs.push(VideoCodec::Hevc);
+            codecs.push(VideoCodec::H264);
+        }
+
+        let stream_http_port = api_status
+            .as_ref()
+            .and_then(|s| s.http_port)
+            .or_else(|| ready_opt.as_ref().map(|r| r.http_port))
+            .unwrap_or(DEFAULT_LINKPULSE_HTTP_PORT);
+        let stream_https_port = api_status
+            .as_ref()
+            .and_then(|s| s.https_port)
+            .or_else(|| ready_opt.as_ref().map(|r| r.https_port))
+            .unwrap_or(DEFAULT_LINKPULSE_HTTPS_PORT);
+        let rtsp_port = api_status
+            .as_ref()
+            .and_then(|s| s.rtsp_port)
+            .unwrap_or(DEFAULT_LINKPULSE_RTSP_PORT);
+
+        let host_spki_sha256 = api_status
+            .as_ref()
+            .and_then(|s| s.spki_sha256.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ready_opt
+                    .as_ref()
+                    .map(|r| r.spki_sha256.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+        let active_sessions = api_status.as_ref().map(|s| s.active_sessions).unwrap_or(0);
+
+        let support_level = if cfg!(target_os = "windows") || engine_running {
+            HostSupportLevel::FullHost
+        } else {
+            HostSupportLevel::ControllerOnlyFallback
+        };
+
+        let degradation = if !engine_installed {
+            Some(HostDegradationCode::EngineMissing)
+        } else if !engine_running {
+            Some(HostDegradationCode::EngineNotRunning)
+        } else if !vdisplay_ready {
+            Some(HostDegradationCode::VirtualDisplayDriverMissing)
+        } else {
+            None
+        };
+
+        let summary = match degradation {
+            None => {
+                let gpu = api_status
+                    .as_ref()
+                    .and_then(|s| s.gpu_adapter.as_deref())
+                    .unwrap_or("硬件编码器");
+                format!("瞬连被控服务已就绪 ({gpu} · SudoVDA 虚拟屏可用)")
+            }
+            Some(HostDegradationCode::EngineMissing) => {
+                "未检测到内置串流引擎，请使用瞬连 Windows 安装包修复安装".to_string()
+            }
+            Some(HostDegradationCode::EngineNotRunning) => {
+                if allow_remote {
+                    "内置串流引擎尚未启动".to_string()
+                } else {
+                    "已关闭「允许本机被远程」，串流引擎已完全停止".to_string()
+                }
+            }
+            Some(HostDegradationCode::VirtualDisplayDriverMissing) => {
+                "瞬连被控服务已就绪（SudoVDA 虚拟屏未就绪，将使用物理显示器）".to_string()
+            }
+            Some(_) => "瞬连被控服务处于降级状态".to_string(),
+        };
+
+        let capabilities = HostCapabilities {
+            contract_version: HOST_CONTRACT_VERSION,
+            support_level,
+            virtual_display,
+            audio_capture: AudioCaptureMode::WasapiLoopback,
+            codecs,
+            supports_hevc_10bit: api_status
+                .as_ref()
+                .is_some_and(|s| s.encoders.hevc_10bit),
+            supports_av1: api_status.as_ref().is_some_and(|s| s.encoders.av1),
+            supports_yuv444: api_status.as_ref().is_some_and(|s| s.encoders.yuv444),
+            supports_sas: cfg!(target_os = "windows") || engine_running,
+            supports_per_client_virtual_display: vdisplay_ready,
+            max_width: api_status.as_ref().and_then(|s| s.max_width).unwrap_or(3840),
+            max_height: api_status
+                .as_ref()
+                .and_then(|s| s.max_height)
+                .unwrap_or(2160),
+            max_fps: api_status.as_ref().and_then(|s| s.max_fps).unwrap_or(120),
+            stream_http_port,
+            stream_https_port,
+            lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+            rtsp_port,
+            gpu_adapter: api_status.and_then(|s| s.gpu_adapter),
+        };
+
+        HostRuntimeStatus {
+            contract_version: HOST_CONTRACT_VERSION,
+            support_level,
+            allow_remote,
+            engine_installed,
+            engine_running,
+            view_only_enforced: false,
+            active_sessions,
+            host_spki_sha256,
+            degradation,
+            missing_permissions: Vec::new(),
+            capabilities,
+            summary,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+async fn spawn_engine_direct(
+    binary_path: &Path,
+    data_dir: &Path,
+    token: &str,
+    log_path: PathBuf,
+    ready_timeout: Duration,
+) -> Result<RunningEngine, HostControlError> {
+    let mut cmd = tokio::process::Command::new(binary_path);
+    if let Some(parent) = binary_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            cmd.current_dir(parent);
+        }
+    }
+    cmd.env(ENV_CORE_TOKEN, token)
+        .env(ENV_ENGINE_DATA_DIR, data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        HostControlError::Internal(format!(
+            "启动串流引擎失败 ({}): {err}",
+            binary_path.display()
+        ))
+    })?;
+    let spawned_pid = child.id().unwrap_or(0);
+
+    let stdout = child.stdout.take().ok_or_else(|| {
+        HostControlError::Internal("无法捕获串流引擎 stdout 管道".to_string())
+    })?;
+    let stderr = child.stderr.take();
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ParsedEngineReady>();
+    let log_path_err = log_path.clone();
+
+    if let Some(stderr_pipe) = stderr {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr_pipe).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                append_rotating_log(&log_path_err, "[stderr]", &line);
+            }
+        });
+    }
+
+    let drain_task = tokio::spawn(async move {
+        let mut ready_tx = Some(ready_tx);
+        let mut reader = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            append_rotating_log(&log_path, "[stdout]", &line);
+            if let Some(parsed) = parse_engine_ready_line(&line) {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(parsed);
+                }
+            }
+        }
+    });
+
+    let ready = match tokio::time::timeout(ready_timeout, ready_rx).await {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(_)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            drain_task.abort();
+            return Err(HostControlError::Unavailable(
+                "串流引擎在输出 LINKPULSE_CORE_READY 之前意外退出".to_string(),
+            ));
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            drain_task.abort();
+            return Err(HostControlError::Unavailable(format!(
+                "等待串流引擎 LINKPULSE_CORE_READY 超时 ({}s)",
+                ready_timeout.as_secs()
+            )));
+        }
+    };
+
+    let api = CoreLoopbackClient::new(ready.base_url(), token)
+        .map_err(|err| HostControlError::Internal(err.to_string()))?;
+
+    Ok(RunningEngine {
+        pid: if ready.pid != 0 {
+            ready.pid
+        } else {
+            spawned_pid
+        },
+        console_session_id: None,
+        ready,
+        api,
+        process: ManagedProcess::TokioChild(child),
+        log_drain_task: Some(drain_task),
+    })
+}
+
+#[cfg(target_os = "windows")]
+async fn spawn_engine_session_0(
+    binary_path: &Path,
+    data_dir: &Path,
+    token: &str,
+    log_path: PathBuf,
+    ready_timeout: Duration,
+) -> Result<RunningEngine, WinHostError> {
+    let (session_id, pid, process_handle, job_handle, stdout_file) =
+        spawn_engine_session_0_handles(binary_path, data_dir, token)?;
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ParsedEngineReady>();
+    let drain_task = tokio::task::spawn_blocking(move || {
+        use std::io::BufRead as _;
+
+        let mut ready_tx = Some(ready_tx);
+        let reader = std::io::BufReader::new(stdout_file);
+        for line_res in reader.lines() {
+            match line_res {
+                Ok(line) => {
+                    append_rotating_log(&log_path, "[engine]", &line);
+                    if let Some(parsed) = parse_engine_ready_line(&line) {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(parsed);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut process = ManagedProcess::WinSession0 {
+        process_handle,
+        job_handle,
+    };
+
+    let ready = match tokio::time::timeout(ready_timeout, ready_rx).await {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(_)) => {
+            process.wait_or_kill(Duration::from_millis(500)).await;
+            drain_task.abort();
+            return Err(WinHostError::ServiceError(
+                "Session 0 串流引擎在输出 LINKPULSE_CORE_READY 前退出".to_string(),
+            ));
+        }
+        Err(_) => {
+            process.wait_or_kill(Duration::from_millis(500)).await;
+            drain_task.abort();
+            return Err(WinHostError::ServiceError(format!(
+                "等待 Session 0 串流引擎 LINKPULSE_CORE_READY 超时 ({}s)",
+                ready_timeout.as_secs()
+            )));
+        }
+    };
+
+    let api = CoreLoopbackClient::new(ready.base_url(), token)?;
+    Ok(RunningEngine {
+        pid: if ready.pid != 0 { ready.pid } else { pid },
+        console_session_id: Some(session_id),
+        ready,
+        api,
+        process,
+        log_drain_task: Some(drain_task),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_engine_session_0_handles(
+    binary_path: &Path,
+    data_dir: &Path,
+    token: &str,
+) -> Result<(u32, u32, OwnedWinHandle, OwnedWinHandle, std::fs::File), WinHostError> {
+    use std::ffi::c_void;
+    use std::os::windows::io::FromRawHandle;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, TRUE,
+    };
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
+        SECURITY_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, ResumeThread, TerminateProcess,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == 0xFFFF_FFFF {
+        return Err(WinHostError::ServiceError(
+            "当前无活跃控制台会话 (WTSGetActiveConsoleSessionId = 0xFFFFFFFF)".to_string(),
+        ));
+    }
+
+    let mut self_token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            &mut self_token,
+        )
+    }
+    .map_err(|err| WinHostError::ServiceError(format!("OpenProcessToken failed: {err}")))?;
+    let self_token_guard = OwnedWinHandle(self_token);
+
+    let mut primary_token = HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            self_token_guard.0,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_token,
+        )
+    }
+    .map_err(|err| WinHostError::ServiceError(format!("DuplicateTokenEx failed: {err}")))?;
+    let primary_token_guard = OwnedWinHandle(primary_token);
+
+    unsafe {
+        SetTokenInformation(
+            primary_token_guard.0,
+            TokenSessionId,
+            &session_id as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .map_err(|err| {
+        WinHostError::ServiceError(format!(
+            "SetTokenInformation(TokenSessionId={session_id}) failed: {err}"
+        ))
+    })?;
+
+    let pipe_sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: TRUE,
+    };
+    let mut stdout_read = HANDLE::default();
+    let mut stdout_write = HANDLE::default();
+    unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, Some(&pipe_sa), 0) }
+        .map_err(|err| WinHostError::ServiceError(format!("CreatePipe failed: {err}")))?;
+    let stdout_read_guard = OwnedWinHandle(stdout_read);
+    let stdout_write_guard = OwnedWinHandle(stdout_write);
+
+    unsafe {
+        SetHandleInformation(
+            stdout_read_guard.0,
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAGS(0),
+        )
+    }
+    .map_err(|err| WinHostError::ServiceError(format!("SetHandleInformation failed: {err}")))?;
+
+    let job_raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+        .map_err(|err| WinHostError::ServiceError(format!("CreateJobObjectW failed: {err}")))?;
+    let job_guard = OwnedWinHandle(job_raw);
+
+    let mut job_limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    job_limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    unsafe {
+        SetInformationJobObject(
+            job_guard.0,
+            JobObjectExtendedLimitInformation,
+            &job_limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    }
+    .map_err(|err| WinHostError::ServiceError(format!("SetInformationJobObject failed: {err}")))?;
+
+    let mut desktop_wide = encode_wide_null("winsta0\\default");
+    let app_wide = encode_wide_null(&binary_path.to_string_lossy());
+    let mut cmd_wide = encode_wide_null(&format!("\"{}\"", binary_path.display()));
+    let working_dir = binary_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let cwd_wide = encode_wide_null(&working_dir.to_string_lossy());
+
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let env_block = build_unicode_environment_block(&[
+        (ENV_CORE_TOKEN, token),
+        (ENV_ENGINE_DATA_DIR, &data_dir_str),
+    ]);
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    si.lpDesktop = PWSTR(desktop_wide.as_mut_ptr());
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = stdout_write_guard.0;
+    si.hStdError = stdout_write_guard.0;
+
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessAsUserW(
+            Some(primary_token_guard.0),
+            PCWSTR(app_wide.as_ptr()),
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+            Some(env_block.as_ptr() as *const c_void),
+            PCWSTR(cwd_wide.as_ptr()),
+            &si,
+            &mut pi,
+        )
+    }
+    .map_err(|err| WinHostError::ServiceError(format!("CreateProcessAsUserW failed: {err}")))?;
+
+    let proc_guard = OwnedWinHandle(pi.hProcess);
+    let thread_guard = OwnedWinHandle(pi.hThread);
+
+    if let Err(err) = unsafe { AssignProcessToJobObject(job_guard.0, proc_guard.0) } {
+        unsafe {
+            let _ = TerminateProcess(proc_guard.0, 1);
+        }
+        return Err(WinHostError::ServiceError(format!(
+            "AssignProcessToJobObject failed: {err}"
+        )));
+    }
+
+    unsafe {
+        ResumeThread(thread_guard.0);
+    }
+    drop(thread_guard);
+    drop(stdout_write_guard);
+
+    let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_read_guard.into_raw().0) };
+    Ok((session_id, pi.dwProcessId, proc_guard, job_guard, stdout_file))
+}
+
+/// Builds a Windows UTF-16 double-NUL-terminated environment block merging current process
+/// environment variables with `overrides` (case-insensitively deduplicated and sorted).
+pub fn build_unicode_environment_block(overrides: &[(&str, &str)]) -> Vec<u16> {
+    let mut vars: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy().to_string();
+        let val = v.to_string_lossy().to_string();
+        if !key.is_empty() && !key.contains('=') {
+            vars.insert(key.to_ascii_uppercase(), (key, val));
+        }
+    }
+    for &(k, v) in overrides {
+        if !k.is_empty() && !k.contains('=') {
+            vars.insert(k.to_ascii_uppercase(), (k.to_string(), v.to_string()));
+        }
+    }
+
+    let mut block = Vec::new();
+    for (_, (k, v)) in vars {
+        block.extend(k.encode_utf16());
+        block.push('=' as u16);
+        block.extend(v.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(target_os = "windows")]
+fn encode_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn append_rotating_log(log_path: &Path, tag: &str, line: &str) {
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() >= ENGINE_LOG_MAX_BYTES {
+            let rotated = log_path.with_extension("log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(log_path, &rotated);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let ts = Utc::now().to_rfc3339();
+        let _ = writeln!(file, "{ts} {tag} {line}");
+    }
+}
+
+fn normalize_client_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        DEFAULT_CLIENT_NAME
+    } else {
+        trimmed
+    }
+}
+
+fn check_bearer_http_status(
+    route: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<(), WinHostError> {
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(WinHostError::ApolloAuthFailed(format!(
+            "引擎回环 API {route} Bearer Token 鉴权失败 (HTTP {})",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        return Err(WinHostError::ApolloApiError(format!(
+            "引擎回环 API {route} 返回异常状态 HTTP {}: {}",
+            status.as_u16(),
+            body.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn extract_status_bool(doc: &Value) -> Option<bool> {
+    match doc {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) if s.trim().eq_ignore_ascii_case("true") => Some(true),
+        Value::String(s) if s.trim().eq_ignore_ascii_case("false") => Some(false),
+        Value::Object(map) => map.get("status").and_then(|v| match v {
+            Value::Bool(b) => Some(*b),
+            Value::String(s) if s.trim().eq_ignore_ascii_case("true") => Some(true),
+            Value::String(s) if s.trim().eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn extract_error_detail(doc: &Value, raw: &str) -> String {
+    doc.as_object()
+        .and_then(|m| {
+            m.get("error")
+                .or_else(|| m.get("message"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_else(|| raw.trim())
+        .to_string()
+}
+
+fn parse_engine_ok_status(route: &str, body: &str) -> Result<(), WinHostError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
+        return Ok(());
+    }
+    if let Ok(doc) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(ok) = extract_status_bool(&doc) {
+            if ok {
+                return Ok(());
+            }
+            let detail = extract_error_detail(&doc, trimmed);
+            return Err(WinHostError::ApolloPinRejected(format!(
+                "引擎 {route} 拒绝请求: {detail}"
+            )));
+        }
+    }
+    Err(WinHostError::ApolloApiError(format!(
+        "引擎 {route} 返回非预期响应: {trimmed}"
+    )))
+}
+
+fn map_win_err(err: WinHostError) -> HostControlError {
+    match err {
+        WinHostError::UnsupportedPlatform => HostControlError::Unsupported,
+        WinHostError::ApolloAuthFailed(msg) => HostControlError::PermissionDenied(msg),
+        WinHostError::ApolloPinRejected(msg) | WinHostError::Config(msg) => {
+            HostControlError::InvalidRequest(msg)
+        }
+        WinHostError::ApolloBinaryNotFound(msg) => HostControlError::Unavailable(msg),
+        other => HostControlError::Internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_64_char_hex_256_bit_core_tokens() {
+        let t1 = generate_core_token();
+        let t2 = generate_core_token();
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn parses_engine_ready_handshake_with_default_and_explicit_schemes() {
+        let default_line = r#"LINKPULSE_CORE_READY {"port":54321,"pid":12345,"http_port":48189,"https_port":48184,"spki_sha256":"spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        let parsed = parse_engine_ready_line(default_line).expect("parse default http scheme");
+        assert_eq!(parsed.scheme, "http");
+        assert_eq!(parsed.port, 54321);
+        assert_eq!(parsed.pid, 12345);
+        assert_eq!(parsed.http_port, 48189);
+        assert_eq!(parsed.https_port, 48184);
+        assert_eq!(parsed.base_url(), "http://127.0.0.1:54321");
+
+        let https_prefixed = r#"[2026-12-26] info: LINKPULSE_CORE_READY {"scheme":"https","port":55555,"pid":999,"http_port":48189,"https_port":48184,"spki_sha256":"spki-1234"}"#;
+        let parsed_https = parse_engine_ready_line(https_prefixed).expect("parse https scheme");
+        assert_eq!(parsed_https.scheme, "https");
+        assert_eq!(parsed_https.base_url(), "https://127.0.0.1:55555");
+
+        assert!(parse_engine_ready_line("LINKPULSE_CORE_READY {\"port\":0,\"pid\":1}").is_none());
+        assert!(parse_engine_ready_line("not ready yet").is_none());
+    }
+
+    #[test]
+    fn builds_double_nul_terminated_unicode_environment_block() {
+        let block = build_unicode_environment_block(&[
+            (ENV_CORE_TOKEN, "deadbeef"),
+            (ENV_ENGINE_DATA_DIR, r"C:\ProgramData\LinkPulse\engine"),
+        ]);
+        assert!(block.len() >= 2);
+        assert_eq!(block[block.len() - 1], 0);
+        assert_eq!(block[block.len() - 2], 0);
+        let entries: Vec<String> = block
+            .split(|&w| w == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert!(entries.iter().any(|e| e == "LINKPULSE_CORE_TOKEN=deadbeef"));
+        assert!(entries
+            .iter()
+            .any(|e| e == r"LINKPULSE_ENGINE_DATA_DIR=C:\ProgramData\LinkPulse\engine"));
+    }
+}

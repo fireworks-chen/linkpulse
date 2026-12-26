@@ -1,13 +1,21 @@
-//! Windows Host Supervisor & Daemon (`linkpulse-host-win`, GPL-3.0).
+//! Windows Host Service, IPC & Supervisor (`linkpulse-host-win`, GPL-3.0).
 //!
-//! Orchestrates Apollo (Sunshine fork + signed SudoVDA virtual display driver) on Windows,
-//! keeps the host online on LinkPulse Control Server + mDNS, and performs zero-PIN silent
-//! pairing via Apollo's local Web UI `/api/pin` endpoint and atomic `sunshine_state.json`
-//! certificate injection.
+//! Provides both:
+//! - The frozen `HOST_CONTRACT_VERSION = 1` de-shelled Windows host service stack
+//!   (`LinkPulseService.exe`, Session 0 `engine_proc`, strict-DACL Named Pipe JSON-RPC 2.0
+//!   `pipe_ipc`, Windows DPAPI `SecretVault`, idempotent `sudovda` Crypt32/SetupAPI helper, and
+//!   `WindowsHostControlClient`).
+//! - Backward-compatible `apollo` / `config` / `runtime` APIs for legacy `linkpulse-host` CLI
+//!   consumers and existing integration tests.
 
 pub mod apollo;
 pub mod config;
+pub mod dpapi;
+pub mod engine_proc;
+pub mod host_control;
+pub mod pipe_ipc;
 pub mod runtime;
+pub mod sudovda;
 
 use std::path::PathBuf;
 
@@ -32,9 +40,33 @@ pub use crate::{
         ENV_ACCOUNT, ENV_APOLLO_HTTPS_PORT, ENV_APOLLO_HTTP_PORT, ENV_APOLLO_WEB_PORT,
         ENV_DATA_DIR, ENV_DEVICE_NAME, ENV_PASSWORD, ENV_SERVER_URL, HOST_CONFIG_FILE_NAME,
     },
+    dpapi::{
+        default_windows_secret_vault, dpapi_protect, dpapi_unprotect, WindowsDpapiVault,
+    },
+    engine_proc::{
+        build_unicode_environment_block, default_engine_data_dir, default_engine_log_dir,
+        discover_engine_binary, generate_core_token, parse_engine_ready_line, CoreLoopbackClient,
+        EngineApiStatus, EngineEncoderCaps, EngineProcessConfig, EngineProcessManager,
+        ParsedEngineReady, DEFAULT_ENGINE_DATA_DIR, DEFAULT_ENGINE_EXE_NAME,
+        DEFAULT_ENGINE_LOG_DIR, ENV_CORE_TOKEN, ENV_ENGINE_BIN, ENV_ENGINE_DATA_DIR,
+    },
+    host_control::{
+        ServiceHostController, WindowsHostControlClient, WindowsHostControlConfig,
+    },
+    pipe_ipc::{
+        call_rpc_stream, dispatch_rpc_request, inject_sas_ctrl_alt_del, serve_named_pipe,
+        serve_named_pipe_with_sddl, serve_rpc_stream, JsonRpcError, JsonRpcRequest,
+        JsonRpcResponse, PipeRpcClient, HOST_CTRL_PIPE_NAME, HOST_CTRL_PIPE_SDDL,
+    },
     runtime::{
         run_doctor, ControlServerCheck, DoctorReport, HostRuntime, HostRuntimeConfig,
         LocalNetworkCheck, ResolvedHostConfig,
+    },
+    sudovda::{
+        cert_bytes_to_der, detect_sudovda_driver, discover_sudovda_driver_dir,
+        import_cert_file_to_local_machine_stores, import_cert_to_local_machine_store,
+        install_sudovda_idempotent, matches_sudovda_hardware_id, parse_multi_sz_utf16,
+        SudoVdaInstallOutcome, SudoVdaStatus, DISPLAY_CLASS_GUID, SUDOVDA_HARDWARE_ID,
     },
 };
 
