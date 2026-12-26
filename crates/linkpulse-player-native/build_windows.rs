@@ -1,3 +1,13 @@
+use std::path::Path;
+
 pub fn build() {
-    // Wave 0 placeholder: Track B3 registers Windows D3D11 shader / libavcodec / libopus build steps here.
+    let shader_path = Path::new("shaders/nv12_p010.hlsl");
+    println!("cargo:rerun-if-changed={}", shader_path.display());
+
+    if !shader_path.exists() {
+        panic!(
+            "missing required Windows D3D11 HLSL shader at {}",
+            shader_path.display()
+        );
+    }
 }

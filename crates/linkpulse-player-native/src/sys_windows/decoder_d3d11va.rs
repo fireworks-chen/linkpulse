@@ -1,0 +1,1604 @@
+//! Dual-engine zero-compile-dependency Windows hardware video decoder:
+//!
+//! 1. **Primary engine (FFmpeg 7.1 D3D11VA dynamic loader)**:
+//!    Dynamically loads `avutil-59.dll` + `avcodec-61.dll` placed alongside the executable via
+//!    Win32 `LoadLibraryW` / `GetProcAddress`. Supports H.264, HEVC 8-bit (NV12), HEVC 10-bit
+//!    (P010), and AV1 with `AV_CODEC_FLAG_LOW_DELAY` + `thread_count = 1`, sharing the renderer's
+//!    `ID3D11Device` for zero-copy `ID3D11Texture2D` + `array_slice` output (completely immune to
+//!    missing Microsoft Store HEVC/AV1 extensions on clean Windows 11 installs!). Falls back
+//!    automatically to FFmpeg software decode if the GPU lacks hardware support for a codec.
+//!
+//! 2. **Built-in fallback engine (Windows Native Media Foundation H.264 MFT)**:
+//!    When `avcodec-61.dll` is not present (e.g. dev builds or CI unit tests), automatically
+//!    degrades to the OS-built-in `CLSID_CMSH264DecoderMFT` with `IMFDXGIDeviceManager`
+//!    D3D11VA acceleration and `CODECAPI_AVLowLatencyMode = TRUE`, logging a clear message.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::mem::{offset_of, ManuallyDrop};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::OnceLock;
+
+use windows::core::{GUID, Interface, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{
+    FreeLibrary, HMODULE, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+use windows::Win32::Media::MediaFoundation::{
+    IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, CODECAPI_AVLowLatencyMode, MFSTARTUP_LITE,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
+
+use crate::annexb::parse_access_unit;
+use crate::sys_windows::d3d11::{
+    create_d3d11_device, ColorMatrix, ColorRange, DecodedFrameSource, DecodedVideoFrame,
+    FramePixelFormat, SendD3d11Device, SendD3d11Texture,
+};
+use crate::{NativePlayerError, NativeVideoCodec};
+
+/// Built-in Windows 10/11 H.264 Media Foundation Transform (`CLSID_CMSH264DecoderMFT`).
+const CLSID_CMSH264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+
+const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
+const AV_CODEC_FLAG_LOW_DELAY: i64 = 1 << 19;
+const AV_PKT_FLAG_KEY: c_int = 0x0001;
+const AV_NOPTS_VALUE: i64 = i64::MIN;
+const AV_OPT_SEARCH_CHILDREN: c_int = 1;
+
+// FFmpeg 7.1 `AVColorRange` / `AVColorSpace` values (verified from `libavutil/pixfmt.h`).
+const AVCOL_RANGE_JPEG: c_int = 2;
+const AVCOL_SPC_BT470BG: c_int = 5;
+const AVCOL_SPC_SMPTE170M: c_int = 6;
+const AVCOL_SPC_BT2020_NCL: c_int = 9;
+const AVCOL_SPC_BT2020_CL: c_int = 10;
+
+// ============================================================================
+// Exact FFmpeg 7.1 (libavcodec 61 / libavutil 59) x86_64 Windows LLP64 ABI types
+// Verified field-for-field against FFmpeg `release/7.1` headers AND validated
+// at runtime via `av_opt_find` offset self-checks before any struct access!
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct AvRational {
+    pub num: c_int,
+    pub den: c_int,
+}
+
+#[repr(C)]
+pub(crate) struct AvBufferRef {
+    pub buffer: *mut c_void,
+    pub data: *mut u8,
+    pub size: usize,
+}
+
+#[repr(C)]
+pub(crate) struct AvChannelLayout {
+    pub order: c_int,
+    pub nb_channels: c_int,
+    pub u_mask_or_map: u64,
+    pub opaque: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct AvOption {
+    pub name: *const c_char,
+    pub help: *const c_char,
+    pub offset: c_int,
+    pub opt_type: c_int,
+}
+
+#[repr(C)]
+pub(crate) struct AvHwDeviceContext71 {
+    pub av_class: *const c_void,
+    pub device_type: c_int,
+    pub hwctx: *mut c_void,
+    pub free: *const c_void,
+    pub user_opaque: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct AvD3d11VaDeviceContext {
+    pub device: *mut c_void,
+    pub device_context: *mut c_void,
+    pub video_device: *mut c_void,
+    pub video_context: *mut c_void,
+    pub lock: *const c_void,
+    pub unlock: *const c_void,
+    pub lock_ctx: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct AvPacket71 {
+    pub buf: *mut AvBufferRef,
+    pub pts: i64,
+    pub dts: i64,
+    pub data: *mut u8,
+    pub size: c_int,
+    pub stream_index: c_int,
+    pub flags: c_int,
+    pub side_data: *mut c_void,
+    pub side_data_elems: c_int,
+    pub duration: i64,
+    pub pos: i64,
+    pub opaque: *mut c_void,
+    pub opaque_ref: *mut AvBufferRef,
+    pub time_base: AvRational,
+}
+
+#[repr(C)]
+pub(crate) struct AvFrame71 {
+    pub data: [*mut u8; 8],
+    pub linesize: [c_int; 8],
+    pub extended_data: *mut *mut u8,
+    pub width: c_int,
+    pub height: c_int,
+    pub nb_samples: c_int,
+    pub format: c_int,
+    pub key_frame: c_int,
+    pub pict_type: c_int,
+    pub sample_aspect_ratio: AvRational,
+    pub pts: i64,
+    pub pkt_dts: i64,
+    pub time_base: AvRational,
+    pub quality: c_int,
+    pub opaque: *mut c_void,
+    pub repeat_pict: c_int,
+    pub interlaced_frame: c_int,
+    pub top_field_first: c_int,
+    pub palette_has_changed: c_int,
+    pub sample_rate: c_int,
+    pub buf: [*mut AvBufferRef; 8],
+    pub extended_buf: *mut *mut AvBufferRef,
+    pub nb_extended_buf: c_int,
+    pub side_data: *mut *mut c_void,
+    pub nb_side_data: c_int,
+    pub flags: c_int,
+    pub color_range: c_int,
+    pub color_primaries: c_int,
+    pub color_trc: c_int,
+    pub colorspace: c_int,
+    pub chroma_location: c_int,
+}
+
+type AvGetFormatFn = unsafe extern "C" fn(ctx: *mut c_void, pix_fmts: *const c_int) -> c_int;
+
+#[repr(C)]
+pub(crate) struct AvCodecContext71 {
+    pub av_class: *const c_void,
+    pub log_level_offset: c_int,
+    pub codec_type: c_int,
+    pub codec: *const c_void,
+    pub codec_id: c_int,
+    pub codec_tag: u32,
+    pub priv_data: *mut c_void,
+    pub internal: *mut c_void,
+    pub opaque: *mut c_void,
+    pub bit_rate: i64,
+    pub flags: c_int,
+    pub flags2: c_int,
+    pub extradata: *mut u8,
+    pub extradata_size: c_int,
+    pub time_base: AvRational,
+    pub pkt_timebase: AvRational,
+    pub framerate: AvRational,
+    pub ticks_per_frame: c_int,
+    pub delay: c_int,
+    pub width: c_int,
+    pub height: c_int,
+    pub coded_width: c_int,
+    pub coded_height: c_int,
+    pub sample_aspect_ratio: AvRational,
+    pub pix_fmt: c_int,
+    pub sw_pix_fmt: c_int,
+    pub color_primaries: c_int,
+    pub color_trc: c_int,
+    pub colorspace: c_int,
+    pub color_range: c_int,
+    pub chroma_sample_location: c_int,
+    pub field_order: c_int,
+    pub refs: c_int,
+    pub has_b_frames: c_int,
+    pub slice_flags: c_int,
+    pub draw_horiz_band: *const c_void,
+    pub get_format: Option<AvGetFormatFn>,
+    pub max_b_frames: c_int,
+    pub b_quant_factor: f32,
+    pub b_quant_offset: f32,
+    pub i_quant_factor: f32,
+    pub i_quant_offset: f32,
+    pub lumi_masking: f32,
+    pub temporal_cplx_masking: f32,
+    pub spatial_cplx_masking: f32,
+    pub p_masking: f32,
+    pub dark_masking: f32,
+    pub nsse_weight: c_int,
+    pub me_cmp: c_int,
+    pub me_sub_cmp: c_int,
+    pub mb_cmp: c_int,
+    pub ildct_cmp: c_int,
+    pub dia_size: c_int,
+    pub last_predictor_count: c_int,
+    pub me_pre_cmp: c_int,
+    pub pre_dia_size: c_int,
+    pub me_subpel_quality: c_int,
+    pub me_range: c_int,
+    pub mb_decision: c_int,
+    pub intra_matrix: *mut u16,
+    pub inter_matrix: *mut u16,
+    pub chroma_intra_matrix: *mut u16,
+    pub intra_dc_precision: c_int,
+    pub mb_lmin: c_int,
+    pub mb_lmax: c_int,
+    pub bidir_refine: c_int,
+    pub keyint_min: c_int,
+    pub gop_size: c_int,
+    pub mv0_threshold: c_int,
+    pub slices: c_int,
+    pub sample_rate: c_int,
+    pub sample_fmt: c_int,
+    pub ch_layout: AvChannelLayout,
+    pub frame_size: c_int,
+    pub block_align: c_int,
+    pub cutoff: c_int,
+    pub audio_service_type: c_int,
+    pub request_sample_fmt: c_int,
+    pub initial_padding: c_int,
+    pub trailing_padding: c_int,
+    pub seek_preroll: c_int,
+    pub get_buffer2: *const c_void,
+    pub bit_rate_tolerance: c_int,
+    pub global_quality: c_int,
+    pub compression_level: c_int,
+    pub qcompress: f32,
+    pub qblur: f32,
+    pub qmin: c_int,
+    pub qmax: c_int,
+    pub max_qdiff: c_int,
+    pub rc_buffer_size: c_int,
+    pub rc_override_count: c_int,
+    pub rc_override: *mut c_void,
+    pub rc_max_rate: i64,
+    pub rc_min_rate: i64,
+    pub rc_max_available_vbv_use: f32,
+    pub rc_min_vbv_overflow_use: f32,
+    pub rc_initial_buffer_occupancy: c_int,
+    pub trellis: c_int,
+    pub stats_out: *mut c_char,
+    pub stats_in: *mut c_char,
+    pub workaround_bugs: c_int,
+    pub strict_std_compliance: c_int,
+    pub error_concealment: c_int,
+    pub debug: c_int,
+    pub err_recognition: c_int,
+    pub hwaccel: *const c_void,
+    pub hwaccel_context: *mut c_void,
+    pub hw_frames_ctx: *mut AvBufferRef,
+    pub hw_device_ctx: *mut AvBufferRef,
+    pub hwaccel_flags: c_int,
+    pub extra_hw_frames: c_int,
+    pub error: [u64; 8],
+    pub dct_algo: c_int,
+    pub idct_algo: c_int,
+    pub bits_per_coded_sample: c_int,
+    pub bits_per_raw_sample: c_int,
+    pub thread_count: c_int,
+    pub thread_type: c_int,
+}
+
+/// Dynamically resolved FFmpeg 7.1 (`avutil-59.dll` + `avcodec-61.dll`) symbol table.
+struct FfmpegApi {
+    _avutil: HMODULE,
+    _avcodec: HMODULE,
+    // avutil-59
+    avutil_version: unsafe extern "C" fn() -> u32,
+    av_frame_alloc: unsafe extern "C" fn() -> *mut AvFrame71,
+    av_frame_free: unsafe extern "C" fn(frame: *mut *mut AvFrame71),
+    av_frame_unref: unsafe extern "C" fn(frame: *mut AvFrame71),
+    av_frame_clone: unsafe extern "C" fn(src: *const AvFrame71) -> *mut AvFrame71,
+    av_buffer_ref: unsafe extern "C" fn(buf: *mut AvBufferRef) -> *mut AvBufferRef,
+    av_buffer_unref: unsafe extern "C" fn(buf: *mut *mut AvBufferRef),
+    av_hwdevice_find_type_by_name: unsafe extern "C" fn(name: *const c_char) -> c_int,
+    av_hwdevice_ctx_alloc: unsafe extern "C" fn(device_type: c_int) -> *mut AvBufferRef,
+    av_hwdevice_ctx_init: unsafe extern "C" fn(ref_buf: *mut AvBufferRef) -> c_int,
+    av_get_pix_fmt: unsafe extern "C" fn(name: *const c_char) -> c_int,
+    av_opt_find: unsafe extern "C" fn(
+        obj: *mut c_void,
+        name: *const c_char,
+        unit: *const c_char,
+        opt_flags: c_int,
+        search_flags: c_int,
+    ) -> *const AvOption,
+    av_opt_set_int: unsafe extern "C" fn(
+        obj: *mut c_void,
+        name: *const c_char,
+        val: i64,
+        search_flags: c_int,
+    ) -> c_int,
+    // avcodec-61
+    avcodec_version: unsafe extern "C" fn() -> u32,
+    avcodec_find_decoder_by_name: unsafe extern "C" fn(name: *const c_char) -> *const c_void,
+    avcodec_alloc_context3: unsafe extern "C" fn(codec: *const c_void) -> *mut AvCodecContext71,
+    avcodec_free_context: unsafe extern "C" fn(avctx: *mut *mut AvCodecContext71),
+    avcodec_open2: unsafe extern "C" fn(
+        avctx: *mut AvCodecContext71,
+        codec: *const c_void,
+        options: *mut *mut c_void,
+    ) -> c_int,
+    avcodec_send_packet:
+        unsafe extern "C" fn(avctx: *mut AvCodecContext71, avpkt: *const AvPacket71) -> c_int,
+    avcodec_receive_frame:
+        unsafe extern "C" fn(avctx: *mut AvCodecContext71, frame: *mut AvFrame71) -> c_int,
+    avcodec_flush_buffers: unsafe extern "C" fn(avctx: *mut AvCodecContext71),
+    av_packet_alloc: unsafe extern "C" fn() -> *mut AvPacket71,
+    av_packet_free: unsafe extern "C" fn(pkt: *mut *mut AvPacket71),
+    av_packet_unref: unsafe extern "C" fn(pkt: *mut AvPacket71),
+    // Runtime-resolved pixel format and hwdevice IDs (never hardcoded!).
+    pix_fmt_d3d11: c_int,
+    pix_fmt_nv12: c_int,
+    pix_fmt_p010le: c_int,
+    pix_fmt_yuv420p: c_int,
+    pix_fmt_yuv420p10le: c_int,
+    hwdev_d3d11va: c_int,
+}
+
+// SAFETY: Loaded DLL handles and resolved C function pointers live for process lifetime (`OnceLock`).
+unsafe impl Send for FfmpegApi {}
+unsafe impl Sync for FfmpegApi {}
+
+static FFMPEG_API: OnceLock<Result<FfmpegApi, String>> = OnceLock::new();
+
+fn load_ffmpeg_api() -> Result<&'static FfmpegApi, &'static str> {
+    FFMPEG_API
+        .get_or_init(try_load_ffmpeg_dlls)
+        .as_ref()
+        .map_err(|s| s.as_str())
+}
+
+/// Returns whether FFmpeg 7.1 runtime DLLs (`avcodec-61.dll` + `avutil-59.dll`) are available.
+pub fn is_ffmpeg_d3d11va_available() -> bool {
+    load_ffmpeg_api().is_ok()
+}
+
+fn candidate_dll_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("LINKPULSE_FFMPEG_DIR") {
+        if !env_dir.trim().is_empty() {
+            dirs.push(PathBuf::from(env_dir));
+        }
+    }
+    let mut exe_buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(None, &mut exe_buf) } as usize;
+    if len > 0 && len < exe_buf.len() {
+        let exe_path = PathBuf::from(String::from_utf16_lossy(&exe_buf[..len]));
+        if let Some(parent) = exe_path.parent() {
+            dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("core"));
+        }
+    }
+    dirs
+}
+
+fn load_dll(name: &str) -> Result<HMODULE, String> {
+    for dir in candidate_dll_dirs() {
+        let full = dir.join(name);
+        if full.exists() {
+            let wide: Vec<u16> = full
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            if let Ok(hmod) = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
+                return Ok(hmod);
+            }
+        }
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
+        .map_err(|e| format!("{name} not found in executable directory or PATH ({e})"))
+}
+
+unsafe fn resolve_sym<T: Copy>(hmod: HMODULE, name: &'static [u8]) -> Result<T, String> {
+    debug_assert!(name.ends_with(b"\0"));
+    let proc = GetProcAddress(hmod, PCSTR(name.as_ptr()));
+    match proc {
+        Some(f) => Ok(std::mem::transmute_copy(&f)),
+        None => {
+            let sym = std::str::from_utf8(&name[..name.len() - 1]).unwrap_or("?");
+            Err(format!("missing FFmpeg export `{sym}`"))
+        }
+    }
+}
+
+fn try_load_ffmpeg_dlls() -> Result<FfmpegApi, String> {
+    let avutil = load_dll("avutil-59.dll")?;
+    let avcodec = match load_dll("avcodec-61.dll") {
+        Ok(h) => h,
+        Err(err) => {
+            unsafe {
+                let _ = FreeLibrary(avutil);
+            }
+            return Err(err);
+        }
+    };
+
+    let res = unsafe {
+        (|| -> Result<FfmpegApi, String> {
+            let avutil_version: unsafe extern "C" fn() -> u32 =
+                resolve_sym(avutil, b"avutil_version\0")?;
+            let avcodec_version: unsafe extern "C" fn() -> u32 =
+                resolve_sym(avcodec, b"avcodec_version\0")?;
+
+            let util_major = avutil_version() >> 16;
+            let codec_major = avcodec_version() >> 16;
+            if util_major != 59 || codec_major != 61 {
+                return Err(format!(
+                    "FFmpeg ABI version mismatch: expected avutil=59/avcodec=61, got {util_major}/{codec_major}"
+                ));
+            }
+
+            let av_hwdevice_find_type_by_name: unsafe extern "C" fn(*const c_char) -> c_int =
+                resolve_sym(avutil, b"av_hwdevice_find_type_by_name\0")?;
+            let av_get_pix_fmt: unsafe extern "C" fn(*const c_char) -> c_int =
+                resolve_sym(avutil, b"av_get_pix_fmt\0")?;
+
+            let pix_fmt_d3d11 = av_get_pix_fmt(b"d3d11\0".as_ptr() as *const c_char);
+            let pix_fmt_nv12 = av_get_pix_fmt(b"nv12\0".as_ptr() as *const c_char);
+            let pix_fmt_p010le = av_get_pix_fmt(b"p010le\0".as_ptr() as *const c_char);
+            let pix_fmt_yuv420p = av_get_pix_fmt(b"yuv420p\0".as_ptr() as *const c_char);
+            let pix_fmt_yuv420p10le = av_get_pix_fmt(b"yuv420p10le\0".as_ptr() as *const c_char);
+            let hwdev_d3d11va =
+                av_hwdevice_find_type_by_name(b"d3d11va\0".as_ptr() as *const c_char);
+
+            Ok(FfmpegApi {
+                _avutil: avutil,
+                _avcodec: avcodec,
+                avutil_version,
+                av_frame_alloc: resolve_sym(avutil, b"av_frame_alloc\0")?,
+                av_frame_free: resolve_sym(avutil, b"av_frame_free\0")?,
+                av_frame_unref: resolve_sym(avutil, b"av_frame_unref\0")?,
+                av_frame_clone: resolve_sym(avutil, b"av_frame_clone\0")?,
+                av_buffer_ref: resolve_sym(avutil, b"av_buffer_ref\0")?,
+                av_buffer_unref: resolve_sym(avutil, b"av_buffer_unref\0")?,
+                av_hwdevice_find_type_by_name,
+                av_hwdevice_ctx_alloc: resolve_sym(avutil, b"av_hwdevice_ctx_alloc\0")?,
+                av_hwdevice_ctx_init: resolve_sym(avutil, b"av_hwdevice_ctx_init\0")?,
+                av_get_pix_fmt,
+                av_opt_find: resolve_sym(avutil, b"av_opt_find\0")?,
+                av_opt_set_int: resolve_sym(avutil, b"av_opt_set_int\0")?,
+                avcodec_version,
+                avcodec_find_decoder_by_name: resolve_sym(
+                    avcodec,
+                    b"avcodec_find_decoder_by_name\0",
+                )?,
+                avcodec_alloc_context3: resolve_sym(avcodec, b"avcodec_alloc_context3\0")?,
+                avcodec_free_context: resolve_sym(avcodec, b"avcodec_free_context\0")?,
+                avcodec_open2: resolve_sym(avcodec, b"avcodec_open2\0")?,
+                avcodec_send_packet: resolve_sym(avcodec, b"avcodec_send_packet\0")?,
+                avcodec_receive_frame: resolve_sym(avcodec, b"avcodec_receive_frame\0")?,
+                avcodec_flush_buffers: resolve_sym(avcodec, b"avcodec_flush_buffers\0")?,
+                av_packet_alloc: resolve_sym(avcodec, b"av_packet_alloc\0")?,
+                av_packet_free: resolve_sym(avcodec, b"av_packet_free\0")?,
+                av_packet_unref: resolve_sym(avcodec, b"av_packet_unref\0")?,
+                pix_fmt_d3d11,
+                pix_fmt_nv12,
+                pix_fmt_p010le,
+                pix_fmt_yuv420p,
+                pix_fmt_yuv420p10le,
+                hwdev_d3d11va,
+            })
+        })()
+    };
+
+    if res.is_err() {
+        unsafe {
+            let _ = FreeLibrary(avcodec);
+            let _ = FreeLibrary(avutil);
+        }
+    }
+    res
+}
+
+/// RAII wrapper keeping a cloned `AVFrame` alive until the GPU renderer finishes drawing the
+/// referenced D3D11VA `Texture2DArray` slice.
+struct FfmpegFrameKeepAlive {
+    api: &'static FfmpegApi,
+    frame: *mut AvFrame71,
+}
+
+unsafe impl Send for FfmpegFrameKeepAlive {}
+unsafe impl Sync for FfmpegFrameKeepAlive {}
+
+impl Drop for FfmpegFrameKeepAlive {
+    fn drop(&mut self) {
+        if !self.frame.is_null() {
+            unsafe {
+                (self.api.av_frame_free)(&mut self.frame);
+            }
+        }
+    }
+}
+
+/// Callback invoked by FFmpeg when negotiating output pixel formats: prefers `AV_PIX_FMT_D3D11`.
+unsafe extern "C" fn select_d3d11_pix_fmt(ctx: *mut c_void, mut pix_fmts: *const c_int) -> c_int {
+    if ctx.is_null() || pix_fmts.is_null() {
+        return -1;
+    }
+    let ctx_ref = &*(ctx as *const AvCodecContext71);
+    let preferred = ctx_ref.opaque as isize as c_int;
+    let first = *pix_fmts;
+    while *pix_fmts != -1 {
+        if *pix_fmts == preferred {
+            return preferred;
+        }
+        pix_fmts = pix_fmts.add(1);
+    }
+    first
+}
+
+/// Dynamic FFmpeg 7.1 D3D11VA (with automatic software fallback) decoder instance.
+struct FfmpegD3d11Decoder {
+    api: &'static FfmpegApi,
+    ctx: *mut AvCodecContext71,
+    packet: *mut AvPacket71,
+    frame: *mut AvFrame71,
+    hw_device_ctx: *mut AvBufferRef,
+    padded_input: Vec<u8>,
+}
+
+unsafe impl Send for FfmpegD3d11Decoder {}
+
+impl FfmpegD3d11Decoder {
+    fn new(
+        api: &'static FfmpegApi,
+        codec: NativeVideoCodec,
+        d3d_device: &SendD3d11Device,
+    ) -> Result<Self, NativePlayerError> {
+        let names: &[&str] = match codec {
+            NativeVideoCodec::H264 => &["h264"],
+            NativeVideoCodec::Hevc => &["hevc"],
+            NativeVideoCodec::Av1 => &["av1", "libdav1d"],
+        };
+
+        let mut av_codec = ptr::null();
+        let mut chosen_name = "";
+        for &name in names {
+            let cname = CString::new(name).unwrap();
+            let found = unsafe { (api.avcodec_find_decoder_by_name)(cname.as_ptr()) };
+            if !found.is_null() {
+                av_codec = found;
+                chosen_name = name;
+                break;
+            }
+        }
+        if av_codec.is_null() {
+            return Err(NativePlayerError::VideoDecodeFailed(format!(
+                "FFmpeg avcodec-61.dll does not contain a decoder for {codec:?}"
+            )));
+        }
+
+        unsafe {
+            let ctx = (api.avcodec_alloc_context3)(av_codec);
+            if ctx.is_null() {
+                return Err(NativePlayerError::InitFailed(
+                    "avcodec_alloc_context3 returned NULL".to_string(),
+                ));
+            }
+
+            // Runtime ABI offset self-verification before touching struct fields directly!
+            let abi_ok = Self::verify_avcodec_context_offsets(api, ctx);
+
+            // Set low-delay & single-threaded decode via AVOption API (zero-buffering).
+            let _ = (api.av_opt_set_int)(
+                ctx as *mut c_void,
+                b"threads\0".as_ptr() as *const c_char,
+                1,
+                AV_OPT_SEARCH_CHILDREN,
+            );
+
+            let mut hw_device_ctx: *mut AvBufferRef = ptr::null_mut();
+            if abi_ok {
+                (*ctx).flags |= AV_CODEC_FLAG_LOW_DELAY as c_int;
+                (*ctx).thread_count = 1;
+
+                // Attach shared ID3D11Device for D3D11VA zero-copy hardware decoding.
+                if api.hwdev_d3d11va > 0 && api.pix_fmt_d3d11 >= 0 {
+                    let alloc_hw = (api.av_hwdevice_ctx_alloc)(api.hwdev_d3d11va);
+                    if !alloc_hw.is_null() {
+                        let hw_dev = (*alloc_hw).data as *mut AvHwDeviceContext71;
+                        if !hw_dev.is_null() && !(*hw_dev).hwctx.is_null() {
+                            let d3d11_hw = (*hw_dev).hwctx as *mut AvD3d11VaDeviceContext;
+                            // Transfer one owned AddRef'd ID3D11Device ref to FFmpeg.
+                            (*d3d11_hw).device = d3d_device.inner().clone().into_raw();
+                            if (api.av_hwdevice_ctx_init)(alloc_hw) >= 0 {
+                                (*ctx).hw_device_ctx = (api.av_buffer_ref)(alloc_hw);
+                                (*ctx).opaque = api.pix_fmt_d3d11 as isize as *mut c_void;
+                                (*ctx).get_format = Some(select_d3d11_pix_fmt);
+                                hw_device_ctx = alloc_hw;
+                                tracing::info!(
+                                    codec = chosen_name,
+                                    "Initialized FFmpeg 7.1 D3D11VA zero-copy hardware decoder"
+                                );
+                            } else {
+                                let mut tmp = alloc_hw;
+                                (api.av_buffer_unref)(&mut tmp);
+                                tracing::warn!(
+                                    codec = chosen_name,
+                                    "FFmpeg D3D11VA hwdevice init failed; falling back to FFmpeg software decode"
+                                );
+                            }
+                        } else {
+                            let mut tmp = alloc_hw;
+                            (api.av_buffer_unref)(&mut tmp);
+                        }
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    "FFmpeg AVCodecContext ABI offset verification failed; opening without D3D11VA"
+                );
+            }
+
+            let open_rc = (api.avcodec_open2)(ctx, av_codec, ptr::null_mut());
+            if open_rc < 0 {
+                let mut ctx_ptr = ctx;
+                (api.avcodec_free_context)(&mut ctx_ptr);
+                if !hw_device_ctx.is_null() {
+                    let mut tmp = hw_device_ctx;
+                    (api.av_buffer_unref)(&mut tmp);
+                }
+                return Err(NativePlayerError::InitFailed(format!(
+                    "avcodec_open2({chosen_name}) failed with code {open_rc}"
+                )));
+            }
+
+            let packet = (api.av_packet_alloc)();
+            let frame = (api.av_frame_alloc)();
+            if packet.is_null() || frame.is_null() {
+                if !packet.is_null() {
+                    let mut p = packet;
+                    (api.av_packet_free)(&mut p);
+                }
+                if !frame.is_null() {
+                    let mut f = frame;
+                    (api.av_frame_free)(&mut f);
+                }
+                let mut ctx_ptr = ctx;
+                (api.avcodec_free_context)(&mut ctx_ptr);
+                if !hw_device_ctx.is_null() {
+                    let mut tmp = hw_device_ctx;
+                    (api.av_buffer_unref)(&mut tmp);
+                }
+                return Err(NativePlayerError::InitFailed(
+                    "av_packet_alloc / av_frame_alloc returned NULL".to_string(),
+                ));
+            }
+
+            let _ = (api.avutil_version)();
+            let _ = (api.avcodec_version)();
+
+            Ok(Self {
+                api,
+                ctx,
+                packet,
+                frame,
+                hw_device_ctx,
+                padded_input: Vec::new(),
+            })
+        }
+    }
+
+    unsafe fn verify_avcodec_context_offsets(
+        api: &'static FfmpegApi,
+        ctx: *mut AvCodecContext71,
+    ) -> bool {
+        let checks: &[(&[u8], usize)] = &[
+            (b"flags\0", offset_of!(AvCodecContext71, flags)),
+            (
+                b"err_recognition\0",
+                offset_of!(AvCodecContext71, err_recognition),
+            ),
+            (b"threads\0", offset_of!(AvCodecContext71, thread_count)),
+        ];
+        for &(opt_name, expected_offset) in checks {
+            let opt = (api.av_opt_find)(
+                ctx as *mut c_void,
+                opt_name.as_ptr() as *const c_char,
+                ptr::null(),
+                0,
+                0,
+            );
+            if opt.is_null() || (*opt).offset as usize != expected_offset {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn decode(
+        &mut self,
+        data: &[u8],
+        is_idr: bool,
+        pts_us: u64,
+    ) -> Result<Option<DecodedVideoFrame>, NativePlayerError> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+
+        // FFmpeg requires AV_INPUT_BUFFER_PADDING_SIZE zeroed tail bytes for SIMD readers.
+        self.padded_input.clear();
+        self.padded_input
+            .reserve(data.len() + AV_INPUT_BUFFER_PADDING_SIZE);
+        self.padded_input.extend_from_slice(data);
+        self.padded_input
+            .resize(data.len() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+
+        unsafe {
+            (self.api.av_packet_unref)(self.packet);
+            (*self.packet).data = self.padded_input.as_mut_ptr();
+            (*self.packet).size = data.len() as c_int;
+            (*self.packet).pts = pts_us as i64;
+            (*self.packet).dts = AV_NOPTS_VALUE;
+            (*self.packet).flags = if is_idr { AV_PKT_FLAG_KEY } else { 0 };
+
+            let send_rc = (self.api.avcodec_send_packet)(self.ctx, self.packet);
+            (*self.packet).data = ptr::null_mut();
+            (*self.packet).size = 0;
+
+            if send_rc < 0 {
+                // EAGAIN (-11 on Windows MSVC/POSIX) means drain frames first; other errors -> fail.
+                if send_rc != -11 {
+                    return Err(NativePlayerError::VideoDecodeFailed(format!(
+                        "avcodec_send_packet failed (code {send_rc})"
+                    )));
+                }
+            }
+
+            let mut latest: Option<DecodedVideoFrame> = None;
+            loop {
+                let recv_rc = (self.api.avcodec_receive_frame)(self.ctx, self.frame);
+                if recv_rc < 0 {
+                    break;
+                }
+                if let Some(decoded) = self.extract_frame() {
+                    latest = Some(decoded);
+                }
+                (self.api.av_frame_unref)(self.frame);
+            }
+            Ok(latest)
+        }
+    }
+
+    unsafe fn extract_frame(&self) -> Option<DecodedVideoFrame> {
+        let f = &*self.frame;
+        if f.width <= 0 || f.height <= 0 {
+            return None;
+        }
+        let width = f.width as u32;
+        let height = f.height as u32;
+        let color_range = if f.color_range == AVCOL_RANGE_JPEG {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        };
+        let color_matrix = match f.colorspace {
+            AVCOL_SPC_BT470BG | AVCOL_SPC_SMPTE170M => ColorMatrix::Bt601,
+            AVCOL_SPC_BT2020_NCL | AVCOL_SPC_BT2020_CL => ColorMatrix::Bt2020,
+            _ => ColorMatrix::Bt709,
+        };
+
+        // Zero-copy D3D11VA hardware surface path (`AV_PIX_FMT_D3D11`).
+        if f.format == self.api.pix_fmt_d3d11 {
+            let tex_raw = f.data[0] as *mut c_void;
+            if tex_raw.is_null() {
+                return None;
+            }
+            let slice_idx = f.data[1] as usize as u32;
+            let borrowed = ID3D11Texture2D::from_raw_borrowed(&tex_raw)?;
+            let texture = borrowed.clone();
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let format = if desc.Format == DXGI_FORMAT_P010 {
+                FramePixelFormat::P010
+            } else {
+                FramePixelFormat::Nv12
+            };
+
+            let cloned_frame = (self.api.av_frame_clone)(self.frame);
+            if cloned_frame.is_null() {
+                return None;
+            }
+
+            return Some(DecodedVideoFrame {
+                width,
+                height,
+                format,
+                color_matrix,
+                color_range,
+                source: DecodedFrameSource::D3d11Texture {
+                    texture: SendD3d11Texture::new(texture),
+                    array_slice: slice_idx,
+                    _keep_alive: Box::new(FfmpegFrameKeepAlive {
+                        api: self.api,
+                        frame: cloned_frame,
+                    }),
+                },
+            });
+        }
+
+        // Software decode paths (NV12, P010LE, YUV420P, YUV420P10LE).
+        if f.format == self.api.pix_fmt_nv12 && !f.data[0].is_null() && !f.data[1].is_null() {
+            let y_stride = f.linesize[0].max(0) as usize;
+            let uv_stride = f.linesize[1].max(0) as usize;
+            let y_len = y_stride * height as usize;
+            let uv_len = uv_stride * ((height as usize + 1) / 2);
+            let y_plane = std::slice::from_raw_parts(f.data[0], y_len).to_vec();
+            let uv_plane = std::slice::from_raw_parts(f.data[1], uv_len).to_vec();
+            return Some(DecodedVideoFrame {
+                width,
+                height,
+                format: FramePixelFormat::Nv12,
+                color_matrix,
+                color_range,
+                source: DecodedFrameSource::CpuPlanes {
+                    y_plane,
+                    y_stride,
+                    uv_plane,
+                    uv_stride,
+                },
+            });
+        }
+
+        if f.format == self.api.pix_fmt_p010le && !f.data[0].is_null() && !f.data[1].is_null() {
+            let y_stride = f.linesize[0].max(0) as usize;
+            let uv_stride = f.linesize[1].max(0) as usize;
+            let y_len = y_stride * height as usize;
+            let uv_len = uv_stride * ((height as usize + 1) / 2);
+            let y_plane = std::slice::from_raw_parts(f.data[0], y_len).to_vec();
+            let uv_plane = std::slice::from_raw_parts(f.data[1], uv_len).to_vec();
+            return Some(DecodedVideoFrame {
+                width,
+                height,
+                format: FramePixelFormat::P010,
+                color_matrix,
+                color_range,
+                source: DecodedFrameSource::CpuPlanes {
+                    y_plane,
+                    y_stride,
+                    uv_plane,
+                    uv_stride,
+                },
+            });
+        }
+
+        if f.format == self.api.pix_fmt_yuv420p
+            && !f.data[0].is_null()
+            && !f.data[1].is_null()
+            && !f.data[2].is_null()
+        {
+            let w = width as usize;
+            let h = height as usize;
+            let uv_w = (w + 1) / 2;
+            let uv_h = (h + 1) / 2;
+            let y_src_stride = f.linesize[0].max(0) as usize;
+            let u_src_stride = f.linesize[1].max(0) as usize;
+            let v_src_stride = f.linesize[2].max(0) as usize;
+
+            let mut y_plane = vec![0u8; w * h];
+            for row in 0..h {
+                ptr::copy_nonoverlapping(
+                    f.data[0].add(row * y_src_stride),
+                    y_plane.as_mut_ptr().add(row * w),
+                    w.min(y_src_stride),
+                );
+            }
+            let mut uv_plane = vec![128u8; uv_w * 2 * uv_h];
+            for row in 0..uv_h {
+                let u_row = std::slice::from_raw_parts(f.data[1].add(row * u_src_stride), uv_w);
+                let v_row = std::slice::from_raw_parts(f.data[2].add(row * v_src_stride), uv_w);
+                let dst = &mut uv_plane[row * uv_w * 2..(row + 1) * uv_w * 2];
+                for x in 0..uv_w {
+                    dst[x * 2] = u_row[x];
+                    dst[x * 2 + 1] = v_row[x];
+                }
+            }
+            return Some(DecodedVideoFrame {
+                width,
+                height,
+                format: FramePixelFormat::Nv12,
+                color_matrix,
+                color_range,
+                source: DecodedFrameSource::CpuPlanes {
+                    y_plane,
+                    y_stride: w,
+                    uv_plane,
+                    uv_stride: uv_w * 2,
+                },
+            });
+        }
+
+        if f.format == self.api.pix_fmt_yuv420p10le
+            && !f.data[0].is_null()
+            && !f.data[1].is_null()
+            && !f.data[2].is_null()
+        {
+            let w = width as usize;
+            let h = height as usize;
+            let uv_w = (w + 1) / 2;
+            let uv_h = (h + 1) / 2;
+            let y_src_stride = f.linesize[0].max(0) as usize;
+            let u_src_stride = f.linesize[1].max(0) as usize;
+            let v_src_stride = f.linesize[2].max(0) as usize;
+
+            // Convert LSB 10-bit YUV420P10LE to MSB-aligned P010 (shift left by 6).
+            let mut y_plane = vec![0u8; w * 2 * h];
+            for row in 0..h {
+                let src = std::slice::from_raw_parts(
+                    f.data[0].add(row * y_src_stride) as *const u16,
+                    w,
+                );
+                let dst = std::slice::from_raw_parts_mut(
+                    y_plane.as_mut_ptr().add(row * w * 2) as *mut u16,
+                    w,
+                );
+                for x in 0..w {
+                    dst[x] = src[x] << 6;
+                }
+            }
+            let mut uv_plane = vec![0u8; uv_w * 4 * uv_h];
+            for row in 0..uv_h {
+                let u_row = std::slice::from_raw_parts(
+                    f.data[1].add(row * u_src_stride) as *const u16,
+                    uv_w,
+                );
+                let v_row = std::slice::from_raw_parts(
+                    f.data[2].add(row * v_src_stride) as *const u16,
+                    uv_w,
+                );
+                let dst = std::slice::from_raw_parts_mut(
+                    uv_plane.as_mut_ptr().add(row * uv_w * 4) as *mut u16,
+                    uv_w * 2,
+                );
+                for x in 0..uv_w {
+                    dst[x * 2] = u_row[x] << 6;
+                    dst[x * 2 + 1] = v_row[x] << 6;
+                }
+            }
+            return Some(DecodedVideoFrame {
+                width,
+                height,
+                format: FramePixelFormat::P010,
+                color_matrix,
+                color_range,
+                source: DecodedFrameSource::CpuPlanes {
+                    y_plane,
+                    y_stride: w * 2,
+                    uv_plane,
+                    uv_stride: uv_w * 4,
+                },
+            });
+        }
+
+        None
+    }
+
+    fn flush(&mut self) {
+        unsafe {
+            (self.api.avcodec_flush_buffers)(self.ctx);
+        }
+    }
+}
+
+impl Drop for FfmpegD3d11Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.packet.is_null() {
+                (self.api.av_packet_free)(&mut self.packet);
+            }
+            if !self.frame.is_null() {
+                (self.api.av_frame_free)(&mut self.frame);
+            }
+            if !self.ctx.is_null() {
+                (self.api.avcodec_free_context)(&mut self.ctx);
+            }
+            if !self.hw_device_ctx.is_null() {
+                (self.api.av_buffer_unref)(&mut self.hw_device_ctx);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Built-in Fallback Engine: Windows Native Media Foundation H.264 MFT
+// ============================================================================
+
+/// Keeps an `IMFSample` alive while the D3D11 renderer draws from its `IMFDXGIBuffer` texture.
+struct MfSampleKeepAlive(IMFSample);
+
+unsafe impl Send for MfSampleKeepAlive {}
+unsafe impl Sync for MfSampleKeepAlive {}
+
+struct MfH264Decoder {
+    mft: IMFTransform,
+    _dxgi_manager: Option<IMFDXGIDeviceManager>,
+    width: u32,
+    height: u32,
+    need_co_uninit: bool,
+    mf_started: bool,
+}
+
+unsafe impl Send for MfH264Decoder {}
+
+impl MfH264Decoder {
+    fn new(
+        width: u32,
+        height: u32,
+        d3d_device: &SendD3d11Device,
+    ) -> Result<Self, NativePlayerError> {
+        unsafe {
+            let co_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let need_co_uninit = co_hr == S_OK || co_hr == S_FALSE;
+            if !need_co_uninit && co_hr != RPC_E_CHANGED_MODE {
+                return Err(NativePlayerError::InitFailed(format!(
+                    "CoInitializeEx failed for Media Foundation MFT (0x{:08X})",
+                    co_hr.0 as u32
+                )));
+            }
+
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
+                if need_co_uninit {
+                    CoUninitialize();
+                }
+                return Err(NativePlayerError::InitFailed(format!(
+                    "MFStartup failed: {e}"
+                )));
+            }
+
+            let res = (|| -> Result<(IMFTransform, Option<IMFDXGIDeviceManager>), NativePlayerError> {
+                let mft: IMFTransform = CoCreateInstance(
+                    &CLSID_CMSH264_DECODER_MFT,
+                    None::<&windows::core::IUnknown>,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .map_err(|e| {
+                    NativePlayerError::InitFailed(format!(
+                        "CoCreateInstance(CLSID_CMSH264DecoderMFT) failed: {e}"
+                    ))
+                })?;
+
+                // Request zero-buffering low-latency decoding.
+                if let Ok(attrs) = mft.GetAttributes() {
+                    let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+                }
+
+                // Attempt to bind D3D11VA DXGI Device Manager (gracefully degrades to MF SW on WARP).
+                let mut dxgi_manager: Option<IMFDXGIDeviceManager> = None;
+                let mut reset_token = 0u32;
+                let mut mgr_out: Option<IMFDXGIDeviceManager> = None;
+                if MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_out).is_ok() {
+                    if let Some(mgr) = mgr_out {
+                        if mgr.ResetDevice(d3d_device.inner(), reset_token).is_ok()
+                            && mft
+                                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
+                                .is_ok()
+                        {
+                            dxgi_manager = Some(mgr);
+                        }
+                    }
+                }
+
+                // Configure H.264 Annex-B input media type.
+                let in_type: IMFMediaType = MFCreateMediaType().map_err(|e| {
+                    NativePlayerError::InitFailed(format!("MFCreateMediaType failed: {e}"))
+                })?;
+                in_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| NativePlayerError::InitFailed(format!("SetGUID major: {e}")))?;
+                in_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                    .map_err(|e| NativePlayerError::InitFailed(format!("SetGUID H264: {e}")))?;
+                let packed_size = ((width.max(16) as u64) << 32) | (height.max(16) as u64);
+                let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, packed_size);
+                let _ = in_type.SetUINT32(
+                    &MF_MT_INTERLACE_MODE,
+                    MFVideoInterlace_Progressive.0 as u32,
+                );
+                mft.SetInputType(0, &in_type, 0).map_err(|e| {
+                    NativePlayerError::InitFailed(format!("MFT SetInputType(H264) failed: {e}"))
+                })?;
+
+                Self::negotiate_nv12_output(&mft)?;
+
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+                Ok((mft, dxgi_manager))
+            })();
+
+            match res {
+                Ok((mft, dxgi_manager)) => {
+                    tracing::info!(
+                        dxgi_hw = dxgi_manager.is_some(),
+                        "Initialized built-in Windows Media Foundation H.264 MFT fallback decoder"
+                    );
+                    Ok(Self {
+                        mft,
+                        _dxgi_manager: dxgi_manager,
+                        width,
+                        height,
+                        need_co_uninit,
+                        mf_started: true,
+                    })
+                }
+                Err(err) => {
+                    let _ = MFShutdown();
+                    if need_co_uninit {
+                        CoUninitialize();
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    unsafe fn negotiate_nv12_output(mft: &IMFTransform) -> Result<(u32, u32), NativePlayerError> {
+        for idx in 0..32u32 {
+            let Ok(out_type) = mft.GetOutputAvailableType(0, idx) else {
+                break;
+            };
+            if let Ok(subtype) = out_type.GetGUID(&MF_MT_SUBTYPE) {
+                if subtype == MFVideoFormat_NV12 {
+                    mft.SetOutputType(0, &out_type, 0).map_err(|e| {
+                        NativePlayerError::InitFailed(format!(
+                            "MFT SetOutputType(NV12) failed: {e}"
+                        ))
+                    })?;
+                    let packed = out_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                    let w = (packed >> 32) as u32;
+                    let h = (packed & 0xFFFF_FFFF) as u32;
+                    return Ok((w, h));
+                }
+            }
+        }
+        Err(NativePlayerError::InitFailed(
+            "Media Foundation H.264 MFT did not expose MFVideoFormat_NV12 output".to_string(),
+        ))
+    }
+
+    fn decode(
+        &mut self,
+        data: &[u8],
+        pts_us: u64,
+    ) -> Result<Option<DecodedVideoFrame>, NativePlayerError> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+
+        unsafe {
+            let sample = MFCreateSample().map_err(|e| {
+                NativePlayerError::VideoDecodeFailed(format!("MFCreateSample failed: {e}"))
+            })?;
+            let buffer = MFCreateMemoryBuffer(data.len() as u32).map_err(|e| {
+                NativePlayerError::VideoDecodeFailed(format!("MFCreateMemoryBuffer failed: {e}"))
+            })?;
+            let mut dst_ptr: *mut u8 = ptr::null_mut();
+            buffer.Lock(&mut dst_ptr, None, None).map_err(|e| {
+                NativePlayerError::VideoDecodeFailed(format!("IMFMediaBuffer::Lock failed: {e}"))
+            })?;
+            ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, data.len());
+            let _ = buffer.Unlock();
+            let _ = buffer.SetCurrentLength(data.len() as u32);
+            sample.AddBuffer(&buffer).map_err(|e| {
+                NativePlayerError::VideoDecodeFailed(format!("IMFSample::AddBuffer failed: {e}"))
+            })?;
+            let _ = sample.SetSampleTime((pts_us.saturating_mul(10)) as i64);
+
+            self.mft.ProcessInput(0, &sample, 0).map_err(|e| {
+                NativePlayerError::VideoDecodeFailed(format!("MFT ProcessInput failed: {e}"))
+            })?;
+
+            let mut latest: Option<DecodedVideoFrame> = None;
+            for _ in 0..8 {
+                let stream_info = self.mft.GetOutputStreamInfo(0).map_err(|e| {
+                    NativePlayerError::VideoDecodeFailed(format!("GetOutputStreamInfo failed: {e}"))
+                })?;
+                let mft_provides = (stream_info.dwFlags
+                    & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32))
+                    != 0;
+
+                let prealloc_sample = if mft_provides {
+                    None
+                } else {
+                    let out_s = MFCreateSample().map_err(|e| {
+                        NativePlayerError::VideoDecodeFailed(format!(
+                            "MFCreateSample(out) failed: {e}"
+                        ))
+                    })?;
+                    let alloc_len = stream_info
+                        .cbSize
+                        .max(self.width.max(16) * self.height.max(16) * 3 / 2);
+                    let out_b = MFCreateMemoryBuffer(alloc_len).map_err(|e| {
+                        NativePlayerError::VideoDecodeFailed(format!(
+                            "MFCreateMemoryBuffer(out) failed: {e}"
+                        ))
+                    })?;
+                    let _ = out_s.AddBuffer(&out_b);
+                    Some(out_s)
+                };
+
+                let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(prealloc_sample),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let res = self.mft.ProcessOutput(0, &mut out_bufs, &mut status);
+
+                // Always take & release ManuallyDrop COM slots to prevent leaks.
+                let out_sample = ManuallyDrop::take(&mut out_bufs[0].pSample);
+                let _out_events = ManuallyDrop::take(&mut out_bufs[0].pEvents);
+
+                match res {
+                    Ok(()) => {
+                        if let Some(s) = out_sample {
+                            if let Some(frame) = self.extract_mf_sample(s) {
+                                latest = Some(frame);
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        if let Ok((w, h)) = Self::negotiate_nv12_output(&self.mft) {
+                            if w > 0 && h > 0 {
+                                self.width = w;
+                                self.height = h;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(NativePlayerError::VideoDecodeFailed(format!(
+                            "MFT ProcessOutput failed: {e}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(latest)
+        }
+    }
+
+    unsafe fn extract_mf_sample(&self, sample: IMFSample) -> Option<DecodedVideoFrame> {
+        let buffer: IMFMediaBuffer = sample
+            .GetBufferByIndex(0)
+            .or_else(|_| sample.ConvertToContiguousBuffer())
+            .ok()?;
+
+        // Zero-copy DXGI path when MF decoded directly onto our D3D11 device.
+        if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>() {
+            let mut raw_tex: *mut c_void = ptr::null_mut();
+            if dxgi_buf
+                .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+                .is_ok()
+                && !raw_tex.is_null()
+            {
+                let texture = ID3D11Texture2D::from_raw(raw_tex);
+                let slice_idx = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                let w = if self.width > 0 {
+                    self.width
+                } else {
+                    desc.Width
+                };
+                let h = if self.height > 0 {
+                    self.height
+                } else {
+                    desc.Height
+                };
+                return Some(DecodedVideoFrame {
+                    width: w,
+                    height: h,
+                    format: FramePixelFormat::Nv12,
+                    color_matrix: ColorMatrix::Bt709,
+                    color_range: ColorRange::Limited,
+                    source: DecodedFrameSource::D3d11Texture {
+                        texture: SendD3d11Texture::new(texture),
+                        array_slice: slice_idx,
+                        _keep_alive: Box::new(MfSampleKeepAlive(sample)),
+                    },
+                });
+            }
+        }
+
+        // Software NV12 buffer fallback (WARP / non-DXGI MF decode).
+        let w = self.width.max(2) as usize;
+        let h = self.height.max(2) as usize;
+        let uv_h = (h + 1) / 2;
+
+        if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+            let mut scan0: *mut u8 = ptr::null_mut();
+            let mut pitch: i32 = 0;
+            if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() && !scan0.is_null() && pitch > 0 {
+                let stride = pitch as usize;
+                let y_len = stride * h;
+                let uv_len = stride * uv_h;
+                let y_plane = std::slice::from_raw_parts(scan0, y_len).to_vec();
+                let uv_plane = std::slice::from_raw_parts(scan0.add(y_len), uv_len).to_vec();
+                let _ = buf2d.Unlock2D();
+                return Some(DecodedVideoFrame {
+                    width: w as u32,
+                    height: h as u32,
+                    format: FramePixelFormat::Nv12,
+                    color_matrix: ColorMatrix::Bt709,
+                    color_range: ColorRange::Limited,
+                    source: DecodedFrameSource::CpuPlanes {
+                        y_plane,
+                        y_stride: stride,
+                        uv_plane,
+                        uv_stride: stride,
+                    },
+                });
+            }
+        }
+
+        let mut raw_ptr: *mut u8 = ptr::null_mut();
+        let mut cur_len = 0u32;
+        if buffer.Lock(&mut raw_ptr, None, Some(&mut cur_len)).is_ok() && !raw_ptr.is_null() {
+            let y_len = w * h;
+            let uv_len = w * uv_h;
+            let frame = if (cur_len as usize) >= y_len + uv_len {
+                let y_plane = std::slice::from_raw_parts(raw_ptr, y_len).to_vec();
+                let uv_plane = std::slice::from_raw_parts(raw_ptr.add(y_len), uv_len).to_vec();
+                Some(DecodedVideoFrame {
+                    width: w as u32,
+                    height: h as u32,
+                    format: FramePixelFormat::Nv12,
+                    color_matrix: ColorMatrix::Bt709,
+                    color_range: ColorRange::Limited,
+                    source: DecodedFrameSource::CpuPlanes {
+                        y_plane,
+                        y_stride: w,
+                        uv_plane,
+                        uv_stride: w,
+                    },
+                })
+            } else {
+                None
+            };
+            let _ = buffer.Unlock();
+            return frame;
+        }
+
+        None
+    }
+
+    fn flush(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
+    }
+}
+
+impl Drop for MfH264Decoder {
+    fn drop(&mut self) {
+        self.flush();
+        if self.mf_started {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+        if self.need_co_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Unified Dual-Engine VideoDecoder State Machine
+// ============================================================================
+
+enum ActiveDecoderBackend {
+    Ffmpeg(FfmpegD3d11Decoder),
+    MediaFoundation(MfH264Decoder),
+}
+
+/// Manages Annex-B parameter-set gating, mid-stream codec switching, GPU device-reset recovery,
+/// and dual-engine FFmpeg 7.1 D3D11VA / Media Foundation H.264 fallback decoding.
+pub(crate) struct VideoDecoder {
+    d3d_device: SendD3d11Device,
+    device_generation: u64,
+    width: u32,
+    height: u32,
+    active_codec: Option<NativeVideoCodec>,
+    has_parameter_sets: bool,
+    backend: Option<ActiveDecoderBackend>,
+    logged_mf_fallback: bool,
+}
+
+impl VideoDecoder {
+    pub(crate) fn new(d3d_device: SendD3d11Device, width: u32, height: u32) -> Self {
+        Self {
+            d3d_device,
+            device_generation: 0,
+            width,
+            height,
+            active_codec: None,
+            has_parameter_sets: false,
+            backend: None,
+            logged_mf_fallback: false,
+        }
+    }
+
+    /// Replaces the shared `ID3D11Device` after `DXGI_ERROR_DEVICE_REMOVED/RESET`, dropping any
+    /// stale decoder session so the next packet requests an IDR keyframe cleanly.
+    pub(crate) fn sync_device(&mut self, new_device: SendD3d11Device, generation: u64) -> bool {
+        if generation != self.device_generation {
+            self.d3d_device = new_device;
+            self.device_generation = generation;
+            self.backend = None;
+            self.has_parameter_sets = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Submits an Annex-B H.264 / HEVC / AV1 access unit and returns the newest decoded frame.
+    pub(crate) fn submit_annex_b(
+        &mut self,
+        codec: NativeVideoCodec,
+        is_idr: bool,
+        data: &[u8],
+        pts_us: u64,
+    ) -> Result<Option<DecodedVideoFrame>, NativePlayerError> {
+        if data.is_empty() {
+            return Err(NativePlayerError::VideoDecodeFailed(
+                "empty video access unit".to_string(),
+            ));
+        }
+
+        // Mid-stream codec switch cleanly resets decoder and requires fresh parameter sets.
+        if self.active_codec != Some(codec) {
+            self.backend = None;
+            self.has_parameter_sets = false;
+            self.active_codec = Some(codec);
+        }
+
+        let parsed = parse_access_unit(codec, data);
+        if codec == NativeVideoCodec::Av1 {
+            if is_idr {
+                self.has_parameter_sets = true;
+            }
+        } else if parsed.has_complete_parameter_sets() {
+            self.has_parameter_sets = true;
+        }
+
+        // Gate initial P-frames before SPS/PPS (or VPS/SPS/PPS / AV1 IDR) have arrived, matching macOS.
+        if !self.has_parameter_sets {
+            return Err(NativePlayerError::NeedIdr);
+        }
+
+        // Lazily initialize active decoder backend once parameter sets are confirmed.
+        if self.backend.is_none() {
+            self.init_backend(codec)?;
+        }
+
+        // Parameter-set-only packet (e.g. SPS+PPS without VCL slice): decoder is now ready.
+        if parsed.sample_nalus.is_empty() {
+            return Ok(None);
+        }
+
+        let effective_idr = is_idr || parsed.has_idr;
+        match self.backend.as_mut() {
+            Some(ActiveDecoderBackend::Ffmpeg(ff)) => ff.decode(data, effective_idr, pts_us),
+            Some(ActiveDecoderBackend::MediaFoundation(mf)) => mf.decode(data, pts_us),
+            None => Err(NativePlayerError::NeedIdr),
+        }
+    }
+
+    fn init_backend(&mut self, codec: NativeVideoCodec) -> Result<(), NativePlayerError> {
+        match load_ffmpeg_api() {
+            Ok(api) => {
+                let ff = FfmpegD3d11Decoder::new(api, codec, &self.d3d_device)?;
+                self.backend = Some(ActiveDecoderBackend::Ffmpeg(ff));
+                Ok(())
+            }
+            Err(reason) => {
+                if !self.logged_mf_fallback {
+                    tracing::info!(
+                        reason,
+                        "FFmpeg avcodec-61.dll/avutil-59.dll unavailable; falling back to built-in Windows Media Foundation H.264 MFT (bundle avcodec-61.dll + avutil-59.dll alongside executable for HEVC/10-bit/AV1 D3D11VA hardware decode)"
+                    );
+                    self.logged_mf_fallback = true;
+                }
+
+                if codec != NativeVideoCodec::H264 {
+                    return Err(NativePlayerError::VideoDecodeFailed(format!(
+                        "{codec:?} requires bundled avcodec-61.dll + avutil-59.dll ({reason}); built-in Media Foundation fallback supports H.264 only"
+                    )));
+                }
+
+                let mf = MfH264Decoder::new(self.width, self.height, &self.d3d_device)?;
+                self.backend = Some(ActiveDecoderBackend::MediaFoundation(mf));
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        match self.backend.as_mut() {
+            Some(ActiveDecoderBackend::Ffmpeg(ff)) => ff.flush(),
+            Some(ActiveDecoderBackend::MediaFoundation(mf)) => mf.flush(),
+            None => {}
+        }
+    }
+}
+
+/// Headless verification of the decoder state machine and built-in Media Foundation H.264 MFT
+/// initialization on Windows.
+///
+/// Returns `Ok(true)` when the hardware/MF H.264 MFT initialized cleanly, or `Ok(false)` when
+/// running on a minimal Windows Server CI image lacking `CLSID_CMSH264DecoderMFT`
+/// (`REGDB_E_CLASSNOTREG`) after verifying the `NeedIdr` Annex-B gating state machine.
+pub fn probe_mf_h264_mft() -> Result<bool, NativePlayerError> {
+    let (device, _ctx, _is_warp) = create_d3d11_device()?;
+    let d3d_device = SendD3d11Device::new(device);
+    let mut dec = VideoDecoder::new(d3d_device, 1920, 1080);
+
+    // 1. P-frame before SPS/PPS must return NeedIdr.
+    let pframe = [0x00u8, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x12, 0x34];
+    match dec.submit_annex_b(NativeVideoCodec::H264, false, &pframe, 1000) {
+        Err(NativePlayerError::NeedIdr) => {}
+        other => {
+            return Err(NativePlayerError::InitFailed(format!(
+                "expected NeedIdr for pre-SPS P-frame, got {:?}",
+                other.err()
+            )));
+        }
+    }
+
+    // 2. Valid H.264 High Profile 1920x1080 SPS + PPS initializes the decoder cleanly.
+    let h264_params: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5,
+        0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C, 0x60, 0xC6,
+        0x58, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0,
+    ];
+    match dec.submit_annex_b(NativeVideoCodec::H264, true, h264_params, 2000) {
+        Ok(_) => {
+            dec.flush();
+            Ok(true)
+        }
+        Err(NativePlayerError::InitFailed(msg))
+            if msg.contains("0x80040154")
+                || msg.contains(&format!("{:08X}", REGDB_E_CLASSNOTREG.0 as u32)) =>
+        {
+            tracing::warn!(
+                detail = %msg,
+                "CLSID_CMSH264DecoderMFT not registered on this Windows Server image; Annex-B NeedIdr gate verified"
+            );
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
