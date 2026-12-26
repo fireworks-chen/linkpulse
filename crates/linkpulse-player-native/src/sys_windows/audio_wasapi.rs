@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Media::Audio::{
     eConsole, eRender, EDataFlow, ERole, IAudioClient, IAudioClient3, IAudioRenderClient,
     IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    IMMNotificationClient_Vtbl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,

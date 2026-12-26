@@ -272,28 +272,34 @@ pub(crate) fn create_d3d11_device(
                 Some(&mut context),
             )
         };
-        if let (Ok(()), Some(dev), Some(ctx)) = (res, device, context) {
-            // Enable multithread protection immediately so decoder and render threads safely share
-            // the ID3D11Device without undefined behavior.
-            let mt: ID3D10Multithread = dev
-                .cast::<ID3D10Multithread>()
-                .or_else(|_| ctx.cast::<ID3D10Multithread>())
-                .map_err(|e| {
-                    NativePlayerError::InitFailed(format!(
-                        "Failed to query ID3D10Multithread: {e}"
-                    ))
-                })?;
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
+        match (res, device, context) {
+            (Ok(()), Some(dev), Some(ctx)) => {
+                // Enable multithread protection immediately so decoder and render threads safely share
+                // the ID3D11Device without undefined behavior.
+                let mt: ID3D10Multithread = dev
+                    .cast::<ID3D10Multithread>()
+                    .or_else(|_| ctx.cast::<ID3D10Multithread>())
+                    .map_err(|e| {
+                        NativePlayerError::InitFailed(format!(
+                            "Failed to query ID3D10Multithread: {e}"
+                        ))
+                    })?;
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                if is_warp {
+                    tracing::info!("Initialized D3D11 device via WARP software adapter (BGRA + MT)");
+                } else {
+                    tracing::debug!(?flags, "Initialized hardware D3D11 device (BGRA + MT)");
+                }
+                return Ok((dev, ctx, is_warp));
             }
-            if is_warp {
-                tracing::info!("Initialized D3D11 device via WARP software adapter (BGRA + MT)");
-            } else {
-                tracing::debug!(?flags, "Initialized hardware D3D11 device (BGRA + MT)");
+            (Err(err), _, _) => {
+                last_err = format!("{err}");
             }
-            return Ok((dev, ctx, is_warp));
-        } else if let Err(err) = res {
-            last_err = format!("{err}");
+            _ => {
+                last_err = "D3D11CreateDevice returned null device or context".to_string();
+            }
         }
     }
 
