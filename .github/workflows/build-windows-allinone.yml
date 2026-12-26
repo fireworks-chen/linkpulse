@@ -102,7 +102,8 @@ jobs:
         shell: pwsh
         run: |
           pnpm --filter @linkpulse/desktop tauri build --no-bundle
-          cargo build --release -p linkpulse-host-win --bin linkpulse-service --bin linkpulse-host -p linkpulse-server
+          cargo build --release -p linkpulse-host-win --bin linkpulse-service --bin linkpulse-host
+          cargo build --release -p linkpulse-server
 
       - name: Stage all-in-one payload, de-shelled engine, FFmpeg DLLs, and App-Local CRT
         shell: pwsh
@@ -210,6 +211,7 @@ jobs:
 
           # Download de-shelled Windows engine archive from external repository release.
           $engineZipUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/linkpulse-engine-win-x64.zip"
+          $engineShaUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/linkpulse-engine-win-x64.zip.sha256"
           $engineSumsUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/SHA256SUMS.txt"
           $engineZipPath = "dist/linkpulse-engine-win-x64.zip"
           $engineSumsPath = "dist/linkpulse-engine-SHA256SUMS.txt"
@@ -224,20 +226,28 @@ jobs:
             }
             Write-Host "Downloaded linkpulse-engine-win-x64.zip ($zipSize bytes)"
 
-            # Verify SHA-256 against published SHA256SUMS.txt if present in the release.
-            try {
-              Invoke-WebRequest -Uri $engineSumsUrl -OutFile $engineSumsPath -UseBasicParsing
-              $actualHash = (Get-FileHash $engineZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-              $expectedLine = Get-Content $engineSumsPath | Where-Object { $_ -match "linkpulse-engine-win-x64\.zip" } | Select-Object -First 1
-              if ($expectedLine) {
-                $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
-                if ($expectedHash -ne $actualHash) {
-                  throw "SHA-256 mismatch for linkpulse-engine-win-x64.zip! expected=$expectedHash actual=$actualHash"
+            # Verify SHA-256 against published .sha256 or SHA256SUMS.txt.
+            $verifiedSha = $false
+            foreach ($sumUrl in @($engineShaUrl, $engineSumsUrl)) {
+              try {
+                Invoke-WebRequest -Uri $sumUrl -OutFile $engineSumsPath -UseBasicParsing
+                $actualHash = (Get-FileHash $engineZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $expectedLine = Get-Content $engineSumsPath | Where-Object { $_ -match "linkpulse-engine-win-x64\.zip" -or $_.Trim() -match "^[0-9a-fA-F]{64}$" } | Select-Object -First 1
+                if ($expectedLine) {
+                  $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
+                  if ($expectedHash -ne $actualHash) {
+                    throw "SHA-256 mismatch for linkpulse-engine-win-x64.zip! expected=$expectedHash actual=$actualHash"
+                  }
+                  Write-Host "Verified SHA-256 for linkpulse-engine-win-x64.zip ($sumUrl): $actualHash"
+                  $verifiedSha = $true
+                  break
                 }
-                Write-Host "Verified SHA-256 for linkpulse-engine-win-x64.zip: $actualHash"
+              } catch {
+                if ($_.Exception.Message -match "SHA-256 mismatch") { throw }
               }
-            } catch {
-              Write-Warning "Could not verify external SHA256SUMS.txt ($($_.Exception.Message)); continuing with downloaded archive."
+            }
+            if (-not $verifiedSha) {
+              Write-Warning "Could not verify external SHA-256 checksum file; continuing with downloaded archive."
             }
 
             Expand-Archive -Path $engineZipPath -DestinationPath "$stage/core" -Force
