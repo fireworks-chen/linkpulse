@@ -136,6 +136,73 @@ pub const CONN_STATUS_POOR: c_int = 1;
 // Input error & constants
 pub const LI_ERR_UNSUPPORTED: c_int = -5501;
 
+// Multi-touch event constants (`LiSendTouchEvent`)
+pub const LI_TOUCH_EVENT_HOVER: u8 = 0x00;
+pub const LI_TOUCH_EVENT_DOWN: u8 = 0x01;
+pub const LI_TOUCH_EVENT_UP: u8 = 0x02;
+pub const LI_TOUCH_EVENT_MOVE: u8 = 0x03;
+pub const LI_TOUCH_EVENT_CANCEL: u8 = 0x04;
+pub const LI_TOUCH_EVENT_BUTTON_ONLY: u8 = 0x05;
+pub const LI_TOUCH_EVENT_HOVER_LEAVE: u8 = 0x06;
+pub const LI_TOUCH_EVENT_CANCEL_ALL: u8 = 0x07;
+pub const LI_ROT_UNKNOWN: u16 = 0xFFFF;
+
+// Stylus / pen event constants (`LiSendPenEvent`)
+pub const LI_TOOL_TYPE_UNKNOWN: u8 = 0x00;
+pub const LI_TOOL_TYPE_PEN: u8 = 0x01;
+pub const LI_TOOL_TYPE_ERASER: u8 = 0x02;
+pub const LI_PEN_BUTTON_PRIMARY: u8 = 0x01;
+pub const LI_PEN_BUTTON_SECONDARY: u8 = 0x02;
+pub const LI_PEN_BUTTON_TERTIARY: u8 = 0x04;
+pub const LI_TILT_UNKNOWN: u8 = 0xFF;
+
+// Controller button flags (`LiSendMultiControllerEvent` / `LiSendControllerArrivalEvent`)
+pub const A_FLAG: c_int = 0x1000;
+pub const B_FLAG: c_int = 0x2000;
+pub const X_FLAG: c_int = 0x4000;
+pub const Y_FLAG: c_int = 0x8000;
+pub const UP_FLAG: c_int = 0x0001;
+pub const DOWN_FLAG: c_int = 0x0002;
+pub const LEFT_FLAG: c_int = 0x0004;
+pub const RIGHT_FLAG: c_int = 0x0008;
+pub const LB_FLAG: c_int = 0x0100;
+pub const RB_FLAG: c_int = 0x0200;
+pub const PLAY_FLAG: c_int = 0x0010;
+pub const BACK_FLAG: c_int = 0x0020;
+pub const LS_CLK_FLAG: c_int = 0x0040;
+pub const RS_CLK_FLAG: c_int = 0x0080;
+pub const SPECIAL_FLAG: c_int = 0x0400;
+
+// Extended controller button flags (Sunshine / Apollo)
+pub const PADDLE1_FLAG: c_int = 0x01_0000;
+pub const PADDLE2_FLAG: c_int = 0x02_0000;
+pub const PADDLE3_FLAG: c_int = 0x04_0000;
+pub const PADDLE4_FLAG: c_int = 0x08_0000;
+pub const TOUCHPAD_FLAG: c_int = 0x10_0000;
+pub const MISC_FLAG: c_int = 0x20_0000;
+
+// Controller type constants (`LiSendControllerArrivalEvent`)
+pub const LI_CTYPE_UNKNOWN: u8 = 0x00;
+pub const LI_CTYPE_XBOX: u8 = 0x01;
+pub const LI_CTYPE_PS: u8 = 0x02;
+pub const LI_CTYPE_NINTENDO: u8 = 0x03;
+pub const LI_CTYPE_STEAM: u8 = 0x04;
+
+// Controller capability flags (`LiSendControllerArrivalEvent`)
+pub const LI_CCAP_ANALOG_TRIGGERS: u16 = 0x01;
+pub const LI_CCAP_RUMBLE: u16 = 0x02;
+pub const LI_CCAP_TRIGGER_RUMBLE: u16 = 0x04;
+pub const LI_CCAP_TOUCHPAD: u16 = 0x08;
+pub const LI_CCAP_ACCEL: u16 = 0x10;
+pub const LI_CCAP_GYRO: u16 = 0x20;
+pub const LI_CCAP_BATTERY_STATE: u16 = 0x40;
+pub const LI_CCAP_RGB_LED: u16 = 0x80;
+pub const LI_CCAP_DUAL_TOUCHPAD: u16 = 0x100;
+
+// Host feature flags (`LiGetHostFeatureFlags`)
+pub const LI_FF_PEN_TOUCH_EVENTS: u32 = 0x01;
+pub const LI_FF_CONTROLLER_TOUCH_EVENTS: u32 = 0x02;
+
 pub const BUTTON_ACTION_PRESS: c_char = 0x07;
 pub const BUTTON_ACTION_RELEASE: c_char = 0x08;
 pub const BUTTON_LEFT: c_int = 0x01;
@@ -343,6 +410,50 @@ extern "C" {
         reference_height: c_short,
     ) -> c_int;
     pub fn LiSendMouseButtonEvent(action: c_char, button: c_int) -> c_int;
+
+    pub fn LiSendTouchEvent(
+        event_type: u8,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+        pressure_or_distance: f32,
+        contact_area_major: f32,
+        contact_area_minor: f32,
+        rotation: u16,
+    ) -> c_int;
+
+    pub fn LiSendPenEvent(
+        event_type: u8,
+        tool_type: u8,
+        pen_buttons: u8,
+        x: f32,
+        y: f32,
+        pressure_or_distance: f32,
+        contact_area_major: f32,
+        contact_area_minor: f32,
+        rotation: u16,
+        tilt: u8,
+    ) -> c_int;
+
+    pub fn LiSendControllerArrivalEvent(
+        controller_number: u8,
+        active_gamepad_mask: u16,
+        controller_type: u8,
+        supported_button_flags: u32,
+        capabilities: u16,
+    ) -> c_int;
+
+    pub fn LiSendMultiControllerEvent(
+        controller_number: u8,
+        active_gamepad_mask: u16,
+        button_flags: c_int,
+        left_trigger: c_uchar,
+        right_trigger: c_uchar,
+        left_stick_x: c_short,
+        left_stick_y: c_short,
+        right_stick_x: c_short,
+        right_stick_y: c_short,
+    ) -> c_int;
 
     pub fn LiSendKeyboardEvent(
         key_code: c_short,

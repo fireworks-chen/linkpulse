@@ -1,5 +1,5 @@
 use std::ffi::c_char;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +9,8 @@ use linkpulse_stream::apollo_http::{hex_decode, hex_encode};
 use linkpulse_stream::ffi;
 use linkpulse_stream::{
     parse_app_list_xml, parse_launch_response_xml, parse_server_info_xml, ApolloApp, ApolloClient,
-    ClientIdentity, PairingCrypto, StreamConfig, StreamError,
+    ClientIdentity, PairingCrypto, SpkiPinServerCertVerifier, StreamConfig, StreamError,
+    DEFAULT_LAN_MTU_PACKET_SIZE, DEFAULT_REMOTE_MTU_PACKET_SIZE,
 };
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNum;
@@ -19,6 +20,8 @@ use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
 use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 use openssl::x509::{X509NameBuilder, X509};
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
 fn temp_test_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -67,6 +70,36 @@ fn moonlight_common_c_ffi_symbols_link_cleanly() {
         ffi::LiSendHighResHScrollEvent;
     let _kbd: unsafe extern "C" fn(std::ffi::c_short, c_char, c_char) -> std::ffi::c_int =
         ffi::LiSendKeyboardEvent;
+    let _utf8: unsafe extern "C" fn(*const c_char, std::ffi::c_uint) -> std::ffi::c_int =
+        ffi::LiSendUtf8TextEvent;
+    let _touch: unsafe extern "C" fn(u8, u32, f32, f32, f32, f32, f32, u16) -> std::ffi::c_int =
+        ffi::LiSendTouchEvent;
+    let _pen: unsafe extern "C" fn(
+        u8,
+        u8,
+        u8,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        u16,
+        u8,
+    ) -> std::ffi::c_int = ffi::LiSendPenEvent;
+    let _ctrl_arrival: unsafe extern "C" fn(u8, u16, u8, u32, u16) -> std::ffi::c_int =
+        ffi::LiSendControllerArrivalEvent;
+    let _multi_ctrl: unsafe extern "C" fn(
+        u8,
+        u16,
+        std::ffi::c_int,
+        std::ffi::c_uchar,
+        std::ffi::c_uchar,
+        std::ffi::c_short,
+        std::ffi::c_short,
+        std::ffi::c_short,
+        std::ffi::c_short,
+    ) -> std::ffi::c_int = ffi::LiSendMultiControllerEvent;
+    let _host_ff: unsafe extern "C" fn() -> u32 = ffi::LiGetHostFeatureFlags;
     let _rtt: unsafe extern "C" fn(*mut u32, *mut u32) -> bool = ffi::LiGetEstimatedRttInfo;
     let _idr: unsafe extern "C" fn() = ffi::LiRequestIdrFrame;
 
@@ -80,6 +113,12 @@ fn moonlight_common_c_ffi_symbols_link_cleanly() {
     assert_ne!(_scroll as usize, 0);
     assert_ne!(_hscroll as usize, 0);
     assert_ne!(_kbd as usize, 0);
+    assert_ne!(_utf8 as usize, 0);
+    assert_ne!(_touch as usize, 0);
+    assert_ne!(_pen as usize, 0);
+    assert_ne!(_ctrl_arrival as usize, 0);
+    assert_ne!(_multi_ctrl as usize, 0);
+    assert_ne!(_host_ff as usize, 0);
     assert_ne!(_rtt as usize, 0);
     assert_ne!(_idr as usize, 0);
 
@@ -115,7 +154,9 @@ fn stream_config_maps_to_ffi_stream_configuration() {
     assert_eq!(ffi_cfg.height, 2160);
     assert_eq!(ffi_cfg.fps, 120);
     assert_eq!(ffi_cfg.bitrate, 90_000);
+    assert_eq!(ffi_cfg.packet_size, DEFAULT_LAN_MTU_PACKET_SIZE as std::ffi::c_int);
     assert_eq!(ffi_cfg.streaming_remotely, ffi::STREAM_CFG_LOCAL);
+    assert_eq!(ffi_cfg.client_refresh_rate_x100, 12_000);
     assert_eq!(ffi_cfg.audio_configuration, ffi::AUDIO_CONFIGURATION_STEREO);
     assert_ne!(ffi_cfg.supported_video_formats & ffi::VIDEO_FORMAT_H265, 0);
     assert_ne!(ffi_cfg.supported_video_formats & ffi::VIDEO_FORMAT_H265_MAIN10, 0);
@@ -128,6 +169,39 @@ fn stream_config_maps_to_ffi_stream_configuration() {
     let iv_bytes: Vec<u8> = ffi_cfg.remote_input_aes_iv.iter().map(|&c| c as u8).collect();
     assert_eq!(&iv_bytes[0..4], &[0x12, 0x34, 0x56, 0x78]);
     assert_eq!(&iv_bytes[4..16], &[0u8; 12]);
+
+    // Verify remote/tunnel transport switches STREAM_CFG_REMOTE + 1024 MTU + fractional FPS.
+    let mut remote_cfg =
+        StreamConfig::from_preset("10.144.0.2:48189".into(), QualityPreset::Balanced)
+            .with_remote_route(true, None);
+    remote_cfg.fractional_fps_x1000 = Some(59_940);
+    let remote_ffi = remote_cfg.to_ffi_stream_configuration(&rikey, rikey_id);
+    assert_eq!(remote_ffi.streaming_remotely, ffi::STREAM_CFG_REMOTE);
+    assert_eq!(
+        remote_ffi.packet_size,
+        DEFAULT_REMOTE_MTU_PACKET_SIZE as std::ffi::c_int
+    );
+    assert_eq!(remote_ffi.fps, 60);
+    assert_eq!(remote_ffi.client_refresh_rate_x100, 5994);
+
+    // Setting `is_remote = true` directly without overriding default LAN MTU still drops to 1024.
+    let mut direct_remote =
+        StreamConfig::from_preset("10.144.0.2:48189".into(), QualityPreset::Smooth);
+    direct_remote.is_remote = true;
+    let direct_remote_ffi = direct_remote.to_ffi_stream_configuration(&rikey, rikey_id);
+    assert_eq!(direct_remote_ffi.streaming_remotely, ffi::STREAM_CFG_REMOTE);
+    assert_eq!(
+        direct_remote_ffi.packet_size,
+        DEFAULT_REMOTE_MTU_PACKET_SIZE as std::ffi::c_int
+    );
+
+    // Custom explicit MTU is honored.
+    let mut custom_mtu =
+        StreamConfig::from_preset("192.168.1.88:48189".into(), QualityPreset::Smooth);
+    custom_mtu.mtu_packet_size = 1280;
+    let custom_mtu_ffi = custom_mtu.to_ffi_stream_configuration(&rikey, rikey_id);
+    assert_eq!(custom_mtu_ffi.streaming_remotely, ffi::STREAM_CFG_LOCAL);
+    assert_eq!(custom_mtu_ffi.packet_size, 1280);
 }
 
 #[test]
@@ -258,6 +332,64 @@ fn client_identity_rejects_mismatched_keypair_and_bad_unique_id() {
     assert!(matches!(bad_uid, Err(StreamError::Identity(_))));
 }
 
+#[test]
+fn client_identity_rsa_oaep_sha256_encrypt_decrypt_roundtrip() {
+    let recipient = ClientIdentity::generate_ephemeral().expect("recipient identity");
+    let other = ClientIdentity::generate_ephemeral().expect("other identity");
+
+    let spki_from_id = recipient.spki_sha256().expect("client spki");
+    let spki_from_pem =
+        ApolloClient::server_spki_sha256_from_pem(recipient.cert_pem()).expect("spki from pem");
+    assert_eq!(spki_from_id, spki_from_pem);
+    assert!(spki_from_id.starts_with("spki-"));
+    assert_eq!(spki_from_id.len(), 5 + 64);
+
+    let otp_envelope_json = br#"{"pin":"4829","passphrase":"one-time-lan-secret-99"}"#;
+
+    // Encrypt using X.509 certificate PEM and decrypt with matching private key.
+    let ct1 = ClientIdentity::encrypt_with_public_key_pem(recipient.cert_pem(), otp_envelope_json)
+        .expect("RSA-OAEP encrypt with cert PEM");
+    let ct2 = ClientIdentity::encrypt_with_public_key_pem(recipient.cert_pem(), otp_envelope_json)
+        .expect("RSA-OAEP second encrypt");
+    // OAEP is randomized, so two ciphertexts of the same plaintext must differ.
+    assert_ne!(ct1, ct2);
+    assert_eq!(ct1.len(), 256); // RSA-2048 modulus size
+
+    let pt1 = recipient
+        .decrypt_with_private_key(&ct1)
+        .expect("decrypt ct1");
+    assert_eq!(pt1.as_slice(), otp_envelope_json);
+
+    // Encrypt using raw SPKI `BEGIN PUBLIC KEY` PEM as well.
+    let pubkey_pem = String::from_utf8(
+        recipient
+            .cert_x509()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .public_key_to_pem()
+            .unwrap(),
+    )
+    .unwrap();
+    let ct_pub = ClientIdentity::encrypt_with_public_key_pem(&pubkey_pem, otp_envelope_json)
+        .expect("RSA-OAEP encrypt with PUBLIC KEY PEM");
+    let pt_pub = recipient
+        .decrypt_with_private_key(&ct_pub)
+        .expect("decrypt ct_pub");
+    assert_eq!(pt_pub.as_slice(), otp_envelope_json);
+
+    // Wrong private key must fail decryption.
+    assert!(other.decrypt_with_private_key(&ct1).is_err());
+
+    // Tampered ciphertext must fail OAEP integrity check.
+    let mut tampered = ct1.clone();
+    tampered[0] ^= 0x01;
+    assert!(recipient.decrypt_with_private_key(&tampered).is_err());
+
+    // Empty ciphertext must be rejected cleanly.
+    assert!(recipient.decrypt_with_private_key(&[]).is_err());
+}
+
 // ============================================================================
 // 3. XML parsing of Apollo /serverinfo, /applist, /launch, /resume
 // ============================================================================
@@ -295,6 +427,52 @@ fn parse_apollo_serverinfo_xml_fields() {
     assert_eq!(info.current_game, 881_448_767);
     assert_eq!(info.state, "SUNSHINE_SERVER_BUSY");
     assert_eq!(info.max_luma_pixels_hevc, Some(1_869_449_984));
+    assert_eq!(info.permission, None);
+    assert_eq!(info.virtual_display_capable, None);
+    assert_eq!(info.virtual_display_driver_ready, None);
+    assert_eq!(info.current_game_uuid, None);
+}
+
+#[test]
+fn parse_apollo_serverinfo_extended_fields() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200">
+  <hostname>APOLLO-WIN11</hostname>
+  <appversion>7.1.431.-1</appversion>
+  <HttpsPort>48184</HttpsPort>
+  <PairStatus>1</PairStatus>
+  <Permission>117964799</Permission>
+  <VirtualDisplayCapable>true</VirtualDisplayCapable>
+  <VirtualDisplayDriverReady>false</VirtualDisplayDriverReady>
+  <currentgame>881448767</currentgame>
+  <currentgameuuid>9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d</currentgameuuid>
+  <state>SUNSHINE_SERVER_BUSY</state>
+</root>"#;
+
+    let info = parse_server_info_xml(xml).expect("parse extended /serverinfo");
+    assert_eq!(info.https_port, 48184);
+    assert_eq!(info.permission, Some(117_964_799));
+    assert_eq!(info.virtual_display_capable, Some(true));
+    assert_eq!(info.virtual_display_driver_ready, Some(false));
+    assert_eq!(
+        info.current_game_uuid.as_deref(),
+        Some("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d")
+    );
+
+    // Numeric 1/0 booleans, hex Permission, and empty currentgameuuid.
+    let xml_num = r#"<root status_code="200">
+  <hostname>APOLLO-NUM</hostname>
+  <appversion>7.1.431.-1</appversion>
+  <Permission>0x03000000</Permission>
+  <VirtualDisplayCapable>1</VirtualDisplayCapable>
+  <VirtualDisplayDriverReady>0</VirtualDisplayDriverReady>
+  <currentgameuuid></currentgameuuid>
+</root>"#;
+    let info_num = parse_server_info_xml(xml_num).expect("parse numeric /serverinfo");
+    assert_eq!(info_num.permission, Some(0x0300_0000));
+    assert_eq!(info_num.virtual_display_capable, Some(true));
+    assert_eq!(info_num.virtual_display_driver_ready, Some(false));
+    assert_eq!(info_num.current_game_uuid, None);
 }
 
 #[test]
@@ -393,6 +571,77 @@ fn parse_launch_resume_and_error_xml() {
     assert!(url.ends_with("&corever=1"));
 }
 
+#[test]
+fn launch_and_resume_url_includes_apollo_extensions() {
+    let id = ClientIdentity::generate_ephemeral().expect("id");
+    let client = ApolloClient::new("192.168.1.88", 48189, 48184, id).expect("client");
+    let rikey = [0x11u8; 16];
+
+    let mut cfg = StreamConfig::from_preset("192.168.1.88".into(), QualityPreset::Balanced);
+    cfg.virtual_display = true;
+    cfg.scale_factor = Some(150);
+    cfg.app_uuid = Some("desktop-uuid-abc".into());
+    cfg.fractional_fps_x1000 = Some(59_940);
+
+    let launch_url =
+        client.build_launch_or_resume_url("/launch", 881_448_767, &cfg, &rikey, 4242);
+    assert!(launch_url.starts_with("https://192.168.1.88:48184/launch?"));
+    assert!(launch_url.contains("appid=881448767"));
+    assert!(launch_url.contains("appuuid=desktop-uuid-abc"));
+    assert!(launch_url.contains("mode=2560x1440x59940"));
+    assert!(launch_url.contains("virtualDisplay=1"));
+    assert!(launch_url.contains("scaleFactor=150"));
+    assert!(launch_url.ends_with("&corever=1"));
+
+    // Verify scaleFactor clamping (100..=300) and omitting virtualDisplay when false.
+    cfg.scale_factor = Some(50);
+    cfg.virtual_display = false;
+    let clamped_low = client.build_launch_or_resume_url("/resume", 881_448_767, &cfg, &rikey, 1);
+    assert!(clamped_low.starts_with("https://192.168.1.88:48184/resume?"));
+    assert!(clamped_low.contains("scaleFactor=100"));
+    assert!(!clamped_low.contains("virtualDisplay="));
+
+    cfg.scale_factor = Some(450);
+    let clamped_high = client.build_launch_or_resume_url("/launch", 881_448_767, &cfg, &rikey, 1);
+    assert!(clamped_high.contains("scaleFactor=300"));
+}
+
+#[test]
+fn pair_with_otp_hash_vector_matches_apollo_nvhttp() {
+    // Matches ClassicOldSong/Apollo src/nvhttp.cpp:
+    // util::hex(crypto::hash(one_time_pin + salt + otp_passphrase), true) (uppercase SHA-256 hex)
+    let actual = PairingCrypto::compute_otp_auth_hash(
+        "1234",
+        "00112233445566778899aabbccddeeff",
+        "linkpulse-otp-secret",
+    )
+    .expect("compute otpauth hash");
+    assert_eq!(
+        actual,
+        "31A9F37C728BBB4B3120043019A06AD0F6A6895C3034A967E5376177CD1809B6"
+    );
+    assert_eq!(actual.len(), 64);
+    assert!(actual
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')));
+
+    let diff_pin = PairingCrypto::compute_otp_auth_hash(
+        "1235",
+        "00112233445566778899aabbccddeeff",
+        "linkpulse-otp-secret",
+    )
+    .expect("compute diff pin");
+    assert_ne!(actual, diff_pin);
+
+    let diff_pass = PairingCrypto::compute_otp_auth_hash(
+        "1234",
+        "00112233445566778899aabbccddeeff",
+        "wrong-pass",
+    )
+    .expect("compute diff pass");
+    assert_ne!(actual, diff_pass);
+}
+
 // ============================================================================
 // 4. GameStream pairing crypto verification
 // ============================================================================
@@ -454,11 +703,13 @@ struct MockApolloState {
     server_cert: X509,
     server_key: PKey<openssl::pkey::Private>,
     pin_submitted: Option<String>,
+    otp_ticket: Option<(String, String)>, // (pin, passphrase)
     aes_key: Option<[u8; 16]>,
     client_cert: Option<X509>,
     server_challenge: [u8; 16],
     server_secret: [u8; 16],
     paired_client_pem: Option<String>,
+    clipboard_text: String,
     current_game: u32,
     unpair_count: usize,
     launch_count: usize,
@@ -508,12 +759,14 @@ fn parse_query_params(target: &str) -> (&str, std::collections::HashMap<String, 
 }
 
 fn handle_mock_request(
+    method: &str,
     is_https: bool,
     peer_cert_pem: Option<String>,
     target: &str,
+    req_body: &str,
     state_arc: &Arc<(Mutex<MockApolloState>, std::sync::Condvar)>,
     https_port: u16,
-) -> String {
+) -> (u16, &'static str, String) {
     let (path, q) = parse_query_params(target);
     let (lock, cvar) = &**state_arc;
 
@@ -528,31 +781,72 @@ fn handle_mock_request(
             } else {
                 0
             };
-            format!(
-                r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>MOCK-APOLLO</hostname><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><HttpsPort>{https_port}</HttpsPort><ServerCodecModeSupport>197377</ServerCodecModeSupport><PairStatus>{paired}</PairStatus><currentgame>{}</currentgame><mac>AA:BB:CC:DD:EE:01</mac></root>"#,
+            let body = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>MOCK-APOLLO</hostname><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><HttpsPort>{https_port}</HttpsPort><ServerCodecModeSupport>197377</ServerCodecModeSupport><PairStatus>{paired}</PairStatus><Permission>117964799</Permission><VirtualDisplayCapable>true</VirtualDisplayCapable><VirtualDisplayDriverReady>true</VirtualDisplayDriverReady><currentgame>{}</currentgame><mac>AA:BB:CC:DD:EE:01</mac></root>"#,
                 st.current_game
-            )
+            );
+            (200, "application/xml", body)
         }
         "/pair" if !is_https => {
             if q.get("phrase").map(|s| s.as_str()) == Some("getservercert") {
-                let salt = hex_decode(q.get("salt").unwrap()).unwrap();
+                let salt_str = q.get("salt").unwrap();
+                let salt = hex_decode(salt_str).unwrap();
                 let client_cert_bytes = hex_decode(q.get("clientcert").unwrap()).unwrap();
                 let client_cert = X509::from_pem(&client_cert_bytes).unwrap();
 
-                // Block until PIN is submitted (mirrors real Apollo `/api/pin` flow).
                 let mut st = lock.lock().unwrap();
+                if let Some(otpauth) = q.get("otpauth") {
+                    let effective_pin = if let Some((ref otp_pin, ref otp_pass)) = st.otp_ticket {
+                        let expected_hash =
+                            PairingCrypto::compute_otp_auth_hash(otp_pin, salt_str, otp_pass)
+                                .unwrap();
+                        if &expected_hash == otpauth {
+                            let pin = otp_pin.clone();
+                            st.otp_ticket = None; // one-time use
+                            pin
+                        } else {
+                            // Mirror Apollo nvhttp.cpp: wrong otpauth derives key from random pin.
+                            "9876543210abcdef".to_string()
+                        }
+                    } else {
+                        return (
+                            200,
+                            "application/xml",
+                            r#"<root status_code="503" status_message="OTP auth not available."/>"#
+                                .into(),
+                        );
+                    };
+                    st.aes_key = Some(PairingCrypto::derive_aes_key(&salt, &effective_pin).unwrap());
+                    st.client_cert = Some(client_cert);
+                    let plaincert_hex = hex_encode(st.server_cert_pem.as_bytes());
+                    return (
+                        200,
+                        "application/xml",
+                        format!(r#"<root status_code="200"><paired>1</paired><plaincert>{plaincert_hex}</plaincert></root>"#),
+                    );
+                }
+
+                // Block until PIN is submitted (mirrors real Apollo `/api/pin` flow).
                 while st.pin_submitted.is_none() {
                     let (guard, timeout) = cvar.wait_timeout(st, Duration::from_secs(5)).unwrap();
                     st = guard;
                     if timeout.timed_out() {
-                        return r#"<root status_code="200"><paired>0</paired></root>"#.into();
+                        return (
+                            200,
+                            "application/xml",
+                            r#"<root status_code="200"><paired>0</paired></root>"#.into(),
+                        );
                     }
                 }
                 let pin = st.pin_submitted.clone().unwrap();
                 st.aes_key = Some(PairingCrypto::derive_aes_key(&salt, &pin).unwrap());
                 st.client_cert = Some(client_cert);
                 let plaincert_hex = hex_encode(st.server_cert_pem.as_bytes());
-                format!(r#"<root status_code="200"><paired>1</paired><plaincert>{plaincert_hex}</plaincert></root>"#)
+                (
+                    200,
+                    "application/xml",
+                    format!(r#"<root status_code="200"><paired>1</paired><plaincert>{plaincert_hex}</plaincert></root>"#),
+                )
             } else if let Some(ch_hex) = q.get("clientchallenge") {
                 let st = lock.lock().unwrap();
                 let aes_key = st.aes_key.unwrap();
@@ -570,7 +864,11 @@ fn handle_mock_request(
                 resp_plain.extend_from_slice(&st.server_challenge);
                 let resp_enc = PairingCrypto::aes_128_ecb_encrypt(&aes_key, &resp_plain).unwrap();
                 let resp_hex = hex_encode(&resp_enc);
-                format!(r#"<root status_code="200"><paired>1</paired><challengeresponse>{resp_hex}</challengeresponse></root>"#)
+                (
+                    200,
+                    "application/xml",
+                    format!(r#"<root status_code="200"><paired>1</paired><challengeresponse>{resp_hex}</challengeresponse></root>"#),
+                )
             } else if let Some(_scr_hex) = q.get("serverchallengeresp") {
                 let st = lock.lock().unwrap();
                 let sig = PairingCrypto::sign_sha256(&st.server_key, &st.server_secret).unwrap();
@@ -578,7 +876,11 @@ fn handle_mock_request(
                 ps.extend_from_slice(&st.server_secret);
                 ps.extend_from_slice(&sig);
                 let ps_hex = hex_encode(&ps);
-                format!(r#"<root status_code="200"><paired>1</paired><pairingsecret>{ps_hex}</pairingsecret></root>"#)
+                (
+                    200,
+                    "application/xml",
+                    format!(r#"<root status_code="200"><paired>1</paired><pairingsecret>{ps_hex}</pairingsecret></root>"#),
+                )
             } else if let Some(cps_hex) = q.get("clientpairingsecret") {
                 let mut st = lock.lock().unwrap();
                 let cps = hex_decode(cps_hex).unwrap();
@@ -593,9 +895,17 @@ fn handle_mock_request(
                 .unwrap());
                 let pem = String::from_utf8(client_cert.to_pem().unwrap()).unwrap();
                 st.paired_client_pem = Some(pem);
-                r#"<root status_code="200"><paired>1</paired></root>"#.into()
+                (
+                    200,
+                    "application/xml",
+                    r#"<root status_code="200"><paired>1</paired></root>"#.into(),
+                )
             } else {
-                r#"<root status_code="400" status_message="Bad pair request"/>"#.into()
+                (
+                    200,
+                    "application/xml",
+                    r#"<root status_code="400" status_message="Bad pair request"/>"#.into(),
+                )
             }
         }
         "/pair" if is_https => {
@@ -606,17 +916,25 @@ fn handle_mock_request(
                 peer_cert_pem.as_deref(),
                 "mTLS peer cert must match paired client cert"
             );
-            r#"<root status_code="200"><paired>1</paired></root>"#.into()
+            (
+                200,
+                "application/xml",
+                r#"<root status_code="200"><paired>1</paired></root>"#.into(),
+            )
         }
         "/unpair" => {
             let mut st = lock.lock().unwrap();
             st.unpair_count += 1;
-            r#"<root status_code="200"/>"#.into()
+            (200, "application/xml", r#"<root status_code="200"/>"#.into())
         }
         "/applist" if is_https => {
             let st = lock.lock().unwrap();
             assert_eq!(st.paired_client_pem.as_deref(), peer_cert_pem.as_deref());
-            r#"<root status_code="200"><App><ID>101</ID><AppTitle>Steam</AppTitle><IsHdrSupported>1</IsHdrSupported></App><App><ID>881448767</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App></root>"#.into()
+            (
+                200,
+                "application/xml",
+                r#"<root status_code="200"><App><ID>101</ID><AppTitle>Steam</AppTitle><IsHdrSupported>1</IsHdrSupported></App><App><ID>881448767</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App></root>"#.into(),
+            )
         }
         "/launch" if is_https => {
             let mut st = lock.lock().unwrap();
@@ -624,20 +942,86 @@ fn handle_mock_request(
             st.current_game = q.get("appid").unwrap().parse().unwrap();
             assert_eq!(q.get("virtualDisplay").map(|s| s.as_str()), Some("1"));
             assert_eq!(q.get("corever").map(|s| s.as_str()), Some("1"));
-            r#"<root status_code="200"><gamesession>1</gamesession><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>"#.into()
+            (
+                200,
+                "application/xml",
+                r#"<root status_code="200"><gamesession>1</gamesession><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>"#.into(),
+            )
         }
         "/resume" if is_https => {
             let mut st = lock.lock().unwrap();
             st.resume_count += 1;
-            r#"<root status_code="200"><resume>1</resume><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>"#.into()
+            (
+                200,
+                "application/xml",
+                r#"<root status_code="200"><resume>1</resume><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>"#.into(),
+            )
         }
         "/cancel" if is_https => {
             let mut st = lock.lock().unwrap();
             st.current_game = 0;
-            r#"<root status_code="200"><cancel>1</cancel></root>"#.into()
+            (
+                200,
+                "application/xml",
+                r#"<root status_code="200"><cancel>1</cancel></root>"#.into(),
+            )
         }
-        _ => r#"<root status_code="404" status_message="Not found"/>"#.into(),
+        "/actions/clipboard" if is_https => {
+            let mut st = lock.lock().unwrap();
+            if st.paired_client_pem.as_deref() != peer_cert_pem.as_deref() {
+                return (401, "text/plain", "Unauthorized".into());
+            }
+            if q.get("type").map(|s| s.as_str()) != Some("text") {
+                return (400, "text/plain", "Unsupported clipboard type".into());
+            }
+            match method {
+                "GET" => (200, "text/plain; charset=utf-8", st.clipboard_text.clone()),
+                "POST" => {
+                    st.clipboard_text = req_body.to_string();
+                    (200, "text/plain; charset=utf-8", String::new())
+                }
+                _ => (405, "text/plain", "Method not allowed".into()),
+            }
+        }
+        _ => (
+            404,
+            "application/xml",
+            r#"<root status_code="404" status_message="Not found"/>"#.into(),
+        ),
     }
+}
+
+fn read_http_request<R: Read>(stream: &mut R) -> Option<(String, String, String)> {
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+
+    let mut content_length = 0usize;
+    let mut line = String::new();
+    while reader.read_line(&mut line).is_ok() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+        line.clear();
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    let body_str = String::from_utf8(body).unwrap_or_default();
+    Some((method, target, body_str))
 }
 
 fn spawn_mock_apollo_servers(
@@ -662,26 +1046,26 @@ fn spawn_mock_apollo_servers(
     // Plain HTTP server thread
     let http_state = Arc::clone(&state);
     std::thread::spawn(move || {
-        for stream in http_listener.incoming().flatten() {
+        for mut stream in http_listener.incoming().flatten() {
             let st = Arc::clone(&http_state);
             std::thread::spawn(move || {
-                let mut reader = BufReader::new(&stream);
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).is_ok() {
-                    // Drain headers
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).is_ok() && line.trim() != "" {
-                        line.clear();
-                    }
-                    let target = req_line.split_whitespace().nth(1).unwrap_or("/");
-                    let body = handle_mock_request(false, None, target, &st, https_port);
+                if let Some((method, target, req_body)) = read_http_request(&mut stream) {
+                    let (status, content_type, body) = handle_mock_request(
+                        &method,
+                        false,
+                        None,
+                        &target,
+                        &req_body,
+                        &st,
+                        https_port,
+                    );
+                    let reason = if status == 200 { "OK" } else { "Error" };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
-                    let mut w = &stream;
-                    let _ = w.write_all(resp.as_bytes());
+                    let _ = stream.write_all(resp.as_bytes());
                 }
             });
         }
@@ -700,21 +1084,21 @@ fn spawn_mock_apollo_servers(
                         .peer_certificate()
                         .and_then(|c| c.to_pem().ok())
                         .and_then(|b| String::from_utf8(b).ok());
-                    let mut req_line = String::new();
-                    {
-                        let mut reader = BufReader::new(&mut tls);
-                        if reader.read_line(&mut req_line).is_err() {
-                            return;
-                        }
-                        let mut line = String::new();
-                        while reader.read_line(&mut line).is_ok() && line.trim() != "" {
-                            line.clear();
-                        }
-                    }
-                    let target = req_line.split_whitespace().nth(1).unwrap_or("/");
-                    let body = handle_mock_request(true, peer_pem, target, &st, https_port);
+                    let Some((method, target, req_body)) = read_http_request(&mut tls) else {
+                        return;
+                    };
+                    let (status, content_type, body) = handle_mock_request(
+                        &method,
+                        true,
+                        peer_pem,
+                        &target,
+                        &req_body,
+                        &st,
+                        https_port,
+                    );
+                    let reason = if status == 200 { "OK" } else { "Error" };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -728,27 +1112,133 @@ fn spawn_mock_apollo_servers(
     (http_port, https_port)
 }
 
-#[tokio::test]
-async fn apollo_client_full_mtls_pairing_and_session_lifecycle() {
-    let (server_cert_pem, server_cert, server_key) = generate_mock_server_cert();
-    let state = Arc::new((
+fn new_mock_state(
+    server_cert_pem: String,
+    server_cert: X509,
+    server_key: PKey<openssl::pkey::Private>,
+) -> Arc<(Mutex<MockApolloState>, std::sync::Condvar)> {
+    Arc::new((
         Mutex::new(MockApolloState {
-            server_cert_pem: server_cert_pem.clone(),
+            server_cert_pem,
             server_cert,
             server_key,
             pin_submitted: None,
+            otp_ticket: None,
             aes_key: None,
             client_cert: None,
             server_challenge: [0xA5u8; 16],
             server_secret: [0x5Au8; 16],
             paired_client_pem: None,
+            clipboard_text: String::new(),
             current_game: 0,
             unpair_count: 0,
             launch_count: 0,
             resume_count: 0,
         }),
         std::sync::Condvar::new(),
-    ));
+    ))
+}
+
+#[tokio::test]
+async fn spki_pin_rejects_mismatched_cert() {
+    let (cert_a_pem, cert_a, key_a) = generate_mock_server_cert();
+    let (cert_b_pem, cert_b, _key_b) = generate_mock_server_cert();
+
+    let spki_a = ApolloClient::server_spki_sha256_from_pem(&cert_a_pem).expect("spki_a");
+    let spki_b = ApolloClient::server_spki_sha256_from_pem(&cert_b_pem).expect("spki_b");
+    assert_ne!(spki_a, spki_b);
+    assert!(spki_a.starts_with("spki-"));
+    assert_eq!(spki_a.len(), 5 + 64);
+
+    // 1. Direct unit test on SpkiPinServerCertVerifier.
+    assert!(SpkiPinServerCertVerifier::new("not-a-valid-spki").is_err());
+    assert!(SpkiPinServerCertVerifier::new("spki-1234").is_err());
+
+    let verifier = SpkiPinServerCertVerifier::new(&spki_a).expect("valid verifier");
+    let cert_a_der = CertificateDer::from(cert_a.to_der().expect("cert_a der"));
+    let cert_b_der = CertificateDer::from(cert_b.to_der().expect("cert_b der"));
+    let garbage_der = CertificateDer::from(vec![0xFFu8, 0x00, 0x01]);
+    let server_name = ServerName::try_from("127.0.0.1").expect("server name");
+    let now = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+
+    assert!(
+        verifier
+            .verify_server_cert(&cert_a_der, &[], &server_name, &[], now)
+            .is_ok(),
+        "matching cert DER must be accepted"
+    );
+    assert!(
+        verifier
+            .verify_server_cert(&cert_b_der, &[], &server_name, &[], now)
+            .is_err(),
+        "mismatched cert DER must be rejected"
+    );
+    assert!(
+        verifier
+            .verify_server_cert(&garbage_der, &[], &server_name, &[], now)
+            .is_err(),
+        "malformed cert DER must be rejected"
+    );
+
+    // 2. Live TLS handshake enforcement against mock OpenSSL HTTPS server serving cert_a.
+    let state = new_mock_state(cert_a_pem.clone(), cert_a, key_a);
+    let (http_port, https_port) = spawn_mock_apollo_servers(Arc::clone(&state));
+    let identity = ClientIdentity::generate_ephemeral().expect("identity");
+
+    // Unpinned client must refuse trusted HTTPS requests.
+    let unpinned = ApolloClient::new("127.0.0.1", http_port, https_port, identity.clone())
+        .expect("unpinned client");
+    let unpinned_err = unpinned.server_info_https().await.unwrap_err();
+    assert!(
+        matches!(unpinned_err, StreamError::CertificatePinRequired),
+        "expected CertificatePinRequired, got {unpinned_err:?}"
+    );
+
+    // Explicit unpaired probe captures live SPKI without mutating pin state.
+    let (probed_spki, probed_pem) = unpinned
+        .probe_unpaired_server_spki()
+        .await
+        .expect("probe unpaired server spki");
+    assert_eq!(probed_spki, spki_a);
+    assert_eq!(
+        ApolloClient::server_spki_sha256_from_pem(&probed_pem).unwrap(),
+        spki_a
+    );
+    assert_eq!(unpinned.pinned_server_spki(), None);
+
+    // Client pinned to spki_a must succeed over mTLS HTTPS.
+    let pinned_ok = ApolloClient::new("127.0.0.1", http_port, https_port, identity.clone())
+        .expect("pinned_ok client")
+        .with_pinned_server_spki(&spki_a);
+    let info = pinned_ok
+        .server_info_https()
+        .await
+        .expect("pinned_ok HTTPS /serverinfo should succeed");
+    assert_eq!(info.hostname, "MOCK-APOLLO");
+
+    // Client pinned to spki_b (different server key) must reject the TLS handshake.
+    let pinned_wrong = ApolloClient::new("127.0.0.1", http_port, https_port, identity)
+        .expect("pinned_wrong client")
+        .with_pinned_server_spki(&spki_b);
+    let mismatch_err = pinned_wrong
+        .server_info_https()
+        .await
+        .expect_err("mismatched SPKI pin must reject TLS handshake");
+    assert!(
+        matches!(
+            mismatch_err,
+            StreamError::CertificatePinMismatch { .. } | StreamError::Http(_)
+        ),
+        "expected CertificatePinMismatch or TLS error, got {mismatch_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn apollo_client_full_mtls_pairing_and_session_lifecycle() {
+    let (server_cert_pem, server_cert, server_key) = generate_mock_server_cert();
+    let expected_spki =
+        ApolloClient::server_spki_sha256_from_pem(&server_cert_pem).expect("expected spki");
+    let state = new_mock_state(server_cert_pem.clone(), server_cert, server_key);
 
     let (http_port, https_port) = spawn_mock_apollo_servers(Arc::clone(&state));
     let identity = ClientIdentity::generate_ephemeral().expect("ephemeral client identity");
@@ -756,12 +1246,12 @@ async fn apollo_client_full_mtls_pairing_and_session_lifecycle() {
         .expect("ApolloClient::new")
         .with_pin_dispatch_delay(Duration::from_millis(20));
 
-    // Before pairing, PairStatus is false.
+    // Before pairing, PairStatus is false (HTTPS unpinned falls back to HTTP /serverinfo).
     let before = client.server_info().await.expect("server_info before pair");
     assert!(!before.pair_status);
     assert_eq!(before.hostname, "MOCK-APOLLO");
 
-    // Run full 4-step HTTP pairing + mTLS HTTPS pairchallenge.
+    // Run full 4-step HTTP pairing + SPKI-pinned mTLS HTTPS pairchallenge.
     let pin_state = Arc::clone(&state);
     let pair_res = client
         .pair_with_pin_callback(move |pin| async move {
@@ -775,12 +1265,17 @@ async fn apollo_client_full_mtls_pairing_and_session_lifecycle() {
         .expect("pairing should succeed");
     assert_eq!(pair_res.pin.len(), 4);
     assert_eq!(pair_res.server_cert_pem, server_cert_pem);
+    assert_eq!(pair_res.server_spki_sha256, expected_spki);
+    assert_eq!(client.pinned_server_spki().as_deref(), Some(expected_spki.as_str()));
 
-    // After pairing, HTTPS mTLS /serverinfo reports PairStatus = true.
+    // After pairing, pinned HTTPS mTLS /serverinfo reports PairStatus = true.
     let after = client.server_info().await.expect("server_info after pair");
     assert!(after.pair_status);
+    assert_eq!(after.permission, Some(117_964_799));
+    assert_eq!(after.virtual_display_capable, Some(true));
+    assert_eq!(after.virtual_display_driver_ready, Some(true));
 
-    // Query /applist and select Desktop app over mTLS.
+    // Query /applist and select Desktop app over pinned mTLS.
     let desktop_id = client
         .find_desktop_app_id()
         .await
@@ -814,24 +1309,7 @@ async fn apollo_client_full_mtls_pairing_and_session_lifecycle() {
 #[tokio::test]
 async fn apollo_client_detects_wrong_pin_and_triggers_unpair() {
     let (server_cert_pem, server_cert, server_key) = generate_mock_server_cert();
-    let state = Arc::new((
-        Mutex::new(MockApolloState {
-            server_cert_pem,
-            server_cert,
-            server_key,
-            pin_submitted: None,
-            aes_key: None,
-            client_cert: None,
-            server_challenge: [0x33u8; 16],
-            server_secret: [0xCCu8; 16],
-            paired_client_pem: None,
-            current_game: 0,
-            unpair_count: 0,
-            launch_count: 0,
-            resume_count: 0,
-        }),
-        std::sync::Condvar::new(),
-    ));
+    let state = new_mock_state(server_cert_pem, server_cert, server_key);
 
     let (http_port, https_port) = spawn_mock_apollo_servers(Arc::clone(&state));
     let identity = ClientIdentity::generate_ephemeral().expect("identity");
@@ -853,7 +1331,95 @@ async fn apollo_client_detects_wrong_pin_and_triggers_unpair() {
         .await
         .unwrap_err();
 
-    assert!(matches!(err, StreamError::IncorrectPin), "expected IncorrectPin, got {err:?}");
+    assert!(
+        matches!(err, StreamError::IncorrectPin),
+        "expected IncorrectPin, got {err:?}"
+    );
     let st = state.0.lock().unwrap();
-    assert!(st.unpair_count >= 1, "expected /unpair cleanup after failed pairing");
+    assert!(
+        st.unpair_count >= 1,
+        "expected /unpair cleanup after failed pairing"
+    );
+}
+
+#[tokio::test]
+async fn apollo_client_pair_with_otp_and_clipboard_mtls_roundtrip() {
+    let (server_cert_pem, server_cert, server_key) = generate_mock_server_cert();
+    let expected_spki =
+        ApolloClient::server_spki_sha256_from_pem(&server_cert_pem).expect("expected spki");
+    let state = new_mock_state(server_cert_pem.clone(), server_cert, server_key);
+    let (http_port, https_port) = spawn_mock_apollo_servers(Arc::clone(&state));
+
+    // 1. Mismatched expected SPKI prefix must abort OTP pairing and invoke /unpair.
+    {
+        let mut st = state.0.lock().unwrap();
+        st.otp_ticket = Some(("4829".into(), "lan-otp-pass-1".into()));
+    }
+    let bad_prefix = if expected_spki.starts_with("spki-0000") {
+        "spki-ffff"
+    } else {
+        "spki-0000"
+    };
+    let identity_mismatch = ClientIdentity::generate_ephemeral().expect("identity");
+    let client_mismatch = ApolloClient::new("127.0.0.1", http_port, https_port, identity_mismatch)
+        .expect("client");
+    let mismatch_err = client_mismatch
+        .pair_with_otp("4829", "lan-otp-pass-1", Some(bad_prefix))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mismatch_err, StreamError::CertificatePinMismatch { .. }),
+        "expected CertificatePinMismatch, got {mismatch_err:?}"
+    );
+    assert!(state.0.lock().unwrap().unpair_count >= 1);
+
+    // 2. Wrong OTP passphrase fails with IncorrectPin (mirroring Apollo random-pin fallback).
+    {
+        let mut st = state.0.lock().unwrap();
+        st.otp_ticket = Some(("4829".into(), "real-passphrase".into()));
+    }
+    let identity_wrong_pass = ClientIdentity::generate_ephemeral().expect("identity");
+    let client_wrong_pass =
+        ApolloClient::new("127.0.0.1", http_port, https_port, identity_wrong_pass)
+            .expect("client");
+    let wrong_pass_err = client_wrong_pass
+        .pair_with_otp("4829", "wrong-passphrase", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(wrong_pass_err, StreamError::IncorrectPin),
+        "expected IncorrectPin on wrong OTP passphrase, got {wrong_pass_err:?}"
+    );
+
+    // 3. Valid OTP pairing with matching SPKI prefix succeeds, pins SPKI, and unlocks clipboard mTLS.
+    {
+        let mut st = state.0.lock().unwrap();
+        st.otp_ticket = Some(("7391".into(), "secret-otp-passphrase-2026".into()));
+    }
+    let spki_prefix = &expected_spki[..17]; // "spki-" + 12 hex chars
+    let identity = ClientIdentity::generate_ephemeral().expect("identity");
+    let client = ApolloClient::new("127.0.0.1", http_port, https_port, identity).expect("client");
+    let pair_res = client
+        .pair_with_otp("7391", "secret-otp-passphrase-2026", Some(spki_prefix))
+        .await
+        .expect("OTP pairing should succeed");
+    assert_eq!(pair_res.pin, "7391");
+    assert_eq!(pair_res.server_cert_pem, server_cert_pem);
+    assert_eq!(pair_res.server_spki_sha256, expected_spki);
+    assert_eq!(
+        client.pinned_server_spki().as_deref(),
+        Some(expected_spki.as_str())
+    );
+
+    // Clipboard roundtrip over strictly pinned mTLS HTTPS.
+    let sample_text = "LinkPulse 瞬连 clipboard sync ✓";
+    client
+        .set_clipboard_text(sample_text)
+        .await
+        .expect("set_clipboard_text");
+    let read_back = client
+        .get_clipboard_text()
+        .await
+        .expect("get_clipboard_text");
+    assert_eq!(read_back, sample_text);
 }

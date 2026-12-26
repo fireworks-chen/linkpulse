@@ -14,14 +14,16 @@ pub mod session;
 use thiserror::Error;
 
 pub use apollo_http::{
-    parse_app_list_xml, parse_launch_response_xml, parse_server_info_xml, ApolloApp, ApolloClient,
-    LaunchResponse, PairingCrypto, PairingResult, ServerInfo, DEFAULT_APOLLO_HTTPS_PORT,
-    DEFAULT_APOLLO_HTTP_PORT,
+    parse_app_list_xml, parse_launch_response_xml, parse_server_info_xml,
+    server_spki_sha256_from_der, server_spki_sha256_from_pem, ApolloApp, ApolloClient,
+    LaunchResponse, PairingCrypto, PairingResult, ServerInfo, SpkiPinServerCertVerifier,
+    DEFAULT_APOLLO_HTTPS_PORT, DEFAULT_APOLLO_HTTP_PORT,
 };
 pub use identity::ClientIdentity;
 pub use session::{
     AudioSampleSink, ConnectionEventListener, MoonlightSession, OpusAudioConfig, StreamConfig,
-    StreamTelemetry, VideoFrameSink, VideoFrameType, VideoSetupInfo, DR_NEED_IDR, DR_OK,
+    StreamTelemetry, VideoFrameSink, VideoFrameType, VideoSetupInfo, DEFAULT_LAN_MTU_PACKET_SIZE,
+    DEFAULT_REMOTE_MTU_PACKET_SIZE, DR_NEED_IDR, DR_OK,
 };
 
 #[derive(Debug, Error)]
@@ -38,6 +40,10 @@ pub enum StreamError {
     Crypto(String),
     #[error("HTTP/mTLS transport error: {0}")]
     Http(String),
+    #[error("TLS certificate SPKI pin is required for trusted HTTPS requests")]
+    CertificatePinRequired,
+    #[error("TLS server certificate SPKI pin mismatch (expected {expected}, actual {actual})")]
+    CertificatePinMismatch { expected: String, actual: String },
     #[error("XML parse error: {0}")]
     XmlParse(String),
     #[error("pairing failed: {0}")]
@@ -52,6 +58,8 @@ pub enum StreamError {
     SessionNotActive,
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("feature not supported by remote host: {0}")]
+    Unsupported(String),
     #[error("remote host error (status_code={code}): {message}")]
     RemoteError { code: i32, message: String },
 }

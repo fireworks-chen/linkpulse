@@ -12,6 +12,7 @@ linkpulse-proto.workspace = true
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", features = ["vendored"] }
 reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

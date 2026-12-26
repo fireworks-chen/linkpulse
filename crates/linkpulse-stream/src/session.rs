@@ -5,7 +5,7 @@
 //! chains into contiguous Annex-B frames without per-frame heap allocations.
 
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_short, c_uint, c_void, CString};
+use std::ffi::{c_char, c_int, c_short, c_uchar, c_uint, c_void, CString};
 use std::panic::catch_unwind;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,6 +17,11 @@ use crate::ffi;
 use crate::StreamError;
 
 pub use crate::ffi::{DR_NEED_IDR, DR_OK};
+
+/// Default UDP video packet size for direct LAN links (matches `linkpulse-core` `LAN_MTU_PACKET_SIZE`).
+pub const DEFAULT_LAN_MTU_PACKET_SIZE: u32 = 1392;
+/// Default UDP video packet size for remote / tunnel links (avoids WAN fragmentation).
+pub const DEFAULT_REMOTE_MTU_PACKET_SIZE: u32 = 1024;
 
 /// Video frame type passed to `VideoFrameSink::submit_decode_unit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +98,16 @@ pub struct StreamConfig {
     pub packet_size: u32,
     pub streaming_remotely: i32,
     pub local_audio_play_mode: bool,
+    /// Optional Windows/Apollo DPI display scale factor (`100..=300`, sent as `scaleFactor`).
+    pub scale_factor: Option<u32>,
+    /// Optional Apollo app UUID (sent as `appuuid` on `/launch` and `/resume`).
+    pub app_uuid: Option<String>,
+    /// Optional fractional refresh rate multiplied by 1000 (e.g. `59940` for 59.94 Hz).
+    pub fractional_fps_x1000: Option<u32>,
+    /// Whether this stream traverses a remote / P2P tunnel / relay path instead of direct LAN.
+    pub is_remote: bool,
+    /// Effective MTU video packet size (`1392` default for LAN, `1024` default for remote/tunnel).
+    pub mtu_packet_size: u32,
 }
 
 impl StreamConfig {
@@ -109,9 +124,14 @@ impl StreamConfig {
                 audio_enabled: true,
                 virtual_display: true,
                 hdr: false,
-                packet_size: 1024,
+                packet_size: DEFAULT_LAN_MTU_PACKET_SIZE,
                 streaming_remotely: ffi::STREAM_CFG_LOCAL,
                 local_audio_play_mode: false,
+                scale_factor: None,
+                app_uuid: None,
+                fractional_fps_x1000: None,
+                is_remote: false,
+                mtu_packet_size: DEFAULT_LAN_MTU_PACKET_SIZE,
             },
             QualityPreset::Balanced => Self {
                 host_addr,
@@ -124,9 +144,14 @@ impl StreamConfig {
                 audio_enabled: true,
                 virtual_display: true,
                 hdr: false,
-                packet_size: 1024,
+                packet_size: DEFAULT_LAN_MTU_PACKET_SIZE,
                 streaming_remotely: ffi::STREAM_CFG_LOCAL,
                 local_audio_play_mode: false,
+                scale_factor: None,
+                app_uuid: None,
+                fractional_fps_x1000: None,
+                is_remote: false,
+                mtu_packet_size: DEFAULT_LAN_MTU_PACKET_SIZE,
             },
             QualityPreset::Original => Self {
                 host_addr,
@@ -139,11 +164,35 @@ impl StreamConfig {
                 audio_enabled: true,
                 virtual_display: true,
                 hdr: false,
-                packet_size: 1024,
+                packet_size: DEFAULT_LAN_MTU_PACKET_SIZE,
                 streaming_remotely: ffi::STREAM_CFG_LOCAL,
                 local_audio_play_mode: false,
+                scale_factor: None,
+                app_uuid: None,
+                fractional_fps_x1000: None,
+                is_remote: false,
+                mtu_packet_size: DEFAULT_LAN_MTU_PACKET_SIZE,
             },
         }
+    }
+
+    /// Configures LAN vs remote/tunnel transport mode and MTU packet size in sync.
+    pub fn with_remote_route(mut self, is_remote: bool, mtu_packet_size: Option<u32>) -> Self {
+        let default_mtu = if is_remote {
+            DEFAULT_REMOTE_MTU_PACKET_SIZE
+        } else {
+            DEFAULT_LAN_MTU_PACKET_SIZE
+        };
+        let mtu = mtu_packet_size.filter(|&v| v > 0).unwrap_or(default_mtu);
+        self.is_remote = is_remote;
+        self.mtu_packet_size = mtu;
+        self.packet_size = mtu;
+        self.streaming_remotely = if is_remote {
+            ffi::STREAM_CFG_REMOTE
+        } else {
+            ffi::STREAM_CFG_LOCAL
+        };
+        self
     }
 
     /// Computes the `VIDEO_FORMAT_*` bitmask advertised in `STREAM_CONFIGURATION.supportedVideoFormats`.
@@ -194,15 +243,46 @@ impl StreamConfig {
             ffi::LiInitializeStreamConfiguration(&mut cfg);
         }
 
+        let (effective_fps, refresh_rate_x100) =
+            if let Some(fps_x1000) = self.fractional_fps_x1000.filter(|&v| v > 0) {
+                let rounded_fps = ((fps_x1000 + 500) / 1000).max(1);
+                let rate_x100 = (fps_x1000 / 10).max(100);
+                (rounded_fps, rate_x100)
+            } else {
+                (self.fps, self.fps * 100)
+            };
+
+        let streaming_remotely = if self.is_remote {
+            ffi::STREAM_CFG_REMOTE
+        } else if self.streaming_remotely != ffi::STREAM_CFG_LOCAL {
+            self.streaming_remotely
+        } else {
+            ffi::STREAM_CFG_LOCAL
+        };
+
+        let effective_mtu = if self.mtu_packet_size != 0 {
+            if self.is_remote && self.mtu_packet_size == DEFAULT_LAN_MTU_PACKET_SIZE {
+                DEFAULT_REMOTE_MTU_PACKET_SIZE
+            } else {
+                self.mtu_packet_size
+            }
+        } else if self.packet_size != 0 {
+            self.packet_size
+        } else if self.is_remote {
+            DEFAULT_REMOTE_MTU_PACKET_SIZE
+        } else {
+            DEFAULT_LAN_MTU_PACKET_SIZE
+        };
+
         cfg.width = self.width as c_int;
         cfg.height = self.height as c_int;
-        cfg.fps = self.fps as c_int;
+        cfg.fps = effective_fps as c_int;
         cfg.bitrate = self.bitrate_kbps as c_int;
-        cfg.packet_size = self.packet_size.max(512) as c_int;
-        cfg.streaming_remotely = self.streaming_remotely;
+        cfg.packet_size = effective_mtu.max(512) as c_int;
+        cfg.streaming_remotely = streaming_remotely;
         cfg.audio_configuration = ffi::AUDIO_CONFIGURATION_STEREO;
         cfg.supported_video_formats = self.supported_video_formats();
-        cfg.client_refresh_rate_x100 = (self.fps * 100) as c_int;
+        cfg.client_refresh_rate_x100 = refresh_rate_x100 as c_int;
         cfg.color_space = if self.hdr {
             ffi::COLORSPACE_REC_2020
         } else {
@@ -622,10 +702,140 @@ impl MoonlightSession {
         if text.is_empty() {
             return Ok(());
         }
-        let rc = unsafe {
-            ffi::LiSendUtf8TextEvent(text.as_ptr() as *const c_char, text.len() as c_uint)
-        };
+        let len = c_uint::try_from(text.len()).map_err(|_| {
+            StreamError::InvalidArgument("UTF-8 text input exceeds maximum C length".into())
+        })?;
+        let rc = unsafe { ffi::LiSendUtf8TextEvent(text.as_ptr() as *const c_char, len) };
         map_input_rc("LiSendUtf8TextEvent", rc)
+    }
+
+    /// Returns the host's extended feature flags (`LiGetHostFeatureFlags`, e.g. `LI_FF_PEN_TOUCH_EVENTS`).
+    pub fn host_feature_flags(&self) -> u32 {
+        if self.is_active() {
+            unsafe { ffi::LiGetHostFeatureFlags() }
+        } else {
+            0
+        }
+    }
+
+    /// Returns true if the remote host advertises native pen/multi-touch input support.
+    pub fn supports_pen_touch_events(&self) -> bool {
+        (self.host_feature_flags() & ffi::LI_FF_PEN_TOUCH_EVENTS) != 0
+    }
+
+    /// Sends a multi-touch input event (`LiSendTouchEvent`) using normalized `(0.0..=1.0)` video coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_touch_event(
+        &self,
+        event_type: u8,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+        pressure_or_distance: f32,
+        contact_area_major: f32,
+        contact_area_minor: f32,
+        rotation: u16,
+    ) -> Result<(), StreamError> {
+        self.ensure_active()?;
+        let rc = unsafe {
+            ffi::LiSendTouchEvent(
+                event_type,
+                pointer_id,
+                x,
+                y,
+                pressure_or_distance,
+                contact_area_major,
+                contact_area_minor,
+                rotation,
+            )
+        };
+        map_input_rc("LiSendTouchEvent", rc)
+    }
+
+    /// Sends a stylus/pen input event (`LiSendPenEvent`) using normalized `(0.0..=1.0)` video coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_pen_event(
+        &self,
+        event_type: u8,
+        tool_type: u8,
+        pen_buttons: u8,
+        x: f32,
+        y: f32,
+        pressure_or_distance: f32,
+        contact_area_major: f32,
+        contact_area_minor: f32,
+        rotation: u16,
+        tilt: u8,
+    ) -> Result<(), StreamError> {
+        self.ensure_active()?;
+        let rc = unsafe {
+            ffi::LiSendPenEvent(
+                event_type,
+                tool_type,
+                pen_buttons,
+                x,
+                y,
+                pressure_or_distance,
+                contact_area_major,
+                contact_area_minor,
+                rotation,
+                tilt,
+            )
+        };
+        map_input_rc("LiSendPenEvent", rc)
+    }
+
+    /// Notifies the remote host of a newly attached gamepad and its capabilities (`LiSendControllerArrivalEvent`).
+    pub fn send_controller_arrival(
+        &self,
+        controller_number: u8,
+        active_gamepad_mask: u16,
+        controller_type: u8,
+        supported_button_flags: u32,
+        capabilities: u16,
+    ) -> Result<(), StreamError> {
+        self.ensure_active()?;
+        let rc = unsafe {
+            ffi::LiSendControllerArrivalEvent(
+                controller_number,
+                active_gamepad_mask,
+                controller_type,
+                supported_button_flags,
+                capabilities,
+            )
+        };
+        map_input_rc("LiSendControllerArrivalEvent", rc)
+    }
+
+    /// Sends a multi-controller gamepad state update (`LiSendMultiControllerEvent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_multi_controller_event(
+        &self,
+        controller_number: u8,
+        active_gamepad_mask: u16,
+        button_flags: i32,
+        left_trigger: u8,
+        right_trigger: u8,
+        left_stick_x: i16,
+        left_stick_y: i16,
+        right_stick_x: i16,
+        right_stick_y: i16,
+    ) -> Result<(), StreamError> {
+        self.ensure_active()?;
+        let rc = unsafe {
+            ffi::LiSendMultiControllerEvent(
+                controller_number,
+                active_gamepad_mask,
+                button_flags as c_int,
+                left_trigger as c_uchar,
+                right_trigger as c_uchar,
+                left_stick_x as c_short,
+                left_stick_y as c_short,
+                right_stick_x as c_short,
+                right_stick_y as c_short,
+            )
+        };
+        map_input_rc("LiSendMultiControllerEvent", rc)
     }
 
     /// Interrupts and cleanly stops the `moonlight-common-c` session (idempotent).
@@ -666,6 +876,10 @@ fn release_session_slot() {
 fn map_input_rc(fn_name: &str, rc: c_int) -> Result<(), StreamError> {
     if rc == 0 {
         Ok(())
+    } else if rc == ffi::LI_ERR_UNSUPPORTED {
+        Err(StreamError::Unsupported(format!(
+            "{fn_name} is not supported by remote host"
+        )))
     } else {
         Err(StreamError::ConnectionFailed(format!(
             "{fn_name} failed with code {rc}"
