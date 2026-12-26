@@ -1,0 +1,110 @@
+name: Build Windows Host Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish/update (e.g. win-host-latest or v0.2.0)"
+        required: false
+        default: "win-host-latest"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-host:
+    name: Build Windows x64 One-Click Host Bundle
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-host
+
+      - name: Run Windows host unit and integration tests
+        run: cargo test -p linkpulse-host-win --all-targets
+
+      - name: Build release linkpulse-host.exe
+        run: cargo build --release -p linkpulse-host-win --bin linkpulse-host
+
+      - name: Stage Windows one-click bundle
+        shell: pwsh
+        run: |
+          $stage = "dist/LinkPulse-Windows-Host-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/linkpulse-host.exe" "$stage/linkpulse-host.exe"
+          Copy-Item "scripts/windows/setup-windows-host.ps1" "$stage/setup-windows-host.ps1"
+          Copy-Item "scripts/windows/1_一键安装并启动.bat" "$stage/1_一键安装并启动.bat"
+          Copy-Item "scripts/windows/2_启动被控服务.bat" "$stage/2_启动被控服务.bat"
+          Copy-Item "scripts/windows/3_环境自检.bat" "$stage/3_环境自检.bat"
+          Copy-Item "docs/windows-host-testing.md" "$stage/使用说明.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+
+          $zipPath = "dist/LinkPulse-Windows-Host-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-FileHash $zipPath -Algorithm SHA256 | Format-List
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkPulse-Windows-Host-x64
+          path: dist/LinkPulse-Windows-Host-x64.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          if (-not $tag) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+            } else {
+              $tag = "win-host-latest"
+            }
+          }
+
+          $notes = @(
+            "## 瞬连 LinkPulse — Windows 11 被控端一键安装包 (x64)",
+            "",
+            "解压后直接双击 **1_一键安装并启动.bat**，向导会自动完成：",
+            "1. 检测或自动从 GitHub 下载安装 **Apollo**（含内置已签名 **SudoVDA** 虚拟显示器驱动）；",
+            "2. 一键放行 Windows 局域网专用网络防火墙端口（TCP 47984/47989、UDP 47990, 47998-48010）；",
+            "3. 绑定与 Mac 端相同的 LinkPulse 账号与 Apollo 本地 Web UI 凭据（仅首次配置，支持开机自启）；",
+            "4. 启动 linkpulse-host.exe，在 Mac 客户端点击「进入桌面」即可 **免 PIN 静默配对 + 纯原生 Metal GPU 串流**。",
+            "",
+            "- Commit: ${{ github.sha }}",
+            "- License: GPL-3.0-or-later"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release upload $tag "dist/LinkPulse-Windows-Host-x64.zip" --clobber
+            gh release edit $tag --title "LinkPulse Windows Host ($tag)" --notes-file "dist/release-notes.md" --prerelease
+          } else {
+            gh release create $tag "dist/LinkPulse-Windows-Host-x64.zip" `
+              --title "LinkPulse Windows Host ($tag)" `
+              --notes-file "dist/release-notes.md" `
+              --prerelease `
+              --target "${{ github.sha }}"
+          }
