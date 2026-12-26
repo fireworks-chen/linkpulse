@@ -3,10 +3,10 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use if_addrs::{get_if_addrs, IfAddr};
 use linkpulse_proto::{
     CandidateType, ConnectionCandidate, DeviceCapabilities, DeviceOs, DeviceRegisterPayload,
-    VideoCodec,
+    VideoCodec, DEFAULT_LINKPULSE_HTTP_PORT,
 };
 
-pub const DEFAULT_HOST_PORT: u16 = 47989;
+pub const DEFAULT_HOST_PORT: u16 = DEFAULT_LINKPULSE_HTTP_PORT;
 
 #[derive(Debug, Clone)]
 pub struct LocalMachineProfile {

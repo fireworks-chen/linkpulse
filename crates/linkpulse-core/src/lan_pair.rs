@@ -1,0 +1,2340 @@
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    net::SocketAddr,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use linkpulse_proto::{
+    DeviceOs, EncryptedOtpEnvelope, HostCapabilities, LanHostBanner, LanPairDecision,
+    LanPairRequest, LanPairRequestResponse, LanPairStatus, LanPairStatusResponse, LanRedeemRequest,
+    LanRedeemResponse, LanTrustCodeTicket, LinkPulsePermission, PermissionPreset, RemoteAuthPolicy,
+    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    HOST_CONTRACT_VERSION,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+use crate::{
+    auth_policy::{AccountDirectoryProvider, AuthDecision, AuthGate, AuthGateError},
+    host_control::{HostControlContract, HostControlError},
+    trust_store::{compute_spki_sha256_id, TrustOrigin, TrustStore, TrustedControllerRecord},
+};
+
+/// Anti-DoS cap on concurrent unreviewed incoming pairing requests.
+pub const MAX_PENDING_PAIR_REQUESTS: usize = 3;
+/// Lifetime of an interactive LAN SAS pairing request (seconds).
+pub const PAIR_REQUEST_TTL_SECS: i64 = 60;
+/// Lifetime of a host-issued 6-digit trust code / QR URI (seconds).
+pub const TRUST_CODE_TTL_SECS: i64 = 180;
+/// Maximum consecutive failed trust-code / rejected pair attempts before cooldown.
+pub const MAX_FAILED_PAIR_ATTEMPTS: u32 = 3;
+/// Cooldown duration (seconds) triggered after exceeding [`MAX_FAILED_PAIR_ATTEMPTS`].
+pub const PAIR_COOLDOWN_SECS: i64 = 60;
+
+const SHA256_OTP_CIPHER_ALG: &str = "sha256-ctr-hmac-v1";
+
+#[derive(Debug, Error)]
+pub enum LanPairError {
+    #[error("局域网配对服务不可用: {0}")]
+    Unavailable(String),
+    #[error("局域网配对参数无效: {0}")]
+    InvalidRequest(String),
+    #[error("鉴权策略拒绝局域网配对: {0}")]
+    AuthDenied(#[from] AuthGateError),
+    #[error("局域网配对请求超限或处于冷却期，请稍后再试")]
+    RateLimited,
+    #[error("配对请求不存在或已过期")]
+    NotFoundOrExpired,
+    #[error("6 位信任码无效或已过期")]
+    InvalidTrustCode,
+    #[error("被控引擎签发配对凭据失败: {0}")]
+    HostControl(#[from] HostControlError),
+    #[error("OTP 信封加解密失败: {0}")]
+    Cipher(String),
+    #[error("局域网配对网络请求失败: {0}")]
+    Network(String),
+    #[error("对端拒绝请求 ({status}): {message}")]
+    Remote { status: u16, message: String },
+}
+
+/// Computes the deterministic 6-digit Short Authentication String (SAS) shown on both
+/// controller and host during Track A interactive LAN pairing (formatted as `"482-910"`).
+///
+/// Formula: `Decimal6(SHA-256("LP-SAS-v1" || "|" || client_spki || "|" || host_spki || "|" || client_nonce || "|" || host_nonce))`.
+pub fn compute_sas_code(
+    client_spki: &str,
+    host_spki: &str,
+    client_nonce: &str,
+    host_nonce: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"LP-SAS-v1");
+    hasher.update(b"|");
+    hasher.update(client_spki.as_bytes());
+    hasher.update(b"|");
+    hasher.update(host_spki.as_bytes());
+    hasher.update(b"|");
+    hasher.update(client_nonce.as_bytes());
+    hasher.update(b"|");
+    hasher.update(host_nonce.as_bytes());
+    let digest = hasher.finalize();
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let code = raw % 1_000_000;
+    format!("{:03}-{:03}", code / 1000, code % 1000)
+}
+
+/// Normalizes a user-entered 6-digit trust code by stripping spaces and dashes.
+pub fn normalize_trust_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Builds the deterministic shared pairing context secret for Track A SAS OTP envelopes.
+pub fn sas_envelope_context(
+    request_id: Uuid,
+    client_nonce: &str,
+    host_nonce: &str,
+    host_spki_sha256: &str,
+) -> Vec<u8> {
+    format!("sas:{request_id}:{client_nonce}:{host_nonce}:{host_spki_sha256}").into_bytes()
+}
+
+/// Builds the deterministic shared pairing context secret for Track B 6-digit code OTP envelopes.
+pub fn redeem_envelope_context(code: &str, host_spki_sha256: &str) -> Vec<u8> {
+    let normalized = normalize_trust_code(code);
+    format!("redeem:{normalized}:{host_spki_sha256}").into_bytes()
+}
+
+/// Plaintext OTP payload carried inside [`EncryptedOtpEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtpEnvelopePayload {
+    pub pin: String,
+    pub passphrase: String,
+    pub expires_at: DateTime<Utc>,
+    /// Set to `true` when `issue_engine_otp` was unavailable and the host fell back to
+    /// 4-digit `submit_engine_pin`.
+    #[serde(default)]
+    pub fallback_pin_only: bool,
+}
+
+/// Pluggable authenticated encryption trait for sealing/unsealing [`EncryptedOtpEnvelope`].
+///
+/// - Upper layers (`apps/desktop` / `linkpulse-stream`) can inject an OpenSSL RSA-OAEP SHA-256
+///   adapter backed by `ClientIdentity::encrypt_with_public_key_pem` / `decrypt_with_private_key`.
+/// - `linkpulse-core` defaults to [`Sha256StreamOtpCipher`] (zero external crypto dependencies:
+///   SHA-256 CTR encryption + HMAC-SHA256 authentication bound to recipient SPKI & context secret).
+pub trait OtpEnvelopeCipher: Send + Sync {
+    fn algorithm(&self) -> &str;
+
+    fn seal(
+        &self,
+        recipient_cert_pem: &str,
+        recipient_spki_sha256: &str,
+        payload: &OtpEnvelopePayload,
+        context_secret: &[u8],
+    ) -> Result<EncryptedOtpEnvelope, LanPairError>;
+
+    fn open(
+        &self,
+        envelope: &EncryptedOtpEnvelope,
+        expected_recipient_spki: &str,
+        context_secret: &[u8],
+    ) -> Result<OtpEnvelopePayload, LanPairError>;
+}
+
+/// Pure-Rust zero-dependency authenticated OTP envelope cipher (`SHA-256 CTR + HMAC-SHA256`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Sha256StreamOtpCipher;
+
+impl Sha256StreamOtpCipher {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    fn derive_keys(
+        recipient_spki_sha256: &str,
+        context_secret: &[u8],
+        salt: &[u8],
+    ) -> ([u8; 32], [u8; 32]) {
+        let mut enc_hasher = Sha256::new();
+        enc_hasher.update(b"LP-OTP-ENC-v1|");
+        enc_hasher.update(recipient_spki_sha256.as_bytes());
+        enc_hasher.update(b"|");
+        enc_hasher.update(context_secret);
+        enc_hasher.update(b"|");
+        enc_hasher.update(salt);
+        let enc_key = finalize_sha256(enc_hasher);
+
+        let mut mac_hasher = Sha256::new();
+        mac_hasher.update(b"LP-OTP-MAC-v1|");
+        mac_hasher.update(recipient_spki_sha256.as_bytes());
+        mac_hasher.update(b"|");
+        mac_hasher.update(context_secret);
+        mac_hasher.update(b"|");
+        mac_hasher.update(salt);
+        let mac_key = finalize_sha256(mac_hasher);
+
+        (enc_key, mac_key)
+    }
+
+    fn apply_keystream(enc_key: &[u8; 32], data: &mut [u8]) {
+        for (block_idx, chunk) in data.chunks_mut(32).enumerate() {
+            let mut h = Sha256::new();
+            h.update(enc_key);
+            h.update((block_idx as u32).to_be_bytes());
+            let ks = h.finalize();
+            for (dst, &k) in chunk.iter_mut().zip(ks.iter()) {
+                *dst ^= k;
+            }
+        }
+    }
+
+    fn compute_tag(
+        mac_key: &[u8; 32],
+        recipient_spki_sha256: &str,
+        salt: &[u8],
+        ciphertext: &[u8],
+    ) -> [u8; 32] {
+        let mut msg =
+            Vec::with_capacity(recipient_spki_sha256.len() + 1 + salt.len() + ciphertext.len());
+        msg.extend_from_slice(recipient_spki_sha256.as_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(salt);
+        msg.extend_from_slice(ciphertext);
+        hmac_sha256(mac_key, &msg)
+    }
+}
+
+impl OtpEnvelopeCipher for Sha256StreamOtpCipher {
+    fn algorithm(&self) -> &str {
+        SHA256_OTP_CIPHER_ALG
+    }
+
+    fn seal(
+        &self,
+        _recipient_cert_pem: &str,
+        recipient_spki_sha256: &str,
+        payload: &OtpEnvelopePayload,
+        context_secret: &[u8],
+    ) -> Result<EncryptedOtpEnvelope, LanPairError> {
+        let mut buf = serde_json::to_vec(payload)
+            .map_err(|err| LanPairError::Cipher(format!("serialize OTP payload failed: {err}")))?;
+        let salt = *Uuid::new_v4().as_bytes();
+        let (enc_key, mac_key) = Self::derive_keys(recipient_spki_sha256, context_secret, &salt);
+        Self::apply_keystream(&enc_key, &mut buf);
+        let tag = Self::compute_tag(&mac_key, recipient_spki_sha256, &salt, &buf);
+
+        let mut blob = Vec::with_capacity(salt.len() + buf.len() + tag.len());
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(&buf);
+        blob.extend_from_slice(&tag);
+
+        Ok(EncryptedOtpEnvelope {
+            algorithm: SHA256_OTP_CIPHER_ALG.to_string(),
+            recipient_spki_sha256: recipient_spki_sha256.to_string(),
+            ciphertext_b64: base64_encode(&blob),
+            expires_at: payload.expires_at,
+        })
+    }
+
+    fn open(
+        &self,
+        envelope: &EncryptedOtpEnvelope,
+        expected_recipient_spki: &str,
+        context_secret: &[u8],
+    ) -> Result<OtpEnvelopePayload, LanPairError> {
+        if envelope.algorithm != SHA256_OTP_CIPHER_ALG {
+            return Err(LanPairError::Cipher(format!(
+                "unsupported OTP envelope algorithm: {}",
+                envelope.algorithm
+            )));
+        }
+        if envelope.recipient_spki_sha256 != expected_recipient_spki {
+            return Err(LanPairError::Cipher(
+                "OTP envelope recipient SPKI mismatch".to_string(),
+            ));
+        }
+        let raw = base64_decode(&envelope.ciphertext_b64)?;
+        if raw.len() < 16 + 32 {
+            return Err(LanPairError::Cipher(
+                "truncated OTP envelope payload".to_string(),
+            ));
+        }
+        let salt = &raw[..16];
+        let ciphertext = &raw[16..raw.len() - 32];
+        let provided_tag = &raw[raw.len() - 32..];
+
+        let (enc_key, mac_key) = Self::derive_keys(expected_recipient_spki, context_secret, salt);
+        let expected_tag = Self::compute_tag(&mac_key, expected_recipient_spki, salt, ciphertext);
+        if !ct_eq(provided_tag, &expected_tag) {
+            return Err(LanPairError::Cipher(
+                "OTP envelope HMAC authentication failed".to_string(),
+            ));
+        }
+
+        let mut plaintext = ciphertext.to_vec();
+        Self::apply_keystream(&enc_key, &mut plaintext);
+        serde_json::from_slice::<OtpEnvelopePayload>(&plaintext)
+            .map_err(|err| LanPairError::Cipher(format!("invalid OTP payload JSON: {err}")))
+    }
+}
+
+/// Notification emitted when an incoming Track A LAN pairing request requires user approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanPairIncomingEvent {
+    pub request_id: Uuid,
+    pub client_device_id: String,
+    pub client_name: String,
+    pub client_os: DeviceOs,
+    pub client_spki_sha256: String,
+    pub sas_code: String,
+    pub requested_permission: PermissionPreset,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Live host metadata served by [`LanPairingServer`].
+#[derive(Debug, Clone)]
+pub struct LanPairHostMetadata {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: DeviceOs,
+    pub arch: String,
+    pub local_ip: String,
+    pub allow_remote: bool,
+    pub host_spki_sha256: String,
+    pub stream_http_port: u16,
+    pub stream_https_port: u16,
+    pub lan_ctrl_port: u16,
+    pub auth_policy: RemoteAuthPolicy,
+    pub account_id: Option<String>,
+    pub account_hash: Option<String>,
+    pub capabilities: HostCapabilities,
+}
+
+impl LanPairHostMetadata {
+    pub fn new(
+        device_id: impl Into<String>,
+        device_name: impl Into<String>,
+        os: DeviceOs,
+        local_ip: impl Into<String>,
+        host_spki_sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            os,
+            arch: std::env::consts::ARCH.to_string(),
+            local_ip: local_ip.into(),
+            allow_remote: true,
+            host_spki_sha256: host_spki_sha256.into(),
+            stream_http_port: DEFAULT_LINKPULSE_HTTP_PORT,
+            stream_https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+            lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+            auth_policy: RemoteAuthPolicy::LanLocalTrust,
+            account_id: None,
+            account_hash: None,
+            capabilities: HostCapabilities::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingPairRecord {
+    request_id: Uuid,
+    client_device_id: String,
+    client_name: String,
+    client_os: DeviceOs,
+    client_spki_sha256: String,
+    client_cert_pem: String,
+    client_nonce: String,
+    host_nonce: String,
+    host_spki_sha256: String,
+    sas_code: String,
+    requested_permission: PermissionPreset,
+    status: LanPairStatus,
+    granted_permission: Option<LinkPulsePermission>,
+    otp_envelope: Option<EncryptedOtpEnvelope>,
+    message: Option<String>,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTrustCode {
+    code: String,
+    permission: LinkPulsePermission,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPermissionPromotion {
+    client_device_id: String,
+    client_name: String,
+    client_spki_sha256: String,
+    permission: LinkPulsePermission,
+    always_use_virtual_display: bool,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default)]
+struct FailureTracker {
+    consecutive_failures: u32,
+    cooldown_until: Option<DateTime<Utc>>,
+}
+
+impl FailureTracker {
+    fn is_cooling_down(&mut self, now: DateTime<Utc>) -> bool {
+        if let Some(until) = self.cooldown_until {
+            if now < until {
+                return true;
+            }
+            self.cooldown_until = None;
+            self.consecutive_failures = 0;
+        }
+        false
+    }
+
+    /// Records a failed attempt and returns `true` if cooldown has now been triggered.
+    fn record_failure(&mut self, now: DateTime<Utc>) -> bool {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= MAX_FAILED_PAIR_ATTEMPTS {
+            self.cooldown_until = Some(now + ChronoDuration::seconds(PAIR_COOLDOWN_SECS));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+    }
+}
+
+struct PairingInner {
+    meta: LanPairHostMetadata,
+    account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+    requests: HashMap<Uuid, PendingPairRecord>,
+    trust_codes: HashMap<String, ActiveTrustCode>,
+    pending_promotions: HashMap<String, PendingPermissionPromotion>,
+    redeem_limiter: FailureTracker,
+    client_limiters: HashMap<String, FailureTracker>,
+}
+
+impl PairingInner {
+    fn prune_expired(&mut self, now: DateTime<Utc>) {
+        for rec in self.requests.values_mut() {
+            if rec.status == LanPairStatus::Pending && now >= rec.expires_at {
+                rec.status = LanPairStatus::Expired;
+                rec.message = Some("配对请求已超时过期".to_string());
+            }
+        }
+        // Keep finished records briefly so clients can poll terminal state, prune old ones (>10 min).
+        let retain_cutoff = now - ChronoDuration::minutes(10);
+        self.requests.retain(|_, rec| rec.expires_at > retain_cutoff);
+
+        self.trust_codes.retain(|_, ticket| ticket.expires_at > now);
+        self.pending_promotions
+            .retain(|_, p| p.created_at > now - ChronoDuration::minutes(30));
+    }
+
+    fn active_pending_count(&self, now: DateTime<Utc>) -> usize {
+        self.requests
+            .values()
+            .filter(|r| r.status == LanPairStatus::Pending && now < r.expires_at)
+            .count()
+    }
+}
+
+struct LanPairState {
+    inner: RwLock<PairingInner>,
+    trust_store: Arc<TrustStore>,
+    host_control: Arc<dyn HostControlContract>,
+    cipher: Arc<dyn OtpEnvelopeCipher>,
+    incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+}
+
+/// Embedded lightweight HTTP LAN pairing control server (default `0.0.0.0:48191`).
+pub struct LanPairingServer {
+    local_addr: SocketAddr,
+    state: Arc<LanPairState>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl LanPairingServer {
+    /// Starts the LAN pairing server on `0.0.0.0:{preferred_port}` (falling back to an ephemeral
+    /// port if `preferred_port` is occupied on this host).
+    pub async fn start(
+        preferred_port: u16,
+        meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let listener = match TcpListener::bind(("0.0.0.0", preferred_port)).await {
+            Ok(l) => l,
+            Err(err) if preferred_port != 0 => {
+                tracing::warn!(
+                    preferred_port,
+                    error = %err,
+                    "LAN pairing control port busy; falling back to ephemeral port"
+                );
+                TcpListener::bind("0.0.0.0:0")
+                    .await
+                    .map_err(|e| LanPairError::Unavailable(e.to_string()))?
+            }
+            Err(err) => return Err(LanPairError::Unavailable(err.to_string())),
+        };
+        Self::start_with_listener(
+            listener,
+            meta,
+            trust_store,
+            host_control,
+            cipher,
+            account_provider,
+            incoming_tx,
+        )
+    }
+
+    /// Binds the LAN pairing server to an exact [`SocketAddr`] (ideal for loopback tests).
+    pub async fn bind(
+        bind_addr: SocketAddr,
+        meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|err| LanPairError::Unavailable(err.to_string()))?;
+        Self::start_with_listener(
+            listener,
+            meta,
+            trust_store,
+            host_control,
+            cipher,
+            account_provider,
+            incoming_tx,
+        )
+    }
+
+    fn start_with_listener(
+        listener: TcpListener,
+        mut meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| LanPairError::Unavailable(err.to_string()))?;
+        meta.lan_ctrl_port = local_addr.port();
+        meta.capabilities.lan_ctrl_port = local_addr.port();
+        meta.capabilities.stream_http_port = meta.stream_http_port;
+        meta.capabilities.stream_https_port = meta.stream_https_port;
+
+        let cipher = cipher.unwrap_or_else(|| Arc::new(Sha256StreamOtpCipher::new()));
+        let state = Arc::new(LanPairState {
+            inner: RwLock::new(PairingInner {
+                meta,
+                account_provider,
+                requests: HashMap::new(),
+                trust_codes: HashMap::new(),
+                pending_promotions: HashMap::new(),
+                redeem_limiter: FailureTracker::default(),
+                client_limiters: HashMap::new(),
+            }),
+            trust_store,
+            host_control,
+            cipher,
+            incoming_tx,
+        });
+
+        let router = build_lan_pair_router(Arc::clone(&state));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let serve_res = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+            if let Err(err) = serve_res {
+                tracing::warn!(error = %err, "LAN pairing HTTP server stopped with error");
+            }
+        });
+
+        tracing::info!(%local_addr, "Started LinkPulse LAN pairing control server");
+
+        Ok(Arc::new(Self {
+            local_addr,
+            state,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            task: Mutex::new(Some(task)),
+        }))
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    pub fn set_allow_remote(&self, allow: bool) {
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.meta.allow_remote = allow;
+    }
+
+    pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) {
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.meta.auth_policy = policy;
+    }
+
+    pub fn set_account_context(
+        &self,
+        account_id: Option<String>,
+        account_hash: Option<String>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+    ) {
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.meta.account_id = account_id;
+        guard.meta.account_hash = account_hash;
+        if account_provider.is_some() {
+            guard.account_provider = account_provider;
+        }
+    }
+
+    pub fn update_host_runtime_info(
+        &self,
+        spki_sha256: Option<String>,
+        capabilities: Option<HostCapabilities>,
+        local_ip: Option<String>,
+    ) {
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(spki) = spki_sha256.filter(|s| !s.trim().is_empty()) {
+            guard.meta.host_spki_sha256 = spki;
+        }
+        if let Some(mut caps) = capabilities {
+            caps.lan_ctrl_port = self.local_addr.port();
+            guard.meta.stream_http_port = caps.stream_http_port;
+            guard.meta.stream_https_port = caps.stream_https_port;
+            guard.meta.capabilities = caps;
+        }
+        if let Some(ip) = local_ip.filter(|s| !s.trim().is_empty()) {
+            guard.meta.local_ip = ip;
+        }
+    }
+
+    pub fn list_pending_requests(&self) -> Vec<LanPairIncomingEvent> {
+        let now = Utc::now();
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired(now);
+        guard
+            .requests
+            .values()
+            .filter(|r| r.status == LanPairStatus::Pending && now < r.expires_at)
+            .map(|r| LanPairIncomingEvent {
+                request_id: r.request_id,
+                client_device_id: r.client_device_id.clone(),
+                client_name: r.client_name.clone(),
+                client_os: r.client_os,
+                client_spki_sha256: r.client_spki_sha256.clone(),
+                sas_code: r.sas_code.clone(),
+                requested_permission: r.requested_permission,
+                expires_at: r.expires_at,
+            })
+            .collect()
+    }
+
+    /// Issues a single-use 180-second 6-digit trust code and `linkpulse://pair?...` QR URI
+    /// for Track B pairing.
+    pub fn create_trust_code(
+        &self,
+        preset: PermissionPreset,
+        custom_permission: Option<LinkPulsePermission>,
+    ) -> Result<LanTrustCodeTicket, LanPairError> {
+        let now = Utc::now();
+        let expires_at = now + ChronoDuration::seconds(TRUST_CODE_TTL_SECS);
+        let permission = custom_permission.unwrap_or_else(|| LinkPulsePermission::from_preset(preset));
+        let code = generate_6_digit_code();
+
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired(now);
+        guard.redeem_limiter.reset();
+
+        guard.trust_codes.insert(
+            code.clone(),
+            ActiveTrustCode {
+                code: code.clone(),
+                permission,
+                expires_at,
+            },
+        );
+
+        let qr_uri = format!(
+            "linkpulse://pair?v=1&id={}&host={}&port={}&code={}&fp={}",
+            guard.meta.device_id,
+            guard.meta.local_ip,
+            guard.meta.lan_ctrl_port,
+            code,
+            guard.meta.host_spki_sha256
+        );
+
+        Ok(LanTrustCodeTicket {
+            code,
+            qr_uri,
+            host_device_id: guard.meta.device_id.clone(),
+            host_spki_sha256: guard.meta.host_spki_sha256.clone(),
+            permission,
+            expires_at,
+        })
+    }
+
+    /// Host user approves or rejects a pending Track A LAN pairing request.
+    pub async fn respond_pair_request(
+        &self,
+        request_id: Uuid,
+        decision: LanPairDecision,
+    ) -> Result<LanPairStatusResponse, LanPairError> {
+        let now = Utc::now();
+
+        let (rec, granted_permission) = {
+            let mut guard = self
+                .state
+                .inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let inner = &mut *guard;
+            inner.prune_expired(now);
+
+            let Some(rec) = inner.requests.get_mut(&request_id) else {
+                return Err(LanPairError::NotFoundOrExpired);
+            };
+            if rec.status != LanPairStatus::Pending {
+                return Err(LanPairError::NotFoundOrExpired);
+            }
+
+            if let Some(permission) = decision.resolved_permission() {
+                (rec.clone(), permission)
+            } else {
+                rec.status = LanPairStatus::Rejected;
+                rec.message = Some("被控端已拒绝本次局域网配对请求".to_string());
+                let client_id = rec.client_device_id.clone();
+                let resp = LanPairStatusResponse {
+                    request_id,
+                    status: LanPairStatus::Rejected,
+                    host_spki_sha256: rec.host_spki_sha256.clone(),
+                    granted_permission: None,
+                    otp_envelope: None,
+                    message: rec.message.clone(),
+                };
+                inner
+                    .client_limiters
+                    .entry(client_id)
+                    .or_default()
+                    .record_failure(now);
+                return Ok(resp);
+            }
+        };
+
+        // Call host_control outside any lock to avoid holding RwLock across .await.
+        let otp_payload =
+            issue_otp_with_fallback(&self.state.host_control, &rec.client_name).await?;
+        let context = sas_envelope_context(
+            rec.request_id,
+            &rec.client_nonce,
+            &rec.host_nonce,
+            &rec.host_spki_sha256,
+        );
+        let envelope = self.state.cipher.seal(
+            &rec.client_cert_pem,
+            &rec.client_spki_sha256,
+            &otp_payload,
+            &context,
+        )?;
+
+        let controller_record = TrustedControllerRecord {
+            client_device_id: rec.client_device_id.clone(),
+            client_name: rec.client_name.clone(),
+            client_os: rec.client_os,
+            client_spki_sha256: rec.client_spki_sha256.clone(),
+            engine_client_uuid: None,
+            permission: granted_permission,
+            always_use_virtual_display: false,
+            origin: TrustOrigin::LanInteractive,
+            account_id: None,
+            trusted_at: now,
+            last_seen_at: Some(now),
+        };
+        if let Err(err) = self.state.trust_store.upsert_controller(controller_record) {
+            tracing::warn!(error = %err, "Failed to persist trusted controller to TrustStore");
+        }
+
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.client_limiters.remove(&rec.client_device_id);
+        guard.pending_promotions.insert(
+            rec.client_spki_sha256.clone(),
+            PendingPermissionPromotion {
+                client_device_id: rec.client_device_id.clone(),
+                client_name: rec.client_name.clone(),
+                client_spki_sha256: rec.client_spki_sha256.clone(),
+                permission: granted_permission,
+                always_use_virtual_display: false,
+                created_at: now,
+            },
+        );
+
+        let entry = guard
+            .requests
+            .get_mut(&request_id)
+            .ok_or(LanPairError::NotFoundOrExpired)?;
+        entry.status = LanPairStatus::Approved;
+        entry.granted_permission = Some(granted_permission);
+        entry.otp_envelope = Some(envelope.clone());
+        entry.message = Some("配对已通过".to_string());
+
+        Ok(LanPairStatusResponse {
+            request_id,
+            status: LanPairStatus::Approved,
+            host_spki_sha256: entry.host_spki_sha256.clone(),
+            granted_permission: Some(granted_permission),
+            otp_envelope: Some(envelope),
+            message: entry.message.clone(),
+        })
+    }
+
+    /// Promotes a newly paired client's permission via `HostControlContract::update_client_permission`,
+    /// overcoming Apollo's 2nd-device default `view|list` permission trap.
+    ///
+    /// `client_spki_or_name` may match the client's `client_spki_sha256`, `client_device_id`, or `client_name`.
+    pub async fn promote_paired_client_permission(
+        &self,
+        client_spki_or_name: &str,
+        engine_client_uuid: Option<&str>,
+    ) -> Result<Option<LinkPulsePermission>, LanPairError> {
+        let lookup = {
+            let guard = self
+                .state
+                .inner
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .pending_promotions
+                .get(client_spki_or_name)
+                .cloned()
+                .or_else(|| {
+                    guard
+                        .pending_promotions
+                        .values()
+                        .find(|p| {
+                            p.client_name == client_spki_or_name
+                                || p.client_device_id == client_spki_or_name
+                        })
+                        .cloned()
+                })
+        };
+
+        let promotion = match lookup {
+            Some(p) => p,
+            None => match self
+                .state
+                .trust_store
+                .get_controller_by_spki(client_spki_or_name)
+            {
+                Some(rec) => PendingPermissionPromotion {
+                    client_device_id: rec.client_device_id,
+                    client_name: rec.client_name,
+                    client_spki_sha256: rec.client_spki_sha256,
+                    permission: rec.permission,
+                    always_use_virtual_display: rec.always_use_virtual_display,
+                    created_at: Utc::now(),
+                },
+                None => return Ok(None),
+            },
+        };
+
+        let resolved_uuid = match engine_client_uuid {
+            Some(uuid) if !uuid.trim().is_empty() => uuid.to_string(),
+            _ => {
+                let clients = self.state.host_control.list_clients().await?;
+                let matched = clients
+                    .iter()
+                    .find(|c| {
+                        c.spki_sha256.as_deref() == Some(promotion.client_spki_sha256.as_str())
+                    })
+                    .or_else(|| clients.iter().rev().find(|c| c.name == promotion.client_name));
+                match matched {
+                    Some(c) => c.uuid.clone(),
+                    None => {
+                        return Err(LanPairError::HostControl(HostControlError::ClientNotFound(
+                            promotion.client_name,
+                        )));
+                    }
+                }
+            }
+        };
+
+        self.state
+            .host_control
+            .update_client_permission(
+                &resolved_uuid,
+                promotion.permission,
+                promotion.always_use_virtual_display,
+            )
+            .await?;
+
+        if let Some(mut rec) = self
+            .state
+            .trust_store
+            .get_controller_by_spki(&promotion.client_spki_sha256)
+        {
+            rec.engine_client_uuid = Some(resolved_uuid);
+            rec.permission = promotion.permission;
+            rec.last_seen_at = Some(Utc::now());
+            let _ = self.state.trust_store.upsert_controller(rec);
+        }
+
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .pending_promotions
+            .remove(&promotion.client_spki_sha256);
+
+        Ok(Some(promotion.permission))
+    }
+
+    /// Scans `host_control.list_clients()` and promotes every newly paired client that still has a
+    /// pending permission promotion recorded.
+    pub async fn promote_all_pending_permissions(&self) -> Result<usize, LanPairError> {
+        let pending: Vec<PendingPermissionPromotion> = {
+            let guard = self
+                .state
+                .inner
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.pending_promotions.values().cloned().collect()
+        };
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let clients = self.state.host_control.list_clients().await?;
+        let mut promoted = 0usize;
+        for item in pending {
+            let matched = clients
+                .iter()
+                .find(|c| c.spki_sha256.as_deref() == Some(item.client_spki_sha256.as_str()))
+                .or_else(|| clients.iter().rev().find(|c| c.name == item.client_name));
+            if let Some(client) = matched {
+                self.state
+                    .host_control
+                    .update_client_permission(
+                        &client.uuid,
+                        item.permission,
+                        item.always_use_virtual_display,
+                    )
+                    .await?;
+                if let Some(mut rec) = self
+                    .state
+                    .trust_store
+                    .get_controller_by_spki(&item.client_spki_sha256)
+                {
+                    rec.engine_client_uuid = Some(client.uuid.clone());
+                    rec.last_seen_at = Some(Utc::now());
+                    let _ = self.state.trust_store.upsert_controller(rec);
+                }
+                let mut guard = self
+                    .state
+                    .inner
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.pending_promotions.remove(&item.client_spki_sha256);
+                promoted += 1;
+            }
+        }
+        Ok(promoted)
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.shutdown_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+        if let Ok(mut guard) = self.task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+impl Drop for LanPairingServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn build_lan_pair_router(state: Arc<LanPairState>) -> Router {
+    Router::new()
+        .route("/lp/v1/info", get(handle_info))
+        .route("/lp/v1/pair/request", post(handle_pair_request))
+        .route("/lp/v1/pair/status/{request_id}", get(handle_pair_status))
+        .route("/lp/v1/pair/redeem", post(handle_pair_redeem))
+        .with_state(state)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LanErrorBody {
+    error: String,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(LanErrorBody {
+                error: self.message,
+                code: Some(self.code.to_string()),
+            }),
+        )
+            .into_response()
+    }
+}
+
+async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBanner> {
+    let mut meta = {
+        let guard = state.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.meta.clone()
+    };
+
+    if let Ok(runtime_status) = state.host_control.status().await {
+        if let Some(spki) = runtime_status
+            .host_spki_sha256
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta.host_spki_sha256 = spki;
+        }
+        if runtime_status.engine_installed || runtime_status.engine_running {
+            let mut caps = runtime_status.capabilities;
+            caps.lan_ctrl_port = meta.lan_ctrl_port;
+            meta.stream_http_port = caps.stream_http_port;
+            meta.stream_https_port = caps.stream_https_port;
+            meta.capabilities = caps;
+        }
+    }
+
+    Json(LanHostBanner {
+        contract_version: HOST_CONTRACT_VERSION,
+        device_id: meta.device_id,
+        device_name: meta.device_name,
+        os: meta.os,
+        arch: meta.arch,
+        allow_remote: meta.allow_remote,
+        auth_policy: meta.auth_policy,
+        account_hash: meta.account_hash,
+        host_spki_sha256: meta.host_spki_sha256,
+        stream_http_port: meta.stream_http_port,
+        stream_https_port: meta.stream_https_port,
+        lan_ctrl_port: meta.lan_ctrl_port,
+        capabilities: meta.capabilities,
+    })
+}
+
+async fn handle_pair_request(
+    State(state): State<Arc<LanPairState>>,
+    Json(req): Json<LanPairRequest>,
+) -> Result<Json<LanPairRequestResponse>, ApiError> {
+    if req.client_device_id.trim().is_empty()
+        || req.client_spki_sha256.trim().is_empty()
+        || req.client_nonce.trim().is_empty()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "缺少必需的客户端标识、SPKI 或随机数",
+        ));
+    }
+
+    // If the caller supplied a real X.509/SPKI PEM, enforce cryptographic binding to client_spki_sha256.
+    if let Ok(computed_spki) = compute_spki_sha256_id(&req.client_cert_pem) {
+        if computed_spki != req.client_spki_sha256 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "客户端证书公钥指纹与声明的 client_spki_sha256 不一致",
+            ));
+        }
+    }
+
+    let now = Utc::now();
+    let (meta, account_provider) = {
+        let mut guard = state.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired(now);
+
+        if !guard.meta.allow_remote {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "remote_disabled",
+                "目标设备当前未开启远程访问",
+            ));
+        }
+        if let Some(limiter) = guard.client_limiters.get_mut(&req.client_device_id) {
+            if limiter.is_cooling_down(now) {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "配对请求失败或被拒绝次数过多，请稍后再试",
+                ));
+            }
+        }
+        if guard.active_pending_count(now) >= MAX_PENDING_PAIR_REQUESTS {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "当前待确认的局域网配对请求已达上限，请稍后再试",
+            ));
+        }
+        (guard.meta.clone(), guard.account_provider.clone())
+    };
+
+    let gate = AuthGate::new(meta.auth_policy)
+        .with_local_account(meta.account_id.clone())
+        .with_account_provider(account_provider);
+
+    let decision = gate
+        .evaluate_pair(&req.client_spki_sha256, req.account_assertion.as_ref())
+        .await
+        .map_err(|err| ApiError::new(StatusCode::FORBIDDEN, "auth_denied", err.to_string()))?;
+
+    if decision == AuthDecision::Deny {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "auth_denied",
+            "当前安全策略拒绝此配对请求",
+        ));
+    }
+
+    let mut host_spki_sha256 = meta.host_spki_sha256.clone();
+    if let Ok(st) = state.host_control.status().await {
+        if let Some(spki) = st.host_spki_sha256.filter(|s| !s.trim().is_empty()) {
+            host_spki_sha256 = spki;
+        }
+    }
+
+    let request_id = if req.request_id.is_nil() {
+        Uuid::new_v4()
+    } else {
+        req.request_id
+    };
+    let host_nonce = Uuid::new_v4().simple().to_string();
+    let sas_code = compute_sas_code(
+        &req.client_spki_sha256,
+        &host_spki_sha256,
+        &req.client_nonce,
+        &host_nonce,
+    );
+    let expires_at = now + ChronoDuration::seconds(PAIR_REQUEST_TTL_SECS);
+
+    if decision == AuthDecision::AllowTrusted {
+        let granted_permission = LinkPulsePermission::from_preset(req.requested_permission);
+        let otp_payload = issue_otp_with_fallback(&state.host_control, &req.client_name)
+            .await
+            .map_err(|err| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "host_control_error",
+                    err.to_string(),
+                )
+            })?;
+        let context =
+            sas_envelope_context(request_id, &req.client_nonce, &host_nonce, &host_spki_sha256);
+        let envelope = state
+            .cipher
+            .seal(
+                &req.client_cert_pem,
+                &req.client_spki_sha256,
+                &otp_payload,
+                &context,
+            )
+            .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "cipher", err.to_string()))?;
+
+        let _ = state.trust_store.upsert_controller(TrustedControllerRecord {
+            client_device_id: req.client_device_id.clone(),
+            client_name: req.client_name.clone(),
+            client_os: req.client_os,
+            client_spki_sha256: req.client_spki_sha256.clone(),
+            engine_client_uuid: None,
+            permission: granted_permission,
+            always_use_virtual_display: false,
+            origin: TrustOrigin::SameAccount,
+            account_id: req
+                .account_assertion
+                .as_ref()
+                .map(|a| a.account_id.clone()),
+            trusted_at: now,
+            last_seen_at: Some(now),
+        });
+
+        let mut guard = state.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.pending_promotions.insert(
+            req.client_spki_sha256.clone(),
+            PendingPermissionPromotion {
+                client_device_id: req.client_device_id.clone(),
+                client_name: req.client_name.clone(),
+                client_spki_sha256: req.client_spki_sha256.clone(),
+                permission: granted_permission,
+                always_use_virtual_display: false,
+                created_at: now,
+            },
+        );
+        guard.requests.insert(
+            request_id,
+            PendingPairRecord {
+                request_id,
+                client_device_id: req.client_device_id,
+                client_name: req.client_name,
+                client_os: req.client_os,
+                client_spki_sha256: req.client_spki_sha256,
+                client_cert_pem: req.client_cert_pem,
+                client_nonce: req.client_nonce,
+                host_nonce: host_nonce.clone(),
+                host_spki_sha256: host_spki_sha256.clone(),
+                sas_code: sas_code.clone(),
+                requested_permission: req.requested_permission,
+                status: LanPairStatus::Approved,
+                granted_permission: Some(granted_permission),
+                otp_envelope: Some(envelope.clone()),
+                message: Some("同账号已自动放行配对".to_string()),
+                expires_at,
+            },
+        );
+
+        return Ok(Json(LanPairRequestResponse {
+            request_id,
+            status: LanPairStatus::Approved,
+            host_device_id: meta.device_id,
+            host_spki_sha256,
+            host_nonce,
+            sas_code,
+            expires_at,
+            otp_envelope: Some(envelope),
+        }));
+    }
+
+    // Interactive Track A confirmation flow: re-check cap atomically under write lock.
+    let incoming_event = LanPairIncomingEvent {
+        request_id,
+        client_device_id: req.client_device_id.clone(),
+        client_name: req.client_name.clone(),
+        client_os: req.client_os,
+        client_spki_sha256: req.client_spki_sha256.clone(),
+        sas_code: sas_code.clone(),
+        requested_permission: req.requested_permission,
+        expires_at,
+    };
+
+    {
+        let mut guard = state.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired(now);
+        if guard.active_pending_count(now) >= MAX_PENDING_PAIR_REQUESTS {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "当前待确认的局域网配对请求已达上限，请稍后再试",
+            ));
+        }
+        guard.requests.insert(
+            request_id,
+            PendingPairRecord {
+                request_id,
+                client_device_id: req.client_device_id,
+                client_name: req.client_name,
+                client_os: req.client_os,
+                client_spki_sha256: req.client_spki_sha256,
+                client_cert_pem: req.client_cert_pem,
+                client_nonce: req.client_nonce,
+                host_nonce: host_nonce.clone(),
+                host_spki_sha256: host_spki_sha256.clone(),
+                sas_code: sas_code.clone(),
+                requested_permission: req.requested_permission,
+                status: LanPairStatus::Pending,
+                granted_permission: None,
+                otp_envelope: None,
+                message: Some("等待被控端确认 6 位核验码".to_string()),
+                expires_at,
+            },
+        );
+    }
+
+    if let Some(ref tx) = state.incoming_tx {
+        let _ = tx.send(incoming_event);
+    }
+
+    Ok(Json(LanPairRequestResponse {
+        request_id,
+        status: LanPairStatus::Pending,
+        host_device_id: meta.device_id,
+        host_spki_sha256,
+        host_nonce,
+        sas_code,
+        expires_at,
+        otp_envelope: None,
+    }))
+}
+
+async fn handle_pair_status(
+    State(state): State<Arc<LanPairState>>,
+    Path(request_id): Path<Uuid>,
+) -> Result<Json<LanPairStatusResponse>, ApiError> {
+    let now = Utc::now();
+    let mut guard = state.inner.write().unwrap_or_else(|e| e.into_inner());
+    guard.prune_expired(now);
+
+    let Some(rec) = guard.requests.get(&request_id) else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found_or_expired",
+            "未找到对应的局域网配对请求",
+        ));
+    };
+
+    Ok(Json(LanPairStatusResponse {
+        request_id: rec.request_id,
+        status: rec.status,
+        host_spki_sha256: rec.host_spki_sha256.clone(),
+        granted_permission: rec.granted_permission,
+        otp_envelope: rec.otp_envelope.clone(),
+        message: rec.message.clone(),
+    }))
+}
+
+async fn handle_pair_redeem(
+    State(state): State<Arc<LanPairState>>,
+    Json(req): Json<LanRedeemRequest>,
+) -> Result<Json<LanRedeemResponse>, ApiError> {
+    if req.client_device_id.trim().is_empty() || req.client_spki_sha256.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "缺少必需的客户端标识或公钥指纹",
+        ));
+    }
+
+    if let Ok(computed_spki) = compute_spki_sha256_id(&req.client_cert_pem) {
+        if computed_spki != req.client_spki_sha256 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "客户端证书公钥指纹与声明的 client_spki_sha256 不一致",
+            ));
+        }
+    }
+
+    let now = Utc::now();
+    let (meta, account_provider) = {
+        let mut guard = state.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired(now);
+
+        if !guard.meta.allow_remote {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "remote_disabled",
+                "目标设备当前未开启远程访问",
+            ));
+        }
+        if guard.redeem_limiter.is_cooling_down(now) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "信任码尝试次数过多，已触发安全冷却，请稍后再试",
+            ));
+        }
+        (guard.meta.clone(), guard.account_provider.clone())
+    };
+
+    // Enforce RemoteAuthPolicy BEFORE checking trust codes (prevents unauthenticated code oracle
+    // when SameAccountRequired is enabled).
+    let gate = AuthGate::new(meta.auth_policy)
+        .with_local_account(meta.account_id.clone())
+        .with_account_provider(account_provider);
+    gate.evaluate_pair(&req.client_spki_sha256, req.account_assertion.as_ref())
+        .await
+        .map_err(|err| ApiError::new(StatusCode::FORBIDDEN, "auth_denied", err.to_string()))?;
+
+    let normalized_code = normalize_trust_code(&req.code);
+    let ticket = {
+        let mut guard = state.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired(now);
+
+        if guard.redeem_limiter.is_cooling_down(now) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "信任码尝试次数过多，已触发安全冷却，请稍后再试",
+            ));
+        }
+
+        match guard.trust_codes.remove(&normalized_code) {
+            Some(found) if now < found.expires_at => {
+                guard.redeem_limiter.reset();
+                found
+            }
+            _ => {
+                let locked_out = guard.redeem_limiter.record_failure(now);
+                if locked_out {
+                    // Burn active trust codes after 3 wrong attempts to defeat brute-force guessing.
+                    guard.trust_codes.clear();
+                    return Err(ApiError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "信任码连续输错 3 次，已作废当前信任码并进入冷却期",
+                    ));
+                }
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_trust_code",
+                    "6 位信任码无效或已过期",
+                ));
+            }
+        }
+    };
+
+    let mut host_spki_sha256 = meta.host_spki_sha256.clone();
+    let mut stream_http_port = meta.stream_http_port;
+    let mut stream_https_port = meta.stream_https_port;
+    if let Ok(st) = state.host_control.status().await {
+        if let Some(spki) = st.host_spki_sha256.filter(|s| !s.trim().is_empty()) {
+            host_spki_sha256 = spki;
+        }
+        if st.engine_installed || st.engine_running {
+            stream_http_port = st.capabilities.stream_http_port;
+            stream_https_port = st.capabilities.stream_https_port;
+        }
+    }
+
+    let otp_payload = issue_otp_with_fallback(&state.host_control, &req.client_name)
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "host_control_error",
+                err.to_string(),
+            )
+        })?;
+    let context = redeem_envelope_context(&ticket.code, &host_spki_sha256);
+    let envelope = state
+        .cipher
+        .seal(
+            &req.client_cert_pem,
+            &req.client_spki_sha256,
+            &otp_payload,
+            &context,
+        )
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "cipher", err.to_string()))?;
+
+    let _ = state.trust_store.upsert_controller(TrustedControllerRecord {
+        client_device_id: req.client_device_id.clone(),
+        client_name: req.client_name.clone(),
+        client_os: req.client_os,
+        client_spki_sha256: req.client_spki_sha256.clone(),
+        engine_client_uuid: None,
+        permission: ticket.permission,
+        always_use_virtual_display: false,
+        origin: TrustOrigin::LanOtpQr,
+        account_id: req
+            .account_assertion
+            .as_ref()
+            .map(|a| a.account_id.clone()),
+        trusted_at: now,
+        last_seen_at: Some(now),
+    });
+
+    {
+        let mut guard = state.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.pending_promotions.insert(
+            req.client_spki_sha256.clone(),
+            PendingPermissionPromotion {
+                client_device_id: req.client_device_id,
+                client_name: req.client_name,
+                client_spki_sha256: req.client_spki_sha256,
+                permission: ticket.permission,
+                always_use_virtual_display: false,
+                created_at: now,
+            },
+        );
+    }
+
+    Ok(Json(LanRedeemResponse {
+        host_device_id: meta.device_id,
+        host_device_name: meta.device_name,
+        host_spki_sha256,
+        granted_permission: ticket.permission,
+        stream_http_port,
+        stream_https_port,
+        otp_envelope: envelope,
+    }))
+}
+
+async fn issue_otp_with_fallback(
+    host_control: &Arc<dyn HostControlContract>,
+    client_name: &str,
+) -> Result<OtpEnvelopePayload, LanPairError> {
+    match host_control.issue_engine_otp(client_name).await {
+        Ok(ticket) => Ok(OtpEnvelopePayload {
+            pin: ticket.pin,
+            passphrase: ticket.passphrase,
+            expires_at: ticket.expires_at,
+            fallback_pin_only: false,
+        }),
+        Err(otp_err) => {
+            tracing::warn!(
+                %client_name,
+                error = %otp_err,
+                "issue_engine_otp failed; falling back to submit_engine_pin"
+            );
+            let pin = generate_4_digit_pin();
+            host_control
+                .submit_engine_pin(&pin, client_name)
+                .await
+                .map_err(LanPairError::HostControl)?;
+            Ok(OtpEnvelopePayload {
+                pin,
+                passphrase: String::new(),
+                expires_at: Utc::now() + ChronoDuration::seconds(TRUST_CODE_TTL_SECS),
+                fallback_pin_only: true,
+            })
+        }
+    }
+}
+
+/// Fetches `GET /lp/v1/info` from a LAN host (always bypassing system HTTP proxies).
+pub async fn fetch_lan_host_banner(
+    host: &str,
+    lan_ctrl_port: u16,
+) -> Result<LanHostBanner, LanPairError> {
+    let client = build_lan_http_client()?;
+    let url = format!("{}/lp/v1/info", lan_base_url(host, lan_ctrl_port));
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| LanPairError::Network(err.to_string()))?;
+    decode_lan_response(resp).await
+}
+
+/// Posts `POST /lp/v1/pair/request` to initiate Track A interactive SAS pairing (`.no_proxy()`).
+pub async fn request_lan_pair(
+    host: &str,
+    lan_ctrl_port: u16,
+    req: &LanPairRequest,
+) -> Result<LanPairRequestResponse, LanPairError> {
+    let client = build_lan_http_client()?;
+    let url = format!("{}/lp/v1/pair/request", lan_base_url(host, lan_ctrl_port));
+    let resp = client
+        .post(url)
+        .json(req)
+        .send()
+        .await
+        .map_err(|err| LanPairError::Network(err.to_string()))?;
+    decode_lan_response(resp).await
+}
+
+/// Polls `GET /lp/v1/pair/status/{request_id}` for approval and encrypted OTP envelope (`.no_proxy()`).
+pub async fn poll_lan_pair_status(
+    host: &str,
+    lan_ctrl_port: u16,
+    request_id: Uuid,
+) -> Result<LanPairStatusResponse, LanPairError> {
+    let client = build_lan_http_client()?;
+    let url = format!(
+        "{}/lp/v1/pair/status/{request_id}",
+        lan_base_url(host, lan_ctrl_port)
+    );
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| LanPairError::Network(err.to_string()))?;
+    decode_lan_response(resp).await
+}
+
+/// Redeems a host-issued 6-digit trust code / QR URI via `POST /lp/v1/pair/redeem` (`.no_proxy()`).
+pub async fn redeem_lan_trust_code(
+    host: &str,
+    lan_ctrl_port: u16,
+    req: &LanRedeemRequest,
+) -> Result<LanRedeemResponse, LanPairError> {
+    let client = build_lan_http_client()?;
+    let url = format!("{}/lp/v1/pair/redeem", lan_base_url(host, lan_ctrl_port));
+    let resp = client
+        .post(url)
+        .json(req)
+        .send()
+        .await
+        .map_err(|err| LanPairError::Network(err.to_string()))?;
+    decode_lan_response(resp).await
+}
+
+fn build_lan_http_client() -> Result<reqwest::Client, LanPairError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| LanPairError::Network(err.to_string()))
+}
+
+fn lan_base_url(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("http://[{trimmed}]:{port}")
+    } else {
+        format!("http://{trimmed}:{port}")
+    }
+}
+
+async fn decode_lan_response<T: DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, LanPairError> {
+    let status = resp.status();
+    if status.is_success() {
+        return resp
+            .json::<T>()
+            .await
+            .map_err(|err| LanPairError::Network(format!("解析局域网配对响应失败: {err}")));
+    }
+
+    let status_u16 = status.as_u16();
+    let parsed_err = resp.json::<LanErrorBody>().await.ok();
+    let code = parsed_err.as_ref().and_then(|e| e.code.as_deref());
+    let message = parsed_err
+        .as_ref()
+        .map(|e| e.error.clone())
+        .unwrap_or_else(|| format!("对端返回 HTTP {status_u16}"));
+
+    match (status_u16, code) {
+        (429, _) | (_, Some("rate_limited")) => Err(LanPairError::RateLimited),
+        (_, Some("invalid_trust_code")) => Err(LanPairError::InvalidTrustCode),
+        (404 | 410, _) | (_, Some("not_found_or_expired")) => Err(LanPairError::NotFoundOrExpired),
+        _ => Err(LanPairError::Remote {
+            status: status_u16,
+            message,
+        }),
+    }
+}
+
+fn generate_6_digit_code() -> String {
+    let mut h = Sha256::new();
+    h.update(Uuid::new_v4().as_bytes());
+    h.update(Uuid::new_v4().as_bytes());
+    let d = h.finalize();
+    let raw = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+    format!("{:06}", raw % 1_000_000)
+}
+
+fn generate_4_digit_pin() -> String {
+    let mut h = Sha256::new();
+    h.update(Uuid::new_v4().as_bytes());
+    let d = h.finalize();
+    let raw = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+    format!("{:04}", raw % 10_000)
+}
+
+/// Computes a short stable hex hash of an account ID for mDNS TXT `ah` / `LanHostBanner`.
+pub fn compute_account_hash(account_id: &str) -> String {
+    let digest = Sha256::digest(account_id.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn finalize_sha256(hasher: Sha256) -> [u8; 32] {
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest[..32]);
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed[..32]);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = finalize_sha256(inner);
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    finalize_sha256(outer)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, LanPairError> {
+    let filtered: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if filtered.is_empty() || filtered.len() % 4 != 0 {
+        return Err(LanPairError::Cipher(
+            "invalid base64 payload length".to_string(),
+        ));
+    }
+
+    let val = |byte: u8| -> Result<u8, LanPairError> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            other => Err(LanPairError::Cipher(format!(
+                "invalid base64 byte: 0x{other:02x}"
+            ))),
+        }
+    };
+
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for (idx, chunk) in filtered.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == filtered.len();
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' || !is_last {
+                return Err(LanPairError::Cipher("misplaced base64 padding".to_string()));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(LanPairError::Cipher("misplaced base64 padding".to_string()));
+            }
+            let v2 = val(chunk[2])?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+        } else {
+            let v2 = val(chunk[2])?;
+            let v3 = val(chunk[3])?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+            out.push(((v2 & 0x03) << 6) | v3);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use linkpulse_proto::{
+        apollo_perm_bits, AccountTrustAssertion, EngineOtpTicket, HostRuntimeStatus,
+        HostSupportLevel, PairedEngineClient, PermissionKind,
+    };
+
+    use super::*;
+
+    struct MockHostControl {
+        host_spki: String,
+        fail_otp: AtomicBool,
+        submitted_pins: Mutex<Vec<(String, String)>>,
+        clients: Mutex<Vec<PairedEngineClient>>,
+    }
+
+    impl MockHostControl {
+        fn new(host_spki: &str) -> Self {
+            Self {
+                host_spki: host_spki.to_string(),
+                fail_otp: AtomicBool::new(false),
+                submitted_pins: Mutex::new(Vec::new()),
+                clients: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn register_apollo_second_device(&self, uuid: &str, name: &str, spki: &str) {
+            // Simulate Apollo's 2nd-device default `view | list` permission trap.
+            let trapped = LinkPulsePermission::from_apollo_bits(
+                apollo_perm_bits::VIEW | apollo_perm_bits::LIST,
+            );
+            self.clients.lock().unwrap().push(PairedEngineClient {
+                uuid: uuid.to_string(),
+                name: name.to_string(),
+                permission: trapped,
+                always_use_virtual_display: false,
+                connected: false,
+                spki_sha256: Some(spki.to_string()),
+                paired_at: Some(Utc::now()),
+            });
+        }
+    }
+
+    #[async_trait]
+    impl HostControlContract for MockHostControl {
+        async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+            let mut st = HostRuntimeStatus::unsupported("mock host");
+            st.support_level = HostSupportLevel::FullHost;
+            st.allow_remote = true;
+            st.engine_installed = true;
+            st.engine_running = true;
+            st.host_spki_sha256 = Some(self.host_spki.clone());
+            Ok(st)
+        }
+
+        async fn probe(&self, _allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+
+        async fn set_allow_remote(
+            &self,
+            _allow: bool,
+        ) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+
+        async fn issue_engine_otp(
+            &self,
+            _client_name: &str,
+        ) -> Result<EngineOtpTicket, HostControlError> {
+            if self.fail_otp.load(Ordering::SeqCst) {
+                return Err(HostControlError::Unsupported);
+            }
+            Ok(EngineOtpTicket {
+                pin: "7391".to_string(),
+                passphrase: "lp-secret-passphrase".to_string(),
+                expires_at: Utc::now() + ChronoDuration::seconds(180),
+                host_spki_sha256: Some(self.host_spki.clone()),
+            })
+        }
+
+        async fn submit_engine_pin(
+            &self,
+            pin: &str,
+            client_name: &str,
+        ) -> Result<(), HostControlError> {
+            self.submitted_pins
+                .lock()
+                .unwrap()
+                .push((pin.to_string(), client_name.to_string()));
+            Ok(())
+        }
+
+        async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+            Ok(self.clients.lock().unwrap().clone())
+        }
+
+        async fn update_client_permission(
+            &self,
+            uuid: &str,
+            perm: LinkPulsePermission,
+            always_vdisp: bool,
+        ) -> Result<(), HostControlError> {
+            let mut guard = self.clients.lock().unwrap();
+            let client = guard
+                .iter_mut()
+                .find(|c| c.uuid == uuid)
+                .ok_or_else(|| HostControlError::ClientNotFound(uuid.to_string()))?;
+            client.permission = perm;
+            client.always_use_virtual_display = always_vdisp;
+            Ok(())
+        }
+
+        async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
+            self.clients.lock().unwrap().retain(|c| c.uuid != uuid);
+            Ok(())
+        }
+
+        async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+            Ok(())
+        }
+
+        async fn send_sas(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+
+        async fn open_permission_settings(
+            &self,
+            _kind: PermissionKind,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sas_code_is_deterministic_formatted_and_input_sensitive() {
+        let s1 = compute_sas_code("spki-client", "spki-host", "nonce-c", "nonce-h");
+        let s2 = compute_sas_code("spki-client", "spki-host", "nonce-c", "nonce-h");
+        assert_eq!(s1, s2);
+        assert_eq!(s1.len(), 7);
+        assert_eq!(&s1[3..4], "-");
+        assert!(s1[..3].chars().all(|c| c.is_ascii_digit()));
+        assert!(s1[4..].chars().all(|c| c.is_ascii_digit()));
+
+        let s3 = compute_sas_code("spki-client-2", "spki-host", "nonce-c", "nonce-h");
+        assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn sha256_otp_cipher_seals_opens_and_rejects_tampering() {
+        let cipher = Sha256StreamOtpCipher::new();
+        let payload = OtpEnvelopePayload {
+            pin: "4829".to_string(),
+            passphrase: "super-secret-passphrase".to_string(),
+            expires_at: Utc::now() + ChronoDuration::seconds(180),
+            fallback_pin_only: false,
+        };
+        let spki = "spki-1111111111111111111111111111111111111111111111111111111111111111";
+        let ctx = b"sas:req-1:nc:nh:spki-host";
+
+        let mut env = cipher.seal("PEM", spki, &payload, ctx).expect("seal");
+        let opened = cipher.open(&env, spki, ctx).expect("open");
+        assert_eq!(opened, payload);
+
+        // Wrong context or SPKI must fail HMAC authentication.
+        assert!(cipher.open(&env, spki, b"wrong-context").is_err());
+        assert!(cipher.open(&env, "spki-other", ctx).is_err());
+
+        // Tampering ciphertext must fail authentication.
+        let mut raw = base64_decode(&env.ciphertext_b64).unwrap();
+        raw[17] ^= 0x01;
+        env.ciphertext_b64 = base64_encode(&raw);
+        assert!(cipher.open(&env, spki, ctx).is_err());
+    }
+
+    #[tokio::test]
+    async fn full_track_a_sas_pair_fallback_and_permission_promotion_flow() {
+        let dir = std::env::temp_dir().join(format!("lp-lan-pair-test-{}", Uuid::new_v4()));
+        let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+        let host_spki = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let client_spki = "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mock_host = Arc::new(MockHostControl::new(host_spki));
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+
+        let meta = LanPairHostMetadata::new(
+            "host-win-1",
+            "主力工作站",
+            DeviceOs::Windows,
+            "127.0.0.1",
+            host_spki,
+        );
+        let server = LanPairingServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            meta,
+            Arc::clone(&trust_store),
+            mock_host.clone(),
+            None,
+            None,
+            Some(incoming_tx),
+        )
+        .await
+        .expect("bind lan pair server");
+        let port = server.port();
+
+        // 1. Fetch host banner via HTTP (.no_proxy())
+        let banner = fetch_lan_host_banner("127.0.0.1", port)
+            .await
+            .expect("fetch banner");
+        assert_eq!(banner.device_id, "host-win-1");
+        assert_eq!(banner.host_spki_sha256, host_spki);
+        assert_eq!(banner.auth_policy, RemoteAuthPolicy::LanLocalTrust);
+
+        // 2. Submit interactive SAS pair request
+        let req_id = Uuid::new_v4();
+        let req = LanPairRequest {
+            request_id: req_id,
+            client_device_id: "mac-ctrl-1".to_string(),
+            client_name: "MacBook Pro".to_string(),
+            client_os: DeviceOs::Macos,
+            client_spki_sha256: client_spki.to_string(),
+            client_cert_pem: "MOCK-PEM".to_string(),
+            client_nonce: "client-nonce-xyz".to_string(),
+            requested_permission: PermissionPreset::FullControl,
+            account_assertion: None,
+        };
+        let resp = request_lan_pair("127.0.0.1", port, &req)
+            .await
+            .expect("pair request");
+        assert_eq!(resp.status, LanPairStatus::Pending);
+        let expected_sas = compute_sas_code(
+            client_spki,
+            host_spki,
+            &req.client_nonce,
+            &resp.host_nonce,
+        );
+        assert_eq!(resp.sas_code, expected_sas);
+
+        // Host UI receives incoming notification with identical SAS
+        let incoming = incoming_rx.recv().await.expect("incoming event");
+        assert_eq!(incoming.request_id, req_id);
+        assert_eq!(incoming.sas_code, expected_sas);
+
+        // 3. Approve on host -> OTP sealed & controller saved in TrustStore
+        server
+            .respond_pair_request(req_id, LanPairDecision::ApproveFullControl)
+            .await
+            .expect("approve");
+
+        // 4. Controller polls status and unseals OTP
+        let status = poll_lan_pair_status("127.0.0.1", port, req_id)
+            .await
+            .expect("poll status");
+        assert_eq!(status.status, LanPairStatus::Approved);
+        let envelope = status.otp_envelope.expect("otp envelope");
+        let ctx = sas_envelope_context(req_id, &req.client_nonce, &resp.host_nonce, host_spki);
+        let payload = Sha256StreamOtpCipher::new()
+            .open(&envelope, client_spki, &ctx)
+            .expect("unseal otp");
+        assert_eq!(payload.pin, "7391");
+        assert_eq!(payload.passphrase, "lp-secret-passphrase");
+        assert!(!payload.fallback_pin_only);
+
+        // 5. Simulate Apollo's 2nd-device `view|list` trap and verify promotion fixes it
+        mock_host.register_apollo_second_device("apollo-client-2", "MacBook Pro", client_spki);
+        let promoted = server
+            .promote_paired_client_permission(client_spki, None)
+            .await
+            .expect("promote");
+        assert_eq!(promoted, Some(LinkPulsePermission::full_control()));
+        let clients = mock_host.list_clients().await.unwrap();
+        assert_eq!(clients[0].permission, LinkPulsePermission::full_control());
+
+        // 6. Verify fallback to submit_engine_pin when issue_engine_otp fails
+        mock_host.fail_otp.store(true, Ordering::SeqCst);
+        let req2 = LanPairRequest {
+            request_id: Uuid::new_v4(),
+            client_nonce: "nonce-fallback".to_string(),
+            ..req.clone()
+        };
+        let resp2 = request_lan_pair("127.0.0.1", port, &req2)
+            .await
+            .expect("pair request 2");
+        let approved2 = server
+            .respond_pair_request(resp2.request_id, LanPairDecision::ApproveViewOnly)
+            .await
+            .expect("approve fallback");
+        let env2 = approved2.otp_envelope.expect("fallback envelope");
+        let ctx2 = sas_envelope_context(
+            resp2.request_id,
+            &req2.client_nonce,
+            &resp2.host_nonce,
+            host_spki,
+        );
+        let payload2 = Sha256StreamOtpCipher::new()
+            .open(&env2, client_spki, &ctx2)
+            .expect("open fallback envelope");
+        assert!(payload2.fallback_pin_only);
+        assert_eq!(payload2.pin.len(), 4);
+        assert_eq!(mock_host.submitted_pins.lock().unwrap().len(), 1);
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn anti_dos_pending_cap_and_three_strike_trust_code_lockout() {
+        let dir = std::env::temp_dir().join(format!("lp-lan-dos-test-{}", Uuid::new_v4()));
+        let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+        let host_spki = "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let client_spki = "spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let mock_host = Arc::new(MockHostControl::new(host_spki));
+
+        let meta = LanPairHostMetadata::new(
+            "host-dos",
+            "Host",
+            DeviceOs::Windows,
+            "127.0.0.1",
+            host_spki,
+        );
+        let server = LanPairingServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            meta,
+            trust_store,
+            mock_host,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind");
+        let port = server.port();
+
+        // Max 3 concurrent pending requests; 4th must be rate limited (429).
+        for i in 0..MAX_PENDING_PAIR_REQUESTS {
+            let req = LanPairRequest {
+                request_id: Uuid::new_v4(),
+                client_device_id: format!("ctrl-{i}"),
+                client_name: format!("Client {i}"),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_spki.to_string(),
+                client_cert_pem: "MOCK-PEM".to_string(),
+                client_nonce: format!("nonce-{i}"),
+                requested_permission: PermissionPreset::FullControl,
+                account_assertion: None,
+            };
+            request_lan_pair("127.0.0.1", port, &req)
+                .await
+                .expect("within pending limit");
+        }
+        let overflow_req = LanPairRequest {
+            request_id: Uuid::new_v4(),
+            client_device_id: "ctrl-overflow".to_string(),
+            client_name: "Overflow".to_string(),
+            client_os: DeviceOs::Macos,
+            client_spki_sha256: client_spki.to_string(),
+            client_cert_pem: "MOCK-PEM".to_string(),
+            client_nonce: "nonce-overflow".to_string(),
+            requested_permission: PermissionPreset::FullControl,
+            account_assertion: None,
+        };
+        assert!(matches!(
+            request_lan_pair("127.0.0.1", port, &overflow_req).await,
+            Err(LanPairError::RateLimited)
+        ));
+
+        // Create a valid 6-digit trust code, fail 3 wrong attempts -> cooldown & valid code burned.
+        let ticket = server
+            .create_trust_code(PermissionPreset::ViewOnly, None)
+            .expect("create trust code");
+        assert_eq!(ticket.code.len(), 6);
+        assert!(ticket.qr_uri.starts_with("linkpulse://pair?"));
+
+        let wrong_code = if ticket.code == "000000" {
+            "999999"
+        } else {
+            "000000"
+        };
+        let make_redeem = |code: &str| LanRedeemRequest {
+            code: code.to_string(),
+            client_device_id: "ctrl-redeem".to_string(),
+            client_name: "iPad".to_string(),
+            client_os: DeviceOs::Ios,
+            client_spki_sha256: client_spki.to_string(),
+            client_cert_pem: "MOCK-PEM".to_string(),
+            account_assertion: None,
+        };
+
+        assert!(matches!(
+            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(wrong_code)).await,
+            Err(LanPairError::InvalidTrustCode)
+        ));
+        assert!(matches!(
+            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(wrong_code)).await,
+            Err(LanPairError::InvalidTrustCode)
+        ));
+        assert!(matches!(
+            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(wrong_code)).await,
+            Err(LanPairError::RateLimited)
+        ));
+        // Even the previously valid code is now rejected during cooldown!
+        assert!(matches!(
+            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(&ticket.code)).await,
+            Err(LanPairError::RateLimited)
+        ));
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn same_account_required_blocks_unauthenticated_and_allows_valid_assertion() {
+        let dir = std::env::temp_dir().join(format!("lp-lan-policy-test-{}", Uuid::new_v4()));
+        let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+        let host_spki = "spki-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let client_spki = "spki-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let mock_host = Arc::new(MockHostControl::new(host_spki));
+
+        let mut meta = LanPairHostMetadata::new(
+            "host-strict",
+            "Strict Host",
+            DeviceOs::Windows,
+            "127.0.0.1",
+            host_spki,
+        );
+        meta.auth_policy = RemoteAuthPolicy::SameAccountRequired;
+        meta.account_id = Some("user-alice".to_string());
+        meta.account_hash = Some(compute_account_hash("user-alice"));
+
+        let server = LanPairingServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            meta,
+            trust_store,
+            mock_host,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind");
+        let port = server.port();
+
+        // Missing assertion must be rejected with 403.
+        let unauth_req = LanPairRequest {
+            request_id: Uuid::new_v4(),
+            client_device_id: "mac-1".to_string(),
+            client_name: "Mac".to_string(),
+            client_os: DeviceOs::Macos,
+            client_spki_sha256: client_spki.to_string(),
+            client_cert_pem: "MOCK-PEM".to_string(),
+            client_nonce: "n1".to_string(),
+            requested_permission: PermissionPreset::FullControl,
+            account_assertion: None,
+        };
+        assert!(matches!(
+            request_lan_pair("127.0.0.1", port, &unauth_req).await,
+            Err(LanPairError::Remote { status: 403, .. })
+        ));
+
+        // Valid same-account assertion auto-approves immediately with OTP envelope.
+        let now = Utc::now();
+        let valid_req = LanPairRequest {
+            request_id: Uuid::new_v4(),
+            account_assertion: Some(AccountTrustAssertion {
+                issuer: "https://control.linkpulse.local".to_string(),
+                account_id: "user-alice".to_string(),
+                account_hash: compute_account_hash("user-alice"),
+                client_device_id: "mac-1".to_string(),
+                client_spki_sha256: client_spki.to_string(),
+                target_device_id: Some("host-strict".to_string()),
+                issued_at: now - ChronoDuration::seconds(5),
+                expires_at: now + ChronoDuration::minutes(5),
+                signature: "valid-sig".to_string(),
+            }),
+            ..unauth_req
+        };
+        let approved = request_lan_pair("127.0.0.1", port, &valid_req)
+            .await
+            .expect("same-account assertion approved");
+        assert_eq!(approved.status, LanPairStatus::Approved);
+        assert!(approved.otp_envelope.is_some());
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

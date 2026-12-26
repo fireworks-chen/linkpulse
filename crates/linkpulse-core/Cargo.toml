@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 hostname.workspace = true
@@ -27,5 +28,4 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 linkpulse-server = { path = "../../server" }

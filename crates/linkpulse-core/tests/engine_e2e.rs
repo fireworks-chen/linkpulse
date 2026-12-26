@@ -1,11 +1,30 @@
-use std::{sync::Arc, time::Duration};
-
-use linkpulse_core::{
-    storage::MemoryCredentialStore, EngineConfig, EngineEvent, LinkPulseEngine,
+use std::{
+    net::{IpAddr, Ipv4Addr, UdpSocket},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use linkpulse_proto::{DeviceStatus, QualityPreset, SessionRequest};
+
+use async_trait::async_trait;
+use chrono::{Duration as ChronoDuration, Utc};
+use linkpulse_core::{
+    compute_account_hash, compute_sas_code, fetch_lan_host_banner, poll_lan_pair_status,
+    redeem_envelope_context, redeem_lan_trust_code, request_lan_pair, rtt::RttResponder,
+    sas_envelope_context, storage::MemoryCredentialStore, AccountDirectoryProvider, AuthGateError,
+    CoreError, DeviceRole, DiscoveredPeer, EngineConfig, EngineEvent, HostControlContract,
+    HostControlError, InMemoryDiscoveryBackend, LanPairError, LinkPulseEngine, OtpEnvelopeCipher,
+    RouteKind, Sha256StreamOtpCipher, TrustOrigin, TrustedHostRecord,
+};
+use linkpulse_proto::{
+    apollo_perm_bits, AccountTrustAssertion, CandidateType, ConnectionCandidate, ConnectionState,
+    DeviceInfo, DeviceOs, DeviceStatus, EngineOtpTicket, HostRuntimeStatus, HostSupportLevel,
+    LanPairDecision, LanPairRequest, LanPairStatus, LanRedeemRequest, LinkPulsePermission,
+    PairedEngineClient, PermissionKind, PermissionPreset, QualityPreset, RemoteAuthPolicy,
+    SessionRequest, VideoCodec, DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
+    DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+};
 use linkpulse_server::{build_router, db::Database, AppState};
 use tokio::net::TcpListener;
+use uuid::Uuid;
 
 async fn spawn_control_server() -> String {
     let db = Database::open_in_memory().expect("in-memory db");
@@ -36,26 +55,170 @@ where
     }
 }
 
+struct MockApolloHostControl {
+    host_spki: String,
+    clients: Mutex<Vec<PairedEngineClient>>,
+}
+
+impl MockApolloHostControl {
+    fn new(host_spki: &str) -> Self {
+        Self {
+            host_spki: host_spki.to_string(),
+            clients: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn simulate_second_device_default_trap(&self, uuid: &str, name: &str, spki: &str) {
+        let trapped =
+            LinkPulsePermission::from_apollo_bits(apollo_perm_bits::VIEW | apollo_perm_bits::LIST);
+        self.clients.lock().unwrap().push(PairedEngineClient {
+            uuid: uuid.to_string(),
+            name: name.to_string(),
+            permission: trapped,
+            always_use_virtual_display: false,
+            connected: false,
+            spki_sha256: Some(spki.to_string()),
+            paired_at: Some(Utc::now()),
+        });
+    }
+}
+
+#[async_trait]
+impl HostControlContract for MockApolloHostControl {
+    async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+        let mut status = HostRuntimeStatus::unsupported("mock full host");
+        status.support_level = HostSupportLevel::FullHost;
+        status.allow_remote = true;
+        status.engine_installed = true;
+        status.engine_running = true;
+        status.host_spki_sha256 = Some(self.host_spki.clone());
+        Ok(status)
+    }
+
+    async fn probe(&self, _allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+        self.status().await
+    }
+
+    async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+        self.status().await
+    }
+
+    async fn issue_engine_otp(&self, _client_name: &str) -> Result<EngineOtpTicket, HostControlError> {
+        Ok(EngineOtpTicket {
+            pin: "6248".to_string(),
+            passphrase: "e2e-otp-passphrase".to_string(),
+            expires_at: Utc::now() + ChronoDuration::seconds(180),
+            host_spki_sha256: Some(self.host_spki.clone()),
+        })
+    }
+
+    async fn submit_engine_pin(&self, _pin: &str, _client_name: &str) -> Result<(), HostControlError> {
+        Ok(())
+    }
+
+    async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+        Ok(self.clients.lock().unwrap().clone())
+    }
+
+    async fn update_client_permission(
+        &self,
+        uuid: &str,
+        perm: LinkPulsePermission,
+        always_vdisp: bool,
+    ) -> Result<(), HostControlError> {
+        let mut guard = self.clients.lock().unwrap();
+        let entry = guard
+            .iter_mut()
+            .find(|c| c.uuid == uuid)
+            .ok_or_else(|| HostControlError::ClientNotFound(uuid.to_string()))?;
+        entry.permission = perm;
+        entry.always_use_virtual_display = always_vdisp;
+        Ok(())
+    }
+
+    async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
+        self.clients.lock().unwrap().retain(|c| c.uuid != uuid);
+        Ok(())
+    }
+
+    async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+        Ok(())
+    }
+
+    async fn send_sas(&self) -> Result<(), HostControlError> {
+        Ok(())
+    }
+
+    async fn open_permission_settings(&self, _kind: PermissionKind) -> Result<(), HostControlError> {
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), HostControlError> {
+        Ok(())
+    }
+}
+
+struct MockAccountProvider {
+    local_account_id: String,
+    expected_signature: String,
+}
+
+#[async_trait]
+impl AccountDirectoryProvider for MockAccountProvider {
+    async fn current_account_id(&self) -> Option<String> {
+        Some(self.local_account_id.clone())
+    }
+
+    async fn verify_assertion(
+        &self,
+        assertion: &AccountTrustAssertion,
+        expected_client_spki: &str,
+    ) -> Result<String, AuthGateError> {
+        if assertion.client_spki_sha256 != expected_client_spki {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "SPKI mismatch".to_string(),
+            ));
+        }
+        if assertion.signature != self.expected_signature {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "invalid signature".to_string(),
+            ));
+        }
+        Ok(assertion.account_id.clone())
+    }
+
+    async fn list_account_devices(&self) -> Result<Vec<DeviceInfo>, CoreError> {
+        Ok(Vec::new())
+    }
+}
+
 #[tokio::test]
 async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
     let server_url = spawn_control_server().await;
 
-    let mut cfg1 = EngineConfig::new(std::env::temp_dir().join("lp-e2e-1"));
+    let dir1 = std::env::temp_dir().join(format!("lp-e2e-1-{}", Uuid::new_v4()));
+    let dir2 = std::env::temp_dir().join(format!("lp-e2e-2-{}", Uuid::new_v4()));
+
+    let mut cfg1 = EngineConfig::new(dir1.clone());
     cfg1.server_url_override = Some(server_url.clone());
     cfg1.device_name_override = Some("主控 MacBook".to_string());
     cfg1.rtt_probe_interval = Duration::from_secs(1);
+    cfg1.lan_ctrl_port = 0;
 
-    let mut cfg2 = EngineConfig::new(std::env::temp_dir().join("lp-e2e-2"));
+    let mut cfg2 = EngineConfig::new(dir2.clone());
     cfg2.server_url_override = Some(server_url.clone());
     cfg2.device_name_override = Some("被控工作站".to_string());
     cfg2.rtt_probe_interval = Duration::from_secs(1);
+    cfg2.lan_ctrl_port = 0;
 
-    let engine1 = LinkPulseEngine::start_with_store(cfg1, Arc::new(MemoryCredentialStore::default()))
-        .await
-        .expect("start engine1");
-    let engine2 = LinkPulseEngine::start_with_store(cfg2, Arc::new(MemoryCredentialStore::default()))
-        .await
-        .expect("start engine2");
+    let engine1 =
+        LinkPulseEngine::start_with_store(cfg1, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start engine1");
+    let engine2 =
+        LinkPulseEngine::start_with_store(cfg2, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start engine2");
 
     // Verify local host state detects real non-empty IP and unique probe ports
     let host1 = engine1.local_host_state();
@@ -124,7 +287,9 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         client_width: 2560,
         client_height: 1440,
         client_fps: 120,
-        client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nE2E\n-----END CERTIFICATE-----".to_string()),
+        client_cert_pem: Some(
+            "-----BEGIN CERTIFICATE-----\nE2E\n-----END CERTIFICATE-----".to_string(),
+        ),
         client_unique_id: Some("0123456789abcdef".to_string()),
         client_name: Some("主控 MacBook".to_string()),
     };
@@ -189,4 +354,586 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
     assert!(!wake_resp.message.is_empty());
 
     engine1.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir1);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test]
+async fn lan_discovery_merges_without_account_login() {
+    let dir = std::env::temp_dir().join(format!("lp-zero-acct-merge-{}", Uuid::new_v4()));
+    let backend = Arc::new(InMemoryDiscoveryBackend::new());
+    let peer_rtt = RttResponder::start(None).await.expect("start rtt responder");
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = false;
+    cfg.discovery_backend = Some(backend.clone());
+    cfg.rtt_probe_interval = Duration::from_secs(60);
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start zero-account engine");
+
+    // Verify no account login and no Control Server WS connection.
+    let auth = engine.auth_state();
+    assert!(!auth.authenticated);
+    assert_eq!(auth.connection_state, ConnectionState::Disconnected);
+
+    let trusted_spki =
+        "spki-1212121212121212121212121212121212121212121212121212121212121212";
+    let offline_spki =
+        "spki-3434343434343434343434343434343434343434343434343434343434343434";
+
+    engine
+        .trust_store()
+        .upsert_host(TrustedHostRecord {
+            device_id: "win-trusted-1".to_string(),
+            name: "主力工作站".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: trusted_spki.to_string(),
+            origin: TrustOrigin::LanInteractive,
+            last_known_addr: Some("127.0.0.1".to_string()),
+            stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
+            stream_https_port: Some(DEFAULT_LINKPULSE_HTTPS_PORT),
+            lan_ctrl_port: Some(DEFAULT_LINKPULSE_LAN_CTRL_PORT),
+            mac_address: Some("AA:BB:CC:DD:EE:11".to_string()),
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        })
+        .expect("persist trusted online host");
+
+    engine
+        .trust_store()
+        .upsert_host(TrustedHostRecord {
+            device_id: "win-offline-2".to_string(),
+            name: "离线渲染机".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: offline_spki.to_string(),
+            origin: TrustOrigin::LanOtpQr,
+            last_known_addr: Some("192.168.1.99".to_string()),
+            stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
+            stream_https_port: Some(DEFAULT_LINKPULSE_HTTPS_PORT),
+            lan_ctrl_port: Some(DEFAULT_LINKPULSE_LAN_CTRL_PORT),
+            mac_address: Some("AA:BB:CC:DD:EE:22".to_string()),
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        })
+        .expect("persist trusted offline host");
+
+    // Discover the trusted host (with matching SPKI) and a new untrusted Mac on LAN.
+    backend.upsert_peer(DiscoveredPeer {
+        protocol_version: 2,
+        device_id: "win-trusted-rotated-id".to_string(),
+        name: "主力工作站".to_string(),
+        os: DeviceOs::Windows,
+        arch: "x86_64".to_string(),
+        role: DeviceRole::HostAndController,
+        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        host_port: DEFAULT_LINKPULSE_HTTP_PORT,
+        https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+        lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+        probe_port: Some(peer_rtt.port()),
+        allow_remote: true,
+        virtual_display: true,
+        codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+        host_spki_sha256: Some(trusted_spki.to_string()),
+        mac_address: Some("AA:BB:CC:DD:EE:11".to_string()),
+        auth_policy: RemoteAuthPolicy::LanLocalTrust,
+        account_hash: None,
+        candidate: ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: format!("127.0.0.1:{DEFAULT_LINKPULSE_HTTP_PORT}"),
+            priority: 110,
+        },
+        rtt_ms: None,
+        last_seen: Utc::now(),
+    });
+
+    backend.upsert_peer(DiscoveredPeer {
+        protocol_version: 2,
+        device_id: "mac-nearby-3".to_string(),
+        name: "附近 MacBook".to_string(),
+        os: DeviceOs::Macos,
+        arch: "aarch64".to_string(),
+        role: DeviceRole::HostAndController,
+        ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77)),
+        host_port: DEFAULT_LINKPULSE_HTTP_PORT,
+        https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+        lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+        probe_port: None,
+        allow_remote: true,
+        virtual_display: false,
+        codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+        host_spki_sha256: Some(
+            "spki-5656565656565656565656565656565656565656565656565656565656565656".to_string(),
+        ),
+        mac_address: None,
+        auth_policy: RemoteAuthPolicy::LanLocalTrust,
+        account_hash: None,
+        candidate: ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: format!("192.168.1.77:{DEFAULT_LINKPULSE_HTTP_PORT}"),
+            priority: 110,
+        },
+        rtt_ms: None,
+        last_seen: Utc::now(),
+    });
+
+    // refresh_devices works without login and measures real RTT for LAN peers!
+    let list = engine
+        .refresh_devices()
+        .await
+        .expect("refresh_devices must succeed without login");
+    assert_eq!(list.len(), 3);
+
+    let views = engine.device_views();
+    assert_eq!(views[0].device.device_id, "win-trusted-1");
+    assert!(views[0].is_trusted);
+    assert!(views[0].discovered_on_lan);
+    assert_eq!(views[0].device.status, DeviceStatus::Online);
+    assert!(views[0].device.latency_ms.is_some());
+    assert!(views[0].device.connection_label.contains("局域网直连"));
+
+    assert_eq!(views[1].device.device_id, "mac-nearby-3");
+    assert!(!views[1].is_trusted);
+    assert!(views[1].discovered_on_lan);
+    assert_eq!(views[1].device.status, DeviceStatus::Online);
+
+    assert_eq!(views[2].device.device_id, "win-offline-2");
+    assert!(views[2].is_trusted);
+    assert!(!views[2].discovered_on_lan);
+    assert_eq!(views[2].device.status, DeviceStatus::Offline);
+
+    // prepare_lan_route works without any account JWT!
+    let route = engine
+        .prepare_lan_route("win-trusted-1")
+        .await
+        .expect("prepare_lan_route must succeed without login");
+    assert_eq!(route.dial_host, "127.0.0.1");
+    assert_eq!(route.stream_http_port, DEFAULT_LINKPULSE_HTTP_PORT);
+    assert_eq!(route.stream_https_port, DEFAULT_LINKPULSE_HTTPS_PORT);
+    assert_eq!(route.lan_ctrl_port, DEFAULT_LINKPULSE_LAN_CTRL_PORT);
+    assert_eq!(route.kind, RouteKind::LanDirect);
+    assert!(!route.is_remote);
+    assert_eq!(route.mtu_packet_size, 1392);
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn offline_trusted_host_wol_without_account_or_server() {
+    let dir = std::env::temp_dir().join(format!("lp-zero-acct-wol-{}", Uuid::new_v4()));
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = false;
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start engine");
+
+    engine
+        .trust_store()
+        .upsert_host(TrustedHostRecord {
+            device_id: "offline-workstation".to_string(),
+            name: "离线工作站".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: "spki-7878787878787878787878787878787878787878787878787878787878787878"
+                .to_string(),
+            origin: TrustOrigin::LanInteractive,
+            last_known_addr: Some("192.168.1.44".to_string()),
+            stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
+            stream_https_port: Some(DEFAULT_LINKPULSE_HTTPS_PORT),
+            lan_ctrl_port: Some(DEFAULT_LINKPULSE_LAN_CTRL_PORT),
+            mac_address: Some("DE:AD:BE:EF:42:99".to_string()),
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        })
+        .expect("save offline trusted host");
+
+    // 1. Verify exact 102-byte magic packet delivered via wake_device_to without login.
+    let rx = UdpSocket::bind("127.0.0.1:0").expect("bind udp listener");
+    rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let target_addr = rx.local_addr().unwrap();
+
+    let mut events = engine.subscribe();
+    let directed = engine
+        .wake_device_to("offline-workstation", target_addr)
+        .expect("directed WOL without login");
+    assert_eq!(directed.mac_address.as_deref(), Some("DE:AD:BE:EF:42:99"));
+    assert_eq!(directed.relayed_agents, 0);
+
+    let mut buf = [0u8; 128];
+    let (len, _) = rx.recv_from(&mut buf).expect("receive WOL magic packet");
+    assert_eq!(len, 102);
+    assert_eq!(&buf[..6], &[0xFF; 6]);
+    for chunk in buf[6..102].chunks_exact(6) {
+        assert_eq!(chunk, &[0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99]);
+    }
+
+    let ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect("wol event timeout")
+        .expect("wol event");
+    assert!(matches!(
+        ev,
+        EngineEvent::WolExecuted {
+            target_device_id,
+            mac_address,
+        } if target_device_id == "offline-workstation" && mac_address == "DE:AD:BE:EF:42:99"
+    ));
+
+    // 2. Verify async wake_device() also succeeds without login or Control Server.
+    let broadcast_resp = engine
+        .wake_device("offline-workstation")
+        .await
+        .expect("zero-account broadcast wake_device must succeed");
+    assert_eq!(broadcast_resp.target_device_id, "offline-workstation");
+    assert_eq!(
+        broadcast_resp.mac_address.as_deref(),
+        Some("DE:AD:BE:EF:42:99")
+    );
+    assert_eq!(broadcast_resp.relayed_agents, 0);
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
+    let dir = std::env::temp_dir().join(format!("lp-sas-e2e-{}", Uuid::new_v4()));
+    let host_spki = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let client_spki = "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.lan_ctrl_port = 0;
+    cfg.host_control = mock_host.clone();
+    cfg.host_spki_sha256 = Some(host_spki.to_string());
+
+    let host_engine =
+        LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start host engine");
+    let ctrl_port = host_engine.lan_ctrl_port().expect("lan pair server active");
+    let mut host_events = host_engine.subscribe();
+
+    // 1. Controller queries GET /lp/v1/info (.no_proxy())
+    let banner = fetch_lan_host_banner("127.0.0.1", ctrl_port)
+        .await
+        .expect("fetch host banner");
+    assert_eq!(banner.host_spki_sha256, host_spki);
+    assert_eq!(banner.auth_policy, RemoteAuthPolicy::LanLocalTrust);
+    assert_eq!(banner.stream_http_port, DEFAULT_LINKPULSE_HTTP_PORT);
+
+    // 2. Controller submits Track A SAS pair request
+    let req_id = Uuid::new_v4();
+    let req = LanPairRequest {
+        request_id: req_id,
+        client_device_id: "mac-ctrl-e2e".to_string(),
+        client_name: "MacBook Pro E2E".to_string(),
+        client_os: DeviceOs::Macos,
+        client_spki_sha256: client_spki.to_string(),
+        client_cert_pem: "MOCK-PEM".to_string(),
+        client_nonce: "nonce-client-e2e".to_string(),
+        requested_permission: PermissionPreset::FullControl,
+        account_assertion: None,
+    };
+    let req_resp = request_lan_pair("127.0.0.1", ctrl_port, &req)
+        .await
+        .expect("request lan pair");
+    assert_eq!(req_resp.status, LanPairStatus::Pending);
+
+    let expected_sas = compute_sas_code(
+        client_spki,
+        host_spki,
+        &req.client_nonce,
+        &req_resp.host_nonce,
+    );
+    assert_eq!(req_resp.sas_code, expected_sas);
+
+    // 3. Host receives EngineEvent::LanPairIncoming with identical deterministic SAS
+    let mut got_incoming = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(EngineEvent::LanPairIncoming {
+            request_id,
+            sas_code,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(300), host_events.recv()).await
+        {
+            if request_id == req_id {
+                assert_eq!(sas_code, expected_sas);
+                got_incoming = true;
+                break;
+            }
+        }
+    }
+    assert!(got_incoming, "host should emit EngineEvent::LanPairIncoming");
+
+    // 4. Host approves with FullControl -> controller polls & decrypts OTP envelope
+    host_engine
+        .respond_lan_pair(req_id, LanPairDecision::ApproveFullControl)
+        .await
+        .expect("approve lan pair");
+
+    let polled = poll_lan_pair_status("127.0.0.1", ctrl_port, req_id)
+        .await
+        .expect("poll status");
+    assert_eq!(polled.status, LanPairStatus::Approved);
+    assert_eq!(
+        polled.granted_permission,
+        Some(LinkPulsePermission::full_control())
+    );
+    let envelope = polled.otp_envelope.expect("encrypted otp envelope");
+    let ctx = sas_envelope_context(req_id, &req.client_nonce, &req_resp.host_nonce, host_spki);
+    let otp = Sha256StreamOtpCipher::new()
+        .open(&envelope, client_spki, &ctx)
+        .expect("open otp envelope");
+    assert_eq!(otp.pin, "6248");
+    assert_eq!(otp.passphrase, "e2e-otp-passphrase");
+
+    // 5. Simulate Apollo 2nd-device `view|list` trap and promote to FullControl
+    mock_host.simulate_second_device_default_trap(
+        "apollo-dev-2",
+        "MacBook Pro E2E",
+        client_spki,
+    );
+    let promoted = host_engine
+        .promote_paired_client_permission(client_spki, None)
+        .await
+        .expect("promote permission");
+    assert_eq!(promoted, Some(LinkPulsePermission::full_control()));
+
+    let engine_clients = mock_host.list_clients().await.unwrap();
+    assert_eq!(engine_clients[0].permission, LinkPulsePermission::full_control());
+    assert_eq!(
+        host_engine
+            .trust_store()
+            .get_controller_by_spki(client_spki)
+            .and_then(|c| c.engine_client_uuid),
+        Some("apollo-dev-2".to_string())
+    );
+
+    host_engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
+    let dir = std::env::temp_dir().join(format!("lp-qr-e2e-{}", Uuid::new_v4()));
+    let host_spki = "spki-9999999999999999999999999999999999999999999999999999999999999999";
+    let client_spki = "spki-8888888888888888888888888888888888888888888888888888888888888888";
+    let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.lan_ctrl_port = 0;
+    cfg.host_control = mock_host;
+    cfg.host_spki_sha256 = Some(host_spki.to_string());
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start engine");
+    let ctrl_port = engine.lan_ctrl_port().expect("lan ctrl port");
+
+    // 1. Issue 6-digit code & trigger 3-strike lockout with wrong codes
+    let ticket = engine
+        .create_lan_trust_code(PermissionPreset::ViewOnly)
+        .expect("create trust code");
+    assert_eq!(ticket.code.len(), 6);
+    assert!(ticket.qr_uri.starts_with("linkpulse://pair?"));
+
+    let wrong = if ticket.code == "111111" {
+        "222222"
+    } else {
+        "111111"
+    };
+    let make_req = |code: String| LanRedeemRequest {
+        code,
+        client_device_id: "ipad-ctrl".to_string(),
+        client_name: "iPad Pro".to_string(),
+        client_os: DeviceOs::Ios,
+        client_spki_sha256: client_spki.to_string(),
+        client_cert_pem: "MOCK-PEM".to_string(),
+        account_assertion: None,
+    };
+
+    assert!(matches!(
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(wrong.to_string())).await,
+        Err(LanPairError::InvalidTrustCode)
+    ));
+    assert!(matches!(
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(wrong.to_string())).await,
+        Err(LanPairError::InvalidTrustCode)
+    ));
+    assert!(matches!(
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(wrong.to_string())).await,
+        Err(LanPairError::RateLimited)
+    ));
+    assert!(matches!(
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(ticket.code.clone())).await,
+        Err(LanPairError::RateLimited)
+    ));
+
+    // 2. Host explicitly issues a fresh trust code -> valid formatted redeem succeeds!
+    let fresh = engine
+        .create_lan_trust_code(PermissionPreset::ViewOnly)
+        .expect("reissue fresh trust code");
+    let dashed = format!("{}-{}", &fresh.code[..3], &fresh.code[3..]);
+    let redeemed = redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(dashed))
+        .await
+        .expect("redeem fresh code");
+    assert_eq!(redeemed.granted_permission, LinkPulsePermission::view_only());
+
+    let ctx = redeem_envelope_context(&fresh.code, host_spki);
+    let otp = Sha256StreamOtpCipher::new()
+        .open(&redeemed.otp_envelope, client_spki, &ctx)
+        .expect("decrypt redeem otp");
+    assert_eq!(otp.pin, "6248");
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
+    let dir = std::env::temp_dir().join(format!("lp-same-acct-e2e-{}", Uuid::new_v4()));
+    let host_spki = "spki-0101010101010101010101010101010101010101010101010101010101010101";
+    let client_spki = "spki-0202020202020202020202020202020202020202020202020202020202020202";
+    let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
+    let provider = Arc::new(MockAccountProvider {
+        local_account_id: "user-alice".to_string(),
+        expected_signature: "sig-ok".to_string(),
+    });
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.lan_ctrl_port = 0;
+    cfg.auth_policy = RemoteAuthPolicy::SameAccountRequired;
+    cfg.host_control = mock_host;
+    cfg.host_spki_sha256 = Some(host_spki.to_string());
+    cfg.account_provider = Some(provider);
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start strict host engine");
+    assert_eq!(engine.auth_policy(), RemoteAuthPolicy::SameAccountRequired);
+    let ctrl_port = engine.lan_ctrl_port().expect("lan ctrl port");
+
+    let ticket = engine
+        .create_lan_trust_code(PermissionPreset::FullControl)
+        .expect("create trust code");
+
+    // 1. Unauthenticated Track A pair request is blocked (HTTP 403).
+    let base_req = LanPairRequest {
+        request_id: Uuid::new_v4(),
+        client_device_id: "mac-strict".to_string(),
+        client_name: "Mac Strict".to_string(),
+        client_os: DeviceOs::Macos,
+        client_spki_sha256: client_spki.to_string(),
+        client_cert_pem: "MOCK-PEM".to_string(),
+        client_nonce: "nonce-strict".to_string(),
+        requested_permission: PermissionPreset::FullControl,
+        account_assertion: None,
+    };
+    assert!(matches!(
+        request_lan_pair("127.0.0.1", ctrl_port, &base_req).await,
+        Err(LanPairError::Remote { status: 403, .. })
+    ));
+
+    // 2. Unauthenticated Track B redeem is ALSO blocked (HTTP 403).
+    let unauth_redeem = LanRedeemRequest {
+        code: ticket.code,
+        client_device_id: "mac-strict".to_string(),
+        client_name: "Mac Strict".to_string(),
+        client_os: DeviceOs::Macos,
+        client_spki_sha256: client_spki.to_string(),
+        client_cert_pem: "MOCK-PEM".to_string(),
+        account_assertion: None,
+    };
+    assert!(matches!(
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &unauth_redeem).await,
+        Err(LanPairError::Remote { status: 403, .. })
+    ));
+
+    // 3. Different account assertion is rejected (HTTP 403).
+    let now = Utc::now();
+    let bob_req = LanPairRequest {
+        request_id: Uuid::new_v4(),
+        account_assertion: Some(AccountTrustAssertion {
+            issuer: "https://control.linkpulse.local".to_string(),
+            account_id: "user-bob".to_string(),
+            account_hash: compute_account_hash("user-bob"),
+            client_device_id: "mac-strict".to_string(),
+            client_spki_sha256: client_spki.to_string(),
+            target_device_id: None,
+            issued_at: now - ChronoDuration::seconds(5),
+            expires_at: now + ChronoDuration::minutes(5),
+            signature: "sig-ok".to_string(),
+        }),
+        ..base_req.clone()
+    };
+    assert!(matches!(
+        request_lan_pair("127.0.0.1", ctrl_port, &bob_req).await,
+        Err(LanPairError::Remote { status: 403, .. })
+    ));
+
+    // 4. Verified same-account assertion auto-approves immediately!
+    let alice_req = LanPairRequest {
+        request_id: Uuid::new_v4(),
+        account_assertion: Some(AccountTrustAssertion {
+            issuer: "https://control.linkpulse.local".to_string(),
+            account_id: "user-alice".to_string(),
+            account_hash: compute_account_hash("user-alice"),
+            client_device_id: "mac-strict".to_string(),
+            client_spki_sha256: client_spki.to_string(),
+            target_device_id: None,
+            issued_at: now - ChronoDuration::seconds(5),
+            expires_at: now + ChronoDuration::minutes(5),
+            signature: "sig-ok".to_string(),
+        }),
+        ..base_req
+    };
+    let approved = request_lan_pair("127.0.0.1", ctrl_port, &alice_req)
+        .await
+        .expect("same-account assertion should be approved");
+    assert_eq!(approved.status, LanPairStatus::Approved);
+    assert!(approved.otp_envelope.is_some());
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn controller_only_role_never_broadcasts_or_opens_lan_pair_port() {
+    let dir = std::env::temp_dir().join(format!("lp-ctrl-only-{}", Uuid::new_v4()));
+    let backend = Arc::new(InMemoryDiscoveryBackend::new());
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.role = DeviceRole::ControllerOnly;
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.discovery_backend = Some(backend.clone());
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start controller-only engine");
+
+    assert_eq!(engine.device_role(), DeviceRole::ControllerOnly);
+    assert!(engine.lan_ctrl_port().is_none());
+    assert!(backend.last_announcement().is_none());
+    assert!(engine.create_lan_trust_code(PermissionPreset::FullControl).is_err());
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

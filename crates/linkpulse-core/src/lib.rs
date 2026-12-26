@@ -3,6 +3,7 @@ pub mod client;
 pub mod discovery;
 pub mod engine;
 pub mod host_control;
+pub mod lan_pair;
 pub mod network;
 pub mod rtt;
 pub mod session;
@@ -13,13 +14,30 @@ pub mod wol;
 
 use linkpulse_proto::{
     CandidateType, ConnectionCandidate, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceStatus,
-    VideoCodec,
+    VideoCodec, DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use thiserror::Error;
 
 pub use crate::auth_policy::{AccountDirectoryProvider, AuthDecision, AuthGate, AuthGateError};
-pub use crate::engine::{AuthSessionState, EngineConfig, EngineEvent, LinkPulseEngine};
+pub use crate::discovery::{
+    decode_txt_properties, encode_txt_properties, DeviceRole, DiscoveredPeer, DiscoveryError,
+    InMemoryDiscoveryBackend, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
+    MdnsSdBackend, UdpBroadcastDiscovery, UdpDiscoveryPacket, DEFAULT_UDP_DISCOVERY_PORT,
+    MDNS_SERVICE_TYPE, MDNS_TXT_PROTOCOL_VERSION,
+};
+pub use crate::engine::{
+    merge_device_registry, AuthSessionState, DeviceRegistry, EngineConfig, EngineEvent,
+    LinkPulseEngine, MergedDeviceView,
+};
 pub use crate::host_control::{HostControlContract, HostControlError, NoopHostControl};
+pub use crate::lan_pair::{
+    compute_account_hash, compute_sas_code, fetch_lan_host_banner, normalize_trust_code,
+    poll_lan_pair_status, redeem_envelope_context, redeem_lan_trust_code, request_lan_pair,
+    sas_envelope_context, LanPairError, LanPairHostMetadata, LanPairIncomingEvent,
+    LanPairingServer, OtpEnvelopeCipher, OtpEnvelopePayload, Sha256StreamOtpCipher,
+    MAX_FAILED_PAIR_ATTEMPTS, MAX_PENDING_PAIR_REQUESTS, PAIR_COOLDOWN_SECS,
+    PAIR_REQUEST_TTL_SECS, TRUST_CODE_TTL_SECS,
+};
 pub use crate::transport::{
     LanDirectTransport, NoopRouteLease, PreparedRoute, ResolvedRoute, RouteKind, RouteLease,
     RouteRequest, TransportError, TransportLayer,
@@ -46,10 +64,21 @@ pub enum CoreError {
     Transport(String),
     #[error("WOL 发送失败: {0}")]
     Wol(#[from] wol::WolError),
+    #[error("信任库错误: {0}")]
+    TrustStore(#[from] trust_store::TrustStoreError),
+    #[error("局域网配对失败: {0}")]
+    LanPair(#[from] lan_pair::LanPairError),
+    #[error("本机被控服务错误: {0}")]
+    HostControl(#[from] host_control::HostControlError),
+    #[error("鉴权策略拒绝: {0}")]
+    AuthGate(#[from] auth_policy::AuthGateError),
 }
 
 /// Phase 0 reference demo devices retained for standalone UI preview / FFI scaffold compatibility.
 pub fn demo_devices() -> Vec<DeviceInfo> {
+    let http_port = DEFAULT_LINKPULSE_HTTP_PORT;
+    let https_port = DEFAULT_LINKPULSE_HTTPS_PORT;
+
     vec![
         DeviceInfo {
             device_id: "workstation".to_string(),
@@ -72,12 +101,12 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             candidates: vec![
                 ConnectionCandidate {
                     candidate_type: CandidateType::LanIpv4,
-                    addr: "192.168.1.88:47989".to_string(),
+                    addr: format!("192.168.1.88:{http_port}"),
                     priority: 100,
                 },
                 ConnectionCandidate {
                     candidate_type: CandidateType::LanIpv6,
-                    addr: "[fe80::1]:47989".to_string(),
+                    addr: format!("[fe80::1]:{http_port}"),
                     priority: 90,
                 },
             ],
@@ -86,8 +115,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             last_seen: None,
             probe_port: Some(47990),
             is_self: false,
-            apollo_http_port: Some(47989),
-            apollo_https_port: Some(47984),
+            apollo_http_port: Some(http_port),
+            apollo_https_port: Some(https_port),
         },
         DeviceInfo {
             device_id: "macbook".to_string(),
@@ -109,7 +138,7 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             },
             candidates: vec![ConnectionCandidate {
                 candidate_type: CandidateType::LanIpv4,
-                addr: "192.168.1.104:47989".to_string(),
+                addr: format!("192.168.1.104:{http_port}"),
                 priority: 100,
             }],
             mac_address: Some("AA:BB:CC:DD:EE:02".to_string()),
@@ -117,8 +146,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             last_seen: None,
             probe_port: Some(47990),
             is_self: false,
-            apollo_http_port: Some(47989),
-            apollo_https_port: Some(47984),
+            apollo_http_port: Some(http_port),
+            apollo_https_port: Some(https_port),
         },
         DeviceInfo {
             device_id: "homepc".to_string(),
@@ -140,7 +169,7 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             },
             candidates: vec![ConnectionCandidate {
                 candidate_type: CandidateType::LanIpv4,
-                addr: "192.168.1.120:47989".to_string(),
+                addr: format!("192.168.1.120:{http_port}"),
                 priority: 100,
             }],
             mac_address: Some("AA:BB:CC:DD:EE:03".to_string()),
@@ -148,8 +177,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             last_seen: None,
             probe_port: Some(47990),
             is_self: false,
-            apollo_http_port: Some(47989),
-            apollo_https_port: Some(47984),
+            apollo_http_port: Some(http_port),
+            apollo_https_port: Some(https_port),
         },
     ]
 }

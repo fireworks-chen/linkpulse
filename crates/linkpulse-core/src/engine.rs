@@ -1,34 +1,50 @@
 use std::{
     collections::HashMap,
+    fmt::{self, Write as _},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
+use chrono::{DateTime, Utc};
 use linkpulse_proto::{
-    AuthResponse, ConnectionState, DeviceInfo, DeviceStatus, LocalHostState, LoginRequest,
+    AuthResponse, CandidateType, ConnectionCandidate, ConnectionState, DeviceCapabilities,
+    DeviceInfo, DeviceOs, DeviceStatus, HostRuntimeStatus, LanPairDecision, LanPairStatusResponse,
+    LanTrustCodeTicket, LinkPulsePermission, LocalHostState, LoginRequest, PermissionPreset,
     QrSessionConfirmResponse, QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset,
-    RegisterRequest, SessionGrant, SessionRequest, SignalingMessage, UserProfile,
-    WakeDeviceResponse,
+    RegisterRequest, RemoteAuthPolicy, SessionGrant, SessionRequest, SignalingMessage, UserProfile,
+    VideoCodec, WakeDeviceResponse, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{broadcast, mpsc, Mutex as AsyncMutex, watch},
+    sync::{broadcast, mpsc, watch, Mutex as AsyncMutex},
     task::JoinHandle,
 };
 use uuid::Uuid;
 
 use crate::{
+    auth_policy::AccountDirectoryProvider,
     client::{normalize_base_url, run_signaling_loop, ControlClient},
-    discovery::{DiscoveredPeer, LanDiscovery, LocalMdnsAnnouncement},
-    network::{LocalMachineProfile, DEFAULT_HOST_PORT},
+    discovery::{
+        DeviceRole, DiscoveredPeer, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
+        DEFAULT_UDP_DISCOVERY_PORT,
+    },
+    host_control::{HostControlContract, NoopHostControl},
+    lan_pair::{
+        compute_account_hash, LanPairError, LanPairHostMetadata, LanPairIncomingEvent,
+        LanPairingServer, OtpEnvelopeCipher,
+    },
+    network::LocalMachineProfile,
     rtt::{probe_device_rtt, RttResponder, DEFAULT_PROBE_PORT},
     storage::{CredentialStore, FileCredentialStore, PersistedState, DEFAULT_SERVER_URL},
-    transport::{LanDirectTransport, ResolvedRoute, TransportLayer},
+    transport::{LanDirectTransport, PreparedRoute, ResolvedRoute, RouteRequest, TransportLayer},
+    trust_store::{TrustOrigin, TrustStore, TrustedHostRecord},
     wol, CoreError,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub server_url_override: Option<String>,
@@ -36,6 +52,51 @@ pub struct EngineConfig {
     pub host_port: u16,
     pub enable_mdns: bool,
     pub rtt_probe_interval: Duration,
+    /// LAN role (`HostAndController` by default; `ControllerOnly` never advertises or binds 48191).
+    pub role: DeviceRole,
+    /// Built-in LAN pairing HTTP control port (default `48191`; pass `0` for ephemeral in tests).
+    pub lan_ctrl_port: u16,
+    /// Policy governing incoming LAN pairing & sessions (`LanLocalTrust` by default).
+    pub auth_policy: RemoteAuthPolicy,
+    /// Cross-platform host controller (`NoopHostControl` by default).
+    pub host_control: Arc<dyn HostControlContract>,
+    /// Optional explicit host SPKI fingerprint override (`"spki-<64hex>"`).
+    pub host_spki_sha256: Option<String>,
+    /// Enables lightweight UDP broadcast discovery fallback (`48192`).
+    pub enable_udp_discovery: bool,
+    /// UDP broadcast discovery fallback port (default `48192`).
+    pub udp_discovery_port: u16,
+    /// Starts the embedded LAN pairing HTTP server when `role == HostAndController`.
+    pub enable_lan_pair_server: bool,
+    /// Optional custom [`LanBrowserBackend`] (e.g. mobile native bridge or `InMemoryDiscoveryBackend`).
+    pub discovery_backend: Option<Arc<dyn LanBrowserBackend>>,
+    /// Optional custom [`OtpEnvelopeCipher`] (e.g. OpenSSL RSA-OAEP from `linkpulse-stream`).
+    pub otp_cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+    /// Optional Control Server account verifier / directory hook for `SameAccountRequired`.
+    pub account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("data_dir", &self.data_dir)
+            .field("server_url_override", &self.server_url_override)
+            .field("device_name_override", &self.device_name_override)
+            .field("host_port", &self.host_port)
+            .field("enable_mdns", &self.enable_mdns)
+            .field("rtt_probe_interval", &self.rtt_probe_interval)
+            .field("role", &self.role)
+            .field("lan_ctrl_port", &self.lan_ctrl_port)
+            .field("auth_policy", &self.auth_policy)
+            .field("host_spki_sha256", &self.host_spki_sha256)
+            .field("enable_udp_discovery", &self.enable_udp_discovery)
+            .field("udp_discovery_port", &self.udp_discovery_port)
+            .field("enable_lan_pair_server", &self.enable_lan_pair_server)
+            .field("has_custom_discovery_backend", &self.discovery_backend.is_some())
+            .field("has_custom_otp_cipher", &self.otp_cipher.is_some())
+            .field("has_account_provider", &self.account_provider.is_some())
+            .finish()
+    }
 }
 
 impl EngineConfig {
@@ -44,9 +105,20 @@ impl EngineConfig {
             data_dir,
             server_url_override: None,
             device_name_override: None,
-            host_port: DEFAULT_HOST_PORT,
+            host_port: DEFAULT_LINKPULSE_HTTP_PORT,
             enable_mdns: true,
             rtt_probe_interval: Duration::from_secs(4),
+            role: DeviceRole::HostAndController,
+            lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+            auth_policy: RemoteAuthPolicy::LanLocalTrust,
+            host_control: Arc::new(NoopHostControl::default()),
+            host_spki_sha256: None,
+            enable_udp_discovery: true,
+            udp_discovery_port: DEFAULT_UDP_DISCOVERY_PORT,
+            enable_lan_pair_server: true,
+            discovery_backend: None,
+            otp_cipher: None,
+            account_provider: None,
         }
     }
 }
@@ -57,6 +129,21 @@ pub struct AuthSessionState {
     pub server_url: String,
     pub user: Option<UserProfile>,
     pub connection_state: ConnectionState,
+}
+
+/// Rich three-source merged device view (`TrustStore ∪ LanDiscovery ∪ Option<ServerDevices>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedDeviceView {
+    pub device: DeviceInfo,
+    pub is_trusted: bool,
+    pub discovered_on_lan: bool,
+    pub from_account_directory: bool,
+    #[serde(default)]
+    pub host_spki_sha256: Option<String>,
+    pub lan_ctrl_port: u16,
+    pub auth_policy: RemoteAuthPolicy,
+    #[serde(default)]
+    pub trust_origin: Option<TrustOrigin>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +175,19 @@ pub enum EngineEvent {
         method: String,
         error: Option<String>,
     },
+    /// Incoming Track A interactive LAN pairing request requiring user confirmation & SAS check.
+    LanPairIncoming {
+        request_id: Uuid,
+        client_device_id: String,
+        client_name: String,
+        client_os: DeviceOs,
+        client_spki_sha256: String,
+        sas_code: String,
+        requested_permission: PermissionPreset,
+        expires_at: DateTime<Utc>,
+    },
+    /// Real-time host status snapshot emitted after [`LinkPulseEngine::refresh_host_status`].
+    HostStatusUpdated(HostRuntimeStatus),
 }
 
 struct SignalingRuntime {
@@ -108,16 +208,80 @@ impl SignalingRuntime {
 struct SharedState {
     persisted: PersistedState,
     profile: LocalMachineProfile,
+    role: DeviceRole,
+    auth_policy: RemoteAuthPolicy,
+    host_spki_sha256: String,
+    lan_ctrl_port: u16,
     connection_state: ConnectionState,
     server_devices: HashMap<String, DeviceInfo>,
+    server_updated_at: HashMap<String, DateTime<Utc>>,
     rtt_map: HashMap<String, u32>,
     active_sessions: u32,
 }
 
+impl SharedState {
+    fn build_announcement(&self) -> LocalMdnsAnnouncement {
+        let account_hash = self
+            .persisted
+            .user
+            .as_ref()
+            .map(|u| compute_account_hash(&u.user_id));
+        LocalMdnsAnnouncement {
+            protocol_version: crate::discovery::MDNS_TXT_PROTOCOL_VERSION,
+            device_id: self.profile.device_id.clone(),
+            name: self.profile.device_name.clone(),
+            os: self.profile.os,
+            arch: std::env::consts::ARCH.to_string(),
+            role: self.role,
+            local_ip: self.profile.local_ip.clone(),
+            host_port: self.profile.host_port,
+            https_port: self.profile.host_port.saturating_sub(5),
+            lan_ctrl_port: self.lan_ctrl_port,
+            probe_port: self.profile.probe_port,
+            allow_remote: self.persisted.allow_remote,
+            virtual_display: self.profile.capabilities.virtual_display,
+            codecs: self.profile.capabilities.codecs.clone(),
+            host_spki_sha256: Some(self.host_spki_sha256.clone()),
+            mac_address: self.profile.mac_address.clone(),
+            auth_policy: self.auth_policy,
+            account_hash,
+        }
+    }
+}
+
+/// Stateless helper namespace implementing three-source LAN-first device merging.
+pub struct DeviceRegistry;
+
+impl DeviceRegistry {
+    /// Merges `TrustStore ∪ LanDiscovery ∪ Option<ServerDevices>`, deduplicating by both
+    /// `device_id` and `spki_sha256`, enriching real RTT and trust provenance.
+    pub fn merge(
+        trusted_hosts: &[TrustedHostRecord],
+        lan_peers: &HashMap<String, DiscoveredPeer>,
+        server_devices: &HashMap<String, DeviceInfo>,
+        server_updated_at: &HashMap<String, DateTime<Utc>>,
+        rtt_map: &HashMap<String, u32>,
+        self_device_id: &str,
+    ) -> Vec<MergedDeviceView> {
+        merge_device_registry(
+            trusted_hosts,
+            lan_peers,
+            server_devices,
+            server_updated_at,
+            rtt_map,
+            self_device_id,
+        )
+    }
+}
+
 pub struct LinkPulseEngine {
     store: Arc<dyn CredentialStore>,
+    trust_store: Arc<TrustStore>,
+    host_control: Arc<dyn HostControlContract>,
+    account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
     shared: Arc<RwLock<SharedState>>,
     discovery: Option<Arc<LanDiscovery>>,
+    lan_pair_server: Option<Arc<LanPairingServer>>,
     _rtt_responder: RttResponder,
     signaling: AsyncMutex<Option<SignalingRuntime>>,
     events_tx: broadcast::Sender<EngineEvent>,
@@ -142,6 +306,16 @@ impl LinkPulseEngine {
             persisted.server_url = DEFAULT_SERVER_URL.to_string();
         }
 
+        let trust_store_existed = config.data_dir.join("linkpulse_trust.json").exists();
+        let trust_store = Arc::new(TrustStore::open(&config.data_dir)?);
+        let effective_policy =
+            if trust_store_existed && config.auth_policy == RemoteAuthPolicy::LanLocalTrust {
+                trust_store.auth_policy()
+            } else {
+                let _ = trust_store.set_auth_policy(config.auth_policy);
+                config.auth_policy
+            };
+
         let rtt_responder = RttResponder::start(Some(DEFAULT_PROBE_PORT))
             .await
             .map_err(|err| CoreError::Network(format!("failed to bind RTT probe port: {err}")))?;
@@ -158,20 +332,64 @@ impl LinkPulseEngine {
             probe_port,
         );
 
-        let discovery = if config.enable_mdns {
-            let announcement = LocalMdnsAnnouncement {
-                device_id: profile.device_id.clone(),
-                name: profile.device_name.clone(),
-                os: profile.os,
-                local_ip: profile.local_ip.clone(),
-                host_port: profile.host_port,
-                probe_port: profile.probe_port,
-                allow_remote: persisted.allow_remote,
-            };
-            match LanDiscovery::start(announcement) {
-                Ok(disc) => Some(Arc::new(disc)),
+        let initial_host_status = config.host_control.status().await.ok();
+        let host_spki_sha256 = config
+            .host_spki_sha256
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                initial_host_status
+                    .as_ref()
+                    .and_then(|s| s.host_spki_sha256.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| derive_fallback_host_spki(&profile.device_id));
+
+        let (pair_incoming_tx, mut pair_incoming_rx) =
+            mpsc::unbounded_channel::<LanPairIncomingEvent>();
+
+        let mut bound_lan_ctrl_port = config.lan_ctrl_port;
+        let lan_pair_server = if config.role.can_host() && config.enable_lan_pair_server {
+            let mut meta = LanPairHostMetadata::new(
+                profile.device_id.clone(),
+                profile.device_name.clone(),
+                profile.os,
+                profile.local_ip.clone(),
+                host_spki_sha256.clone(),
+            );
+            meta.allow_remote = persisted.allow_remote;
+            meta.stream_http_port = profile.host_port;
+            meta.stream_https_port = profile.host_port.saturating_sub(5);
+            meta.lan_ctrl_port = config.lan_ctrl_port;
+            meta.auth_policy = effective_policy;
+            meta.account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
+            meta.account_hash = persisted
+                .user
+                .as_ref()
+                .map(|u| compute_account_hash(&u.user_id));
+            if let Some(ref st) = initial_host_status {
+                if st.engine_installed || st.engine_running {
+                    meta.capabilities = st.capabilities.clone();
+                }
+            }
+
+            match LanPairingServer::start(
+                config.lan_ctrl_port,
+                meta,
+                Arc::clone(&trust_store),
+                Arc::clone(&config.host_control),
+                config.otp_cipher.clone(),
+                config.account_provider.clone(),
+                Some(pair_incoming_tx),
+            )
+            .await
+            {
+                Ok(server) => {
+                    bound_lan_ctrl_port = server.port();
+                    Some(server)
+                }
                 Err(err) => {
-                    tracing::warn!(error = %err, "mDNS unavailable; continuing with Control Server candidates");
+                    tracing::warn!(error = %err, "Failed to start LAN pairing control server");
                     None
                 }
             }
@@ -180,28 +398,93 @@ impl LinkPulseEngine {
         };
 
         let should_connect = persisted.access_token.is_some();
-        let (events_tx, _) = broadcast::channel(64);
+        let (events_tx, _) = broadcast::channel(128);
         let shared = Arc::new(RwLock::new(SharedState {
             persisted,
             profile,
+            role: config.role,
+            auth_policy: effective_policy,
+            host_spki_sha256,
+            lan_ctrl_port: bound_lan_ctrl_port,
             connection_state: ConnectionState::Disconnected,
             server_devices: HashMap::new(),
+            server_updated_at: HashMap::new(),
             rtt_map: HashMap::new(),
             active_sessions: 0,
         }));
 
+        let initial_announcement = {
+            let guard = shared.read().expect("shared state poisoned");
+            guard.build_announcement()
+        };
+
+        let discovery = if let Some(custom_backend) = config.discovery_backend {
+            let _ = custom_backend.update_announcement(&initial_announcement);
+            let udp = if config.enable_udp_discovery {
+                crate::discovery::UdpBroadcastDiscovery::start(
+                    config.udp_discovery_port,
+                    initial_announcement,
+                )
+                .ok()
+                .map(Arc::new)
+            } else {
+                None
+            };
+            Some(Arc::new(LanDiscovery::with_backend(custom_backend, udp)))
+        } else if config.enable_mdns || config.enable_udp_discovery {
+            match LanDiscovery::start_with_options(
+                initial_announcement,
+                config.enable_mdns,
+                config.enable_udp_discovery,
+                config.udp_discovery_port,
+            ) {
+                Ok(disc) => Some(Arc::new(disc)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "LAN discovery unavailable; continuing with TrustStore / optional Control Server");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let engine = Arc::new(Self {
             store,
+            trust_store,
+            host_control: config.host_control,
+            account_provider: config.account_provider,
             shared,
             discovery,
+            lan_pair_server,
             _rtt_responder: rtt_responder,
             signaling: AsyncMutex::new(None),
             events_tx,
             background_tasks: AsyncMutex::new(Vec::new()),
         });
 
+        // Forward incoming Track A LAN pairing notifications into EngineEvent::LanPairIncoming.
+        {
+            let events_tx_pair = engine.events_tx.clone();
+            let mut tasks = engine.background_tasks.lock().await;
+            tasks.push(tokio::spawn(async move {
+                while let Some(ev) = pair_incoming_rx.recv().await {
+                    let _ = events_tx_pair.send(EngineEvent::LanPairIncoming {
+                        request_id: ev.request_id,
+                        client_device_id: ev.client_device_id,
+                        client_name: ev.client_name,
+                        client_os: ev.client_os,
+                        client_spki_sha256: ev.client_spki_sha256,
+                        sas_code: ev.sas_code,
+                        requested_permission: ev.requested_permission,
+                        expires_at: ev.expires_at,
+                    });
+                }
+            }));
+        }
+
         engine.spawn_background_workers(config.rtt_probe_interval).await;
 
+        // Only open Control Server WS when explicitly signed in (LAN-first zero-account by default).
         if should_connect {
             engine.start_signaling().await;
         }
@@ -211,6 +494,48 @@ impl LinkPulseEngine {
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events_tx.subscribe()
+    }
+
+    pub fn trust_store(&self) -> Arc<TrustStore> {
+        Arc::clone(&self.trust_store)
+    }
+
+    pub fn host_control(&self) -> Arc<dyn HostControlContract> {
+        Arc::clone(&self.host_control)
+    }
+
+    pub fn device_role(&self) -> DeviceRole {
+        self.shared
+            .read()
+            .expect("shared state poisoned")
+            .role
+    }
+
+    pub fn lan_ctrl_port(&self) -> Option<u16> {
+        self.lan_pair_server.as_ref().map(|s| s.port())
+    }
+
+    pub fn auth_policy(&self) -> RemoteAuthPolicy {
+        self.shared
+            .read()
+            .expect("shared state poisoned")
+            .auth_policy
+    }
+
+    pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) -> Result<RemoteAuthPolicy, CoreError> {
+        self.trust_store.set_auth_policy(policy)?;
+        let ann = {
+            let mut guard = self.shared.write().expect("shared state poisoned");
+            guard.auth_policy = policy;
+            guard.build_announcement()
+        };
+        if let Some(ref server) = self.lan_pair_server {
+            server.set_auth_policy(policy);
+        }
+        if let Some(ref disc) = self.discovery {
+            let _ = disc.update_announcement(&ann);
+        }
+        Ok(policy)
     }
 
     pub fn auth_state(&self) -> AuthSessionState {
@@ -237,7 +562,7 @@ impl LinkPulseEngine {
         raw_url: String,
     ) -> Result<AuthSessionState, CoreError> {
         let normalized = normalize_base_url(&raw_url)?;
-        let changed = {
+        let (changed, ann) = {
             let mut guard = self.shared.write().expect("shared state poisoned");
             let changed = guard.persisted.server_url != normalized;
             guard.persisted.server_url = normalized;
@@ -245,15 +570,22 @@ impl LinkPulseEngine {
                 guard.persisted.access_token = None;
                 guard.persisted.user = None;
                 guard.server_devices.clear();
+                guard.server_updated_at.clear();
                 guard.rtt_map.clear();
                 guard.connection_state = ConnectionState::Disconnected;
             }
             self.store.save(&guard.persisted)?;
-            changed
+            (changed, guard.build_announcement())
         };
 
         if changed {
             self.stop_signaling().await;
+            if let Some(ref server) = self.lan_pair_server {
+                server.set_account_context(None, None, None);
+            }
+            if let Some(ref disc) = self.discovery {
+                let _ = disc.update_announcement(&ann);
+            }
             self.emit_devices_updated();
             let _ = self
                 .events_tx
@@ -294,14 +626,22 @@ impl LinkPulseEngine {
 
     pub async fn logout(self: &Arc<Self>) -> Result<(), CoreError> {
         self.stop_signaling().await;
-        {
+        let ann = {
             let mut guard = self.shared.write().expect("shared state poisoned");
             guard.persisted.access_token = None;
             guard.persisted.user = None;
             guard.server_devices.clear();
+            guard.server_updated_at.clear();
             guard.rtt_map.clear();
             guard.connection_state = ConnectionState::Disconnected;
             self.store.save(&guard.persisted)?;
+            guard.build_announcement()
+        };
+        if let Some(ref server) = self.lan_pair_server {
+            server.set_account_context(None, None, None);
+        }
+        if let Some(ref disc) = self.discovery {
+            let _ = disc.update_announcement(&ann);
         }
         self.emit_devices_updated();
         let _ = self
@@ -333,36 +673,89 @@ impl LinkPulseEngine {
         client.confirm_qr(&token, qr_id).await
     }
 
+    /// Refreshes the device list.
+    ///
+    /// - When signed in (or backed by an [`AccountDirectoryProvider`]), refreshes remote account devices.
+    /// - When unauthenticated (LAN-first mode), triggers an active LAN discovery probe and RTT refresh
+    ///   without requiring an account login.
     pub async fn refresh_devices(&self) -> Result<Vec<DeviceInfo>, CoreError> {
-        let token = self.require_token()?;
-        let client = self.control_client()?;
-        let list = client.list_devices(&token).await?;
-        {
+        if let Some(ref disc) = self.discovery {
+            disc.trigger_probe();
+        }
+
+        if let Some(ref provider) = self.account_provider {
+            if let Ok(list) = provider.list_account_devices().await {
+                let now = Utc::now();
+                let mut guard = self.shared.write().expect("shared state poisoned");
+                guard.server_devices.clear();
+                guard.server_updated_at.clear();
+                for dev in list {
+                    guard.server_updated_at.insert(dev.device_id.clone(), now);
+                    guard.server_devices.insert(dev.device_id.clone(), dev);
+                }
+            }
+        } else if let Ok(token) = self.require_token() {
+            let client = self.control_client()?;
+            let list = client.list_devices(&token).await?;
+            let now = Utc::now();
             let mut guard = self.shared.write().expect("shared state poisoned");
             guard.server_devices.clear();
+            guard.server_updated_at.clear();
             for dev in list {
+                guard.server_updated_at.insert(dev.device_id.clone(), now);
                 guard.server_devices.insert(dev.device_id.clone(), dev);
             }
         }
+
+        self.probe_all_online_once().await;
         let merged = self.devices();
-        let _ = self.events_tx.send(EngineEvent::DevicesUpdated(merged.clone()));
+        let _ = self
+            .events_tx
+            .send(EngineEvent::DevicesUpdated(merged.clone()));
         Ok(merged)
     }
 
-    pub fn devices(&self) -> Vec<DeviceInfo> {
-        let mdns_peers = self
+    /// Returns the rich three-source merged device views (`TrustStore ∪ LanDiscovery ∪ Option<ServerDevices>`).
+    pub fn device_views(&self) -> Vec<MergedDeviceView> {
+        let trusted_hosts = self.trust_store.list_hosts();
+        let lan_peers = self
             .discovery
             .as_ref()
             .map(|d| d.peers())
             .unwrap_or_default();
 
         let guard = self.shared.read().expect("shared state poisoned");
-        merge_devices(
+        DeviceRegistry::merge(
+            &trusted_hosts,
+            &lan_peers,
             &guard.server_devices,
-            &mdns_peers,
+            &guard.server_updated_at,
             &guard.rtt_map,
             &guard.profile.device_id,
         )
+    }
+
+    /// Returns the merged `DeviceInfo` list (fully available with zero account login & zero Control Server).
+    pub fn devices(&self) -> Vec<DeviceInfo> {
+        self.device_views()
+            .into_iter()
+            .map(|view| view.device)
+            .collect()
+    }
+
+    /// Returns `true` if `device_id` (or its live LAN SPKI) is present in the local [`TrustStore`].
+    pub fn is_device_trusted(&self, device_id: &str) -> bool {
+        if self.trust_store.get_host(device_id).is_some() {
+            return true;
+        }
+        if let Some(ref disc) = self.discovery {
+            if let Some(peer) = disc.peers().get(device_id) {
+                if let Some(ref spki) = peer.host_spki_sha256 {
+                    return self.trust_store.get_host_by_spki(spki).is_some();
+                }
+            }
+        }
+        false
     }
 
     pub fn local_host_state(&self) -> LocalHostState {
@@ -400,15 +793,7 @@ impl LinkPulseEngine {
                 mac_address: guard.profile.mac_address.clone(),
                 probe_port: Some(guard.profile.probe_port),
             };
-            let mdns_ann = LocalMdnsAnnouncement {
-                device_id: guard.profile.device_id.clone(),
-                name: guard.profile.device_name.clone(),
-                os: guard.profile.os,
-                local_ip: guard.profile.local_ip.clone(),
-                host_port: guard.profile.host_port,
-                probe_port: guard.profile.probe_port,
-                allow_remote: allow,
-            };
+            let mdns_ann = guard.build_announcement();
             let host_state = LocalHostState {
                 allow_remote: allow,
                 local_ip: guard.profile.local_ip.clone(),
@@ -421,6 +806,10 @@ impl LinkPulseEngine {
             };
             (host_state, update_msg, mdns_ann)
         };
+
+        if let Some(ref server) = self.lan_pair_server {
+            server.set_allow_remote(allow);
+        }
 
         if let Some(ref disc) = self.discovery {
             let _ = disc.update_announcement(&mdns_ann);
@@ -435,6 +824,49 @@ impl LinkPulseEngine {
             .send(EngineEvent::HostStateUpdated(host_state.clone()));
         self.emit_devices_updated();
         Ok(host_state)
+    }
+
+    /// Queries the platform [`HostControlContract`] for live status, synchronizes SPKI & capabilities
+    /// into LAN discovery and the pairing banner, and emits [`EngineEvent::HostStatusUpdated`].
+    pub async fn refresh_host_status(&self) -> Result<HostRuntimeStatus, CoreError> {
+        let status = self.host_control.status().await?;
+        let ann = {
+            let mut guard = self.shared.write().expect("shared state poisoned");
+            guard.active_sessions = status.active_sessions;
+            if let Some(ref spki) = status.host_spki_sha256 {
+                if !spki.trim().is_empty() {
+                    guard.host_spki_sha256 = spki.clone();
+                }
+            }
+            if status.engine_installed || status.engine_running {
+                guard.profile.host_port = status.capabilities.stream_http_port;
+                guard.profile.capabilities.virtual_display = matches!(
+                    status.capabilities.virtual_display,
+                    linkpulse_proto::VirtualDisplayCapability::Ready
+                        | linkpulse_proto::VirtualDisplayCapability::ExperimentalOptIn
+                );
+                if !status.capabilities.codecs.is_empty() {
+                    guard.profile.capabilities.codecs = status.capabilities.codecs.clone();
+                }
+            }
+            guard.build_announcement()
+        };
+
+        if let Some(ref server) = self.lan_pair_server {
+            server.update_host_runtime_info(
+                status.host_spki_sha256.clone(),
+                Some(status.capabilities.clone()),
+                None,
+            );
+        }
+        if let Some(ref disc) = self.discovery {
+            let _ = disc.update_announcement(&ann);
+        }
+
+        let _ = self
+            .events_tx
+            .send(EngineEvent::HostStatusUpdated(status.clone()));
+        Ok(status)
     }
 
     pub fn quality_preset(&self) -> QualityPreset {
@@ -452,6 +884,124 @@ impl LinkPulseEngine {
         Ok(quality)
     }
 
+    /// Prepares a direct LAN [`PreparedRoute`] without requiring an account JWT or Control Server.
+    ///
+    /// Resolves candidates, ports (`48189 / 48184 / 48191`), and expected pinned SPKI across
+    /// `LanDiscovery`, `TrustStore`, and optional `server_devices`.
+    pub async fn prepare_lan_route(&self, device_id: &str) -> Result<PreparedRoute, CoreError> {
+        let views = self.device_views();
+        let target_view = views
+            .into_iter()
+            .find(|v| v.device.device_id == device_id)
+            .ok_or_else(|| {
+                CoreError::Transport(format!("未在局域网或受信任列表中找到设备: {device_id}"))
+            })?;
+
+        if !target_view.device.allow_remote {
+            return Err(CoreError::Transport(
+                "目标设备当前未开启远程访问".to_string(),
+            ));
+        }
+
+        let http_port = target_view
+            .device
+            .apollo_http_port
+            .unwrap_or(DEFAULT_LINKPULSE_HTTP_PORT);
+        let https_port = target_view
+            .device
+            .apollo_https_port
+            .unwrap_or_else(|| http_port.saturating_sub(5));
+
+        let mut req = RouteRequest::new(device_id, target_view.device.candidates);
+        req.stream_http_port = http_port;
+        req.stream_https_port = https_port;
+        req.lan_ctrl_port = target_view.lan_ctrl_port;
+        req.expected_host_spki = target_view.host_spki_sha256;
+
+        LanDirectTransport
+            .prepare_route(&req)
+            .await
+            .map_err(|err| CoreError::Transport(err.to_string()))
+    }
+
+    /// Convenience alias for [`Self::prepare_lan_route`].
+    pub async fn prepare_route(&self, device_id: &str) -> Result<PreparedRoute, CoreError> {
+        self.prepare_lan_route(device_id).await
+    }
+
+    /// Approves or rejects a pending incoming Track A LAN pairing request on this host.
+    pub async fn respond_lan_pair(
+        &self,
+        request_id: Uuid,
+        decision: LanPairDecision,
+    ) -> Result<LanPairStatusResponse, CoreError> {
+        let server = self.lan_pair_server.as_ref().ok_or_else(|| {
+            CoreError::LanPair(LanPairError::Unavailable(
+                "当前设备处于仅主控模式，未启用局域网配对服务".to_string(),
+            ))
+        })?;
+        server
+            .respond_pair_request(request_id, decision)
+            .await
+            .map_err(CoreError::LanPair)
+    }
+
+    /// Generates a 180-second 6-digit trust code and `linkpulse://pair?...` QR URI (Track B).
+    pub fn create_lan_trust_code(
+        &self,
+        preset: PermissionPreset,
+    ) -> Result<LanTrustCodeTicket, CoreError> {
+        let server = self.lan_pair_server.as_ref().ok_or_else(|| {
+            CoreError::LanPair(LanPairError::Unavailable(
+                "当前设备处于仅主控模式，未启用局域网配对服务".to_string(),
+            ))
+        })?;
+        server
+            .create_trust_code(preset, None)
+            .map_err(CoreError::LanPair)
+    }
+
+    /// Generates a 180-second 6-digit trust code carrying a custom [`LinkPulsePermission`].
+    pub fn create_lan_trust_code_with_permission(
+        &self,
+        permission: LinkPulsePermission,
+    ) -> Result<LanTrustCodeTicket, CoreError> {
+        let server = self.lan_pair_server.as_ref().ok_or_else(|| {
+            CoreError::LanPair(LanPairError::Unavailable(
+                "当前设备处于仅主控模式，未启用局域网配对服务".to_string(),
+            ))
+        })?;
+        server
+            .create_trust_code(permission.preset(), Some(permission))
+            .map_err(CoreError::LanPair)
+    }
+
+    /// Lists currently pending unreviewed Track A LAN pairing requests on this host.
+    pub fn list_pending_lan_pair_requests(&self) -> Vec<LanPairIncomingEvent> {
+        self.lan_pair_server
+            .as_ref()
+            .map(|s| s.list_pending_requests())
+            .unwrap_or_default()
+    }
+
+    /// Promotes a newly paired client's permission on the local engine (`HostControlContract`),
+    /// overcoming Apollo's 2nd-device `view|list` default trap.
+    pub async fn promote_paired_client_permission(
+        &self,
+        client_spki_or_name: &str,
+        engine_client_uuid: Option<&str>,
+    ) -> Result<Option<LinkPulsePermission>, CoreError> {
+        let server = self.lan_pair_server.as_ref().ok_or_else(|| {
+            CoreError::LanPair(LanPairError::Unavailable(
+                "当前设备未启用局域网配对服务".to_string(),
+            ))
+        })?;
+        server
+            .promote_paired_client_permission(client_spki_or_name, engine_client_uuid)
+            .await
+            .map_err(CoreError::LanPair)
+    }
+
     pub async fn request_session_grant(
         &self,
         req: &SessionRequest,
@@ -460,7 +1010,7 @@ impl LinkPulseEngine {
         let client = self.control_client()?;
         let grant = client.create_session(&token, req).await?;
 
-        // Merge mDNS-discovered direct LAN candidate if available for faster local dialing.
+        // Merge LAN-discovered direct candidate if available for faster local dialing.
         let mut candidates = grant.candidates.clone();
         if let Some(ref disc) = self.discovery {
             if let Some(peer) = disc.peers().get(&req.target_device_id) {
@@ -478,44 +1028,109 @@ impl LinkPulseEngine {
         Ok((grant, route))
     }
 
+    /// Wakes an offline device via Wake-on-LAN (102-byte magic packet).
+    ///
+    /// Works **without account login or Control Server**: reads cached `mac_address` from
+    /// [`TrustStore`], LAN discovery cache, or optional Control Server device cache, and
+    /// broadcasts the magic packet directly on the LAN. When signed in, also relays via
+    /// Control Server agents for cross-subnet wake.
     pub async fn wake_device(&self, device_id: &str) -> Result<WakeDeviceResponse, CoreError> {
-        let token = self.require_token()?;
-        let client = self.control_client()?;
-        let mut resp = client.wake_device(&token, device_id).await?;
+        let cached_mac = self.resolve_device_mac(device_id);
 
-        // Also send direct LAN WOL from the controller itself when the target MAC is known.
-        let local_mac = resp.mac_address.clone().or_else(|| {
-            self.shared
-                .read()
-                .ok()
-                .and_then(|g| g.server_devices.get(device_id).and_then(|d| d.mac_address.clone()))
-        });
-
-        if let Some(mac) = local_mac {
-            match wol::send_magic_packet(&mac) {
-                Ok(targets) => {
-                    tracing::info!(
-                        %device_id,
-                        %mac,
-                        broadcast_count = targets.len(),
-                        "Sent direct LAN WOL magic packet"
-                    );
-                    if resp.relayed_agents == 0 {
-                        resp.message = format!("已向 {mac} 广播局域网 WOL 魔术包");
-                    } else {
-                        resp.message = format!(
-                            "已由本机及 {} 台在线代理节点广播 WOL 魔术包",
-                            resp.relayed_agents
+        if let Ok(token) = self.require_token() {
+            if let Ok(client) = self.control_client() {
+                match client.wake_device(&token, device_id).await {
+                    Ok(mut resp) => {
+                        let local_mac = resp.mac_address.clone().or(cached_mac);
+                        if let Some(mac) = local_mac {
+                            resp.mac_address = Some(mac.clone());
+                            match wol::send_magic_packet(&mac) {
+                                Ok(targets) => {
+                                    tracing::info!(
+                                        %device_id,
+                                        %mac,
+                                        broadcast_count = targets.len(),
+                                        "Sent direct LAN WOL magic packet"
+                                    );
+                                    let _ = self.events_tx.send(EngineEvent::WolExecuted {
+                                        target_device_id: device_id.to_string(),
+                                        mac_address: mac.clone(),
+                                    });
+                                    if resp.relayed_agents == 0 {
+                                        resp.message = format!("已向 {mac} 广播局域网 WOL 魔术包");
+                                    } else {
+                                        resp.message = format!(
+                                            "已由本机及 {} 台在线代理节点广播 WOL 魔术包",
+                                            resp.relayed_agents
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%device_id, error = %err, "Direct LAN WOL broadcast failed");
+                                }
+                            }
+                        }
+                        return Ok(resp);
+                    }
+                    Err(server_err) => {
+                        if cached_mac.is_none() {
+                            return Err(server_err);
+                        }
+                        tracing::warn!(
+                            %device_id,
+                            error = %server_err,
+                            "Control Server WOL relay failed; falling back to direct LAN WOL"
                         );
                     }
-                }
-                Err(err) => {
-                    tracing::warn!(%device_id, error = %err, "Direct LAN WOL broadcast failed");
                 }
             }
         }
 
-        Ok(resp)
+        let mac = cached_mac.ok_or_else(|| {
+            CoreError::InvalidConfig(format!("未找到设备 {device_id} 缓存的 MAC 地址，无法发送 WOL"))
+        })?;
+        let targets = wol::send_magic_packet(&mac)?;
+        tracing::info!(
+            %device_id,
+            %mac,
+            broadcast_count = targets.len(),
+            "Sent zero-account direct LAN WOL magic packet from TrustStore cache"
+        );
+        let _ = self.events_tx.send(EngineEvent::WolExecuted {
+            target_device_id: device_id.to_string(),
+            mac_address: mac.clone(),
+        });
+
+        Ok(WakeDeviceResponse {
+            target_device_id: device_id.to_string(),
+            mac_address: Some(mac.clone()),
+            relayed_agents: 0,
+            message: format!("已向 {mac} 广播局域网 WOL 魔术包"),
+        })
+    }
+
+    /// Sends a 102-byte WOL magic packet for `device_id` to an explicit UDP [`SocketAddr`]
+    /// using cached `TrustStore`/LAN MAC without requiring account login (useful for directed
+    /// subnet relays and deterministic loopback tests).
+    pub fn wake_device_to(
+        &self,
+        device_id: &str,
+        target: SocketAddr,
+    ) -> Result<WakeDeviceResponse, CoreError> {
+        let mac = self.resolve_device_mac(device_id).ok_or_else(|| {
+            CoreError::InvalidConfig(format!("未找到设备 {device_id} 缓存的 MAC 地址，无法发送 WOL"))
+        })?;
+        wol::send_magic_packet_to(&mac, target)?;
+        let _ = self.events_tx.send(EngineEvent::WolExecuted {
+            target_device_id: device_id.to_string(),
+            mac_address: mac.clone(),
+        });
+        Ok(WakeDeviceResponse {
+            target_device_id: device_id.to_string(),
+            mac_address: Some(mac.clone()),
+            relayed_agents: 0,
+            message: format!("已向 {mac} ({target}) 发送 WOL 魔术包"),
+        })
     }
 
     pub async fn send_signaling(&self, msg: SignalingMessage) -> Result<(), CoreError> {
@@ -530,10 +1145,46 @@ impl LinkPulseEngine {
 
     pub async fn shutdown(&self) {
         self.stop_signaling().await;
+        if let Some(ref server) = self.lan_pair_server {
+            server.shutdown();
+        }
+        if let Some(ref disc) = self.discovery {
+            disc.shutdown();
+        }
         let mut tasks = self.background_tasks.lock().await;
         for task in tasks.drain(..) {
             task.abort();
         }
+    }
+
+    fn resolve_device_mac(&self, device_id: &str) -> Option<String> {
+        if let Some(mac) = self
+            .trust_store
+            .get_host(device_id)
+            .and_then(|h| h.mac_address)
+            .filter(|m| !m.trim().is_empty())
+        {
+            return Some(mac);
+        }
+        if let Some(ref disc) = self.discovery {
+            if let Some(mac) = disc
+                .peers()
+                .get(device_id)
+                .and_then(|p| p.mac_address.clone())
+                .filter(|m| !m.trim().is_empty())
+            {
+                return Some(mac);
+            }
+        }
+        self.shared
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.server_devices
+                    .get(device_id)
+                    .and_then(|d| d.mac_address.clone())
+            })
+            .filter(|m| !m.trim().is_empty())
     }
 
     fn control_client(&self) -> Result<ControlClient, CoreError> {
@@ -552,13 +1203,27 @@ impl LinkPulseEngine {
     }
 
     async fn apply_auth_response(self: &Arc<Self>, auth: &AuthResponse) -> Result<(), CoreError> {
-        {
+        let (account_id, account_hash, ann) = {
             let mut guard = self.shared.write().expect("shared state poisoned");
             guard.persisted.access_token = Some(auth.access_token.clone());
             guard.persisted.user = Some(auth.user.clone());
             guard.server_devices.clear();
+            guard.server_updated_at.clear();
             guard.rtt_map.clear();
             self.store.save(&guard.persisted)?;
+            let account_id = auth.user.user_id.clone();
+            let account_hash = compute_account_hash(&account_id);
+            (account_id, account_hash, guard.build_announcement())
+        };
+        if let Some(ref server) = self.lan_pair_server {
+            server.set_account_context(
+                Some(account_id),
+                Some(account_hash),
+                self.account_provider.clone(),
+            );
+        }
+        if let Some(ref disc) = self.discovery {
+            let _ = disc.update_announcement(&ann);
         }
         self.start_signaling().await;
         Ok(())
@@ -636,10 +1301,13 @@ impl LinkPulseEngine {
     async fn handle_signaling_message(&self, msg: SignalingMessage) {
         match msg {
             SignalingMessage::Snapshot { devices } => {
+                let now = Utc::now();
                 {
                     let mut guard = self.shared.write().expect("shared state poisoned");
                     guard.server_devices.clear();
+                    guard.server_updated_at.clear();
                     for dev in devices {
+                        guard.server_updated_at.insert(dev.device_id.clone(), now);
                         guard.server_devices.insert(dev.device_id.clone(), dev);
                     }
                 }
@@ -647,6 +1315,7 @@ impl LinkPulseEngine {
                 self.emit_devices_updated();
             }
             SignalingMessage::DeviceStateUpdated { device } => {
+                let now = Utc::now();
                 let should_probe = device.status == DeviceStatus::Online;
                 let dev_id = device.device_id.clone();
                 {
@@ -654,6 +1323,7 @@ impl LinkPulseEngine {
                     if !should_probe {
                         guard.rtt_map.remove(&dev_id);
                     }
+                    guard.server_updated_at.insert(dev_id.clone(), now);
                     guard.server_devices.insert(dev_id.clone(), device);
                 }
                 if should_probe {
@@ -665,9 +1335,11 @@ impl LinkPulseEngine {
                 device_id,
                 last_seen,
             } => {
+                let now = Utc::now();
                 {
                     let mut guard = self.shared.write().expect("shared state poisoned");
                     guard.rtt_map.remove(&device_id);
+                    guard.server_updated_at.insert(device_id.clone(), now);
                     if let Some(dev) = guard.server_devices.get_mut(&device_id) {
                         dev.status = DeviceStatus::Offline;
                         dev.latency_ms = None;
@@ -757,7 +1429,7 @@ impl LinkPulseEngine {
     async fn spawn_background_workers(self: &Arc<Self>, rtt_interval: Duration) {
         let mut tasks = self.background_tasks.lock().await;
 
-        // Periodic LAN RTT prober
+        // Periodic LAN RTT prober (covers both LAN-only peers and server devices)
         let engine_rtt = Arc::clone(self);
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(rtt_interval);
@@ -771,7 +1443,7 @@ impl LinkPulseEngine {
             }
         }));
 
-        // React immediately to mDNS peer discovery updates
+        // React immediately to mDNS / UDP discovery peer updates
         if let Some(ref disc) = self.discovery {
             let mut mdns_rx = disc.subscribe_changes();
             let engine_mdns = Arc::clone(self);
@@ -785,32 +1457,45 @@ impl LinkPulseEngine {
     }
 
     async fn probe_single_device(&self, device_id: &str) -> bool {
-        let mdns_peers = self
+        let lan_peers = self
             .discovery
             .as_ref()
             .map(|d| d.peers())
             .unwrap_or_default();
 
-        let target = {
-            let guard = self.shared.read().expect("shared state poisoned");
-            if guard.profile.device_id == device_id {
-                return false;
-            }
-            guard.server_devices.get(device_id).and_then(|dev| {
-                if dev.status == DeviceStatus::Online {
-                    Some((dev.candidates.clone(), dev.probe_port))
-                } else {
-                    None
-                }
-            })
-        };
+        let self_id = self
+            .shared
+            .read()
+            .expect("shared state poisoned")
+            .profile
+            .device_id
+            .clone();
+        if self_id == device_id {
+            return false;
+        }
 
-        let Some((candidates, probe_port)) = target else {
+        let target = self
+            .device_views()
+            .into_iter()
+            .find(|v| v.device.device_id == device_id && v.device.status == DeviceStatus::Online);
+
+        let Some(view) = target else {
             return false;
         };
 
-        let mdns_ep = mdns_peers.get(device_id).map(|p| (p.ip, p.probe_port));
-        let measured = probe_device_rtt(&candidates, probe_port, mdns_ep).await;
+        let mdns_ep = lan_peers
+            .get(device_id)
+            .or_else(|| {
+                view.host_spki_sha256.as_deref().and_then(|spki| {
+                    lan_peers
+                        .values()
+                        .find(|p| p.host_spki_sha256.as_deref() == Some(spki))
+                })
+            })
+            .map(|p| (p.ip, p.probe_port));
+
+        let measured =
+            probe_device_rtt(&view.device.candidates, view.device.probe_port, mdns_ep).await;
 
         let mut guard = self.shared.write().expect("shared state poisoned");
         let prev = guard.rtt_map.get(device_id).copied();
@@ -827,15 +1512,12 @@ impl LinkPulseEngine {
     }
 
     async fn probe_all_online_once(&self) -> bool {
-        let online_ids: Vec<String> = {
-            let guard = self.shared.read().expect("shared state poisoned");
-            guard
-                .server_devices
-                .values()
-                .filter(|d| d.status == DeviceStatus::Online && d.device_id != guard.profile.device_id)
-                .map(|d| d.device_id.clone())
-                .collect()
-        };
+        let online_ids: Vec<String> = self
+            .device_views()
+            .into_iter()
+            .filter(|v| v.device.status == DeviceStatus::Online && !v.device.is_self)
+            .map(|v| v.device.device_id)
+            .collect();
 
         let mut any_changed = false;
         for id in online_ids {
@@ -852,60 +1534,573 @@ impl LinkPulseEngine {
     }
 }
 
-fn merge_devices(
+struct MergeSlot {
+    view: MergedDeviceView,
+    lan_last_seen: Option<DateTime<Utc>>,
+    lan_peer_id: Option<String>,
+}
+
+/// Pure three-source device registry merge (`TrustStore ∪ LanDiscovery ∪ Option<ServerDevices>`).
+///
+/// Deduplicates by `device_id` and `spki_sha256`, preserves offline trusted hosts for direct WOL,
+/// and works with zero account login and zero Control Server.
+pub fn merge_device_registry(
+    trusted_hosts: &[TrustedHostRecord],
+    lan_peers: &HashMap<String, DiscoveredPeer>,
     server_devices: &HashMap<String, DeviceInfo>,
-    mdns_peers: &HashMap<String, DiscoveredPeer>,
+    server_updated_at: &HashMap<String, DateTime<Utc>>,
     rtt_map: &HashMap<String, u32>,
     self_device_id: &str,
-) -> Vec<DeviceInfo> {
-    let mut devices: Vec<DeviceInfo> = server_devices
-        .values()
-        .cloned()
-        .map(|mut dev| {
-            dev.is_self = dev.device_id == self_device_id;
+) -> Vec<MergedDeviceView> {
+    let mut slots: HashMap<String, MergeSlot> = HashMap::new();
+    let mut spki_index: HashMap<String, String> = HashMap::new();
 
-            if let Some(peer) = mdns_peers.get(&dev.device_id) {
-                if !dev.candidates.iter().any(|c| c.addr == peer.candidate.addr) {
-                    dev.candidates.insert(0, peer.candidate.clone());
+    // 1. Seed from local TrustStore (offline by default until confirmed on LAN or Server).
+    for host in trusted_hosts {
+        if host.device_id == self_device_id {
+            continue;
+        }
+        let http_port = host.stream_http_port.unwrap_or(DEFAULT_LINKPULSE_HTTP_PORT);
+        let https_port = host
+            .stream_https_port
+            .unwrap_or_else(|| http_port.saturating_sub(5));
+        let lan_ctrl_port = host
+            .lan_ctrl_port
+            .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
+
+        let mut candidates = Vec::new();
+        if let Some(ref addr) = host.last_known_addr {
+            if let Some(cand) = candidate_from_stored_addr(addr, http_port) {
+                candidates.push(cand);
+            }
+        }
+
+        let device = DeviceInfo {
+            device_id: host.device_id.clone(),
+            name: host.name.clone(),
+            os: host.os,
+            os_version: os_display_version(host.os).to_string(),
+            status: DeviceStatus::Offline,
+            latency_ms: None,
+            connection_label: "已信任 · 离线".to_string(),
+            display_label: default_display_label(host.os).to_string(),
+            codec_label: "HEVC 硬件".to_string(),
+            capabilities: default_caps_for_os(host.os),
+            candidates,
+            mac_address: host.mac_address.clone(),
+            allow_remote: true,
+            last_seen: host.last_connected_at.or(Some(host.trusted_at)),
+            probe_port: None,
+            is_self: false,
+            apollo_http_port: Some(http_port),
+            apollo_https_port: Some(https_port),
+        };
+
+        spki_index.insert(host.spki_sha256.clone(), host.device_id.clone());
+        slots.insert(
+            host.device_id.clone(),
+            MergeSlot {
+                view: MergedDeviceView {
+                    device,
+                    is_trusted: true,
+                    discovered_on_lan: false,
+                    from_account_directory: false,
+                    host_spki_sha256: Some(host.spki_sha256.clone()),
+                    lan_ctrl_port,
+                    auth_policy: RemoteAuthPolicy::LanLocalTrust,
+                    trust_origin: Some(host.origin),
+                },
+                lan_last_seen: None,
+                lan_peer_id: None,
+            },
+        );
+    }
+
+    // 2. Union with live LanDiscovery peers (deduplicated by device_id or SPKI fingerprint).
+    for peer in lan_peers.values() {
+        if peer.device_id == self_device_id || !peer.role.can_host() {
+            continue;
+        }
+
+        let canonical_id = if slots.contains_key(&peer.device_id) {
+            peer.device_id.clone()
+        } else if let Some(existing_id) = peer
+            .host_spki_sha256
+            .as_deref()
+            .and_then(|fp| spki_index.get(fp))
+        {
+            existing_id.clone()
+        } else {
+            peer.device_id.clone()
+        };
+
+        if let Some(ref fp) = peer.host_spki_sha256 {
+            spki_index
+                .entry(fp.clone())
+                .or_insert_with(|| canonical_id.clone());
+        }
+
+        if let Some(slot) = slots.get_mut(&canonical_id) {
+            slot.view.discovered_on_lan = true;
+            slot.view.lan_ctrl_port = peer.lan_ctrl_port;
+            slot.view.auth_policy = peer.auth_policy;
+            if slot.view.host_spki_sha256.is_none() {
+                slot.view.host_spki_sha256 = peer.host_spki_sha256.clone();
+            }
+            slot.lan_last_seen = Some(peer.last_seen);
+            slot.lan_peer_id = Some(peer.device_id.clone());
+
+            let dev = &mut slot.view.device;
+            dev.status = DeviceStatus::Online;
+            if !peer.name.trim().is_empty() {
+                dev.name = peer.name.clone();
+            }
+            dev.os = peer.os;
+            dev.allow_remote = peer.allow_remote;
+            dev.apollo_http_port = Some(peer.host_port);
+            dev.apollo_https_port = Some(peer.https_port);
+            dev.probe_port = peer.probe_port.or(dev.probe_port);
+            dev.last_seen = Some(peer.last_seen);
+            if let Some(ref mac) = peer.mac_address {
+                dev.mac_address = Some(mac.clone());
+            }
+            dev.capabilities.virtual_display = peer.virtual_display;
+            if !peer.codecs.is_empty() {
+                dev.capabilities.codecs = peer.codecs.clone();
+                dev.codec_label = codec_label_from_list(&peer.codecs).to_string();
+            }
+            if !dev.candidates.iter().any(|c| c.addr == peer.candidate.addr) {
+                dev.candidates.insert(0, peer.candidate.clone());
+            }
+        } else {
+            let mut caps = default_caps_for_os(peer.os);
+            caps.virtual_display = peer.virtual_display;
+            if !peer.codecs.is_empty() {
+                caps.codecs = peer.codecs.clone();
+            }
+            let device = DeviceInfo {
+                device_id: peer.device_id.clone(),
+                name: peer.name.clone(),
+                os: peer.os,
+                os_version: os_display_version(peer.os).to_string(),
+                status: DeviceStatus::Online,
+                latency_ms: peer.rtt_ms,
+                connection_label: "局域网附近 · 未配对".to_string(),
+                display_label: default_display_label(peer.os).to_string(),
+                codec_label: codec_label_from_list(&caps.codecs).to_string(),
+                capabilities: caps,
+                candidates: vec![peer.candidate.clone()],
+                mac_address: peer.mac_address.clone(),
+                allow_remote: peer.allow_remote,
+                last_seen: Some(peer.last_seen),
+                probe_port: peer.probe_port,
+                is_self: false,
+                apollo_http_port: Some(peer.host_port),
+                apollo_https_port: Some(peer.https_port),
+            };
+            slots.insert(
+                canonical_id,
+                MergeSlot {
+                    view: MergedDeviceView {
+                        device,
+                        is_trusted: false,
+                        discovered_on_lan: true,
+                        from_account_directory: false,
+                        host_spki_sha256: peer.host_spki_sha256.clone(),
+                        lan_ctrl_port: peer.lan_ctrl_port,
+                        auth_policy: peer.auth_policy,
+                        trust_origin: None,
+                    },
+                    lan_last_seen: Some(peer.last_seen),
+                    lan_peer_id: Some(peer.device_id.clone()),
+                },
+            );
+        }
+    }
+
+    // 3. Union with optional Control Server / AccountDirectory devices.
+    for sdev in server_devices.values() {
+        let srv_ts = server_updated_at.get(&sdev.device_id).copied();
+        if let Some(slot) = slots.get_mut(&sdev.device_id) {
+            slot.view.from_account_directory = true;
+            let server_is_newer = match (srv_ts, slot.lan_last_seen) {
+                (Some(st), Some(lt)) => st >= lt,
+                (Some(_), None) => true,
+                _ => false,
+            };
+
+            let dev = &mut slot.view.device;
+            if !sdev.os_version.trim().is_empty() {
+                dev.os_version = sdev.os_version.clone();
+            }
+            if !sdev.display_label.trim().is_empty() {
+                dev.display_label = sdev.display_label.clone();
+            }
+            if dev.mac_address.is_none() {
+                dev.mac_address = sdev.mac_address.clone();
+            }
+            if dev.probe_port.is_none() {
+                dev.probe_port = sdev.probe_port;
+            }
+            for cand in &sdev.candidates {
+                if !dev.candidates.iter().any(|c| c.addr == cand.addr) {
+                    dev.candidates.push(cand.clone());
                 }
             }
+
+            if !slot.view.discovered_on_lan || server_is_newer {
+                dev.status = sdev.status;
+                dev.allow_remote = sdev.allow_remote;
+                if let Some(ls) = sdev.last_seen {
+                    dev.last_seen = Some(ls);
+                }
+            } else if sdev.status == DeviceStatus::Online && !sdev.allow_remote {
+                // Honor immediate WS disable notifications without waiting for mDNS TTL.
+                dev.allow_remote = false;
+            }
+        } else {
+            let mut dev = sdev.clone();
+            dev.is_self = dev.device_id == self_device_id;
+            slots.insert(
+                sdev.device_id.clone(),
+                MergeSlot {
+                    view: MergedDeviceView {
+                        device: dev,
+                        is_trusted: false,
+                        discovered_on_lan: false,
+                        from_account_directory: true,
+                        host_spki_sha256: None,
+                        lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+                        auth_policy: RemoteAuthPolicy::LanLocalTrust,
+                        trust_origin: None,
+                    },
+                    lan_last_seen: None,
+                    lan_peer_id: None,
+                },
+            );
+        }
+    }
+
+    // 4. Finalize RTT labels, self marker, and deterministic UI ordering.
+    let mut views: Vec<MergedDeviceView> = slots
+        .into_values()
+        .map(|slot| {
+            let mut view = slot.view;
+            let dev = &mut view.device;
+            dev.is_self = dev.device_id == self_device_id;
+
+            let measured_rtt = rtt_map
+                .get(&dev.device_id)
+                .copied()
+                .or_else(|| slot.lan_peer_id.as_deref().and_then(|id| rtt_map.get(id).copied()));
 
             if dev.status == DeviceStatus::Online {
                 if dev.is_self {
                     dev.latency_ms = Some(1);
                     dev.connection_label = "本机 · 局域网就绪".to_string();
-                } else if let Some(&rtt) = rtt_map.get(&dev.device_id) {
+                } else if let Some(rtt) = measured_rtt {
                     dev.latency_ms = Some(rtt);
                     dev.connection_label = format!("{rtt}ms · 局域网直连");
-                } else if mdns_peers.contains_key(&dev.device_id) {
+                } else if view.discovered_on_lan {
                     dev.latency_ms = None;
-                    dev.connection_label = "局域网已发现".to_string();
+                    dev.connection_label = if view.is_trusted {
+                        "已信任 · 局域网已发现".to_string()
+                    } else {
+                        "局域网附近 · 未配对".to_string()
+                    };
                 } else {
                     dev.latency_ms = None;
                     dev.connection_label = "在线 · 已连接控制面".to_string();
                 }
             } else {
                 dev.latency_ms = None;
-                dev.connection_label = "离线".to_string();
+                dev.connection_label = if view.is_trusted {
+                    "已信任 · 离线".to_string()
+                } else {
+                    "离线".to_string()
+                };
             }
 
-            dev
+            view
         })
         .collect();
 
-    // Sort: online remote devices first, then online self, then offline devices, then by name.
-    devices.sort_by(|a, b| {
-        let rank = |d: &DeviceInfo| match (d.status == DeviceStatus::Online, d.is_self) {
-            (true, false) => 0u8,
-            (true, true) => 1u8,
-            (false, false) => 2u8,
-            (false, true) => 3u8,
+    views.sort_by(|a, b| {
+        let rank = |v: &MergedDeviceView| match (
+            v.device.status == DeviceStatus::Online,
+            v.device.is_self,
+            v.is_trusted,
+        ) {
+            (true, false, true) => 0u8,
+            (true, false, false) => 1u8,
+            (true, true, _) => 2u8,
+            (false, false, true) => 3u8,
+            (false, false, false) => 4u8,
+            (false, true, _) => 5u8,
         };
         rank(a)
             .cmp(&rank(b))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.device_id.cmp(&b.device_id))
+            .then_with(|| a.device.name.cmp(&b.device.name))
+            .then_with(|| a.device.device_id.cmp(&b.device.device_id))
     });
 
-    devices
+    views
+}
+
+fn candidate_from_stored_addr(raw: &str, default_port: u16) -> Option<ConnectionCandidate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        let candidate_type = match sock.ip() {
+            IpAddr::V4(_) => CandidateType::LanIpv4,
+            IpAddr::V6(_) => CandidateType::LanIpv6,
+        };
+        return Some(ConnectionCandidate {
+            candidate_type,
+            addr: sock.to_string(),
+            priority: 70,
+        });
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        let (candidate_type, addr) = match ip {
+            IpAddr::V4(v4) => (CandidateType::LanIpv4, format!("{v4}:{default_port}")),
+            IpAddr::V6(v6) => (CandidateType::LanIpv6, format!("[{v6}]:{default_port}")),
+        };
+        return Some(ConnectionCandidate {
+            candidate_type,
+            addr,
+            priority: 70,
+        });
+    }
+    Some(ConnectionCandidate {
+        candidate_type: CandidateType::LanIpv4,
+        addr: if trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{default_port}")
+        },
+        priority: 65,
+    })
+}
+
+fn derive_fallback_host_spki(device_id: &str) -> String {
+    let digest = Sha256::digest(format!("linkpulse-host-fallback:{device_id}").as_bytes());
+    let mut out = String::with_capacity(5 + 64);
+    out.push_str("spki-");
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn os_display_version(os: DeviceOs) -> &'static str {
+    match os {
+        DeviceOs::Windows => "Windows",
+        DeviceOs::Macos => "macOS",
+        DeviceOs::Ios => "iOS",
+        DeviceOs::Android => "Android",
+    }
+}
+
+fn default_display_label(os: DeviceOs) -> &'static str {
+    match os {
+        DeviceOs::Windows => "3840×2160 120Hz",
+        DeviceOs::Macos => "3024×1964 120Hz",
+        DeviceOs::Ios | DeviceOs::Android => "1920×1080 60Hz",
+    }
+}
+
+fn default_caps_for_os(os: DeviceOs) -> DeviceCapabilities {
+    match os {
+        DeviceOs::Windows => DeviceCapabilities {
+            os,
+            max_resolution: "3840x2160".to_string(),
+            max_fps: 120,
+            codecs: vec![VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264],
+            chroma_444: true,
+            virtual_display: true,
+        },
+        DeviceOs::Macos => DeviceCapabilities {
+            os,
+            max_resolution: "3024x1964".to_string(),
+            max_fps: 120,
+            codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+            chroma_444: false,
+            virtual_display: false,
+        },
+        other => DeviceCapabilities {
+            os: other,
+            max_resolution: "1920x1080".to_string(),
+            max_fps: 60,
+            codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+            chroma_444: false,
+            virtual_display: false,
+        },
+    }
+}
+
+fn codec_label_from_list(codecs: &[VideoCodec]) -> &'static str {
+    if codecs.contains(&VideoCodec::Av1) {
+        "AV1 / HEVC 硬件"
+    } else if codecs.contains(&VideoCodec::Hevc) {
+        "HEVC 硬件"
+    } else {
+        "H.264 硬件"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn three_source_merge_dedups_by_device_id_and_spki_without_server() {
+        let trusted_spki =
+            "spki-1111111111111111111111111111111111111111111111111111111111111111";
+        let offline_spki =
+            "spki-2222222222222222222222222222222222222222222222222222222222222222";
+
+        let trusted_hosts = vec![
+            TrustedHostRecord {
+                device_id: "win-trusted-1".to_string(),
+                name: "主力工作站".to_string(),
+                os: DeviceOs::Windows,
+                spki_sha256: trusted_spki.to_string(),
+                origin: TrustOrigin::LanInteractive,
+                last_known_addr: Some("192.168.1.50".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(48191),
+                mac_address: Some("AA:BB:CC:DD:EE:01".to_string()),
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            },
+            TrustedHostRecord {
+                device_id: "win-offline-2".to_string(),
+                name: "卧室台式机".to_string(),
+                os: DeviceOs::Windows,
+                spki_sha256: offline_spki.to_string(),
+                origin: TrustOrigin::LanOtpQr,
+                last_known_addr: Some("192.168.1.60".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(48191),
+                mac_address: Some("AA:BB:CC:DD:EE:02".to_string()),
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            },
+        ];
+
+        // Peer 1 matches trusted_hosts[0] by SPKI even with a rotated LAN device_id!
+        // Peer 2 is a brand new untrusted nearby Mac.
+        let mut lan_peers = HashMap::new();
+        lan_peers.insert(
+            "win-rotated-id".to_string(),
+            DiscoveredPeer {
+                protocol_version: 2,
+                device_id: "win-rotated-id".to_string(),
+                name: "主力工作站".to_string(),
+                os: DeviceOs::Windows,
+                arch: "x86_64".to_string(),
+                role: DeviceRole::HostAndController,
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51)),
+                host_port: 48189,
+                https_port: 48184,
+                lan_ctrl_port: 48191,
+                probe_port: Some(47990),
+                allow_remote: true,
+                virtual_display: true,
+                codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+                host_spki_sha256: Some(trusted_spki.to_string()),
+                mac_address: Some("AA:BB:CC:DD:EE:01".to_string()),
+                auth_policy: RemoteAuthPolicy::LanLocalTrust,
+                account_hash: None,
+                candidate: ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: "192.168.1.51:48189".to_string(),
+                    priority: 110,
+                },
+                rtt_ms: None,
+                last_seen: Utc::now(),
+            },
+        );
+        lan_peers.insert(
+            "mac-nearby-3".to_string(),
+            DiscoveredPeer {
+                protocol_version: 2,
+                device_id: "mac-nearby-3".to_string(),
+                name: "会议室 Mac Studio".to_string(),
+                os: DeviceOs::Macos,
+                arch: "aarch64".to_string(),
+                role: DeviceRole::HostAndController,
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)),
+                host_port: 48189,
+                https_port: 48184,
+                lan_ctrl_port: 48191,
+                probe_port: Some(47990),
+                allow_remote: true,
+                virtual_display: false,
+                codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+                host_spki_sha256: Some(
+                    "spki-3333333333333333333333333333333333333333333333333333333333333333"
+                        .to_string(),
+                ),
+                mac_address: None,
+                auth_policy: RemoteAuthPolicy::LanLocalTrust,
+                account_hash: None,
+                candidate: ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: "192.168.1.88:48189".to_string(),
+                    priority: 110,
+                },
+                rtt_ms: None,
+                last_seen: Utc::now(),
+            },
+        );
+
+        let mut rtt_map = HashMap::new();
+        rtt_map.insert("win-trusted-1".to_string(), 2);
+
+        let merged = merge_device_registry(
+            &trusted_hosts,
+            &lan_peers,
+            &HashMap::new(),
+            &HashMap::new(),
+            &rtt_map,
+            "self-ctrl",
+        );
+
+        assert_eq!(merged.len(), 3, "SPKI dedup should collapse rotated ID into trusted host");
+
+        // 0: online trusted host first
+        assert_eq!(merged[0].device.device_id, "win-trusted-1");
+        assert!(merged[0].is_trusted);
+        assert!(merged[0].discovered_on_lan);
+        assert_eq!(merged[0].device.status, DeviceStatus::Online);
+        assert_eq!(merged[0].device.latency_ms, Some(2));
+        assert_eq!(merged[0].device.connection_label, "2ms · 局域网直连");
+        assert_eq!(merged[0].device.candidates[0].addr, "192.168.1.51:48189");
+
+        // 1: online nearby untrusted host second
+        assert_eq!(merged[1].device.device_id, "mac-nearby-3");
+        assert!(!merged[1].is_trusted);
+        assert!(merged[1].discovered_on_lan);
+        assert_eq!(merged[1].device.status, DeviceStatus::Online);
+
+        // 2: offline trusted host last, retaining cached MAC for zero-account WOL
+        assert_eq!(merged[2].device.device_id, "win-offline-2");
+        assert!(merged[2].is_trusted);
+        assert!(!merged[2].discovered_on_lan);
+        assert_eq!(merged[2].device.status, DeviceStatus::Offline);
+        assert_eq!(
+            merged[2].device.mac_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:02")
+        );
+    }
 }
