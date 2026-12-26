@@ -1,0 +1,708 @@
+//! Native Windows input capture:
+//! - Office/absolute cursor mode using `geometry::map_view_point_to_video` (letterbox/pillarbox
+//!   and DPI-compensated 1:1 pointer mapping).
+//! - Locked relative cursor mode using Win32 Raw Input (`WM_INPUT` `MOUSE_MOVE_RELATIVE`) +
+//!   `ClipCursor` + balanced `ShowCursor`.
+//! - Foreground non-view-only `WH_KEYBOARD_LL` hook backed by a wait-free SPSC atomic ring buffer
+//!   (never blocks or allocates inside the hook callback, preventing Windows `LowLevelHooksTimeout`
+//!   unhooking).
+//! - 256-bit pressed-key bitmap that flushes `KEY_UP` for every held key on `WM_KILLFOCUS`,
+//!   view-only switch, or window close so the remote host never suffers stuck keys.
+//! - Local `Ctrl+Alt+Shift+Q` escape chord to release mouse lock / exit fullscreen immediately.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_Q, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, ClipCursor, GetClientRect, GetForegroundWindow, PostMessageW,
+    SetWindowsHookExW, ShowCursor, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
+    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, WHEEL_DELTA, WH_KEYBOARD_LL, WM_APP,
+    WM_KEYDOWN, WM_SYSKEYDOWN,
+};
+
+use crate::geometry::map_view_point_to_video;
+use crate::{
+    PlayerInputEvent, KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED,
+    KEY_MODIFIER_META, KEY_MODIFIER_SHIFT, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE,
+    MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_X1, MOUSE_BUTTON_X2,
+};
+
+/// Custom window message posted asynchronously by `WH_KEYBOARD_LL` when new hook events arrive.
+pub const WM_APP_DRAIN_KEY_HOOK: u32 = WM_APP + 20;
+
+/// Custom window message posted asynchronously when the user presses `Ctrl+Alt+Shift+Q`.
+pub const WM_APP_ESCAPE_CHORD: u32 = WM_APP + 21;
+
+/// Unpacked low-level keyboard event transferred from `WH_KEYBOARD_LL` to the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawHookKeyEvent {
+    pub vk_code: u16,
+    pub scan_code: u16,
+    pub extended: bool,
+    pub pressed: bool,
+}
+
+impl RawHookKeyEvent {
+    #[inline]
+    pub const fn pack(self) -> u64 {
+        (self.vk_code as u64)
+            | ((self.scan_code as u64) << 16)
+            | ((self.extended as u64) << 32)
+            | ((self.pressed as u64) << 33)
+    }
+
+    #[inline]
+    pub const fn unpack(bits: u64) -> Self {
+        Self {
+            vk_code: (bits & 0xFFFF) as u16,
+            scan_code: ((bits >> 16) & 0xFFFF) as u16,
+            extended: ((bits >> 32) & 1) != 0,
+            pressed: ((bits >> 33) & 1) != 0,
+        }
+    }
+}
+
+/// Wait-free bounded SPSC ring buffer used inside `WH_KEYBOARD_LL` so the hook callback NEVER
+/// blocks, allocates, or acquires a mutex.
+pub struct LockFreeKeyRing {
+    slots: [AtomicU64; 256],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl LockFreeKeyRing {
+    pub const fn new() -> Self {
+        // Const-initialize 256 AtomicU64 slots without heap allocation.
+        const ZERO: AtomicU64 = AtomicU64::new(0);
+        Self {
+            slots: [ZERO; 256],
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Wait-free push (called from `WH_KEYBOARD_LL`). Returns `false` only if full.
+    pub fn push(&self, ev: RawHookKeyEvent) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let next = (head + 1) & 0xFF;
+        if next == self.tail.load(Ordering::Acquire) {
+            return false;
+        }
+        self.slots[head].store(ev.pack(), Ordering::Relaxed);
+        self.head.store(next, Ordering::Release);
+        true
+    }
+
+    /// Wait-free pop (called from the UI thread message handler).
+    pub fn pop(&self) -> Option<RawHookKeyEvent> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        let bits = self.slots[tail].load(Ordering::Relaxed);
+        self.tail.store((tail + 1) & 0xFF, Ordering::Release);
+        Some(RawHookKeyEvent::unpack(bits))
+    }
+
+    /// Clears any queued entries.
+    pub fn clear(&self) {
+        let head = self.head.load(Ordering::Acquire);
+        self.tail.store(head, Ordering::Release);
+    }
+}
+
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static KEY_HOOK_RING: LockFreeKeyRing = LockFreeKeyRing::new();
+
+/// Normalizes a Win32 Virtual Key code + scan code + extended bit into a canonical Moonlight/Win32
+/// VK (distinguishing Left/Right modifiers) and its `extended` flag.
+pub fn normalize_win32_vk(vk_code: u32, scan_code: u32, extended: bool) -> (u8, bool) {
+    let vk = vk_code as u16;
+    match vk {
+        x if x == VK_SHIFT.0 => {
+            // Scan code 0x36 is Right Shift on AT/PS2/USB keyboards; fallback to MapVirtualKeyW.
+            if scan_code == 0x36 {
+                (VK_RSHIFT.0 as u8, false)
+            } else {
+                let mapped = unsafe { MapVirtualKeyW(scan_code, MAPVK_VSC_TO_VK_EX) } as u16;
+                if mapped == VK_RSHIFT.0 {
+                    (VK_RSHIFT.0 as u8, false)
+                } else {
+                    (VK_LSHIFT.0 as u8, false)
+                }
+            }
+        }
+        x if x == VK_CONTROL.0 => {
+            if extended {
+                (VK_RCONTROL.0 as u8, true)
+            } else {
+                (VK_LCONTROL.0 as u8, false)
+            }
+        }
+        x if x == VK_MENU.0 => {
+            if extended {
+                (VK_RMENU.0 as u8, true)
+            } else {
+                (VK_LMENU.0 as u8, false)
+            }
+        }
+        x if x == VK_RCONTROL.0 => (VK_RCONTROL.0 as u8, true),
+        x if x == VK_RMENU.0 => (VK_RMENU.0 as u8, true),
+        x if x == VK_LWIN.0 => (VK_LWIN.0 as u8, true),
+        x if x == VK_RWIN.0 => (VK_RWIN.0 as u8, true),
+        x if x == VK_RETURN.0 => (VK_RETURN.0 as u8, extended),
+        other => ((other & 0xFF) as u8, extended),
+    }
+}
+
+/// Pure-Rust 256-bit pressed-key bitmap and Moonlight modifier tracker.
+///
+/// Prevents remote stuck keys by guaranteeing every pressed VK receives a matching `KEY_UP`
+/// whenever the local window loses focus (`WM_KILLFOCUS`), enters view-only mode, or closes.
+#[derive(Debug, Clone, Default)]
+pub struct KeyStateTracker {
+    pressed_bitmap: [u64; 4],
+    extended_bitmap: [u64; 4],
+}
+
+impl KeyStateTracker {
+    pub const fn new() -> Self {
+        Self {
+            pressed_bitmap: [0; 4],
+            extended_bitmap: [0; 4],
+        }
+    }
+
+    #[inline]
+    pub fn is_pressed(&self, vk: u8) -> bool {
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (self.pressed_bitmap[word] & bit) != 0
+    }
+
+    #[inline]
+    fn is_extended(&self, vk: u8) -> bool {
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (self.extended_bitmap[word] & bit) != 0
+    }
+
+    #[inline]
+    fn set_bit(bitmap: &mut [u64; 4], vk: u8, value: bool) {
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        if value {
+            bitmap[word] |= bit;
+        } else {
+            bitmap[word] &= !bit;
+        }
+    }
+
+    /// Computes Moonlight/Sunshine modifier bitmask from currently tracked pressed modifiers.
+    pub fn current_modifiers(&self) -> u8 {
+        let mut mods = 0u8;
+        if self.is_pressed(VK_LSHIFT.0 as u8)
+            || self.is_pressed(VK_RSHIFT.0 as u8)
+            || self.is_pressed(VK_SHIFT.0 as u8)
+        {
+            mods |= KEY_MODIFIER_SHIFT;
+        }
+        if self.is_pressed(VK_LCONTROL.0 as u8)
+            || self.is_pressed(VK_RCONTROL.0 as u8)
+            || self.is_pressed(VK_CONTROL.0 as u8)
+        {
+            mods |= KEY_MODIFIER_CTRL;
+        }
+        if self.is_pressed(VK_LMENU.0 as u8)
+            || self.is_pressed(VK_RMENU.0 as u8)
+            || self.is_pressed(VK_MENU.0 as u8)
+        {
+            mods |= KEY_MODIFIER_ALT;
+        }
+        if self.is_pressed(VK_LWIN.0 as u8) || self.is_pressed(VK_RWIN.0 as u8) {
+            mods |= KEY_MODIFIER_META;
+        }
+        mods
+    }
+
+    /// Returns `true` if `vk` being pressed completes the `Ctrl+Alt+Shift+Q` escape chord.
+    pub fn is_escape_chord(&self, vk: u8, pressed: bool) -> bool {
+        if !pressed || vk != VK_Q.0 as u8 {
+            return false;
+        }
+        let mods = self.current_modifiers();
+        (mods & KEY_MODIFIER_CTRL) != 0
+            && (mods & KEY_MODIFIER_ALT) != 0
+            && (mods & KEY_MODIFIER_SHIFT) != 0
+    }
+
+    /// Records a key transition and produces the corresponding `PlayerInputEvent::Key`.
+    pub fn record_key(&mut self, vk: u8, extended: bool, pressed: bool) -> PlayerInputEvent {
+        Self::set_bit(&mut self.pressed_bitmap, vk, pressed);
+        if pressed {
+            Self::set_bit(&mut self.extended_bitmap, vk, extended);
+        } else {
+            Self::set_bit(&mut self.extended_bitmap, vk, false);
+        }
+
+        let mut modifiers = self.current_modifiers();
+        if extended {
+            modifiers |= KEY_MODIFIER_EXTENDED;
+        }
+        PlayerInputEvent::Key {
+            vk_code: vk as i16,
+            pressed,
+            modifiers,
+        }
+    }
+
+    /// Traverses the 256-bit key bitmap and synthesizes `KEY_UP` events for every key currently
+    /// held down, then clears the bitmap to zero.
+    pub fn release_all_pressed(&mut self) -> Vec<PlayerInputEvent> {
+        let mut events = Vec::new();
+        for word_idx in 0..4 {
+            let mut bits = self.pressed_bitmap[word_idx];
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let vk = ((word_idx << 6) | tz) as u8;
+                let ext = self.is_extended(vk);
+                events.push(PlayerInputEvent::Key {
+                    vk_code: vk as i16,
+                    pressed: false,
+                    modifiers: if ext { KEY_MODIFIER_EXTENDED } else { 0 },
+                });
+                bits &= bits - 1;
+            }
+            self.pressed_bitmap[word_idx] = 0;
+            self.extended_bitmap[word_idx] = 0;
+        }
+        events
+    }
+
+    /// Returns total number of currently pressed keys.
+    pub fn pressed_count(&self) -> u32 {
+        self.pressed_bitmap.iter().map(|w| w.count_ones()).sum()
+    }
+}
+
+/// Low-level keyboard hook procedure (`WH_KEYBOARD_LL`).
+///
+/// Strictly wait-free: performs only atomic loads, a single wait-free ring push, and an
+/// asynchronous `PostMessageW`. Never locks a mutex, allocates memory, or runs user callbacks.
+unsafe extern "system" fn ll_keyboard_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && HOOK_ACTIVE.load(Ordering::Acquire) {
+        let target_raw = HOOK_TARGET_HWND.load(Ordering::Acquire);
+        if target_raw != 0 {
+            let target_hwnd = HWND(target_raw as *mut c_void);
+            if GetForegroundWindow() == target_hwnd && lparam.0 != 0 {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let is_up = (kb.flags.0 & LLKHF_UP.0) != 0;
+                let msg = wparam.0 as u32;
+                let is_pressed = !is_up && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+                let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
+
+                // Fast escape-chord detection (Ctrl+Alt+Shift+Q) directly via async key state.
+                if is_pressed && kb.vkCode as u16 == VK_Q.0 {
+                    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    if ctrl && alt && shift {
+                        let _ = PostMessageW(
+                            Some(target_hwnd),
+                            WM_APP_ESCAPE_CHORD,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                        return LRESULT(1);
+                    }
+                }
+
+                let ev = RawHookKeyEvent {
+                    vk_code: kb.vkCode as u16,
+                    scan_code: kb.scanCode as u16,
+                    extended,
+                    pressed: is_pressed,
+                };
+                if KEY_HOOK_RING.push(ev) {
+                    let _ = PostMessageW(
+                        Some(target_hwnd),
+                        WM_APP_DRAIN_KEY_HOOK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                // Consume keystroke so system shortcuts (Win, Alt+Tab, etc.) go to the remote host.
+                return LRESULT(1);
+            }
+        }
+    }
+
+    CallNextHookEx(None, n_code, wparam, lparam)
+}
+
+/// Manages Raw Input mouse locking, `WH_KEYBOARD_LL` lifecycle, and stuck-key prevention on the
+/// Win32 UI thread.
+pub(crate) struct Win32InputManager {
+    hwnd: HWND,
+    kb_hook: Option<HHOOK>,
+    mouse_locked: bool,
+    cursor_hidden: bool,
+    key_tracker: KeyStateTracker,
+}
+
+impl Win32InputManager {
+    pub(crate) fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            kb_hook: None,
+            mouse_locked: false,
+            cursor_hidden: false,
+            key_tracker: KeyStateTracker::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_mouse_locked(&self) -> bool {
+        self.mouse_locked
+    }
+
+    /// Installs or removes `WH_KEYBOARD_LL` depending on foreground focus and view-only state.
+    pub(crate) fn sync_keyboard_hook(&mut self, should_capture: bool) {
+        if should_capture {
+            HOOK_TARGET_HWND.store(self.hwnd.0 as isize, Ordering::Release);
+            HOOK_ACTIVE.store(true, Ordering::Release);
+            if self.kb_hook.is_none() {
+                unsafe {
+                    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+                        Ok(hook) => {
+                            self.kb_hook = Some(hook);
+                        }
+                        Err(err) => {
+                            tracing::warn!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}");
+                        }
+                    }
+                }
+            }
+        } else {
+            HOOK_ACTIVE.store(false, Ordering::Release);
+            if let Some(hook) = self.kb_hook.take() {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            }
+            KEY_HOOK_RING.clear();
+        }
+    }
+
+    /// Enables or disables Raw Input relative mouse capture + `ClipCursor` confinement.
+    pub(crate) fn set_mouse_lock(&mut self, lock: bool) {
+        if self.mouse_locked == lock {
+            return;
+        }
+        unsafe {
+            if lock {
+                let rid = [RAWINPUTDEVICE {
+                    usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+                    usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+                    dwFlags: RAWINPUTDEVICE_FLAGS(0),
+                    hwndTarget: self.hwnd,
+                }];
+                if let Err(err) =
+                    RegisterRawInputDevices(&rid, size_of::<RAWINPUTDEVICE>() as u32)
+                {
+                    tracing::warn!("RegisterRawInputDevices(enable) failed: {err}");
+                    return;
+                }
+                self.update_clip_cursor(true);
+                if !self.cursor_hidden {
+                    ShowCursor(false);
+                    self.cursor_hidden = true;
+                }
+                self.mouse_locked = true;
+            } else {
+                let rid = [RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_REMOVE,
+                    hwndTarget: HWND::default(),
+                }];
+                let _ = RegisterRawInputDevices(&rid, size_of::<RAWINPUTDEVICE>() as u32);
+                self.update_clip_cursor(false);
+                if self.cursor_hidden {
+                    ShowCursor(true);
+                    self.cursor_hidden = false;
+                }
+                self.mouse_locked = false;
+            }
+        }
+    }
+
+    /// Recomputes `ClipCursor` screen rectangle when window moves/resizes during mouse lock.
+    pub(crate) fn update_clip_cursor(&self, clip: bool) {
+        unsafe {
+            if !clip {
+                let _ = ClipCursor(None);
+                return;
+            }
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                let mut tl = POINT {
+                    x: rc.left,
+                    y: rc.top,
+                };
+                let mut br = POINT {
+                    x: rc.right,
+                    y: rc.bottom,
+                };
+                let _ = ClientToScreen(self.hwnd, &mut tl);
+                let _ = ClientToScreen(self.hwnd, &mut br);
+                let screen_rc = RECT {
+                    left: tl.x,
+                    top: tl.y,
+                    right: br.x,
+                    bottom: br.y,
+                };
+                let _ = ClipCursor(Some(&screen_rc));
+            }
+        }
+    }
+
+    /// Drains all events queued by `WH_KEYBOARD_LL` and emits normalized `PlayerInputEvent::Key`
+    /// items through `emit`. Returns `true` if `Ctrl+Alt+Shift+Q` was detected.
+    pub(crate) fn drain_hook_keys<F>(&mut self, view_only: bool, mut emit: F) -> bool
+    where
+        F: FnMut(PlayerInputEvent),
+    {
+        let mut escape_triggered = false;
+        while let Some(raw) = KEY_HOOK_RING.pop() {
+            let (vk, ext) = normalize_win32_vk(raw.vk_code as u32, raw.scan_code as u32, raw.extended);
+            if self.key_tracker.is_escape_chord(vk, raw.pressed) {
+                escape_triggered = true;
+                continue;
+            }
+            if !view_only {
+                let ev = self.key_tracker.record_key(vk, ext, raw.pressed);
+                emit(ev);
+            }
+        }
+        escape_triggered
+    }
+
+    /// Fallback `WM_KEYDOWN`/`WM_KEYUP` handler when `WH_KEYBOARD_LL` is not active.
+    pub(crate) fn handle_wm_key<F>(
+        &mut self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        pressed: bool,
+        view_only: bool,
+        mut emit: F,
+    ) -> bool
+    where
+        F: FnMut(PlayerInputEvent),
+    {
+        let scan_code = ((lparam.0 as u32) >> 16) & 0xFF;
+        let extended = ((lparam.0 as u32) & (1 << 24)) != 0;
+        let (vk, ext) = normalize_win32_vk(wparam.0 as u32, scan_code, extended);
+        if self.key_tracker.is_escape_chord(vk, pressed) {
+            return true;
+        }
+        if !view_only {
+            let ev = self.key_tracker.record_key(vk, ext, pressed);
+            emit(ev);
+        }
+        false
+    }
+
+    /// Parses a `WM_INPUT` Raw Input mouse packet (relative delta + buttons + wheel).
+    pub(crate) fn handle_wm_input<F>(&self, lparam: LPARAM, view_only: bool, mut emit: F)
+    where
+        F: FnMut(PlayerInputEvent),
+    {
+        if !self.mouse_locked || view_only {
+            return;
+        }
+
+        let mut buf = [0u8; 64];
+        let mut size = buf.len() as u32;
+        let read = unsafe {
+            GetRawInputData(
+                HRAWINPUT(lparam.0 as *mut c_void),
+                RID_INPUT,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if read == u32::MAX
+            || (read as usize) < size_of::<RAWINPUTHEADER>()
+            || size_of::<RAWINPUT>() > buf.len()
+        {
+            return;
+        }
+
+        // SAFETY: `buf` is large enough for RAWINPUT (<= 48 bytes on x64) and aligned copy via read_unaligned.
+        let raw = unsafe { (buf.as_ptr() as *const RAWINPUT).read_unaligned() };
+        if raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return;
+        }
+
+        let mouse = unsafe { raw.data.mouse };
+        if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0)
+        {
+            let dx = mouse.lLastX.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let dy = mouse.lLastY.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            emit(PlayerInputEvent::MouseMoveRelative { dx, dy });
+        }
+
+        let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags } as u32;
+        let btn_data = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16;
+
+        if (btn_flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_LEFT,
+                pressed: true,
+            });
+        }
+        if (btn_flags & RI_MOUSE_LEFT_BUTTON_UP) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_LEFT,
+                pressed: false,
+            });
+        }
+        if (btn_flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_RIGHT,
+                pressed: true,
+            });
+        }
+        if (btn_flags & RI_MOUSE_RIGHT_BUTTON_UP) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_RIGHT,
+                pressed: false,
+            });
+        }
+        if (btn_flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_MIDDLE,
+                pressed: true,
+            });
+        }
+        if (btn_flags & RI_MOUSE_MIDDLE_BUTTON_UP) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_MIDDLE,
+                pressed: false,
+            });
+        }
+        if (btn_flags & RI_MOUSE_BUTTON_4_DOWN) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_X1,
+                pressed: true,
+            });
+        }
+        if (btn_flags & RI_MOUSE_BUTTON_4_UP) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_X1,
+                pressed: false,
+            });
+        }
+        if (btn_flags & RI_MOUSE_BUTTON_5_DOWN) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_X2,
+                pressed: true,
+            });
+        }
+        if (btn_flags & RI_MOUSE_BUTTON_5_UP) != 0 {
+            emit(PlayerInputEvent::MouseButton {
+                button: MOUSE_BUTTON_X2,
+                pressed: false,
+            });
+        }
+        if (btn_flags & RI_MOUSE_WHEEL) != 0 {
+            let delta = normalize_wheel_delta(btn_data);
+            if delta != 0 {
+                emit(PlayerInputEvent::Scroll {
+                    vertical: delta,
+                    horizontal: 0,
+                });
+            }
+        }
+        if (btn_flags & RI_MOUSE_HWHEEL) != 0 {
+            let delta = normalize_wheel_delta(btn_data);
+            if delta != 0 {
+                emit(PlayerInputEvent::Scroll {
+                    vertical: 0,
+                    horizontal: delta,
+                });
+            }
+        }
+    }
+
+    /// Maps an office/absolute client pixel point into a `PlayerInputEvent::MousePosition`
+    /// compensating for letterbox/pillarbox margins and DPI via `geometry::map_view_point_to_video`.
+    pub(crate) fn map_absolute_mouse(
+        client_x: f64,
+        client_y: f64,
+        client_w: f64,
+        client_h: f64,
+        video_w: u32,
+        video_h: u32,
+    ) -> Option<PlayerInputEvent> {
+        map_view_point_to_video(client_x, client_y, client_w, client_h, video_w, video_h).map(|pt| {
+            PlayerInputEvent::MousePosition {
+                x: pt.x,
+                y: pt.y,
+                ref_width: pt.ref_width,
+                ref_height: pt.ref_height,
+            }
+        })
+    }
+
+    /// Releases mouse lock, tears down `WH_KEYBOARD_LL`, and flushes `KEY_UP` for every held key.
+    pub(crate) fn release_all_and_unhook<F>(&mut self, mut emit: F)
+    where
+        F: FnMut(PlayerInputEvent),
+    {
+        self.set_mouse_lock(false);
+        self.sync_keyboard_hook(false);
+        for ev in self.key_tracker.release_all_pressed() {
+            emit(ev);
+        }
+    }
+}
+
+impl Drop for Win32InputManager {
+    fn drop(&mut self) {
+        self.set_mouse_lock(false);
+        self.sync_keyboard_hook(false);
+        if HOOK_TARGET_HWND.load(Ordering::Acquire) == self.hwnd.0 as isize {
+            HOOK_TARGET_HWND.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Preserves high-resolution wheel deltas (standard Windows `WHEEL_DELTA = 120` per notch).
+#[inline]
+pub fn normalize_wheel_delta(raw_delta: i16) -> i16 {
+    let _ = WHEEL_DELTA;
+    raw_delta
+}
