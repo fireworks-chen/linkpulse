@@ -620,6 +620,8 @@ async fn handle_engine_event(
                 "Observed SilentPairResult broadcast"
             );
         }
+        #[allow(unreachable_patterns)]
+        _ => {}
     }
 }
 

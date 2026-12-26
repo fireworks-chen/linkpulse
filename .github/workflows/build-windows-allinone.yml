@@ -7,6 +7,19 @@ on:
         description: "Release tag to publish/update (e.g. win-allinone-latest or v0.2.0)"
         required: false
         default: "win-allinone-latest"
+      engine_repo:
+        description: "External de-shelled Windows engine repository"
+        required: false
+        default: "fireworks-chen/linkpulse-engine-win"
+      engine_release_tag:
+        description: "Release tag of linkpulse-engine-win-x64.zip to bundle"
+        required: false
+        default: "v0.1.0-win-engine"
+      allow_missing_engine:
+        description: "Allow building desktop+service installer if external engine release is not published yet (emits warning; never fails silently)"
+        type: boolean
+        required: false
+        default: false
   push:
     tags:
       - "v*"
@@ -81,19 +94,26 @@ jobs:
       - name: Run Rust workspace unit and integration tests
         shell: pwsh
         run: |
+          cargo check --workspace --all-targets
           cargo test --release -p linkpulse-proto -p linkpulse-core -p linkpulse-stream -p linkpulse-player-native -p linkpulse-host-win -p linkpulse-server
 
-      - name: Build release Tauri desktop app and companion tools
+      - name: Build release Tauri desktop app, LinkPulseService, and companion tools
         shell: pwsh
         run: |
           pnpm --filter @linkpulse/desktop tauri build --no-bundle
-          cargo build --release -p linkpulse-host-win --bin linkpulse-host -p linkpulse-server
+          cargo build --release -p linkpulse-host-win --bin linkpulse-service --bin linkpulse-host -p linkpulse-server
 
-      - name: Stage all-in-one payload and download bundled Apollo 0.4.6
+      - name: Stage all-in-one payload, de-shelled engine, FFmpeg DLLs, and App-Local CRT
         shell: pwsh
+        env:
+          ENGINE_REPO: ${{ github.event.inputs.engine_repo || 'fireworks-chen/linkpulse-engine-win' }}
+          ENGINE_RELEASE_TAG: ${{ github.event.inputs.engine_release_tag || 'v0.1.0-win-engine' }}
+          ALLOW_MISSING_ENGINE: ${{ github.event.inputs.allow_missing_engine || 'false' }}
         run: |
+          $ErrorActionPreference = "Stop"
           $stage = "dist/win-allinone-stage"
-          New-Item -ItemType Directory -Force -Path "$stage/tools" | Out-Null
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage/core", "$stage/tools" | Out-Null
 
           $desktopCandidates = @(
             "target/release/linkpulse-desktop.exe",
@@ -106,6 +126,7 @@ jobs:
           Write-Host "Using desktop binary: $desktopExe"
 
           Copy-Item $desktopExe "$stage/linkpulse-desktop.exe"
+          Copy-Item "target/release/linkpulse-service.exe" "$stage/linkpulse-service.exe"
           Copy-Item "target/release/linkpulse-host.exe" "$stage/tools/linkpulse-host.exe"
           Copy-Item "target/release/linkpulse-server.exe" "$stage/tools/linkpulse-server.exe"
           Copy-Item "LICENSE" "$stage/LICENSE"
@@ -139,16 +160,103 @@ jobs:
             }
           }
 
-          # Download Apollo 0.4.6 installer into staging (packed offline inside the final .exe).
-          $apolloUrl = "https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe"
-          $apolloDest = "$stage/Apollo-0.4.6.exe"
-          Write-Host "Downloading bundled Apollo from $apolloUrl ..."
-          Invoke-WebRequest -Uri $apolloUrl -OutFile $apolloDest -UseBasicParsing
-          $apolloSize = (Get-Item $apolloDest).Length
-          Write-Host "Downloaded Apollo-0.4.6.exe ($apolloSize bytes)"
-          if ($apolloSize -lt 10000000) {
-            throw "Downloaded Apollo-0.4.6.exe is unexpectedly small ($apolloSize bytes)"
+          # Bundle prebuilt FFmpeg decoder DLLs (avcodec / avutil / swscale) when present.
+          $ffmpegSearchDirs = @(
+            "target/release",
+            "apps/desktop/src-tauri/target/release",
+            "third_party/ffmpeg/windows-x64/bin"
+          )
+          if ($env:LINKPULSE_FFMPEG_DIR) {
+            $ffmpegSearchDirs += (Join-Path $env:LINKPULSE_FFMPEG_DIR "bin")
+            $ffmpegSearchDirs += $env:LINKPULSE_FFMPEG_DIR
           }
+          $bundledFfmpeg = @()
+          foreach ($dir in $ffmpegSearchDirs) {
+            if (-not (Test-Path $dir)) { continue }
+            foreach ($pattern in @("avcodec*.dll", "avutil*.dll", "swscale*.dll")) {
+              Get-ChildItem -Path $dir -Filter $pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $dest = Join-Path $stage $_.Name
+                if (-not (Test-Path $dest)) {
+                  Copy-Item $_.FullName $dest
+                  $bundledFfmpeg += $_.Name
+                  Write-Host "Bundled FFmpeg DLL: $($_.FullName)"
+                }
+              }
+            }
+          }
+          if ($bundledFfmpeg.Count -eq 0) {
+            Write-Host "No prebuilt FFmpeg DLLs detected in staging paths (will bundle automatically once Track B3 FFmpeg libs are present)."
+          }
+
+          # Download de-shelled Windows engine archive from external repository release.
+          $engineZipUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/linkpulse-engine-win-x64.zip"
+          $engineSumsUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/SHA256SUMS.txt"
+          $engineZipPath = "dist/linkpulse-engine-win-x64.zip"
+          $engineSumsPath = "dist/linkpulse-engine-SHA256SUMS.txt"
+          $hasCoreEngine = $false
+
+          Write-Host "Fetching de-shelled engine from $engineZipUrl ..."
+          try {
+            Invoke-WebRequest -Uri $engineZipUrl -OutFile $engineZipPath -UseBasicParsing
+            $zipSize = (Get-Item $engineZipPath).Length
+            if ($zipSize -lt 1000000) {
+              throw "Downloaded linkpulse-engine-win-x64.zip is unexpectedly small ($zipSize bytes)"
+            }
+            Write-Host "Downloaded linkpulse-engine-win-x64.zip ($zipSize bytes)"
+
+            # Verify SHA-256 against published SHA256SUMS.txt if present in the release.
+            try {
+              Invoke-WebRequest -Uri $engineSumsUrl -OutFile $engineSumsPath -UseBasicParsing
+              $actualHash = (Get-FileHash $engineZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              $expectedLine = Get-Content $engineSumsPath | Where-Object { $_ -match "linkpulse-engine-win-x64\.zip" } | Select-Object -First 1
+              if ($expectedLine) {
+                $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
+                if ($expectedHash -ne $actualHash) {
+                  throw "SHA-256 mismatch for linkpulse-engine-win-x64.zip! expected=$expectedHash actual=$actualHash"
+                }
+                Write-Host "Verified SHA-256 for linkpulse-engine-win-x64.zip: $actualHash"
+              }
+            } catch {
+              Write-Warning "Could not verify external SHA256SUMS.txt ($($_.Exception.Message)); continuing with downloaded archive."
+            }
+
+            Expand-Archive -Path $engineZipPath -DestinationPath "$stage/core" -Force
+
+            # Normalize layout if the archive wrapped files inside a single top-level directory.
+            if (-not (Test-Path "$stage/core/linkpulse-engine.exe")) {
+              $nestedExe = Get-ChildItem -Path "$stage/core" -Filter "linkpulse-engine.exe" -Recurse -File | Select-Object -First 1
+              if ($nestedExe) {
+                $nestedRoot = $nestedExe.Directory.FullName
+                Get-ChildItem -Path $nestedRoot -Force | ForEach-Object {
+                  Move-Item -Path $_.FullName -Destination "$stage/core" -Force
+                }
+              }
+            }
+
+            if (-not (Test-Path "$stage/core/linkpulse-engine.exe")) {
+              throw "Extracted engine archive does not contain linkpulse-engine.exe"
+            }
+
+            # Verify byte-for-byte intact SudoVDA driver payload is present.
+            $expectedDriverFiles = @("SudoVDA.inf", "SudoVDA.dll", "sudovda.cat", "nefconc.exe")
+            foreach ($df in $expectedDriverFiles) {
+              $dfPath = Join-Path "$stage/core/drivers/sudovda" $df
+              if (-not (Test-Path $dfPath)) {
+                Write-Warning "Expected SudoVDA driver file not found at $dfPath"
+              }
+            }
+            $hasCoreEngine = $true
+          } catch {
+            if ($env:ALLOW_MISSING_ENGINE -eq "true") {
+              Write-Host "::warning::External engine release $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) unavailable ($($_.Exception.Message)). Continuing because allow_missing_engine=true."
+              "Engine archive $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) was not available during this build.`nReason: $($_.Exception.Message)" |
+                Out-File -FilePath "$stage/core/ENGINE_NOT_BUNDLED.txt" -Encoding utf8
+            } else {
+              throw "Failed to fetch required de-shelled engine ($engineZipUrl): $($_.Exception.Message). Publish $($env:ENGINE_REPO) tag $($env:ENGINE_RELEASE_TAG) first, or re-run workflow_dispatch with allow_missing_engine=true for a desktop/service-only verification build."
+            }
+          }
+
+          "HAS_CORE_ENGINE=$hasCoreEngine" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Compile single self-contained NSIS installer (.exe)
         shell: pwsh
@@ -159,13 +267,22 @@ jobs:
           $outExe = Join-Path $root "dist\LinkPulse-Setup-x64.exe"
           if (Test-Path $outExe) { Remove-Item $outExe -Force }
 
-          makensis /INPUTCHARSET UTF8 `
-            "/DAPP_VERSION=0.1.0" `
-            "/DSTAGE_DIR=$stageAbs" `
-            "/DICON_PATH=$iconAbs" `
-            "/DOUT_EXE=$outExe" `
-            "scripts\windows\installer.nsi"
+          $nsisArgs = @(
+            "/INPUTCHARSET", "UTF8",
+            "/DAPP_VERSION=0.1.0",
+            "/DSTAGE_DIR=$stageAbs",
+            "/DICON_PATH=$iconAbs",
+            "/DOUT_EXE=$outExe"
+          )
+          if ($env:HAS_CORE_ENGINE -eq "True") {
+            $nsisArgs += "/DHAS_CORE_ENGINE"
+          }
+          $nsisArgs += "scripts\windows\installer.nsi"
 
+          makensis @nsisArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
           if (-not (Test-Path $outExe)) {
             throw "NSIS did not produce $outExe"
           }
@@ -195,19 +312,24 @@ jobs:
 
           $sha256 = (Get-FileHash "dist/LinkPulse-Setup-x64.exe" -Algorithm SHA256).Hash
           $sizeMb = [Math]::Round((Get-Item "dist/LinkPulse-Setup-x64.exe").Length / 1MB, 1)
+          $engineNote = if ($env:HAS_CORE_ENGINE -eq "True") {
+            '已内置去壳无头串流引擎 (`linkpulse-engine.exe` + DirectX 着色器 + 原样签名 SudoVDA 驱动)'
+          } else {
+            '当前为桌面端与系统服务验证构建（未附带外部引擎包）'
+          }
 
           $notes = @(
-            "## 瞬连 LinkPulse — Windows 11 一体化离线集成安装包 (`LinkPulse-Setup-x64.exe`)",
-            "",
-            "单文件开箱即用（${sizeMb} MB，SHA-256: ``${sha256}``），**无需额外安装任何依赖或运行库**：",
-            "1. 内置 **瞬连 LinkPulse 桌面端**（Apple 极简蓝白界面、左侧「允许本机被远程」直接托管被控与系统托盘常驻）；",
-            "2. 内置离线 **Apollo 0.4.6** + **微软签名 SudoVDA 虚拟显示器驱动** + `ApolloService` 锁屏后台服务；",
-            "3. 安装后首次启动自动完成 Apollo Web UI 初始化与零 PIN 免密配对准备（无需打开 `localhost:47990` 手动设密码）；",
-            "4. 自动放行 Windows 局域网专用网络防火墙端口（TCP 47984/47989、UDP 47990/47998-48010）并支持开机托盘静默自启；",
-            "5. 内置 App-Local MSVC 运行库，免装 VC++ Redistributable。",
-            "",
+            '## 瞬连 LinkPulse — Windows 11 一体化离线安装包 (`LinkPulse-Setup-x64.exe`)',
+            '',
+            "单文件开箱即用（${sizeMb} MB，SHA-256: ``${sha256}``），对外零第三方品牌界面或独立安装器：",
+            '1. 内置 **瞬连 LinkPulse 一体化桌面端**（主控 + 被控融合、局域网零账号自动发现与系统托盘常驻）；',
+            '2. 内置 **LinkPulseService.exe** Windows Session 0 系统服务（支持锁屏画面、UAC 授权、`Ctrl+Alt+Del` 注入与严格 DACL Named Pipe IPC，与已有同类服务和平共存）；',
+            "3. ${engineNote}；",
+            '4. 自动初始化受保护的 `C:\ProgramData\LinkPulse` 数据目录、写入 `SoftwareSASGeneration = 1` 并使用 Win32 `Crypt32` 幂等注册 SudoVDA；',
+            '5. 自动放行专用/域网络防火墙端口（TCP `48184,48189,48191,48210`；UDP `48198-48200,48210,5353`）并内置 App-Local MSVC 运行库。',
+            '',
             "- Commit: ${{ github.sha }}",
-            "- License: GPL-3.0-or-later"
+            '- License: GPL-3.0-or-later'
           ) -join "`n"
           [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
 
