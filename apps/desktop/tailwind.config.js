@@ -1,0 +1,81 @@
+import forms from "@tailwindcss/forms";
+
+/** @type {import('tailwindcss').Config} */
+export default {
+  darkMode: "class",
+  content: ["./index.html", "./src/**/*.{ts,tsx}"],
+  theme: {
+    extend: {
+      colors: {
+        primary: "#0066CC",
+        "on-primary": "#FFFFFF",
+        secondary: "#EBF3FF",
+        "on-secondary": "#004999",
+        tertiary: "#1D8348",
+        "tertiary-container": "#E8F8EE",
+        error: "#D70015",
+        "error-container": "#FFEBE9",
+        background: "#F5F5F7",
+        surface: "#FFFFFF",
+        "surface-container-low": "#EFEFF4",
+        "surface-container-high": "#E5E5EA",
+        "outline-variant": "#D8D8DF",
+        "on-surface": "#1D1D1F",
+        "on-surface-variant": "#636366",
+        outline: "#8E8E93",
+        "inverse-surface": "#1C1C1E",
+      },
+      borderRadius: {
+        sm: "6px",
+        DEFAULT: "8px",
+        md: "12px",
+        lg: "16px",
+        full: "9999px",
+      },
+      spacing: {
+        "gutter-xs": "4px",
+        "gutter-sm": "8px",
+        "gutter-md": "12px",
+        "gutter-lg": "16px",
+        "gutter-xl": "24px",
+        section: "24px",
+        "page-margin": "24px",
+      },
+      fontFamily: {
+        headline: ['"Inter"', '"Noto Sans SC"', "-apple-system", "BlinkMacSystemFont", '"PingFang SC"', "sans-serif"],
+        title: ['"Inter"', '"Noto Sans SC"', "-apple-system", "BlinkMacSystemFont", '"PingFang SC"', "sans-serif"],
+        body: ['"Inter"', '"Noto Sans SC"', "-apple-system", "BlinkMacSystemFont", '"PingFang SC"', "sans-serif"],
+        label: ['"Inter"', '"Noto Sans SC"', "-apple-system", "BlinkMacSystemFont", '"PingFang SC"', "sans-serif"],
+        mono: ['"Geist Mono"', '"SF Mono"', "ui-monospace", "SFMono-Regular", "monospace"],
+      },
+      fontSize: {
+        "headline-lg": ["22px", { lineHeight: "28px", letterSpacing: "-0.3px", fontWeight: "600" }],
+        "headline-md": ["18px", { lineHeight: "24px", letterSpacing: "-0.2px", fontWeight: "600" }],
+        "title-md": ["15px", { lineHeight: "22px", fontWeight: "600" }],
+        "title-sm": ["14px", { lineHeight: "20px", fontWeight: "600" }],
+        "body-md": ["14px", { lineHeight: "20px", fontWeight: "400" }],
+        "body-sm": ["13px", { lineHeight: "18px", fontWeight: "400" }],
+        "label-md": ["13px", { lineHeight: "18px", fontWeight: "500" }],
+        "label-sm": ["12px", { lineHeight: "16px", fontWeight: "500" }],
+        "mono-sm": ["12px", { lineHeight: "16px", fontWeight: "500" }],
+        "mono-xs": ["12px", { lineHeight: "14px", fontWeight: "500" }],
+      },
+      transitionDuration: {
+        "state-change": "200ms",
+        "surface-enter": "280ms",
+        "spring-switch": "320ms",
+      },
+      transitionDelay: {
+        "state-change": "0ms",
+        "surface-enter": "0ms",
+        "spring-switch": "0ms",
+      },
+      transitionTimingFunction: {
+        "state-change": "cubic-bezier(0.32, 0.72, 0, 1)",
+        "surface-enter": "cubic-bezier(0.32, 0.72, 0, 1)",
+        "spring-switch": "cubic-bezier(0.34, 1.56, 0.64, 1)",
+      },
+    },
+  },
+  plugins: [forms],
+};

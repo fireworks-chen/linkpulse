@@ -1,0 +1,147 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceOs {
+    Windows,
+    Macos,
+    Ios,
+    Android,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceStatus {
+    Online,
+    Offline,
+    Connecting,
+    InSession,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    Hevc,
+    Av1,
+    H264,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    Smooth,
+    Balanced,
+    Original,
+}
+
+impl QualityPreset {
+    pub fn target_profile(self) -> (&'static str, u32, u32) {
+        match self {
+            Self::Smooth => ("1080P", 60, 15_000),
+            Self::Balanced => ("2K", 60, 35_000),
+            Self::Original => ("4K", 120, 90_000),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateType {
+    LanIpv4,
+    LanIpv6,
+    P2pVirtual,
+    Relay,
+}
+
+/// Network reachability candidate used for v1 LAN direct connections and v2 P2P / relay upgrades.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionCandidate {
+    #[serde(rename = "type")]
+    pub candidate_type: CandidateType,
+    pub addr: String,
+    pub priority: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCapabilities {
+    pub os: DeviceOs,
+    pub max_resolution: String,
+    pub max_fps: u32,
+    pub codecs: Vec<VideoCodec>,
+    pub chroma_444: bool,
+    pub virtual_display: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub os: DeviceOs,
+    pub os_version: String,
+    pub status: DeviceStatus,
+    pub latency_ms: Option<u32>,
+    pub connection_label: String,
+    pub display_label: String,
+    pub codec_label: String,
+    pub capabilities: DeviceCapabilities,
+    pub candidates: Vec<ConnectionCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalHostState {
+    pub allow_remote: bool,
+    pub local_ip: String,
+    pub host_port: u16,
+    pub active_sessions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRequest {
+    pub target_device_id: String,
+    pub quality: QualityPreset,
+    pub view_only: bool,
+    pub virtual_display: bool,
+    pub client_width: u32,
+    pub client_height: u32,
+    pub client_fps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGrant {
+    pub session_id: Uuid,
+    pub target_device_id: String,
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
+    pub candidates: Vec<ConnectionCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignalingMessage {
+    Heartbeat {
+        device_id: String,
+        timestamp: DateTime<Utc>,
+    },
+    DeviceStateUpdated {
+        device: DeviceInfo,
+    },
+    SilentPairCertificate {
+        session_id: Uuid,
+        client_cert_pem: String,
+        expires_at: DateTime<Utc>,
+    },
+    WakeOnLanRequested {
+        target_device_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputEvent {
+    MouseMoveRelative { dx: i16, dy: i16 },
+    MouseButton { button: u8, pressed: bool },
+    MouseWheel { delta_x: i16, delta_y: i16 },
+    Key { scancode: u32, pressed: bool },
+}

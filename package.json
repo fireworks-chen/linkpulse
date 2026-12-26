@@ -1,0 +1,13 @@
+{
+  "name": "linkpulse-monorepo",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "packageManager": "pnpm@12.31.0",
+  "scripts": {
+    "dev:desktop": "pnpm --filter @linkpulse/desktop dev",
+    "build:desktop": "pnpm --filter @linkpulse/desktop build",
+    "typecheck:desktop": "pnpm --filter @linkpulse/desktop typecheck",
+    "tauri:dev": "pnpm --filter @linkpulse/desktop tauri dev",
+    "tauri:build": "pnpm --filter @linkpulse/desktop tauri build"
+  }
+}
