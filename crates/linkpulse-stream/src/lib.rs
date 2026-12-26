@@ -1,83 +1,57 @@
-//! Rust FFI bridge wrapping `moonlight-common-c` (with its bundled custom ENet submodule).
+//! Rust FFI bridge wrapping `moonlight-common-c` (with its bundled custom ENet submodule)
+//! and full Apollo / Sunshine / GameStream HTTP + mTLS session & pairing client.
 //!
 //! Architecture lock (GPL-3.0):
-//! - Always link against moonlight-common-c's bundled custom ENet, never system libenet.
+//! - Always link against `moonlight-common-c`'s bundled custom ENet, never system `libenet`.
 //! - Decoded video NALUs / audio Opus frames are delivered directly to platform hardware
-//!   decoders (D3D11VA/NVDEC, VideoToolbox, MediaCodec) with zero copy through WebView.
+//!   decoders (VideoToolbox/Metal, D3D11VA/NVDEC, MediaCodec) with zero copy through WebView.
 
-use linkpulse_proto::{QualityPreset, VideoCodec};
+pub mod apollo_http;
+pub mod ffi;
+pub mod identity;
+pub mod session;
+
 use thiserror::Error;
+
+pub use apollo_http::{
+    parse_app_list_xml, parse_launch_response_xml, parse_server_info_xml, ApolloApp, ApolloClient,
+    LaunchResponse, PairingCrypto, PairingResult, ServerInfo, DEFAULT_APOLLO_HTTPS_PORT,
+    DEFAULT_APOLLO_HTTP_PORT,
+};
+pub use identity::ClientIdentity;
+pub use session::{
+    AudioSampleSink, ConnectionEventListener, MoonlightSession, OpusAudioConfig, StreamConfig,
+    StreamTelemetry, VideoFrameSink, VideoFrameType, VideoSetupInfo, DR_NEED_IDR, DR_OK,
+};
 
 #[derive(Debug, Error)]
 pub enum StreamError {
-    #[error("stream backend not initialized yet (scheduled for Phase 2)")]
+    #[error("stream backend not initialized yet")]
     NotImplemented,
     #[error("connection failed: {0}")]
     ConnectionFailed(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct StreamConfig {
-    pub host_addr: String,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub bitrate_kbps: u32,
-    pub codec: VideoCodec,
-    pub chroma_444: bool,
-    pub audio_enabled: bool,
-}
-
-impl StreamConfig {
-    pub fn from_preset(host_addr: String, preset: QualityPreset) -> Self {
-        match preset {
-            QualityPreset::Smooth => Self {
-                host_addr,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                bitrate_kbps: 15_000,
-                codec: VideoCodec::Hevc,
-                chroma_444: false,
-                audio_enabled: true,
-            },
-            QualityPreset::Balanced => Self {
-                host_addr,
-                width: 2560,
-                height: 1440,
-                fps: 60,
-                bitrate_kbps: 35_000,
-                codec: VideoCodec::Hevc,
-                chroma_444: false,
-                audio_enabled: true,
-            },
-            QualityPreset::Original => Self {
-                host_addr,
-                width: 3840,
-                height: 2160,
-                fps: 120,
-                bitrate_kbps: 90_000,
-                codec: VideoCodec::Hevc,
-                chroma_444: true,
-                audio_enabled: true,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct StreamTelemetry {
-    pub rtt_ms: u32,
-    pub fps: u32,
-    pub width: u32,
-    pub height: u32,
-    pub bitrate_kbps: u32,
-}
-
-pub trait VideoFrameSink: Send + Sync {
-    fn submit_decode_unit(&self, payload: &[u8], pts_us: u64);
-}
-
-pub trait AudioSampleSink: Send + Sync {
-    fn submit_opus_packet(&self, payload: &[u8]);
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("client identity error: {0}")]
+    Identity(String),
+    #[error("cryptography error: {0}")]
+    Crypto(String),
+    #[error("HTTP/mTLS transport error: {0}")]
+    Http(String),
+    #[error("XML parse error: {0}")]
+    XmlParse(String),
+    #[error("pairing failed: {0}")]
+    PairingFailed(String),
+    #[error("host already has a pairing session in progress")]
+    PairingAlreadyInProgress,
+    #[error("incorrect pairing PIN")]
+    IncorrectPin,
+    #[error("a moonlight-common-c session is already active in this process")]
+    SessionAlreadyActive,
+    #[error("no active moonlight-common-c session")]
+    SessionNotActive,
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("remote host error (status_code={code}): {message}")]
+    RemoteError { code: i32, message: String },
 }
