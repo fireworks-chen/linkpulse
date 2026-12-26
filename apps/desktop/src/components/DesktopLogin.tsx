@@ -15,6 +15,7 @@ interface DesktopLoginProps {
   serverUrl: string;
   onSaveServerUrl: (url: string) => Promise<void>;
   onLoginSuccess: (auth?: AuthResponse) => void;
+  onBackToDevices?: () => void;
 }
 
 function buildQrSvgPath(payload: string): { size: number; path: string } {
@@ -34,6 +35,7 @@ export function DesktopLogin({
   serverUrl,
   onSaveServerUrl,
   onLoginSuccess,
+  onBackToDevices,
 }: DesktopLoginProps) {
   const [mode, setMode] = useState<"account" | "qr">("account");
   const [authAction, setAuthAction] = useState<"login" | "register">("login");
@@ -214,11 +216,27 @@ export function DesktopLogin({
         )}
 
         <div className="p-6 flex flex-col gap-5">
-          <div className="flex flex-col gap-1">
-            <h1 className="font-headline text-headline-lg text-on-surface">
-              {authAction === "register" && mode === "account" ? "注册瞬连账号" : "登录瞬连"}
-            </h1>
-            <p className="font-body text-body-sm text-on-surface-variant">连接你的个人电脑</p>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex flex-col gap-1">
+              <h1 className="font-headline text-headline-lg text-on-surface">
+                {authAction === "register" && mode === "account" ? "注册瞬连账号" : "登录瞬连"}
+              </h1>
+              <p className="font-body text-body-sm text-on-surface-variant">
+                可选登录，用于跨网设备同步与同账号安全鉴权
+              </p>
+            </div>
+            {onBackToDevices && (
+              <button
+                type="button"
+                onClick={onBackToDevices}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-outline-variant bg-background/60 font-label text-label-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors duration-state-change shrink-0"
+              >
+                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                  arrow_back
+                </span>
+                <span>返回局域网</span>
+              </button>
+            )}
           </div>
 
           {/* Segmented Switch: 账号登录 / 扫码登录 */}

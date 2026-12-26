@@ -3,26 +3,35 @@ import { MotionConfig } from "motion/react";
 import { DesktopDevices } from "./components/DesktopDevices";
 import { DesktopLogin } from "./components/DesktopLogin";
 import { DesktopRemoteSession } from "./components/DesktopRemoteSession";
+import { LanPairConfirmDialog } from "./components/LanPairConfirmDialog";
 import {
   DEFAULT_LOCAL_HOST,
   DEFAULT_SERVER_URL,
   DEMO_DEVICES,
+  disconnectHostSession,
+  fetchAuthPolicy,
   fetchAuthState,
   fetchDevices,
+  fetchHostStatus,
   fetchLocalHostState,
   fetchQualityPreset,
-  fetchWinHostStatus,
   isTauriRuntime,
+  listTrustedClients,
+  listTrustedHosts,
   logoutAccount,
-  recheckWinHost,
+  openPermissionSettings,
+  recheckHost,
   refreshDevices,
-  saveApolloCredentials,
+  removeTrustedHost,
+  respondLanPair,
+  revokeClient,
   saveServerUrl,
   sendWakeOnLan,
   startRemoteSession,
   stopRemoteSession,
   subscribeEngineEvents,
   updateAllowRemote,
+  updateClientPermission,
   updateQualityPreset,
 } from "./lib/tauriBridge";
 import {
@@ -31,10 +40,17 @@ import {
   type AuthResponse,
   type ConnectionState,
   type DeviceInfo,
+  type HostRuntimeStatus,
+  type LanPairDecision,
+  type LanPairIncomingEvent,
+  type LinkPulsePermission,
   type LocalHostState,
+  type PairedEngineClient,
+  type PermissionKind,
   type QualityPreset,
+  type RemoteAuthPolicy,
+  type TrustedHostRecord,
   type UserProfile,
-  type WinHostStatus,
 } from "./types";
 
 function explicitScreenFromUrl(): AppScreen | null {
@@ -50,20 +66,23 @@ export function App() {
   const tauri = isTauriRuntime();
   const explicitScreen = explicitScreenFromUrl();
 
-  const [screen, setScreen] = useState<AppScreen>(
-    () => explicitScreen ?? (tauri ? "login" : "devices")
-  );
+  // Zero login wall: launch directly into "devices" (LAN-first) unless URL overrides it.
+  const [screen, setScreen] = useState<AppScreen>(() => explicitScreen ?? "devices");
   const [devices, setDevices] = useState<DeviceInfo[]>(() => (tauri ? [] : DEMO_DEVICES));
+  const [trustedHosts, setTrustedHosts] = useState<TrustedHostRecord[]>([]);
+  const [trustedClients, setTrustedClients] = useState<PairedEngineClient[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() =>
     tauri ? "" : "workstation"
   );
   const [quality, setQuality] = useState<QualityPreset>("original");
   const [hostState, setHostState] = useState<LocalHostState>(DEFAULT_LOCAL_HOST);
-  const [winHostStatus, setWinHostStatus] = useState<WinHostStatus | null>(null);
+  const [hostRuntimeStatus, setHostRuntimeStatus] = useState<HostRuntimeStatus | null>(null);
+  const [authPolicy, setAuthPolicy] = useState<RemoteAuthPolicy>("lan_local_trust");
   const [user, setUser] = useState<UserProfile | null>(null);
   const [serverUrl, setServerUrl] = useState<string>(DEFAULT_SERVER_URL);
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected");
   const [sessionViewOnly, setSessionViewOnly] = useState<boolean>(false);
+  const [incomingPairRequest, setIncomingPairRequest] = useState<LanPairIncomingEvent | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>("");
   const toastTimerRef = useRef<number | null>(null);
 
@@ -86,33 +105,45 @@ export function App() {
     });
   }, []);
 
+  const reloadTrustLists = useCallback(async () => {
+    const [clients, hosts] = await Promise.all([
+      listTrustedClients().catch(() => [] as PairedEngineClient[]),
+      listTrustedHosts().catch(() => [] as TrustedHostRecord[]),
+    ]);
+    setTrustedClients(clients);
+    setTrustedHosts(hosts);
+  }, []);
+
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
 
     const bootstrap = async () => {
-      const [auth, host, preset, loadedDevices, winHost] = await Promise.all([
-        fetchAuthState(),
-        fetchLocalHostState(),
-        fetchQualityPreset(),
-        fetchDevices(),
-        fetchWinHostStatus(),
-      ]);
+      const [auth, host, preset, loadedDevices, hostStatus, clients, hosts, policy] =
+        await Promise.all([
+          fetchAuthState(),
+          fetchLocalHostState(),
+          fetchQualityPreset(),
+          fetchDevices(),
+          fetchHostStatus().catch(() => null),
+          listTrustedClients().catch(() => [] as PairedEngineClient[]),
+          listTrustedHosts().catch(() => [] as TrustedHostRecord[]),
+          fetchAuthPolicy().catch(() => "lan_local_trust" as RemoteAuthPolicy),
+        ]);
 
       if (!active) return;
 
       setServerUrl(auth.server_url);
-      setUser(auth.user);
+      setUser(auth.authenticated ? auth.user : null);
       setConnectionState(auth.connection_state);
       setHostState(host);
-      setWinHostStatus(winHost);
+      setHostRuntimeStatus(hostStatus);
+      setTrustedClients(clients);
+      setTrustedHosts(hosts);
+      setAuthPolicy(policy);
       setQuality(preset);
       setDevices(loadedDevices);
       syncSelectedDevice(loadedDevices);
-
-      if (!explicitScreen && tauri) {
-        setScreen(auth.authenticated ? "devices" : "login");
-      }
 
       unlisten = await subscribeEngineEvents({
         onDevicesUpdated: (updated) => {
@@ -134,11 +165,14 @@ export function App() {
         onSessionEnded: ({ reason }) => {
           showNotice(reason);
         },
-        onWinHostStatus: (status) => {
-          setWinHostStatus(status);
+        onHostRuntimeStatus: (status) => {
+          setHostRuntimeStatus(status);
         },
         onHostNotice: (message) => {
           showNotice(message);
+        },
+        onLanPairIncoming: (request) => {
+          setIncomingPairRequest(request);
         },
       });
     };
@@ -149,19 +183,18 @@ export function App() {
       active = false;
       unlisten?.();
     };
-  }, [explicitScreen, tauri, showNotice, syncSelectedDevice]);
+  }, [showNotice, syncSelectedDevice]);
 
   useEffect(() => {
     const titleMap: Record<AppScreen, string> = {
       devices: "瞬连 LinkPulse — 我的设备",
-      login: "瞬连 LinkPulse — 登录",
+      login: "瞬连 LinkPulse — 登录账号",
       session: "瞬连 LinkPulse — 远程中",
     };
     document.title = titleMap[screen];
   }, [screen]);
 
-  const selectedDevice =
-    devices.find((d) => d.device_id === selectedDeviceId) ?? devices[0];
+  const selectedDevice = devices.find((d) => d.device_id === selectedDeviceId) ?? devices[0];
 
   const handleLoginSuccess = async (auth?: AuthResponse) => {
     if (auth) {
@@ -186,26 +219,19 @@ export function App() {
     } finally {
       setUser(null);
       setConnectionState("disconnected");
-      if (tauri) {
-        setDevices([]);
-        setSelectedDeviceId("");
-      }
-      setScreen("login");
+      const localDevices = await fetchDevices().catch(() => [] as DeviceInfo[]);
+      setDevices(localDevices);
+      syncSelectedDevice(localDevices);
+      showNotice("已退出瞬连账号，当前以局域网本地信任模式继续运行");
     }
   };
 
   const handleSaveServerUrl = async (nextUrl: string) => {
     const updated = await saveServerUrl(nextUrl);
     setServerUrl(updated.server_url);
-    setUser(updated.user);
+    setUser(updated.authenticated ? updated.user : null);
     setConnectionState(updated.connection_state);
-    if (!updated.authenticated && tauri) {
-      setDevices([]);
-      setSelectedDeviceId("");
-      setScreen("login");
-    } else {
-      showNotice(`控制服务器已更新：${updated.server_url}`);
-    }
+    showNotice(`控制服务器已更新：${updated.server_url}`);
   };
 
   const handleRefreshDevices = async () => {
@@ -213,8 +239,9 @@ export function App() {
       const latest = await refreshDevices();
       setDevices(latest);
       syncSelectedDevice(latest);
+      await reloadTrustLists();
       const onlineCount = latest.filter((d) => d.status === "online").length;
-      showNotice(`设备列表已同步（${onlineCount}/${latest.length} 在线）`);
+      showNotice(`设备列表已刷新（${onlineCount}/${latest.length} 在线）`);
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "刷新设备失败");
     }
@@ -226,27 +253,106 @@ export function App() {
     try {
       const updated = await updateAllowRemote(next);
       setHostState(updated);
-      showNotice(next ? "已允许本机被远程连接" : "已关闭本机被远程连接");
+      const status = await fetchHostStatus().catch(() => null);
+      if (status) {
+        setHostRuntimeStatus(status);
+      }
+      showNotice(next ? "已允许本机被远程连接" : "已关闭本机被远程并停止被控服务");
     } catch (err) {
       setHostState((prev) => ({ ...prev, allow_remote: !next }));
-      showNotice(err instanceof Error ? err.message : "更新主机状态失败");
+      showNotice(err instanceof Error ? err.message : "更新本机被控状态失败");
     }
   };
 
-  const handleRecheckWinHost = async () => {
+  const handleRecheckHost = async () => {
     try {
-      const status = await recheckWinHost();
-      setWinHostStatus(status);
+      const status = await recheckHost();
+      setHostRuntimeStatus(status);
+      await reloadTrustLists();
       showNotice(status.summary);
     } catch (err) {
-      showNotice(err instanceof Error ? err.message : "检测 Windows 被控服务失败");
+      showNotice(err instanceof Error ? err.message : "检测本机被控服务失败");
     }
   };
 
-  const handleSaveApolloCredentials = async (username: string, password: string) => {
-    const status = await saveApolloCredentials(username, password);
-    setWinHostStatus(status);
-    showNotice("Apollo 凭据已保存，免 PIN 自动配对已就绪");
+  const handleUpdateClientPermission = async (
+    uuid: string,
+    permission: LinkPulsePermission,
+    alwaysUseVirtualDisplay: boolean
+  ) => {
+    try {
+      await updateClientPermission(uuid, permission, alwaysUseVirtualDisplay);
+      await reloadTrustLists();
+      showNotice(permission.input_mouse ? "已更新为完整控制权限" : "已切换为仅观看权限");
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "更新设备权限失败");
+    }
+  };
+
+  const handleRevokeClient = async (uuid: string) => {
+    try {
+      await revokeClient(uuid);
+      await reloadTrustLists();
+      showNotice("已解除信任并断开该设备连接");
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "解除设备信任失败");
+    }
+  };
+
+  const handleRemoveTrustedHost = async (deviceId: string) => {
+    try {
+      await removeTrustedHost(deviceId);
+      await reloadTrustLists();
+      const latest = await fetchDevices();
+      setDevices(latest);
+      syncSelectedDevice(latest);
+      showNotice("已从本机信任列表移除该主机");
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "移除信任主机失败");
+    }
+  };
+
+  const handleDisconnectHostSession = async (uuid: string | null) => {
+    try {
+      await disconnectHostSession(uuid);
+      const status = await fetchHostStatus().catch(() => null);
+      if (status) {
+        setHostRuntimeStatus(status);
+      }
+      showNotice("已断开当前远程连接");
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "断开远程连接失败");
+    }
+  };
+
+  const handleOpenPermissionSettings = async (kind: PermissionKind) => {
+    try {
+      await openPermissionSettings(kind);
+      showNotice("已打开系统隐私设置，请授权后返回点击「重新检测」");
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "打开系统权限设置失败");
+    }
+  };
+
+  const handlePairedHost = (record: TrustedHostRecord) => {
+    setTrustedHosts((prev) => [
+      ...prev.filter((item) => item.device_id !== record.device_id),
+      record,
+    ]);
+    void fetchDevices().then((latest) => {
+      setDevices(latest);
+      setSelectedDeviceId(record.device_id);
+    });
+    showNotice(`已信任局域网设备：${record.name}`);
+  };
+
+  const handleRespondLanPair = async (requestId: string, decision: LanPairDecision) => {
+    try {
+      await respondLanPair(requestId, decision);
+      await reloadTrustLists();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "处理局域网配对请求失败");
+    }
   };
 
   const handleSelectQuality = async (next: QualityPreset) => {
@@ -261,7 +367,7 @@ export function App() {
   const handleEnterDesktop = async (viewOnly = false) => {
     if (!selectedDevice) return;
     if (selectedDevice.is_self && tauri) {
-      showNotice("当前选中为本机，请在左侧选择 Windows 被控设备发起连接");
+      showNotice("当前选中为本机，请在左侧选择其他远程设备发起连接");
       return;
     }
     if (selectedDevice.allow_remote === false) {
@@ -317,28 +423,39 @@ export function App() {
           serverUrl={serverUrl}
           onSaveServerUrl={handleSaveServerUrl}
           onLoginSuccess={(auth) => void handleLoginSuccess(auth)}
+          onBackToDevices={() => setScreen("devices")}
         />
       )}
 
       {screen === "devices" && (
         <DesktopDevices
           devices={devices}
+          trustedHosts={trustedHosts}
+          trustedClients={trustedClients}
           selectedDeviceId={selectedDeviceId}
           onSelectDevice={setSelectedDeviceId}
           quality={quality}
           onSelectQuality={(q) => void handleSelectQuality(q)}
           hostState={hostState}
-          winHostStatus={winHostStatus}
+          hostRuntimeStatus={hostRuntimeStatus}
+          authPolicy={authPolicy}
           user={user}
           serverUrl={serverUrl}
           connectionState={connectionState}
           onToggleAllowRemote={() => void handleToggleAllowRemote()}
-          onRecheckWinHost={handleRecheckWinHost}
-          onSaveApolloCredentials={handleSaveApolloCredentials}
+          onRecheckHost={handleRecheckHost}
+          onRefreshTrustedClients={reloadTrustLists}
+          onUpdateClientPermission={handleUpdateClientPermission}
+          onRevokeClient={handleRevokeClient}
+          onRemoveTrustedHost={handleRemoveTrustedHost}
+          onDisconnectHostSession={handleDisconnectHostSession}
+          onOpenPermissionSettings={handleOpenPermissionSettings}
           onSaveServerUrl={handleSaveServerUrl}
           onRefreshDevices={handleRefreshDevices}
+          onPairedHost={handlePairedHost}
           onEnterDesktop={(viewOnly) => void handleEnterDesktop(viewOnly)}
           onWakeDevice={handleWakeDevice}
+          onOpenLogin={() => setScreen("login")}
           onLogout={handleLogout}
           statusMessage={statusMessage}
           onNotify={showNotice}
@@ -354,6 +471,12 @@ export function App() {
           onDisconnect={() => void handleDisconnect()}
         />
       )}
+
+      <LanPairConfirmDialog
+        request={incomingPairRequest}
+        onRespond={handleRespondLanPair}
+        onDismiss={() => setIncomingPairRequest(null)}
+      />
     </MotionConfig>
   );
 }

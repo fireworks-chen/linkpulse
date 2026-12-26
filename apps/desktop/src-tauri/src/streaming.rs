@@ -1,29 +1,41 @@
 use std::{
-    net::SocketAddr,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
 
-use linkpulse_core::{EngineEvent, LinkPulseEngine};
+use linkpulse_core::{
+    EngineEvent, LanDirectTransport, LinkPulseEngine, PreparedRoute, RouteRequest, TransportLayer,
+    TrustStore,
+};
 use linkpulse_player_native::{
     active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
     NativeSessionDescriptor, NativeVideoCodec, PlayerControlEvent, PlayerInputEvent,
 };
-use linkpulse_proto::{SessionRequest, SignalingMessage, VideoCodec};
+use linkpulse_proto::{
+    CandidateType, ConnectionCandidate, SessionRequest, SignalingMessage, VideoCodec,
+    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+};
 use linkpulse_stream::{
-    ffi::{VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265},
+    ffi::{
+        MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_EXTENDED, SCM_HEVC, STREAM_CFG_LOCAL,
+        STREAM_CFG_REMOTE, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
+    },
     ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
-    PairingCrypto, StreamConfig, VideoFrameSink, VideoFrameType, VideoSetupInfo,
-    DEFAULT_APOLLO_HTTPS_PORT, DEFAULT_APOLLO_HTTP_PORT, DR_NEED_IDR, DR_OK,
+    PairingCrypto, StreamConfig, VideoFrameSink, VideoFrameType, VideoSetupInfo, DR_NEED_IDR,
+    DR_OK,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+const VK_CONTROL: i16 = 0x11;
+const VK_MENU: i16 = 0x12;
+const VK_DELETE: i16 = 0x2E;
 
 #[derive(Clone, Serialize)]
 pub struct SessionStatusEvent {
@@ -45,10 +57,16 @@ struct ActiveStreamSession {
     player: Arc<NativePlayerWindow>,
     moonlight: Arc<Mutex<Option<MoonlightSession>>>,
     apollo: ApolloClient,
+    view_only: Arc<AtomicBool>,
+    _route: PreparedRoute,
     telemetry_task: JoinHandle<()>,
 }
 
 impl ActiveStreamSession {
+    fn is_view_only(&self) -> bool {
+        self.view_only.load(Ordering::Acquire)
+    }
+
     fn shutdown_sync(&self) {
         self.telemetry_task.abort();
         if let Ok(mut guard) = self.moonlight.lock() {
@@ -75,6 +93,10 @@ impl LiveStreamingController {
         })
     }
 
+    pub fn client_identity(&self) -> &ClientIdentity {
+        &self.identity
+    }
+
     pub fn active_descriptor(&self) -> Option<NativeSessionDescriptor> {
         self.active
             .lock()
@@ -86,6 +108,7 @@ impl LiveStreamingController {
         &self,
         mut request: SessionRequest,
         engine: &Arc<LinkPulseEngine>,
+        trust_store: &Arc<TrustStore>,
         app_handle: AppHandle,
     ) -> Result<NativeSessionDescriptor, String> {
         // Cleanly tear down any prior active stream before establishing a new one.
@@ -96,56 +119,84 @@ impl LiveStreamingController {
             .devices()
             .into_iter()
             .find(|d| d.device_id == request.target_device_id);
+        let trusted_host = trust_store.get_host(&request.target_device_id);
         let device_name = target_device
             .as_ref()
             .map(|d| d.name.clone())
+            .or_else(|| trusted_host.as_ref().map(|h| h.name.clone()))
             .unwrap_or_else(|| request.target_device_id.clone());
+
         let http_port = target_device
             .as_ref()
             .and_then(|d| d.apollo_http_port)
-            .unwrap_or(DEFAULT_APOLLO_HTTP_PORT);
+            .or_else(|| trusted_host.as_ref().and_then(|h| h.stream_http_port))
+            .unwrap_or(DEFAULT_LINKPULSE_HTTP_PORT);
         let https_port = target_device
             .as_ref()
             .and_then(|d| d.apollo_https_port)
-            .unwrap_or(DEFAULT_APOLLO_HTTPS_PORT);
+            .or_else(|| trusted_host.as_ref().and_then(|h| h.stream_https_port))
+            .unwrap_or(DEFAULT_LINKPULSE_HTTPS_PORT);
+        let lan_ctrl_port = trusted_host
+            .as_ref()
+            .and_then(|h| h.lan_ctrl_port)
+            .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
 
-        // Attach persistent client certificate identity for Control Server silent pairing.
+        // Attach persistent client certificate identity for pairing & trust checks.
         request.client_cert_pem = Some(self.identity.cert_pem().to_string());
         request.client_unique_id = Some(self.identity.unique_id().to_string());
         request.client_name = Some(local_host.device_name.clone());
 
-        let (grant, route) = engine
-            .request_session_grant(&request)
-            .await
-            .map_err(|err| err.to_string())?;
-
-        let host_ip = extract_host_ip(&route.candidate.addr);
-        tracing::info!(
-            session_id = %grant.session_id,
-            target_device = %grant.target_device_id,
-            transport = route.transport_name,
-            %host_ip,
+        // Prepare route via TransportLayer::prepare_route, smoothly falling back to
+        // zero-account LAN direct routes whenever not logged in or Control Server is offline.
+        let (session_id, prepared_route, has_control_signaling) = prepare_session_route(
+            &request,
+            engine,
+            target_device.as_ref(),
+            trusted_host.as_ref(),
+            &device_name,
             http_port,
             https_port,
-            "Negotiated SessionGrant and LAN route for native streaming"
+            lan_ctrl_port,
+        )
+        .await?;
+
+        let host_ip = prepared_route.dial_host.clone();
+        tracing::info!(
+            %session_id,
+            target_device = %request.target_device_id,
+            transport = prepared_route.transport_name,
+            route_kind = ?prepared_route.kind,
+            %host_ip,
+            http_port = prepared_route.stream_http_port,
+            https_port = prepared_route.stream_https_port,
+            mtu_packet_size = prepared_route.mtu_packet_size,
+            has_control_signaling,
+            "Prepared route for native GPU streaming"
         );
 
         emit_status(
             &app_handle,
-            grant.session_id,
-            &grant.target_device_id,
+            session_id,
+            &request.target_device_id,
             "connecting",
-            format!("正在探测 {device_name}（{host_ip}）串流服务…"),
+            format!("正在探测 {device_name}（{host_ip}）远程串流服务…"),
         );
 
-        let mut apollo = ApolloClient::new(&host_ip, http_port, https_port, self.identity.clone())
-            .map_err(|err| format!("初始化 Apollo 客户端失败: {err}"))?
-            .with_device_name(&local_host.device_name);
+        let mut apollo = ApolloClient::new(
+            &host_ip,
+            prepared_route.stream_http_port,
+            prepared_route.stream_https_port,
+            self.identity.clone(),
+        )
+        .map_err(|err| format!("初始化远程串流客户端失败: {err}"))?
+        .with_device_name(&local_host.device_name);
 
-        let mut server_info = apollo
-            .server_info()
-            .await
-            .map_err(|err| format!("无法连接目标主机的 Apollo 服务 ({host_ip}:{http_port}): {err}"))?;
+        let mut server_info = apollo.server_info().await.map_err(|err| {
+            format!(
+                "无法连接目标主机的远程串流服务 ({host_ip}:{}): {err}",
+                prepared_route.stream_http_port
+            )
+        })?;
 
         if server_info.https_port != 0 && server_info.https_port != apollo.https_port() {
             apollo.set_https_port(server_info.https_port);
@@ -154,20 +205,27 @@ impl LiveStreamingController {
             }
         }
 
-        // First-time connection: execute automatic zero-PIN silent pairing via Control Server WS!
+        // First-time connection when unpaired:
+        // - If signed into Control Server, use zero-PIN signaling relay;
+        // - In pure LAN-first mode, instruct the user to complete 6-digit trust code / QR pairing.
         if !server_info.pair_status {
+            if !has_control_signaling {
+                return Err(format!(
+                    "尚未与 {device_name} 完成局域网信任配对，请先点击「添加设备」通过扫码或 6 位信任码完成首次配对"
+                ));
+            }
+
             emit_status(
                 &app_handle,
-                grant.session_id,
-                &grant.target_device_id,
+                session_id,
+                &request.target_device_id,
                 "pairing",
-                format!("正在与 {device_name} 完成免 PIN 静默配对…"),
+                format!("正在与 {device_name} 完成自动信任配对…"),
             );
 
             let mut pair_events = engine.subscribe();
             let engine_for_pin = Arc::clone(engine);
-            let session_id = grant.session_id;
-            let target_id = grant.target_device_id.clone();
+            let target_id = request.target_device_id.clone();
             let client_name = local_host.device_name.clone();
             let client_uid = self.identity.unique_id().to_string();
 
@@ -184,10 +242,10 @@ impl LiveStreamingController {
                         .await
                         .map_err(|err| err.to_string())?;
 
-                    // Wait briefly for host relay ack so auth/config errors surface immediately.
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
                     while tokio::time::Instant::now() < deadline {
-                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
                         match tokio::time::timeout(remaining, pair_events.recv()).await {
                             Ok(Ok(EngineEvent::SilentPairResult {
                                 session_id: sid,
@@ -199,29 +257,32 @@ impl LiveStreamingController {
                                     return Ok::<(), String>(());
                                 }
                                 return Err(error.unwrap_or_else(|| {
-                                    "被控端自动提交配对 PIN 失败，请检查 Windows 端 linkpulse-host 的 Apollo 凭据".to_string()
+                                    "被控端自动配对失败，请在被控设备的「偏好设置」中检查本机被控状态"
+                                        .to_string()
                                 }));
                             }
                             Ok(Ok(_)) => continue,
-                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                continue
+                            }
                             _ => break,
                         }
                     }
                     Ok(())
                 })
                 .await
-                .map_err(|err| format!("免 PIN 静默配对失败: {err}"))?;
+                .map_err(|err| format!("自动配对失败: {err}"))?;
 
             server_info = apollo
                 .server_info_https()
                 .await
-                .map_err(|err| format!("静默配对后校验主机信息失败: {err}"))?;
+                .map_err(|err| format!("配对后校验主机信息失败: {err}"))?;
         }
 
         emit_status(
             &app_handle,
-            grant.session_id,
-            &grant.target_device_id,
+            session_id,
+            &request.target_device_id,
             "launching",
             format!("正在为 {device_name} 启动远程桌面会话…"),
         );
@@ -229,8 +290,17 @@ impl LiveStreamingController {
         let app_id = apollo
             .find_desktop_app_id()
             .await
-            .map_err(|err| format!("获取 Apollo 桌面应用列表失败: {err}"))?
-            .ok_or_else(|| "Apollo 应用列表为空，请在 Apollo 中确认已启用 Desktop".to_string())?;
+            .map_err(|err| format!("获取远端桌面应用列表失败: {err}"))?
+            .ok_or_else(|| "远端主机未配置可用的桌面入口".to_string())?;
+
+        let negotiated_codec = negotiate_stream_codec(
+            server_info.server_codec_mode_support,
+            target_device
+                .as_ref()
+                .map(|d| d.capabilities.codecs.as_slice()),
+        );
+        let native_codec =
+            NativeVideoCodec::from_proto_codec(negotiated_codec).unwrap_or(NativeVideoCodec::H264);
 
         let mut stream_cfg = StreamConfig::from_preset(host_ip.clone(), request.quality);
         if request.client_width > 0 && request.client_height > 0 {
@@ -241,9 +311,14 @@ impl LiveStreamingController {
             stream_cfg.fps = request.client_fps;
         }
         stream_cfg.virtual_display = request.virtual_display;
-        // Native macOS NV12 Metal pipeline decodes 4:2:0 8-bit HEVC/H.264 with zero copy.
         stream_cfg.chroma_444 = false;
-        stream_cfg.codec = VideoCodec::Hevc;
+        stream_cfg.codec = negotiated_codec;
+        stream_cfg.packet_size = prepared_route.mtu_packet_size as u32;
+        stream_cfg.streaming_remotely = if prepared_route.is_remote {
+            STREAM_CFG_REMOTE
+        } else {
+            STREAM_CFG_LOCAL
+        };
 
         let (rikey, rikey_id) = PairingCrypto::generate_rikey_and_id()
             .map_err(|err| format!("生成会话加密密钥失败: {err}"))?;
@@ -251,17 +326,24 @@ impl LiveStreamingController {
         let launch = apollo
             .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
             .await
-            .map_err(|err| format!("启动 Apollo 桌面会话失败: {err}"))?;
+            .map_err(|err| format!("启动远程桌面会话失败: {err}"))?;
 
         let moonlight_slot: Arc<Mutex<Option<MoonlightSession>>> = Arc::new(Mutex::new(None));
+        let player_slot: Arc<OnceLock<Arc<NativePlayerWindow>>> = Arc::new(OnceLock::new());
+        let view_only_flag = Arc::new(AtomicBool::new(request.view_only));
         let audio_enabled = Arc::new(AtomicBool::new(stream_cfg.audio_enabled));
         let frame_counter = Arc::new(AtomicU64::new(0));
         let active_width = Arc::new(AtomicU32::new(stream_cfg.width));
         let active_height = Arc::new(AtomicU32::new(stream_cfg.height));
 
-        // Wire native OS input events directly to moonlight-common-c (`LiSend*`).
+        // Wire native OS input events directly to moonlight-common-c (`LiSend*`),
+        // strictly hard-gated by `view_only_flag`.
         let input_session = Arc::clone(&moonlight_slot);
+        let view_only_for_input = Arc::clone(&view_only_flag);
         let on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync> = Arc::new(move |evt| {
+            if !should_forward_input(&view_only_for_input) {
+                return;
+            }
             let Ok(guard) = input_session.lock() else {
                 return;
             };
@@ -306,9 +388,12 @@ impl LiveStreamingController {
 
         let active_for_ctrl = Arc::clone(&self.active);
         let audio_for_ctrl = Arc::clone(&audio_enabled);
+        let view_only_for_ctrl = Arc::clone(&view_only_flag);
+        let player_for_ctrl = Arc::clone(&player_slot);
+        let moonlight_for_ctrl = Arc::clone(&moonlight_slot);
         let handle_for_ctrl = app_handle.clone();
-        let ctrl_session_id = grant.session_id;
-        let ctrl_target_id = grant.target_device_id.clone();
+        let ctrl_target_id = request.target_device_id.clone();
+
         let on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync> = Arc::new(move |evt| {
             match evt {
                 PlayerControlEvent::Disconnect | PlayerControlEvent::WindowClosed => {
@@ -318,13 +403,22 @@ impl LiveStreamingController {
                     tauri::async_runtime::spawn(async move {
                         let taken = active_ref.lock().ok().and_then(|mut g| g.take());
                         if let Some(sess) = taken {
+                            let cancel_host =
+                                should_cancel_host_on_disconnect(sess.is_view_only());
                             sess.shutdown_sync();
-                            let _ = sess.apollo.cancel_session().await;
+                            if cancel_host {
+                                let _ = sess.apollo.cancel_session().await;
+                            } else {
+                                tracing::info!(
+                                    session_id = %sess.descriptor.session_id,
+                                    "View-only session disconnected; preserving active host desktop session"
+                                );
+                            }
                         }
                         let _ = handle.emit(
                             "linkpulse://session-ended",
                             SessionEndedEvent {
-                                session_id: ctrl_session_id.to_string(),
+                                session_id: session_id.to_string(),
                                 target_device_id: target_id,
                                 reason: "已断开远程会话".to_string(),
                             },
@@ -333,12 +427,72 @@ impl LiveStreamingController {
                 }
                 PlayerControlEvent::ToggleAudio(enabled) => {
                     audio_for_ctrl.store(enabled, Ordering::Release);
+                    if let Some(player) = player_for_ctrl.get() {
+                        player.set_audio_enabled(enabled);
+                    }
+                }
+                PlayerControlEvent::ToggleViewOnly(enabled) => {
+                    view_only_for_ctrl.store(enabled, Ordering::Release);
+                    if let Some(player) = player_for_ctrl.get() {
+                        player.set_view_only(enabled);
+                    }
+                    if let Ok(mut guard) = active_for_ctrl.lock() {
+                        if let Some(sess) = guard.as_mut() {
+                            sess.descriptor.view_only = enabled;
+                        }
+                    }
+                    let _ = handle_for_ctrl.emit(
+                        "linkpulse://session-status",
+                        SessionStatusEvent {
+                            session_id: session_id.to_string(),
+                            target_device_id: ctrl_target_id.clone(),
+                            phase: "view_only".to_string(),
+                            message: if enabled {
+                                "已切换为仅观看模式（键鼠输入已锁定）".to_string()
+                            } else {
+                                "已恢复完整控制模式".to_string()
+                            },
+                        },
+                    );
+                }
+                PlayerControlEvent::SendCtrlAltDel => {
+                    if !should_forward_input(&view_only_for_ctrl) {
+                        let _ = handle_for_ctrl.emit(
+                            "linkpulse://session-status",
+                            SessionStatusEvent {
+                                session_id: session_id.to_string(),
+                                target_device_id: ctrl_target_id.clone(),
+                                phase: "notice".to_string(),
+                                message: "当前为仅观看模式，无法发送 Ctrl+Alt+Del".to_string(),
+                            },
+                        );
+                        return;
+                    }
+                    let sent = moonlight_for_ctrl
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(send_ctrl_alt_del_sequence))
+                        .map(|res| res.is_ok())
+                        .unwrap_or(false);
+                    let _ = handle_for_ctrl.emit(
+                        "linkpulse://session-status",
+                        SessionStatusEvent {
+                            session_id: session_id.to_string(),
+                            target_device_id: ctrl_target_id.clone(),
+                            phase: "notice".to_string(),
+                            message: if sent {
+                                "已向远端桌面发送 Ctrl+Alt+Del".to_string()
+                            } else {
+                                "发送 Ctrl+Alt+Del 失败：远程输入通道未就绪".to_string()
+                            },
+                        },
+                    );
                 }
                 PlayerControlEvent::CycleQuality => {
                     let _ = handle_for_ctrl.emit(
                         "linkpulse://session-status",
                         SessionStatusEvent {
-                            session_id: ctrl_session_id.to_string(),
+                            session_id: session_id.to_string(),
                             target_device_id: ctrl_target_id.clone(),
                             phase: "notice".to_string(),
                             message: "可在主界面切换画质预设后重新连接生效".to_string(),
@@ -346,31 +500,31 @@ impl LiveStreamingController {
                     );
                 }
                 PlayerControlEvent::ToggleVirtualDisplay(_) => {}
-                PlayerControlEvent::ToggleViewOnly(_) => {}
-                PlayerControlEvent::SendCtrlAltDel => {}
             }
         });
 
         let player = Arc::new(
             NativePlayerWindow::open(NativePlayerConfig {
-                session_id: grant.session_id,
+                session_id,
                 device_name: device_name.clone(),
                 width: stream_cfg.width,
                 height: stream_cfg.height,
                 fps: stream_cfg.fps,
-                codec: NativeVideoCodec::Hevc,
+                codec: native_codec,
                 view_only: request.view_only,
                 virtual_display: request.virtual_display,
                 on_input,
                 on_control,
             })
             .map_err(|err| match err {
-                NativePlayerError::UnsupportedPlatform(os) if os == "windows" => {
-                    "Windows 主控端原生 D3D11 串流窗口将在 Phase 2B 补齐；当前 Windows 版已完整集成被控托管（Apollo + SudoVDA 免 PIN 秒连），请从 Mac 主控端点击「进入桌面」连接本机".to_string()
+                NativePlayerError::UnsupportedPlatform(_) => {
+                    "当前平台的原生 GPU 串流窗口尚未就绪，请检查平台驱动或安装完整版客户端"
+                        .to_string()
                 }
                 other => format!("创建原生 GPU 串流窗口失败: {other}"),
             })?,
         );
+        let _ = player_slot.set(Arc::clone(&player));
 
         let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {
             player: Arc::clone(&player),
@@ -383,8 +537,8 @@ impl LiveStreamingController {
             audio_enabled: Arc::clone(&audio_enabled),
         });
         let listener: Arc<dyn ConnectionEventListener> = Arc::new(NativeConnectionBridge {
-            session_id: grant.session_id,
-            target_device_id: grant.target_device_id.clone(),
+            session_id,
+            target_device_id: request.target_device_id.clone(),
             app_handle: app_handle.clone(),
             active: Arc::clone(&self.active),
         });
@@ -411,8 +565,10 @@ impl LiveStreamingController {
             Ok(session) => session,
             Err(err) => {
                 player.close();
-                let _ = apollo.cancel_session().await;
-                return Err(format!("建立 Moonlight 串流连接失败: {err}"));
+                if should_cancel_host_on_disconnect(view_only_flag.load(Ordering::Acquire)) {
+                    let _ = apollo.cancel_session().await;
+                }
+                return Err(format!("建立远程串流连接失败: {err}"));
             }
         };
 
@@ -420,40 +576,51 @@ impl LiveStreamingController {
             *guard = Some(moonlight);
         }
 
-        // Background 1 Hz telemetry loop updating the native floating HUD pill.
+        // Background 1 Hz telemetry loop updating the native floating HUD pill with real metrics:
+        // - Unmeasured RTT reports `0` (native HUD renders `--ms`, never fake `1ms`).
+        // - FPS prioritizes `player.rendered_frame_count()` real presented-frame delta
+        //   (dropping cleanly to `0` on stall/disconnect, never fabricating `fallback_fps`).
         let player_for_hud = Arc::clone(&player);
         let moonlight_for_hud = Arc::clone(&moonlight_slot);
         let frames_for_hud = Arc::clone(&frame_counter);
         let width_for_hud = Arc::clone(&active_width);
         let height_for_hud = Arc::clone(&active_height);
-        let fallback_fps = stream_cfg.fps;
         let telemetry_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            let mut prev_frames = 0u64;
+            let mut prev_rendered = player_for_hud.rendered_frame_count();
+            let mut prev_submitted = frames_for_hud.load(Ordering::Relaxed);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
                 if player_for_hud.is_closed() {
                     break;
                 }
-                let total = frames_for_hud.load(Ordering::Relaxed);
-                let fps = total.saturating_sub(prev_frames) as u32;
-                prev_frames = total;
-                let rtt = moonlight_for_hud
+                let current_rendered = player_for_hud.rendered_frame_count();
+                let current_submitted = frames_for_hud.load(Ordering::Relaxed);
+                let measured_rtt = moonlight_for_hud
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().and_then(|s| s.estimated_rtt_ms()))
-                    .unwrap_or(1)
-                    .max(1);
+                    .and_then(|g| g.as_ref().and_then(|s| s.estimated_rtt_ms()));
+
+                let (rtt, fps) = compute_hud_telemetry(
+                    measured_rtt,
+                    current_rendered,
+                    prev_rendered,
+                    current_submitted,
+                    prev_submitted,
+                );
+                prev_rendered = current_rendered;
+                prev_submitted = current_submitted;
+
                 let w = width_for_hud.load(Ordering::Relaxed);
                 let h = height_for_hud.load(Ordering::Relaxed);
-                player_for_hud.update_telemetry(rtt, if fps > 0 { fps } else { fallback_fps }, w, h);
+                player_for_hud.update_telemetry(rtt, fps, w, h);
             }
         });
 
         let descriptor = NativeSessionDescriptor {
-            session_id: grant.session_id,
-            target_device_id: grant.target_device_id.clone(),
+            session_id,
+            target_device_id: request.target_device_id.clone(),
             quality: request.quality,
             backend: active_backend(),
             view_only: request.view_only,
@@ -466,14 +633,16 @@ impl LiveStreamingController {
                 player,
                 moonlight: moonlight_slot,
                 apollo,
+                view_only: view_only_flag,
+                _route: prepared_route,
                 telemetry_task,
             });
         }
 
         emit_status(
             &app_handle,
-            grant.session_id,
-            &grant.target_device_id,
+            session_id,
+            &request.target_device_id,
             "streaming",
             format!("已打开原生 GPU 串流窗口 · {device_name}"),
         );
@@ -484,10 +653,149 @@ impl LiveStreamingController {
     pub async fn stop_session(&self) {
         let taken = self.active.lock().ok().and_then(|mut g| g.take());
         if let Some(sess) = taken {
+            let cancel_host = should_cancel_host_on_disconnect(sess.is_view_only());
             sess.shutdown_sync();
-            let _ = sess.apollo.cancel_session().await;
+            if cancel_host {
+                let _ = sess.apollo.cancel_session().await;
+            } else {
+                tracing::info!(
+                    session_id = %sess.descriptor.session_id,
+                    "Stopped view-only session without terminating remote desktop session"
+                );
+            }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_session_route(
+    request: &SessionRequest,
+    engine: &Arc<LinkPulseEngine>,
+    target_device: Option<&linkpulse_proto::DeviceInfo>,
+    trusted_host: Option<&linkpulse_core::TrustedHostRecord>,
+    device_name: &str,
+    http_port: u16,
+    https_port: u16,
+    lan_ctrl_port: u16,
+) -> Result<(Uuid, PreparedRoute, bool), String> {
+    let mut candidates: Vec<ConnectionCandidate> = Vec::new();
+    let mut session_id = Uuid::new_v4();
+    let mut has_control_signaling = false;
+
+    if engine.auth_state().authenticated {
+        match engine.request_session_grant(request).await {
+            Ok((grant, _resolved)) => {
+                session_id = grant.session_id;
+                has_control_signaling = true;
+                candidates.extend(grant.candidates);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target_device = %request.target_device_id,
+                    error = %err,
+                    "Control Server session grant failed; smoothly falling back to direct LAN route"
+                );
+            }
+        }
+    }
+
+    if let Some(dev) = target_device {
+        for cand in &dev.candidates {
+            if !candidates.iter().any(|existing| existing.addr == cand.addr) {
+                candidates.push(cand.clone());
+            }
+        }
+    }
+
+    if let Some(trusted) = trusted_host {
+        if let Some(ref addr) = trusted.last_known_addr {
+            let formatted = if addr.contains(':') {
+                addr.clone()
+            } else {
+                format!("{addr}:{http_port}")
+            };
+            if !candidates.iter().any(|existing| existing.addr == formatted) {
+                candidates.push(ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: formatted,
+                    priority: 95,
+                });
+            }
+        }
+    }
+
+    let mut route_req = RouteRequest::new(request.target_device_id.clone(), candidates);
+    route_req.stream_http_port = http_port;
+    route_req.stream_https_port = https_port;
+    route_req.lan_ctrl_port = lan_ctrl_port;
+    route_req.expected_host_spki = trusted_host.map(|h| h.spki_sha256.clone());
+
+    let prepared = LanDirectTransport
+        .prepare_route(&route_req)
+        .await
+        .map_err(|err| format!("无法为 {device_name} 准备局域网连接路由: {err}"))?;
+
+    Ok((session_id, prepared, has_control_signaling))
+}
+
+fn should_forward_input(view_only: &AtomicBool) -> bool {
+    !view_only.load(Ordering::Acquire)
+}
+
+fn should_cancel_host_on_disconnect(view_only: bool) -> bool {
+    !view_only
+}
+
+fn compute_hud_telemetry(
+    measured_rtt_ms: Option<u32>,
+    current_rendered: Option<u64>,
+    prev_rendered: Option<u64>,
+    current_submitted: u64,
+    prev_submitted: u64,
+) -> (u32, u32) {
+    // 0 indicates unmeasured RTT so the native HUD renders `--ms` rather than a fabricated 1ms.
+    let rtt = measured_rtt_ms.unwrap_or(0);
+    let fps = match current_rendered {
+        Some(rendered) => prev_rendered
+            .map(|prev| rendered.saturating_sub(prev))
+            .unwrap_or(0) as u32,
+        None => current_submitted.saturating_sub(prev_submitted) as u32,
+    };
+    (rtt, fps)
+}
+
+fn negotiate_stream_codec(
+    server_codec_mode_support: i32,
+    advertised_codecs: Option<&[VideoCodec]>,
+) -> VideoCodec {
+    if server_codec_mode_support != 0 {
+        if (server_codec_mode_support & SCM_HEVC) != 0 {
+            return VideoCodec::Hevc;
+        }
+        return VideoCodec::H264;
+    }
+
+    if let Some(codecs) = advertised_codecs {
+        if codecs.contains(&VideoCodec::Hevc) {
+            return VideoCodec::Hevc;
+        }
+        if codecs.contains(&VideoCodec::H264) {
+            return VideoCodec::H264;
+        }
+    }
+
+    VideoCodec::Hevc
+}
+
+fn send_ctrl_alt_del_sequence(session: &MoonlightSession) -> Result<(), linkpulse_stream::StreamError> {
+    let ctrl_alt = MODIFIER_CTRL | MODIFIER_ALT;
+    session.send_keyboard_vk(VK_CONTROL, true, MODIFIER_CTRL)?;
+    session.send_keyboard_vk(VK_MENU, true, ctrl_alt)?;
+    session.send_keyboard_vk(VK_DELETE, true, ctrl_alt | MODIFIER_EXTENDED)?;
+    session.send_keyboard_vk(VK_DELETE, false, ctrl_alt | MODIFIER_EXTENDED)?;
+    session.send_keyboard_vk(VK_MENU, false, MODIFIER_CTRL)?;
+    session.send_keyboard_vk(VK_CONTROL, false, 0)?;
+    Ok(())
 }
 
 struct NativeVideoBridge {
@@ -511,7 +819,9 @@ impl VideoFrameSink for NativeVideoBridge {
         payload: &[u8],
         pts_us: u64,
     ) -> i32 {
-        let codec = if (video_format & VIDEO_FORMAT_MASK_H265) != 0 {
+        let codec = if (video_format & VIDEO_FORMAT_MASK_AV1) != 0 {
+            NativeVideoCodec::Av1
+        } else if (video_format & VIDEO_FORMAT_MASK_H265) != 0 {
             NativeVideoCodec::Hevc
         } else if (video_format & VIDEO_FORMAT_MASK_H264) != 0 {
             NativeVideoCodec::H264
@@ -613,17 +923,46 @@ fn emit_status(
     );
 }
 
-fn extract_host_ip(candidate_addr: &str) -> String {
-    if let Ok(sock) = candidate_addr.parse::<SocketAddr>() {
-        return sock.ip().to_string();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_view_only_blocks_all_input() {
+        let view_only = AtomicBool::new(true);
+        assert!(!should_forward_input(&view_only));
+        assert!(!should_cancel_host_on_disconnect(true));
+
+        view_only.store(false, Ordering::Release);
+        assert!(should_forward_input(&view_only));
+        assert!(should_cancel_host_on_disconnect(false));
+
+        view_only.store(true, Ordering::Release);
+        assert!(!should_forward_input(&view_only));
     }
-    if let Some(rest) = candidate_addr.strip_prefix('[') {
-        if let Some((ip, _)) = rest.split_once(']') {
-            return ip.to_string();
-        }
+
+    #[test]
+    fn hud_telemetry_uses_real_rendered_frames_and_zero_when_unmeasured() {
+        // Unmeasured RTT -> 0 (HUD shows `--ms`), stalled frames -> 0 FPS (never fake fallback).
+        assert_eq!(compute_hud_telemetry(None, Some(120), Some(120), 500, 440), (0, 0));
+        // Real rendered frame count delta takes precedence over submitted decode units.
+        assert_eq!(compute_hud_telemetry(Some(3), Some(180), Some(120), 500, 430), (3, 60));
+        // When backend returns None for rendered_frame_count, falls back to submitted frame delta.
+        assert_eq!(compute_hud_telemetry(Some(5), None, None, 240, 180), (5, 60));
+        // Stalled stream with fallback counter drops to 0.
+        assert_eq!(compute_hud_telemetry(None, None, None, 240, 240), (0, 0));
     }
-    if let Some((host, _)) = candidate_addr.rsplit_once(':') {
-        return host.to_string();
+
+    #[test]
+    fn codec_negotiation_respects_host_capabilities() {
+        assert_eq!(negotiate_stream_codec(SCM_HEVC, None), VideoCodec::Hevc);
+        assert_eq!(
+            negotiate_stream_codec(linkpulse_stream::ffi::SCM_H264, None),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_stream_codec(0, Some(&[VideoCodec::H264])),
+            VideoCodec::H264
+        );
     }
-    candidate_addr.to_string()
 }
