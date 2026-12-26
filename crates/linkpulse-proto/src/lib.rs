@@ -1,6 +1,32 @@
+pub mod auth_policy;
+pub mod host_contract;
+pub mod lan_pair;
+pub mod permission;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// Unified LinkPulse port allocation (`Plan 00 §3`), coexisting cleanly with Sunshine / Apollo.
+pub const DEFAULT_LINKPULSE_HTTPS_PORT: u16 = 48184;
+pub const DEFAULT_LINKPULSE_HTTP_PORT: u16 = 48189;
+pub const DEFAULT_LINKPULSE_LAN_CTRL_PORT: u16 = 48191;
+pub const DEFAULT_LINKPULSE_VIDEO_PORT: u16 = 48198;
+pub const DEFAULT_LINKPULSE_CONTROL_PORT: u16 = 48199;
+pub const DEFAULT_LINKPULSE_AUDIO_PORT: u16 = 48200;
+pub const DEFAULT_LINKPULSE_RTSP_PORT: u16 = 48210;
+
+pub use auth_policy::{AccountTrustAssertion, RemoteAuthPolicy};
+pub use host_contract::{
+    AudioCaptureMode, EngineOtpTicket, EngineReadyHandshake, HostCapabilities, HostDegradationCode,
+    HostRuntimeStatus, HostSupportLevel, PairedEngineClient, PermissionKind,
+    VirtualDisplayCapability, ENGINE_READY_PREFIX, HOST_CONTRACT_VERSION,
+};
+pub use lan_pair::{
+    EncryptedOtpEnvelope, LanHostBanner, LanPairDecision, LanPairRequest, LanPairRequestResponse,
+    LanPairStatus, LanPairStatusResponse, LanRedeemRequest, LanRedeemResponse, LanTrustCodeTicket,
+};
+pub use permission::{apollo_perm_bits, LinkPulsePermission, PermissionPreset};
 
 fn default_true() -> bool {
     true

@@ -538,3 +538,16 @@ async fn resolve_or_provision_apollo_creds(
         ),
     }
 }
+
+/// Wave 0 frozen contract entrypoint for Windows.
+///
+/// Track B2 replaces this placeholder with the `LinkPulseService` Named Pipe
+/// (`\\.\pipe\LinkPulse.HostCtrl`) client while removing legacy `WinHostController`.
+#[allow(dead_code)]
+pub fn create_host_controller(
+    data_dir: &Path,
+    app_handle: AppHandle,
+) -> Arc<dyn linkpulse_core::HostControlContract> {
+    let _ = (data_dir, app_handle);
+    Arc::new(linkpulse_core::NoopHostControl::default())
+}

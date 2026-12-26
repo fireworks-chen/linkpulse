@@ -14,12 +14,15 @@ use crate::{
 
 const LP_CODEC_H264: u32 = 1;
 const LP_CODEC_HEVC: u32 = 2;
+const LP_CODEC_AV1: u32 = 3;
 
 const LP_CONTROL_DISCONNECT: u32 = 1;
 const LP_CONTROL_CYCLE_QUALITY: u32 = 2;
 const LP_CONTROL_TOGGLE_AUDIO: u32 = 3;
 const LP_CONTROL_TOGGLE_VIRTUAL_DISPLAY: u32 = 4;
 const LP_CONTROL_WINDOW_CLOSED: u32 = 5;
+const LP_CONTROL_TOGGLE_VIEW_ONLY: u32 = 6;
+const LP_CONTROL_SEND_CTRL_ALT_DEL: u32 = 7;
 
 const LP_SUBMIT_OK: i32 = 0;
 const LP_SUBMIT_NEED_IDR: i32 = -1;
@@ -141,6 +144,7 @@ fn codec_to_ffi(codec: NativeVideoCodec) -> u32 {
     match codec {
         NativeVideoCodec::H264 => LP_CODEC_H264,
         NativeVideoCodec::Hevc => LP_CODEC_HEVC,
+        NativeVideoCodec::Av1 => LP_CODEC_AV1,
     }
 }
 
@@ -219,6 +223,8 @@ extern "C" fn on_control_trampoline(user_data: *mut c_void, control_kind: u32, b
                 Some(PlayerControlEvent::ToggleVirtualDisplay(bool_value))
             }
             LP_CONTROL_WINDOW_CLOSED => Some(PlayerControlEvent::WindowClosed),
+            LP_CONTROL_TOGGLE_VIEW_ONLY => Some(PlayerControlEvent::ToggleViewOnly(bool_value)),
+            LP_CONTROL_SEND_CTRL_ALT_DEL => Some(PlayerControlEvent::SendCtrlAltDel),
             _ => None,
         };
         if let Some(ev) = event {
@@ -373,6 +379,11 @@ impl MacosPlayerInner {
         if !self.bridge.closed.load(Ordering::Acquire) {
             unsafe { lp_player_set_audio_enabled(self.handle, enabled) };
         }
+    }
+
+    pub(crate) fn rendered_frame_count(&self) -> Option<u64> {
+        // Track C3 wires this to `lp_player_rendered_frame_count` in `native/macos_player.m`.
+        None
     }
 
     pub(crate) fn close(&self) {

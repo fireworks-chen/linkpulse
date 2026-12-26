@@ -74,6 +74,7 @@ impl<'a> ParsedAccessUnit<'a> {
             NativeVideoCodec::Hevc => {
                 !self.vps.is_empty() && !self.sps.is_empty() && !self.pps.is_empty()
             }
+            NativeVideoCodec::Av1 => true,
         }
     }
 
@@ -161,6 +162,13 @@ pub fn parse_access_unit(codec: NativeVideoCodec, data: &[u8]) -> ParsedAccessUn
         has_idr: false,
     };
 
+    if codec == NativeVideoCodec::Av1 {
+        if !data.is_empty() {
+            unit.sample_nalus.push(data);
+        }
+        return unit;
+    }
+
     for nalu in parse_annex_b_nalus(data) {
         match codec {
             NativeVideoCodec::H264 => {
@@ -194,6 +202,7 @@ pub fn parse_access_unit(codec: NativeVideoCodec, data: &[u8]) -> ParsedAccessUn
                     _ => unit.sample_nalus.push(nalu.data),
                 }
             }
+            NativeVideoCodec::Av1 => {}
         }
     }
 

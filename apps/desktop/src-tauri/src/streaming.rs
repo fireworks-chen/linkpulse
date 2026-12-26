@@ -346,6 +346,8 @@ impl LiveStreamingController {
                     );
                 }
                 PlayerControlEvent::ToggleVirtualDisplay(_) => {}
+                PlayerControlEvent::ToggleViewOnly(_) => {}
+                PlayerControlEvent::SendCtrlAltDel => {}
             }
         });
 

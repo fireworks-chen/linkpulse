@@ -1,3 +1,5 @@
+mod host_bridge;
+mod mac_host;
 mod streaming;
 mod win_host;
 

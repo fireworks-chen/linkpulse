@@ -1,32 +1,15 @@
+mod build_macos;
+mod build_windows;
+
 fn main() {
-    println!("cargo:rerun-if-changed=native/macos_player.h");
-    println!("cargo:rerun-if-changed=native/macos_player.m");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_macos.rs");
+    println!("cargo:rerun-if-changed=build_windows.rs");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "macos" {
-        cc::Build::new()
-            .file("native/macos_player.m")
-            .include("native")
-            .flag("-fobjc-arc")
-            .flag("-fmodules")
-            .flag("-Wall")
-            .flag("-Wextra")
-            .flag("-Wno-unused-parameter")
-            .compile("linkpulse_macos_player");
-
-        for framework in [
-            "AppKit",
-            "Metal",
-            "MetalKit",
-            "QuartzCore",
-            "VideoToolbox",
-            "CoreMedia",
-            "CoreVideo",
-            "AudioToolbox",
-            "CoreGraphics",
-            "Foundation",
-        ] {
-            println!("cargo:rustc-link-lib=framework={framework}");
-        }
+    match target_os.as_str() {
+        "macos" => build_macos::build(),
+        "windows" => build_windows::build(),
+        _ => {}
     }
 }

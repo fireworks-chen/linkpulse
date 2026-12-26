@@ -1,0 +1,955 @@
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, RwLock},
+};
+
+use chrono::{DateTime, Utc};
+use linkpulse_proto::{DeviceOs, LinkPulsePermission, RemoteAuthPolicy};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+const TRUST_STORE_FILENAME: &str = "linkpulse_trust.json";
+const SECRET_VAULT_FILENAME: &str = "linkpulse_secrets.json";
+const TRUST_SCHEMA_VERSION: u32 = 1;
+
+fn default_trust_schema_version() -> u32 {
+    TRUST_SCHEMA_VERSION
+}
+
+#[derive(Debug, Error)]
+pub enum TrustStoreError {
+    #[error("invalid PEM input: {0}")]
+    InvalidPem(String),
+    #[error("invalid ASN.1 DER X.509 structure: {0}")]
+    InvalidDer(String),
+    #[error("trust store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("trust store serialization error: {0}")]
+    Serialization(String),
+    #[error("secret vault error: {0}")]
+    Vault(String),
+}
+
+/// Provenance recording how a peer entered the local trust store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustOrigin {
+    /// Approved interactively on the host screen via 6-digit SAS verification.
+    LanInteractive,
+    /// Paired via host-generated 6-digit trust code or QR URI.
+    LanOtpQr,
+    /// Auto-trusted via verified same-account assertion from the Control Server.
+    SameAccount,
+}
+
+/// Trusted remote host record persisted on the controller side (used for SPKI pinning & offline WOL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedHostRecord {
+    pub device_id: String,
+    pub name: String,
+    pub os: DeviceOs,
+    pub spki_sha256: String,
+    pub origin: TrustOrigin,
+    #[serde(default)]
+    pub last_known_addr: Option<String>,
+    #[serde(default)]
+    pub stream_http_port: Option<u16>,
+    #[serde(default)]
+    pub stream_https_port: Option<u16>,
+    #[serde(default)]
+    pub lan_ctrl_port: Option<u16>,
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    pub trusted_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_connected_at: Option<DateTime<Utc>>,
+}
+
+/// Trusted remote controller record persisted on the host side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedControllerRecord {
+    pub client_device_id: String,
+    pub client_name: String,
+    pub client_os: DeviceOs,
+    pub client_spki_sha256: String,
+    #[serde(default)]
+    pub engine_client_uuid: Option<String>,
+    pub permission: LinkPulsePermission,
+    #[serde(default)]
+    pub always_use_virtual_display: bool,
+    pub origin: TrustOrigin,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    pub trusted_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+/// Serializable root document persisted atomically to `linkpulse_trust.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustStoreSnapshot {
+    #[serde(default = "default_trust_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub auth_policy: RemoteAuthPolicy,
+    #[serde(default)]
+    pub trusted_hosts: HashMap<String, TrustedHostRecord>,
+    #[serde(default)]
+    pub trusted_controllers: HashMap<String, TrustedControllerRecord>,
+}
+
+impl Default for TrustStoreSnapshot {
+    fn default() -> Self {
+        Self {
+            version: TRUST_SCHEMA_VERSION,
+            auth_policy: RemoteAuthPolicy::default(),
+            trusted_hosts: HashMap::new(),
+            trusted_controllers: HashMap::new(),
+        }
+    }
+}
+
+/// Thread-safe, atomically persisted trust store backed by `linkpulse_trust.json`.
+pub struct TrustStore {
+    path: PathBuf,
+    state: RwLock<TrustStoreSnapshot>,
+}
+
+impl TrustStore {
+    /// Opens an existing `linkpulse_trust.json` inside `data_dir` or initializes a clean store.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, TrustStoreError> {
+        let path = data_dir.as_ref().join(TRUST_STORE_FILENAME);
+        let snapshot = if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            serde_json::from_str::<TrustStoreSnapshot>(&raw)
+                .map_err(|err| TrustStoreError::Serialization(err.to_string()))?
+        } else {
+            TrustStoreSnapshot::default()
+        };
+
+        Ok(Self {
+            path,
+            state: RwLock::new(snapshot),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn snapshot(&self) -> TrustStoreSnapshot {
+        self.state
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn auth_policy(&self) -> RemoteAuthPolicy {
+        self.state
+            .read()
+            .map(|g| g.auth_policy)
+            .unwrap_or_else(|e| e.into_inner().auth_policy)
+    }
+
+    pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) -> Result<(), TrustStoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+        guard.auth_policy = policy;
+        write_json_atomic(&self.path, &*guard)
+    }
+
+    pub fn list_hosts(&self) -> Vec<TrustedHostRecord> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<_> = guard.trusted_hosts.values().cloned().collect();
+        list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        list
+    }
+
+    pub fn get_host(&self, device_id: &str) -> Option<TrustedHostRecord> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .trusted_hosts
+            .get(device_id)
+            .cloned()
+    }
+
+    pub fn get_host_by_spki(&self, spki_sha256: &str) -> Option<TrustedHostRecord> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .trusted_hosts
+            .values()
+            .find(|r| r.spki_sha256 == spki_sha256)
+            .cloned()
+    }
+
+    pub fn upsert_host(&self, record: TrustedHostRecord) -> Result<(), TrustStoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+        guard.trusted_hosts.insert(record.device_id.clone(), record);
+        write_json_atomic(&self.path, &*guard)
+    }
+
+    pub fn remove_host(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<TrustedHostRecord>, TrustStoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+        let removed = guard.trusted_hosts.remove(device_id);
+        if removed.is_some() {
+            write_json_atomic(&self.path, &*guard)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_controllers(&self) -> Vec<TrustedControllerRecord> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<_> = guard.trusted_controllers.values().cloned().collect();
+        list.sort_by(|a, b| a.client_spki_sha256.cmp(&b.client_spki_sha256));
+        list
+    }
+
+    pub fn get_controller_by_spki(&self, spki_sha256: &str) -> Option<TrustedControllerRecord> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .trusted_controllers
+            .get(spki_sha256)
+            .cloned()
+    }
+
+    pub fn upsert_controller(
+        &self,
+        record: TrustedControllerRecord,
+    ) -> Result<(), TrustStoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+        guard
+            .trusted_controllers
+            .insert(record.client_spki_sha256.clone(), record);
+        write_json_atomic(&self.path, &*guard)
+    }
+
+    pub fn remove_controller_by_spki(
+        &self,
+        spki_sha256: &str,
+    ) -> Result<Option<TrustedControllerRecord>, TrustStoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+        let removed = guard.trusted_controllers.remove(spki_sha256);
+        if removed.is_some() {
+            write_json_atomic(&self.path, &*guard)?;
+        }
+        Ok(removed)
+    }
+}
+
+/// Platform-extensible secret storage trait.
+///
+/// - Default fallback: [`FileSecretVault`] (`0600` atomic file in `data_dir`)
+/// - Windows (`Track B2`): DPAPI (`CryptProtectData` / `CryptUnprotectData`)
+/// - macOS (`Track C2`): `Security.framework` Keychain
+pub trait SecretVault: Send + Sync {
+    fn get_secret(&self, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError>;
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), TrustStoreError>;
+    fn delete_secret(&self, key: &str) -> Result<(), TrustStoreError>;
+}
+
+/// File-backed fallback [`SecretVault`] storing hex-encoded secrets atomically with restricted permissions.
+pub struct FileSecretVault {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileSecretVault {
+    pub fn new(data_dir: impl AsRef<Path>) -> Self {
+        Self {
+            path: data_dir.as_ref().join(SECRET_VAULT_FILENAME),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn load_map(&self) -> Result<HashMap<String, String>, TrustStoreError> {
+        if !self.path.exists() {
+            return Ok(HashMap::new());
+        }
+        let raw = fs::read_to_string(&self.path)?;
+        serde_json::from_str(&raw).map_err(|err| TrustStoreError::Serialization(err.to_string()))
+    }
+}
+
+impl SecretVault for FileSecretVault {
+    fn get_secret(&self, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("file secret vault lock poisoned".to_string()))?;
+        let map = self.load_map()?;
+        match map.get(key) {
+            Some(hex_str) => Ok(Some(hex_decode(hex_str)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), TrustStoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("file secret vault lock poisoned".to_string()))?;
+        let mut map = self.load_map()?;
+        map.insert(key.to_string(), hex_encode(value));
+        write_json_atomic(&self.path, &map)
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), TrustStoreError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("file secret vault lock poisoned".to_string()))?;
+        let mut map = self.load_map()?;
+        if map.remove(key).is_some() {
+            write_json_atomic(&self.path, &map)?;
+        }
+        Ok(())
+    }
+}
+
+/// Computes the canonical LinkPulse SPKI identity `"spki-<64 lowercase hex>"` from a PEM-encoded
+/// X.509 certificate (`-----BEGIN CERTIFICATE-----`) or SPKI public key (`-----BEGIN PUBLIC KEY-----`).
+///
+/// Pure Rust implementation with zero C or OpenSSL dependencies.
+pub fn compute_spki_sha256_id(pem: &str) -> Result<String, TrustStoreError> {
+    let (label, der) = decode_pem(pem)?;
+    let spki_der = match label.as_str() {
+        "CERTIFICATE" | "TRUSTED CERTIFICATE" | "X509 CERTIFICATE" => {
+            extract_spki_der_from_cert_der(&der)?
+        }
+        "PUBLIC KEY" => {
+            validate_spki_tlv(&der)?;
+            der.as_slice()
+        }
+        other => {
+            return Err(TrustStoreError::InvalidPem(format!(
+                "unsupported PEM block label: {other}"
+            )));
+        }
+    };
+    Ok(format_spki_sha256_id(spki_der))
+}
+
+/// Computes `"spki-<64 lowercase hex>"` directly from a DER-encoded X.509 certificate.
+pub fn compute_spki_sha256_id_from_der_cert(cert_der: &[u8]) -> Result<String, TrustStoreError> {
+    let spki = extract_spki_der_from_cert_der(cert_der)?;
+    Ok(format_spki_sha256_id(spki))
+}
+
+/// Locates and returns the raw DER TLV bytes of `SubjectPublicKeyInfo` inside a DER-encoded
+/// RFC 5280 X.509 certificate (`v1`, `v2`, or `v3`).
+pub fn extract_spki_der_from_cert_der(cert_der: &[u8]) -> Result<&[u8], TrustStoreError> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let cert = parse_der_tlv(cert_der)?;
+    if cert.tag != 0x30 {
+        return Err(TrustStoreError::InvalidDer(
+            "Certificate must start with SEQUENCE (0x30)".to_string(),
+        ));
+    }
+    if !cert.rest.is_empty() {
+        return Err(TrustStoreError::InvalidDer(
+            "trailing bytes after Certificate SEQUENCE".to_string(),
+        ));
+    }
+
+    // TBSCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
+    let tbs = parse_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
+        return Err(TrustStoreError::InvalidDer(
+            "TBSCertificate must be a SEQUENCE (0x30)".to_string(),
+        ));
+    }
+
+    let mut cursor = tbs.value;
+
+    // Optional explicit [0] version tag (0xA0) for v2/v3 certificates.
+    let first = parse_der_tlv(cursor)?;
+    let serial = if first.tag == 0xA0 {
+        cursor = first.rest;
+        parse_der_tlv(cursor)?
+    } else {
+        first
+    };
+    if serial.tag != 0x02 {
+        return Err(TrustStoreError::InvalidDer(format!(
+            "expected serialNumber INTEGER (0x02), found 0x{:02x}",
+            serial.tag
+        )));
+    }
+    cursor = serial.rest;
+
+    // signature (AlgorithmIdentifier SEQUENCE)
+    let sig_alg = parse_der_tlv(cursor)?;
+    if sig_alg.tag != 0x30 {
+        return Err(TrustStoreError::InvalidDer(
+            "expected TBS signature AlgorithmIdentifier SEQUENCE".to_string(),
+        ));
+    }
+    cursor = sig_alg.rest;
+
+    // issuer (Name SEQUENCE)
+    let issuer = parse_der_tlv(cursor)?;
+    if issuer.tag != 0x30 {
+        return Err(TrustStoreError::InvalidDer(
+            "expected issuer Name SEQUENCE".to_string(),
+        ));
+    }
+    cursor = issuer.rest;
+
+    // validity (Validity SEQUENCE)
+    let validity = parse_der_tlv(cursor)?;
+    if validity.tag != 0x30 {
+        return Err(TrustStoreError::InvalidDer(
+            "expected Validity SEQUENCE".to_string(),
+        ));
+    }
+    cursor = validity.rest;
+
+    // subject (Name SEQUENCE)
+    let subject = parse_der_tlv(cursor)?;
+    if subject.tag != 0x30 {
+        return Err(TrustStoreError::InvalidDer(
+            "expected subject Name SEQUENCE".to_string(),
+        ));
+    }
+    cursor = subject.rest;
+
+    // subjectPublicKeyInfo (SubjectPublicKeyInfo SEQUENCE)
+    let spki = parse_der_tlv(cursor)?;
+    validate_spki_tlv(spki.full)?;
+    Ok(spki.full)
+}
+
+fn validate_spki_tlv(spki_der: &[u8]) -> Result<(), TrustStoreError> {
+    let outer = parse_der_tlv(spki_der)?;
+    if outer.tag != 0x30 || !outer.rest.is_empty() {
+        return Err(TrustStoreError::InvalidDer(
+            "SubjectPublicKeyInfo must be a single SEQUENCE".to_string(),
+        ));
+    }
+    let alg = parse_der_tlv(outer.value)?;
+    if alg.tag != 0x30 {
+        return Err(TrustStoreError::InvalidDer(
+            "SubjectPublicKeyInfo.algorithm must be a SEQUENCE".to_string(),
+        ));
+    }
+    let pubkey_bits = parse_der_tlv(alg.rest)?;
+    if pubkey_bits.tag != 0x03 || !pubkey_bits.rest.is_empty() {
+        return Err(TrustStoreError::InvalidDer(
+            "SubjectPublicKeyInfo.subjectPublicKey must be a trailing BIT STRING".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn format_spki_sha256_id(spki_der: &[u8]) -> String {
+    let digest = Sha256::digest(spki_der);
+    let mut out = String::with_capacity(5 + 64);
+    out.push_str("spki-");
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+struct DerTlv<'a> {
+    tag: u8,
+    full: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+fn parse_der_tlv(input: &[u8]) -> Result<DerTlv<'_>, TrustStoreError> {
+    if input.len() < 2 {
+        return Err(TrustStoreError::InvalidDer(
+            "unexpected end of DER TLV".to_string(),
+        ));
+    }
+    let tag = input[0];
+    if (tag & 0x1F) == 0x1F {
+        return Err(TrustStoreError::InvalidDer(
+            "high-tag-number DER tags are unsupported".to_string(),
+        ));
+    }
+    let len0 = input[1];
+    let (header_len, value_len) = if (len0 & 0x80) == 0 {
+        (2usize, len0 as usize)
+    } else {
+        let num_octets = (len0 & 0x7F) as usize;
+        if num_octets == 0 || num_octets > 4 {
+            return Err(TrustStoreError::InvalidDer(format!(
+                "invalid DER length octets count: {num_octets}"
+            )));
+        }
+        if input.len() < 2 + num_octets {
+            return Err(TrustStoreError::InvalidDer(
+                "truncated DER long-form length".to_string(),
+            ));
+        }
+        if input[2] == 0 {
+            return Err(TrustStoreError::InvalidDer(
+                "non-minimal DER length encoding".to_string(),
+            ));
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            len = (len << 8) | (b as usize);
+        }
+        if len < 128 {
+            return Err(TrustStoreError::InvalidDer(
+                "non-canonical long-form DER length".to_string(),
+            ));
+        }
+        (2 + num_octets, len)
+    };
+
+    let total_len = header_len
+        .checked_add(value_len)
+        .ok_or_else(|| TrustStoreError::InvalidDer("DER length overflow".to_string()))?;
+    if input.len() < total_len {
+        return Err(TrustStoreError::InvalidDer(
+            "truncated DER value payload".to_string(),
+        ));
+    }
+
+    Ok(DerTlv {
+        tag,
+        full: &input[..total_len],
+        value: &input[header_len..total_len],
+        rest: &input[total_len..],
+    })
+}
+
+fn decode_pem(pem: &str) -> Result<(String, Vec<u8>), TrustStoreError> {
+    let mut label: Option<String> = None;
+    let mut end_marker = String::new();
+    let mut b64_bytes = Vec::new();
+    let mut finished = false;
+
+    for raw_line in pem.lines() {
+        let line = raw_line.trim();
+        if label.is_none() {
+            if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+                if let Some(lbl) = rest.strip_suffix("-----") {
+                    let trimmed = lbl.trim();
+                    if !trimmed.is_empty() {
+                        end_marker = format!("-----END {trimmed}-----");
+                        label = Some(trimmed.to_string());
+                    }
+                }
+            }
+        } else if line == end_marker {
+            finished = true;
+            break;
+        } else if !line.is_empty() {
+            b64_bytes.extend_from_slice(line.as_bytes());
+        }
+    }
+
+    let label = label.ok_or_else(|| {
+        TrustStoreError::InvalidPem("missing -----BEGIN <LABEL>----- header".to_string())
+    })?;
+    if !finished {
+        return Err(TrustStoreError::InvalidPem(format!(
+            "missing {end_marker} footer"
+        )));
+    }
+    let der = base64_decode(&b64_bytes)?;
+    Ok((label, der))
+}
+
+fn base64_val(byte: u8) -> Result<u8, TrustStoreError> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        other => Err(TrustStoreError::InvalidPem(format!(
+            "invalid base64 byte: 0x{other:02x}"
+        ))),
+    }
+}
+
+fn base64_decode(input: &[u8]) -> Result<Vec<u8>, TrustStoreError> {
+    let filtered: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if filtered.is_empty() || filtered.len() % 4 != 0 {
+        return Err(TrustStoreError::InvalidPem(
+            "invalid base64 payload length".to_string(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for (idx, chunk) in filtered.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == filtered.len();
+        let v0 = base64_val(chunk[0])?;
+        let v1 = base64_val(chunk[1])?;
+
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' || !is_last {
+                return Err(TrustStoreError::InvalidPem(
+                    "misplaced base64 padding".to_string(),
+                ));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(TrustStoreError::InvalidPem(
+                    "misplaced base64 padding".to_string(),
+                ));
+            }
+            let v2 = base64_val(chunk[2])?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+        } else {
+            let v2 = base64_val(chunk[2])?;
+            let v3 = base64_val(chunk[3])?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+            out.push(((v2 & 0x03) << 6) | v3);
+        }
+    }
+
+    Ok(out)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, TrustStoreError> {
+    if s.len() % 2 != 0 {
+        return Err(TrustStoreError::Vault(
+            "corrupted secret vault hex encoding (odd length)".to_string(),
+        ));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, TrustStoreError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        other => Err(TrustStoreError::Vault(format!(
+            "invalid hex byte in secret vault: 0x{other:02x}"
+        ))),
+    }
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), TrustStoreError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let serialized = serde_json::to_string_pretty(value)
+        .map_err(|err| TrustStoreError::Serialization(err.to_string()))?;
+
+    let unique = Uuid::new_v4().simple().to_string();
+    let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!("{name}.tmp.{}.{unique}", std::process::id()),
+        None => format!("linkpulse.tmp.{}.{unique}", std::process::id()),
+    };
+    let tmp_path = path.with_file_name(tmp_name);
+
+    fs::write(&tmp_path, serialized)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        // Windows fs::rename does not overwrite an existing destination file.
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(TrustStoreError::Io(err));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = value.len();
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push(((len >> 8) & 0xFF) as u8);
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn base64_encode_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn wrap_pem(label: &str, der: &[u8]) -> String {
+        let b64 = base64_encode_test(der);
+        let mut out = format!("-----BEGIN {label}-----\r\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push_str("\r\n");
+        }
+        out.push_str(&format!("-----END {label}-----\r\n"));
+        out
+    }
+
+    fn build_synthetic_x509_der(include_v3_version: bool, spki_der: &[u8]) -> Vec<u8> {
+        let mut tbs_body = Vec::new();
+        if include_v3_version {
+            // [0] EXPLICIT INTEGER 2 (v3)
+            let v3_int = der_tlv(0x02, &[0x02]);
+            tbs_body.extend_from_slice(&der_tlv(0xA0, &v3_int));
+        }
+        // serialNumber INTEGER
+        tbs_body.extend_from_slice(&der_tlv(0x02, &[0x01, 0x23, 0x45]));
+        // signature AlgorithmIdentifier SEQUENCE { OID sha256WithRSAEncryption, NULL }
+        let alg_id = der_tlv(
+            0x30,
+            &[
+                0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00,
+            ],
+        );
+        tbs_body.extend_from_slice(&alg_id);
+        // issuer Name SEQUENCE
+        let cn_name = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &[0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x04, b'T', b'e', b's', b't'])));
+        tbs_body.extend_from_slice(&cn_name);
+        // validity Validity SEQUENCE
+        let validity = der_tlv(
+            0x30,
+            &[
+                0x17, 0x0D, b'2', b'6', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0',
+                b'Z', 0x17, 0x0D, b'3', b'6', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
+                b'0', b'Z',
+            ],
+        );
+        tbs_body.extend_from_slice(&validity);
+        // subject Name SEQUENCE
+        tbs_body.extend_from_slice(&cn_name);
+        // subjectPublicKeyInfo
+        tbs_body.extend_from_slice(spki_der);
+
+        let tbs_seq = der_tlv(0x30, &tbs_body);
+        let sig_bits = der_tlv(0x03, &[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs_seq);
+        cert_body.extend_from_slice(&alg_id);
+        cert_body.extend_from_slice(&sig_bits);
+        der_tlv(0x30, &cert_body)
+    }
+
+    #[test]
+    fn spki_sha256_extracts_exact_spki_from_v3_v1_and_public_key_pems() {
+        // Construct a realistic >128-byte SubjectPublicKeyInfo (triggers long-form DER length 0x81).
+        let spki_alg = der_tlv(
+            0x30,
+            &[
+                0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
+            ],
+        );
+        let mut fake_rsa_key = vec![0x00u8]; // BIT STRING unused bits = 0
+        fake_rsa_key.extend((0u8..160u8).map(|i| i.wrapping_mul(17).wrapping_add(3)));
+        let spki_bits = der_tlv(0x03, &fake_rsa_key);
+        let mut spki_inner = Vec::new();
+        spki_inner.extend_from_slice(&spki_alg);
+        spki_inner.extend_from_slice(&spki_bits);
+        let spki_der = der_tlv(0x30, &spki_inner);
+
+        let expected = format_spki_sha256_id(&spki_der);
+        assert_eq!(expected.len(), 69);
+        assert!(expected.starts_with("spki-"));
+
+        // 1. X.509 v3 certificate PEM (with CRLF)
+        let cert_v3_der = build_synthetic_x509_der(true, &spki_der);
+        let cert_v3_pem = wrap_pem("CERTIFICATE", &cert_v3_der);
+        assert_eq!(
+            compute_spki_sha256_id(&cert_v3_pem).expect("v3 cert spki"),
+            expected
+        );
+        assert_eq!(
+            compute_spki_sha256_id_from_der_cert(&cert_v3_der).expect("v3 der spki"),
+            expected
+        );
+
+        // 2. X.509 v1 certificate PEM (omitted [0] version)
+        let cert_v1_der = build_synthetic_x509_der(false, &spki_der);
+        let cert_v1_pem = wrap_pem("CERTIFICATE", &cert_v1_der);
+        assert_eq!(
+            compute_spki_sha256_id(&cert_v1_pem).expect("v1 cert spki"),
+            expected
+        );
+
+        // 3. Standalone PUBLIC KEY PEM
+        let pubkey_pem = wrap_pem("PUBLIC KEY", &spki_der);
+        assert_eq!(
+            compute_spki_sha256_id(&pubkey_pem).expect("public key spki"),
+            expected
+        );
+
+        // 4. Reject invalid PEM and truncated DER
+        assert!(compute_spki_sha256_id("not a pem").is_err());
+        assert!(compute_spki_sha256_id_from_der_cert(&cert_v3_der[..10]).is_err());
+    }
+
+    #[test]
+    fn trust_store_and_file_secret_vault_persist_atomically() {
+        let dir = std::env::temp_dir().join(format!("linkpulse-trust-test-{}", Uuid::new_v4()));
+        let store = TrustStore::open(&dir).expect("open empty trust store");
+        assert_eq!(store.auth_policy(), RemoteAuthPolicy::LanLocalTrust);
+
+        store
+            .set_auth_policy(RemoteAuthPolicy::SameAccountPreferred)
+            .expect("update policy");
+
+        let host = TrustedHostRecord {
+            device_id: "win-desktop".to_string(),
+            name: "主力工作站".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            origin: TrustOrigin::LanInteractive,
+            last_known_addr: Some("192.168.1.88".to_string()),
+            stream_http_port: Some(48189),
+            stream_https_port: Some(48184),
+            lan_ctrl_port: Some(48191),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".to_string()),
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        };
+        store.upsert_host(host.clone()).expect("upsert host");
+
+        let ctrl = TrustedControllerRecord {
+            client_device_id: "mac-client".to_string(),
+            client_name: "MacBook Pro".to_string(),
+            client_os: DeviceOs::Macos,
+            client_spki_sha256:
+                "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            engine_client_uuid: Some("client-uuid-1".to_string()),
+            permission: LinkPulsePermission::view_only(),
+            always_use_virtual_display: true,
+            origin: TrustOrigin::LanOtpQr,
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_seen_at: None,
+        };
+        store
+            .upsert_controller(ctrl.clone())
+            .expect("upsert controller");
+
+        // Reopen from disk to verify atomic persistence
+        let reloaded = TrustStore::open(&dir).expect("reopen trust store");
+        assert_eq!(
+            reloaded.auth_policy(),
+            RemoteAuthPolicy::SameAccountPreferred
+        );
+        assert_eq!(reloaded.get_host("win-desktop"), Some(host));
+        assert_eq!(
+            reloaded.get_controller_by_spki(&ctrl.client_spki_sha256),
+            Some(ctrl)
+        );
+
+        // SecretVault roundtrip
+        let vault = FileSecretVault::new(&dir);
+        assert_eq!(vault.get_secret("engine/token").expect("get missing"), None);
+        vault
+            .set_secret("engine/token", b"\x00\x01super-secret\xff")
+            .expect("set secret");
+        assert_eq!(
+            vault.get_secret("engine/token").expect("get saved"),
+            Some(b"\x00\x01super-secret\xff".to_vec())
+        );
+        vault
+            .delete_secret("engine/token")
+            .expect("delete secret");
+        assert_eq!(vault.get_secret("engine/token").expect("get deleted"), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

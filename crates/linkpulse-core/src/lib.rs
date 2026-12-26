@@ -1,11 +1,14 @@
+pub mod auth_policy;
 pub mod client;
 pub mod discovery;
 pub mod engine;
+pub mod host_control;
 pub mod network;
 pub mod rtt;
 pub mod session;
 pub mod storage;
 pub mod transport;
+pub mod trust_store;
 pub mod wol;
 
 use linkpulse_proto::{
@@ -14,7 +17,18 @@ use linkpulse_proto::{
 };
 use thiserror::Error;
 
+pub use crate::auth_policy::{AccountDirectoryProvider, AuthDecision, AuthGate, AuthGateError};
 pub use crate::engine::{AuthSessionState, EngineConfig, EngineEvent, LinkPulseEngine};
+pub use crate::host_control::{HostControlContract, HostControlError, NoopHostControl};
+pub use crate::transport::{
+    LanDirectTransport, NoopRouteLease, PreparedRoute, ResolvedRoute, RouteKind, RouteLease,
+    RouteRequest, TransportError, TransportLayer,
+};
+pub use crate::trust_store::{
+    compute_spki_sha256_id, compute_spki_sha256_id_from_der_cert, extract_spki_der_from_cert_der,
+    FileSecretVault, SecretVault, TrustOrigin, TrustStore, TrustStoreError, TrustStoreSnapshot,
+    TrustedControllerRecord, TrustedHostRecord,
+};
 
 #[derive(Debug, Error)]
 pub enum CoreError {

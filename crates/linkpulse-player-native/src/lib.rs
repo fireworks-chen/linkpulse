@@ -12,6 +12,8 @@ pub mod keymap;
 
 #[cfg(target_os = "macos")]
 pub mod sys_macos;
+#[cfg(target_os = "windows")]
+pub mod sys_windows;
 
 use std::fmt;
 use std::sync::Arc;
@@ -75,15 +77,16 @@ pub struct NativeSessionDescriptor {
 pub enum NativeVideoCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl NativeVideoCodec {
-    /// Converts a `linkpulse_proto::VideoCodec` into a `NativeVideoCodec` if supported.
+    /// Converts a `linkpulse_proto::VideoCodec` into a `NativeVideoCodec`.
     pub fn from_proto_codec(codec: VideoCodec) -> Option<Self> {
         match codec {
             VideoCodec::H264 => Some(Self::H264),
             VideoCodec::Hevc => Some(Self::Hevc),
-            VideoCodec::Av1 => None,
+            VideoCodec::Av1 => Some(Self::Av1),
         }
     }
 }
@@ -95,6 +98,8 @@ pub enum PlayerControlEvent {
     CycleQuality,
     ToggleAudio(bool),
     ToggleVirtualDisplay(bool),
+    ToggleViewOnly(bool),
+    SendCtrlAltDel,
     WindowClosed,
 }
 
@@ -195,7 +200,7 @@ pub fn prepare_native_session(
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod stub_backend {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -238,6 +243,10 @@ mod stub_backend {
 
         pub(crate) fn set_audio_enabled(&self, _enabled: bool) {}
 
+        pub(crate) fn rendered_frame_count(&self) -> Option<u64> {
+            None
+        }
+
         pub(crate) fn close(&self) {
             self.closed.store(true, Ordering::Release);
         }
@@ -258,7 +267,9 @@ pub struct NativePlayerWindow {
     session_id: Uuid,
     #[cfg(target_os = "macos")]
     inner: sys_macos::MacosPlayerInner,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    inner: sys_windows::WindowsPlayerInner,
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     inner: stub_backend::StubPlayerInner,
 }
 
@@ -297,7 +308,9 @@ impl NativePlayerWindow {
 
         #[cfg(target_os = "macos")]
         let inner = sys_macos::MacosPlayerInner::open(config)?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let inner = sys_windows::WindowsPlayerInner::open(config)?;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let inner = stub_backend::StubPlayerInner::open(config)?;
 
         Ok(Self { session_id, inner })
@@ -342,6 +355,12 @@ impl NativePlayerWindow {
     /// Enables or mutes native remote audio playback.
     pub fn set_audio_enabled(&self, enabled: bool) {
         self.inner.set_audio_enabled(enabled);
+    }
+
+    /// Returns the cumulative number of frames presented by the native GPU renderer,
+    /// or `None` if the active backend does not report presentation counts yet.
+    pub fn rendered_frame_count(&self) -> Option<u64> {
+        self.inner.rendered_frame_count()
     }
 
     /// Closes the native player window and releases hardware decoder/audio resources.
@@ -732,7 +751,10 @@ mod tests {
             NativeVideoCodec::from_proto_codec(VideoCodec::Hevc),
             Some(NativeVideoCodec::Hevc)
         );
-        assert_eq!(NativeVideoCodec::from_proto_codec(VideoCodec::Av1), None);
+        assert_eq!(
+            NativeVideoCodec::from_proto_codec(VideoCodec::Av1),
+            Some(NativeVideoCodec::Av1)
+        );
     }
 
     #[test]
