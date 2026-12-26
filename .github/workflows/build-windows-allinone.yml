@@ -87,6 +87,8 @@ jobs:
       - name: Install frontend dependencies and build desktop UI
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm install --frozen-lockfile
           pnpm typecheck:desktop
           pnpm build:desktop
@@ -94,6 +96,8 @@ jobs:
       - name: Run Rust workspace unit and integration tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo check --workspace --all-targets
           cargo test --release -p linkpulse-proto -p linkpulse-core -p linkpulse-stream -p linkpulse-player-native -p linkpulse-host-win -p linkpulse-server
           cargo test --release --lib -p linkpulse-desktop
@@ -101,6 +105,8 @@ jobs:
       - name: Build release Tauri desktop app, LinkPulseService, and companion tools
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           pnpm --filter @linkpulse/desktop tauri build --no-bundle
           cargo build --release -p linkpulse-host-win --bin linkpulse-service --bin linkpulse-host
           cargo build --release -p linkpulse-server

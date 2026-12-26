@@ -244,14 +244,15 @@ async fn mock_clients_disconnect(
     }
     let uuid = body.get("uuid").and_then(Value::as_str).unwrap_or_default();
     let mut inner = state.inner.lock().unwrap();
-    let mut disconnected = false;
+    let mut disconnected_count = 0u32;
     for client in &mut inner.clients {
         if client.uuid == uuid && client.connected {
             client.connected = false;
-            inner.active_sessions = inner.active_sessions.saturating_sub(1);
-            disconnected = true;
+            disconnected_count += 1;
         }
     }
+    let disconnected = disconnected_count > 0;
+    inner.active_sessions = inner.active_sessions.saturating_sub(disconnected_count);
     inner.events.push(format!("disconnect:{uuid}"));
     (StatusCode::OK, Json(json!({ "status": disconnected })))
 }
