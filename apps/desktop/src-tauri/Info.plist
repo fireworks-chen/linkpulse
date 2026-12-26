@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>LSArchitecturePriority</key>
+    <array>
+        <string>arm64</string>
+    </array>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>瞬连 LinkPulse 需要「屏幕录制」权限，以便在您开启「允许本机被远程」后通过 ScreenCaptureKit 将本机画面串流到受信任的设备。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>瞬连 LinkPulse 需要「系统音频录制」权限，以便通过 Core Audio Process Tap 将本机系统声音低延迟传输至受信任的远程设备（无需安装虚拟声卡或访问麦克风）。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>瞬连 LinkPulse 需要「本地网络」权限，以便在局域网内自动发现并直连您信任的 Windows / macOS 设备。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_linkpulse._udp</string>
+    </array>
+</dict>
+</plist>

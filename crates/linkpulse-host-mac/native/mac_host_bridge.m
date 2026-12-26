@@ -1,0 +1,473 @@
+#import "mac_host_bridge.h"
+
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <Security/Security.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/sysctl.h>
+
+// ============================================================================
+// Private SPI Protocols for Optional Soft-Reflected CGVirtualDisplay
+// (Zero link-time private symbol references; guarded by NSClassFromString +
+// respondsToSelector: + @try/@catch so unsupported OS versions degrade cleanly.)
+// ============================================================================
+
+@protocol LPCGVirtualDisplayDescriptorSPI <NSObject>
+@optional
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, assign) uint32_t maxPixelsWide;
+@property (nonatomic, assign) uint32_t maxPixelsHigh;
+@property (nonatomic, assign) CGSize sizeInMillimeters;
+@property (nonatomic, assign) uint32_t vendorID;
+@property (nonatomic, assign) uint32_t productID;
+@property (nonatomic, assign) uint32_t serialNum;
+@property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic, copy) void (^terminationHandler)(id, id);
+@end
+
+@protocol LPCGVirtualDisplayModeSPI <NSObject>
+@optional
+- (instancetype)initWithWidth:(NSUInteger)width
+                       height:(NSUInteger)height
+                  refreshRate:(CGFloat)refreshRate;
+@end
+
+@protocol LPCGVirtualDisplaySettingsSPI <NSObject>
+@optional
+@property (nonatomic, assign) NSUInteger hiDPI;
+@property (nonatomic, copy) NSArray *modes;
+@end
+
+@protocol LPCGVirtualDisplaySPI <NSObject>
+@optional
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (BOOL)applySettings:(id)settings;
+@property (nonatomic, readonly) CGDirectDisplayID displayID;
+@end
+
+// ============================================================================
+// Hardware & OS Version Probe
+// ============================================================================
+
+void lp_mac_probe_system_info(LPMacSystemInfo *out_info) {
+    if (out_info == NULL) {
+        return;
+    }
+    memset(out_info, 0, sizeof(LPMacSystemInfo));
+
+    int arm64Flag = 0;
+    size_t arm64Size = sizeof(arm64Flag);
+    if (sysctlbyname("hw.optional.arm64", &arm64Flag, &arm64Size, NULL, 0) == 0) {
+        out_info->is_arm64 = (arm64Flag != 0);
+    } else {
+#if defined(__arm64__) || defined(__aarch64__)
+        out_info->is_arm64 = true;
+#else
+        out_info->is_arm64 = false;
+#endif
+    }
+
+    size_t brandLen = sizeof(out_info->chip_brand) - 1;
+    if (sysctlbyname("machdep.cpu.brand_string", out_info->chip_brand, &brandLen, NULL, 0) == 0) {
+        out_info->chip_brand[sizeof(out_info->chip_brand) - 1] = '\0';
+    } else {
+        out_info->chip_brand[0] = '\0';
+    }
+
+    @autoreleasepool {
+        NSOperatingSystemVersion ver = [[NSProcessInfo processInfo] operatingSystemVersion];
+        out_info->os_major = (int32_t)ver.majorVersion;
+        out_info->os_minor = (int32_t)ver.minorVersion;
+        out_info->os_patch = (int32_t)ver.patchVersion;
+    }
+}
+
+// ============================================================================
+// Privacy Permissions Preflight, Request & Deep-Links
+// ============================================================================
+
+bool lp_mac_preflight_screen_capture(void) {
+    return CGPreflightScreenCaptureAccess();
+}
+
+bool lp_mac_request_screen_capture(void) {
+    return CGRequestScreenCaptureAccess();
+}
+
+bool lp_mac_preflight_accessibility(void) {
+    return CGPreflightPostEventAccess();
+}
+
+bool lp_mac_request_accessibility(void) {
+    return CGRequestPostEventAccess();
+}
+
+bool lp_mac_open_privacy_settings(uint32_t pane) {
+    @autoreleasepool {
+        NSString *urlString = nil;
+        switch (pane) {
+            case LP_MAC_PRIVACY_SCREEN_CAPTURE:
+            case LP_MAC_PRIVACY_SYSTEM_AUDIO:
+                urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+                break;
+            case LP_MAC_PRIVACY_ACCESSIBILITY:
+                urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+                break;
+            case LP_MAC_PRIVACY_LOCAL_NETWORK:
+                urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
+                break;
+            default:
+                urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+                break;
+        }
+        NSURL *url = [NSURL URLWithString:urlString];
+        if (url == nil) {
+            return false;
+        }
+        return [[NSWorkspace sharedWorkspace] openURL:url] ? true : false;
+    }
+}
+
+// ============================================================================
+// Screen Lock Detection, Active Displays & Power Assertions
+// ============================================================================
+
+bool lp_mac_is_screen_locked(void) {
+    CFDictionaryRef sessionDict = CGSessionCopyCurrentDictionary();
+    if (sessionDict == NULL) {
+        return false;
+    }
+    bool locked = false;
+    CFTypeRef lockedVal = CFDictionaryGetValue(sessionDict, CFSTR("CGSSessionScreenIsLocked"));
+    if (lockedVal != NULL && CFGetTypeID(lockedVal) == CFBooleanGetTypeID()) {
+        locked = CFBooleanGetValue((CFBooleanRef)lockedVal) ? true : false;
+    }
+    CFRelease(sessionDict);
+    return locked;
+}
+
+uint32_t lp_mac_active_display_count(void) {
+    uint32_t count = 0;
+    CGError err = CGGetActiveDisplayList(0, NULL, &count);
+    if (err != kCGErrorSuccess) {
+        return 0;
+    }
+    return count;
+}
+
+bool lp_mac_wake_display(void) {
+    IOPMAssertionID assertionID = kIOPMNullAssertionID;
+    IOReturn ret = IOPMAssertionDeclareUserActivity(
+        CFSTR("LinkPulse remote session display wake"),
+        kIOPMUserActiveLocal,
+        &assertionID
+    );
+    return (ret == kIOReturnSuccess);
+}
+
+uint32_t lp_mac_create_display_sleep_assertion(const char *reason) {
+    @autoreleasepool {
+        NSString *name = (reason != NULL && reason[0] != '\0')
+            ? [NSString stringWithUTF8String:reason]
+            : @"LinkPulse Remote Host Active";
+        if (name == nil) {
+            name = @"LinkPulse Remote Host Active";
+        }
+        IOPMAssertionID assertionID = kIOPMNullAssertionID;
+        IOReturn ret = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep,
+            kIOPMAssertionLevelOn,
+            (__bridge CFStringRef)name,
+            &assertionID
+        );
+        if (ret != kIOReturnSuccess) {
+            return 0;
+        }
+        return (uint32_t)assertionID;
+    }
+}
+
+void lp_mac_release_power_assertion(uint32_t assertion_id) {
+    if (assertion_id == 0) {
+        return;
+    }
+    IOPMAssertionRelease((IOPMAssertionID)assertion_id);
+}
+
+// ============================================================================
+// Optional CGVirtualDisplay Soft Reflection (Circuit-Breaker Safe)
+// ============================================================================
+
+bool lp_mac_virtual_display_is_available(void) {
+    @autoreleasepool {
+        Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+        Class displayCls = NSClassFromString(@"CGVirtualDisplay");
+        Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+        Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+        if (descCls == Nil || displayCls == Nil || settingsCls == Nil || modeCls == Nil) {
+            return false;
+        }
+        if (![displayCls instancesRespondToSelector:@selector(initWithDescriptor:)] ||
+            ![displayCls instancesRespondToSelector:@selector(applySettings:)] ||
+            ![displayCls instancesRespondToSelector:@selector(displayID)] ||
+            ![modeCls instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)]) {
+            return false;
+        }
+        return true;
+    }
+}
+
+LPMacVirtualDisplayHandle *lp_mac_virtual_display_create(
+    uint32_t width,
+    uint32_t height,
+    uint32_t refresh_rate,
+    bool hidpi,
+    uint32_t *out_display_id
+) {
+    if (out_display_id != NULL) {
+        *out_display_id = 0;
+    }
+    if (width == 0 || height == 0 || refresh_rate == 0) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        @try {
+            if (!lp_mac_virtual_display_is_available()) {
+                return NULL;
+            }
+
+            Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+            Class displayCls = NSClassFromString(@"CGVirtualDisplay");
+            Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+            Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+
+            id<LPCGVirtualDisplayDescriptorSPI> desc =
+                (id<LPCGVirtualDisplayDescriptorSPI>)[[descCls alloc] init];
+            if (desc == nil) {
+                return NULL;
+            }
+
+            if ([desc respondsToSelector:@selector(setName:)]) {
+                desc.name = @"LinkPulse Virtual Display";
+            }
+            if ([desc respondsToSelector:@selector(setMaxPixelsWide:)]) {
+                desc.maxPixelsWide = width;
+            }
+            if ([desc respondsToSelector:@selector(setMaxPixelsHigh:)]) {
+                desc.maxPixelsHigh = height;
+            }
+            if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) {
+                desc.sizeInMillimeters = CGSizeMake(597.0, 336.0);
+            }
+            if ([desc respondsToSelector:@selector(setVendorID:)]) {
+                desc.vendorID = 0x1E6D;
+            }
+            if ([desc respondsToSelector:@selector(setProductID:)]) {
+                desc.productID = 0x5B11;
+            }
+            if ([desc respondsToSelector:@selector(setSerialNum:)]) {
+                desc.serialNum = 0x0001;
+            }
+            if ([desc respondsToSelector:@selector(setQueue:)]) {
+                desc.queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+            }
+
+            id<LPCGVirtualDisplaySPI> display =
+                [(id<LPCGVirtualDisplaySPI>)[displayCls alloc] initWithDescriptor:desc];
+            if (display == nil) {
+                return NULL;
+            }
+
+            id<LPCGVirtualDisplayModeSPI> mode =
+                [(id<LPCGVirtualDisplayModeSPI>)[modeCls alloc]
+                    initWithWidth:(NSUInteger)width
+                           height:(NSUInteger)height
+                      refreshRate:(CGFloat)refresh_rate];
+            if (mode == nil) {
+                return NULL;
+            }
+
+            id<LPCGVirtualDisplaySettingsSPI> settings =
+                (id<LPCGVirtualDisplaySettingsSPI>)[[settingsCls alloc] init];
+            if (settings == nil) {
+                return NULL;
+            }
+            if ([settings respondsToSelector:@selector(setHiDPI:)]) {
+                settings.hiDPI = hidpi ? 1 : 0;
+            }
+            if ([settings respondsToSelector:@selector(setModes:)]) {
+                settings.modes = @[mode];
+            }
+
+            if (![display applySettings:settings]) {
+                return NULL;
+            }
+
+            CGDirectDisplayID dispID = display.displayID;
+            if (dispID == kCGNullDirectDisplay) {
+                return NULL;
+            }
+            if (out_display_id != NULL) {
+                *out_display_id = (uint32_t)dispID;
+            }
+            return (__bridge_retained LPMacVirtualDisplayHandle *)display;
+        } @catch (NSException * __unused exception) {
+            return NULL;
+        }
+    }
+}
+
+void lp_mac_virtual_display_destroy(LPMacVirtualDisplayHandle *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        id obj = (__bridge_transfer id)handle;
+        (void)obj;
+    }
+}
+
+// ============================================================================
+// Security.framework Keychain CRUD
+// ============================================================================
+
+int32_t lp_mac_keychain_get(
+    const char *service,
+    const char *account,
+    uint8_t **out_data,
+    size_t *out_len
+) {
+    if (service == NULL || account == NULL || out_data == NULL || out_len == NULL) {
+        return -50; // paramErr
+    }
+    *out_data = NULL;
+    *out_len = 0;
+
+    @autoreleasepool {
+        NSString *serviceStr = [NSString stringWithUTF8String:service];
+        NSString *accountStr = [NSString stringWithUTF8String:account];
+        if (serviceStr == nil || accountStr == nil) {
+            return -50;
+        }
+
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: serviceStr,
+            (__bridge id)kSecAttrAccount: accountStr,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecItemNotFound) {
+            return 1;
+        }
+        if (status != errSecSuccess) {
+            if (result != NULL) {
+                CFRelease(result);
+            }
+            return (int32_t)status;
+        }
+
+        NSData *data = (__bridge_transfer NSData *)result;
+        if (![data isKindOfClass:[NSData class]]) {
+            return -1;
+        }
+
+        size_t length = data.length;
+        if (length > 0) {
+            uint8_t *buf = (uint8_t *)malloc(length);
+            if (buf == NULL) {
+                return -108; // memFullErr
+            }
+            memcpy(buf, data.bytes, length);
+            *out_data = buf;
+            *out_len = length;
+        }
+        return 0;
+    }
+}
+
+int32_t lp_mac_keychain_set(
+    const char *service,
+    const char *account,
+    const uint8_t *data,
+    size_t len
+) {
+    if (service == NULL || account == NULL || (data == NULL && len > 0)) {
+        return -50; // paramErr
+    }
+
+    @autoreleasepool {
+        NSString *serviceStr = [NSString stringWithUTF8String:service];
+        NSString *accountStr = [NSString stringWithUTF8String:account];
+        if (serviceStr == nil || accountStr == nil) {
+            return -50;
+        }
+        NSData *payload = (len > 0) ? [NSData dataWithBytes:data length:len] : [NSData data];
+
+        NSDictionary *addQuery = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: serviceStr,
+            (__bridge id)kSecAttrAccount: accountStr,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            (__bridge id)kSecValueData: payload,
+        };
+
+        OSStatus status = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+        if (status == errSecDuplicateItem) {
+            NSDictionary *matchQuery = @{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: serviceStr,
+                (__bridge id)kSecAttrAccount: accountStr,
+            };
+            NSDictionary *updateAttrs = @{
+                (__bridge id)kSecValueData: payload,
+            };
+            status = SecItemUpdate(
+                (__bridge CFDictionaryRef)matchQuery,
+                (__bridge CFDictionaryRef)updateAttrs
+            );
+        }
+        return (status == errSecSuccess) ? 0 : (int32_t)status;
+    }
+}
+
+int32_t lp_mac_keychain_delete(
+    const char *service,
+    const char *account
+) {
+    if (service == NULL || account == NULL) {
+        return -50; // paramErr
+    }
+
+    @autoreleasepool {
+        NSString *serviceStr = [NSString stringWithUTF8String:service];
+        NSString *accountStr = [NSString stringWithUTF8String:account];
+        if (serviceStr == nil || accountStr == nil) {
+            return -50;
+        }
+
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: serviceStr,
+            (__bridge id)kSecAttrAccount: accountStr,
+        };
+
+        OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+        if (status == errSecSuccess || status == errSecItemNotFound) {
+            return 0;
+        }
+        return (int32_t)status;
+    }
+}
+
+void lp_mac_free_buffer(uint8_t *ptr) {
+    free(ptr);
+}

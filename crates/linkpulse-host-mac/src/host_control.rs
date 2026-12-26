@@ -1,0 +1,1380 @@
+//! Unified [`linkpulse_core::HostControlContract`] (v1) controller for macOS (Apple Silicon M1+
+//! & macOS 25/26+).
+//!
+//! Integrates:
+//! - Hardware/OS gate (`gate.rs`): Intel or macOS < 25 -> `ControllerOnlyFallback` + `UnsupportedHardwareOrOs`
+//! - P0/P1/P2 permissions (`permissions.rs`): P2 blocks engine, P1 launches view-only and polls
+//!   every 1.5s to hot-upgrade to full control via `/internal/input-mode {"view_only_enforced":false}`
+//! - Display guard (`display_guard.rs`): lock screen -> `ScreenLocked`, clamshell wake -> optional
+//!   soft-reflected `CGVirtualDisplay` -> `NoActiveDisplay`
+//! - Engine supervisor (`supervisor.rs`): lazy spawn of `Contents/MacOS/linkpulse-mac-engine`,
+//!   `allow_remote = false` disconnects active sessions BEFORE stopping engine, full `/internal/*` API.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use linkpulse_core::{HostControlContract, HostControlError};
+use linkpulse_proto::{
+    AudioCaptureMode, EngineOtpTicket, HostDegradationCode, HostRuntimeStatus, HostSupportLevel,
+    LinkPulsePermission, PairedEngineClient, PermissionKind, HOST_CONTRACT_VERSION,
+};
+use tokio::sync::{watch, Mutex};
+
+use crate::display_guard::{DisplayGuard, DisplayGuardState};
+use crate::gate::{build_apple_silicon_capabilities, evaluate_with_adapter, HostGateDecision};
+use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter};
+use crate::permissions::{
+    evaluate_permissions, CaptureHealthSnapshot, PermissionTier,
+    DEFAULT_ACCESSIBILITY_POLL_INTERVAL,
+};
+use crate::supervisor::{EngineSpawner, EngineSupervisor};
+
+/// Callback invoked whenever background state transitions occur (e.g. P1 -> P0 hot upgrade).
+pub type HostStatusCallback = Arc<dyn Fn(HostRuntimeStatus) + Send + Sync>;
+
+/// Configuration for [`MacHostController`].
+#[derive(Clone)]
+pub struct MacHostConfig {
+    pub data_dir: PathBuf,
+    pub engine_bin_override: Option<PathBuf>,
+    pub min_major_override: Option<u32>,
+    pub accessibility_poll_interval: Duration,
+    pub enable_virtual_display: bool,
+    pub on_status_change: Option<HostStatusCallback>,
+}
+
+impl MacHostConfig {
+    pub fn new(data_dir: impl AsRef<Path>) -> Self {
+        Self {
+            data_dir: data_dir.as_ref().to_path_buf(),
+            engine_bin_override: None,
+            min_major_override: None,
+            accessibility_poll_interval: DEFAULT_ACCESSIBILITY_POLL_INTERVAL,
+            enable_virtual_display: false,
+            on_status_change: None,
+        }
+    }
+
+    pub fn with_engine_bin(mut self, bin: PathBuf) -> Self {
+        self.engine_bin_override = Some(bin);
+        self
+    }
+
+    pub fn with_min_major_override(mut self, min_major: u32) -> Self {
+        self.min_major_override = Some(min_major);
+        self
+    }
+
+    pub fn with_accessibility_poll_interval(mut self, interval: Duration) -> Self {
+        self.accessibility_poll_interval = interval;
+        self
+    }
+
+    pub fn with_virtual_display_opt_in(mut self, enabled: bool) -> Self {
+        self.enable_virtual_display = enabled;
+        self
+    }
+
+    pub fn with_status_callback(mut self, callback: HostStatusCallback) -> Self {
+        self.on_status_change = Some(callback);
+        self
+    }
+}
+
+struct RuntimeState {
+    allow_remote: bool,
+    last_health: Option<CaptureHealthSnapshot>,
+    watcher_cancel: Option<watch::Sender<bool>>,
+}
+
+struct MacHostInner {
+    config: MacHostConfig,
+    adapter: Arc<dyn MacPlatformAdapter>,
+    display_guard: DisplayGuard,
+    supervisor: EngineSupervisor,
+    op_lock: Mutex<()>,
+    state: Mutex<RuntimeState>,
+}
+
+/// Production macOS [`HostControlContract`] (v1) controller.
+pub struct MacHostController {
+    inner: Arc<MacHostInner>,
+}
+
+impl MacHostController {
+    /// Creates a production macOS host controller backed by `native/mac_host_bridge.m`
+    /// and the bundled `Contents/MacOS/linkpulse-mac-engine` binary.
+    pub fn new(config: MacHostConfig) -> Self {
+        let adapter: Arc<dyn MacPlatformAdapter> = Arc::new(LiveMacPlatformAdapter);
+        let display_guard = DisplayGuard::new(Arc::clone(&adapter), config.enable_virtual_display);
+        let supervisor =
+            EngineSupervisor::new(config.data_dir.clone(), config.engine_bin_override.clone());
+        Self {
+            inner: Arc::new(MacHostInner {
+                config,
+                adapter,
+                display_guard,
+                supervisor,
+                op_lock: Mutex::new(()),
+                state: Mutex::new(RuntimeState {
+                    allow_remote: false,
+                    last_health: None,
+                    watcher_cancel: None,
+                }),
+            }),
+        }
+    }
+
+    /// Creates a host controller with injectable platform probe and engine spawner
+    /// (used for deterministic cross-platform unit & integration tests).
+    pub fn with_adapters(
+        config: MacHostConfig,
+        adapter: Arc<dyn MacPlatformAdapter>,
+        spawner: Arc<dyn EngineSpawner>,
+    ) -> Self {
+        let display_guard = DisplayGuard::new(Arc::clone(&adapter), config.enable_virtual_display);
+        let supervisor = EngineSupervisor::with_spawner(config.data_dir.clone(), spawner);
+        Self {
+            inner: Arc::new(MacHostInner {
+                config,
+                adapter,
+                display_guard,
+                supervisor,
+                op_lock: Mutex::new(()),
+                state: Mutex::new(RuntimeState {
+                    allow_remote: false,
+                    last_health: None,
+                    watcher_cancel: None,
+                }),
+            }),
+        }
+    }
+
+    fn emit_status(&self, status: &HostRuntimeStatus) {
+        if let Some(cb) = &self.inner.config.on_status_change {
+            cb(status.clone());
+        }
+    }
+
+    fn evaluate_gate(&self) -> HostGateDecision {
+        evaluate_with_adapter(
+            self.inner.adapter.as_ref(),
+            self.inner.config.min_major_override,
+        )
+    }
+
+    async fn stop_accessibility_watcher(&self) {
+        let mut st = self.inner.state.lock().await;
+        if let Some(tx) = st.watcher_cancel.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    async fn ensure_accessibility_watcher_running(&self) {
+        let mut st = self.inner.state.lock().await;
+        if st.watcher_cancel.is_some() {
+            return;
+        }
+        let (tx, mut rx) = watch::channel(false);
+        st.watcher_cancel = Some(tx);
+        drop(st);
+
+        let inner = Arc::clone(&self.inner);
+        let interval = inner.config.accessibility_poll_interval;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            // First tick fires immediately; consume it so we wait one full interval before polling.
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        let perms = inner.adapter.preflight_permissions();
+                        if !perms.screen_recording {
+                            // Screen Recording was revoked mid-flight -> stop engine cleanly.
+                            let _op = inner.op_lock.lock().await;
+                            let allow_remote = inner.state.lock().await.allow_remote;
+                            if !allow_remote {
+                                break;
+                            }
+                            inner.supervisor.stop_engine().await;
+                            inner.display_guard.release();
+                            let status = build_live_status(&inner, true, None).await;
+                            inner.state.lock().await.watcher_cancel = None;
+                            drop(_op);
+                            if let Some(cb) = &inner.config.on_status_change {
+                                cb(status);
+                            }
+                            break;
+                        }
+
+                        if perms.accessibility {
+                            // P1 -> P0 hot upgrade without restarting or disconnecting stream!
+                            let _op = inner.op_lock.lock().await;
+                            let allow_remote = inner.state.lock().await.allow_remote;
+                            if !allow_remote {
+                                break;
+                            }
+                            if let Some((client, _)) = inner.supervisor.active_client().await {
+                                match client.set_input_mode(false).await {
+                                    Ok(()) => {
+                                        tracing::info!(
+                                            "macOS Accessibility granted: hot-upgraded engine from P1 view-only to P0 full control"
+                                        );
+                                        let health = client
+                                            .health()
+                                            .await
+                                            .ok()
+                                            .map(|h| h.to_capture_health());
+                                        inner.state.lock().await.last_health = health.clone();
+                                        let status = build_live_status(&inner, true, health).await;
+                                        inner.state.lock().await.watcher_cancel = None;
+                                        drop(_op);
+                                        if let Some(cb) = &inner.config.on_status_change {
+                                            cb(status);
+                                        }
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "failed to hot-upgrade /internal/input-mode; will retry on next poll"
+                                        );
+                                    }
+                                }
+                            } else {
+                                inner.state.lock().await.watcher_cancel = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn reconcile_allow_remote(&self, allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+        let _op = self.inner.op_lock.lock().await;
+        let gate = self.evaluate_gate();
+        if !gate.is_eligible() {
+            self.stop_accessibility_watcher().await;
+            self.inner.supervisor.stop_engine().await;
+            self.inner.display_guard.release();
+            {
+                let mut st = self.inner.state.lock().await;
+                st.allow_remote = false;
+                st.last_health = None;
+            }
+            let status = gate.to_fallback_status();
+            drop(_op);
+            self.emit_status(&status);
+            return Ok(status);
+        }
+
+        if !allow {
+            self.stop_accessibility_watcher().await;
+            // Plan 00 §4.2 hard constraint: disconnect active sessions BEFORE stopping engine.
+            self.inner.supervisor.stop_engine().await;
+            self.inner.display_guard.release();
+            {
+                let mut st = self.inner.state.lock().await;
+                st.allow_remote = false;
+                st.last_health = None;
+            }
+            let status = build_live_status(&self.inner, false, None).await;
+            drop(_op);
+            self.emit_status(&status);
+            return Ok(status);
+        }
+
+        {
+            let mut st = self.inner.state.lock().await;
+            st.allow_remote = true;
+        }
+
+        // Step 1: Check P0 / P1 / P2 permission tier without popping OS dialogs.
+        let perms = self.inner.adapter.preflight_permissions();
+        if perms.tier() == PermissionTier::P2Blocked {
+            self.stop_accessibility_watcher().await;
+            self.inner.supervisor.stop_engine().await;
+            self.inner.display_guard.release();
+            let status = build_live_status(&self.inner, true, None).await;
+            drop(_op);
+            self.emit_status(&status);
+            return Ok(status);
+        }
+
+        // Step 2: Check lock screen & active display (wake + optional CGVirtualDisplay).
+        let display_state = self.inner.display_guard.ensure_display_ready();
+        if !display_state.is_ready() {
+            self.stop_accessibility_watcher().await;
+            self.inner.supervisor.stop_engine().await;
+            let status = build_live_status_with_display(&self.inner, true, None, display_state).await;
+            drop(_op);
+            self.emit_status(&status);
+            return Ok(status);
+        }
+
+        // Step 3: Ensure bundled engine binary is installed and running.
+        if !self.inner.supervisor.is_installed() {
+            self.stop_accessibility_watcher().await;
+            let status = build_live_status_with_display(&self.inner, true, None, display_state).await;
+            drop(_op);
+            self.emit_status(&status);
+            return Ok(status);
+        }
+
+        let (client, _handshake) = match self.inner.supervisor.ensure_started().await {
+            Ok(started) => started,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start linkpulse-mac-engine");
+                let mut status =
+                    build_live_status_with_display(&self.inner, true, None, display_state).await;
+                status.degradation = Some(HostDegradationCode::EngineNotRunning);
+                status.summary = format!("macOS 被控引擎启动失败: {err}");
+                drop(_op);
+                self.emit_status(&status);
+                return Ok(status);
+            }
+        };
+
+        // Step 4: If clamshell fallback created an experimental virtual display, inform the engine.
+        if let DisplayGuardState::Ready {
+            used_virtual_display: true,
+            virtual_display_id: Some(vd_id),
+            ..
+        } = display_state
+        {
+            if let Err(err) = client.set_display_target(vd_id).await {
+                tracing::warn!(error = %err, display_id = vd_id, "failed to apply virtual display target");
+            }
+        }
+
+        // Step 5: Enforce P1 view-only mode (and spawn 1.5s hot-upgrade watcher) or P0 full control.
+        let enforce_view_only = perms.tier() == PermissionTier::P1ViewOnly;
+        if let Err(err) = client.set_input_mode(enforce_view_only).await {
+            tracing::warn!(error = %err, enforce_view_only, "failed to sync /internal/input-mode");
+        }
+        if enforce_view_only {
+            self.ensure_accessibility_watcher_running().await;
+        } else {
+            self.stop_accessibility_watcher().await;
+        }
+
+        // Step 6: Query engine health to surface SCK -3801/-3817 or A4 audio degradation.
+        let health = client.health().await.ok().map(|h| h.to_capture_health());
+        self.inner.state.lock().await.last_health = health.clone();
+
+        let status = build_live_status_with_display(&self.inner, true, health, display_state).await;
+        drop(_op);
+        self.emit_status(&status);
+        Ok(status)
+    }
+
+    async fn require_running_client(
+        &self,
+    ) -> Result<crate::supervisor::LoopbackEngineClient, HostControlError> {
+        if !self.evaluate_gate().is_eligible() {
+            return Err(HostControlError::Unsupported);
+        }
+        match self.inner.supervisor.active_client().await {
+            Some((client, _)) => Ok(client),
+            None => Err(HostControlError::EngineNotRunning),
+        }
+    }
+}
+
+async fn build_live_status(
+    inner: &MacHostInner,
+    allow_remote: bool,
+    health_override: Option<CaptureHealthSnapshot>,
+) -> HostRuntimeStatus {
+    let display_state = if allow_remote {
+        inner.display_guard.inspect()
+    } else {
+        DisplayGuardState::Ready {
+            active_displays: inner.adapter.active_display_count(),
+            woke_display: false,
+            used_virtual_display: false,
+            virtual_display_id: inner.display_guard.active_virtual_display_id(),
+        }
+    };
+    build_live_status_with_display(inner, allow_remote, health_override, display_state).await
+}
+
+async fn build_live_status_with_display(
+    inner: &MacHostInner,
+    allow_remote: bool,
+    health_override: Option<CaptureHealthSnapshot>,
+    display_state: DisplayGuardState,
+) -> HostRuntimeStatus {
+    let gate = evaluate_with_adapter(inner.adapter.as_ref(), inner.config.min_major_override);
+    if !gate.is_eligible() {
+        return gate.to_fallback_status();
+    }
+
+    let hw = gate.hardware_info();
+    let perms = inner.adapter.preflight_permissions();
+    let engine_installed = inner.supervisor.is_installed();
+    let active = inner.supervisor.active_client().await;
+    let engine_running = active.is_some();
+    let host_spki_sha256 = active
+        .as_ref()
+        .map(|(_, hs)| hs.spki_sha256.clone())
+        .filter(|s| !s.trim().is_empty());
+
+    let health = match health_override {
+        Some(h) => Some(h),
+        None => {
+            if let Some((client, _)) = active {
+                match client.health().await {
+                    Ok(resp) => {
+                        let snap = resp.to_capture_health();
+                        inner.state.lock().await.last_health = Some(snap.clone());
+                        Some(snap)
+                    }
+                    Err(_) => inner.state.lock().await.last_health.clone(),
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let perm_eval = evaluate_permissions(allow_remote, perms, health.as_ref());
+    let vd_cap = inner.display_guard.virtual_display_capability();
+
+    if !allow_remote {
+        let capabilities = build_apple_silicon_capabilities(
+            hw,
+            HostSupportLevel::FullHost,
+            AudioCaptureMode::Disabled,
+            vd_cap,
+        );
+        return HostRuntimeStatus {
+            contract_version: HOST_CONTRACT_VERSION,
+            support_level: HostSupportLevel::FullHost,
+            allow_remote: false,
+            engine_installed,
+            engine_running: false,
+            view_only_enforced: false,
+            active_sessions: 0,
+            host_spki_sha256: None,
+            degradation: None,
+            missing_permissions: Vec::new(),
+            capabilities,
+            summary: perm_eval.summary,
+            updated_at: Utc::now(),
+        };
+    }
+
+    // Priority order for allow_remote == true:
+    // 1. P2 Screen Recording missing
+    // 2. Display guard (ScreenLocked / NoActiveDisplay)
+    // 3. Bundled engine binary missing
+    // 4. SCK monthly recheck / P1 Accessibility / A4 Audio degradation / EngineNotRunning
+    let (degradation, summary, support_level, audio_mode) =
+        if perm_eval.tier == PermissionTier::P2Blocked {
+            (
+                Some(HostDegradationCode::PermissionScreenRecording),
+                perm_eval.summary,
+                perm_eval.support_level,
+                AudioCaptureMode::Disabled,
+            )
+        } else if let Some(disp_deg) = display_state.degradation_code() {
+            let disp_summary = match disp_deg {
+                HostDegradationCode::ScreenLocked => {
+                    "本机当前处于锁屏状态，解锁后即可恢复远程画面采集".to_string()
+                }
+                HostDegradationCode::NoActiveDisplay => {
+                    "当前无活跃显示器（可能处于合盖状态），请打开屏幕或连接显示器后重试".to_string()
+                }
+                _ => perm_eval.summary,
+            };
+            (
+                Some(disp_deg),
+                disp_summary,
+                perm_eval.support_level,
+                AudioCaptureMode::Disabled,
+            )
+        } else if !engine_installed {
+            (
+                Some(HostDegradationCode::EngineMissing),
+                "未找到内置 macOS 被控引擎（Contents/MacOS/linkpulse-mac-engine），请重新安装瞬连"
+                    .to_string(),
+                perm_eval.support_level,
+                AudioCaptureMode::Disabled,
+            )
+        } else if !engine_running {
+            (
+                Some(HostDegradationCode::EngineNotRunning),
+                "macOS 被控引擎尚未运行，请重试开启「允许本机被远程」".to_string(),
+                perm_eval.support_level,
+                AudioCaptureMode::Disabled,
+            )
+        } else {
+            (
+                perm_eval.degradation,
+                perm_eval.summary,
+                perm_eval.support_level,
+                perm_eval.audio_mode,
+            )
+        };
+
+    let active_sessions = health.as_ref().map(|h| h.active_sessions).unwrap_or(0);
+    let view_only_enforced = perm_eval.enforce_view_only
+        || health
+            .as_ref()
+            .map(|h| h.view_only_enforced)
+            .unwrap_or(false);
+
+    let capabilities = build_apple_silicon_capabilities(hw, support_level, audio_mode, vd_cap);
+
+    HostRuntimeStatus {
+        contract_version: HOST_CONTRACT_VERSION,
+        support_level,
+        allow_remote: true,
+        engine_installed,
+        engine_running,
+        view_only_enforced,
+        active_sessions,
+        host_spki_sha256,
+        degradation,
+        missing_permissions: perm_eval.missing_permissions,
+        capabilities,
+        summary,
+        updated_at: Utc::now(),
+    }
+}
+
+#[async_trait]
+impl HostControlContract for MacHostController {
+    async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+        let allow_remote = self.inner.state.lock().await.allow_remote;
+        Ok(build_live_status(&self.inner, allow_remote, None).await)
+    }
+
+    async fn probe(&self, allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+        self.reconcile_allow_remote(allow_remote).await
+    }
+
+    async fn set_allow_remote(&self, allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+        self.reconcile_allow_remote(allow).await
+    }
+
+    async fn issue_engine_otp(
+        &self,
+        client_name: &str,
+    ) -> Result<EngineOtpTicket, HostControlError> {
+        let client = self.require_running_client().await?;
+        client.issue_otp(client_name).await
+    }
+
+    async fn submit_engine_pin(
+        &self,
+        pin: &str,
+        client_name: &str,
+    ) -> Result<(), HostControlError> {
+        let client = self.require_running_client().await?;
+        client.submit_pin(pin, client_name).await
+    }
+
+    async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+        if !self.evaluate_gate().is_eligible() {
+            return Ok(Vec::new());
+        }
+        let Some((client, _)) = self.inner.supervisor.active_client().await else {
+            return Ok(Vec::new());
+        };
+        client.list_clients().await
+    }
+
+    async fn update_client_permission(
+        &self,
+        uuid: &str,
+        perm: LinkPulsePermission,
+        always_vdisp: bool,
+    ) -> Result<(), HostControlError> {
+        let client = self.require_running_client().await?;
+        client
+            .update_client_permission(uuid, perm, always_vdisp)
+            .await
+    }
+
+    async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
+        let client = self.require_running_client().await?;
+        client.revoke_client(uuid).await
+    }
+
+    async fn disconnect_session(&self, uuid: Option<&str>) -> Result<(), HostControlError> {
+        let client = self.require_running_client().await?;
+        client.disconnect_session(uuid).await
+    }
+
+    async fn send_sas(&self) -> Result<(), HostControlError> {
+        // Plan 00 §4.2: Windows Session 0 injects Ctrl+Alt+Del; macOS returns Unsupported.
+        Err(HostControlError::Unsupported)
+    }
+
+    async fn open_permission_settings(&self, kind: PermissionKind) -> Result<(), HostControlError> {
+        if self.inner.adapter.open_permission_settings(kind) {
+            Ok(())
+        } else {
+            Err(HostControlError::Internal(format!(
+                "failed to open macOS privacy settings pane for {kind:?}"
+            )))
+        }
+    }
+
+    async fn shutdown(&self) -> Result<(), HostControlError> {
+        let _op = self.inner.op_lock.lock().await;
+        self.stop_accessibility_watcher().await;
+        self.inner.supervisor.stop_engine().await;
+        self.inner.display_guard.release();
+        let mut st = self.inner.state.lock().await;
+        st.allow_remote = false;
+        st.last_health = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    use axum::{
+        extract::State,
+        http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use linkpulse_proto::{
+        EngineReadyHandshake, PermissionPreset, DEFAULT_LINKPULSE_HTTPS_PORT,
+        DEFAULT_LINKPULSE_HTTP_PORT,
+    };
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::gate::HardwareOsInfo;
+    use crate::native_bridge::NativeVirtualDisplay;
+    use crate::permissions::{
+        PermissionSnapshot, SCK_ERROR_MONTHLY_RECHECK, SCK_ERROR_USER_DECLINED,
+    };
+    use crate::supervisor::SpawnedEngine;
+
+    // ------------------------------------------------------------------------
+    // Controllable Mock Platform Adapter
+    // ------------------------------------------------------------------------
+
+    struct MockMacAdapter {
+        hw: StdMutex<HardwareOsInfo>,
+        screen_recording: AtomicBool,
+        accessibility: AtomicBool,
+        screen_locked: AtomicBool,
+        active_displays: AtomicU32,
+        wake_brings_display: AtomicBool,
+        vd_available: AtomicBool,
+        vd_succeeds: AtomicBool,
+        opened_panes: StdMutex<Vec<PermissionKind>>,
+    }
+
+    impl MockMacAdapter {
+        fn apple_silicon_26() -> Self {
+            Self {
+                hw: StdMutex::new(HardwareOsInfo {
+                    arch: "arm64".to_string(),
+                    is_arm64: true,
+                    os_major: 26,
+                    os_minor: 0,
+                    os_patch: 0,
+                    chip_brand: Some("Apple M4 Max".to_string()),
+                }),
+                screen_recording: AtomicBool::new(true),
+                accessibility: AtomicBool::new(true),
+                screen_locked: AtomicBool::new(false),
+                active_displays: AtomicU32::new(1),
+                wake_brings_display: AtomicBool::new(false),
+                vd_available: AtomicBool::new(false),
+                vd_succeeds: AtomicBool::new(false),
+                opened_panes: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MacPlatformAdapter for MockMacAdapter {
+        fn probe_system_info(&self) -> HardwareOsInfo {
+            self.hw.lock().unwrap().clone()
+        }
+        fn preflight_permissions(&self) -> PermissionSnapshot {
+            PermissionSnapshot {
+                screen_recording: self.screen_recording.load(Ordering::Acquire),
+                accessibility: self.accessibility.load(Ordering::Acquire),
+            }
+        }
+        fn request_screen_capture(&self) -> bool {
+            self.screen_recording.load(Ordering::Acquire)
+        }
+        fn request_accessibility(&self) -> bool {
+            self.accessibility.load(Ordering::Acquire)
+        }
+        fn open_permission_settings(&self, kind: PermissionKind) -> bool {
+            self.opened_panes.lock().unwrap().push(kind);
+            true
+        }
+        fn is_screen_locked(&self) -> bool {
+            self.screen_locked.load(Ordering::Acquire)
+        }
+        fn active_display_count(&self) -> u32 {
+            self.active_displays.load(Ordering::Acquire)
+        }
+        fn wake_display(&self) -> bool {
+            if self.wake_brings_display.load(Ordering::Acquire) {
+                self.active_displays.store(1, Ordering::Release);
+            }
+            true
+        }
+        fn create_display_sleep_assertion(&self, _reason: &str) -> u32 {
+            101
+        }
+        fn release_power_assertion(&self, _assertion_id: u32) {}
+        fn virtual_display_available(&self) -> bool {
+            self.vd_available.load(Ordering::Acquire)
+        }
+        fn create_virtual_display(
+            &self,
+            _w: u32,
+            _h: u32,
+            _fps: u32,
+            _hidpi: bool,
+        ) -> Option<NativeVirtualDisplay> {
+            if self.vd_succeeds.load(Ordering::Acquire) {
+                Some(NativeVirtualDisplay::mock(99))
+            } else {
+                None
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Real Loopback Axum Mock Engine (runs on Windows & macOS!)
+    // ------------------------------------------------------------------------
+
+    struct MockEngineState {
+        expected_token: StdMutex<String>,
+        call_log: StdMutex<Vec<String>>,
+        view_only_enforced: AtomicBool,
+        active_sessions: AtomicU32,
+        last_sc_error_code: StdMutex<Option<i32>>,
+        audio_degraded: AtomicBool,
+        audio_state: StdMutex<Option<String>>,
+        display_target: AtomicU32,
+        clients: StdMutex<HashMap<String, PairedEngineClient>>,
+        submitted_pins: StdMutex<Vec<(String, String)>>,
+    }
+
+    impl MockEngineState {
+        fn new() -> Self {
+            Self {
+                expected_token: StdMutex::new(String::new()),
+                call_log: StdMutex::new(Vec::new()),
+                view_only_enforced: AtomicBool::new(false),
+                active_sessions: AtomicU32::new(1),
+                last_sc_error_code: StdMutex::new(None),
+                audio_degraded: AtomicBool::new(false),
+                audio_state: StdMutex::new(Some("active".to_string())),
+                display_target: AtomicU32::new(0),
+                clients: StdMutex::new(HashMap::new()),
+                submitted_pins: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, entry: impl Into<String>) {
+            self.call_log.lock().unwrap().push(entry.into());
+        }
+    }
+
+    fn verify_bearer(headers: &HeaderMap, state: &MockEngineState) -> Result<(), StatusCode> {
+        let expected = state.expected_token.lock().unwrap().clone();
+        let got = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if got == format!("Bearer {expected}") {
+            Ok(())
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+    }
+
+    async fn mock_health(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let sc_err = *st.last_sc_error_code.lock().unwrap();
+        let audio_state = st.audio_state.lock().unwrap().clone();
+        Ok(Json(json!({
+            "ok": true,
+            "active_sessions": st.active_sessions.load(Ordering::Acquire),
+            "view_only_enforced": st.view_only_enforced.load(Ordering::Acquire),
+            "last_sc_error_code": sc_err,
+            "audio_degraded": st.audio_degraded.load(Ordering::Acquire),
+            "audio_state": audio_state,
+            "spki_sha256": "spki-1111111111111111111111111111111111111111111111111111111111111111"
+        })))
+    }
+
+    async fn mock_otp(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let name = body
+            .get("client_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        st.record(format!("otp:{name}"));
+        Ok(Json(json!({
+            "pin": "4829",
+            "passphrase": "mock-otp-passphrase-180s",
+            "ttl_seconds": 180
+        })))
+    }
+
+    async fn mock_pin(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let pin = body.get("pin").and_then(|v| v.as_str()).unwrap_or("");
+        let name = body.get("client_name").and_then(|v| v.as_str()).unwrap_or("");
+        st.submitted_pins
+            .lock()
+            .unwrap()
+            .push((pin.to_string(), name.to_string()));
+        st.record(format!("pin:{pin}:{name}"));
+        Ok(Json(json!({ "ok": true })))
+    }
+
+    async fn mock_clients_list(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let clients: Vec<PairedEngineClient> = st.clients.lock().unwrap().values().cloned().collect();
+        Ok(Json(json!({ "clients": clients })))
+    }
+
+    async fn mock_clients_update(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let uuid = body
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let perm_bits = body
+            .get("perm")
+            .and_then(|v| v.as_u64())
+            .ok_or(StatusCode::BAD_REQUEST)? as u32;
+        let always_vd = body
+            .get("always_use_virtual_display")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut clients = st.clients.lock().unwrap();
+        let Some(entry) = clients.get_mut(uuid) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        entry.permission = LinkPulsePermission::from_apollo_bits(perm_bits);
+        entry.always_use_virtual_display = always_vd;
+        st.record(format!("update_perm:{uuid}:{perm_bits}:{always_vd}"));
+        Ok(Json(json!({ "ok": true })))
+    }
+
+    async fn mock_clients_revoke(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let uuid = body
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let mut clients = st.clients.lock().unwrap();
+        if clients.remove(uuid).is_none() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        st.record(format!("revoke:{uuid}"));
+        Ok(Json(json!({ "ok": true })))
+    }
+
+    async fn mock_input_mode(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let vo = body
+            .get("view_only_enforced")
+            .and_then(|v| v.as_bool())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        st.view_only_enforced.store(vo, Ordering::Release);
+        st.record(format!("input_mode:{vo}"));
+        Ok(Json(json!({ "view_only_enforced": vo })))
+    }
+
+    async fn mock_display_target(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let display_id = body
+            .get("display_id")
+            .and_then(|v| v.as_u64())
+            .ok_or(StatusCode::BAD_REQUEST)? as u32;
+        st.display_target.store(display_id, Ordering::Release);
+        st.record(format!("display_target:{display_id}"));
+        Ok(Json(json!({ "ok": true })))
+    }
+
+    async fn mock_disconnect(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        let uuid = body.get("uuid").and_then(|v| v.as_str());
+        st.active_sessions.store(0, Ordering::Release);
+        match uuid {
+            Some(id) => st.record(format!("disconnect:{id}")),
+            None => st.record("disconnect:all"),
+        }
+        Ok(Json(json!({ "ok": true })))
+    }
+
+    async fn mock_shutdown(
+        State(st): State<Arc<MockEngineState>>,
+        headers: HeaderMap,
+        Json(_body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        verify_bearer(&headers, &st)?;
+        st.record("shutdown");
+        Ok(Json(json!({ "ok": true })))
+    }
+
+    struct MockLoopbackEngineSpawner {
+        installed: AtomicBool,
+        state: Arc<MockEngineState>,
+        spawn_count: AtomicU32,
+    }
+
+    impl MockLoopbackEngineSpawner {
+        fn new() -> Self {
+            Self {
+                installed: AtomicBool::new(true),
+                state: Arc::new(MockEngineState::new()),
+                spawn_count: AtomicU32::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl EngineSpawner for MockLoopbackEngineSpawner {
+        fn is_installed(&self) -> bool {
+            self.installed.load(Ordering::Acquire)
+        }
+
+        async fn spawn(
+            &self,
+            token: &str,
+            _data_dir: &Path,
+        ) -> Result<SpawnedEngine, HostControlError> {
+            self.spawn_count.fetch_add(1, Ordering::SeqCst);
+            *self.state.expected_token.lock().unwrap() = token.to_string();
+
+            let app = Router::new()
+                .route("/internal/health", get(mock_health))
+                .route("/internal/otp", post(mock_otp))
+                .route("/internal/pin", post(mock_pin))
+                .route("/internal/clients/list", get(mock_clients_list))
+                .route("/internal/clients/update_permission", post(mock_clients_update))
+                .route("/internal/clients/revoke", post(mock_clients_revoke))
+                .route("/internal/input-mode", post(mock_input_mode))
+                .route("/internal/display-target", post(mock_display_target))
+                .route("/internal/session/disconnect", post(mock_disconnect))
+                .route("/internal/shutdown", post(mock_shutdown))
+                .with_state(Arc::clone(&self.state));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|err| HostControlError::Internal(err.to_string()))?;
+            let port = listener
+                .local_addr()
+                .map_err(|err| HostControlError::Internal(err.to_string()))?
+                .port();
+
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            Ok(SpawnedEngine {
+                handshake: EngineReadyHandshake {
+                    port,
+                    pid: 99999,
+                    http_port: DEFAULT_LINKPULSE_HTTP_PORT,
+                    https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+                    spki_sha256:
+                        "spki-1111111111111111111111111111111111111111111111111111111111111111"
+                            .to_string(),
+                },
+                child: None,
+            })
+        }
+    }
+
+    fn temp_data_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("lp-mac-ctrl-test-{}", Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn gate_fallback_intel_or_old_macos_never_spawns_engine() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        adapter.hw.lock().unwrap().os_major = 14;
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let ctrl = MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()),
+            adapter.clone(),
+            spawner.clone(),
+        );
+
+        let st = ctrl.set_allow_remote(true).await.expect("fallback ok");
+        assert_eq!(st.contract_version, HOST_CONTRACT_VERSION);
+        assert_eq!(st.support_level, HostSupportLevel::ControllerOnlyFallback);
+        assert_eq!(
+            st.degradation,
+            Some(HostDegradationCode::UnsupportedHardwareOrOs)
+        );
+        assert!(!st.engine_running);
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 0);
+        assert!(matches!(ctrl.send_sas().await, Err(HostControlError::Unsupported)));
+        assert!(matches!(
+            ctrl.issue_engine_otp("iPhone").await,
+            Err(HostControlError::Unsupported)
+        ));
+    }
+
+    #[tokio::test]
+    async fn p2_to_p1_to_p0_hot_upgrade_without_restarting_engine() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        adapter.screen_recording.store(false, Ordering::Release);
+        adapter.accessibility.store(false, Ordering::Release);
+
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let events: Arc<StdMutex<Vec<HostRuntimeStatus>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+
+        let config = MacHostConfig::new(temp_data_dir())
+            .with_accessibility_poll_interval(Duration::from_millis(25))
+            .with_status_callback(Arc::new(move |st| {
+                events_cb.lock().unwrap().push(st);
+            }));
+
+        let ctrl = MacHostController::with_adapters(config, adapter.clone(), spawner.clone());
+
+        // Phase 1 (P2): Missing Screen Recording blocks engine start.
+        let p2 = ctrl.set_allow_remote(true).await.expect("p2 status");
+        assert!(!p2.engine_running);
+        assert_eq!(
+            p2.degradation,
+            Some(HostDegradationCode::PermissionScreenRecording)
+        );
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 0);
+
+        // Phase 2 (P1): Screen Recording granted, Accessibility still missing -> engine starts
+        // and receives /internal/input-mode {"view_only_enforced": true}.
+        adapter.screen_recording.store(true, Ordering::Release);
+        let p1 = ctrl.probe(true).await.expect("p1 status");
+        assert!(p1.engine_running);
+        assert!(p1.view_only_enforced);
+        assert_eq!(p1.support_level, HostSupportLevel::ViewOnlyHost);
+        assert_eq!(
+            p1.degradation,
+            Some(HostDegradationCode::PermissionAccessibility)
+        );
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
+        assert!(spawner.state.view_only_enforced.load(Ordering::Acquire));
+
+        // Phase 3 (P0): User grants Accessibility in System Settings -> background poller
+        // hot-upgrades /internal/input-mode to false WITHOUT restarting the engine!
+        adapter.accessibility.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !spawner.state.view_only_enforced.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("watcher should hot-upgrade P1 -> P0");
+
+        let p0 = ctrl.status().await.expect("p0 status");
+        assert!(p0.engine_running);
+        assert!(!p0.view_only_enforced);
+        assert_eq!(p0.support_level, HostSupportLevel::FullHost);
+        assert_eq!(p0.degradation, None);
+        // Engine must NOT have been restarted!
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
+
+        let log = spawner.state.call_log.lock().unwrap().clone();
+        assert!(log.iter().any(|e| e == "input_mode:true"));
+        assert!(log.iter().any(|e| e == "input_mode:false"));
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.support_level == HostSupportLevel::FullHost && !s.view_only_enforced),
+            "status callback should receive hot-upgraded P0 status"
+        );
+
+        ctrl.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn full_internal_api_and_allow_remote_false_disconnects_before_shutdown() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        spawner.state.clients.lock().unwrap().insert(
+            "client-uuid-2".to_string(),
+            PairedEngineClient {
+                uuid: "client-uuid-2".to_string(),
+                name: "iPad Pro".to_string(),
+                permission: LinkPulsePermission::view_only(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: None,
+                paired_at: None,
+            },
+        );
+
+        let ctrl: Arc<dyn HostControlContract> = Arc::new(MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()),
+            adapter.clone(),
+            spawner.clone(),
+        ));
+
+        let started = ctrl.set_allow_remote(true).await.expect("enable");
+        assert!(started.engine_running);
+        assert_eq!(started.support_level, HostSupportLevel::FullHost);
+        assert!(started
+            .host_spki_sha256
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("spki-"));
+
+        // OTP + PIN + clients list + update_permission + revoke + disconnect + send_sas + open_settings
+        let otp = ctrl.issue_engine_otp("MacBook Air").await.expect("issue otp");
+        assert_eq!(otp.pin, "4829");
+        assert_eq!(otp.passphrase, "mock-otp-passphrase-180s");
+        assert!(otp.host_spki_sha256.is_some());
+
+        ctrl.submit_engine_pin("1234", "Windows Desktop")
+            .await
+            .expect("submit pin");
+        assert_eq!(
+            *spawner.state.submitted_pins.lock().unwrap(),
+            vec![("1234".to_string(), "Windows Desktop".to_string())]
+        );
+
+        let clients = ctrl.list_clients().await.expect("list clients");
+        assert_eq!(clients.len(), 1);
+        assert!(clients[0].permission.is_view_only());
+
+        ctrl.update_client_permission(
+            "client-uuid-2",
+            LinkPulsePermission::from_preset(PermissionPreset::FullControl),
+            true,
+        )
+        .await
+        .expect("promote permission");
+
+        let updated = ctrl.list_clients().await.expect("list after promote");
+        assert_eq!(updated[0].permission.preset(), PermissionPreset::FullControl);
+        assert!(updated[0].always_use_virtual_display);
+
+        ctrl.disconnect_session(Some("client-uuid-2"))
+            .await
+            .expect("disconnect specific");
+        ctrl.revoke_client("client-uuid-2")
+            .await
+            .expect("revoke client");
+        assert!(ctrl.list_clients().await.expect("empty list").is_empty());
+
+        assert!(matches!(
+            ctrl.send_sas().await,
+            Err(HostControlError::Unsupported)
+        ));
+
+        ctrl.open_permission_settings(PermissionKind::ScreenRecording)
+            .await
+            .expect("open privacy pane");
+        assert_eq!(
+            *adapter.opened_panes.lock().unwrap(),
+            vec![PermissionKind::ScreenRecording]
+        );
+
+        // Turn off allow_remote -> MUST disconnect all sessions BEFORE calling /internal/shutdown.
+        spawner.state.call_log.lock().unwrap().clear();
+        let stopped = ctrl.set_allow_remote(false).await.expect("disable");
+        assert!(!stopped.allow_remote);
+        assert!(!stopped.engine_running);
+
+        let log = spawner.state.call_log.lock().unwrap().clone();
+        let disc_idx = log
+            .iter()
+            .position(|e| e == "disconnect:all")
+            .expect("must call disconnect all");
+        let shut_idx = log
+            .iter()
+            .position(|e| e == "shutdown")
+            .expect("must call shutdown");
+        assert!(
+            disc_idx < shut_idx,
+            "disconnect MUST happen before shutdown, got {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a4_audio_degradation_and_sck_monthly_recheck_do_not_crash_video() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        spawner.state.audio_degraded.store(true, Ordering::Release);
+        *spawner.state.audio_state.lock().unwrap() = Some("unavailable_muted".to_string());
+
+        let ctrl = MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()),
+            adapter.clone(),
+            spawner.clone(),
+        );
+
+        // A4: video stays running even when Core Audio Process Tap fails.
+        let a4 = ctrl.set_allow_remote(true).await.expect("a4 status");
+        assert!(a4.engine_running);
+        assert_eq!(a4.support_level, HostSupportLevel::FullHost);
+        assert_eq!(a4.capabilities.audio_capture, AudioCaptureMode::UnavailableMuted);
+        assert_eq!(
+            a4.degradation,
+            Some(HostDegradationCode::AudioCaptureDegraded)
+        );
+
+        // SCK monthly recheck (-3801 and -3817)
+        for code in [SCK_ERROR_USER_DECLINED, SCK_ERROR_MONTHLY_RECHECK] {
+            *spawner.state.last_sc_error_code.lock().unwrap() = Some(code);
+            let sck = ctrl.status().await.expect("sck status");
+            assert_eq!(
+                sck.degradation,
+                Some(HostDegradationCode::SckMonthlyRecheckRequired)
+            );
+        }
+
+        ctrl.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn screen_locked_and_clamshell_no_active_display_codes() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let ctrl = MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()).with_virtual_display_opt_in(true),
+            adapter.clone(),
+            spawner.clone(),
+        );
+
+        // Case 1: Screen locked -> ScreenLocked, engine not started.
+        adapter.screen_locked.store(true, Ordering::Release);
+        let locked = ctrl.set_allow_remote(true).await.expect("locked status");
+        assert!(!locked.engine_running);
+        assert_eq!(locked.degradation, Some(HostDegradationCode::ScreenLocked));
+
+        // Case 2: Unlocked, clamshell 0 displays, wake fails, VD unavailable -> NoActiveDisplay.
+        adapter.screen_locked.store(false, Ordering::Release);
+        adapter.active_displays.store(0, Ordering::Release);
+        let no_disp = ctrl.set_allow_remote(true).await.expect("no display");
+        assert!(!no_disp.engine_running);
+        assert_eq!(
+            no_disp.degradation,
+            Some(HostDegradationCode::NoActiveDisplay)
+        );
+
+        // Case 3: Clamshell 0 displays + opt-in virtual display available -> starts engine & targets VD!
+        let vd_adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        vd_adapter.active_displays.store(0, Ordering::Release);
+        vd_adapter.vd_available.store(true, Ordering::Release);
+        vd_adapter.vd_succeeds.store(true, Ordering::Release);
+        let vd_spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let vd_ctrl = MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()).with_virtual_display_opt_in(true),
+            vd_adapter,
+            vd_spawner.clone(),
+        );
+        let vd_ok = vd_ctrl.set_allow_remote(true).await.expect("vd fallback ok");
+        assert!(vd_ok.engine_running);
+        assert_eq!(vd_ok.degradation, None);
+        assert_eq!(vd_spawner.state.display_target.load(Ordering::Acquire), 99);
+
+        vd_ctrl.shutdown().await.expect("vd shutdown");
+        ctrl.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn loopback_client_rejects_wrong_bearer_token() {
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let valid_token = crate::supervisor::generate_core_token();
+        let spawned = spawner
+            .spawn(&valid_token, &temp_data_dir())
+            .await
+            .expect("spawn mock engine");
+
+        let bad_client = crate::supervisor::LoopbackEngineClient::new(
+            spawned.handshake.port,
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            None,
+        )
+        .expect("build bad client");
+
+        let err = bad_client
+            .health()
+            .await
+            .expect_err("wrong bearer token must return 401 IPC error");
+        assert!(matches!(err, HostControlError::Ipc(_)));
+
+        let good_client = crate::supervisor::LoopbackEngineClient::new(
+            spawned.handshake.port,
+            valid_token,
+            Some(spawned.handshake.spki_sha256),
+        )
+        .expect("build good client");
+        assert!(good_client.health().await.expect("valid bearer ok").ok);
+    }
+}

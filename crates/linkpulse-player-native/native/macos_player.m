@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -85,14 +86,16 @@ static inline int16_t lp_clamp_i16(double value) {
 }
 
 // ============================================================================
-// Inline Metal Shading Language (NV12 Zero-Copy IOSurface Renderer)
+// Inline Metal Shading Language (Zero-Copy NV12 8-bit + P010 10-bit Renderer)
 // ============================================================================
 
 typedef struct LPMetalUniforms {
     float scaleX;
     float scaleY;
-    int32_t colorMatrix; // 0 = BT.709, 1 = BT.601
+    int32_t colorMatrix; // 0 = BT.709, 1 = BT.601, 2 = BT.2020
     int32_t fullRange;   // 0 = video (limited) range, 1 = full range
+    int32_t is10Bit;     // 0 = 8-bit NV12 (R8/RG8), 1 = 10-bit P010 (R16/RG16)
+    int32_t _padding;
 } LPMetalUniforms;
 
 static NSString *const kLPMetalShaderSource = @""
@@ -108,6 +111,8 @@ static NSString *const kLPMetalShaderSource = @""
 "    float2 scale;\n"
 "    int colorMatrix;\n"
 "    int fullRange;\n"
+"    int is10Bit;\n"
+"    int _padding;\n"
 "};\n"
 "\n"
 "vertex VertexOut lp_vertex_main(uint vid [[vertex_id]],\n"
@@ -135,31 +140,45 @@ static NSString *const kLPMetalShaderSource = @""
 "                                 texture2d<float> cbcrTex [[texture(1)]],\n"
 "                                 constant RenderUniforms &u [[buffer(0)]]) {\n"
 "    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
-"    float y = yTex.sample(s, in.texCoord).r;\n"
-"    float2 cbcr = cbcrTex.sample(s, in.texCoord).rg - float2(0.5, 0.5);\n"
-"    float3 rgb;\n"
-"    if (u.fullRange != 0) {\n"
-"        if (u.colorMatrix == 1) {\n"
-"            rgb.r = y + 1.4020 * cbcr.y;\n"
-"            rgb.g = y - 0.344136 * cbcr.x - 0.714136 * cbcr.y;\n"
-"            rgb.b = y + 1.7720 * cbcr.x;\n"
+"    float ySample = yTex.sample(s, in.texCoord).r;\n"
+"    float2 uvSample = cbcrTex.sample(s, in.texCoord).rg;\n"
+"    float y;\n"
+"    float2 uv;\n"
+"    if (u.is10Bit != 0) {\n"
+"        // P010 stores 10-bit samples in the upper 10 bits of 16-bit unorm channels.\n"
+"        constexpr float kCenter10 = 32768.0 / 65535.0;\n"
+"        if (u.fullRange != 0) {\n"
+"            y = ySample * (65535.0 / 65472.0);\n"
+"            uv = (uvSample - float2(kCenter10, kCenter10)) * (65535.0 / 65472.0);\n"
 "        } else {\n"
-"            rgb.r = y + 1.5748 * cbcr.y;\n"
-"            rgb.g = y - 0.187324 * cbcr.x - 0.468124 * cbcr.y;\n"
-"            rgb.b = y + 1.8556 * cbcr.x;\n"
+"            y = (ySample - (4096.0 / 65535.0)) * (65535.0 / 56064.0);\n"
+"            uv = (uvSample - float2(kCenter10, kCenter10)) * (65535.0 / 57344.0);\n"
 "        }\n"
 "    } else {\n"
-"        float yAdj = (y - (16.0 / 255.0)) * (255.0 / 219.0);\n"
-"        float2 uvAdj = cbcr * (255.0 / 224.0);\n"
-"        if (u.colorMatrix == 1) {\n"
-"            rgb.r = yAdj + 1.4020 * uvAdj.y;\n"
-"            rgb.g = yAdj - 0.344136 * uvAdj.x - 0.714136 * uvAdj.y;\n"
-"            rgb.b = yAdj + 1.7720 * uvAdj.x;\n"
+"        if (u.fullRange != 0) {\n"
+"            y = ySample;\n"
+"            uv = uvSample - float2(0.5, 0.5);\n"
 "        } else {\n"
-"            rgb.r = yAdj + 1.5748 * uvAdj.y;\n"
-"            rgb.g = yAdj - 0.187324 * uvAdj.x - 0.468124 * uvAdj.y;\n"
-"            rgb.b = yAdj + 1.8556 * uvAdj.x;\n"
+"            y = (ySample - (16.0 / 255.0)) * (255.0 / 219.0);\n"
+"            uv = (uvSample - float2(0.5, 0.5)) * (255.0 / 224.0);\n"
 "        }\n"
+"    }\n"
+"    float3 rgb;\n"
+"    if (u.colorMatrix == 1) {\n"
+"        // ITU-R BT.601\n"
+"        rgb.r = y + 1.4020 * uv.y;\n"
+"        rgb.g = y - 0.344136 * uv.x - 0.714136 * uv.y;\n"
+"        rgb.b = y + 1.7720 * uv.x;\n"
+"    } else if (u.colorMatrix == 2) {\n"
+"        // ITU-R BT.2020\n"
+"        rgb.r = y + 1.4746 * uv.y;\n"
+"        rgb.g = y - 0.164553 * uv.x - 0.571353 * uv.y;\n"
+"        rgb.b = y + 1.8814 * uv.x;\n"
+"    } else {\n"
+"        // ITU-R BT.709\n"
+"        rgb.r = y + 1.5748 * uv.y;\n"
+"        rgb.g = y - 0.187324 * uv.x - 0.468124 * uv.y;\n"
+"        rgb.b = y + 1.8556 * uv.x;\n"
 "    }\n"
 "    return float4(saturate(rgb), 1.0);\n"
 "}\n";
@@ -441,6 +460,352 @@ static OSStatus lp_create_format_description(
 }
 
 // ============================================================================
+// AV1 OBU Sequence Header Parser, av1C Builder & 10-bit Format Inspector
+// ============================================================================
+
+typedef struct LPBitReader {
+    const uint8_t *data;
+    size_t totalBits;
+    size_t bitPos;
+    bool overflowed;
+} LPBitReader;
+
+static inline void lp_br_init(LPBitReader *br, const uint8_t *data, size_t len) {
+    br->data = data;
+    br->totalBits = len * 8;
+    br->bitPos = 0;
+    br->overflowed = false;
+}
+
+static inline uint32_t lp_br_read_bits(LPBitReader *br, uint32_t count) {
+    if (count == 0) {
+        return 0;
+    }
+    if (count > 32 || br->bitPos + count > br->totalBits) {
+        br->overflowed = true;
+        return 0;
+    }
+    uint32_t val = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        size_t byteIdx = br->bitPos >> 3;
+        uint32_t bitShift = 7U - (uint32_t)(br->bitPos & 7U);
+        val = (val << 1) | ((br->data[byteIdx] >> bitShift) & 1U);
+        br->bitPos++;
+    }
+    return val;
+}
+
+static inline void lp_br_skip_bits(LPBitReader *br, uint32_t count) {
+    if (br->bitPos + count > br->totalBits) {
+        br->overflowed = true;
+        br->bitPos = br->totalBits;
+        return;
+    }
+    br->bitPos += count;
+}
+
+static inline void lp_br_skip_uvlc(LPBitReader *br) {
+    uint32_t leadingZeros = 0;
+    while (leadingZeros < 32 && !br->overflowed) {
+        if (lp_br_read_bits(br, 1) != 0) {
+            break;
+        }
+        leadingZeros++;
+    }
+    if (leadingZeros > 0 && leadingZeros < 32) {
+        lp_br_skip_bits(br, leadingZeros);
+    }
+}
+
+static bool lp_read_leb128(const uint8_t *data, size_t len, size_t *ioOffset, uint64_t *outVal) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; i++) {
+        if (*ioOffset >= len) {
+            return false;
+        }
+        uint8_t byte = data[(*ioOffset)++];
+        value |= ((uint64_t)(byte & 0x7F)) << (i * 7);
+        if ((byte & 0x80) == 0) {
+            *outVal = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct LPAv1SequenceInfo {
+    uint32_t width;
+    uint32_t height;
+    bool is10Bit;
+} LPAv1SequenceInfo;
+
+static NSData *lp_parse_av1_sequence_header(
+    const uint8_t *data,
+    size_t len,
+    LPAv1SequenceInfo *outInfo
+) {
+    if (data == NULL || len < 2 || outInfo == NULL) {
+        return nil;
+    }
+    size_t offset = 0;
+    while (offset < len) {
+        size_t obuStart = offset;
+        uint8_t header = data[offset++];
+        if ((header & 0x80) != 0) {
+            return nil; // obu_forbidden_bit must be 0
+        }
+        uint8_t obuType = (header >> 3) & 0x0F;
+        bool hasExtension = (header & 0x04) != 0;
+        bool hasSize = (header & 0x02) != 0;
+
+        if (hasExtension) {
+            if (offset >= len) {
+                return nil;
+            }
+            offset++;
+        }
+
+        uint64_t obuSize = 0;
+        if (hasSize) {
+            if (!lp_read_leb128(data, len, &offset, &obuSize)) {
+                return nil;
+            }
+            if (obuSize > (uint64_t)(len - offset)) {
+                return nil;
+            }
+        } else {
+            obuSize = (uint64_t)(len - offset);
+        }
+
+        size_t payloadStart = offset;
+        size_t payloadLen = (size_t)obuSize;
+        size_t obuTotalLen = (payloadStart - obuStart) + payloadLen;
+
+        if (obuType == 1 && payloadLen >= 4) { // OBU_SEQUENCE_HEADER
+            LPBitReader br;
+            lp_br_init(&br, data + payloadStart, payloadLen);
+
+            uint32_t seqProfile = lp_br_read_bits(&br, 3);
+            (void)lp_br_read_bits(&br, 1); // still_picture
+            uint32_t reducedStill = lp_br_read_bits(&br, 1);
+            uint32_t seqLevelIdx0 = 0;
+            uint32_t seqTier0 = 0;
+
+            if (reducedStill) {
+                seqLevelIdx0 = lp_br_read_bits(&br, 5);
+            } else {
+                uint32_t timingPresent = lp_br_read_bits(&br, 1);
+                uint32_t decoderModelPresent = 0;
+                uint32_t bufferDelayLenMinus1 = 0;
+                if (timingPresent) {
+                    lp_br_skip_bits(&br, 32); // num_units_in_display_tick
+                    lp_br_skip_bits(&br, 32); // time_scale
+                    if (lp_br_read_bits(&br, 1)) { // equal_picture_interval
+                        lp_br_skip_uvlc(&br);
+                    }
+                    decoderModelPresent = lp_br_read_bits(&br, 1);
+                    if (decoderModelPresent) {
+                        bufferDelayLenMinus1 = lp_br_read_bits(&br, 5);
+                        lp_br_skip_bits(&br, 32 + 5 + 5);
+                    }
+                }
+                uint32_t initDisplayDelayPresent = lp_br_read_bits(&br, 1);
+                uint32_t opCntMinus1 = lp_br_read_bits(&br, 5);
+                for (uint32_t i = 0; i <= opCntMinus1 && !br.overflowed; i++) {
+                    lp_br_skip_bits(&br, 12); // operating_point_idc
+                    uint32_t lvl = lp_br_read_bits(&br, 5);
+                    uint32_t tier = (lvl > 7) ? lp_br_read_bits(&br, 1) : 0;
+                    if (i == 0) {
+                        seqLevelIdx0 = lvl;
+                        seqTier0 = tier;
+                    }
+                    if (decoderModelPresent && lp_br_read_bits(&br, 1)) {
+                        lp_br_skip_bits(&br, (bufferDelayLenMinus1 + 1) * 2 + 1);
+                    }
+                    if (initDisplayDelayPresent && lp_br_read_bits(&br, 1)) {
+                        lp_br_skip_bits(&br, 4);
+                    }
+                }
+            }
+
+            uint32_t wBits = lp_br_read_bits(&br, 4) + 1;
+            uint32_t hBits = lp_br_read_bits(&br, 4) + 1;
+            uint32_t maxW = lp_br_read_bits(&br, wBits) + 1;
+            uint32_t maxH = lp_br_read_bits(&br, hBits) + 1;
+            if (br.overflowed || maxW == 0 || maxH == 0) {
+                return nil;
+            }
+
+            if (!reducedStill && lp_br_read_bits(&br, 1)) { // frame_id_numbers_present_flag
+                lp_br_skip_bits(&br, 4 + 3);
+            }
+            lp_br_skip_bits(&br, 3); // use_128x128_superblock, enable_filter_intra, enable_intra_edge_filter
+            if (!reducedStill) {
+                lp_br_skip_bits(&br, 4); // interintra, masked, warped, dual_filter
+                uint32_t enableOrderHint = lp_br_read_bits(&br, 1);
+                if (enableOrderHint) {
+                    lp_br_skip_bits(&br, 2); // jnt_comp, ref_frame_mvs
+                }
+                uint32_t chooseScreen = lp_br_read_bits(&br, 1);
+                uint32_t forceScreen = chooseScreen ? 2U : lp_br_read_bits(&br, 1);
+                if (forceScreen > 0) {
+                    uint32_t chooseIntMv = lp_br_read_bits(&br, 1);
+                    if (!chooseIntMv) {
+                        lp_br_skip_bits(&br, 1);
+                    }
+                }
+                if (enableOrderHint) {
+                    lp_br_skip_bits(&br, 3); // order_hint_bits_minus_1
+                }
+            }
+            lp_br_skip_bits(&br, 3); // superres, cdef, restoration
+
+            // color_config()
+            uint32_t highBitdepth = lp_br_read_bits(&br, 1);
+            uint32_t twelveBit = (seqProfile == 2 && highBitdepth) ? lp_br_read_bits(&br, 1) : 0;
+            uint32_t monochrome = (seqProfile == 1) ? 0 : lp_br_read_bits(&br, 1);
+            uint32_t colorDescPresent = lp_br_read_bits(&br, 1);
+            uint32_t cp = 2, tc = 2, mc = 2;
+            if (colorDescPresent) {
+                cp = lp_br_read_bits(&br, 8);
+                tc = lp_br_read_bits(&br, 8);
+                mc = lp_br_read_bits(&br, 8);
+            }
+            uint32_t subsamplingX = 1;
+            uint32_t subsamplingY = 1;
+            uint32_t chromaSamplePos = 0;
+            if (monochrome) {
+                lp_br_skip_bits(&br, 1); // color_range
+            } else if (cp == 1 && tc == 13 && mc == 0) {
+                subsamplingX = 0;
+                subsamplingY = 0;
+            } else {
+                lp_br_skip_bits(&br, 1); // color_range
+                if (seqProfile == 0) {
+                    subsamplingX = 1;
+                    subsamplingY = 1;
+                } else if (seqProfile == 1) {
+                    subsamplingX = 0;
+                    subsamplingY = 0;
+                } else if (twelveBit) {
+                    subsamplingX = lp_br_read_bits(&br, 1);
+                    subsamplingY = subsamplingX ? lp_br_read_bits(&br, 1) : 0;
+                } else {
+                    subsamplingX = 1;
+                    subsamplingY = 0;
+                }
+                if (subsamplingX && subsamplingY) {
+                    chromaSamplePos = lp_br_read_bits(&br, 2);
+                }
+            }
+
+            if (br.overflowed) {
+                return nil;
+            }
+
+            uint8_t av1cHeader[4];
+            av1cHeader[0] = 0x81; // marker = 1, version = 1
+            av1cHeader[1] = (uint8_t)(((seqProfile & 0x07) << 5) | (seqLevelIdx0 & 0x1F));
+            av1cHeader[2] = (uint8_t)(
+                ((seqTier0 & 0x01) << 7) |
+                ((highBitdepth & 0x01) << 6) |
+                ((twelveBit & 0x01) << 5) |
+                ((monochrome & 0x01) << 4) |
+                ((subsamplingX & 0x01) << 3) |
+                ((subsamplingY & 0x01) << 2) |
+                (chromaSamplePos & 0x03)
+            );
+            av1cHeader[3] = 0x00;
+
+            NSMutableData *av1c = [NSMutableData dataWithCapacity:(4 + obuTotalLen)];
+            [av1c appendBytes:av1cHeader length:4];
+            [av1c appendBytes:(data + obuStart) length:obuTotalLen];
+
+            outInfo->width = maxW;
+            outInfo->height = maxH;
+            outInfo->is10Bit = (highBitdepth != 0 && twelveBit == 0);
+            return av1c;
+        }
+
+        offset = payloadStart + payloadLen;
+        if (!hasSize) {
+            break;
+        }
+    }
+    return nil;
+}
+
+static OSStatus lp_create_av1_format_description(
+    NSData *av1cData,
+    uint32_t width,
+    uint32_t height,
+    CMVideoFormatDescriptionRef *outFormatDesc
+) {
+    if (av1cData == nil || av1cData.length < 4 || width == 0 || height == 0 || outFormatDesc == NULL) {
+        return paramErr;
+    }
+    NSDictionary *extensions = @{
+        (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: @{
+            @"av1C": av1cData,
+        },
+    };
+    return CMVideoFormatDescriptionCreate(
+        kCFAllocatorDefault,
+        kCMVideoCodecType_AV1,
+        (int32_t)width,
+        (int32_t)height,
+        (__bridge CFDictionaryRef)extensions,
+        outFormatDesc
+    );
+}
+
+static bool lp_format_description_is_10bit(uint32_t codec, CMVideoFormatDescriptionRef formatDesc) {
+    if (formatDesc == NULL) {
+        return false;
+    }
+    CFTypeRef bpcRef = CMFormatDescriptionGetExtension(
+        formatDesc,
+        kCMFormatDescriptionExtension_BitsPerComponent
+    );
+    if (bpcRef != NULL && CFGetTypeID(bpcRef) == CFNumberGetTypeID()) {
+        int bpc = 0;
+        if (CFNumberGetValue((CFNumberRef)bpcRef, kCFNumberIntType, &bpc) && bpc >= 10) {
+            return true;
+        }
+    }
+
+    CFTypeRef atomsRef = CMFormatDescriptionGetExtension(
+        formatDesc,
+        kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+    );
+    if (atomsRef != NULL && CFGetTypeID(atomsRef) == CFDictionaryGetTypeID()) {
+        NSDictionary *atoms = (__bridge NSDictionary *)atomsRef;
+        if (codec == LP_CODEC_HEVC) {
+            NSData *hvcc = atoms[@"hvcC"];
+            if ([hvcc isKindOfClass:[NSData class]] && hvcc.length >= 19) {
+                const uint8_t *b = (const uint8_t *)hvcc.bytes;
+                uint8_t profileIdc = b[1] & 0x1F;
+                uint8_t bitDepthLumaMinus8 = b[17] & 0x07;
+                if (profileIdc == 2 || bitDepthLumaMinus8 >= 2) {
+                    return true;
+                }
+            }
+        } else if (codec == LP_CODEC_AV1) {
+            NSData *av1c = atoms[@"av1C"];
+            if ([av1c isKindOfClass:[NSData class]] && av1c.length >= 3) {
+                const uint8_t *b = (const uint8_t *)av1c.bytes;
+                bool highBitdepth = (b[2] & 0x40) != 0;
+                bool twelveBit = (b[2] & 0x20) != 0;
+                if (highBitdepth && !twelveBit) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ============================================================================
 // AudioToolbox Opus Helper (RFC 6716 TOC + AudioConverter)
 // ============================================================================
 
@@ -685,9 +1050,10 @@ static OSStatus lp_opus_input_data_proc(
 
 @interface LPPlayerEngine : NSObject <NSWindowDelegate> {
 @public
-    // Locks (never nested across domains):
+    // Locks (strict ordering: _audioLifecycleLock -> _audioLock; never nested across video/render/audio):
     os_unfair_lock _videoLock;
     os_unfair_lock _renderLock;
+    os_unfair_lock _audioLifecycleLock;
     os_unfair_lock _audioLock;
 
     // Lifecycle & atomic flags:
@@ -695,6 +1061,9 @@ static OSStatus lp_opus_input_data_proc(
     atomic_bool _viewOnly;
     atomic_bool _audioEnabled;
     atomic_bool _windowClosedNotified;
+    atomic_uint_fast64_t _renderedFrameCount;
+    atomic_bool _audioDeviceListenerRegistered;
+    atomic_bool _audioQueueNeedsRebuild;
 
     // Rust callbacks (user_data freed exclusively in -dealloc via _onDestroy):
     void *_userData;
@@ -721,6 +1090,7 @@ static OSStatus lp_opus_input_data_proc(
     NSArray<NSData *> *_cachedVPS;
     NSArray<NSData *> *_cachedSPS;
     NSArray<NSData *> *_cachedPPS;
+    NSData *_cachedAv1Config;
 
     // AudioToolbox Opus -> LinearPCM + AudioQueue:
     AudioConverterRef _audioConverter;
@@ -742,12 +1112,17 @@ static OSStatus lp_opus_input_data_proc(
     LPHudOverlayView *_hudView;
     BOOL _pointerCaptured;
     NSUInteger _lastModifierFlags;
+    uint64_t _pressedKeysBitmap[4];
     NSTimer *_escHoldTimer;
 }
 
 - (void)emitInputEvent:(const LPRawInputEvent *)event;
+- (void)emitSyntheticKeyUpEvent:(const LPRawInputEvent *)event;
+- (void)recordPressedKeyCode:(uint16_t)keyCode pressed:(BOOL)pressed;
+- (void)releaseAllPressedKeysOnMainThread;
 - (void)emitControlEvent:(LPControlEventKind)kind boolValue:(BOOL)value;
 - (void)renderPixelBuffer:(CVPixelBufferRef)pixelBuffer;
+- (uint64_t)renderedFrameCount;
 - (void)updateDrawableSize:(CGSize)drawableSize forMetalLayer:(CAMetalLayer *)layer;
 - (void)setPointerCaptured:(BOOL)captured;
 - (void)togglePointerCapture;
@@ -756,6 +1131,8 @@ static OSStatus lp_opus_input_data_proc(
 - (void)handleHudCycleQuality;
 - (void)handleHudToggleVirtualDisplay:(BOOL)enabled;
 - (void)handleHudToggleAudio:(BOOL)enabled;
+- (void)handleHudToggleViewOnly:(BOOL)viewOnly;
+- (void)handleHudSendCtrlAltDel;
 - (void)handleHudDisconnect;
 @end
 
@@ -803,6 +1180,26 @@ static void lp_audio_queue_output_callback(
     os_unfair_lock_unlock(&engine->_audioLock);
 }
 
+static const AudioObjectPropertyAddress kLPDefaultOutputDeviceAddr = {
+    kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+};
+
+static OSStatus lp_coreaudio_default_output_changed(
+    AudioObjectID inObjectID,
+    UInt32 inNumberAddresses,
+    const AudioObjectPropertyAddress *inAddresses,
+    void *inClientData
+) {
+    LPPlayerEngine *engine = (__bridge LPPlayerEngine *)inClientData;
+    if (engine == nil || atomic_load_explicit(&engine->_closed, memory_order_acquire)) {
+        return noErr;
+    }
+    atomic_store_explicit(&engine->_audioQueueNeedsRebuild, true, memory_order_release);
+    return noErr;
+}
+
 // ============================================================================
 // LPHudOverlayView Implementation
 // ============================================================================
@@ -814,6 +1211,8 @@ static void lp_audio_queue_output_callback(
     NSTextField *_collapsedTelemetryLabel;
     LPHudButton *_qualityButton;
     LPHudButton *_virtualDisplayButton;
+    LPHudButton *_viewOnlyButton;
+    LPHudButton *_cadButton;
     LPHudButton *_audioButton;
     LPHudButton *_fullscreenButton;
     LPHudButton *_disconnectButton;
@@ -925,6 +1324,18 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         _virtualDisplayButton.lpHighlighted = virtualDisplay;
         _virtualDisplayButton.toolTip = @"切换动态虚拟显示器";
 
+        _viewOnlyButton = [[LPHudButton alloc] initWithTitle:(viewOnly ? @"仅看" : @"控制")
+                                                      target:self
+                                                      action:@selector(onViewOnlyClicked:)];
+        _viewOnlyButton.lpHighlighted = viewOnly;
+        _viewOnlyButton.toolTip = @"切换仅观看 / 完整控制模式";
+
+        _cadButton = [[LPHudButton alloc] initWithTitle:@"CAD"
+                                                 target:self
+                                                 action:@selector(onSendCadClicked:)];
+        _cadButton.toolTip = @"向远程主机发送 Ctrl+Alt+Del";
+        _cadButton.enabled = !viewOnly;
+
         _audioButton = [[LPHudButton alloc] initWithTitle:@"声音"
                                                    target:self
                                                    action:@selector(onAudioClicked:)];
@@ -954,10 +1365,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [_disconnectButton refreshBackground];
         _disconnectButton.toolTip = @"断开远程连接";
 
-        for (LPHudButton *btn in @[_qualityButton, _virtualDisplayButton, _audioButton, _fullscreenButton]) {
+        for (LPHudButton *btn in @[_qualityButton, _virtualDisplayButton, _viewOnlyButton, _cadButton, _audioButton, _fullscreenButton]) {
             [NSLayoutConstraint activateConstraints:@[
                 [btn.heightAnchor constraintEqualToConstant:24.0],
-                [btn.widthAnchor constraintGreaterThanOrEqualToConstant:44.0],
+                [btn.widthAnchor constraintGreaterThanOrEqualToConstant:40.0],
             ]];
         }
         [NSLayoutConstraint activateConstraints:@[
@@ -970,6 +1381,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [row addArrangedSubview:divider];
         [row addArrangedSubview:_qualityButton];
         [row addArrangedSubview:_virtualDisplayButton];
+        [row addArrangedSubview:_viewOnlyButton];
+        [row addArrangedSubview:_cadButton];
         [row addArrangedSubview:_audioButton];
         [row addArrangedSubview:_fullscreenButton];
         [row addArrangedSubview:_disconnectButton];
@@ -1085,6 +1498,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (void)setViewOnlyUI:(BOOL)viewOnly {
     _viewOnly = viewOnly;
+    _viewOnlyButton.lpHighlighted = viewOnly;
+    [_viewOnlyButton updateStyledTitle:(viewOnly ? @"仅看" : @"控制") fontWeight:NSFontWeightMedium];
+    _cadButton.enabled = !viewOnly;
     [self refreshTelemetryLabels];
 }
 
@@ -1130,6 +1546,18 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _virtualDisplayEnabled = !_virtualDisplayEnabled;
     _virtualDisplayButton.lpHighlighted = _virtualDisplayEnabled;
     [_engine handleHudToggleVirtualDisplay:_virtualDisplayEnabled];
+}
+
+- (void)onViewOnlyClicked:(id)sender {
+    BOOL next = !_viewOnly;
+    [self setViewOnlyUI:next];
+    [_engine handleHudToggleViewOnly:next];
+}
+
+- (void)onSendCadClicked:(id)sender {
+    if (!_viewOnly) {
+        [_engine handleHudSendCtrlAltDel];
+    }
 }
 
 - (void)onAudioClicked:(id)sender {
@@ -1181,6 +1609,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.displaySyncEnabled = NO;
+    layer.allowsNextDrawableTimeout = NO;
     layer.maximumDrawableCount = 2;
     layer.opaque = YES;
     CGColorRef darkBg = CGColorCreateSRGB(0x1C / 255.0, 0x1C / 255.0, 0x1E / 255.0, 1.0);
@@ -1209,6 +1638,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.displaySyncEnabled = NO;
+    layer.allowsNextDrawableTimeout = NO;
     layer.maximumDrawableCount = 2;
     layer.opaque = YES;
     [self syncDrawableSize];
@@ -1473,6 +1903,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
+    [engine recordPressedKeyCode:event.keyCode pressed:YES];
+
     LPRawInputEvent raw;
     memset(&raw, 0, sizeof(raw));
     raw.kind = LP_INPUT_KEY;
@@ -1496,6 +1928,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
         return;
     }
+
+    [engine recordPressedKeyCode:event.keyCode pressed:NO];
 
     LPRawInputEvent raw;
     memset(&raw, 0, sizeof(raw));
@@ -1570,6 +2004,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
+    [engine recordPressedKeyCode:event.keyCode pressed:pressed];
+
     LPRawInputEvent raw;
     memset(&raw, 0, sizeof(raw));
     raw.kind = LP_INPUT_KEY;
@@ -1593,6 +2029,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (self) {
         _videoLock = OS_UNFAIR_LOCK_INIT;
         _renderLock = OS_UNFAIR_LOCK_INIT;
+        _audioLifecycleLock = OS_UNFAIR_LOCK_INIT;
         _audioLock = OS_UNFAIR_LOCK_INIT;
 
         atomic_init(&_closed, false);
@@ -1600,6 +2037,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         atomic_init(&_audioEnabled, true);
         atomic_init(&_windowClosedNotified, false);
         atomic_init(&_windowScheduled, false);
+        atomic_init(&_renderedFrameCount, 0);
+        atomic_init(&_audioDeviceListenerRegistered, false);
+        atomic_init(&_audioQueueNeedsRebuild, false);
+        memset(_pressedKeysBitmap, 0, sizeof(_pressedKeysBitmap));
 
         _userData = config->user_data;
         _onInput = config->on_input;
@@ -1656,13 +2097,24 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         }
 
         // 2. Initialize AudioToolbox Opus converter (AudioQueue lazily allocated on first audio packet
-        //    so non-audio sessions keep minimal OS resource footprint).
+        //    so non-audio sessions keep minimal OS resource footprint) and subscribe to CoreAudio
+        //    default output device hot-swap notifications (headphones / AirPods / speakers).
         AudioStreamBasicDescription opusDesc = lp_opus_input_asbd();
         AudioStreamBasicDescription pcmDesc = lp_pcm_output_asbd();
         OSStatus audioStatus = AudioConverterNew(&opusDesc, &pcmDesc, &_audioConverter);
         if (audioStatus != noErr) {
             // Non-fatal warning: video still functions even if audio subsystem is unavailable.
             _audioConverter = NULL;
+        }
+
+        OSStatus listenerStatus = AudioObjectAddPropertyListener(
+            kAudioObjectSystemObject,
+            &kLPDefaultOutputDeviceAddr,
+            lp_coreaudio_default_output_changed,
+            (__bridge void *)self
+        );
+        if (listenerStatus == noErr) {
+            atomic_store_explicit(&_audioDeviceListenerRegistered, true, memory_order_release);
         }
 
         // 3. Schedule AppKit NSWindow + CAMetalLayer + HUD creation safely on the main thread.
@@ -1743,6 +2195,50 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     }
 }
 
+- (void)emitSyntheticKeyUpEvent:(const LPRawInputEvent *)event {
+    if (atomic_load_explicit(&_closed, memory_order_acquire)) {
+        return;
+    }
+    if (_onInput != NULL && event != NULL) {
+        _onInput(_userData, event);
+    }
+}
+
+- (void)recordPressedKeyCode:(uint16_t)keyCode pressed:(BOOL)pressed {
+    if (keyCode >= 256) {
+        return;
+    }
+    uint64_t mask = 1ULL << (keyCode & 63U);
+    if (pressed) {
+        _pressedKeysBitmap[keyCode >> 6] |= mask;
+    } else {
+        _pressedKeysBitmap[keyCode >> 6] &= ~mask;
+    }
+}
+
+- (void)releaseAllPressedKeysOnMainThread {
+    for (uint16_t word = 0; word < 4; word++) {
+        uint64_t bits = _pressedKeysBitmap[word];
+        _pressedKeysBitmap[word] = 0;
+        while (bits != 0) {
+            unsigned int bit = (unsigned int)__builtin_ctzll((unsigned long long)bits);
+            bits &= (bits - 1ULL);
+            LPRawInputEvent raw;
+            memset(&raw, 0, sizeof(raw));
+            raw.kind = LP_INPUT_KEY;
+            raw.mac_keycode = (uint16_t)(word * 64U + bit);
+            raw.mac_modifiers = 0;
+            raw.pressed = false;
+            [self emitSyntheticKeyUpEvent:&raw];
+        }
+    }
+    _lastModifierFlags = 0;
+}
+
+- (uint64_t)renderedFrameCount {
+    return (uint64_t)atomic_load_explicit(&_renderedFrameCount, memory_order_acquire);
+}
+
 - (void)emitControlEvent:(LPControlEventKind)kind boolValue:(BOOL)value {
     if (kind == LP_CONTROL_WINDOW_CLOSED) {
         bool already = atomic_exchange_explicit(&_windowClosedNotified, true, memory_order_acq_rel);
@@ -1812,7 +2308,19 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [self emitControlEvent:LP_CONTROL_TOGGLE_AUDIO boolValue:enabled];
 }
 
+- (void)handleHudToggleViewOnly:(BOOL)viewOnly {
+    [self setViewOnly:viewOnly ? true : false];
+    [self emitControlEvent:LP_CONTROL_TOGGLE_VIEW_ONLY boolValue:viewOnly];
+}
+
+- (void)handleHudSendCtrlAltDel {
+    if (!atomic_load_explicit(&_viewOnly, memory_order_acquire)) {
+        [self emitControlEvent:LP_CONTROL_SEND_CTRL_ALT_DEL boolValue:NO];
+    }
+}
+
 - (void)handleHudDisconnect {
+    [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
     [self emitControlEvent:LP_CONTROL_DISCONNECT boolValue:NO];
 }
@@ -1822,6 +2330,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 // ============================================================================
 
 - (void)windowDidResignKey:(NSNotification *)notification {
+    [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
     [_escHoldTimer invalidate];
     _escHoldTimer = nil;
@@ -1838,6 +2347,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
+    [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
     [_escHoldTimer invalidate];
     _escHoldTimer = nil;
@@ -1845,7 +2355,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 }
 
 // ============================================================================
-// Metal Zero-Copy NV12 Rendering
+// Metal Zero-Copy NV12 (8-bit) & P010 (10-bit) Rendering
 // ============================================================================
 
 - (void)updateDrawableSize:(CGSize)drawableSize forMetalLayer:(CAMetalLayer *)layer {
@@ -1883,19 +2393,28 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
-    // Detect YCbCr matrix (BT.709 vs BT.601) and range (limited vs full).
+    // Detect YCbCr matrix (BT.709 / BT.601 / BT.2020), bit depth (8-bit NV12 vs 10-bit P010),
+    // and dynamic range (video/limited vs full).
     int32_t colorMatrix = 0; // BT.709 default
     CFTypeRef matrixRef = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, NULL);
     if (matrixRef != NULL) {
         if (CFEqual(matrixRef, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
             colorMatrix = 1;
+        } else if (CFEqual(matrixRef, kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
+            colorMatrix = 2;
         }
         CFRelease(matrixRef);
     }
 
     OSType pixFmt = CVPixelBufferGetPixelFormatType(pixelBuffer);
-    int32_t fullRange = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : 0;
+    bool is10Bit = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                    pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+    int32_t fullRange = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                         pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 1 : 0;
 
+    // Hold _renderLock ONLY for snapshotting geometry & caching latest pixel buffer.
+    // NEVER hold _renderLock across [layer nextDrawable] or Metal command submission to
+    // prevent main-thread lock inversion / UI stalls during window resize or mouse move.
     os_unfair_lock_lock(&_renderLock);
 
     _videoWidth = (uint32_t)yWidth;
@@ -1913,15 +2432,19 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     CGFloat drawW = _drawableWidth;
     CGFloat drawH = _drawableHeight;
 
-    if (layer == nil || texCache == NULL || drawW < 1.0 || drawH < 1.0) {
-        os_unfair_lock_unlock(&_renderLock);
+    os_unfair_lock_unlock(&_renderLock);
+
+    if (layer == nil || texCache == NULL || drawW < 1.0 || drawH < 1.0 ||
+        atomic_load_explicit(&_closed, memory_order_acquire)) {
         return;
     }
 
+    MTLPixelFormat yFormat = is10Bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+    MTLPixelFormat uvFormat = is10Bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (drawable == nil) {
-            os_unfair_lock_unlock(&_renderLock);
+        if (drawable == nil || atomic_load_explicit(&_closed, memory_order_acquire)) {
             return;
         }
 
@@ -1932,7 +2455,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             texCache,
             pixelBuffer,
             NULL,
-            MTLPixelFormatR8Unorm,
+            yFormat,
             yWidth,
             yHeight,
             0,
@@ -1943,7 +2466,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             texCache,
             pixelBuffer,
             NULL,
-            MTLPixelFormatRG8Unorm,
+            uvFormat,
             uvWidth,
             uvHeight,
             1,
@@ -1953,7 +2476,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         if (rY != kCVReturnSuccess || rUV != kCVReturnSuccess || cvTexY == NULL || cvTexUV == NULL) {
             if (cvTexY != NULL) CFRelease(cvTexY);
             if (cvTexUV != NULL) CFRelease(cvTexUV);
-            os_unfair_lock_unlock(&_renderLock);
             return;
         }
 
@@ -1962,13 +2484,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         if (texY == nil || texUV == nil) {
             CFRelease(cvTexY);
             CFRelease(cvTexUV);
-            os_unfair_lock_unlock(&_renderLock);
             return;
         }
 
         double viewAspect = drawW / drawH;
         double videoAspect = (double)yWidth / (double)yHeight;
         LPMetalUniforms uniforms;
+        memset(&uniforms, 0, sizeof(uniforms));
         if (viewAspect > videoAspect) {
             uniforms.scaleX = (float)(videoAspect / viewAspect);
             uniforms.scaleY = 1.0f;
@@ -1978,6 +2500,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         }
         uniforms.colorMatrix = colorMatrix;
         uniforms.fullRange = fullRange;
+        uniforms.is10Bit = is10Bit ? 1 : 0;
 
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
@@ -2008,14 +2531,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
         [cmdBuf presentDrawable:drawable];
         [cmdBuf commit];
+        atomic_fetch_add_explicit(&_renderedFrameCount, 1, memory_order_relaxed);
         CVMetalTextureCacheFlush(texCache, 0);
     }
-
-    os_unfair_lock_unlock(&_renderLock);
 }
 
 // ============================================================================
-// VideoToolbox Hardware Decoder (H.264 + HEVC Annex-B -> NV12 IOSurface)
+// VideoToolbox Hardware Decoder (H.264 / HEVC 8+10-bit / AV1 -> NV12 / P010 IOSurface)
 // ============================================================================
 
 - (OSStatus)recreateVideoToolboxSessionLocked:(CMVideoFormatDescriptionRef)formatDesc {
@@ -2031,11 +2553,16 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     }
     _formatDesc = (CMVideoFormatDescriptionRef)CFRetain(formatDesc);
 
+    bool is10Bit = lp_format_description_is_10bit(_cachedCodec, formatDesc);
+    OSType preferredPixFmt = is10Bit
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
     NSDictionary *decoderSpec = @{
         (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES,
     };
     NSDictionary *destAttrs = @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(preferredPixFmt),
         (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
@@ -2053,6 +2580,22 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         &cbRecord,
         &newSession
     );
+    if ((status != noErr || newSession == NULL) && is10Bit) {
+        // Fallback to 8-bit NV12 if hardware pipeline rejects P010 for this stream.
+        NSDictionary *fallbackAttrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        };
+        status = VTDecompressionSessionCreate(
+            kCFAllocatorDefault,
+            formatDesc,
+            (__bridge CFDictionaryRef)decoderSpec,
+            (__bridge CFDictionaryRef)fallbackAttrs,
+            &cbRecord,
+            &newSession
+        );
+    }
     if (status != noErr || newSession == NULL) {
         return status != noErr ? status : -1;
     }
@@ -2071,6 +2614,142 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     return noErr;
 }
 
+- (int32_t)submitAv1TemporalUnitIsIdr:(bool)isIdr
+                                 data:(const uint8_t *)data
+                               length:(size_t)len
+                                ptsUs:(uint64_t)ptsUs {
+    if (data == NULL || len < 2) {
+        return LP_SUBMIT_INVALID_DATA;
+    }
+
+    @autoreleasepool {
+        LPAv1SequenceInfo seqInfo;
+        memset(&seqInfo, 0, sizeof(seqInfo));
+        NSData *av1cData = lp_parse_av1_sequence_header(data, len, &seqInfo);
+
+        os_unfair_lock_lock(&_videoLock);
+
+        bool codecChanged = (_cachedCodec != LP_CODEC_AV1);
+        if (codecChanged) {
+            _cachedCodec = LP_CODEC_AV1;
+            _cachedVPS = nil;
+            _cachedSPS = nil;
+            _cachedPPS = nil;
+            _cachedAv1Config = nil;
+        }
+
+        bool configChanged = codecChanged;
+        if (av1cData != nil &&
+            (_cachedAv1Config == nil || ![_cachedAv1Config isEqualToData:av1cData])) {
+            _cachedAv1Config = [av1cData copy];
+            configChanged = true;
+        }
+
+        if (av1cData != nil && (_vtSession == NULL || configChanged)) {
+            CMVideoFormatDescriptionRef newFormatDesc = NULL;
+            OSStatus fmtStatus = lp_create_av1_format_description(
+                _cachedAv1Config,
+                seqInfo.width,
+                seqInfo.height,
+                &newFormatDesc
+            );
+            if (fmtStatus != noErr || newFormatDesc == NULL) {
+                os_unfair_lock_unlock(&_videoLock);
+                return LP_SUBMIT_DECODER_ERROR;
+            }
+            OSStatus vtStatus = [self recreateVideoToolboxSessionLocked:newFormatDesc];
+            CFRelease(newFormatDesc);
+            if (vtStatus != noErr) {
+                os_unfair_lock_unlock(&_videoLock);
+                return LP_SUBMIT_DECODER_ERROR;
+            }
+        }
+
+        if (_vtSession == NULL || _formatDesc == NULL) {
+            os_unfair_lock_unlock(&_videoLock);
+            return LP_SUBMIT_NEED_IDR;
+        }
+
+        CMBlockBufferRef blockBuffer = NULL;
+        OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault,
+            NULL,
+            len,
+            kCFAllocatorDefault,
+            NULL,
+            0,
+            len,
+            kCMBlockBufferAssureMemoryNowFlag,
+            &blockBuffer
+        );
+        if (status != kCMBlockBufferNoErr || blockBuffer == NULL) {
+            os_unfair_lock_unlock(&_videoLock);
+            return LP_SUBMIT_DECODER_ERROR;
+        }
+
+        status = CMBlockBufferReplaceDataBytes(data, blockBuffer, 0, len);
+        if (status != kCMBlockBufferNoErr) {
+            CFRelease(blockBuffer);
+            os_unfair_lock_unlock(&_videoLock);
+            return LP_SUBMIT_DECODER_ERROR;
+        }
+
+        CMSampleTimingInfo timing;
+        timing.duration = kCMTimeInvalid;
+        timing.decodeTimeStamp = kCMTimeInvalid;
+        timing.presentationTimeStamp = CMTimeMake((int64_t)ptsUs, 1000000);
+        size_t sampleSize = len;
+
+        CMSampleBufferRef sampleBuffer = NULL;
+        status = CMSampleBufferCreateReady(
+            kCFAllocatorDefault,
+            blockBuffer,
+            _formatDesc,
+            1,
+            1,
+            &timing,
+            1,
+            &sampleSize,
+            &sampleBuffer
+        );
+        CFRelease(blockBuffer);
+        if (status != noErr || sampleBuffer == NULL) {
+            os_unfair_lock_unlock(&_videoLock);
+            return LP_SUBMIT_DECODER_ERROR;
+        }
+
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
+        if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
+            CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+            CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+            CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, isIdr ? kCFBooleanFalse : kCFBooleanTrue);
+        }
+
+        VTDecodeFrameFlags decodeFlags =
+            kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_1xRealTimePlayback;
+        VTDecodeInfoFlags infoFlags = 0;
+        status = VTDecompressionSessionDecodeFrame(
+            _vtSession,
+            sampleBuffer,
+            decodeFlags,
+            NULL,
+            &infoFlags
+        );
+        CFRelease(sampleBuffer);
+
+        if (status == kVTInvalidSessionErr) {
+            VTDecompressionSessionInvalidate(_vtSession);
+            CFRelease(_vtSession);
+            _vtSession = NULL;
+            os_unfair_lock_unlock(&_videoLock);
+            return LP_SUBMIT_NEED_IDR;
+        }
+
+        os_unfair_lock_unlock(&_videoLock);
+        return status == noErr ? LP_SUBMIT_OK : LP_SUBMIT_DECODER_ERROR;
+    }
+}
+
 - (int32_t)submitVideoAnnexBWithCodec:(uint32_t)codec
                                 isIdr:(bool)isIdr
                                  data:(const uint8_t *)data
@@ -2078,6 +2757,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                                 ptsUs:(uint64_t)ptsUs {
     if (atomic_load_explicit(&_closed, memory_order_acquire)) {
         return LP_SUBMIT_CLOSED;
+    }
+    if (codec == LP_CODEC_AV1) {
+        return [self submitAv1TemporalUnitIsIdr:isIdr data:data length:len ptsUs:ptsUs];
     }
     if (data == NULL || len < 4) {
         return LP_SUBMIT_INVALID_DATA;
@@ -2099,6 +2781,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             _cachedVPS = nil;
             _cachedSPS = nil;
             _cachedPPS = nil;
+            _cachedAv1Config = nil;
         }
 
         bool paramsChanged = codecChanged;
@@ -2255,13 +2938,37 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 // ============================================================================
 // AudioToolbox Opus Decoder & Low-Latency AudioQueue Playback
+// (Strict lock ordering: _audioLifecycleLock -> _audioLock; AudioQueueReset &
+//  AudioQueueDispose NEVER run while holding _audioLock.)
 // ============================================================================
 
-- (BOOL)ensureAudioQueueLocked {
+- (void)teardownAudioQueueUnderLifecycleLock {
+    AudioQueueRef oldQueue = NULL;
+    os_unfair_lock_lock(&_audioLock);
+    oldQueue = _audioQueue;
+    _audioQueue = NULL;
+    _audioQueueStarted = false;
+    _freeAudioBufferCount = 0;
+    _inFlightAudioBuffers = 0;
+    memset(_allAudioBuffers, 0, sizeof(_allAudioBuffers));
+    memset(_freeAudioBuffers, 0, sizeof(_freeAudioBuffers));
+    os_unfair_lock_unlock(&_audioLock);
+
+    if (oldQueue != NULL) {
+        AudioQueueStop(oldQueue, true);
+        AudioQueueDispose(oldQueue, true);
+    }
+    if (_audioConverter != NULL) {
+        AudioConverterReset(_audioConverter);
+    }
+}
+
+- (BOOL)ensureAudioQueueUnderLifecycleLock {
     if (_audioQueue != NULL) {
         return YES;
     }
     AudioStreamBasicDescription pcmDesc = lp_pcm_output_asbd();
+    AudioQueueRef newQueue = NULL;
     OSStatus status = AudioQueueNewOutput(
         &pcmDesc,
         lp_audio_queue_output_callback,
@@ -2269,30 +2976,37 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         NULL,
         NULL,
         0,
-        &_audioQueue
+        &newQueue
     );
-    if (status != noErr || _audioQueue == NULL) {
-        _audioQueue = NULL;
+    if (status != noErr || newQueue == NULL) {
         return NO;
     }
 
-    _freeAudioBufferCount = 0;
-    _inFlightAudioBuffers = 0;
+    AudioQueueBufferRef allocated[LP_AUDIO_QUEUE_BUFFER_COUNT];
+    memset(allocated, 0, sizeof(allocated));
     for (int i = 0; i < LP_AUDIO_QUEUE_BUFFER_COUNT; i++) {
         AudioQueueBufferRef buf = NULL;
-        status = AudioQueueAllocateBuffer(_audioQueue, LP_AUDIO_BUFFER_BYTES, &buf);
+        status = AudioQueueAllocateBuffer(newQueue, LP_AUDIO_BUFFER_BYTES, &buf);
         if (status != noErr || buf == NULL) {
-            AudioQueueDispose(_audioQueue, true);
-            _audioQueue = NULL;
-            _freeAudioBufferCount = 0;
+            AudioQueueDispose(newQueue, true);
             return NO;
         }
-        _allAudioBuffers[i] = buf;
-        _freeAudioBuffers[_freeAudioBufferCount++] = buf;
+        allocated[i] = buf;
     }
 
+    os_unfair_lock_lock(&_audioLock);
+    _audioQueue = newQueue;
+    _freeAudioBufferCount = 0;
+    _inFlightAudioBuffers = 0;
+    _audioQueueStarted = false;
+    for (int i = 0; i < LP_AUDIO_QUEUE_BUFFER_COUNT; i++) {
+        _allAudioBuffers[i] = allocated[i];
+        _freeAudioBuffers[_freeAudioBufferCount++] = allocated[i];
+    }
+    os_unfair_lock_unlock(&_audioLock);
+
     float vol = atomic_load_explicit(&_audioEnabled, memory_order_acquire) ? 1.0f : 0.0f;
-    AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, vol);
+    AudioQueueSetParameter(newQueue, kAudioQueueParam_Volume, vol);
     return YES;
 }
 
@@ -2312,28 +3026,44 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return LP_SUBMIT_INVALID_DATA;
     }
 
-    os_unfair_lock_lock(&_audioLock);
+    os_unfair_lock_lock(&_audioLifecycleLock);
+    if (atomic_load_explicit(&_closed, memory_order_acquire)) {
+        os_unfair_lock_unlock(&_audioLifecycleLock);
+        return LP_SUBMIT_CLOSED;
+    }
+
+    // CoreAudio default output device changed (e.g. headphones plugged/unplugged):
+    // rebuild AudioQueue cleanly onto the new hardware output route.
+    if (atomic_exchange_explicit(&_audioQueueNeedsRebuild, false, memory_order_acq_rel)) {
+        [self teardownAudioQueueUnderLifecycleLock];
+    }
+
     if (_audioConverter == NULL) {
         AudioStreamBasicDescription opusDesc = lp_opus_input_asbd();
         AudioStreamBasicDescription pcmDesc = lp_pcm_output_asbd();
         if (AudioConverterNew(&opusDesc, &pcmDesc, &_audioConverter) != noErr) {
-            os_unfair_lock_unlock(&_audioLock);
+            os_unfair_lock_unlock(&_audioLifecycleLock);
             return LP_SUBMIT_DECODER_ERROR;
         }
     }
 
-    if (![self ensureAudioQueueLocked]) {
-        os_unfair_lock_unlock(&_audioLock);
+    if (![self ensureAudioQueueUnderLifecycleLock]) {
+        os_unfair_lock_unlock(&_audioLifecycleLock);
         return LP_SUBMIT_DECODER_ERROR;
     }
 
     // Drop packet if queue latency already reaches ~20ms ceiling so audio never drifts behind video.
-    if (_inFlightAudioBuffers >= LP_AUDIO_QUEUE_MAX_INFLIGHT || _freeAudioBufferCount == 0) {
-        os_unfair_lock_unlock(&_audioLock);
+    AudioQueueBufferRef aqBuf = NULL;
+    os_unfair_lock_lock(&_audioLock);
+    if (_inFlightAudioBuffers < LP_AUDIO_QUEUE_MAX_INFLIGHT && _freeAudioBufferCount > 0) {
+        aqBuf = _freeAudioBuffers[--_freeAudioBufferCount];
+    }
+    os_unfair_lock_unlock(&_audioLock);
+
+    if (aqBuf == NULL) {
+        os_unfair_lock_unlock(&_audioLifecycleLock);
         return LP_SUBMIT_OK;
     }
-
-    AudioQueueBufferRef aqBuf = _freeAudioBuffers[--_freeAudioBufferCount];
 
     AudioBufferList outList;
     outList.mNumberBuffers = 1;
@@ -2362,21 +3092,31 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         aqBuf->mAudioDataByteSize = outFrames * LP_AUDIO_PCM_BYTES_PER_FRAME;
         OSStatus enqStatus = AudioQueueEnqueueBuffer(_audioQueue, aqBuf, 0, NULL);
         if (enqStatus == noErr) {
+            os_unfair_lock_lock(&_audioLock);
             _inFlightAudioBuffers += 1;
+            os_unfair_lock_unlock(&_audioLock);
             if (!_audioQueueStarted) {
                 if (AudioQueueStart(_audioQueue, NULL) == noErr) {
                     _audioQueueStarted = true;
                 }
             }
         } else {
-            _freeAudioBuffers[_freeAudioBufferCount++] = aqBuf;
+            os_unfair_lock_lock(&_audioLock);
+            if (_freeAudioBufferCount < LP_AUDIO_QUEUE_BUFFER_COUNT) {
+                _freeAudioBuffers[_freeAudioBufferCount++] = aqBuf;
+            }
+            os_unfair_lock_unlock(&_audioLock);
         }
-        os_unfair_lock_unlock(&_audioLock);
+        os_unfair_lock_unlock(&_audioLifecycleLock);
         return enqStatus == noErr ? LP_SUBMIT_OK : LP_SUBMIT_DECODER_ERROR;
     }
 
-    _freeAudioBuffers[_freeAudioBufferCount++] = aqBuf;
+    os_unfair_lock_lock(&_audioLock);
+    if (_freeAudioBufferCount < LP_AUDIO_QUEUE_BUFFER_COUNT) {
+        _freeAudioBuffers[_freeAudioBufferCount++] = aqBuf;
+    }
     os_unfair_lock_unlock(&_audioLock);
+    os_unfair_lock_unlock(&_audioLifecycleLock);
     return LP_SUBMIT_DECODER_ERROR;
 }
 
@@ -2403,6 +3143,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     atomic_store_explicit(&_viewOnly, viewOnly, memory_order_release);
     lp_run_on_main(^{
         if (viewOnly) {
+            [self releaseAllPressedKeysOnMainThread];
             [self releasePointerCapture];
         }
         [self->_hudView setViewOnlyUI:(viewOnly ? YES : NO)];
@@ -2410,12 +3151,24 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 }
 
 - (void)setAudioEnabled:(bool)enabled {
-    atomic_store_explicit(&_audioEnabled, enabled, memory_order_release);
-    os_unfair_lock_lock(&_audioLock);
+    bool wasEnabled = atomic_exchange_explicit(&_audioEnabled, enabled, memory_order_acq_rel);
+
+    os_unfair_lock_lock(&_audioLifecycleLock);
     if (_audioQueue != NULL) {
-        AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, enabled ? 1.0f : 0.0f);
+        if (enabled && !wasEnabled) {
+            // Flush stale queued audio and reset Opus decoder before unmuting to prevent pops.
+            AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, 0.0f);
+            AudioQueueReset(_audioQueue);
+            if (_audioConverter != NULL) {
+                AudioConverterReset(_audioConverter);
+            }
+            _audioQueueStarted = false;
+            AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, 1.0f);
+        } else {
+            AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, enabled ? 1.0f : 0.0f);
+        }
     }
-    os_unfair_lock_unlock(&_audioLock);
+    os_unfair_lock_unlock(&_audioLifecycleLock);
 
     lp_run_on_main(^{
         [self->_hudView setAudioEnabledUI:(enabled ? YES : NO)];
@@ -2426,11 +3179,25 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 // Teardown
 // ============================================================================
 
+- (void)removeCoreAudioDeviceListener {
+    if (atomic_exchange_explicit(&_audioDeviceListenerRegistered, false, memory_order_acq_rel)) {
+        AudioObjectRemovePropertyListener(
+            kAudioObjectSystemObject,
+            &kLPDefaultOutputDeviceAddr,
+            lp_coreaudio_default_output_changed,
+            (__bridge void *)self
+        );
+    }
+}
+
 - (void)close {
     bool wasClosed = atomic_exchange_explicit(&_closed, true, memory_order_acq_rel);
     if (wasClosed) {
         return;
     }
+
+    // 0. Unregister CoreAudio output device hot-swap listener before teardown.
+    [self removeCoreAudioDeviceListener];
 
     // 1. Tear down VideoToolbox session outside the video lock to avoid callback deadlocks.
     VTDecompressionSessionRef sessionToFree = NULL;
@@ -2443,6 +3210,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _cachedVPS = nil;
     _cachedSPS = nil;
     _cachedPPS = nil;
+    _cachedAv1Config = nil;
     os_unfair_lock_unlock(&_videoLock);
 
     if (sessionToFree != NULL) {
@@ -2454,23 +3222,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         CFRelease(formatToFree);
     }
 
-    // 2. Tear down AudioQueue & AudioConverter synchronously outside the audio lock.
-    AudioQueueRef queueToFree = NULL;
-    AudioConverterRef convToFree = NULL;
-    os_unfair_lock_lock(&_audioLock);
-    queueToFree = _audioQueue;
-    _audioQueue = NULL;
-    _audioQueueStarted = false;
-    _freeAudioBufferCount = 0;
-    _inFlightAudioBuffers = 0;
-    convToFree = _audioConverter;
+    // 2. Tear down AudioQueue & AudioConverter synchronously under _audioLifecycleLock.
+    os_unfair_lock_lock(&_audioLifecycleLock);
+    [self teardownAudioQueueUnderLifecycleLock];
+    AudioConverterRef convToFree = _audioConverter;
     _audioConverter = NULL;
-    os_unfair_lock_unlock(&_audioLock);
+    os_unfair_lock_unlock(&_audioLifecycleLock);
 
-    if (queueToFree != NULL) {
-        AudioQueueStop(queueToFree, true);
-        AudioQueueDispose(queueToFree, true);
-    }
     if (convToFree != NULL) {
         AudioConverterDispose(convToFree);
     }
@@ -2504,6 +3262,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 - (void)dealloc {
     // Synchronously release any remaining C/CF resources without capturing `self` in async blocks.
     atomic_store_explicit(&_closed, true, memory_order_release);
+    [self removeCoreAudioDeviceListener];
 
     if (_vtSession != NULL) {
         VTDecompressionSessionWaitForAsynchronousFrames(_vtSession);
@@ -2623,6 +3382,14 @@ void lp_player_set_audio_enabled(LPPlayerHandle *handle, bool enabled) {
     }
     LPPlayerEngine *engine = (__bridge LPPlayerEngine *)handle;
     [engine setAudioEnabled:enabled];
+}
+
+uint64_t lp_player_rendered_frame_count(LPPlayerHandle *handle) {
+    if (handle == NULL) {
+        return 0;
+    }
+    LPPlayerEngine *engine = (__bridge LPPlayerEngine *)handle;
+    return [engine renderedFrameCount];
 }
 
 void lp_player_close(LPPlayerHandle *handle) {
@@ -2780,23 +3547,41 @@ int32_t lp_native_probe_videotoolbox_annex_b(
     size_t err_buf_len
 ) {
     @autoreleasepool {
-        LPParsedAnnexB parsed;
-        lp_parsed_annex_b_init(&parsed);
-        if (!lp_parse_annex_b_buffer(codec, data, len, &parsed)) {
-            lp_parsed_annex_b_free(&parsed);
-            lp_write_error(err_buf, err_buf_len, @"Failed to parse Annex-B NALUs");
-            return -1;
-        }
-
         CMVideoFormatDescriptionRef formatDesc = NULL;
-        OSStatus status = lp_create_format_description(
-            codec,
-            parsed.vps,
-            parsed.sps,
-            parsed.pps,
-            &formatDesc
-        );
-        lp_parsed_annex_b_free(&parsed);
+        OSStatus status = paramErr;
+
+        if (codec == LP_CODEC_AV1) {
+            LPAv1SequenceInfo seqInfo;
+            memset(&seqInfo, 0, sizeof(seqInfo));
+            NSData *av1cData = lp_parse_av1_sequence_header(data, len, &seqInfo);
+            if (av1cData == nil) {
+                lp_write_error(err_buf, err_buf_len, @"Failed to parse AV1 OBU_SEQUENCE_HEADER");
+                return -1;
+            }
+            status = lp_create_av1_format_description(
+                av1cData,
+                seqInfo.width,
+                seqInfo.height,
+                &formatDesc
+            );
+        } else {
+            LPParsedAnnexB parsed;
+            lp_parsed_annex_b_init(&parsed);
+            if (!lp_parse_annex_b_buffer(codec, data, len, &parsed)) {
+                lp_parsed_annex_b_free(&parsed);
+                lp_write_error(err_buf, err_buf_len, @"Failed to parse Annex-B NALUs");
+                return -1;
+            }
+
+            status = lp_create_format_description(
+                codec,
+                parsed.vps,
+                parsed.sps,
+                parsed.pps,
+                &formatDesc
+            );
+            lp_parsed_annex_b_free(&parsed);
+        }
 
         if (status != noErr || formatDesc == NULL) {
             lp_write_error(err_buf, err_buf_len, [NSString stringWithFormat:@"FormatDescription failed: %d", (int)status]);
@@ -2811,11 +3596,16 @@ int32_t lp_native_probe_videotoolbox_annex_b(
             *out_height = dims.height > 0 ? (uint32_t)dims.height : 0;
         }
 
+        bool is10Bit = lp_format_description_is_10bit(codec, formatDesc);
+        OSType preferredPixFmt = is10Bit
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
         NSDictionary *decoderSpec = @{
             (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES,
         };
         NSDictionary *destAttrs = @{
-            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(preferredPixFmt),
             (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
             (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
@@ -2833,6 +3623,21 @@ int32_t lp_native_probe_videotoolbox_annex_b(
             &cbRecord,
             &session
         );
+        if ((status != noErr || session == NULL) && is10Bit) {
+            NSDictionary *fallbackAttrs = @{
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            };
+            status = VTDecompressionSessionCreate(
+                kCFAllocatorDefault,
+                formatDesc,
+                (__bridge CFDictionaryRef)decoderSpec,
+                (__bridge CFDictionaryRef)fallbackAttrs,
+                &cbRecord,
+                &session
+            );
+        }
         CFRelease(formatDesc);
 
         if (status != noErr || session == NULL) {

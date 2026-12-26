@@ -1,0 +1,299 @@
+//! Apple Silicon (M1+, `arm64`) + macOS 25/26+ baseline gate.
+//!
+//! Machines below baseline (Intel `x86_64` Macs or macOS < 25 unless dev-overridden via
+//! `LINKPULSE_MAC_HOST_MIN_MAJOR=15`) automatically degrade to `ControllerOnlyFallback`
+//! with `HostDegradationCode::UnsupportedHardwareOrOs`: zero prompts, zero engine child process.
+
+use chrono::Utc;
+use linkpulse_proto::{
+    AudioCaptureMode, HostCapabilities, HostDegradationCode, HostRuntimeStatus, HostSupportLevel,
+    VideoCodec, VirtualDisplayCapability, DEFAULT_LINKPULSE_HTTPS_PORT,
+    DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT, DEFAULT_LINKPULSE_RTSP_PORT,
+    HOST_CONTRACT_VERSION,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter};
+
+/// Production macOS major version threshold (covers macOS 26 Tahoe and newer; Apple 2025+ numbering).
+pub const DEFAULT_MIN_MACOS_MAJOR: u32 = 25;
+
+/// Development override environment variable (e.g. `LINKPULSE_MAC_HOST_MIN_MAJOR=15` for Sequoia 15).
+pub const MIN_MAJOR_ENV_VAR: &str = "LINKPULSE_MAC_HOST_MIN_MAJOR";
+
+/// Snapshot of hardware architecture and macOS version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareOsInfo {
+    pub arch: String,
+    pub is_arm64: bool,
+    pub os_major: u32,
+    pub os_minor: u32,
+    pub os_patch: u32,
+    #[serde(default)]
+    pub chip_brand: Option<String>,
+}
+
+impl HardwareOsInfo {
+    pub fn os_version_string(&self) -> String {
+        format!("{}.{}.{}", self.os_major, self.os_minor, self.os_patch)
+    }
+}
+
+/// Result of evaluating the M1+ & macOS 25/26+ host eligibility gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostGateDecision {
+    Eligible {
+        info: HardwareOsInfo,
+        min_major_required: u32,
+        dev_override_active: bool,
+    },
+    ControllerOnlyFallback {
+        info: HardwareOsInfo,
+        min_major_required: u32,
+        reason: String,
+    },
+}
+
+impl HostGateDecision {
+    pub fn is_eligible(&self) -> bool {
+        matches!(self, Self::Eligible { .. })
+    }
+
+    pub fn hardware_info(&self) -> &HardwareOsInfo {
+        match self {
+            Self::Eligible { info, .. } | Self::ControllerOnlyFallback { info, .. } => info,
+        }
+    }
+
+    /// Builds a `ControllerOnlyFallback` [`HostRuntimeStatus`] when the gate rejects hosting.
+    pub fn to_fallback_status(&self) -> HostRuntimeStatus {
+        let (info, reason) = match self {
+            Self::ControllerOnlyFallback { info, reason, .. } => (info, reason.clone()),
+            Self::Eligible { info, .. } => (
+                info,
+                "当前设备支持 macOS 被控模式，但尚未启用".to_string(),
+            ),
+        };
+
+        let mut capabilities = HostCapabilities::default();
+        capabilities.contract_version = HOST_CONTRACT_VERSION;
+        capabilities.support_level = HostSupportLevel::ControllerOnlyFallback;
+        capabilities.gpu_adapter = info.chip_brand.clone();
+
+        HostRuntimeStatus {
+            contract_version: HOST_CONTRACT_VERSION,
+            support_level: HostSupportLevel::ControllerOnlyFallback,
+            allow_remote: false,
+            engine_installed: false,
+            engine_running: false,
+            view_only_enforced: false,
+            active_sessions: 0,
+            host_spki_sha256: None,
+            degradation: Some(HostDegradationCode::UnsupportedHardwareOrOs),
+            missing_permissions: Vec::new(),
+            capabilities,
+            summary: reason,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+/// Resolves the effective minimum macOS major version `(min_major, is_dev_override)`.
+pub fn effective_min_major(explicit_override: Option<u32>) -> (u32, bool) {
+    if let Some(val) = explicit_override {
+        return (val, val != DEFAULT_MIN_MACOS_MAJOR);
+    }
+    if let Ok(raw) = std::env::var(MIN_MAJOR_ENV_VAR) {
+        if let Ok(parsed) = raw.trim().parse::<u32>() {
+            if parsed > 0 {
+                return (parsed, parsed != DEFAULT_MIN_MACOS_MAJOR);
+            }
+        }
+    }
+    (DEFAULT_MIN_MACOS_MAJOR, false)
+}
+
+/// Evaluates whether the given hardware/OS tuple meets the Apple Silicon + macOS major threshold.
+pub fn evaluate_gate(
+    info: &HardwareOsInfo,
+    min_major: u32,
+    dev_override_active: bool,
+) -> HostGateDecision {
+    let arch_ok = info.is_arm64 && info.arch == "arm64";
+    if !arch_ok {
+        return HostGateDecision::ControllerOnlyFallback {
+            info: info.clone(),
+            min_major_required: min_major,
+            reason: format!(
+                "当前设备架构为 {}（非 Apple Silicon M1+），已自动降级为仅主控模式",
+                info.arch
+            ),
+        };
+    }
+
+    if info.os_major < min_major {
+        return HostGateDecision::ControllerOnlyFallback {
+            info: info.clone(),
+            min_major_required: min_major,
+            reason: format!(
+                "当前 macOS 版本为 {}（被控需要 macOS {}+），已自动降级为仅主控模式",
+                info.os_version_string(),
+                min_major
+            ),
+        };
+    }
+
+    HostGateDecision::Eligible {
+        info: info.clone(),
+        min_major_required: min_major,
+        dev_override_active,
+    }
+}
+
+/// Probes the live machine and evaluates the host eligibility gate.
+pub fn evaluate_current_host(explicit_min_major: Option<u32>) -> HostGateDecision {
+    let adapter = LiveMacPlatformAdapter;
+    evaluate_with_adapter(&adapter, explicit_min_major)
+}
+
+/// Evaluates the host gate using an injectable [`MacPlatformAdapter`].
+pub fn evaluate_with_adapter(
+    adapter: &dyn MacPlatformAdapter,
+    explicit_min_major: Option<u32>,
+) -> HostGateDecision {
+    let info = adapter.probe_system_info();
+    let (min_major, dev_override) = effective_min_major(explicit_min_major);
+    evaluate_gate(&info, min_major, dev_override)
+}
+
+/// Constructs [`HostCapabilities`] for an eligible Apple Silicon (M1+) macOS 25/26+ host.
+///
+/// AV1 / 4:4:4 encode requests are silently downgraded to hardware VideoToolbox HEVC 4:2:0.
+pub fn build_apple_silicon_capabilities(
+    info: &HardwareOsInfo,
+    support_level: HostSupportLevel,
+    audio_capture: AudioCaptureMode,
+    virtual_display: VirtualDisplayCapability,
+) -> HostCapabilities {
+    HostCapabilities {
+        contract_version: HOST_CONTRACT_VERSION,
+        support_level,
+        virtual_display,
+        audio_capture,
+        codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+        supports_hevc_10bit: true,
+        supports_av1: false,
+        supports_yuv444: false,
+        supports_sas: false,
+        supports_per_client_virtual_display: matches!(
+            virtual_display,
+            VirtualDisplayCapability::ExperimentalOptIn
+        ),
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        stream_http_port: DEFAULT_LINKPULSE_HTTP_PORT,
+        stream_https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+        lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+        rtsp_port: DEFAULT_LINKPULSE_RTSP_PORT,
+        gpu_adapter: info
+            .chip_brand
+            .clone()
+            .or_else(|| Some("Apple Silicon".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(arch: &str, is_arm64: bool, os_major: u32, brand: Option<&str>) -> HardwareOsInfo {
+        HardwareOsInfo {
+            arch: arch.to_string(),
+            is_arm64,
+            os_major,
+            os_minor: 0,
+            os_patch: 0,
+            chip_brand: brand.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn apple_silicon_macos_26_passes_default_gate() {
+        let hw = info("arm64", true, 26, Some("Apple M4 Pro"));
+        let decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
+        assert!(decision.is_eligible());
+
+        let caps = build_apple_silicon_capabilities(
+            &hw,
+            HostSupportLevel::FullHost,
+            AudioCaptureMode::CoreAudioProcessTap,
+            VirtualDisplayCapability::Unsupported,
+        );
+        assert_eq!(caps.contract_version, HOST_CONTRACT_VERSION);
+        assert_eq!(caps.stream_http_port, 48189);
+        assert_eq!(caps.stream_https_port, 48184);
+        assert_eq!(caps.lan_ctrl_port, 48191);
+        assert_eq!(caps.rtsp_port, 48210);
+        assert!(caps.supports_hevc_10bit);
+        assert!(!caps.supports_av1);
+        assert!(!caps.supports_yuv444);
+        assert!(!caps.supports_sas);
+        assert_eq!(caps.gpu_adapter.as_deref(), Some("Apple M4 Pro"));
+    }
+
+    #[test]
+    fn apple_silicon_macos_25_passes_default_gate() {
+        let hw = info("arm64", true, 25, Some("Apple M1"));
+        let decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
+        assert!(decision.is_eligible());
+    }
+
+    #[test]
+    fn apple_silicon_macos_15_rejected_by_default_but_allowed_with_dev_override() {
+        let hw = info("arm64", true, 15, Some("Apple M3"));
+
+        let default_decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
+        assert!(!default_decision.is_eligible());
+        let status = default_decision.to_fallback_status();
+        assert_eq!(status.support_level, HostSupportLevel::ControllerOnlyFallback);
+        assert_eq!(
+            status.degradation,
+            Some(HostDegradationCode::UnsupportedHardwareOrOs)
+        );
+        assert!(!status.allow_remote);
+        assert!(!status.engine_running);
+
+        let override_decision = evaluate_gate(&hw, 15, true);
+        assert!(matches!(
+            override_decision,
+            HostGateDecision::Eligible {
+                min_major_required: 15,
+                dev_override_active: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn intel_mac_always_falls_back_even_on_macos_26() {
+        let hw = info("x86_64", false, 26, Some("Intel Core i9"));
+        let decision = evaluate_gate(&hw, 15, true);
+        assert!(!decision.is_eligible());
+        let status = decision.to_fallback_status();
+        assert_eq!(status.support_level, HostSupportLevel::ControllerOnlyFallback);
+        assert_eq!(
+            status.degradation,
+            Some(HostDegradationCode::UnsupportedHardwareOrOs)
+        );
+        assert!(status.summary.contains("x86_64"));
+    }
+
+    #[test]
+    fn rosetta_mismatched_arch_rejected() {
+        // Running x86_64 slice under Rosetta on Apple Silicon should not host.
+        let hw = info("x86_64", true, 26, Some("Apple M2"));
+        let decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
+        assert!(!decision.is_eligible());
+    }
+}

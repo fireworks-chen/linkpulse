@@ -1,0 +1,230 @@
+name: Build macOS All-in-One Installer (arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish/update (e.g. mac-allinone-latest or v0.2.0)"
+        required: false
+        default: "mac-allinone-latest"
+      engine_release_tag:
+        description: "Tag in fireworks-chen/linkpulse-engine-mac to fetch linkpulse-mac-engine from"
+        required: false
+        default: "v0.1.0-mac-engine"
+      allow_missing_engine:
+        description: "Allow controller-only smoke packaging if engine release is not yet published"
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-allinone:
+    name: Build macOS Apple Silicon (arm64) All-in-One (.dmg)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust stable toolchain (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64-allinone
+
+      - name: Verify build environment
+        run: |
+          uname -a
+          sw_vers
+          xcodebuild -version
+          rustc --version
+          cargo --version
+          node -v
+          pnpm -v
+
+      - name: Install frontend dependencies and build desktop UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck:desktop
+          pnpm build:desktop
+
+      - name: Run full Rust workspace tests (including native Metal/VideoToolbox/Opus/Host probes)
+        run: |
+          cargo test --release --all-targets \
+            -p linkpulse-proto \
+            -p linkpulse-core \
+            -p linkpulse-stream \
+            -p linkpulse-player-native \
+            -p linkpulse-host-mac \
+            -p linkpulse-server
+
+      - name: Build macOS .app bundle via Tauri
+        run: |
+          pnpm --filter @linkpulse/desktop tauri build \
+            --target aarch64-apple-darwin \
+            --config "$PWD/apps/desktop/src-tauri/tauri.macos.conf.json"
+
+      - name: Fetch bundled arm64 linkpulse-mac-engine from release
+        id: fetch_engine
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENGINE_TAG: ${{ inputs.engine_release_tag || 'v0.1.0-mac-engine' }}
+          ALLOW_MISSING: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          ENGINE_STAGE="$PWD/dist/mac-engine"
+          mkdir -p "$ENGINE_STAGE"
+
+          if gh release download "$ENGINE_TAG" \
+            --repo "fireworks-chen/linkpulse-engine-mac" \
+            --pattern "linkpulse-mac-engine-arm64.tar.gz*" \
+            --dir "$ENGINE_STAGE" \
+            --clobber; then
+            if [[ -f "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz.sha256" ]]; then
+              (cd "$ENGINE_STAGE" && shasum -a 256 -c linkpulse-mac-engine-arm64.tar.gz.sha256)
+            fi
+            tar -xzf "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz" -C "$ENGINE_STAGE"
+            FOUND_BIN="$(find "$ENGINE_STAGE" -type f -name "linkpulse-mac-engine" | head -n 1)"
+            if [[ -z "$FOUND_BIN" ]]; then
+              echo "ERROR: Extracted archive does not contain linkpulse-mac-engine" >&2
+              exit 1
+            fi
+            chmod 755 "$FOUND_BIN"
+            echo "engine_bin=$FOUND_BIN" >> "$GITHUB_OUTPUT"
+            echo "Downloaded linkpulse-mac-engine ($ENGINE_TAG): $FOUND_BIN"
+          else
+            if [[ "$ALLOW_MISSING" == "1" ]]; then
+              echo "WARNING: Could not download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG; continuing with allow_missing_engine=true."
+              echo "engine_bin=" >> "$GITHUB_OUTPUT"
+            else
+              echo "ERROR: Failed to download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Import Apple Developer ID certificate (if configured)
+        id: import_cert
+        if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/linkpulse-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          if [[ -n "$APPLE_NOTARY_KEY_BASE64" ]]; then
+            NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            echo "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+            echo "notary_key_path=$NOTARY_KEY_PATH" >> "$GITHUB_OUTPUT"
+          fi
+          echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Package, sign inside-out, create DMG, and notarize
+        env:
+          ENGINE_BIN: ${{ steps.fetch_engine.outputs.engine_bin }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
+          ENTITLEMENTS_PATH: ${{ github.workspace }}/apps/desktop/src-tauri/Entitlements.mac.plist
+          OUT_DMG: ${{ github.workspace }}/dist/LinkPulse-macOS-arm64.dmg
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_PATH: ${{ steps.import_cert.outputs.notary_key_path }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          chmod +x scripts/macos/package_and_notarize.sh
+          bash scripts/macos/package_and_notarize.sh
+
+      - name: Clean up temporary signing keychain
+        if: always() && steps.import_cert.outputs.keychain_path != ''
+        run: |
+          security delete-keychain "${{ steps.import_cert.outputs.keychain_path }}" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Upload macOS all-in-one DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkPulse-macOS-arm64
+          path: dist/LinkPulse-macOS-arm64.dmg
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SIGN_MODE: ${{ secrets.APPLE_SIGNING_IDENTITY != '' && 'Developer ID + Notarized' || 'Ad-hoc (Development)' }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if [[ -z "$TAG" ]]; then
+            if [[ "$REF_TYPE" == "tag" ]]; then
+              TAG="$REF_NAME"
+            else
+              TAG="mac-allinone-latest"
+            fi
+          fi
+
+          DMG_PATH="dist/LinkPulse-macOS-arm64.dmg"
+          SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -f%z "$DMG_PATH")"
+          SIZE_MB="$(awk -v b="$SIZE_BYTES" 'BEGIN { printf "%.1f", b / 1048576 }')"
+
+          cat > dist/release-notes-mac.md <<EOF
+          ## 瞬连 LinkPulse — macOS Apple Silicon (M1+) 一体化安装包 (\`LinkPulse-macOS-arm64.dmg\`)
+
+          单 \`.app\` 开箱即用（${SIZE_MB} MB，SHA-256: \`${SHA256}\`，签名模式：${SIGN_MODE}）：
+          1. **Apple Silicon 原生主控**：纯原生 Metal + VideoToolbox（H.264 / HEVC 8-bit & 10-bit P010 / AV1）+ AudioToolbox Opus 极速渲染窗口，支持耳机热切自动重建与防卡键保护；
+          2. **Apple Silicon M1+ & macOS 25/26+ 一体化被控**：内置 \`Contents/MacOS/linkpulse-mac-engine\`（ScreenCaptureKit + VideoToolbox + Core Audio Process Tap 免虚拟声卡、零麦克风权限申请），低于基线的旧 Mac 自动优雅降级为「仅主控模式」；
+          3. **P2/P1/P0 分层权限**：缺辅助功能时画面秒开（仅观看），授权后不断流热升级完整键鼠控制；系统音频失败自动静音保活不黑屏；
+          4. **隐私极简声明**：仅申请屏幕录制 / 系统音频录制 / 本地网络（Bonjour \`_linkpulse._udp\`），零 Sunshine 界面或品牌暴露。
+
+          - Commit: ${{ github.sha }}
+          - License: GPL-3.0-or-later
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" --clobber
+            gh release edit "$TAG" \
+              --title "LinkPulse macOS arm64 All-in-One ($TAG)" \
+              --notes-file "dist/release-notes-mac.md" \
+              --prerelease
+          else
+            gh release create "$TAG" "$DMG_PATH" \
+              --title "LinkPulse macOS arm64 All-in-One ($TAG)" \
+              --notes-file "dist/release-notes-mac.md" \
+              --prerelease \
+              --target "${{ github.sha }}"
+          fi

@@ -13,6 +13,7 @@ typedef struct LPPlayerHandle LPPlayerHandle;
 typedef enum LPVideoCodec {
     LP_CODEC_H264 = 1,
     LP_CODEC_HEVC = 2,
+    LP_CODEC_AV1 = 3,
 } LPVideoCodec;
 
 typedef enum LPControlEventKind {
@@ -21,6 +22,8 @@ typedef enum LPControlEventKind {
     LP_CONTROL_TOGGLE_AUDIO = 3,
     LP_CONTROL_TOGGLE_VIRTUAL_DISPLAY = 4,
     LP_CONTROL_WINDOW_CLOSED = 5,
+    LP_CONTROL_TOGGLE_VIEW_ONLY = 6,
+    LP_CONTROL_SEND_CTRL_ALT_DEL = 7,
 } LPControlEventKind;
 
 typedef enum LPSubmitStatus {
@@ -106,6 +109,8 @@ void lp_player_update_telemetry(
 void lp_player_set_view_only(LPPlayerHandle *handle, bool view_only);
 
 void lp_player_set_audio_enabled(LPPlayerHandle *handle, bool enabled);
+
+uint64_t lp_player_rendered_frame_count(LPPlayerHandle *handle);
 
 void lp_player_close(LPPlayerHandle *handle);
 

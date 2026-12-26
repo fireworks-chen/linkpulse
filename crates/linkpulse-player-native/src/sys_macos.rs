@@ -109,6 +109,7 @@ extern "C" {
 
     fn lp_player_set_view_only(handle: *mut LPPlayerHandle, view_only: bool);
     fn lp_player_set_audio_enabled(handle: *mut LPPlayerHandle, enabled: bool);
+    fn lp_player_rendered_frame_count(handle: *mut LPPlayerHandle) -> u64;
     fn lp_player_close(handle: *mut LPPlayerHandle);
     fn lp_player_release(handle: *mut LPPlayerHandle);
 
@@ -161,10 +162,15 @@ extern "C" fn on_input_trampoline(user_data: *mut c_void, raw_ptr: *const LPRawI
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: user_data is an Arc<CallbackBridge> kept alive until on_destroy_trampoline.
         let bridge = unsafe { &*(user_data as *const CallbackBridge) };
-        if bridge.closed.load(Ordering::Acquire) || bridge.view_only.load(Ordering::Acquire) {
+        if bridge.closed.load(Ordering::Acquire) {
             return;
         }
         let raw = unsafe { &*raw_ptr };
+        // Allow synthetic KEY_UP events to flush held keys even right as view_only engages.
+        let is_key_up = raw.kind == LP_INPUT_KEY && !raw.pressed;
+        if bridge.view_only.load(Ordering::Acquire) && !is_key_up {
+            return;
+        }
         let mapped = match raw.kind {
             LP_INPUT_MOUSE_RELATIVE => Some(PlayerInputEvent::MouseMoveRelative {
                 dx: raw.dx,
@@ -228,6 +234,9 @@ extern "C" fn on_control_trampoline(user_data: *mut c_void, control_kind: u32, b
             _ => None,
         };
         if let Some(ev) = event {
+            if let PlayerControlEvent::ToggleViewOnly(vo) = ev {
+                bridge.view_only.store(vo, Ordering::Release);
+            }
             if ev == PlayerControlEvent::WindowClosed || !bridge.closed.load(Ordering::Acquire) {
                 (bridge.on_control)(ev);
             }
@@ -369,10 +378,10 @@ impl MacosPlayerInner {
     }
 
     pub(crate) fn set_view_only(&self, view_only: bool) {
-        self.bridge.view_only.store(view_only, Ordering::Release);
         if !self.bridge.closed.load(Ordering::Acquire) {
             unsafe { lp_player_set_view_only(self.handle, view_only) };
         }
+        self.bridge.view_only.store(view_only, Ordering::Release);
     }
 
     pub(crate) fn set_audio_enabled(&self, enabled: bool) {
@@ -382,8 +391,7 @@ impl MacosPlayerInner {
     }
 
     pub(crate) fn rendered_frame_count(&self) -> Option<u64> {
-        // Track C3 wires this to `lp_player_rendered_frame_count` in `native/macos_player.m`.
-        None
+        Some(unsafe { lp_player_rendered_frame_count(self.handle) })
     }
 
     pub(crate) fn close(&self) {
