@@ -457,11 +457,18 @@ async fn handle_client_message(
                         session_id,
                         target_device_id: target_device_id.clone(),
                         pin,
-                        client_name,
+                        client_name: client_name.clone(),
                         client_unique_id,
                     },
                 )
                 .await;
+            tracing::info!(
+                %session_id,
+                %target_device_id,
+                %client_name,
+                delivered,
+                "Routed SilentPairPinRequested"
+            );
             if delivered == 0 {
                 let _ = tx.send(SignalingMessage::SilentPairResult {
                     session_id,
@@ -479,6 +486,14 @@ async fn handle_client_message(
             method,
             error,
         } => {
+            tracing::info!(
+                %session_id,
+                %target_device_id,
+                success,
+                %method,
+                ?error,
+                "Broadcasting SilentPairResult"
+            );
             state
                 .hub
                 .broadcast_to_user(

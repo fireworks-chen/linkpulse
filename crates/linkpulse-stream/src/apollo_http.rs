@@ -243,7 +243,6 @@ pub struct ApolloClient {
     client_device_name: String,
     identity: ClientIdentity,
     http_client: reqwest::Client,
-    https_client: reqwest::Client,
     pin_dispatch_delay: Duration,
 }
 
@@ -263,20 +262,16 @@ impl ApolloClient {
             ));
         }
 
+        // Validate client mTLS identity upfront so misconfigured certs fail immediately.
+        let _ = identity.reqwest_identity()?;
+
         let http_client = reqwest::Client::builder()
             .no_proxy()
+            .http1_only()
+            .pool_max_idle_per_host(0)
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| StreamError::Http(format!("failed to build HTTP client: {e}")))?;
-
-        let reqwest_id = identity.reqwest_identity()?;
-        let https_client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .danger_accept_invalid_certs(true)
-            .identity(reqwest_id)
-            .build()
-            .map_err(|e| StreamError::Http(format!("failed to build mTLS HTTPS client: {e}")))?;
 
         Ok(Self {
             host: clean_host,
@@ -285,7 +280,6 @@ impl ApolloClient {
             client_device_name: DEFAULT_CLIENT_DEVICE_NAME.to_string(),
             identity,
             http_client,
-            https_client,
             pin_dispatch_delay: DEFAULT_PIN_DISPATCH_DELAY,
         })
     }
@@ -754,17 +748,32 @@ impl ApolloClient {
         url: &str,
         timeout: Duration,
     ) -> Result<String, StreamError> {
+        let fresh_https;
         let client = if use_https {
-            &self.https_client
+            // Apollo/Sunshine rejects rustls TLS 1.3 session-ticket resumption because its
+            // OpenSSL mTLS verify callback requires a fresh client certificate presentation
+            // on each connection. Building an isolated client avoids stale session tickets.
+            let reqwest_id = self.identity.reqwest_identity()?;
+            fresh_https = reqwest::Client::builder()
+                .no_proxy()
+                .http1_only()
+                .pool_max_idle_per_host(0)
+                .connect_timeout(Duration::from_secs(5))
+                .danger_accept_invalid_certs(true)
+                .identity(reqwest_id)
+                .build()
+                .map_err(|e| StreamError::Http(format!("failed to build mTLS HTTPS client: {e}")))?;
+            &fresh_https
         } else {
             &self.http_client
         };
         let resp = client
             .get(url)
+            .header(reqwest::header::CONNECTION, "close")
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| StreamError::Http(format!("GET {url} failed: {e}")))?;
+            .map_err(|e| StreamError::Http(format!("GET {url} failed: {e:?}")))?;
 
         let status = resp.status();
         let body = resp

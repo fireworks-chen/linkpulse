@@ -214,10 +214,14 @@ async fn start_remote_session(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<NativeSessionDescriptor, String> {
-    state
+    let result = state
         .streaming
         .start_session(request, &state.engine, app_handle)
-        .await
+        .await;
+    if let Err(ref err) = result {
+        tracing::error!(error = %err, "start_remote_session failed");
+    }
+    result
 }
 
 #[tauri::command]
