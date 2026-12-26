@@ -695,5 +695,7 @@ fn map_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceInfo> {
         last_seen,
         probe_port,
         is_self: false,
+        apollo_http_port: Some(47989),
+        apollo_https_port: Some(47984),
     })
 }

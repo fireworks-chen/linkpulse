@@ -232,6 +232,8 @@ pub async fn create_session(
                 SignalingMessage::SilentPairCertificate {
                     session_id,
                     client_cert_pem: client_cert_pem.to_string(),
+                    client_unique_id: req.client_unique_id.clone(),
+                    client_name: req.client_name.clone(),
                     expires_at,
                 },
             )

@@ -101,6 +101,10 @@ pub struct DeviceInfo {
     pub probe_port: Option<u16>,
     #[serde(default)]
     pub is_self: bool,
+    #[serde(default)]
+    pub apollo_http_port: Option<u16>,
+    #[serde(default)]
+    pub apollo_https_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +197,10 @@ pub struct DeviceRegisterPayload {
     pub allow_remote: bool,
     #[serde(default)]
     pub probe_port: Option<u16>,
+    #[serde(default)]
+    pub apollo_http_port: Option<u16>,
+    #[serde(default)]
+    pub apollo_https_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +232,10 @@ pub struct SessionRequest {
     pub client_fps: u32,
     #[serde(default)]
     pub client_cert_pem: Option<String>,
+    #[serde(default)]
+    pub client_unique_id: Option<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,7 +291,26 @@ pub enum SignalingMessage {
     SilentPairCertificate {
         session_id: Uuid,
         client_cert_pem: String,
+        #[serde(default)]
+        client_unique_id: Option<String>,
+        #[serde(default)]
+        client_name: Option<String>,
         expires_at: DateTime<Utc>,
+    },
+    SilentPairPinRequested {
+        session_id: Uuid,
+        target_device_id: String,
+        pin: String,
+        client_name: String,
+        client_unique_id: String,
+    },
+    SilentPairResult {
+        session_id: Uuid,
+        target_device_id: String,
+        success: bool,
+        method: String,
+        #[serde(default)]
+        error: Option<String>,
     },
     WakeOnLanRequested {
         target_device_id: String,
@@ -289,6 +320,19 @@ pub enum SignalingMessage {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamTelemetry {
+    pub rtt_ms: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
+    pub virtual_display: bool,
+    pub audio_enabled: bool,
+    pub view_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -84,6 +84,8 @@ impl LocalMachineProfile {
             mac_address: self.mac_address.clone(),
             allow_remote,
             probe_port: Some(self.probe_port),
+            apollo_http_port: Some(self.host_port),
+            apollo_https_port: Some(self.host_port.saturating_sub(5)),
         }
     }
 }

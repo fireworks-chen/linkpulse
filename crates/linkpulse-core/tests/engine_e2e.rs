@@ -125,6 +125,8 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         client_height: 1440,
         client_fps: 120,
         client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nE2E\n-----END CERTIFICATE-----".to_string()),
+        client_unique_id: Some("0123456789abcdef".to_string()),
+        client_name: Some("主控 MacBook".to_string()),
     };
     assert!(engine1.request_session_grant(&req).await.is_err());
 
@@ -152,7 +154,7 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
     let mut got_silent_pair = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(EngineEvent::SilentPairReceived { session_id })) =
+        if let Ok(Ok(EngineEvent::SilentPairReceived { session_id, .. })) =
             tokio::time::timeout(Duration::from_millis(300), rx2.recv()).await
         {
             if session_id == grant.session_id {

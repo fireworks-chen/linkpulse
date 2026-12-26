@@ -72,6 +72,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             last_seen: None,
             probe_port: Some(47990),
             is_self: false,
+            apollo_http_port: Some(47989),
+            apollo_https_port: Some(47984),
         },
         DeviceInfo {
             device_id: "macbook".to_string(),
@@ -101,6 +103,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             last_seen: None,
             probe_port: Some(47990),
             is_self: false,
+            apollo_http_port: Some(47989),
+            apollo_https_port: Some(47984),
         },
         DeviceInfo {
             device_id: "homepc".to_string(),
@@ -130,6 +134,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             last_seen: None,
             probe_port: Some(47990),
             is_self: false,
+            apollo_http_port: Some(47989),
+            apollo_https_port: Some(47984),
         },
     ]
 }

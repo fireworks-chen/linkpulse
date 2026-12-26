@@ -269,9 +269,11 @@ pub fn run() {
                                 },
                             );
                         }
-                        Ok(EngineEvent::SilentPairReceived { session_id }) => {
+                        Ok(EngineEvent::SilentPairReceived { session_id, .. }) => {
                             let _ = handle.emit("linkpulse://silent-pair", session_id.to_string());
                         }
+                        Ok(EngineEvent::SilentPairPinRequested { .. })
+                        | Ok(EngineEvent::SilentPairResult { .. }) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }

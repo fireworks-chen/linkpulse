@@ -423,6 +423,59 @@ async fn handle_client_message(
             state.hub.record_heartbeat(user_id, conn_id, timestamp).await;
             let _ = state.db.touch_device_last_seen(user_id, &device_id, Utc::now());
         }
+        SignalingMessage::SilentPairPinRequested {
+            session_id,
+            target_device_id,
+            pin,
+            client_name,
+            client_unique_id,
+        } => {
+            let delivered = state
+                .hub
+                .send_to_device(
+                    user_id,
+                    &target_device_id,
+                    SignalingMessage::SilentPairPinRequested {
+                        session_id,
+                        target_device_id: target_device_id.clone(),
+                        pin,
+                        client_name,
+                        client_unique_id,
+                    },
+                )
+                .await;
+            if delivered == 0 {
+                let _ = tx.send(SignalingMessage::SilentPairResult {
+                    session_id,
+                    target_device_id,
+                    success: false,
+                    method: "relay_pin".to_string(),
+                    error: Some("目标被控端未在线，无法自动完成静默配对".to_string()),
+                });
+            }
+        }
+        SignalingMessage::SilentPairResult {
+            session_id,
+            target_device_id,
+            success,
+            method,
+            error,
+        } => {
+            state
+                .hub
+                .broadcast_to_user(
+                    user_id,
+                    SignalingMessage::SilentPairResult {
+                        session_id,
+                        target_device_id,
+                        success,
+                        method,
+                        error,
+                    },
+                    Some(conn_id),
+                )
+                .await;
+        }
         _ => {}
     }
 }

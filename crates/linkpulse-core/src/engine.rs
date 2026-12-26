@@ -70,6 +70,23 @@ pub enum EngineEvent {
     },
     SilentPairReceived {
         session_id: Uuid,
+        client_cert_pem: String,
+        client_unique_id: Option<String>,
+        client_name: Option<String>,
+    },
+    SilentPairPinRequested {
+        session_id: Uuid,
+        target_device_id: String,
+        pin: String,
+        client_name: String,
+        client_unique_id: String,
+    },
+    SilentPairResult {
+        session_id: Uuid,
+        target_device_id: String,
+        success: bool,
+        method: String,
+        error: Option<String>,
     },
 }
 
@@ -501,6 +518,16 @@ impl LinkPulseEngine {
         Ok(resp)
     }
 
+    pub async fn send_signaling(&self, msg: SignalingMessage) -> Result<(), CoreError> {
+        let guard = self.signaling.lock().await;
+        let Some(ref sig) = *guard else {
+            return Err(CoreError::Network("信令通道未连接".to_string()));
+        };
+        sig.outbound_tx
+            .send(msg)
+            .map_err(|_| CoreError::Network("信令通道发送失败".to_string()))
+    }
+
     pub async fn shutdown(&self) {
         self.stop_signaling().await;
         let mut tasks = self.background_tasks.lock().await;
@@ -674,11 +701,51 @@ impl LinkPulseEngine {
                     }
                 }
             }
-            SignalingMessage::SilentPairCertificate { session_id, .. } => {
+            SignalingMessage::SilentPairCertificate {
+                session_id,
+                client_cert_pem,
+                client_unique_id,
+                client_name,
+                ..
+            } => {
                 tracing::info!(%session_id, "Received SilentPairCertificate over signaling channel");
-                let _ = self
-                    .events_tx
-                    .send(EngineEvent::SilentPairReceived { session_id });
+                let _ = self.events_tx.send(EngineEvent::SilentPairReceived {
+                    session_id,
+                    client_cert_pem,
+                    client_unique_id,
+                    client_name,
+                });
+            }
+            SignalingMessage::SilentPairPinRequested {
+                session_id,
+                target_device_id,
+                pin,
+                client_name,
+                client_unique_id,
+            } => {
+                tracing::info!(%session_id, %target_device_id, "Received SilentPairPinRequested over signaling channel");
+                let _ = self.events_tx.send(EngineEvent::SilentPairPinRequested {
+                    session_id,
+                    target_device_id,
+                    pin,
+                    client_name,
+                    client_unique_id,
+                });
+            }
+            SignalingMessage::SilentPairResult {
+                session_id,
+                target_device_id,
+                success,
+                method,
+                error,
+            } => {
+                let _ = self.events_tx.send(EngineEvent::SilentPairResult {
+                    session_id,
+                    target_device_id,
+                    success,
+                    method,
+                    error,
+                });
             }
             SignalingMessage::Error { message } => {
                 tracing::warn!(%message, "Signaling error from Control Server");

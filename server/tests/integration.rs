@@ -53,6 +53,8 @@ fn sample_device(id: &str, name: &str, mac: Option<&str>) -> DeviceRegisterPaylo
         mac_address: mac.map(ToOwned::to_owned),
         allow_remote: true,
         probe_port: Some(47990),
+        apollo_http_port: Some(47989),
+        apollo_https_port: Some(47984),
     }
 }
 
@@ -301,6 +303,8 @@ async fn full_phase1_control_plane_flow() {
             client_height: 1440,
             client_fps: 120,
             client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
         })
         .send()
         .await
@@ -320,6 +324,8 @@ async fn full_phase1_control_plane_flow() {
             client_height: 2160,
             client_fps: 120,
             client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".to_string()),
+            client_unique_id: Some("0123456789abcdef".to_string()),
+            client_name: Some("MacBook Pro".to_string()),
         })
         .send()
         .await
