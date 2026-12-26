@@ -1,20 +1,24 @@
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 
 use axum::{
     extract::{
+        connect_info::ConnectInfo,
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    http::HeaderMap,
+    http::{Extensions, HeaderMap},
     response::Response,
 };
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
-use linkpulse_proto::{DeviceInfo, DeviceStatus, SignalingMessage};
+use linkpulse_proto::{
+    CandidateType, ConnectionCandidate, DeviceInfo, DeviceStatus, SignalingMessage,
+};
 use serde::Deserialize;
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
@@ -191,6 +195,7 @@ pub async fn ws_signal_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<WsAuthQuery>,
+    extensions: Extensions,
 ) -> Result<Response, ApiError> {
     let header_token = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -204,11 +209,19 @@ pub async fn ws_signal_handler(
         .ok_or_else(|| ApiError::Unauthorized("WebSocket 缺少鉴权令牌".to_string()))?;
 
     let user = state.auth.verify_token(token)?;
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
 
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user.user_id)))
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user.user_id, peer_ip)))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    user_id: String,
+    peer_ip: Option<IpAddr>,
+) {
     let conn_id = Uuid::new_v4();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<SignalingMessage>();
@@ -260,7 +273,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
             Ok(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<SignalingMessage>(&text) {
                     Ok(msg) => {
-                        handle_client_message(&state, &user_id, conn_id, &tx, msg).await;
+                        handle_client_message(&state, &user_id, conn_id, peer_ip, &tx, msg).await;
                     }
                     Err(err) => {
                         let _ = tx.send(SignalingMessage::Error {
@@ -331,17 +344,21 @@ async fn handle_client_message(
     state: &AppState,
     user_id: &str,
     conn_id: Uuid,
+    peer_ip: Option<IpAddr>,
     tx: &mpsc::UnboundedSender<SignalingMessage>,
     msg: SignalingMessage,
 ) {
     match msg {
-        SignalingMessage::RegisterDevice { device } => {
+        SignalingMessage::RegisterDevice { mut device } => {
             if device.device_id.trim().is_empty() || device.name.trim().is_empty() {
                 let _ = tx.send(SignalingMessage::Error {
                     message: "device_id 与 name 不能为空".to_string(),
                 });
                 return;
             }
+
+            let port = device.apollo_http_port.unwrap_or(47989);
+            sanitize_and_enrich_candidates(&mut device.candidates, peer_ip, port);
 
             let now = Utc::now();
             match state.db.upsert_device(user_id, &device, now) {
@@ -377,10 +394,11 @@ async fn handle_client_message(
         SignalingMessage::UpdateHostState {
             device_id,
             allow_remote,
-            candidates,
+            mut candidates,
             mac_address,
             probe_port,
         } => {
+            sanitize_and_enrich_candidates(&mut candidates, peer_ip, 47989);
             let now = Utc::now();
             match state.db.update_device_host_state(
                 user_id,
@@ -496,5 +514,54 @@ pub fn mark_online(device: &mut DeviceInfo) {
     device.status = DeviceStatus::Online;
     if device.connection_label.is_empty() || device.connection_label == "离线" {
         device.connection_label = "在线 · 已连接控制面".to_string();
+    }
+}
+
+fn is_proxy_tun_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    (a == 198 && (b == 18 || b == 19)) || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn sanitize_and_enrich_candidates(
+    candidates: &mut Vec<ConnectionCandidate>,
+    peer_ip: Option<IpAddr>,
+    default_port: u16,
+) {
+    // Strip fake-IP proxy TUN candidates (e.g. Clash/Mihomo/Surge 198.18.0.1).
+    candidates.retain(|c| match c.addr.parse::<SocketAddr>() {
+        Ok(sock) => match sock.ip() {
+            IpAddr::V4(v4) => !is_proxy_tun_ipv4(v4),
+            IpAddr::V6(_) => true,
+        },
+        Err(_) => true,
+    });
+
+    // If the TCP peer connecting to Control Server is a real LAN IPv4 (e.g. 192.168.5.8),
+    // promote it as the top-priority LAN candidate so proxies/TUNs on either host never break LAN direct dialing.
+    if let Some(IpAddr::V4(v4)) = peer_ip {
+        if !v4.is_loopback() && is_rfc1918_ipv4(v4) && !is_proxy_tun_ipv4(v4) {
+            let port = candidates
+                .iter()
+                .find_map(|c| c.addr.parse::<SocketAddr>().ok().map(|s| s.port()))
+                .unwrap_or(default_port);
+            let observed_addr = format!("{v4}:{port}");
+            if let Some(existing) = candidates.iter_mut().find(|c| c.addr == observed_addr) {
+                existing.priority = existing.priority.max(105);
+            } else {
+                candidates.insert(
+                    0,
+                    ConnectionCandidate {
+                        candidate_type: CandidateType::LanIpv4,
+                        addr: observed_addr,
+                        priority: 105,
+                    },
+                );
+            }
+        }
     }
 }

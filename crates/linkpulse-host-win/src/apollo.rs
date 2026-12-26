@@ -1362,6 +1362,7 @@ pub fn parse_apollo_pin_response(body: &str) -> Result<(), WinHostError> {
 
 fn build_local_apollo_client(timeout: Duration) -> Result<reqwest::Client, WinHostError> {
     reqwest::Client::builder()
+        .no_proxy()
         .danger_accept_invalid_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)

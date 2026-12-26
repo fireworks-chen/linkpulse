@@ -47,7 +47,10 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .expect("failed to bind control server port");
-    axum::serve(listener, app)
-        .await
-        .expect("control server exited unexpectedly");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("control server exited unexpectedly");
 }

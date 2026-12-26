@@ -264,12 +264,14 @@ impl ApolloClient {
         }
 
         let http_client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| StreamError::Http(format!("failed to build HTTP client: {e}")))?;
 
         let reqwest_id = identity.reqwest_identity()?;
         let https_client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .danger_accept_invalid_certs(true)
             .identity(reqwest_id)

@@ -208,24 +208,31 @@ fn default_capabilities_for_os(os: DeviceOs) -> (String, String, DeviceCapabilit
 pub fn detect_primary_lan_ipv4() -> (String, Option<String>) {
     let ifaces = get_if_addrs().unwrap_or_default();
 
-    // First ask OS routing table for the default outbound IPv4 (does not emit packets).
+    // First ask OS routing table for an outbound LAN IPv4, but ONLY accept it if it is a
+    // real RFC1918 LAN address on a non-virtual interface (ignoring Clash/Surge/Mihomo
+    // 198.18.0.0/15 TUN fake-IP adapters and Tailscale/VPN tunnels).
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("192.0.2.1:80").is_ok() {
+        if sock.connect("192.168.255.254:80").is_ok() || sock.connect("10.255.255.254:80").is_ok() {
             if let Ok(local_addr) = sock.local_addr() {
                 if let IpAddr::V4(ip) = local_addr.ip() {
-                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                    if is_usable_lan_ipv4(ip) {
                         let iface_name = ifaces.iter().find_map(|iface| match &iface.addr {
-                            IfAddr::V4(v4) if v4.ip == ip => Some(iface.name.clone()),
+                            IfAddr::V4(v4) if v4.ip == ip && !is_virtual_iface(&iface.name) => {
+                                Some(iface.name.clone())
+                            }
                             _ => None,
                         });
-                        return (ip.to_string(), iface_name);
+                        if iface_name.is_some() {
+                            return (ip.to_string(), iface_name);
+                        }
                     }
                 }
             }
         }
     }
 
-    // Fallback: score interfaces to prefer RFC1918 physical LAN addresses.
+    // Score interfaces to strongly prefer physical RFC1918 LAN adapters (Wi-Fi / Ethernet)
+    // and exclude TUN/proxy fake-IP ranges like 198.18.0.0/15.
     let mut best: Option<(i32, Ipv4Addr, String)> = None;
     for iface in &ifaces {
         if iface.is_loopback() {
@@ -233,17 +240,20 @@ pub fn detect_primary_lan_ipv4() -> (String, Option<String>) {
         }
         if let IfAddr::V4(v4) = &iface.addr {
             let ip = v4.ip;
-            if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+            if !is_usable_lan_ipv4(ip) {
                 continue;
             }
             let mut score = 0;
-            if is_rfc1918(ip) {
-                score += 50;
+            let [a, b, _, _] = ip.octets();
+            if a == 192 && b == 168 {
+                score += 100;
+            } else if a == 10 || (a == 172 && (16..=31).contains(&b)) {
+                score += 80;
             }
             if is_virtual_iface(&iface.name) {
-                score -= 30;
+                score -= 120;
             } else {
-                score += 20;
+                score += 40;
             }
             if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
                 best = Some((score, ip, iface.name.clone()));
@@ -277,10 +287,11 @@ pub fn detect_local_ipv6() -> Vec<String> {
 }
 
 pub fn detect_mac_address(preferred_iface: Option<&str>) -> Option<String> {
+    let is_valid_mac = |m: &str| m != "00:00:00:00:00:00" && m != "02:00:00:00:00:00";
     if let Some(iface) = preferred_iface {
         if let Ok(Some(mac)) = mac_address::mac_address_by_name(iface) {
             let formatted = mac.to_string().to_uppercase();
-            if formatted != "00:00:00:00:00:00" {
+            if is_valid_mac(&formatted) {
                 return Some(formatted);
             }
         }
@@ -289,7 +300,7 @@ pub fn detect_mac_address(preferred_iface: Option<&str>) -> Option<String> {
         .ok()
         .flatten()
         .map(|m| m.to_string().to_uppercase())
-        .filter(|m| m != "00:00:00:00:00:00")
+        .filter(|m| is_valid_mac(m))
 }
 
 /// Returns IPv4 broadcast addresses for all active non-loopback LAN interfaces.
@@ -319,14 +330,21 @@ pub fn lan_broadcast_ipv4_addrs() -> Vec<Ipv4Addr> {
     result
 }
 
-fn is_rfc1918(ip: Ipv4Addr) -> bool {
+pub fn is_proxy_tun_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
-    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+    // 198.18.0.0/15 (Clash / Mihomo / Surge / Sing-Box fake-ip TUN) and 100.64.0.0/10 (CGNAT/Tailscale)
+    (a == 198 && (b == 18 || b == 19)) || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !is_proxy_tun_ipv4(ip)
 }
 
 fn is_virtual_iface(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
         || lower.starts_with("awdl")
         || lower.starts_with("llw")
         || lower.starts_with("bridge")
@@ -335,4 +353,17 @@ fn is_virtual_iface(name: &str) -> bool {
         || lower.starts_with("tailscale")
         || lower.starts_with("wg")
         || lower.starts_with("lo")
+        || lower.contains("wintun")
+        || lower.contains("clash")
+        || lower.contains("mihomo")
+        || lower.contains("meta")
+        || lower.contains("sing")
+        || lower.contains("vethernet")
+        || lower.contains("wsl")
+        || lower.contains("vmware")
+        || lower.contains("vmnet")
+        || lower.contains("virtual")
+        || lower.contains("vbox")
+        || lower.contains("zerotier")
+        || lower.contains("radmin")
 }
