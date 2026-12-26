@@ -126,12 +126,13 @@ impl MacVirtualDisplayManager {
     /// Destroys any active virtual display handle cleanly.
     pub fn release(&self) {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(display) = guard.take() {
+        if let Some(vdisplay) = guard.take() {
+            let id = vdisplay.display_id;
             tracing::info!(
-                display_id = display.display_id,
+                display_id = id,
                 "Releasing macOS virtual display"
             );
-            drop(display);
+            drop(vdisplay);
         }
     }
 }
