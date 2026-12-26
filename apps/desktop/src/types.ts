@@ -57,6 +57,16 @@ export interface LocalHostState {
   mac_address?: string | null;
 }
 
+export interface WinHostStatus {
+  supported: boolean;
+  apollo_installed: boolean;
+  apollo_running: boolean;
+  zero_pin_ready: boolean;
+  needs_credentials: boolean;
+  apollo_username?: string | null;
+  summary: string;
+}
+
 export interface UserProfile {
   user_id: string;
   account: string;

@@ -1,0 +1,229 @@
+name: Build Windows All-in-One Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish/update (e.g. win-allinone-latest or v0.2.0)"
+        required: false
+        default: "win-allinone-latest"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-allinone:
+    name: Build Windows x64 All-in-One Setup (.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-allinone
+
+      - name: Ensure Strawberry Perl, NASM, and NSIS
+        shell: pwsh
+        run: |
+          $toInstall = @()
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) { $toInstall += "strawberryperl" }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\NASM\nasm.exe")) { $toInstall += "nasm" }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { $toInstall += "nsis" }
+          if ($toInstall.Count -gt 0) {
+            Write-Host "Installing via Chocolatey: $($toInstall -join ', ')"
+            choco install @toInstall --no-progress -y
+          }
+          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (Test-Path "C:\Strawberry\perl\bin\perl.exe") {
+            "PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Verify build tools
+        shell: pwsh
+        run: |
+          Write-Host "PERL env: $env:PERL"
+          & $env:PERL -v | Select-Object -First 3
+          nasm -v
+          makensis /VERSION
+          node -v
+          pnpm -v
+          rustc --version
+
+      - name: Install frontend dependencies and build desktop UI
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck:desktop
+          pnpm build:desktop
+
+      - name: Run Rust workspace unit and integration tests
+        shell: pwsh
+        run: |
+          cargo test -p linkpulse-proto -p linkpulse-core -p linkpulse-stream -p linkpulse-player-native -p linkpulse-host-win -p linkpulse-server
+
+      - name: Build release Tauri desktop app and companion tools
+        shell: pwsh
+        run: |
+          pnpm --filter @linkpulse/desktop tauri build --no-bundle
+          cargo build --release -p linkpulse-host-win --bin linkpulse-host -p linkpulse-server
+
+      - name: Stage all-in-one payload and download bundled Apollo 0.4.6
+        shell: pwsh
+        run: |
+          $stage = "dist/win-allinone-stage"
+          New-Item -ItemType Directory -Force -Path "$stage/tools" | Out-Null
+
+          $desktopCandidates = @(
+            "target/release/linkpulse-desktop.exe",
+            "apps/desktop/src-tauri/target/release/linkpulse-desktop.exe"
+          )
+          $desktopExe = $desktopCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $desktopExe) {
+            throw "Could not find built linkpulse-desktop.exe"
+          }
+          Write-Host "Using desktop binary: $desktopExe"
+
+          Copy-Item $desktopExe "$stage/linkpulse-desktop.exe"
+          Copy-Item "target/release/linkpulse-host.exe" "$stage/tools/linkpulse-host.exe"
+          Copy-Item "target/release/linkpulse-server.exe" "$stage/tools/linkpulse-server.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+
+          # Bundle app-local MSVC runtime DLLs so end-users NEVER need VC++ Redistributable installed.
+          $crtNames = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $crtSearchDirs = @()
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+            if ($vsPath) {
+              $foundRedist = Get-ChildItem "$vsPath\VC\Redist\MSVC" -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending |
+                ForEach-Object { Join-Path $_.FullName "x64\Microsoft.VC143.CRT" }
+              $crtSearchDirs += $foundRedist
+            }
+          }
+          $crtSearchDirs += "$env:SystemRoot\System32"
+
+          foreach ($dll in $crtNames) {
+            $src = $null
+            foreach ($dir in $crtSearchDirs) {
+              $candidate = Join-Path $dir $dll
+              if (Test-Path $candidate) { $src = $candidate; break }
+            }
+            if ($src) {
+              Copy-Item $src "$stage/$dll"
+              Write-Host "Bundled CRT DLL: $src"
+            } else {
+              Write-Warning "CRT DLL not found: $dll"
+            }
+          }
+
+          # Download Apollo 0.4.6 installer into staging (packed offline inside the final .exe).
+          $apolloUrl = "https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe"
+          $apolloDest = "$stage/Apollo-0.4.6.exe"
+          Write-Host "Downloading bundled Apollo from $apolloUrl ..."
+          Invoke-WebRequest -Uri $apolloUrl -OutFile $apolloDest -UseBasicParsing
+          $apolloSize = (Get-Item $apolloDest).Length
+          Write-Host "Downloaded Apollo-0.4.6.exe ($apolloSize bytes)"
+          if ($apolloSize -lt 10000000) {
+            throw "Downloaded Apollo-0.4.6.exe is unexpectedly small ($apolloSize bytes)"
+          }
+
+      - name: Compile single self-contained NSIS installer (.exe)
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $stageAbs = Join-Path $root "dist\win-allinone-stage"
+          $iconAbs = Join-Path $root "apps\desktop\src-tauri\icons\icon.ico"
+          $outExe = Join-Path $root "dist\LinkPulse-Setup-x64.exe"
+          if (Test-Path $outExe) { Remove-Item $outExe -Force }
+
+          makensis /INPUTCHARSET UTF8 `
+            "/DAPP_VERSION=0.1.0" `
+            "/DSTAGE_DIR=$stageAbs" `
+            "/DICON_PATH=$iconAbs" `
+            "/DOUT_EXE=$outExe" `
+            "scripts\windows\installer.nsi"
+
+          if (-not (Test-Path $outExe)) {
+            throw "NSIS did not produce $outExe"
+          }
+          Get-Item $outExe | Select-Object Name, Length | Format-List
+          Get-FileHash $outExe -Algorithm SHA256 | Format-List
+
+      - name: Upload all-in-one installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkPulse-Setup-x64
+          path: dist/LinkPulse-Setup-x64.exe
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          if (-not $tag) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+            } else {
+              $tag = "win-allinone-latest"
+            }
+          }
+
+          $sha256 = (Get-FileHash "dist/LinkPulse-Setup-x64.exe" -Algorithm SHA256).Hash
+          $sizeMb = [Math]::Round((Get-Item "dist/LinkPulse-Setup-x64.exe").Length / 1MB, 1)
+
+          $notes = @(
+            "## 瞬连 LinkPulse — Windows 11 一体化离线集成安装包 (`LinkPulse-Setup-x64.exe`)",
+            "",
+            "单文件开箱即用（${sizeMb} MB，SHA-256: ``${sha256}``），**无需额外安装任何依赖或运行库**：",
+            "1. 内置 **瞬连 LinkPulse 桌面端**（Apple 极简蓝白界面、左侧「允许本机被远程」直接托管被控与系统托盘常驻）；",
+            "2. 内置离线 **Apollo 0.4.6** + **微软签名 SudoVDA 虚拟显示器驱动** + `ApolloService` 锁屏后台服务；",
+            "3. 安装后首次启动自动完成 Apollo Web UI 初始化与零 PIN 免密配对准备（无需打开 `localhost:47990` 手动设密码）；",
+            "4. 自动放行 Windows 局域网专用网络防火墙端口（TCP 47984/47989、UDP 47990/47998-48010）并支持开机托盘静默自启；",
+            "5. 内置 App-Local MSVC 运行库，免装 VC++ Redistributable。",
+            "",
+            "- Commit: ${{ github.sha }}",
+            "- License: GPL-3.0-or-later"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release upload $tag "dist/LinkPulse-Setup-x64.exe" --clobber
+            gh release edit $tag --title "LinkPulse Windows All-in-One ($tag)" --notes-file "dist/release-notes.md" --prerelease
+          } else {
+            gh release create $tag "dist/LinkPulse-Setup-x64.exe" `
+              --title "LinkPulse Windows All-in-One ($tag)" `
+              --notes-file "dist/release-notes.md" `
+              --prerelease `
+              --target "${{ github.sha }}"
+          }

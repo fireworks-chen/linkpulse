@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import type { LocalHostState } from "../types";
+import type { LocalHostState, WinHostStatus } from "../types";
 
 interface SettingsDialogProps {
   open: boolean;
   hostState: LocalHostState;
+  winHostStatus: WinHostStatus | null;
   serverUrl: string;
   onToggleAllowRemote: () => void;
+  onRecheckWinHost: () => Promise<void>;
+  onSaveApolloCredentials: (username: string, password: string) => Promise<void>;
   onSaveServerUrl: (url: string) => Promise<void>;
   onClose: () => void;
 }
@@ -13,18 +16,32 @@ interface SettingsDialogProps {
 export function SettingsDialog({
   open,
   hostState,
+  winHostStatus,
   serverUrl,
   onToggleAllowRemote,
+  onRecheckWinHost,
+  onSaveApolloCredentials,
   onSaveServerUrl,
   onClose,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [serverDraft, setServerDraft] = useState(serverUrl);
   const [savingServer, setSavingServer] = useState(false);
+  const [recheckingHost, setRecheckingHost] = useState(false);
+  const [apolloUser, setApolloUser] = useState(winHostStatus?.apollo_username ?? "");
+  const [apolloPass, setApolloPass] = useState("");
+  const [savingApollo, setSavingApollo] = useState(false);
+  const [apolloFeedback, setApolloFeedback] = useState("");
 
   useEffect(() => {
     setServerDraft(serverUrl);
   }, [serverUrl, open]);
+
+  useEffect(() => {
+    if (winHostStatus?.apollo_username && !apolloUser) {
+      setApolloUser(winHostStatus.apollo_username);
+    }
+  }, [winHostStatus?.apollo_username, apolloUser]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -82,6 +99,34 @@ export function SettingsDialog({
     }
   };
 
+  const handleRecheckHost = async () => {
+    setRecheckingHost(true);
+    setApolloFeedback("");
+    try {
+      await onRecheckWinHost();
+    } finally {
+      setRecheckingHost(false);
+    }
+  };
+
+  const handleSaveApollo = async () => {
+    if (!apolloUser.trim() || !apolloPass) {
+      setApolloFeedback("请输入 Apollo Web UI 管理员用户名和密码");
+      return;
+    }
+    setSavingApollo(true);
+    setApolloFeedback("");
+    try {
+      await onSaveApolloCredentials(apolloUser.trim(), apolloPass);
+      setApolloPass("");
+      setApolloFeedback("已验证并保存 Apollo 凭据，免 PIN 自动配对已就绪");
+    } catch (err) {
+      setApolloFeedback(err instanceof Error ? err.message : "保存 Apollo 凭据失败");
+    } finally {
+      setSavingApollo(false);
+    }
+  };
+
   return (
     <dialog
       ref={dialogRef}
@@ -136,6 +181,74 @@ export function SettingsDialog({
             />
           </button>
         </div>
+
+        {winHostStatus?.supported && (
+          <div className="px-3.5 py-3 rounded border border-outline-variant bg-background/50 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    winHostStatus.zero_pin_ready
+                      ? "bg-tertiary"
+                      : winHostStatus.apollo_running
+                        ? "bg-primary"
+                        : "bg-outline"
+                  }`}
+                />
+                <span className="font-label text-label-sm text-on-surface truncate">
+                  Windows 被控托管（Apollo + SudoVDA）
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={recheckingHost}
+                onClick={() => void handleRecheckHost()}
+                className="px-2.5 py-1 rounded border border-outline-variant bg-surface font-label text-label-sm text-on-surface hover:bg-surface-container-low disabled:opacity-50 transition-colors duration-state-change shrink-0"
+              >
+                {recheckingHost ? "检测中…" : "重新检测"}
+              </button>
+            </div>
+            <p className="font-body text-body-sm text-on-surface-variant">
+              {winHostStatus.summary}
+            </p>
+            {winHostStatus.needs_credentials && (
+              <div className="pt-1 flex flex-col gap-2 border-t border-outline-variant">
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={apolloUser}
+                    onChange={(e) => setApolloUser(e.target.value)}
+                    placeholder="Apollo 管理员用户名"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="px-2.5 py-1.5 rounded bg-surface border border-outline-variant font-body text-body-sm text-on-surface focus:border-primary focus:ring-1 focus:ring-primary/30 focus:outline-none"
+                  />
+                  <input
+                    type="password"
+                    value={apolloPass}
+                    onChange={(e) => setApolloPass(e.target.value)}
+                    placeholder="Apollo 管理员密码"
+                    className="px-2.5 py-1.5 rounded bg-surface border border-outline-variant font-body text-body-sm text-on-surface focus:border-primary focus:ring-1 focus:ring-primary/30 focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-body text-body-sm text-on-surface-variant truncate">
+                    {apolloFeedback || "仅用于本机免 PIN 静默配对"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingApollo}
+                    onClick={() => void handleSaveApollo()}
+                    className="px-3 py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:opacity-90 disabled:opacity-50 transition-all duration-state-change shrink-0"
+                  >
+                    {savingApollo ? "验证中…" : "保存凭据"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="px-3.5 py-3 rounded border border-outline-variant bg-background/50 flex flex-col gap-2">
           <label

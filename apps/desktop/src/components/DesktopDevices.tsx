@@ -9,6 +9,7 @@ import {
   type LocalHostState,
   type QualityPreset,
   type UserProfile,
+  type WinHostStatus,
 } from "../types";
 import { BrandMark, DeviceOsIcon } from "./BrandMark";
 import { SettingsDialog } from "./SettingsDialog";
@@ -21,10 +22,13 @@ interface DesktopDevicesProps {
   quality: QualityPreset;
   onSelectQuality: (quality: QualityPreset) => void;
   hostState: LocalHostState;
+  winHostStatus: WinHostStatus | null;
   user: UserProfile | null;
   serverUrl: string;
   connectionState: ConnectionState;
   onToggleAllowRemote: () => void;
+  onRecheckWinHost: () => Promise<void>;
+  onSaveApolloCredentials: (username: string, password: string) => Promise<void>;
   onSaveServerUrl: (url: string) => Promise<void>;
   onRefreshDevices: () => Promise<void>;
   onEnterDesktop: (viewOnly?: boolean) => void;
@@ -43,10 +47,13 @@ export function DesktopDevices({
   quality,
   onSelectQuality,
   hostState,
+  winHostStatus,
   user,
   serverUrl,
   connectionState,
   onToggleAllowRemote,
+  onRecheckWinHost,
+  onSaveApolloCredentials,
   onSaveServerUrl,
   onRefreshDevices,
   onEnterDesktop,
@@ -590,8 +597,11 @@ export function DesktopDevices({
       <SettingsDialog
         open={settingsOpen}
         hostState={hostState}
+        winHostStatus={winHostStatus}
         serverUrl={serverUrl}
         onToggleAllowRemote={onToggleAllowRemote}
+        onRecheckWinHost={onRecheckWinHost}
+        onSaveApolloCredentials={onSaveApolloCredentials}
         onSaveServerUrl={onSaveServerUrl}
         onClose={() => setSettingsOpen(false)}
       />

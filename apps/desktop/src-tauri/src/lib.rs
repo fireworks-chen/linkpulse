@@ -1,4 +1,5 @@
 mod streaming;
+mod win_host;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -12,11 +13,15 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing_subscriber::EnvFilter;
 
-use crate::streaming::LiveStreamingController;
+use crate::{
+    streaming::LiveStreamingController,
+    win_host::{WinHostController, WinHostStatus},
+};
 
 struct DesktopState {
     engine: Arc<LinkPulseEngine>,
     streaming: Arc<LiveStreamingController>,
+    win_host: Arc<WinHostController>,
 }
 
 #[derive(Clone, Serialize)]
@@ -132,13 +137,51 @@ fn get_local_host_state(state: State<'_, DesktopState>) -> LocalHostState {
 #[tauri::command]
 async fn set_allow_remote(
     allow: bool,
+    app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<LocalHostState, String> {
-    state
+    let updated = state
         .engine
         .set_allow_remote(allow)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    if allow {
+        let win_host = Arc::clone(&state.win_host);
+        tauri::async_runtime::spawn(async move {
+            let _ = win_host.bootstrap_and_probe(true, Some(&app_handle)).await;
+        });
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_win_host_status(state: State<'_, DesktopState>) -> WinHostStatus {
+    state.win_host.status()
+}
+
+#[tauri::command]
+async fn recheck_win_host(
+    app_handle: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<WinHostStatus, String> {
+    let allow = state.engine.local_host_state().allow_remote;
+    Ok(state
+        .win_host
+        .bootstrap_and_probe(allow, Some(&app_handle))
+        .await)
+}
+
+#[tauri::command]
+async fn save_apollo_credentials(
+    username: String,
+    password: String,
+    app_handle: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<WinHostStatus, String> {
+    state
+        .win_host
+        .save_apollo_credentials(username, password, Some(&app_handle))
+        .await
 }
 
 #[tauri::command]
@@ -219,13 +262,15 @@ pub fn run() {
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| {
-                    "linkpulse_core=info,linkpulse_stream=info,linkpulse_player_native=info,linkpulse_desktop=info".into()
+                    "linkpulse_core=info,linkpulse_stream=info,linkpulse_player_native=info,linkpulse_host_win=info,linkpulse_desktop=info".into()
                 }),
         )
         .try_init();
 
-    tauri::Builder::default()
-        .setup(|app| {
+    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
+
+    let builder = tauri::Builder::default()
+        .setup(move |app| {
             let config = resolve_engine_config(app);
             let data_dir = config.data_dir.clone();
             let engine = tauri::async_runtime::block_on(LinkPulseEngine::start(config))
@@ -234,9 +279,24 @@ pub fn run() {
                 LiveStreamingController::init(&data_dir)
                     .map_err(|err| std::io::Error::other(err))?,
             );
+            let win_host = Arc::new(WinHostController::init(&data_dir));
+
+            // Bootstrap integrated Windows Apollo host supervisor in background so UI opens instantly.
+            {
+                let win_host_boot = Arc::clone(&win_host);
+                let allow_remote = engine.local_host_state().allow_remote;
+                let handle_boot = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = win_host_boot
+                        .bootstrap_and_probe(allow_remote, Some(&handle_boot))
+                        .await;
+                });
+            }
 
             let mut events = engine.subscribe();
             let handle = app.handle().clone();
+            let engine_for_events = Arc::clone(&engine);
+            let win_host_for_events = Arc::clone(&win_host);
             tauri::async_runtime::spawn(async move {
                 loop {
                     match events.recv().await {
@@ -261,18 +321,113 @@ pub fn run() {
                                 },
                             );
                         }
-                        Ok(EngineEvent::SilentPairReceived { session_id, .. }) => {
+                        Ok(EngineEvent::SilentPairReceived {
+                            session_id,
+                            client_cert_pem,
+                            client_unique_id,
+                            client_name,
+                        }) => {
                             let _ = handle.emit("linkpulse://silent-pair", session_id.to_string());
+                            let wh = Arc::clone(&win_host_for_events);
+                            tauri::async_runtime::spawn(async move {
+                                wh.handle_silent_pair_cert(
+                                    session_id,
+                                    client_cert_pem,
+                                    client_unique_id,
+                                    client_name,
+                                )
+                                .await;
+                            });
                         }
-                        Ok(EngineEvent::SilentPairPinRequested { .. })
-                        | Ok(EngineEvent::SilentPairResult { .. }) => {}
+                        Ok(EngineEvent::SilentPairPinRequested {
+                            session_id,
+                            target_device_id,
+                            pin,
+                            client_name,
+                            ..
+                        }) => {
+                            let wh = Arc::clone(&win_host_for_events);
+                            let eng = Arc::clone(&engine_for_events);
+                            let h = handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                wh.handle_silent_pair_pin(
+                                    eng,
+                                    h,
+                                    session_id,
+                                    target_device_id,
+                                    pin,
+                                    client_name,
+                                )
+                                .await;
+                            });
+                        }
+                        Ok(EngineEvent::SilentPairResult { .. }) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
 
-            app.manage(DesktopState { engine, streaming });
+            app.manage(DesktopState {
+                engine,
+                streaming,
+                win_host,
+            });
+
+            #[cfg(target_os = "windows")]
+            {
+                use tauri::menu::{Menu, MenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+                let show_item =
+                    MenuItem::with_id(app, "show", "打开瞬连 LinkPulse", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "退出瞬连", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+                let mut tray_builder = TrayIconBuilder::with_id("linkpulse-tray")
+                    .menu(&menu)
+                    .tooltip("瞬连 LinkPulse — 局域网超低延迟远控")
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(window) = app.get_webview_window("main") {
+                                let _ = window.unminimize();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                        "quit" => {
+                            if let Some(state) = app.try_state::<DesktopState>() {
+                                let wh = Arc::clone(&state.win_host);
+                                tauri::async_runtime::block_on(async move {
+                                    wh.shutdown().await;
+                                });
+                            }
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            if let Some(window) = app.get_webview_window("main") {
+                                let _ = window.unminimize();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                    });
+
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                let _ = tray_builder.build(app);
+            }
 
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "macos")]
@@ -285,10 +440,28 @@ pub fn run() {
                 {
                     use window_vibrancy::apply_mica;
                     let _ = apply_mica(&window, Some(false));
+                    if start_minimized {
+                        let _ = window.hide();
+                    }
                 }
             }
+            let _ = start_minimized;
             Ok(())
-        })
+        });
+
+    #[cfg(target_os = "windows")]
+    let builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if let Some(state) = window.try_state::<DesktopState>() {
+                if state.engine.local_host_state().allow_remote {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        }
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             get_auth_state,
             set_server_url,
@@ -302,6 +475,9 @@ pub fn run() {
             refresh_devices,
             get_local_host_state,
             set_allow_remote,
+            get_win_host_status,
+            recheck_win_host,
+            save_apollo_credentials,
             get_quality_preset,
             set_quality_preset,
             get_active_session,

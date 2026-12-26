@@ -96,6 +96,30 @@ pub struct CertInjectionOutcome {
     pub removed_duplicates: usize,
 }
 
+/// Result of attempting zero-touch initial credential provisioning on a fresh Apollo instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApolloProvisionResult {
+    /// Fresh Apollo accepted `POST /api/password` and activated the new credentials immediately.
+    Provisioned,
+    /// Apollo already has credentials configured (not a fresh uninitialized install).
+    AlreadyConfigured,
+    /// Apollo Web UI endpoint was not reachable.
+    Unreachable(String),
+}
+
+/// Result of verifying local Apollo Web UI credentials against `/api/login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApolloAuthCheck {
+    /// Credentials are valid and accepted by Apollo.
+    Valid,
+    /// Credentials were rejected by Apollo (401/403).
+    Invalid,
+    /// Apollo has no credentials configured yet (redirects to `/welcome`).
+    Unconfigured,
+    /// Apollo Web UI endpoint was not reachable.
+    Unreachable(String),
+}
+
 /// Result of `ApolloSupervisor::ensure_apollo_running`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApolloEnsureResult {
@@ -259,6 +283,17 @@ impl ApolloSupervisor {
             }
         }
 
+        // On Windows, if ApolloService is installed, try starting the service first so Apollo
+        // runs with full lock-screen / UAC session privileges instead of a user-session child.
+        #[cfg(target_os = "windows")]
+        {
+            if try_start_apollo_windows_service().await
+                && wait_for_local_port(self.config.http_port, Duration::from_secs(6)).await
+            {
+                return Ok(ApolloEnsureResult::AlreadyRunning);
+            }
+        }
+
         let binary_path = self
             .config
             .binary_path
@@ -292,6 +327,11 @@ impl ApolloSupervisor {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn().map_err(|err| {
             WinHostError::ServiceError(format!(
@@ -366,6 +406,41 @@ impl ApolloSupervisor {
         )
     }
 
+    /// Returns the effective Apollo Web UI base URL (without trailing slash).
+    pub fn web_api_base_url(&self) -> String {
+        if let Some(ref base) = self.config.web_api_base_url {
+            base.trim_end_matches('/').to_string()
+        } else {
+            format!("https://127.0.0.1:{}", self.config.web_port)
+        }
+    }
+
+    /// Attempts zero-touch initial credential provisioning on a freshly installed Apollo instance.
+    pub async fn provision_credentials(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> ApolloProvisionResult {
+        provision_apollo_credentials_at_base(&self.web_api_base_url(), username, password).await
+    }
+
+    /// Verifies the currently configured Web UI credentials against Apollo's `/api/login`.
+    pub async fn verify_credentials(&self) -> ApolloAuthCheck {
+        let Some(username) = self
+            .config
+            .web_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ApolloAuthCheck::Invalid;
+        };
+        let Some(password) = self.config.web_password.as_deref() else {
+            return ApolloAuthCheck::Invalid;
+        };
+        verify_apollo_credentials_at_base(&self.web_api_base_url(), username, password).await
+    }
+
     /// Submits a 4-digit Moonlight/Apollo pairing PIN to the local Apollo Web UI `/api/pin` endpoint.
     pub async fn submit_pin(&self, pin: &str, client_name: &str) -> Result<(), WinHostError> {
         let username = self
@@ -381,13 +456,8 @@ impl ApolloSupervisor {
             .as_deref()
             .ok_or(WinHostError::MissingApolloCredentials)?;
 
-        if let Some(ref base_url) = self.config.web_api_base_url {
-            let endpoint = format!("{}/api/pin", base_url.trim_end_matches('/'));
-            submit_pin_to_apollo_endpoint(&endpoint, username, password, pin, client_name).await
-        } else {
-            submit_pin_to_apollo_api(self.config.web_port, username, password, pin, client_name)
-                .await
-        }
+        let endpoint = format!("{}/api/pin", self.web_api_base_url());
+        submit_pin_to_apollo_endpoint(&endpoint, username, password, pin, client_name).await
     }
 }
 
@@ -947,8 +1017,152 @@ pub fn inject_trusted_client_cert_at_path(
     })
 }
 
+/// Attempts zero-touch initial credential setup on a fresh Apollo instance via
+/// `POST https://127.0.0.1:{web_port}/api/password`.
+pub async fn provision_apollo_credentials(
+    web_port: u16,
+    username: &str,
+    password: &str,
+) -> ApolloProvisionResult {
+    let base = format!("https://127.0.0.1:{web_port}");
+    provision_apollo_credentials_at_base(&base, username, password).await
+}
+
+/// Attempts zero-touch initial credential setup against an explicit Apollo Web API base URL.
+pub async fn provision_apollo_credentials_at_base(
+    base_url: &str,
+    username: &str,
+    password: &str,
+) -> ApolloProvisionResult {
+    let client = match build_local_apollo_client(Duration::from_secs(6)) {
+        Ok(c) => c,
+        Err(err) => return ApolloProvisionResult::Unreachable(err.to_string()),
+    };
+
+    let endpoint = format!("{}/api/password", base_url.trim_end_matches('/'));
+    let resp = match client
+        .post(&endpoint)
+        .json(&serde_json::json!({
+            "currentUsername": "",
+            "currentPassword": "",
+            "newUsername": username.trim(),
+            "newPassword": password,
+            "confirmNewPassword": password,
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return ApolloProvisionResult::Unreachable(err.to_string()),
+    };
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+
+    if status.is_success() && parse_apollo_pin_response(&body).is_ok() {
+        return ApolloProvisionResult::Provisioned;
+    }
+
+    ApolloProvisionResult::AlreadyConfigured
+}
+
+/// Verifies Apollo Web UI credentials against `POST https://127.0.0.1:{web_port}/api/login`.
+pub async fn verify_apollo_credentials(
+    web_port: u16,
+    username: &str,
+    password: &str,
+) -> ApolloAuthCheck {
+    let base = format!("https://127.0.0.1:{web_port}");
+    verify_apollo_credentials_at_base(&base, username, password).await
+}
+
+/// Verifies Apollo Web UI credentials against an explicit Apollo Web API base URL.
+pub async fn verify_apollo_credentials_at_base(
+    base_url: &str,
+    username: &str,
+    password: &str,
+) -> ApolloAuthCheck {
+    let client = match build_local_apollo_client(Duration::from_secs(6)) {
+        Ok(c) => c,
+        Err(err) => return ApolloAuthCheck::Unreachable(err.to_string()),
+    };
+
+    let base = base_url.trim_end_matches('/');
+    let login_url = format!("{base}/api/login");
+    let resp = match client
+        .post(&login_url)
+        .json(&serde_json::json!({
+            "username": username.trim(),
+            "password": password,
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return ApolloAuthCheck::Unreachable(err.to_string()),
+    };
+
+    let status = resp.status();
+    if status.is_success() {
+        return ApolloAuthCheck::Valid;
+    }
+
+    if status.is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if loc.contains("/welcome") {
+            return ApolloAuthCheck::Unconfigured;
+        }
+    }
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        // Distinguish fresh unconfigured Apollo (which redirects `/` -> `/welcome`) from wrong password.
+        if let Ok(root_resp) = client.get(format!("{base}/")).send().await {
+            if root_resp.status().is_redirection() {
+                let loc = root_resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if loc.contains("/welcome") {
+                    return ApolloAuthCheck::Unconfigured;
+                }
+            }
+        }
+        return ApolloAuthCheck::Invalid;
+    }
+
+    // Legacy Sunshine fallback (no `/api/login` route -> probe `/api/config` with Basic Auth).
+    if status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        if let Ok(cfg_resp) = client
+            .get(format!("{base}/api/config"))
+            .basic_auth(username.trim(), Some(password))
+            .send()
+            .await
+        {
+            if cfg_resp.status().is_success() {
+                return ApolloAuthCheck::Valid;
+            }
+            if cfg_resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                || cfg_resp.status() == reqwest::StatusCode::FORBIDDEN
+            {
+                return ApolloAuthCheck::Invalid;
+            }
+        }
+    }
+
+    ApolloAuthCheck::Invalid
+}
+
 /// Submits a Moonlight/Apollo pairing PIN to `POST https://127.0.0.1:{web_port}/api/pin`
-/// accepting Apollo's self-signed localhost TLS certificate and authenticating via HTTP Basic Auth.
+/// accepting Apollo's self-signed localhost TLS certificate. Authenticates via Apollo 0.4+
+/// cookie login (`POST /api/login` -> `Cookie: auth=...`) and falls back to HTTP Basic Auth
+/// for older Sunshine servers.
 pub async fn submit_pin_to_apollo_api(
     web_port: u16,
     username: &str,
@@ -991,12 +1205,19 @@ pub async fn submit_pin_to_apollo_endpoint(
     };
 
     let client = build_local_apollo_client(Duration::from_secs(10))?;
-    let resp = client
-        .post(endpoint_url)
-        .basic_auth(trimmed_user, Some(password))
+
+    // Apollo 0.4+ uses cookie-based Web UI authentication (`POST /api/login` -> `Set-Cookie: auth=...`).
+    // Older Sunshine builds (and Basic Auth test mocks) do not expose `/api/login` (404/405), so we
+    // seamlessly fall back to HTTP Basic Auth in that case.
+    let mut auth_cookie: Option<String> = None;
+    let base_url = apollo_api_base_from_pin_endpoint(endpoint_url);
+    let login_url = format!("{base_url}/api/login");
+
+    let login_resp = client
+        .post(&login_url)
         .json(&serde_json::json!({
-            "pin": trimmed_pin,
-            "name": effective_name,
+            "username": trimmed_user,
+            "password": password,
         }))
         .send()
         .await
@@ -1006,7 +1227,60 @@ pub async fn submit_pin_to_apollo_endpoint(
             ))
         })?;
 
+    let login_status = login_resp.status();
+    if login_status.is_success() {
+        auth_cookie = extract_auth_cookie(login_resp.headers());
+    } else if login_status == reqwest::StatusCode::UNAUTHORIZED
+        || login_status == reqwest::StatusCode::FORBIDDEN
+    {
+        return Err(WinHostError::ApolloAuthFailed(format!(
+            "Apollo Web UI 认证失败 (HTTP {}): 请检查 Apollo 管理员账号密码",
+            login_status.as_u16()
+        )));
+    } else if login_status.is_redirection() {
+        let loc = login_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if loc.contains("/welcome") {
+            return Err(WinHostError::ApolloAuthFailed(
+                "Apollo Web UI 尚未完成初始化，请等待自动配置完成或前往设置重新检测".to_string(),
+            ));
+        }
+    }
+    // Note: 404/405 falls through to HTTP Basic Auth below.
+
+    let mut req = client.post(endpoint_url).json(&serde_json::json!({
+        "pin": trimmed_pin,
+        "name": effective_name,
+    }));
+
+    if let Some(cookie) = auth_cookie {
+        req = req.header(reqwest::header::COOKIE, cookie);
+    } else {
+        req = req.basic_auth(trimmed_user, Some(password));
+    }
+
+    let resp = req.send().await.map_err(|err| {
+        WinHostError::ApolloApiError(format!(
+            "无法连接 Apollo Web API ({endpoint_url}): {err}"
+        ))
+    })?;
+
     let status = resp.status();
+    if status.is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        return Err(WinHostError::ApolloAuthFailed(format!(
+            "Apollo Web UI 会话未认证或尚未初始化 (HTTP {} -> {loc})",
+            status.as_u16()
+        )));
+    }
+
     let body = resp.text().await.unwrap_or_default();
 
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -1025,6 +1299,27 @@ pub async fn submit_pin_to_apollo_endpoint(
     }
 
     parse_apollo_pin_response(&body)
+}
+
+fn apollo_api_base_from_pin_endpoint(endpoint_url: &str) -> String {
+    let trimmed = endpoint_url.trim_end_matches('/');
+    trimmed
+        .strip_suffix("/api/pin")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn extract_auth_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(raw) = val.to_str() {
+            let pair = raw.split(';').next().unwrap_or("").trim();
+            if pair.starts_with("auth=") && pair.len() > "auth=".len() {
+                return Some(pair.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Parses Apollo `/api/pin` HTTP 200 body (`{"status":"true"}`, `{"status":true}`, `"true"`, or `true`).
@@ -1068,9 +1363,25 @@ pub fn parse_apollo_pin_response(body: &str) -> Result<(), WinHostError> {
 fn build_local_apollo_client(timeout: Duration) -> Result<reqwest::Client, WinHostError> {
     reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .map_err(|err| WinHostError::ApolloApiError(format!("初始化 HTTP 客户端失败: {err}")))
+}
+
+#[cfg(target_os = "windows")]
+async fn try_start_apollo_windows_service() -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = tokio::process::Command::new("sc.exe");
+    cmd.args(["start", "ApolloService"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    match cmd.status().await {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
 }
 
 async fn probe_http_serverinfo(

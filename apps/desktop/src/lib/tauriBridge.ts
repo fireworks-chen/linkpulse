@@ -12,6 +12,7 @@ import type {
   QualityPreset,
   SessionRequest,
   WakeDeviceResponse,
+  WinHostStatus,
 } from "../types";
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
@@ -281,6 +282,46 @@ export async function updateAllowRemote(allow: boolean): Promise<LocalHostState>
   }
 }
 
+export async function fetchWinHostStatus(): Promise<WinHostStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      apollo_installed: false,
+      apollo_running: false,
+      zero_pin_ready: false,
+      needs_credentials: false,
+      apollo_username: null,
+      summary: "非 Windows 平台",
+    };
+  }
+  return invoke<WinHostStatus>("get_win_host_status");
+}
+
+export async function recheckWinHost(): Promise<WinHostStatus> {
+  if (!isTauriRuntime()) {
+    return fetchWinHostStatus();
+  }
+  try {
+    return await invoke<WinHostStatus>("recheck_win_host");
+  } catch (err) {
+    throw new Error(formatInvokeError(err));
+  }
+}
+
+export async function saveApolloCredentials(
+  username: string,
+  password: string
+): Promise<WinHostStatus> {
+  if (!isTauriRuntime()) {
+    return fetchWinHostStatus();
+  }
+  try {
+    return await invoke<WinHostStatus>("save_apollo_credentials", { username, password });
+  } catch (err) {
+    throw new Error(formatInvokeError(err));
+  }
+}
+
 export async function fetchQualityPreset(): Promise<QualityPreset> {
   if (!isTauriRuntime()) return "original";
   return invoke<QualityPreset>("get_quality_preset");
@@ -356,6 +397,8 @@ export async function subscribeEngineEvents(handlers: {
     target_device_id: string;
     reason: string;
   }) => void;
+  onWinHostStatus?: (status: WinHostStatus) => void;
+  onHostNotice?: (message: string) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
@@ -391,6 +434,12 @@ export async function subscribeEngineEvents(handlers: {
       reason: string;
     }>("linkpulse://session-ended", (event) => {
       handlers.onSessionEnded?.(event.payload);
+    }),
+    listen<WinHostStatus>("linkpulse://win-host-status", (event) => {
+      handlers.onWinHostStatus?.(event.payload);
+    }),
+    listen<string>("linkpulse://host-notice", (event) => {
+      handlers.onHostNotice?.(event.payload);
     }),
   ]);
 

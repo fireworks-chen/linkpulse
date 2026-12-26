@@ -14,8 +14,9 @@ use linkpulse_core::{
     storage::MemoryCredentialStore, EngineConfig, EngineEvent, LinkPulseEngine,
 };
 use linkpulse_host_win::{
-    inject_trusted_client_cert_at_path, probe_apollo_health, run_doctor,
-    submit_pin_to_apollo_endpoint, ApolloEnsureResult, ApolloEnvironment, ApolloSupervisor,
+    inject_trusted_client_cert_at_path, probe_apollo_health, provision_apollo_credentials_at_base,
+    run_doctor, submit_pin_to_apollo_endpoint, verify_apollo_credentials_at_base, ApolloAuthCheck,
+    ApolloEnsureResult, ApolloEnvironment, ApolloProvisionResult, ApolloSupervisor,
     ApolloSupervisorConfig, CertInjectionAction, HostRuntime, HostRuntimeConfig, WinHostError,
     SUNSHINE_STATE_FILE,
 };
@@ -796,4 +797,186 @@ async fn ensure_apollo_running_handles_not_managed_already_running_and_missing_b
         .await
         .expect_err("missing apollo binary should fail cleanly");
     assert!(matches!(err, WinHostError::ApolloBinaryNotFound(_)));
+}
+
+#[derive(Clone)]
+struct MockApolloCookieState {
+    creds: Arc<Mutex<Option<(String, String)>>>,
+    active_token: Arc<Mutex<Option<String>>>,
+    submitted_pins: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+#[derive(Deserialize)]
+struct ApolloLoginPayload {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApolloPasswordPayload {
+    current_username: String,
+    current_password: String,
+    new_username: String,
+    new_password: String,
+    confirm_new_password: String,
+}
+
+#[tokio::test]
+async fn apollo_046_cookie_auth_and_zero_touch_password_provisioning_e2e() {
+    let state = MockApolloCookieState {
+        creds: Arc::new(Mutex::new(None)),
+        active_token: Arc::new(Mutex::new(None)),
+        submitted_pins: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let app = Router::new()
+        .route(
+            "/",
+            get(|State(st): State<MockApolloCookieState>| async move {
+                if st.creds.lock().unwrap().is_none() {
+                    return (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/welcome")],
+                        String::new(),
+                    );
+                }
+                (StatusCode::OK, [(header::LOCATION, "")], "OK".to_string())
+            }),
+        )
+        .route(
+            "/api/password",
+            post(
+                |State(st): State<MockApolloCookieState>,
+                 Json(payload): Json<ApolloPasswordPayload>| async move {
+                    let mut guard = st.creds.lock().unwrap();
+                    if let Some((ref cur_u, ref cur_p)) = *guard {
+                        if &payload.current_username != cur_u || &payload.current_password != cur_p {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                r#"{"status":false,"error":"Invalid Current Credentials"}"#
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if payload.new_username.is_empty()
+                        || payload.new_password.is_empty()
+                        || payload.new_password != payload.confirm_new_password
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            r#"{"status":false,"error":"Password Mismatch"}"#.to_string(),
+                        );
+                    }
+                    *guard = Some((payload.new_username, payload.new_password));
+                    (StatusCode::OK, r#"{"status":true}"#.to_string())
+                },
+            ),
+        )
+        .route(
+            "/api/login",
+            post(
+                |State(st): State<MockApolloCookieState>,
+                 Json(payload): Json<ApolloLoginPayload>| async move {
+                    let guard = st.creds.lock().unwrap();
+                    match &*guard {
+                        Some((u, p)) if u == &payload.username && p == &payload.password => {
+                            let token = "apollo-session-token-xyz".to_string();
+                            *st.active_token.lock().unwrap() = Some(token.clone());
+                            (
+                                StatusCode::OK,
+                                [(
+                                    header::SET_COOKIE,
+                                    format!(
+                                        "auth={token}; Secure; SameSite=Strict; Max-Age=2592000; Path=/"
+                                    ),
+                                )],
+                                String::new(),
+                            )
+                        }
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            [(header::SET_COOKIE, String::new())],
+                            String::new(),
+                        ),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/pin",
+            post(
+                |State(st): State<MockApolloCookieState>,
+                 headers: HeaderMap,
+                 Json(payload): Json<PinPayload>| async move {
+                    let expected = st.active_token.lock().unwrap().clone();
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    let expected_cookie = expected.map(|t| format!("auth={t}"));
+                    if expected_cookie.as_deref() != Some(cookie) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            r#"{"status":false,"error":"Unauthorized"}"#.to_string(),
+                        );
+                    }
+                    st.submitted_pins
+                        .lock()
+                        .unwrap()
+                        .push((payload.pin, payload.name));
+                    (StatusCode::OK, r#"{"status":true}"#.to_string())
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Fresh Apollo reports Unconfigured before provisioning
+    assert_eq!(
+        verify_apollo_credentials_at_base(&base_url, "linkpulse", "secret-123").await,
+        ApolloAuthCheck::Unconfigured
+    );
+
+    // 2. First-run zero-touch provisioning succeeds
+    assert_eq!(
+        provision_apollo_credentials_at_base(&base_url, "linkpulse", "secret-123").await,
+        ApolloProvisionResult::Provisioned
+    );
+
+    // 3. Re-provisioning after credentials are set returns AlreadyConfigured
+    assert_eq!(
+        provision_apollo_credentials_at_base(&base_url, "other", "other-pass").await,
+        ApolloProvisionResult::AlreadyConfigured
+    );
+
+    // 4. Verify credentials passes for valid password and rejects wrong password
+    assert_eq!(
+        verify_apollo_credentials_at_base(&base_url, "linkpulse", "secret-123").await,
+        ApolloAuthCheck::Valid
+    );
+    assert_eq!(
+        verify_apollo_credentials_at_base(&base_url, "linkpulse", "wrong").await,
+        ApolloAuthCheck::Invalid
+    );
+
+    // 5. Submitting PIN authenticates via /api/login cookie and sends Cookie: auth=... to /api/pin
+    let pin_endpoint = format!("{base_url}/api/pin");
+    submit_pin_to_apollo_endpoint(
+        &pin_endpoint,
+        "linkpulse",
+        "secret-123",
+        "8421",
+        "MacBook Pro",
+    )
+    .await
+    .expect("cookie-auth /api/pin should succeed");
+
+    let pins = state.submitted_pins.lock().unwrap();
+    assert_eq!(pins.as_slice(), &[("8421".to_string(), "MacBook Pro".to_string())]);
 }

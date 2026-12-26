@@ -362,7 +362,12 @@ impl LiveStreamingController {
                 on_input,
                 on_control,
             })
-            .map_err(|err| format!("创建原生 GPU 串流窗口失败: {err}"))?,
+            .map_err(|err| match err {
+                NativePlayerError::UnsupportedPlatform(os) if os == "windows" => {
+                    "Windows 主控端原生 D3D11 串流窗口将在 Phase 2B 补齐；当前 Windows 版已完整集成被控托管（Apollo + SudoVDA 免 PIN 秒连），请从 Mac 主控端点击「进入桌面」连接本机".to_string()
+                }
+                other => format!("创建原生 GPU 串流窗口失败: {other}"),
+            })?,
         );
 
         let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {

@@ -11,9 +11,12 @@ import {
   fetchDevices,
   fetchLocalHostState,
   fetchQualityPreset,
+  fetchWinHostStatus,
   isTauriRuntime,
   logoutAccount,
+  recheckWinHost,
   refreshDevices,
+  saveApolloCredentials,
   saveServerUrl,
   sendWakeOnLan,
   startRemoteSession,
@@ -31,6 +34,7 @@ import {
   type LocalHostState,
   type QualityPreset,
   type UserProfile,
+  type WinHostStatus,
 } from "./types";
 
 function explicitScreenFromUrl(): AppScreen | null {
@@ -55,6 +59,7 @@ export function App() {
   );
   const [quality, setQuality] = useState<QualityPreset>("original");
   const [hostState, setHostState] = useState<LocalHostState>(DEFAULT_LOCAL_HOST);
+  const [winHostStatus, setWinHostStatus] = useState<WinHostStatus | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [serverUrl, setServerUrl] = useState<string>(DEFAULT_SERVER_URL);
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected");
@@ -86,11 +91,12 @@ export function App() {
     let unlisten: (() => void) | undefined;
 
     const bootstrap = async () => {
-      const [auth, host, preset, loadedDevices] = await Promise.all([
+      const [auth, host, preset, loadedDevices, winHost] = await Promise.all([
         fetchAuthState(),
         fetchLocalHostState(),
         fetchQualityPreset(),
         fetchDevices(),
+        fetchWinHostStatus(),
       ]);
 
       if (!active) return;
@@ -99,6 +105,7 @@ export function App() {
       setUser(auth.user);
       setConnectionState(auth.connection_state);
       setHostState(host);
+      setWinHostStatus(winHost);
       setQuality(preset);
       setDevices(loadedDevices);
       syncSelectedDevice(loadedDevices);
@@ -126,6 +133,12 @@ export function App() {
         },
         onSessionEnded: ({ reason }) => {
           showNotice(reason);
+        },
+        onWinHostStatus: (status) => {
+          setWinHostStatus(status);
+        },
+        onHostNotice: (message) => {
+          showNotice(message);
         },
       });
     };
@@ -220,6 +233,22 @@ export function App() {
     }
   };
 
+  const handleRecheckWinHost = async () => {
+    try {
+      const status = await recheckWinHost();
+      setWinHostStatus(status);
+      showNotice(status.summary);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "检测 Windows 被控服务失败");
+    }
+  };
+
+  const handleSaveApolloCredentials = async (username: string, password: string) => {
+    const status = await saveApolloCredentials(username, password);
+    setWinHostStatus(status);
+    showNotice("Apollo 凭据已保存，免 PIN 自动配对已就绪");
+  };
+
   const handleSelectQuality = async (next: QualityPreset) => {
     setQuality(next);
     try {
@@ -299,10 +328,13 @@ export function App() {
           quality={quality}
           onSelectQuality={(q) => void handleSelectQuality(q)}
           hostState={hostState}
+          winHostStatus={winHostStatus}
           user={user}
           serverUrl={serverUrl}
           connectionState={connectionState}
           onToggleAllowRemote={() => void handleToggleAllowRemote()}
+          onRecheckWinHost={handleRecheckWinHost}
+          onSaveApolloCredentials={handleSaveApolloCredentials}
           onSaveServerUrl={handleSaveServerUrl}
           onRefreshDevices={handleRefreshDevices}
           onEnterDesktop={(viewOnly) => void handleEnterDesktop(viewOnly)}
