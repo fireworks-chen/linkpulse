@@ -5,10 +5,12 @@ fn main() {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"),
     );
-    let ml_root = manifest_dir
-        .join("../../third_party/moonlight-common-c")
-        .canonicalize()
-        .expect("failed to locate third_party/moonlight-common-c");
+    let ml_root = strip_windows_verbatim_prefix(
+        manifest_dir
+            .join("../../third_party/moonlight-common-c")
+            .canonicalize()
+            .expect("failed to locate third_party/moonlight-common-c"),
+    );
 
     let target_family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -133,6 +135,18 @@ fn main() {
         println!("cargo:rustc-link-lib=ws2_32");
         println!("cargo:rustc-link-lib=winmm");
     }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
 }
 
 fn emit_rerun_directives(ml_root: &Path) {

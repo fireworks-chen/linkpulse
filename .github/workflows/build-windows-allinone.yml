@@ -81,7 +81,7 @@ jobs:
       - name: Run Rust workspace unit and integration tests
         shell: pwsh
         run: |
-          cargo test -p linkpulse-proto -p linkpulse-core -p linkpulse-stream -p linkpulse-player-native -p linkpulse-host-win -p linkpulse-server
+          cargo test --release -p linkpulse-proto -p linkpulse-core -p linkpulse-stream -p linkpulse-player-native -p linkpulse-host-win -p linkpulse-server
 
       - name: Build release Tauri desktop app and companion tools
         shell: pwsh
