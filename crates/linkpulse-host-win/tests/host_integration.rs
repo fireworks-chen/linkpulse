@@ -1,0 +1,799 @@
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use linkpulse_core::{
+    storage::MemoryCredentialStore, EngineConfig, EngineEvent, LinkPulseEngine,
+};
+use linkpulse_host_win::{
+    inject_trusted_client_cert_at_path, probe_apollo_health, run_doctor,
+    submit_pin_to_apollo_endpoint, ApolloEnsureResult, ApolloEnvironment, ApolloSupervisor,
+    ApolloSupervisorConfig, CertInjectionAction, HostRuntime, HostRuntimeConfig, WinHostError,
+    SUNSHINE_STATE_FILE,
+};
+use linkpulse_proto::{
+    ConnectionState, DeviceStatus, QualityPreset, SessionRequest, SignalingMessage,
+};
+use linkpulse_server::{build_router, db::Database, AppState};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct RecordedPinRequest {
+    auth_header: Option<String>,
+    pin: String,
+    name: String,
+}
+
+#[derive(Clone)]
+struct MockApolloState {
+    expected_basic_auth: String,
+    response_mode: Arc<Mutex<MockPinResponseMode>>,
+    recorded: Arc<Mutex<Vec<RecordedPinRequest>>>,
+}
+
+#[derive(Debug, Clone)]
+enum MockPinResponseMode {
+    StatusStringTrue,
+    StatusBoolTrue,
+    PlainTrue,
+    StatusStringFalse(String),
+}
+
+#[derive(Deserialize)]
+struct PinPayload {
+    pin: String,
+    name: String,
+}
+
+async fn mock_apollo_pin_handler(
+    State(state): State<MockApolloState>,
+    headers: HeaderMap,
+    Json(payload): Json<PinPayload>,
+) -> (StatusCode, String) {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    state.recorded.lock().unwrap().push(RecordedPinRequest {
+        auth_header: auth_header.clone(),
+        pin: payload.pin,
+        name: payload.name,
+    });
+
+    if auth_header.as_deref() != Some(state.expected_basic_auth.as_str()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            r#"{"status":"false","error":"Unauthorized"}"#.to_string(),
+        );
+    }
+
+    let mode = state.response_mode.lock().unwrap().clone();
+    match mode {
+        MockPinResponseMode::StatusStringTrue => {
+            (StatusCode::OK, r#"{"status":"true"}"#.to_string())
+        }
+        MockPinResponseMode::StatusBoolTrue => (StatusCode::OK, r#"{"status":true}"#.to_string()),
+        MockPinResponseMode::PlainTrue => (StatusCode::OK, r#""true""#.to_string()),
+        MockPinResponseMode::StatusStringFalse(err) => (
+            StatusCode::OK,
+            json!({"status": "false", "error": err}).to_string(),
+        ),
+    }
+}
+
+async fn spawn_mock_apollo_web_server(
+    username: &str,
+    password: &str,
+    mode: MockPinResponseMode,
+) -> (String, u16, MockApolloState) {
+    let expected = format!(
+        "Basic {}",
+        base64_encode(format!("{username}:{password}").as_bytes())
+    );
+    let state = MockApolloState {
+        expected_basic_auth: expected,
+        response_mode: Arc::new(Mutex::new(mode)),
+        recorded: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let app = Router::new()
+        .route("/", get(|| async { (StatusCode::OK, "Apollo Web UI") }))
+        .route("/api/pin", post(mock_apollo_pin_handler))
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    (format!("http://{addr}"), addr.port(), state)
+}
+
+async fn spawn_control_server() -> String {
+    let db = Database::open_in_memory().expect("in-memory db");
+    let state = AppState::new(db, "win-host-e2e-jwt-secret-key-0123456789".to_string());
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn wait_for_condition<F>(mut check: F, timeout: Duration)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if check() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for condition"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+/// Minimal RFC 4648 base64 encoder for asserting HTTP Basic Auth header in tests.
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn submit_pin_to_apollo_verifies_basic_auth_json_and_error_cases() {
+    let (base_url, _port, state) =
+        spawn_mock_apollo_web_server("apollo-admin", "P@ssw0rd!", MockPinResponseMode::StatusStringTrue)
+            .await;
+    let endpoint = format!("{base_url}/api/pin");
+
+    // 1. Success with {"status":"true"}
+    submit_pin_to_apollo_endpoint(&endpoint, "apollo-admin", "P@ssw0rd!", "4829", "MacBook Pro")
+        .await
+        .expect("submit_pin should succeed");
+
+    {
+        let recorded = state.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].auth_header.as_deref(),
+            Some(state.expected_basic_auth.as_str())
+        );
+        assert_eq!(recorded[0].pin, "4829");
+        assert_eq!(recorded[0].name, "MacBook Pro");
+    }
+
+    // 2. Success with {"status":true} and default name fallback when empty
+    *state.response_mode.lock().unwrap() = MockPinResponseMode::StatusBoolTrue;
+    submit_pin_to_apollo_endpoint(&endpoint, "apollo-admin", "P@ssw0rd!", "1234", "   ")
+        .await
+        .expect("submit_pin bool true should succeed");
+    assert_eq!(state.recorded.lock().unwrap()[1].name, "LinkPulse Client");
+
+    // 3. Success with plain `"true"`
+    *state.response_mode.lock().unwrap() = MockPinResponseMode::PlainTrue;
+    submit_pin_to_apollo_endpoint(&endpoint, "apollo-admin", "P@ssw0rd!", "9999", "iPad")
+        .await
+        .expect("submit_pin plain true should succeed");
+
+    // 4. Failure when Apollo rejects PIN (HTTP 200 + {"status":"false"})
+    *state.response_mode.lock().unwrap() =
+        MockPinResponseMode::StatusStringFalse("no pending pin challenge".to_string());
+    let err = submit_pin_to_apollo_endpoint(&endpoint, "apollo-admin", "P@ssw0rd!", "0000", "Mac")
+        .await
+        .expect_err("rejected PIN should return error");
+    assert!(matches!(err, WinHostError::ApolloPinRejected(_)));
+
+    // 5. Failure on wrong Basic Auth credentials (HTTP 401)
+    *state.response_mode.lock().unwrap() = MockPinResponseMode::StatusStringTrue;
+    let auth_err =
+        submit_pin_to_apollo_endpoint(&endpoint, "apollo-admin", "wrong-pass", "4829", "Mac")
+            .await
+            .expect_err("wrong password should fail with ApolloAuthFailed");
+    assert!(matches!(auth_err, WinHostError::ApolloAuthFailed(_)));
+
+    // 6. Failure when username is empty
+    let missing_err = submit_pin_to_apollo_endpoint(&endpoint, "", "pw", "4829", "Mac")
+        .await
+        .expect_err("empty username should fail");
+    assert!(matches!(missing_err, WinHostError::MissingApolloCredentials));
+}
+
+#[test]
+fn sunshine_state_json_deduplicates_across_cert_and_uuid_and_preserves_file_on_corrupt_json() {
+    let dir = std::env::temp_dir().join(format!("lp-host-dedup-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join(SUNSHINE_STATE_FILE);
+
+    let cert_x = "-----BEGIN CERTIFICATE-----\nCERT_X_BODY\n-----END CERTIFICATE-----\n";
+    let cert_y = "-----BEGIN CERTIFICATE-----\nCERT_Y_BODY\n-----END CERTIFICATE-----\n";
+
+    // Seed with two conflicting entries: one matches cert_x, another matches uuid-target.
+    let seeded = json!({
+        "apollo_meta": { "version": "0.3.0" },
+        "root": {
+            "uniqueid": "SERVER-UID-1",
+            "named_devices": [
+                {
+                    "uuid": "old-uid",
+                    "name": "Old Mac",
+                    "cert": cert_x,
+                    "perm": 255
+                },
+                {
+                    "uuid": "uuid-target",
+                    "name": "Duplicate Entry",
+                    "cert": cert_y
+                }
+            ]
+        }
+    });
+    fs::write(&state_path, serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+
+    let outcome = inject_trusted_client_cert_at_path(
+        &state_path,
+        cert_x,
+        Some("uuid-target"),
+        Some("MacBook Pro M4"),
+    )
+    .expect("deduplicate across cert and uuid");
+    assert_eq!(outcome.action, CertInjectionAction::Updated);
+    assert_eq!(outcome.removed_duplicates, 1);
+    assert!(outcome.backup_path.as_ref().is_some_and(|p| p.is_file()));
+
+    let updated: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(updated["apollo_meta"]["version"], "0.3.0");
+    assert_eq!(updated["root"]["uniqueid"], "SERVER-UID-1");
+    let devices = updated["root"]["named_devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["uuid"], "uuid-target");
+    assert_eq!(devices[0]["name"], "MacBook Pro M4");
+    assert_eq!(devices[0]["perm"], 255);
+
+    // Corrupt JSON must error and never destroy the existing file
+    let corrupt_path = dir.join("corrupt_state.json");
+    fs::write(&corrupt_path, "{ not valid json").unwrap();
+    assert!(inject_trusted_client_cert_at_path(&corrupt_path, cert_x, None, None).is_err());
+    assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "{ not valid json");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn apollo_health_probe_and_doctor_report_succeed_against_mock_services() {
+    // 1. Mock Apollo HTTP /serverinfo
+    let serverinfo_app = Router::new().route(
+        "/serverinfo",
+        get(|| async {
+            (
+                StatusCode::OK,
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200">
+  <hostname>WIN11-WORKSTATION</hostname>
+  <appversion>7.1.431.-1</appversion>
+  <HttpsPort>47984</HttpsPort>
+  <PairStatus>0</PairStatus>
+</root>"#,
+            )
+        }),
+    );
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(http_listener, serverinfo_app).await.unwrap();
+    });
+
+    // 2. Mock Apollo HTTPS TCP listener
+    let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_port = https_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((_sock, _)) = https_listener.accept().await {}
+    });
+
+    // 3. Mock Apollo Web UI server
+    let (web_base_url, web_port, _state) =
+        spawn_mock_apollo_web_server("admin", "pass", MockPinResponseMode::StatusStringTrue).await;
+
+    // 4. Real Control Server
+    let control_url = spawn_control_server().await;
+
+    // Verify probe_apollo_health directly on HTTP + TCP listeners
+    let env = ApolloEnvironment {
+        binary_path: None,
+        config_dir: None,
+        state_file_path: None,
+        config_file_path: None,
+        http_port,
+        https_port,
+        web_port,
+    };
+    let raw_health = probe_apollo_health(&env).await;
+    assert!(raw_health.http_port.reachable);
+    assert!(raw_health.https_port.reachable);
+    assert!(raw_health.web_ui_port.reachable);
+    assert_eq!(
+        raw_health
+            .server_info
+            .as_ref()
+            .and_then(|s| s.hostname.as_deref()),
+        Some("WIN11-WORKSTATION")
+    );
+
+    // Verify run_doctor end-to-end with control server + mock Apollo endpoints
+    let temp_dir = std::env::temp_dir().join(format!("lp-doctor-{}", Uuid::new_v4()));
+    let doctor_cfg = HostRuntimeConfig {
+        data_dir: temp_dir.clone(),
+        server_url: Some(control_url),
+        apollo_user: Some("admin".to_string()),
+        apollo_pass: Some("pass".to_string()),
+        apollo_http_port: Some(http_port),
+        apollo_https_port: Some(https_port),
+        apollo_web_port: Some(web_port),
+        apollo_api_base_url: Some(web_base_url),
+        ..Default::default()
+    };
+
+    let report = run_doctor(&doctor_cfg).await;
+    assert!(report.apollo.ready);
+    assert!(report.apollo_credentials_configured);
+    assert!(report.control_server.reachable);
+    assert!(!report.network.local_ipv4.is_empty());
+    assert!(!report.sudovda_guidance.is_empty());
+
+    let text = report.format_human_readable();
+    assert!(text.contains("WIN11-WORKSTATION"));
+    assert!(text.contains("SudoVDA"));
+    assert!(text.contains("Control Server 连通性: [OK]"));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
+    let server_url = spawn_control_server().await;
+    let (apollo_base_url, apollo_web_port, mock_apollo) =
+        spawn_mock_apollo_web_server("admin", "apollo-secret", MockPinResponseMode::StatusStringTrue)
+            .await;
+
+    let temp_root = std::env::temp_dir().join(format!("lp-e2e-winhost-{}", Uuid::new_v4()));
+    let apollo_cfg_dir = temp_root.join("apollo-config");
+    fs::create_dir_all(&apollo_cfg_dir).unwrap();
+    let state_path = apollo_cfg_dir.join(SUNSHINE_STATE_FILE);
+    fs::write(
+        &state_path,
+        r#"{"root":{"uniqueid":"HOST-1","named_devices":[]},"keep_me":true}"#,
+    )
+    .unwrap();
+
+    // 1. Start Windows Host Runtime (registers account & joins Control Server WS)
+    let host_cfg = HostRuntimeConfig {
+        data_dir: temp_root.join("host-data"),
+        server_url: Some(server_url.clone()),
+        account: Some("workstation@linkpulse.dev".to_string()),
+        password: Some("strong-pass-123".to_string()),
+        register: true,
+        device_name: Some("主力工作站".to_string()),
+        apollo_user: Some("admin".to_string()),
+        apollo_pass: Some("apollo-secret".to_string()),
+        apollo_web_port: Some(apollo_web_port),
+        apollo_config_dir: Some(apollo_cfg_dir.clone()),
+        apollo_api_base_url: Some(apollo_base_url.clone()),
+        enable_mdns: false,
+        rtt_probe_interval: Duration::from_secs(10),
+        ..Default::default()
+    };
+
+    let host_runtime = HostRuntime::start(host_cfg)
+        .await
+        .expect("start host runtime");
+    let host_device_id = host_runtime.local_host_state().device_id.clone();
+
+    // 2. Start Mac Controller Engine under the same account
+    let mut ctrl_cfg = EngineConfig::new(temp_root.join("ctrl-data"));
+    ctrl_cfg.server_url_override = Some(server_url.clone());
+    ctrl_cfg.device_name_override = Some("MacBook Pro".to_string());
+    ctrl_cfg.enable_mdns = false;
+    ctrl_cfg.rtt_probe_interval = Duration::from_secs(10);
+
+    let controller =
+        LinkPulseEngine::start_with_store(ctrl_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start controller engine");
+    let mut ctrl_rx = controller.subscribe();
+
+    controller
+        .login(
+            "workstation@linkpulse.dev".to_string(),
+            "strong-pass-123".to_string(),
+        )
+        .await
+        .expect("controller login");
+
+    // Wait until controller sees Windows Host online
+    wait_for_condition(
+        || {
+            controller
+                .devices()
+                .iter()
+                .any(|d| d.device_id == host_device_id && d.status == DeviceStatus::Online)
+        },
+        Duration::from_secs(8),
+    )
+    .await;
+
+    // 3. Controller requests SessionGrant with client_cert_pem -> triggers SilentPairReceived on Host
+    let client_cert =
+        "-----BEGIN CERTIFICATE-----\nMACBOOK_CLIENT_CERT_PEM\n-----END CERTIFICATE-----\n";
+    let (grant, _route) = controller
+        .request_session_grant(&SessionRequest {
+            target_device_id: host_device_id.clone(),
+            quality: QualityPreset::Original,
+            view_only: false,
+            virtual_display: true,
+            client_width: 2560,
+            client_height: 1600,
+            client_fps: 120,
+            client_cert_pem: Some(client_cert.to_string()),
+            client_unique_id: Some("0123456789abcdef".to_string()),
+            client_name: Some("MacBook Pro".to_string()),
+        })
+        .await
+        .expect("request session grant");
+
+    // Controller receives SilentPairResult from Host confirming sunshine_state.json injection
+    // (Allow enough time for LinkPulseEngine's initial Snapshot RTT probes to finish draining.)
+    let mut got_state_json_ack = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(EngineEvent::SilentPairResult {
+            session_id,
+            target_device_id,
+            success,
+            method,
+            error,
+        })) = tokio::time::timeout(Duration::from_millis(400), ctrl_rx.recv()).await
+        {
+            if session_id == grant.session_id && method == "apollo_state_json" {
+                assert_eq!(target_device_id, host_device_id);
+                assert!(success, "expected state json injection success, got err={error:?}");
+                assert!(error.is_none());
+                got_state_json_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_state_json_ack,
+        "controller should receive SilentPairResult (apollo_state_json)"
+    );
+
+    // Verify sunshine_state.json was updated and .bak was created while preserving unknown keys
+    assert!(apollo_cfg_dir.join("sunshine_state.json.bak").is_file());
+    let state_doc: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state_doc["keep_me"], true);
+    assert_eq!(state_doc["root"]["named_devices"][0]["uuid"], "0123456789abcdef");
+    assert_eq!(state_doc["root"]["named_devices"][0]["name"], "MacBook Pro");
+
+    // 4. Controller triggers zero-PIN silent pairing via SilentPairPinRequested
+    controller
+        .send_signaling(SignalingMessage::SilentPairPinRequested {
+            session_id: grant.session_id,
+            target_device_id: host_device_id.clone(),
+            pin: "7391".to_string(),
+            client_name: "MacBook Pro".to_string(),
+            client_unique_id: "0123456789abcdef".to_string(),
+        })
+        .await
+        .expect("send SilentPairPinRequested");
+
+    // Controller receives SilentPairResult { success: true, method: "apollo_api_pin" }
+    let mut got_pin_ack = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(EngineEvent::SilentPairResult {
+            session_id,
+            target_device_id,
+            success,
+            method,
+            error,
+        })) = tokio::time::timeout(Duration::from_millis(400), ctrl_rx.recv()).await
+        {
+            if session_id == grant.session_id && method == "apollo_api_pin" {
+                assert_eq!(target_device_id, host_device_id);
+                assert!(success, "expected apollo_api_pin success, got err={error:?}");
+                assert!(error.is_none());
+                got_pin_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_pin_ack,
+        "controller should receive SilentPairResult (apollo_api_pin, success=true)"
+    );
+
+    // Confirm mock Apollo /api/pin received exact Basic Auth + JSON payload
+    {
+        let recorded = mock_apollo.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].auth_header.as_deref(),
+            Some(mock_apollo.expected_basic_auth.as_str())
+        );
+        assert_eq!(recorded[0].pin, "7391");
+        assert_eq!(recorded[0].name, "MacBook Pro");
+    }
+
+    // 5. Shut down Host, wait for Offline transition, then restart with ZERO account/password/apollo flags!
+    host_runtime.shutdown().await;
+
+    wait_for_condition(
+        || {
+            controller
+                .devices()
+                .iter()
+                .any(|d| d.device_id == host_device_id && d.status == DeviceStatus::Offline)
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let zero_flag_cfg = HostRuntimeConfig {
+        data_dir: temp_root.join("host-data"),
+        apollo_api_base_url: Some(apollo_base_url),
+        enable_mdns: false,
+        rtt_probe_interval: Duration::from_secs(10),
+        ..Default::default()
+    };
+    let restarted_host = HostRuntime::start(zero_flag_cfg)
+        .await
+        .expect("zero-flag restart should reuse persisted JWT and Apollo credentials");
+    assert_eq!(restarted_host.local_host_state().device_id, host_device_id);
+    assert_eq!(restarted_host.local_host_state().device_name, "主力工作站");
+    assert!(restarted_host.resolved_config().apollo_credentials_configured);
+
+    // Wait until restarted host is connected and controller observes it back Online
+    wait_for_condition(
+        || {
+            restarted_host.auth_state().connection_state == ConnectionState::Connected
+                && controller
+                    .devices()
+                    .iter()
+                    .any(|d| d.device_id == host_device_id && d.status == DeviceStatus::Online)
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // Trigger another PIN pairing on the zero-flag restarted host
+    let session2 = Uuid::new_v4();
+    controller
+        .send_signaling(SignalingMessage::SilentPairPinRequested {
+            session_id: session2,
+            target_device_id: host_device_id.clone(),
+            pin: "5512".to_string(),
+            client_name: "MacBook Pro".to_string(),
+            client_unique_id: "0123456789abcdef".to_string(),
+        })
+        .await
+        .expect("send second SilentPairPinRequested");
+
+    let mut got_second_pin_ack = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(EngineEvent::SilentPairResult {
+            session_id,
+            success,
+            method,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(400), ctrl_rx.recv()).await
+        {
+            if session_id == session2 && method == "apollo_api_pin" {
+                assert!(success);
+                got_second_pin_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_second_pin_ack,
+        "restarted zero-flag host should complete silent PIN pairing using persisted Apollo credentials"
+    );
+    assert_eq!(mock_apollo.recorded.lock().unwrap().len(), 2);
+    assert_eq!(mock_apollo.recorded.lock().unwrap()[1].pin, "5512");
+
+    restarted_host.shutdown().await;
+    controller.shutdown().await;
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[tokio::test]
+async fn end_to_end_silent_pairing_reports_apollo_auth_failure_cleanly() {
+    let server_url = spawn_control_server().await;
+    let (apollo_base_url, apollo_web_port, _mock_apollo) =
+        spawn_mock_apollo_web_server("admin", "correct-pass", MockPinResponseMode::StatusStringTrue)
+            .await;
+
+    let temp_root = std::env::temp_dir().join(format!("lp-e2e-authfail-{}", Uuid::new_v4()));
+
+    // Host configured with wrong Apollo password
+    let host_cfg = HostRuntimeConfig {
+        data_dir: temp_root.join("host-data"),
+        server_url: Some(server_url.clone()),
+        account: Some("authfail@linkpulse.dev".to_string()),
+        password: Some("strong-pass-123".to_string()),
+        register: true,
+        device_name: Some("测试工作站".to_string()),
+        apollo_user: Some("admin".to_string()),
+        apollo_pass: Some("wrong-pass".to_string()),
+        apollo_web_port: Some(apollo_web_port),
+        apollo_api_base_url: Some(apollo_base_url),
+        enable_mdns: false,
+        rtt_probe_interval: Duration::from_secs(10),
+        ..Default::default()
+    };
+
+    let host_runtime = HostRuntime::start_with_store(
+        host_cfg,
+        Arc::new(MemoryCredentialStore::default()),
+        false,
+    )
+    .await
+    .expect("start host runtime");
+    let host_device_id = host_runtime.local_host_state().device_id.clone();
+
+    let mut ctrl_cfg = EngineConfig::new(temp_root.join("ctrl-data"));
+    ctrl_cfg.server_url_override = Some(server_url);
+    ctrl_cfg.enable_mdns = false;
+    ctrl_cfg.rtt_probe_interval = Duration::from_secs(10);
+
+    let controller =
+        LinkPulseEngine::start_with_store(ctrl_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start controller");
+    let mut ctrl_rx = controller.subscribe();
+    controller
+        .login(
+            "authfail@linkpulse.dev".to_string(),
+            "strong-pass-123".to_string(),
+        )
+        .await
+        .expect("controller login");
+
+    wait_for_condition(
+        || {
+            controller
+                .devices()
+                .iter()
+                .any(|d| d.device_id == host_device_id && d.status == DeviceStatus::Online)
+        },
+        Duration::from_secs(8),
+    )
+    .await;
+
+    let session_id = Uuid::new_v4();
+    controller
+        .send_signaling(SignalingMessage::SilentPairPinRequested {
+            session_id,
+            target_device_id: host_device_id.clone(),
+            pin: "1111".to_string(),
+            client_name: "MacBook Pro".to_string(),
+            client_unique_id: "fedcba9876543210".to_string(),
+        })
+        .await
+        .expect("send SilentPairPinRequested");
+
+    let mut got_failure = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(EngineEvent::SilentPairResult {
+            session_id: sid,
+            success,
+            method,
+            error,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(400), ctrl_rx.recv()).await
+        {
+            if sid == session_id && method == "apollo_api_pin" {
+                assert!(!success);
+                assert!(
+                    error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("401") || e.contains("认证失败")),
+                    "expected 401 auth failure message, got {error:?}"
+                );
+                got_failure = true;
+                break;
+            }
+        }
+    }
+    assert!(got_failure, "controller should receive failure SilentPairResult on 401");
+
+    host_runtime.shutdown().await;
+    controller.shutdown().await;
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[tokio::test]
+async fn ensure_apollo_running_handles_not_managed_already_running_and_missing_binary() {
+    // 1. Not managed -> returns NotManaged
+    let sup_unmanaged = ApolloSupervisor::new(ApolloSupervisorConfig {
+        manage_apollo: false,
+        ..Default::default()
+    });
+    assert_eq!(
+        sup_unmanaged.ensure_apollo_running().await.unwrap(),
+        ApolloEnsureResult::NotManaged
+    );
+
+    // 2. Port already listening -> returns AlreadyRunning without spawning anything
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_port = listener.local_addr().unwrap().port();
+    let _accept_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {}
+    });
+    let sup_running = ApolloSupervisor::new(ApolloSupervisorConfig {
+        http_port: open_port,
+        manage_apollo: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        sup_running.ensure_apollo_running().await.unwrap(),
+        ApolloEnsureResult::AlreadyRunning
+    );
+
+    // 3. Port closed and explicit non-existent binary -> returns ApolloBinaryNotFound
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let missing_bin = std::env::temp_dir().join(format!("nonexistent-apollo-{}", Uuid::new_v4()));
+    let sup_missing = ApolloSupervisor::new(ApolloSupervisorConfig {
+        binary_path: Some(missing_bin),
+        http_port: closed_port,
+        manage_apollo: true,
+        ..Default::default()
+    });
+    let err = sup_missing
+        .ensure_apollo_running()
+        .await
+        .expect_err("missing apollo binary should fail cleanly");
+    assert!(matches!(err, WinHostError::ApolloBinaryNotFound(_)));
+}
