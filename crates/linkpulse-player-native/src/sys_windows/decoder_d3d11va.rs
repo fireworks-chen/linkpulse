@@ -23,7 +23,9 @@ use windows::core::{GUID, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
     FreeLibrary, HMODULE, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
-use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, ID3D11VideoDevice, D3D11_TEXTURE2D_DESC,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
@@ -1027,14 +1029,15 @@ impl Drop for FfmpegD3d11Decoder {
 // ============================================================================
 
 /// Keeps an `IMFSample` alive while the D3D11 renderer draws from its `IMFDXGIBuffer` texture.
+#[allow(dead_code)]
 struct MfSampleKeepAlive(IMFSample);
 
 unsafe impl Send for MfSampleKeepAlive {}
 unsafe impl Sync for MfSampleKeepAlive {}
 
 struct MfH264Decoder {
-    mft: IMFTransform,
-    _dxgi_manager: Option<IMFDXGIDeviceManager>,
+    mft: Option<IMFTransform>,
+    dxgi_manager: Option<IMFDXGIDeviceManager>,
     width: u32,
     height: u32,
     need_co_uninit: bool,
@@ -1085,18 +1088,24 @@ impl MfH264Decoder {
                     let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
                 }
 
-                // Attempt to bind D3D11VA DXGI Device Manager (gracefully degrades to MF SW on WARP).
+                // Bind D3D11VA DXGI Device Manager ONLY when the adapter exposes ID3D11VideoDevice
+                // (avoids binding software WARP adapters that lack hardware video decode).
                 let mut dxgi_manager: Option<IMFDXGIDeviceManager> = None;
-                let mut reset_token = 0u32;
-                let mut mgr_out: Option<IMFDXGIDeviceManager> = None;
-                if MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_out).is_ok() {
-                    if let Some(mgr) = mgr_out {
-                        if mgr.ResetDevice(d3d_device.inner(), reset_token).is_ok()
-                            && mft
-                                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
-                                .is_ok()
-                        {
-                            dxgi_manager = Some(mgr);
+                if d3d_device.inner().cast::<ID3D11VideoDevice>().is_ok() {
+                    let mut reset_token = 0u32;
+                    let mut mgr_out: Option<IMFDXGIDeviceManager> = None;
+                    if MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_out).is_ok() {
+                        if let Some(mgr) = mgr_out {
+                            if mgr.ResetDevice(d3d_device.inner(), reset_token).is_ok()
+                                && mft
+                                    .ProcessMessage(
+                                        MFT_MESSAGE_SET_D3D_MANAGER,
+                                        mgr.as_raw() as usize,
+                                    )
+                                    .is_ok()
+                            {
+                                dxgi_manager = Some(mgr);
+                            }
                         }
                     }
                 }
@@ -1136,8 +1145,8 @@ impl MfH264Decoder {
                         "Initialized built-in Windows Media Foundation H.264 MFT fallback decoder"
                     );
                     Ok(Self {
-                        mft,
-                        _dxgi_manager: dxgi_manager,
+                        mft: Some(mft),
+                        dxgi_manager,
                         width,
                         height,
                         need_co_uninit,
@@ -1188,6 +1197,12 @@ impl MfH264Decoder {
             return Ok(None);
         }
 
+        let Some(mft) = self.mft.clone() else {
+            return Err(NativePlayerError::VideoDecodeFailed(
+                "Media Foundation H.264 MFT already shut down".to_string(),
+            ));
+        };
+
         unsafe {
             let sample = MFCreateSample().map_err(|e| {
                 NativePlayerError::VideoDecodeFailed(format!("MFCreateSample failed: {e}"))
@@ -1207,13 +1222,13 @@ impl MfH264Decoder {
             })?;
             let _ = sample.SetSampleTime((pts_us.saturating_mul(10)) as i64);
 
-            self.mft.ProcessInput(0, &sample, 0).map_err(|e| {
+            mft.ProcessInput(0, &sample, 0).map_err(|e| {
                 NativePlayerError::VideoDecodeFailed(format!("MFT ProcessInput failed: {e}"))
             })?;
 
             let mut latest: Option<DecodedVideoFrame> = None;
             for _ in 0..8 {
-                let stream_info = self.mft.GetOutputStreamInfo(0).map_err(|e| {
+                let stream_info = mft.GetOutputStreamInfo(0).map_err(|e| {
                     NativePlayerError::VideoDecodeFailed(format!("GetOutputStreamInfo failed: {e}"))
                 })?;
                 let mft_provides = (stream_info.dwFlags
@@ -1248,7 +1263,7 @@ impl MfH264Decoder {
                     pEvents: ManuallyDrop::new(None),
                 }];
                 let mut status = 0u32;
-                let res = self.mft.ProcessOutput(0, &mut out_bufs, &mut status);
+                let res = mft.ProcessOutput(0, &mut out_bufs, &mut status);
 
                 // Always take & release ManuallyDrop COM slots to prevent leaks.
                 let out_sample = ManuallyDrop::take(&mut out_bufs[0].pSample);
@@ -1263,7 +1278,7 @@ impl MfH264Decoder {
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        if let Ok((w, h)) = Self::negotiate_nv12_output(&self.mft) {
+                        if let Ok((w, h)) = Self::negotiate_nv12_output(&mft) {
                             if w > 0 && h > 0 {
                                 self.width = w;
                                 self.height = h;
@@ -1392,8 +1407,10 @@ impl MfH264Decoder {
     }
 
     fn flush(&mut self) {
-        unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        if let Some(ref mft) = self.mft {
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
         }
     }
 }
@@ -1401,6 +1418,18 @@ impl MfH264Decoder {
 impl Drop for MfH264Decoder {
     fn drop(&mut self) {
         self.flush();
+        // Release ALL COM / Media Foundation interfaces strictly BEFORE MFShutdown() and
+        // CoUninitialize(); otherwise dropping IMFTransform after MFShutdown triggers 0xC0000005.
+        if let Some(mft) = self.mft.take() {
+            if self.dxgi_manager.is_some() {
+                unsafe {
+                    let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                }
+            }
+            drop(mft);
+        }
+        drop(self.dxgi_manager.take());
+
         if self.mf_started {
             unsafe {
                 let _ = MFShutdown();
