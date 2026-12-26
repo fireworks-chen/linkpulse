@@ -8,5 +8,20 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+linkpulse-core.workspace = true
+linkpulse-proto.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+axum.workspace = true

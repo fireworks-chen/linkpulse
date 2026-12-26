@@ -21,6 +21,7 @@ pub fn build() {
         "CoreMedia",
         "CoreVideo",
         "AudioToolbox",
+        "CoreAudio",
         "CoreGraphics",
         "Foundation",
     ] {
