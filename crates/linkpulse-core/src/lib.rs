@@ -1,14 +1,40 @@
+pub mod client;
 pub mod discovery;
+pub mod engine;
+pub mod network;
+pub mod rtt;
 pub mod session;
+pub mod storage;
 pub mod transport;
+pub mod wol;
 
 use linkpulse_proto::{
     CandidateType, ConnectionCandidate, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceStatus,
     VideoCodec,
 };
+use thiserror::Error;
 
-/// Returns Phase 0 mock devices aligned with the approved LinkPulse desktop prototype.
-/// Phase 1 replaces this with Control Server WebSocket state + LAN mDNS discovery.
+pub use crate::engine::{AuthSessionState, EngineConfig, EngineEvent, LinkPulseEngine};
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("未登录，请先登录账号")]
+    Unauthenticated,
+    #[error("配置无效: {0}")]
+    InvalidConfig(String),
+    #[error("本地存储错误: {0}")]
+    Storage(String),
+    #[error("网络请求错误: {0}")]
+    Network(String),
+    #[error("{message}")]
+    Server { status: u16, message: String },
+    #[error("传输协商失败: {0}")]
+    Transport(String),
+    #[error("WOL 发送失败: {0}")]
+    Wol(#[from] wol::WolError),
+}
+
+/// Phase 0 reference demo devices retained for standalone UI preview / FFI scaffold compatibility.
 pub fn demo_devices() -> Vec<DeviceInfo> {
     vec![
         DeviceInfo {
@@ -41,6 +67,11 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
                     priority: 90,
                 },
             ],
+            mac_address: Some("AA:BB:CC:DD:EE:01".to_string()),
+            allow_remote: true,
+            last_seen: None,
+            probe_port: Some(47990),
+            is_self: false,
         },
         DeviceInfo {
             device_id: "macbook".to_string(),
@@ -65,6 +96,11 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
                 addr: "192.168.1.104:47989".to_string(),
                 priority: 100,
             }],
+            mac_address: Some("AA:BB:CC:DD:EE:02".to_string()),
+            allow_remote: true,
+            last_seen: None,
+            probe_port: Some(47990),
+            is_self: false,
         },
         DeviceInfo {
             device_id: "homepc".to_string(),
@@ -89,6 +125,11 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
                 addr: "192.168.1.120:47989".to_string(),
                 priority: 100,
             }],
+            mac_address: Some("AA:BB:CC:DD:EE:03".to_string()),
+            allow_remote: true,
+            last_seen: None,
+            probe_port: Some(47990),
+            is_self: false,
         },
     ]
 }

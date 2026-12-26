@@ -1,20 +1,30 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { LocalHostState } from "../types";
 
 interface SettingsDialogProps {
   open: boolean;
   hostState: LocalHostState;
+  serverUrl: string;
   onToggleAllowRemote: () => void;
+  onSaveServerUrl: (url: string) => Promise<void>;
   onClose: () => void;
 }
 
 export function SettingsDialog({
   open,
   hostState,
+  serverUrl,
   onToggleAllowRemote,
+  onSaveServerUrl,
   onClose,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const [serverDraft, setServerDraft] = useState(serverUrl);
+  const [savingServer, setSavingServer] = useState(false);
+
+  useEffect(() => {
+    setServerDraft(serverUrl);
+  }, [serverUrl, open]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -60,6 +70,18 @@ export function SettingsDialog({
     };
   }, []);
 
+  const handleApplyServerUrl = async () => {
+    const trimmed = serverDraft.trim();
+    if (!trimmed || trimmed === serverUrl) return;
+    setSavingServer(true);
+    try {
+      await onSaveServerUrl(trimmed);
+      dialogRef.current?.close();
+    } finally {
+      setSavingServer(false);
+    }
+  };
+
   return (
     <dialog
       ref={dialogRef}
@@ -91,9 +113,9 @@ export function SettingsDialog({
 
       <div className="p-5 flex flex-col gap-4">
         <div className="flex items-center justify-between gap-3 px-3.5 py-3 rounded border border-outline-variant bg-background/50">
-          <div className="flex flex-col gap-0.5">
+          <div className="flex flex-col gap-0.5 min-w-0">
             <span className="font-label text-label-md text-on-surface">允许本机被远程</span>
-            <span className="font-mono text-mono-xs text-on-surface-variant tabular-nums">
+            <span className="font-mono text-mono-xs text-on-surface-variant tabular-nums truncate">
               {hostState.local_ip}:{hostState.host_port} · 局域网 mDNS 广播
             </span>
           </div>
@@ -113,6 +135,36 @@ export function SettingsDialog({
               }`}
             />
           </button>
+        </div>
+
+        <div className="px-3.5 py-3 rounded border border-outline-variant bg-background/50 flex flex-col gap-2">
+          <label
+            htmlFor="settings-server-url"
+            className="font-label text-label-sm text-on-surface"
+          >
+            控制服务器
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="settings-server-url"
+              type="url"
+              value={serverDraft}
+              onChange={(e) => setServerDraft(e.target.value)}
+              placeholder="http://127.0.0.1:8787"
+              spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-surface border border-outline-variant font-mono text-mono-xs text-on-surface focus:border-primary focus:ring-1 focus:ring-primary/30 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={savingServer || serverDraft.trim() === serverUrl}
+              onClick={() => void handleApplyServerUrl()}
+              className="px-3 py-1.5 rounded bg-primary text-on-primary font-label text-label-sm hover:opacity-90 disabled:opacity-45 active:scale-[0.98] transition-all duration-state-change"
+            >
+              {savingServer ? "保存中…" : "应用"}
+            </button>
+          </div>
         </div>
 
         <div className="divide-y divide-outline-variant border border-outline-variant rounded overflow-hidden">

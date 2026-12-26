@@ -9,6 +9,22 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hostname.workspace = true
+if-addrs.workspace = true
 linkpulse-proto.workspace = true
+mac_address.workspace = true
+mdns-sd.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+linkpulse-server = { path = "../../server" }

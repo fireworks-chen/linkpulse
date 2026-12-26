@@ -2,6 +2,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceOs {
@@ -87,6 +91,16 @@ pub struct DeviceInfo {
     pub codec_label: String,
     pub capabilities: DeviceCapabilities,
     pub candidates: Vec<ConnectionCandidate>,
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_remote: bool,
+    #[serde(default)]
+    pub last_seen: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub probe_port: Option<u16>,
+    #[serde(default)]
+    pub is_self: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +109,108 @@ pub struct LocalHostState {
     pub local_ip: String,
     pub host_port: u16,
     pub active_sessions: u32,
+    #[serde(default)]
+    pub probe_port: u16,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub mac_address: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub account: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub account: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub user_id: String,
+    pub account: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthResponse {
+    pub access_token: String,
+    pub expires_at: DateTime<Utc>,
+    pub user: UserProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrSessionState {
+    Pending,
+    Confirmed,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrSessionCreateResponse {
+    pub qr_id: String,
+    pub qr_payload: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrSessionStatusResponse {
+    pub qr_id: String,
+    pub status: QrSessionState,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub auth: Option<AuthResponse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrSessionConfirmResponse {
+    pub qr_id: String,
+    pub status: QrSessionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRegisterPayload {
+    pub device_id: String,
+    pub name: String,
+    pub os: DeviceOs,
+    pub os_version: String,
+    pub display_label: String,
+    pub codec_label: String,
+    pub capabilities: DeviceCapabilities,
+    pub candidates: Vec<ConnectionCandidate>,
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_remote: bool,
+    #[serde(default)]
+    pub probe_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeDeviceResponse {
+    pub target_device_id: String,
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    pub relayed_agents: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +222,8 @@ pub struct SessionRequest {
     pub client_width: u32,
     pub client_height: u32,
     pub client_fps: u32,
+    #[serde(default)]
+    pub client_cert_pem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,15 +235,46 @@ pub struct SessionGrant {
     pub candidates: Vec<ConnectionCandidate>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumeSessionRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumeSessionResponse {
+    pub valid: bool,
+    pub session_id: Uuid,
+    pub target_device_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalingMessage {
+    RegisterDevice {
+        device: DeviceRegisterPayload,
+    },
+    UpdateHostState {
+        device_id: String,
+        allow_remote: bool,
+        candidates: Vec<ConnectionCandidate>,
+        #[serde(default)]
+        mac_address: Option<String>,
+        #[serde(default)]
+        probe_port: Option<u16>,
+    },
     Heartbeat {
         device_id: String,
         timestamp: DateTime<Utc>,
     },
+    Snapshot {
+        devices: Vec<DeviceInfo>,
+    },
     DeviceStateUpdated {
         device: DeviceInfo,
+    },
+    DeviceOffline {
+        device_id: String,
+        last_seen: DateTime<Utc>,
     },
     SilentPairCertificate {
         session_id: Uuid,
@@ -134,6 +283,11 @@ pub enum SignalingMessage {
     },
     WakeOnLanRequested {
         target_device_id: String,
+        #[serde(default)]
+        mac_address: Option<String>,
+    },
+    Error {
+        message: String,
     },
 }
 

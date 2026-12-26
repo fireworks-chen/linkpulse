@@ -1,0 +1,20 @@
+services:
+  linkpulse-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    image: linkpulse-control-server:latest
+    container_name: linkpulse-control-server
+    restart: unless-stopped
+    ports:
+      - "${LINKPULSE_PORT:-8787}:8787"
+    environment:
+      LINKPULSE_BIND_ADDR: "0.0.0.0:8787"
+      LINKPULSE_DB_PATH: "/data/linkpulse.db"
+      LINKPULSE_JWT_SECRET: "${LINKPULSE_JWT_SECRET:-change-me-to-a-long-random-secret}"
+      RUST_LOG: "${RUST_LOG:-linkpulse_server=info,tower_http=info}"
+    volumes:
+      - linkpulse-data:/data
+
+volumes:
+  linkpulse-data:

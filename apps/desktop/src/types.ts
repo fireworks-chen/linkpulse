@@ -8,6 +8,10 @@ export type QualityPreset = "smooth" | "balanced" | "original";
 
 export type CandidateType = "lan_ipv4" | "lan_ipv6" | "p2p_virtual" | "relay";
 
+export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting";
+
+export type QrSessionState = "pending" | "confirmed" | "expired";
+
 export interface ConnectionCandidate {
   type: CandidateType;
   addr: string;
@@ -35,6 +39,11 @@ export interface DeviceInfo {
   codec_label: string;
   capabilities: DeviceCapabilities;
   candidates: ConnectionCandidate[];
+  mac_address?: string | null;
+  allow_remote?: boolean;
+  last_seen?: string | null;
+  probe_port?: number | null;
+  is_self?: boolean;
 }
 
 export interface LocalHostState {
@@ -42,6 +51,49 @@ export interface LocalHostState {
   local_ip: string;
   host_port: number;
   active_sessions: number;
+  probe_port?: number;
+  device_id?: string;
+  device_name?: string;
+  mac_address?: string | null;
+}
+
+export interface UserProfile {
+  user_id: string;
+  account: string;
+  display_name: string;
+}
+
+export interface AuthResponse {
+  access_token: string;
+  expires_at: string;
+  user: UserProfile;
+}
+
+export interface AuthSessionState {
+  authenticated: boolean;
+  server_url: string;
+  user: UserProfile | null;
+  connection_state: ConnectionState;
+}
+
+export interface QrSessionCreateResponse {
+  qr_id: string;
+  qr_payload: string;
+  expires_at: string;
+}
+
+export interface QrSessionStatusResponse {
+  qr_id: string;
+  status: QrSessionState;
+  expires_at: string;
+  auth?: AuthResponse | null;
+}
+
+export interface WakeDeviceResponse {
+  target_device_id: string;
+  mac_address?: string | null;
+  relayed_agents: number;
+  message: string;
 }
 
 export interface SessionRequest {
@@ -52,6 +104,7 @@ export interface SessionRequest {
   client_width: number;
   client_height: number;
   client_fps: number;
+  client_cert_pem?: string | null;
 }
 
 export interface NativeSessionDescriptor {

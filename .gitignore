@@ -23,6 +23,9 @@ apps/desktop/src-tauri/target/
 *.sqlite-shm
 *.sqlite-wal
 *.db
+*.db-shm
+*.db-wal
+/data/
 
 # iOS / Xcode
 apps/ios/**/DerivedData/
