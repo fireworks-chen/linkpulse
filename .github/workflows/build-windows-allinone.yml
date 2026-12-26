@@ -96,6 +96,7 @@ jobs:
         run: |
           cargo check --workspace --all-targets
           cargo test --release -p linkpulse-proto -p linkpulse-core -p linkpulse-stream -p linkpulse-player-native -p linkpulse-host-win -p linkpulse-server
+          cargo test --release --lib -p linkpulse-desktop
 
       - name: Build release Tauri desktop app, LinkPulseService, and companion tools
         shell: pwsh
@@ -160,7 +161,8 @@ jobs:
             }
           }
 
-          # Bundle prebuilt FFmpeg decoder DLLs (avcodec / avutil / swscale) when present.
+          # Bundle prebuilt FFmpeg 7.1 GPL shared decoder DLLs (avcodec-61 / avutil-59 / swresample-5 / swscale-8)
+          # so clean Windows 11 installs get out-of-the-box HEVC 8/10-bit & AV1 D3D11VA hardware decoding.
           $ffmpegSearchDirs = @(
             "target/release",
             "apps/desktop/src-tauri/target/release",
@@ -173,7 +175,7 @@ jobs:
           $bundledFfmpeg = @()
           foreach ($dir in $ffmpegSearchDirs) {
             if (-not (Test-Path $dir)) { continue }
-            foreach ($pattern in @("avcodec*.dll", "avutil*.dll", "swscale*.dll")) {
+            foreach ($pattern in @("avcodec*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")) {
               Get-ChildItem -Path $dir -Filter $pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
                 $dest = Join-Path $stage $_.Name
                 if (-not (Test-Path $dest)) {
@@ -185,7 +187,25 @@ jobs:
             }
           }
           if ($bundledFfmpeg.Count -eq 0) {
-            Write-Host "No prebuilt FFmpeg DLLs detected in staging paths (will bundle automatically once Track B3 FFmpeg libs are present)."
+            try {
+              $ffmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"
+              $ffmpegZip = "dist/ffmpeg-n7.1-win64-shared.zip"
+              $ffmpegExtract = "dist/ffmpeg-extract"
+              Write-Host "Fetching FFmpeg 7.1 GPL shared DLLs from $ffmpegUrl ..."
+              Invoke-WebRequest -Uri $ffmpegUrl -OutFile $ffmpegZip -UseBasicParsing
+              if (Test-Path $ffmpegExtract) { Remove-Item -Recurse -Force $ffmpegExtract }
+              Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
+              foreach ($pattern in @("avcodec-61.dll", "avutil-59.dll", "swresample-5.dll", "swscale-8.dll")) {
+                $foundDll = Get-ChildItem -Path $ffmpegExtract -Filter $pattern -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($foundDll) {
+                  Copy-Item $foundDll.FullName (Join-Path $stage $foundDll.Name)
+                  $bundledFfmpeg += $foundDll.Name
+                  Write-Host "Bundled FFmpeg 7.1 DLL: $($foundDll.Name)"
+                }
+              }
+            } catch {
+              Write-Warning "Could not fetch FFmpeg 7.1 shared DLLs ($($_.Exception.Message)); Windows native player will use built-in Media Foundation H.264 MFT fallback."
+            }
           }
 
           # Download de-shelled Windows engine archive from external repository release.

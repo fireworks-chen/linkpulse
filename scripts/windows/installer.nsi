@@ -140,9 +140,10 @@ Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_
   File /nonfatal "${STAGE_DIR}\vcruntime140_1.dll"
   File /nonfatal "${STAGE_DIR}\msvcp140.dll"
 
-  ; Optional prebuilt FFmpeg decoder DLLs (libavcodec / libavutil / libswscale)
+  ; Optional prebuilt FFmpeg decoder DLLs (libavcodec / libavutil / libswresample / libswscale)
   File /nonfatal "${STAGE_DIR}\avcodec*.dll"
   File /nonfatal "${STAGE_DIR}\avutil*.dll"
+  File /nonfatal "${STAGE_DIR}\swresample*.dll"
   File /nonfatal "${STAGE_DIR}\swscale*.dll"
 
   ; Bundled de-shelled headless streaming engine + DirectX shaders + byte-for-byte intact SudoVDA files
@@ -250,7 +251,7 @@ Section "配置完整局域网防火墙与开机静默托盘自启" SEC_NET_AUTO
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP"'
   Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48198-48200,48210,5353 enable=yes profile=private,domain'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 enable=yes profile=private,domain'
   Pop $0
 
   DetailPrint "正在配置开机自动在系统托盘后台运行瞬连..."
@@ -318,6 +319,7 @@ Section "Uninstall"
   Delete "$INSTDIR\msvcp140.dll"
   Delete "$INSTDIR\avcodec*.dll"
   Delete "$INSTDIR\avutil*.dll"
+  Delete "$INSTDIR\swresample*.dll"
   Delete "$INSTDIR\swscale*.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\core"

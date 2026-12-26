@@ -76,6 +76,7 @@ jobs:
             -p linkpulse-player-native \
             -p linkpulse-host-mac \
             -p linkpulse-server
+          cargo test --release --lib -p linkpulse-desktop
 
       - name: Build macOS .app bundle via Tauri
         run: |

@@ -7,22 +7,25 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use linkpulse_core::{
-    EngineEvent, LanDirectTransport, LinkPulseEngine, PreparedRoute, RouteRequest, TransportLayer,
-    TrustStore,
+    compute_sas_code, poll_lan_pair_status, request_lan_pair, sas_envelope_context, EngineEvent,
+    LanDirectTransport, LinkPulseEngine, OtpEnvelopeCipher, PreparedRoute, RouteRequest,
+    Sha256StreamOtpCipher, TransportLayer, TrustOrigin, TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::{
     active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
     NativeSessionDescriptor, NativeVideoCodec, PlayerControlEvent, PlayerInputEvent,
 };
 use linkpulse_proto::{
-    CandidateType, ConnectionCandidate, SessionRequest, SignalingMessage, VideoCodec,
-    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    CandidateType, ConnectionCandidate, DeviceOs, LanPairRequest, LanPairStatus, PermissionPreset,
+    SessionRequest, SignalingMessage, VideoCodec, DEFAULT_LINKPULSE_HTTPS_PORT,
+    DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use linkpulse_stream::{
     ffi::{
-        MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_EXTENDED, SCM_HEVC, STREAM_CFG_LOCAL,
-        STREAM_CFG_REMOTE, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
+        MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_EXTENDED, SCM_HEVC, VIDEO_FORMAT_MASK_AV1,
+        VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
     },
     ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
     PairingCrypto, StreamConfig, VideoFrameSink, VideoFrameType, VideoSetupInfo, DR_NEED_IDR,
@@ -115,10 +118,11 @@ impl LiveStreamingController {
         self.stop_session().await;
 
         let local_host = engine.local_host_state();
-        let target_device = engine
-            .devices()
+        let target_view = engine
+            .device_views()
             .into_iter()
-            .find(|d| d.device_id == request.target_device_id);
+            .find(|v| v.device.device_id == request.target_device_id);
+        let target_device = target_view.as_ref().map(|v| v.device.clone());
         let trusted_host = trust_store.get_host(&request.target_device_id);
         let device_name = target_device
             .as_ref()
@@ -136,10 +140,16 @@ impl LiveStreamingController {
             .and_then(|d| d.apollo_https_port)
             .or_else(|| trusted_host.as_ref().and_then(|h| h.stream_https_port))
             .unwrap_or(DEFAULT_LINKPULSE_HTTPS_PORT);
-        let lan_ctrl_port = trusted_host
+        let lan_ctrl_port = target_view
             .as_ref()
-            .and_then(|h| h.lan_ctrl_port)
+            .map(|v| v.lan_ctrl_port)
+            .filter(|&p| p > 0)
+            .or_else(|| trusted_host.as_ref().and_then(|h| h.lan_ctrl_port))
             .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
+        let pinned_spki_hint = trusted_host
+            .as_ref()
+            .map(|h| h.spki_sha256.clone())
+            .or_else(|| target_view.as_ref().and_then(|v| v.host_spki_sha256.clone()));
 
         // Attach persistent client certificate identity for pairing & trust checks.
         request.client_cert_pem = Some(self.identity.cert_pem().to_string());
@@ -157,6 +167,7 @@ impl LiveStreamingController {
             http_port,
             https_port,
             lan_ctrl_port,
+            pinned_spki_hint.clone(),
         )
         .await?;
 
@@ -191,6 +202,12 @@ impl LiveStreamingController {
         .map_err(|err| format!("初始化远程串流客户端失败: {err}"))?
         .with_device_name(&local_host.device_name);
 
+        if let Some(ref spki) = pinned_spki_hint {
+            if is_valid_spki_pin(spki) {
+                apollo = apollo.with_pinned_server_spki(spki.clone());
+            }
+        }
+
         let mut server_info = apollo.server_info().await.map_err(|err| {
             format!(
                 "无法连接目标主机的远程串流服务 ({host_ip}:{}): {err}",
@@ -200,83 +217,161 @@ impl LiveStreamingController {
 
         if server_info.https_port != 0 && server_info.https_port != apollo.https_port() {
             apollo.set_https_port(server_info.https_port);
-            if let Ok(https_info) = apollo.server_info_https().await {
-                server_info = https_info;
+            if apollo.pinned_server_spki().is_some() {
+                if let Ok(https_info) = apollo.server_info_https().await {
+                    server_info = https_info;
+                }
             }
         }
 
         // First-time connection when unpaired:
-        // - If signed into Control Server, use zero-PIN signaling relay;
-        // - In pure LAN-first mode, instruct the user to complete 6-digit trust code / QR pairing.
+        // - In pure LAN-first mode, execute Track A interactive SAS confirmation over `:48191`
+        //   (automatically falling back to clear QR/6-digit code guidance if `:48191` is unavailable);
+        // - If signed into Control Server, use zero-PIN signaling relay and persist verified SPKI.
         if !server_info.pair_status {
             if !has_control_signaling {
-                return Err(format!(
-                    "尚未与 {device_name} 完成局域网信任配对，请先点击「添加设备」通过扫码或 6 位信任码完成首次配对"
-                ));
-            }
+                let pairing = run_lan_interactive_sas_pairing(
+                    &apollo,
+                    &self.identity,
+                    &local_host,
+                    &request,
+                    &device_name,
+                    &host_ip,
+                    &prepared_route,
+                    session_id,
+                    &app_handle,
+                )
+                .await?;
 
-            emit_status(
-                &app_handle,
-                session_id,
-                &request.target_device_id,
-                "pairing",
-                format!("正在与 {device_name} 完成自动信任配对…"),
-            );
+                let host_os = target_device
+                    .as_ref()
+                    .map(|d| d.os)
+                    .or_else(|| trusted_host.as_ref().map(|h| h.os))
+                    .unwrap_or(DeviceOs::Windows);
+                let host_mac = target_device
+                    .as_ref()
+                    .and_then(|d| d.mac_address.clone())
+                    .or_else(|| trusted_host.as_ref().and_then(|h| h.mac_address.clone()));
 
-            let mut pair_events = engine.subscribe();
-            let engine_for_pin = Arc::clone(engine);
-            let target_id = request.target_device_id.clone();
-            let client_name = local_host.device_name.clone();
-            let client_uid = self.identity.unique_id().to_string();
+                let _ = trust_store.upsert_host(TrustedHostRecord {
+                    device_id: request.target_device_id.clone(),
+                    name: device_name.clone(),
+                    os: host_os,
+                    spki_sha256: pairing.server_spki_sha256,
+                    origin: TrustOrigin::LanInteractive,
+                    last_known_addr: Some(host_ip.clone()),
+                    stream_http_port: Some(prepared_route.stream_http_port),
+                    stream_https_port: Some(prepared_route.stream_https_port),
+                    lan_ctrl_port: Some(prepared_route.lan_ctrl_port),
+                    mac_address: host_mac,
+                    account_id: None,
+                    trusted_at: Utc::now(),
+                    last_connected_at: Some(Utc::now()),
+                });
+                let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
 
-            apollo
-                .pair_with_pin_callback(move |pin| async move {
-                    engine_for_pin
-                        .send_signaling(SignalingMessage::SilentPairPinRequested {
-                            session_id,
-                            target_device_id: target_id.clone(),
-                            pin,
-                            client_name,
-                            client_unique_id: client_uid,
-                        })
-                        .await
-                        .map_err(|err| err.to_string())?;
+                server_info = apollo
+                    .server_info_https()
+                    .await
+                    .map_err(|err| format!("局域网配对后校验主机信息失败: {err}"))?;
+            } else {
+                emit_status(
+                    &app_handle,
+                    session_id,
+                    &request.target_device_id,
+                    "pairing",
+                    format!("正在与 {device_name} 完成自动信任配对…"),
+                );
 
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-                    while tokio::time::Instant::now() < deadline {
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        match tokio::time::timeout(remaining, pair_events.recv()).await {
-                            Ok(Ok(EngineEvent::SilentPairResult {
-                                session_id: sid,
-                                success,
-                                error,
-                                ..
-                            })) if sid == session_id => {
-                                if success {
-                                    return Ok::<(), String>(());
+                let mut pair_events = engine.subscribe();
+                let engine_for_pin = Arc::clone(engine);
+                let target_id = request.target_device_id.clone();
+                let client_name = local_host.device_name.clone();
+                let client_uid = self.identity.unique_id().to_string();
+
+                let pairing = apollo
+                    .pair_with_pin_callback(move |pin| async move {
+                        engine_for_pin
+                            .send_signaling(SignalingMessage::SilentPairPinRequested {
+                                session_id,
+                                target_device_id: target_id.clone(),
+                                pin,
+                                client_name,
+                                client_unique_id: client_uid,
+                            })
+                            .await
+                            .map_err(|err| err.to_string())?;
+
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                        while tokio::time::Instant::now() < deadline {
+                            let remaining =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            match tokio::time::timeout(remaining, pair_events.recv()).await {
+                                Ok(Ok(EngineEvent::SilentPairResult {
+                                    session_id: sid,
+                                    success,
+                                    error,
+                                    ..
+                                })) if sid == session_id => {
+                                    if success {
+                                        return Ok::<(), String>(());
+                                    }
+                                    return Err(error.unwrap_or_else(|| {
+                                        "被控端自动配对失败，请在被控设备的「偏好设置」中检查本机被控状态"
+                                            .to_string()
+                                    }));
                                 }
-                                return Err(error.unwrap_or_else(|| {
-                                    "被控端自动配对失败，请在被控设备的「偏好设置」中检查本机被控状态"
-                                        .to_string()
-                                }));
+                                Ok(Ok(_)) => continue,
+                                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                    continue
+                                }
+                                _ => break,
                             }
-                            Ok(Ok(_)) => continue,
-                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                                continue
-                            }
-                            _ => break,
                         }
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|err| format!("自动配对失败: {err}"))?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|err| format!("自动配对失败: {err}"))?;
 
-            server_info = apollo
-                .server_info_https()
-                .await
-                .map_err(|err| format!("配对后校验主机信息失败: {err}"))?;
+                let host_os = target_device
+                    .as_ref()
+                    .map(|d| d.os)
+                    .or_else(|| trusted_host.as_ref().map(|h| h.os))
+                    .unwrap_or(DeviceOs::Windows);
+                let host_mac = target_device
+                    .as_ref()
+                    .and_then(|d| d.mac_address.clone())
+                    .or_else(|| trusted_host.as_ref().and_then(|h| h.mac_address.clone()));
+
+                let _ = trust_store.upsert_host(TrustedHostRecord {
+                    device_id: request.target_device_id.clone(),
+                    name: device_name.clone(),
+                    os: host_os,
+                    spki_sha256: pairing.server_spki_sha256,
+                    origin: TrustOrigin::SameAccount,
+                    last_known_addr: Some(host_ip.clone()),
+                    stream_http_port: Some(prepared_route.stream_http_port),
+                    stream_https_port: Some(prepared_route.stream_https_port),
+                    lan_ctrl_port: Some(prepared_route.lan_ctrl_port),
+                    mac_address: host_mac,
+                    account_id: engine.auth_state().user.map(|u| u.user_id),
+                    trusted_at: Utc::now(),
+                    last_connected_at: Some(Utc::now()),
+                });
+
+                server_info = apollo
+                    .server_info_https()
+                    .await
+                    .map_err(|err| format!("配对后校验主机信息失败: {err}"))?;
+            }
+        }
+
+        // Guard: if a paired host had no stored SPKI pin yet (e.g. upgraded from legacy install),
+        // probe its live TLS cert SPKI only after verifying it matches our trusted state, or fail clearly.
+        if apollo.pinned_server_spki().is_none() {
+            return Err(format!(
+                "本地尚未保存 {device_name} 的证书指纹，请点击「添加设备」通过 6 位信任码或二维码重新信任一次"
+            ));
         }
 
         emit_status(
@@ -302,7 +397,11 @@ impl LiveStreamingController {
         let native_codec =
             NativeVideoCodec::from_proto_codec(negotiated_codec).unwrap_or(NativeVideoCodec::H264);
 
-        let mut stream_cfg = StreamConfig::from_preset(host_ip.clone(), request.quality);
+        let mut stream_cfg = StreamConfig::from_preset(host_ip.clone(), request.quality)
+            .with_remote_route(
+                prepared_route.is_remote,
+                Some(prepared_route.mtu_packet_size as u32),
+            );
         if request.client_width > 0 && request.client_height > 0 {
             stream_cfg.width = request.client_width;
             stream_cfg.height = request.client_height;
@@ -313,12 +412,6 @@ impl LiveStreamingController {
         stream_cfg.virtual_display = request.virtual_display;
         stream_cfg.chroma_444 = false;
         stream_cfg.codec = negotiated_codec;
-        stream_cfg.packet_size = prepared_route.mtu_packet_size as u32;
-        stream_cfg.streaming_remotely = if prepared_route.is_remote {
-            STREAM_CFG_REMOTE
-        } else {
-            STREAM_CFG_LOCAL
-        };
 
         let (rikey, rikey_id) = PairingCrypto::generate_rikey_and_id()
             .map_err(|err| format!("生成会话加密密钥失败: {err}"))?;
@@ -677,6 +770,7 @@ async fn prepare_session_route(
     http_port: u16,
     https_port: u16,
     lan_ctrl_port: u16,
+    expected_host_spki: Option<String>,
 ) -> Result<(Uuid, PreparedRoute, bool), String> {
     let mut candidates: Vec<ConnectionCandidate> = Vec::new();
     let mut session_id = Uuid::new_v4();
@@ -728,7 +822,7 @@ async fn prepare_session_route(
     route_req.stream_http_port = http_port;
     route_req.stream_https_port = https_port;
     route_req.lan_ctrl_port = lan_ctrl_port;
-    route_req.expected_host_spki = trusted_host.map(|h| h.spki_sha256.clone());
+    route_req.expected_host_spki = expected_host_spki;
 
     let prepared = LanDirectTransport
         .prepare_route(&route_req)
@@ -736,6 +830,170 @@ async fn prepare_session_route(
         .map_err(|err| format!("无法为 {device_name} 准备局域网连接路由: {err}"))?;
 
     Ok((session_id, prepared, has_control_signaling))
+}
+
+fn is_valid_spki_pin(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let Some(hex_part) = trimmed.strip_prefix("spki-") else {
+        return false;
+    };
+    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn local_device_os() -> DeviceOs {
+    #[cfg(target_os = "windows")]
+    {
+        DeviceOs::Windows
+    }
+    #[cfg(target_os = "macos")]
+    {
+        DeviceOs::Macos
+    }
+    #[cfg(target_os = "ios")]
+    {
+        DeviceOs::Ios
+    }
+    #[cfg(target_os = "android")]
+    {
+        DeviceOs::Android
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android"
+    )))]
+    {
+        DeviceOs::Windows
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_lan_interactive_sas_pairing(
+    apollo: &ApolloClient,
+    identity: &ClientIdentity,
+    local_host: &linkpulse_proto::LocalHostState,
+    request: &SessionRequest,
+    device_name: &str,
+    host_ip: &str,
+    prepared_route: &PreparedRoute,
+    session_id: Uuid,
+    app_handle: &AppHandle,
+) -> Result<linkpulse_stream::PairingResult, String> {
+    let client_spki = identity
+        .spki_sha256()
+        .map_err(|err| format!("计算本机证书指纹失败: {err}"))?;
+    let pair_request_id = Uuid::new_v4();
+    let client_nonce = Uuid::new_v4().simple().to_string();
+    let requested_permission = if request.view_only {
+        PermissionPreset::ViewOnly
+    } else {
+        PermissionPreset::FullControl
+    };
+
+    let req = LanPairRequest {
+        request_id: pair_request_id,
+        client_device_id: local_host.device_id.clone(),
+        client_name: local_host.device_name.clone(),
+        client_os: local_device_os(),
+        client_spki_sha256: client_spki.clone(),
+        client_cert_pem: identity.cert_pem().to_string(),
+        client_nonce: client_nonce.clone(),
+        requested_permission,
+        account_assertion: None,
+    };
+
+    let pair_resp = request_lan_pair(host_ip, prepared_route.lan_ctrl_port, &req)
+        .await
+        .map_err(|err| {
+            format!(
+                "尚未与 {device_name} 完成局域网信任配对（发起互动配对失败：{err}），请点击「添加设备」通过扫码或 6 位信任码完成配对"
+            )
+        })?;
+
+    let expected_sas = compute_sas_code(
+        &client_spki,
+        &pair_resp.host_spki_sha256,
+        &client_nonce,
+        &pair_resp.host_nonce,
+    );
+    if expected_sas != pair_resp.sas_code {
+        return Err("局域网安全核验码（SAS）校验不匹配，已中止配对以防中间人攻击".to_string());
+    }
+
+    emit_status(
+        app_handle,
+        session_id,
+        &request.target_device_id,
+        "pairing",
+        format!(
+            "请在 {device_name} 确认 6 位安全核验码：{}（等待对方批准…）",
+            pair_resp.sas_code
+        ),
+    );
+
+    let envelope = if pair_resp.status == LanPairStatus::Approved {
+        pair_resp
+            .otp_envelope
+            .ok_or_else(|| "目标主机已批准配对但未返回凭据信封".to_string())?
+    } else {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "等待 {device_name} 确认配对超时，请重试或点击「添加设备」使用 6 位信任码"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let status =
+                poll_lan_pair_status(host_ip, prepared_route.lan_ctrl_port, pair_resp.request_id)
+                    .await
+                    .map_err(|err| format!("轮询局域网配对状态失败: {err}"))?;
+            match status.status {
+                LanPairStatus::Pending => continue,
+                LanPairStatus::Approved => {
+                    break status
+                        .otp_envelope
+                        .ok_or_else(|| "目标主机已批准配对但未返回凭据信封".to_string())?;
+                }
+                LanPairStatus::Rejected => {
+                    return Err(status
+                        .message
+                        .unwrap_or_else(|| format!("{device_name} 拒绝了本次配对请求")));
+                }
+                LanPairStatus::Expired => {
+                    return Err(status
+                        .message
+                        .unwrap_or_else(|| "局域网配对请求已过期，请重试".to_string()));
+                }
+            }
+        }
+    };
+
+    let ctx = sas_envelope_context(
+        pair_resp.request_id,
+        &client_nonce,
+        &pair_resp.host_nonce,
+        &pair_resp.host_spki_sha256,
+    );
+    let otp = Sha256StreamOtpCipher::new()
+        .open(&envelope, &client_spki, &ctx)
+        .map_err(|err| format!("解密局域网配对凭据失败: {err}"))?;
+
+    if otp.fallback_pin_only || otp.passphrase.is_empty() {
+        return Err(
+            "目标主机当前未开启一次性 OTP 配对支持，请点击「添加设备」通过 6 位信任码配对"
+                .to_string(),
+        );
+    }
+
+    let expected_prefix = is_valid_spki_pin(&pair_resp.host_spki_sha256)
+        .then_some(pair_resp.host_spki_sha256.as_str());
+
+    apollo
+        .pair_with_otp(&otp.pin, &otp.passphrase, expected_prefix)
+        .await
+        .map_err(|err| format!("完成局域网 mTLS 证书配对失败: {err}"))
 }
 
 fn should_forward_input(view_only: &AtomicBool) -> bool {
