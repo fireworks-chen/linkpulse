@@ -47,4 +47,5 @@ uuid = { version = "1.12", features = ["v4", "serde"] }
 # Internal workspace crates
 linkpulse-proto = { path = "crates/linkpulse-proto" }
 linkpulse-core = { path = "crates/linkpulse-core" }
+linkpulse-stream = { path = "crates/linkpulse-stream" }
 linkpulse-player-native = { path = "crates/linkpulse-player-native" }

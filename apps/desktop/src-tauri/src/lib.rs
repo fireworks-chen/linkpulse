@@ -1,21 +1,22 @@
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+mod streaming;
+
+use std::{path::PathBuf, sync::Arc};
 
 use linkpulse_core::{AuthSessionState, EngineConfig, EngineEvent, LinkPulseEngine};
-use linkpulse_player_native::{prepare_native_session, NativeSessionDescriptor};
+use linkpulse_player_native::NativeSessionDescriptor;
 use linkpulse_proto::{
     AuthResponse, DeviceInfo, LocalHostState, QrSessionConfirmResponse, QrSessionCreateResponse,
     QrSessionStatusResponse, QualityPreset, SessionRequest, WakeDeviceResponse,
 };
 use serde::Serialize;
-use tauri::{Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tracing_subscriber::EnvFilter;
+
+use crate::streaming::LiveStreamingController;
 
 struct DesktopState {
     engine: Arc<LinkPulseEngine>,
-    active_session: Mutex<Option<NativeSessionDescriptor>>,
+    streaming: Arc<LiveStreamingController>,
 }
 
 #[derive(Clone, Serialize)]
@@ -70,10 +71,7 @@ async fn login_account(
 
 #[tauri::command]
 async fn logout_account(state: State<'_, DesktopState>) -> Result<(), String> {
-    *state
-        .active_session
-        .lock()
-        .expect("active_session poisoned") = None;
+    state.streaming.stop_session().await;
     state.engine.logout().await.map_err(|err| err.to_string())
 }
 
@@ -159,43 +157,30 @@ fn set_quality_preset(
         .map_err(|err| err.to_string())
 }
 
-/// Negotiates a one-time `SessionGrant` via Control Server + `TransportLayer` LAN route,
-/// then prepares the pure native GPU streaming window via `linkpulse-player-native`.
+#[tauri::command]
+fn get_active_session(state: State<'_, DesktopState>) -> Option<NativeSessionDescriptor> {
+    state.streaming.active_descriptor()
+}
+
+/// Negotiates a one-time `SessionGrant`, performs zero-PIN Apollo silent pairing if needed,
+/// launches Apollo Desktop over mTLS, opens the dedicated pure-native Metal/VideoToolbox
+/// window (never rendering video in WebView), and starts `moonlight-common-c` streaming.
 #[tauri::command]
 async fn start_remote_session(
     request: SessionRequest,
+    app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<NativeSessionDescriptor, String> {
-    let (grant, route) = state
-        .engine
-        .request_session_grant(&request)
+    state
+        .streaming
+        .start_session(request, &state.engine, app_handle)
         .await
-        .map_err(|err| err.to_string())?;
-
-    tracing::info!(
-        session_id = %grant.session_id,
-        target_device = %grant.target_device_id,
-        transport = route.transport_name,
-        candidate = %route.candidate.addr,
-        "Negotiated one-time SessionGrant and LAN route"
-    );
-
-    let mut descriptor = prepare_native_session(&request).map_err(|err| err.to_string())?;
-    descriptor.session_id = grant.session_id;
-
-    *state
-        .active_session
-        .lock()
-        .expect("active_session poisoned") = Some(descriptor.clone());
-    Ok(descriptor)
 }
 
 #[tauri::command]
-fn stop_remote_session(state: State<'_, DesktopState>) {
-    *state
-        .active_session
-        .lock()
-        .expect("active_session poisoned") = None;
+async fn stop_remote_session(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.streaming.stop_session().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -233,15 +218,22 @@ pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "linkpulse_core=info,linkpulse_desktop=info".into()),
+                .unwrap_or_else(|_| {
+                    "linkpulse_core=info,linkpulse_stream=info,linkpulse_player_native=info,linkpulse_desktop=info".into()
+                }),
         )
         .try_init();
 
     tauri::Builder::default()
         .setup(|app| {
             let config = resolve_engine_config(app);
+            let data_dir = config.data_dir.clone();
             let engine = tauri::async_runtime::block_on(LinkPulseEngine::start(config))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+            let streaming = Arc::new(
+                LiveStreamingController::init(&data_dir)
+                    .map_err(|err| std::io::Error::other(err))?,
+            );
 
             let mut events = engine.subscribe();
             let handle = app.handle().clone();
@@ -280,10 +272,7 @@ pub fn run() {
                 }
             });
 
-            app.manage(DesktopState {
-                engine,
-                active_session: Mutex::new(None),
-            });
+            app.manage(DesktopState { engine, streaming });
 
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "macos")]
@@ -315,6 +304,7 @@ pub fn run() {
             set_allow_remote,
             get_quality_preset,
             set_quality_preset,
+            get_active_session,
             start_remote_session,
             stop_remote_session,
             wake_device,

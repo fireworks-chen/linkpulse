@@ -345,6 +345,17 @@ export async function subscribeEngineEvents(handlers: {
   onHostStateUpdated: (host: LocalHostState) => void;
   onConnectionStateChanged: (state: ConnectionState) => void;
   onWolExecuted?: (payload: { target_device_id: string; mac_address: string }) => void;
+  onSessionStatus?: (payload: {
+    session_id: string;
+    target_device_id: string;
+    phase: string;
+    message: string;
+  }) => void;
+  onSessionEnded?: (payload: {
+    session_id: string;
+    target_device_id: string;
+    reason: string;
+  }) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
@@ -366,6 +377,21 @@ export async function subscribeEngineEvents(handlers: {
         handlers.onWolExecuted?.(event.payload);
       }
     ),
+    listen<{
+      session_id: string;
+      target_device_id: string;
+      phase: string;
+      message: string;
+    }>("linkpulse://session-status", (event) => {
+      handlers.onSessionStatus?.(event.payload);
+    }),
+    listen<{
+      session_id: string;
+      target_device_id: string;
+      reason: string;
+    }>("linkpulse://session-ended", (event) => {
+      handlers.onSessionEnded?.(event.payload);
+    }),
   ]);
 
   return () => {

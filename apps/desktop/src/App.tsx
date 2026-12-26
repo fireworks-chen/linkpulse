@@ -121,6 +121,12 @@ export function App() {
         onWolExecuted: ({ target_device_id, mac_address }) => {
           showNotice(`已为 ${target_device_id} (${mac_address}) 广播局域网 WOL 魔术包`);
         },
+        onSessionStatus: ({ message }) => {
+          showNotice(message);
+        },
+        onSessionEnded: ({ reason }) => {
+          showNotice(reason);
+        },
       });
     };
 
@@ -225,6 +231,10 @@ export function App() {
 
   const handleEnterDesktop = async (viewOnly = false) => {
     if (!selectedDevice) return;
+    if (selectedDevice.is_self && tauri) {
+      showNotice("当前选中为本机，请在左侧选择 Windows 被控设备发起连接");
+      return;
+    }
     if (selectedDevice.allow_remote === false) {
       showNotice("目标设备已关闭「允许本机被远程」");
       return;
@@ -232,7 +242,10 @@ export function App() {
 
     const profile = QUALITY_META[quality];
     try {
-      await startRemoteSession({
+      if (tauri) {
+        showNotice(`正在连接 ${selectedDevice.name}…`);
+      }
+      const descriptor = await startRemoteSession({
         target_device_id: selectedDevice.device_id,
         quality,
         view_only: viewOnly,
@@ -242,7 +255,13 @@ export function App() {
         client_fps: profile.fps,
       });
       setSessionViewOnly(viewOnly);
-      setScreen("session");
+      if (tauri && descriptor.backend !== "headless_prototype") {
+        // Architectural redline: real video streams render ONLY in the pure-native GPU window,
+        // never inside the Tauri WebView. Keep main window on devices screen.
+        showNotice(`原生 GPU 串流窗口已启动 · ${selectedDevice.name}`);
+      } else {
+        setScreen("session");
+      }
     } catch (err) {
       showNotice(err instanceof Error ? err.message : "发起远程会话失败");
     }
