@@ -144,42 +144,7 @@ impl CredentialStore for VaultCredentialStore {
 }
 
 fn write_public_identity_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("创建身份数据目录失败 ({}): {err}", parent.display()))?;
-        }
-    }
-    let tmp_name = format!(
-        "{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("identity"),
-        std::process::id(),
-        Uuid::new_v4().simple()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入客户端身份文件失败: {err}"));
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(path);
-        if let Err(err2) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("替换客户端身份文件失败: {err} / {err2}"));
-        }
-    }
-    Ok(())
+    prefs::write_bytes_atomic(path, content, false)
 }
 
 fn scrub_legacy_plaintext_key_file(path: &Path) {
@@ -317,6 +282,7 @@ pub(crate) struct DesktopState {
     pub(crate) secret_vault: Arc<dyn SecretVault>,
     #[allow(dead_code)]
     pub(crate) transfer_sink: Arc<dyn TransferSink>,
+    pub(crate) client_lock: Arc<prefs::ClientLockStore>,
     #[allow(dead_code)]
     pub(crate) business: Arc<business_commands::BusinessRuntime>,
 }
@@ -343,6 +309,7 @@ async fn set_server_url(
     server_url: String,
     state: State<'_, DesktopState>,
 ) -> Result<AuthSessionState, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .set_server_url(server_url)
@@ -357,6 +324,7 @@ async fn register_account(
     display_name: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<AuthResponse, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .register(account, password, display_name)
@@ -370,6 +338,7 @@ async fn login_account(
     password: String,
     state: State<'_, DesktopState>,
 ) -> Result<AuthResponse, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .login(account, password)
@@ -379,6 +348,7 @@ async fn login_account(
 
 #[tauri::command]
 async fn logout_account(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     state.streaming.stop_session().await;
     state.engine.logout().await.map_err(|err| err.to_string())
 }
@@ -387,6 +357,7 @@ async fn logout_account(state: State<'_, DesktopState>) -> Result<(), String> {
 async fn create_qr_login(
     state: State<'_, DesktopState>,
 ) -> Result<QrSessionCreateResponse, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .create_qr_login()
@@ -399,6 +370,7 @@ async fn poll_qr_login(
     qr_id: String,
     state: State<'_, DesktopState>,
 ) -> Result<QrSessionStatusResponse, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .poll_qr_login(&qr_id)
@@ -411,6 +383,7 @@ async fn confirm_qr_login(
     qr_id: String,
     state: State<'_, DesktopState>,
 ) -> Result<QrSessionConfirmResponse, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .confirm_qr_login(&qr_id)
@@ -425,6 +398,7 @@ fn get_devices(state: State<'_, DesktopState>) -> Vec<DeviceInfo> {
 
 #[tauri::command]
 async fn refresh_devices(state: State<'_, DesktopState>) -> Result<Vec<DeviceInfo>, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .refresh_devices()
@@ -474,10 +448,17 @@ async fn set_allow_remote(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<LocalHostState, String> {
+    state.client_lock.require_unlocked()?;
     match apply_allow_remote_change(&state.engine, allow).await {
         Ok((updated, status)) => {
             if let Some(status) = status {
                 let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
+            }
+            if !allow {
+                state
+                    .business
+                    .send_float
+                    .on_session_ended_or_revoked(false, Some(&app_handle));
             }
             Ok(updated)
         }
@@ -507,6 +488,7 @@ async fn recheck_host(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<HostRuntimeStatus, String> {
+    state.client_lock.require_unlocked()?;
     let allow = state.engine.local_host_state().allow_remote;
     let status = state
         .host_control
@@ -522,6 +504,7 @@ async fn recheck_host(
 async fn list_trusted_clients(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<PairedEngineClient>, String> {
+    state.client_lock.require_unlocked()?;
     match state.host_control.list_clients().await {
         Ok(clients) => Ok(clients),
         Err(HostControlError::Unsupported) => Ok(Vec::new()),
@@ -572,6 +555,7 @@ async fn update_client_permission(
     always_use_virtual_display: bool,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     update_and_verify_client_permission_on_host(
         state.host_control.as_ref(),
         &state.trust_store,
@@ -762,6 +746,20 @@ async fn revoke_client(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
+    if state
+        .business
+        .send_float
+        .gate_state()
+        .active_peer_id
+        .as_deref()
+        == Some(uuid.trim())
+    {
+        state
+            .business
+            .send_float
+            .on_session_ended_or_revoked(true, Some(&app_handle));
+    }
     match revoke_client_atomic(
         &uuid,
         &state.trust_store,
@@ -790,6 +788,7 @@ async fn disconnect_host_session(
     uuid: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     state
         .host_control
         .disconnect_session(uuid.as_deref())
@@ -799,6 +798,7 @@ async fn disconnect_host_session(
 
 #[tauri::command]
 async fn send_host_sas(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     if state.streaming.has_active_session() {
         return state.streaming.send_host_sas(&state.host_control).await;
     }
@@ -814,6 +814,7 @@ async fn open_permission_settings(
     kind: PermissionKind,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     state
         .host_control
         .open_permission_settings(kind)
@@ -831,6 +832,7 @@ fn set_auth_policy(
     policy: RemoteAuthPolicy,
     state: State<'_, DesktopState>,
 ) -> Result<RemoteAuthPolicy, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .set_auth_policy(policy)
@@ -848,6 +850,7 @@ fn remove_trusted_host(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     state
         .trust_store
         .remove_host(&device_id)
@@ -862,6 +865,7 @@ async fn create_lan_pair_code(
     preset: Option<PermissionPreset>,
     state: State<'_, DesktopState>,
 ) -> Result<LanTrustCodeTicket, String> {
+    state.client_lock.require_unlocked()?;
     let local = state.engine.local_host_state();
     if !local.allow_remote {
         return Err("请先开启「允许本机被远程」后再生成局域网信任配对码".to_string());
@@ -1104,6 +1108,7 @@ async fn redeem_lan_pair_code(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<TrustedHostRecord, String> {
+    state.client_lock.require_unlocked()?;
     let local = state.engine.local_host_state();
     let identity = state.streaming.client_identity();
     let client_spki = identity
@@ -1199,6 +1204,7 @@ async fn respond_lan_pair(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     let parsed_id = Uuid::parse_str(request_id.trim())
         .map_err(|_| "无效的局域网配对请求标识".to_string())?;
     let pending_spki = state
@@ -1261,6 +1267,7 @@ fn set_quality_preset(
     quality: QualityPreset,
     state: State<'_, DesktopState>,
 ) -> Result<QualityPreset, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .set_quality_preset(quality)
@@ -1280,6 +1287,7 @@ async fn start_remote_session(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<NativeSessionDescriptor, String> {
+    state.client_lock.require_unlocked()?;
     let result = state
         .streaming
         .start_session(
@@ -1298,6 +1306,7 @@ async fn start_remote_session(
 
 #[tauri::command]
 async fn stop_remote_session(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
     state.streaming.stop_session().await;
     Ok(())
 }
@@ -1307,6 +1316,7 @@ async fn wake_device(
     device_id: String,
     state: State<'_, DesktopState>,
 ) -> Result<WakeDeviceResponse, String> {
+    state.client_lock.require_unlocked()?;
     state
         .engine
         .wake_device(&device_id)
@@ -1773,6 +1783,106 @@ fn split_host_and_port(raw: &str, default_port: u16) -> (String, u16) {
     (trimmed.to_string(), default_port)
 }
 
+/// Handles server-pushed `EngineEvent::SessionGrantRevoked` with targeted teardown:
+/// 1. Revokes ONLY `session_id` on `engine.session_authority()` (preserving independent persistent trust).
+/// 2. Tears down any matching active outbound streaming session (exact `session_id` match) or
+///    matching pending handshake attempt without interrupting unrelated active sessions.
+/// 3. Hides & destroys the host `send-float` overlay if it belonged to the revoked session and
+///    issues a targeted `host_control.disconnect_session(Some(peer_uuid))` when the matched
+///    hosted peer is known (never an untargeted `disconnect_session(None)`).
+/// 4. Emits `linkpulse://session-grant-revoked` to desktop WebViews.
+#[allow(clippy::too_many_arguments)]
+async fn handle_session_grant_revoked_event(
+    session_id: Uuid,
+    target_device_id: &str,
+    assist_id: Option<Uuid>,
+    reason: Option<&str>,
+    engine: &LinkPulseEngine,
+    streaming: &LiveStreamingController,
+    host_control: &dyn HostControlContract,
+    send_float: &send_float::SendFloatController,
+    app_handle: Option<&AppHandle>,
+) {
+    let reason_text = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("会话授权已被服务端撤销");
+    let local_device_id = engine.local_host_state().device_id;
+
+    // 1. Mark ONLY this specific session revoked in SessionAuthority (never purges TrustStore).
+    engine
+        .session_authority()
+        .revoke_session(session_id, reason_text.to_string());
+
+    // 2. Targeted outbound controller streaming teardown.
+    match streaming.active_descriptor() {
+        Some(active) if active.session_id == session_id => {
+            tracing::info!(
+                %session_id,
+                %target_device_id,
+                "Tearing down active outbound streaming session after SessionGrantRevoked"
+            );
+            streaming.stop_session().await;
+        }
+        Some(other) => {
+            tracing::debug!(
+                revoked_session_id = %session_id,
+                active_session_id = %other.session_id,
+                "Active outbound streaming session belongs to a different session_id; preserving it"
+            );
+        }
+        None => {
+            let trimmed_target = target_device_id.trim();
+            if !trimmed_target.is_empty() {
+                let _ = streaming
+                    .stop_session_if_matching_peer(&[trimmed_target.to_string()], &[])
+                    .await;
+            }
+        }
+    }
+
+    // 3. Targeted host-side send-float and media session teardown.
+    let prior_float_gate = send_float.gate_state();
+    let matched_host_peer = if prior_float_gate.session_id == Some(session_id) {
+        prior_float_gate.active_peer_id.clone()
+    } else {
+        None
+    };
+
+    let float_torn_down = send_float.on_session_grant_revoked(
+        session_id,
+        Some(target_device_id),
+        Some(&local_device_id),
+        app_handle,
+    );
+
+    if float_torn_down && local_device_id == target_device_id.trim() {
+        if let Some(peer_uuid) = matched_host_peer {
+            if let Err(err) = host_control.disconnect_session(Some(&peer_uuid)).await {
+                tracing::debug!(
+                    %session_id,
+                    %peer_uuid,
+                    error = %err,
+                    "Targeted host_control.disconnect_session after SessionGrantRevoked returned non-fatal result"
+                );
+            }
+        }
+    }
+
+    // 4. Always emit the revocation notification event for UI synchronization.
+    if let Some(app) = app_handle {
+        let _ = app.emit(
+            "linkpulse://session-grant-revoked",
+            serde_json::json!({
+                "session_id": session_id,
+                "target_device_id": target_device_id,
+                "assist_id": assist_id,
+                "reason": reason,
+            }),
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -1852,8 +1962,10 @@ pub fn run() {
             let mut events = engine.subscribe();
             let handle = app.handle().clone();
             let engine_for_events = Arc::clone(&engine);
+            let streaming_for_events = Arc::clone(&streaming);
             let host_control_for_events = Arc::clone(&host_control);
             let trust_store_for_events = Arc::clone(&trust_store);
+            let business_for_events = Arc::clone(&business);
             let silent_pair_spkis: Arc<Mutex<HashMap<Uuid, SilentPairPendingEntry>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             tauri::async_runtime::spawn(async move {
@@ -2002,15 +2114,25 @@ pub fn run() {
                             assist_id,
                             reason,
                         }) => {
-                            let _ = handle.emit(
-                                "linkpulse://session-grant-revoked",
-                                serde_json::json!({
-                                    "session_id": session_id,
-                                    "target_device_id": target_device_id,
-                                    "assist_id": assist_id,
-                                    "reason": reason,
-                                }),
-                            );
+                            let h = handle.clone();
+                            let eng = Arc::clone(&engine_for_events);
+                            let stream_ctrl = Arc::clone(&streaming_for_events);
+                            let hc = Arc::clone(&host_control_for_events);
+                            let send_float = Arc::clone(&business_for_events.send_float);
+                            tauri::async_runtime::spawn(async move {
+                                handle_session_grant_revoked_event(
+                                    session_id,
+                                    &target_device_id,
+                                    assist_id,
+                                    reason.as_deref(),
+                                    eng.as_ref(),
+                                    stream_ctrl.as_ref(),
+                                    hc.as_ref(),
+                                    send_float.as_ref(),
+                                    Some(&h),
+                                )
+                                .await;
+                            });
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2018,6 +2140,7 @@ pub fn run() {
                 }
             });
 
+            let client_lock = Arc::clone(&business.client_lock);
             app.manage(DesktopState {
                 data_dir,
                 engine,
@@ -2026,6 +2149,7 @@ pub fn run() {
                 trust_store,
                 secret_vault,
                 transfer_sink,
+                client_lock,
                 business,
             });
 
@@ -3502,5 +3626,167 @@ mod tests {
         assert!(calls[2].starts_with("isolate_engine:"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_grant_revoked_tears_down_matching_session_and_send_float_without_touching_unrelated_trust() {
+        use std::sync::atomic::AtomicBool;
+        use linkpulse_core::foundation::{SessionAuthRequest, SessionAuthority};
+        use linkpulse_core::TrustedControllerRecord;
+
+        let dir = std::env::temp_dir().join(format!("lp-grant-revoked-{}", Uuid::new_v4()));
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(Vec::new()),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let local_id = engine.local_host_state().device_id;
+
+        // Seed persistent controller trust to prove SessionGrantRevoked does NOT purge it.
+        let persistent_spki =
+            "spki-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        engine
+            .trust_store()
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "trusted-mac".to_string(),
+                client_name: "Trusted Mac".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: persistent_spki.to_string(),
+                engine_client_uuid: Some("eng-persistent".to_string()),
+                permission: same_account_default_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .expect("seed persistent trust");
+
+        let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let send_float = send_float::SendFloatController::new(true);
+        let sid_active = Uuid::new_v4();
+        let sid_other = Uuid::new_v4();
+
+        // Bind send-float to `sid_active` and show it.
+        send_float.sync_hosted_session(
+            true,
+            Some(sid_active),
+            Some("peer-assist-1".to_string()),
+            true,
+            false,
+            None,
+        );
+        assert_eq!(send_float.set_visible(true, None).expect("show send float"), true);
+
+        // 1. Revoking an UNRELATED session_id must NOT hide send-float or disconnect peer-assist-1.
+        handle_session_grant_revoked_event(
+            sid_other,
+            &local_id,
+            None,
+            Some("unrelated session expired"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &send_float,
+            None,
+        )
+        .await;
+        assert!(send_float.is_visible(), "unrelated session revocation must not hide send-float");
+        assert!(hc.calls.lock().unwrap().is_empty());
+
+        // 2. Revoking `sid_active` tears down send-float, issues TARGETED disconnect_session(Some(peer)),
+        //    marks `sid_active` revoked in SessionAuthority, and preserves persistent TrustStore!
+        stream_ctrl.register_test_pending_attempt(&local_id, None);
+        handle_session_grant_revoked_event(
+            sid_active,
+            &local_id,
+            Some(Uuid::new_v4()),
+            Some("host revoked assist grant"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &send_float,
+            None,
+        )
+        .await;
+
+        assert!(!send_float.is_visible(), "matching send-float must be hidden & destroyed");
+        assert!(send_float.gate_state().revoked);
+        assert!(
+            stream_ctrl.is_test_pending_attempt_cancelled(),
+            "matching pending handshake attempt must be cancelled"
+        );
+        assert_eq!(
+            hc.calls.lock().unwrap().clone(),
+            vec!["disconnect:Some(\"peer-assist-1\")".to_string()],
+            "must issue targeted disconnect_session(Some(peer)), never untargeted None"
+        );
+        assert!(
+            engine
+                .trust_store()
+                .get_controller_by_spki(persistent_spki)
+                .is_some(),
+            "persistent TrustStore controller record must remain intact"
+        );
+
+        // SessionAuthority must now reject `sid_active` as revoked.
+        let auth_res = engine
+            .session_authority()
+            .authorize(SessionAuthRequest {
+                session_id: sid_active,
+                controller_device_id: "trusted-mac".to_string(),
+                controller_spki_sha256: persistent_spki.to_string(),
+                target_device_id: local_id,
+                requested_permissions: SessionPermission::view_only(),
+                grant: None,
+                grant_token: None,
+                account_assertion: None,
+                now: Utc::now(),
+            })
+            .await;
+        assert!(auth_res.is_err(), "revoked session_id must be rejected by SessionAuthority");
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn central_client_lock_guard_blocks_when_locked_or_corrupted_and_allows_when_unlocked() {
+        let dir = std::env::temp_dir().join(format!("lp-lib-lock-guard-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let lock = prefs::ClientLockStore::open(&dir);
+        assert!(lock.require_unlocked().is_ok(), "unconfigured lock allows commands");
+
+        lock.set_password("Guard#2026").expect("set password");
+        assert!(lock.require_unlocked().is_ok(), "unlocked client allows commands");
+
+        lock.lock_now().expect("lock client");
+        assert!(lock.require_unlocked().is_err(), "locked client MUST block sensitive commands");
+
+        assert!(lock.verify("Guard#2026").expect("unlock"));
+        assert!(lock.require_unlocked().is_ok(), "re-unlocked client allows commands");
+
+        // Corrupt client_lock.json on disk and reopen -> MUST fail closed!
+        fs::write(dir.join(prefs::CLIENT_LOCK_FILENAME), "{broken-json").expect("corrupt lock");
+        let corrupted = prefs::ClientLockStore::open(&dir);
+        assert!(corrupted.status().corrupted && corrupted.status().locked);
+        assert!(
+            corrupted.require_unlocked().is_err(),
+            "corrupted client_lock.json MUST fail closed and block sensitive commands"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
