@@ -22,14 +22,19 @@ import {
 import {
   createQrLogin,
   DEFAULT_SERVER_URL,
+  HOST_TOOL_CONSENT_OPTIONS,
   loginAccount,
   logoutAccount,
+  normalizeControllerSpki,
+  normalizeToolPermission,
   pollQrLogin,
   registerAccount,
+  type DesktopPrefsUpdatePatch,
 } from "../../lib/tauriBridge";
 import {
   classifyPermissionPreset,
   FULL_CONTROL_PERMISSION,
+  TOOL_PERMISSION_NONE,
   VIEW_ONLY_PERMISSION,
   type DesktopPreferences,
   type DesktopShortcutBinding,
@@ -38,6 +43,7 @@ import {
   type QrSessionCreateResponse,
   type QrSessionState,
   type RemoteAuthPolicy,
+  type ToolPermission,
 } from "../../types";
 import {
   AUTH_POLICY_OPTIONS,
@@ -55,7 +61,7 @@ import {
   TccPermissionsCard,
   useDesktopUi,
 } from "../OsIcon";
-import { useDesktopStore } from "../store";
+import { desktopStore, useDesktopStore, type DesktopStore } from "../store";
 import type { AppNavActions, SettingsTab } from "../types";
 
 const tabs = [
@@ -210,11 +216,84 @@ function KeySettings() {
   );
 }
 
+/** Resolves current host-side tool consent for a paired controller, defaulting strictly to TOOL_PERMISSION_NONE. */
+export function resolveTrustedClientToolConsent(
+  consentMap: Record<string, ToolPermission>,
+  spkiSha256: string | null | undefined
+): ToolPermission {
+  const key = normalizeControllerSpki(spkiSha256);
+  if (!key) return { ...TOOL_PERMISSION_NONE };
+  const stored = consentMap[key];
+  return stored ? normalizeToolPermission(stored) : { ...TOOL_PERMISSION_NONE };
+}
+
+/** Immutably toggles a single host-side tool consent flag for a paired controller. */
+export function toggleTrustedClientToolConsent(
+  current: ToolPermission,
+  key: keyof ToolPermission,
+  checked: boolean
+): ToolPermission {
+  return {
+    ...normalizeToolPermission(current),
+    [key]: Boolean(checked),
+  };
+}
+
+/** Builds a `desktop_prefs_update` patch matching Rust `ControllerToolConsentPatch` (`business_commands.rs`). */
+export function buildControllerToolConsentPatch(
+  controllerSpkiSha256: string,
+  tools: Partial<ToolPermission> | null | undefined
+): DesktopPrefsUpdatePatch {
+  const normalizedSpki = normalizeControllerSpki(controllerSpkiSha256);
+  if (!normalizedSpki) {
+    throw new Error("缺少有效的控制端 SPKI 证书指纹，无法配置主机工具授权");
+  }
+  return {
+    controller_tool_consent: {
+      controller_spki_sha256: normalizedSpki,
+      tools: normalizeToolPermission(tools),
+    },
+  };
+}
+
+/** Persists explicit host-side tool consent for a paired controller via `updateDesktopPrefs` (`desktop_prefs_update`). */
+export async function saveControllerToolConsentAction(
+  updateDesktopPrefsFn: (patch: Partial<DesktopPreferences>) => Promise<void>,
+  controllerSpkiSha256: string,
+  tools: Partial<ToolPermission> | null | undefined,
+  store: Pick<DesktopStore, "setControllerToolConsentLocal"> = desktopStore
+): Promise<ToolPermission> {
+  const patch = buildControllerToolConsentPatch(controllerSpkiSha256, tools);
+  const normalizedTools = normalizeToolPermission(tools);
+  await updateDesktopPrefsFn(patch);
+  store.setControllerToolConsentLocal(controllerSpkiSha256, normalizedTools);
+  return normalizedTools;
+}
+
+function toolPermissionsEqual(a: ToolPermission, b: ToolPermission): boolean {
+  return (
+    a.clipboard_read === b.clipboard_read &&
+    a.clipboard_write === b.clipboard_write &&
+    a.file_upload === b.file_upload &&
+    a.file_download === b.file_download &&
+    a.terminal === b.terminal &&
+    a.port_mapping === b.port_mapping
+  );
+}
+
 /** Admin Surface ③: Trusted Clients & Trusted Hosts Management Panel */
-function TrustedDevicesPanel() {
+export function TrustedDevicesPanel({
+  store: storeProp = desktopStore,
+}: {
+  store?: DesktopStore;
+} = {}) {
+  const store = useDesktopStore(storeProp);
   const ui = useDesktopUi();
+  const { showToast } = useToast();
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [savingToolsSpki, setSavingToolsSpki] = useState<string | null>(null);
+  const [toolDrafts, setToolDrafts] = useState<Record<string, ToolPermission>>({});
 
   const clients = ui.trustedClientsState;
   const hosts = ui.trustedHostsState;
@@ -240,14 +319,50 @@ function TrustedDevicesPanel() {
     }
   };
 
-  const handleRevokeClient = async (uuid: string) => {
+  const handleRevokeClient = async (uuid: string, spkiSha256?: string | null) => {
     setBusyId(uuid);
     try {
       await ui.revokeTrustedClient(uuid);
+      const spkiKey = normalizeControllerSpki(spkiSha256);
+      if (spkiKey) {
+        storeProp.setControllerToolConsentLocal(spkiKey, null);
+        setToolDrafts((prev) => {
+          if (!(spkiKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[spkiKey];
+          return next;
+        });
+      }
     } catch {
       // Toast surfaced inside context
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleSaveClientToolConsent = async (
+    spkiSha256: string,
+    nextTools: ToolPermission,
+    isReset = false
+  ) => {
+    const spkiKey = normalizeControllerSpki(spkiSha256);
+    if (!spkiKey || savingToolsSpki === spkiKey) return;
+    setSavingToolsSpki(spkiKey);
+    try {
+      await saveControllerToolConsentAction(ui.updateDesktopPrefs, spkiKey, nextTools, storeProp);
+      setToolDrafts((prev) => {
+        if (!(spkiKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[spkiKey];
+        return next;
+      });
+      showToast(isReset ? "已重置为最小权限（关闭全部主机工具）" : "已保存该控制端主机工具授权", {
+        type: "success",
+      });
+    } catch {
+      // Toast surfaced inside context
+    } finally {
+      setSavingToolsSpki(null);
     }
   };
 
@@ -306,7 +421,7 @@ function TrustedDevicesPanel() {
       <div className="grouped">
         <div className="between">
           <b>允许控制本机的客户端（{clients.length}）</b>
-          <small>可随时降权为仅观看、断开或撤销信任</small>
+          <small>可随时降权为仅观看、调整主机工具显式授权、断开或撤销信任</small>
         </div>
         {clients.length === 0 ? (
           <p className="px-4 py-3 meta">
@@ -317,51 +432,144 @@ function TrustedDevicesPanel() {
             const preset = classifyPermissionPreset(client.permission);
             const busy = busyId === client.uuid;
             const fp = shortSpki(client.spki_sha256);
+            const spkiKey = normalizeControllerSpki(client.spki_sha256);
+            const savedTools = resolveTrustedClientToolConsent(
+              store.controllerToolConsent,
+              client.spki_sha256
+            );
+            const activeTools = (spkiKey && toolDrafts[spkiKey]) || savedTools;
+            const enabledToolCount = Object.values(activeTools).filter(Boolean).length;
+            const hasUnsavedTools = Boolean(spkiKey && !toolPermissionsEqual(activeTools, savedTools));
+            const savingTools = Boolean(spkiKey && savingToolsSpki === spkiKey);
             return (
-              <div key={client.uuid} className="between flex-wrap gap-2 py-2.5 px-4">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <b className="truncate">{client.name}</b>
-                    {client.connected && <Badge variant="success">已连接</Badge>}
-                    {client.always_use_virtual_display && <Badge variant="info">虚拟屏</Badge>}
+              <div key={client.uuid} className="flex flex-col gap-2.5 py-3 px-4">
+                <div className="between flex-wrap gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <b className="truncate">{client.name}</b>
+                      {client.connected && <Badge variant="success">已连接</Badge>}
+                      {client.always_use_virtual_display && <Badge variant="info">虚拟屏</Badge>}
+                    </div>
+                    {fp && <small className="mono">SPKI {fp}</small>}
                   </div>
-                  {fp && <small className="mono">SPKI {fp}</small>}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <Button
-                    size="sm"
-                    variant={preset === "full_control" ? "primary" : "secondary"}
-                    disabled={busy}
-                    onClick={() => void handleClientPreset(client, "full")}
-                  >
-                    完整控制
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant={preset === "view_only" ? "primary" : "secondary"}
-                    disabled={busy}
-                    onClick={() => void handleClientPreset(client, "view")}
-                  >
-                    仅观看
-                  </Button>
-                  {client.connected && (
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <Button
                       size="sm"
-                      variant="secondary"
+                      variant={preset === "full_control" ? "primary" : "secondary"}
                       disabled={busy}
-                      onClick={() => void handleDisconnectClient(client.uuid)}
+                      onClick={() => void handleClientPreset(client, "full")}
                     >
-                      断开
+                      完整控制
                     </Button>
+                    <Button
+                      size="sm"
+                      variant={preset === "view_only" ? "primary" : "secondary"}
+                      disabled={busy}
+                      onClick={() => void handleClientPreset(client, "view")}
+                    >
+                      仅观看
+                    </Button>
+                    {client.connected && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void handleDisconnectClient(client.uuid)}
+                      >
+                        断开
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={busy}
+                      onClick={() => void handleRevokeClient(client.uuid, client.spki_sha256)}
+                    >
+                      解除信任
+                    </Button>
+                  </div>
+                </div>
+
+                {/* C03: Host-side explicit tool consent per paired controller SPKI (defaults to TOOL_PERMISSION_NONE) */}
+                <div
+                  className="rounded-lg border px-3 py-2.5 flex flex-col gap-2"
+                  style={{ borderColor: "var(--line)", background: "var(--tint)" }}
+                  data-testid={`trusted-client-tool-consent-${client.uuid}`}
+                >
+                  <div className="between flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-medium">主机工具显式授权（:48191）</span>
+                      <Badge variant={enabledToolCount > 0 ? "info" : "secondary"}>
+                        {enabledToolCount > 0 ? `已开放 ${enabledToolCount} 项` : "默认全部关闭"}
+                      </Badge>
+                    </div>
+                    {spkiKey && (
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busy || savingTools}
+                          onClick={() =>
+                            void handleSaveClientToolConsent(
+                              spkiKey,
+                              { ...TOOL_PERMISSION_NONE },
+                              true
+                            )
+                          }
+                        >
+                          重置最小权限
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={hasUnsavedTools ? "primary" : "secondary"}
+                          disabled={busy || savingTools}
+                          loading={savingTools}
+                          loadingText="保存中…"
+                          onClick={() =>
+                            void handleSaveClientToolConsent(spkiKey, activeTools, false)
+                          }
+                        >
+                          保存工具授权
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+
+                  {spkiKey ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-2">
+                      {HOST_TOOL_CONSENT_OPTIONS.map((opt) => (
+                        <label
+                          key={opt.key}
+                          className="flex items-center gap-2 text-xs cursor-pointer select-none"
+                          title={opt.description}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`trusted-client-tool-${client.uuid}-${opt.key}`}
+                            aria-label={`${client.name} ${opt.label}`}
+                            checked={activeTools[opt.key]}
+                            disabled={busy || savingTools}
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked;
+                              setToolDrafts((prev) => ({
+                                ...prev,
+                                [spkiKey]: toggleTrustedClientToolConsent(
+                                  prev[spkiKey] ?? savedTools,
+                                  opt.key,
+                                  nextChecked
+                                ),
+                              }));
+                            }}
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  ) : (
+                    <small className="meta">
+                      该客户端未绑定 SPKI 证书指纹，按最小权限策略默认关闭所有主机工具。
+                    </small>
                   )}
-                  <Button
-                    size="sm"
-                    variant="destructive"
-                    disabled={busy}
-                    onClick={() => void handleRevokeClient(client.uuid)}
-                  >
-                    解除信任
-                  </Button>
                 </div>
               </div>
             );
@@ -479,11 +687,13 @@ function AuthPolicySelector() {
 export function SettingsPage({
   nav,
   initialTab = "general",
+  store: storeProp = desktopStore,
 }: {
   nav: AppNavActions;
   initialTab?: SettingsTab;
+  store?: DesktopStore;
 }) {
-  const store = useDesktopStore();
+  const store = useDesktopStore(storeProp);
   const ui = useDesktopUi();
   const { showToast } = useToast();
 
@@ -752,7 +962,7 @@ export function SettingsPage({
             <h2>远程鉴权策略（RemoteAuthPolicy）</h2>
             <AuthPolicySelector />
 
-            <TrustedDevicesPanel />
+            <TrustedDevicesPanel store={storeProp} />
 
             <h2>远程访问与协助开关</h2>
             <div className="grouped">

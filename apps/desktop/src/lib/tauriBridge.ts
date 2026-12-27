@@ -4,6 +4,7 @@ import {
   DEFAULT_TOOL_CAPABILITIES,
   FULL_CONTROL_PERMISSION,
   SESSION_PERMISSION_VIEW_ONLY,
+  TOOL_PERMISSION_NONE,
   VIEW_ONLY_PERMISSION,
   type AssistCodeMode,
   type AssistCodeTicket,
@@ -45,12 +46,84 @@ import {
   type SessionStatusEvent,
   type TerminalOpenRequest,
   type TerminalSessionInfo,
+  type ToolPermission,
   type TransferItem,
   type TransferRequest,
   type TrustedHostRecord,
   type WakeDeviceResponse,
   type WolExecutedEvent,
 } from "../types";
+
+export interface HostToolConsentOption {
+  key: keyof ToolPermission;
+  label: string;
+  description: string;
+}
+
+/** Canonical host-side least-privilege tool consent toggles (C03). */
+export const HOST_TOOL_CONSENT_OPTIONS: readonly HostToolConsentOption[] = [
+  {
+    key: "clipboard_read",
+    label: "剪贴板读取",
+    description: "允许对方读取本机剪贴板内容",
+  },
+  {
+    key: "clipboard_write",
+    label: "剪贴板写入",
+    description: "允许对方写入本机剪贴板内容",
+  },
+  {
+    key: "file_upload",
+    label: "文件上传",
+    description: "允许对方上传文件至本机接收目录",
+  },
+  {
+    key: "file_download",
+    label: "文件下载",
+    description: "允许对方从本机下载文件",
+  },
+  {
+    key: "terminal",
+    label: "远程终端",
+    description: "允许对方打开普通用户远程终端",
+  },
+  {
+    key: "port_mapping",
+    label: "端口映射",
+    description: "允许对方建立本机 TCP 端口转发",
+  },
+] as const;
+
+/** Normalizes an optional tool permission object to a clean 6-key least-privilege copy. */
+export function normalizeToolPermission(
+  toolPermission?: Partial<ToolPermission> | null
+): ToolPermission {
+  return {
+    clipboard_read: Boolean(toolPermission?.clipboard_read),
+    clipboard_write: Boolean(toolPermission?.clipboard_write),
+    file_upload: Boolean(toolPermission?.file_upload),
+    file_download: Boolean(toolPermission?.file_download),
+    terminal: Boolean(toolPermission?.terminal),
+    port_mapping: Boolean(toolPermission?.port_mapping),
+  };
+}
+
+/** Normalizes a controller SPKI SHA-256 fingerprint for map lookup and IPC payloads. */
+export function normalizeControllerSpki(spki: string | null | undefined): string | null {
+  if (typeof spki !== "string") return null;
+  const normalized = spki.trim().toLowerCase();
+  return normalized.length > 0 ? normalized : null;
+}
+
+/** Matches Rust `ControllerToolConsentPatch` in `apps/desktop/src-tauri/src/business_commands.rs`. */
+export interface ControllerToolConsentPatch {
+  controller_spki_sha256: string;
+  tools: ToolPermission;
+}
+
+export type DesktopPrefsUpdatePatch = Partial<DesktopPreferences> & {
+  controller_tool_consent?: ControllerToolConsentPatch | ControllerToolConsentPatch[];
+};
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
 
@@ -590,6 +663,7 @@ let browserAssistTicket: AssistCodeTicket | null = null;
 let browserFavorites: PartnerFavorite[] = [];
 let browserDeviceRemarks: Record<string, string> = {};
 let browserDesktopPrefs: DesktopPreferences = { ...DEFAULT_PREVIEW_DESKTOP_PREFS };
+let browserControllerToolConsent: Record<string, ToolPermission> = {};
 let browserClientLockStatus: ClientLockStatus = {
   enabled: false,
   locked: false,
@@ -635,6 +709,7 @@ export function resetBrowserPreviewState(): void {
   browserFavorites = [];
   browserDeviceRemarks = {};
   browserDesktopPrefs = { ...DEFAULT_PREVIEW_DESKTOP_PREFS };
+  browserControllerToolConsent = {};
   browserClientLockStatus = {
     enabled: false,
     locked: false,
@@ -1082,10 +1157,20 @@ export async function redeemLanPairCode(
 
 export async function respondLanPair(
   requestId: string,
-  decision: LanPairDecision
+  decision: LanPairDecision,
+  toolPermission?: ToolPermission | null
 ): Promise<void> {
+  const effectiveToolPermission: ToolPermission =
+    decision.action === "reject"
+      ? { ...TOOL_PERMISSION_NONE }
+      : normalizeToolPermission(toolPermission);
   if (!isTauriRuntime()) return;
-  await invokeTauriCommand<void>("respond_lan_pair", { requestId, decision });
+  await invokeTauriCommand<void>("respond_lan_pair", {
+    requestId,
+    decision,
+    toolPermission: effectiveToolPermission,
+    tool_permission: effectiveToolPermission,
+  });
 }
 
 export async function fetchQualityPreset(): Promise<QualityPreset> {
@@ -1681,10 +1766,20 @@ export async function desktopPrefsGet(): Promise<DesktopPreferences> {
 }
 
 export async function desktopPrefsUpdate(
-  patch: Partial<DesktopPreferences>
+  patch: DesktopPrefsUpdatePatch
 ): Promise<DesktopPreferences> {
   if (!isTauriRuntime()) {
-    browserDesktopPrefs = { ...browserDesktopPrefs, ...patch };
+    const { controller_tool_consent: consentPatch, ...prefPatch } = patch;
+    if (consentPatch) {
+      const entries = Array.isArray(consentPatch) ? consentPatch : [consentPatch];
+      for (const entry of entries) {
+        const spkiKey = normalizeControllerSpki(entry.controller_spki_sha256);
+        if (spkiKey) {
+          browserControllerToolConsent[spkiKey] = normalizeToolPermission(entry.tools);
+        }
+      }
+    }
+    browserDesktopPrefs = { ...browserDesktopPrefs, ...prefPatch };
     return { ...browserDesktopPrefs };
   }
   return invokeTauriCommand<DesktopPreferences>(

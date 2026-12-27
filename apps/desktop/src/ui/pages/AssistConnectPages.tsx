@@ -30,13 +30,21 @@ import {
   X,
 } from "lucide-react";
 import { copyTextToClipboard } from "../../lib/streamNegotiation";
-import { createLanPairCode, isTauriRuntime, redeemLanPairCode } from "../../lib/tauriBridge";
+import {
+  createLanPairCode,
+  HOST_TOOL_CONSENT_OPTIONS,
+  isTauriRuntime,
+  normalizeToolPermission,
+  redeemLanPairCode,
+} from "../../lib/tauriBridge";
 import {
   SESSION_PERMISSION_CONTROL_ONLY,
   SESSION_PERMISSION_VIEW_ONLY,
+  TOOL_PERMISSION_NONE,
   type LanPairDecision,
   type LanTrustCodeTicket,
   type PermissionPreset,
+  type ToolPermission,
 } from "../../types";
 import {
   buildQrSvgPath,
@@ -51,7 +59,7 @@ import {
   Status,
   useDesktopUi,
 } from "../OsIcon";
-import { desktopStore, useDesktopStore } from "../store";
+import { desktopStore, useDesktopStore, type DesktopStore } from "../store";
 import type { AppNavActions, SessionConnectionStage } from "../types";
 
 export function ProgressSteps({
@@ -809,8 +817,46 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
   );
 }
 
-export function ConnectionOverlays({ nav }: { nav: AppNavActions }) {
-  const store = useDesktopStore();
+/** Returns the least-privilege default tool consent (all 6 tools disabled). */
+export function createDefaultLanPairToolConsent(): ToolPermission {
+  return { ...TOOL_PERMISSION_NONE };
+}
+
+/** Immutably updates a single tool-consent flag in the LAN pairing dialog. */
+export function toggleLanPairToolConsent(
+  current: ToolPermission,
+  key: keyof ToolPermission,
+  checked: boolean
+): ToolPermission {
+  return {
+    ...normalizeToolPermission(current),
+    [key]: Boolean(checked),
+  };
+}
+
+/** Submits a host LAN pairing approval/rejection with explicit least-privilege tool consent (C03). */
+export async function submitLanPairDecisionAction(
+  store: Pick<DesktopStore, "respondToIncomingLanPair">,
+  requestId: string,
+  decision: LanPairDecision,
+  selectedTools: ToolPermission
+): Promise<ToolPermission> {
+  const effectiveTools: ToolPermission =
+    decision.action === "reject"
+      ? { ...TOOL_PERMISSION_NONE }
+      : normalizeToolPermission(selectedTools);
+  await store.respondToIncomingLanPair(requestId, decision, effectiveTools);
+  return effectiveTools;
+}
+
+export function ConnectionOverlays({
+  nav,
+  store: storeProp = desktopStore,
+}: {
+  nav: AppNavActions;
+  store?: DesktopStore;
+}) {
+  const store = useDesktopStore(storeProp);
   const ui = useDesktopUi();
   const { showToast } = useToast();
 
@@ -823,11 +869,14 @@ export function ConnectionOverlays({ nav }: { nav: AppNavActions }) {
     : undefined;
   const [cancellingConn, setCancellingConn] = useState(false);
 
-  // 2. Real incoming LAN pair SAS approval dialog
+  // 2. Real incoming LAN pair SAS approval dialog (explicit least-privilege tool consent defaults to all false)
   const incomingPair = store.incomingLanPair;
   const incomingOpen = Boolean(incomingPair && !ui.lanPairIncomingHidden);
   const [pairSubmitting, setPairSubmitting] = useState(false);
   const [pairError, setPairError] = useState("");
+  const [selectedTools, setSelectedTools] = useState<ToolPermission>(
+    createDefaultLanPairToolConsent
+  );
 
   // 3. Assist code prompt dialog (triggered from Favorites / Recent list)
   const assistOverlay = nav.overlay?.kind === "enter-code" ? nav.overlay : null;
@@ -844,13 +893,14 @@ export function ConnectionOverlays({ nav }: { nav: AppNavActions }) {
 
   useEffect(() => {
     setPairError("");
+    setSelectedTools(createDefaultLanPairToolConsent());
   }, [incomingPair?.request_id]);
 
   const handleCancelConnection = async () => {
     if (cancellingConn || conn?.firstFramePresented) return;
     setCancellingConn(true);
     try {
-      await desktopStore.cancelConnection();
+      await storeProp.cancelConnection();
     } finally {
       setCancellingConn(false);
     }
@@ -861,14 +911,24 @@ export function ConnectionOverlays({ nav }: { nav: AppNavActions }) {
     setPairSubmitting(true);
     setPairError("");
     try {
-      await desktopStore.respondToIncomingLanPair(incomingPair.request_id, decision);
+      const appliedTools = await submitLanPairDecisionAction(
+        storeProp,
+        incomingPair.request_id,
+        decision,
+        selectedTools
+      );
       await ui.refreshTrustedLists();
+      const grantedToolCount = Object.values(appliedTools).filter(Boolean).length;
       showToast(
         decision.action === "reject"
           ? "已拒绝该局域网配对请求"
           : decision.action === "approve_view_only"
-            ? "已批准仅观看权限"
-            : "已批准完整控制权限",
+            ? grantedToolCount > 0
+              ? `已批准仅观看权限（含 ${grantedToolCount} 项显式工具权限）`
+              : "已批准仅观看权限（未开放主机工具）"
+            : grantedToolCount > 0
+              ? `已批准完整控制权限（含 ${grantedToolCount} 项显式工具权限）`
+              : "已批准完整控制权限（未开放主机工具）",
         { type: "info" }
       );
     } catch (err) {
@@ -1031,6 +1091,43 @@ export function ConnectionOverlays({ nav }: { nav: AppNavActions }) {
                 <b className="mono">{incomingPair.sas_code}</b>
                 <small>请核对对方屏幕显示的 6 位数字与此处完全一致</small>
               </div>
+
+              <fieldset
+                className="w-full rounded-xl border p-3 text-left flex flex-col gap-2"
+                style={{ borderColor: "var(--line)", background: "var(--tint)" }}
+                data-testid="lan-pair-tool-consent"
+              >
+                <div className="between gap-2">
+                  <legend className="text-xs font-medium">主机工具显式授权（默认全部关闭）</legend>
+                  <small className="meta">最小权限</small>
+                </div>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                  {HOST_TOOL_CONSENT_OPTIONS.map((opt) => (
+                    <label
+                      key={opt.key}
+                      className="flex items-center gap-2 text-xs cursor-pointer select-none"
+                      title={opt.description}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid={`lan-pair-tool-${opt.key}`}
+                        aria-label={opt.label}
+                        checked={selectedTools[opt.key]}
+                        disabled={pairSubmitting}
+                        onChange={(e) =>
+                          setSelectedTools((prev) =>
+                            toggleLanPairToolConsent(prev, opt.key, e.target.checked)
+                          )
+                        }
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+                <small className="meta">
+                  仅勾选的工具会在后续 :48191 总线会话中开放，未勾选将默认拒绝。
+                </small>
+              </fieldset>
 
               {pairError && (
                 <p role="alert" className="error break-words">
