@@ -1,18 +1,21 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt};
+use linkpulse_core::client::ControlClient;
 use linkpulse_core::foundation::bus::{BusClient, BusServer, BusServerConfig, BusServerHandle};
 use linkpulse_core::foundation::context::BusinessRegistry;
 use linkpulse_core::foundation::p2p_relay::{
-    check_media_reachability, check_media_reachability_for_candidates, parse_lprelay_handshake,
-    NetworkQualitySample, P2pRelayConfig, P2pRelayTransport, RelayEndpoint,
-    StaticRelayTicketProvider, WeakNetworkReconnectPolicy, WeakNetworkState,
-    LEASE_LABEL_RELAY_BUS_BRIDGE, TRANSPORT_NAME_BUSINESS_RELAY, TRANSPORT_NAME_LAN_DIRECT,
-    TRANSPORT_NAME_P2P_VIRTUAL,
+    check_media_reachability, check_media_reachability_for_candidates, format_lprelay_handshake,
+    parse_lprelay_handshake, parse_ws_relay_headers, AuthenticatedRelayEndpoint,
+    ControlClientRelayTicketProvider, ControlClientRelayTicketVerifier, NetworkQualitySample,
+    P2pRelayConfig, P2pRelayTransport, RelayEndpoint, RelayTicketProvider, RelayTicketVerifier,
+    StaticRelayTicketProvider, StaticRelayTicketVerifier, WeakNetworkReconnectPolicy,
+    WeakNetworkState, LEASE_LABEL_RELAY_BUS_BRIDGE, TRANSPORT_NAME_BUSINESS_RELAY,
+    TRANSPORT_NAME_LAN_DIRECT, TRANSPORT_NAME_P2P_VIRTUAL,
 };
 use linkpulse_core::foundation::tls::{
     generate_self_signed_identity, verify_spki_sha256_constant_time, BusTlsClientConfig,
@@ -26,19 +29,51 @@ use linkpulse_core::{
     NoopRouteLease, PreparedRoute, RouteKind, RouteRequest, TransportError, TransportLayer,
 };
 use linkpulse_proto::{
-    BusStreamKind, CandidateType, ConnectionCandidate, ControlMessage, HostCapabilities,
-    MediaRouteUnreachableReason, QualityPreset, RelayTicket, SessionPermission, BUS_ALPN_H2,
-    BUS_PROTOCOL_VERSION,
+    AuthResponse, BusStreamKind, CandidateType, ConnectionCandidate, ControlMessage,
+    DeviceCapabilities, DeviceOs, DeviceRegisterPayload, HostCapabilities,
+    MediaRouteUnreachableReason, QualityPreset, RegisterRequest, RelayTicket, SessionPermission,
+    SessionRequest, SignalingMessage, VideoCodec, BUS_ALPN_H2, BUS_PROTOCOL_VERSION,
+    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
 };
+use linkpulse_server::{build_router, db::Database, AppState};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::server::{
     ErrorResponse, Request as WsRequest, Response as WsResponse,
 };
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
+
+static ROUTE_P4_RELAY_URL_ENV_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+fn relay_url_env_lock() -> &'static AsyncMutex<()> {
+    ROUTE_P4_RELAY_URL_ENV_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+struct RelayUrlEnvGuard {
+    previous: Option<String>,
+}
+
+impl RelayUrlEnvGuard {
+    fn set(relay_url: &str) -> Self {
+        let previous = std::env::var("LINKPULSE_RELAY_URL").ok();
+        std::env::set_var("LINKPULSE_RELAY_URL", relay_url);
+        Self { previous }
+    }
+}
+
+impl Drop for RelayUrlEnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(prev) => std::env::set_var("LINKPULSE_RELAY_URL", prev),
+            None => std::env::remove_var("LINKPULSE_RELAY_URL"),
+        }
+    }
+}
 
 struct AllowControlAuthority;
 
@@ -188,7 +223,7 @@ struct LocalWsRelayServer {
 }
 
 impl LocalWsRelayServer {
-    async fn start(expected_token: String, target_bus_addr: SocketAddr) -> Self {
+    async fn start(expected_ticket: RelayTicket, target_bus_addr: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local ws relay");
@@ -208,21 +243,26 @@ impl LocalWsRelayServer {
                         let Ok((stream, _)) = accepted else {
                             continue;
                         };
-                        let expected_auth = format!("Bearer {expected_token}");
+                        let expected = expected_ticket.clone();
                         tokio::spawn(async move {
                             let ws_res = tokio_tungstenite::accept_hdr_async(
                                 stream,
                                 |req: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> {
-                                    let auth_ok = req
-                                        .headers()
-                                        .get("authorization")
-                                        .and_then(|v| v.to_str().ok())
-                                        == Some(expected_auth.as_str());
+                                    let auth_ok = parse_ws_relay_headers(req.headers()).is_ok_and(|parsed| {
+                                        parsed.ticket_id == expected.ticket_id
+                                            && parsed.session_id == expected.session_id
+                                            && parsed.target_device_id == expected.target_device_id
+                                            && parsed.token == expected.token
+                                            && verify_spki_sha256_constant_time(
+                                                &parsed.controller_spki_sha256,
+                                                &expected.controller_spki_sha256,
+                                            )
+                                    });
                                     if auth_ok {
                                         Ok(resp)
                                     } else {
                                         let mut err_resp = ErrorResponse::new(Some(
-                                            "unauthorized relay token".to_string(),
+                                            "unauthorized relay ticket headers".to_string(),
                                         ));
                                         *err_resp.status_mut() =
                                             tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
@@ -436,7 +476,7 @@ async fn route_priority_lan_beats_virtual_mesh_beats_relay_and_blocks_clash_fake
     let ticket = make_relay_ticket(
         "host-rank",
         &ctrl_id.spki_sha256,
-        "tcp://127.0.0.1:49999".to_string(),
+        "lprelay://127.0.0.1:49999".to_string(),
         "tok-rank-1",
     );
     let ticket_provider = Arc::new(StaticRelayTicketProvider::new(ticket));
@@ -860,7 +900,7 @@ async fn relay_business_bridge_e2e_tls13_mtls_ping_pong_and_raii_lease_cleanup()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn relay_business_bridge_over_raw_tcp_and_websocket_binary_tunnel() {
+async fn relay_business_bridge_forbids_raw_tcp_and_bridges_authenticated_lprelay_and_websocket() {
     let host_id =
         generate_self_signed_identity("host-p4-ws", &["host-ws.internal"]).unwrap();
     let client_id =
@@ -868,7 +908,7 @@ async fn relay_business_bridge_over_raw_tcp_and_websocket_binary_tunnel() {
     let bus_handle =
         start_real_bus_server(host_id.clone(), vec![client_id.spki_sha256.clone()]).await;
 
-    // A. Raw TCP bridge (`tcp://127.0.0.1:<bus_port>`).
+    // A. Unauthenticated raw TCP (`tcp://` or bare `host:port`) MUST be rejected fail-closed (I15).
     let raw_ticket = make_relay_ticket(
         "host-p4-ws",
         &client_id.spki_sha256,
@@ -879,25 +919,62 @@ async fn relay_business_bridge_over_raw_tcp_and_websocket_binary_tunnel() {
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(raw_ticket)))
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
+    assert!(
+        matches!(
+            raw_transport
+                .prepare_route(&RouteRequest::new("host-p4-ws", vec![]))
+                .await,
+            Err(TransportError::DialFailed(_))
+        ),
+        "unauthenticated tcp:// raw bridge MUST be rejected"
+    );
+    assert!(RelayEndpoint::parse(&bus_handle.local_addr().to_string()).is_err());
 
-    let raw_route = raw_transport
-        .prepare_route(&RouteRequest::new("host-p4-ws", vec![]))
-        .await
-        .expect("prepare raw tcp relay route");
-    let (_cli_raw, _ctrl_raw) =
-        run_control_ping_pong(&raw_route, &client_id, &host_id.spki_sha256, "host-p4-ws").await;
-    drop(raw_route);
-
-    // B. Binary WebSocket tunnel (`ws://127.0.0.1:<ws_port>/lp/relay/v1`) carrying end-to-end
-    //    TLS 1.3 + HTTP/2 + SPKI mTLS without inner TLS termination.
-    let ws_srv =
-        LocalWsRelayServer::start("tok-ws-secret".to_string(), bus_handle.local_addr()).await;
-    let ws_ticket = make_relay_ticket(
+    // B. Authenticated `lprelay://` endpoint (`LP-RELAY-V1` + `StaticRelayTicketVerifier`).
+    let mut lp_ticket = make_relay_ticket(
         "host-p4-ws",
         &client_id.spki_sha256,
-        ws_srv.relay_url(),
+        String::new(),
+        "tok-auth-lprelay",
+    );
+    let lp_verifier = Arc::new(StaticRelayTicketVerifier::new());
+    let lp_endpoint = AuthenticatedRelayEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        bus_handle.local_addr(),
+        Arc::clone(&lp_verifier) as Arc<dyn RelayTicketVerifier>,
+    )
+    .await
+    .expect("start authenticated lprelay endpoint");
+    lp_ticket.relay_url = lp_endpoint.relay_url();
+    lp_verifier.register_ticket(lp_ticket.clone(), None);
+
+    let lp_transport = P2pRelayTransport::default()
+        .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(lp_ticket)))
+        .with_ticket_verifier(Arc::clone(&lp_verifier) as Arc<dyn RelayTicketVerifier>)
+        .with_expected_server_spki(host_id.spki_sha256.clone())
+        .with_controller_spki(client_id.spki_sha256.clone());
+
+    let lp_route = lp_transport
+        .prepare_route(&RouteRequest::new("host-p4-ws", vec![]))
+        .await
+        .expect("prepare authenticated lprelay route");
+    let (_cli_lp, _ctrl_lp) =
+        run_control_ping_pong(&lp_route, &client_id, &host_id.spki_sha256, "host-p4-ws").await;
+    assert_eq!(lp_endpoint.verified_handshakes(), 1);
+    assert_eq!(lp_endpoint.rejected_handshakes(), 0);
+    assert!(lp_endpoint.bridged_bytes() > 0);
+    drop(lp_route);
+
+    // C. Binary WebSocket tunnel (`ws://127.0.0.1:<ws_port>/lp/relay/v1`) verifying mandatory
+    //    `LP-RELAY-V1` ticket headers and carrying end-to-end TLS 1.3 + HTTP/2 + SPKI mTLS.
+    let mut ws_ticket = make_relay_ticket(
+        "host-p4-ws",
+        &client_id.spki_sha256,
+        String::new(),
         "tok-ws-secret",
     );
+    let ws_srv = LocalWsRelayServer::start(ws_ticket.clone(), bus_handle.local_addr()).await;
+    ws_ticket.relay_url = ws_srv.relay_url();
     let ws_transport = P2pRelayTransport::default()
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ws_ticket)))
         .with_expected_server_spki(host_id.spki_sha256.clone())
@@ -1063,7 +1140,7 @@ async fn honest_media_reachability_boundary_relay_business_only() {
     let ticket = make_relay_ticket(
         "host-honest",
         &client_id.spki_sha256,
-        "tcp://127.0.0.1:49998".to_string(),
+        "lprelay://127.0.0.1:49998".to_string(),
         "tok-honest",
     );
     let transport = P2pRelayTransport::default()
@@ -1336,4 +1413,556 @@ fn weak_network_reconnect_policy_predictable_transitions_without_fake_abr() {
         ),
         "expected ReconnectRequired after 3 consecutive timeouts, got {fast_timeout:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_route_selector_falls_back_to_p2p_relay_with_control_client_ticket_provider() {
+    // 1. Spawn real linkpulse-server and register Alice + her host device + real SPKI-bound SessionGrant.
+    let db = Database::open_in_memory().expect("in-memory sqlite");
+    let state = AppState::new(
+        db,
+        format!("route-p4-i14-secret-{}", Uuid::new_v4().simple()),
+    );
+    let app = build_router(state);
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let srv_addr = srv_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(srv_listener, app).await.expect("serve");
+    });
+    let http_base = format!("http://{srv_addr}");
+    let ws_base = format!("ws://{srv_addr}");
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let alice: AuthResponse = http
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: format!("i14-alice-{}@example.com", Uuid::new_v4().simple()),
+            password: "StrongPassword!123".to_string(),
+            display_name: Some("Alice I14".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let host_id =
+        generate_self_signed_identity("host-i14-relay", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-i14-relay", &["localhost", "127.0.0.1"]).unwrap();
+
+    let bus_handle =
+        start_real_bus_server(host_id.clone(), vec![client_id.spki_sha256.clone()]).await;
+
+    // Register host device over WS signaling so Control Server knows it is online & allow_remote=true.
+    let mut ws_req = format!("{ws_base}/ws/v1/signal")
+        .into_client_request()
+        .unwrap();
+    ws_req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", alice.access_token)).unwrap(),
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect ws signaling");
+    let _ = ws_stream.next().await; // Snapshot
+    let reg_payload = DeviceRegisterPayload {
+        device_id: host_id.device_id.clone(),
+        name: "Alice I14 Host".to_string(),
+        os: DeviceOs::Windows,
+        os_version: "Windows 11".to_string(),
+        display_label: "2560x1440 60Hz".to_string(),
+        codec_label: "HEVC".to_string(),
+        capabilities: DeviceCapabilities {
+            os: DeviceOs::Windows,
+            max_resolution: "2560x1440".to_string(),
+            max_fps: 60,
+            codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+            chroma_444: true,
+            virtual_display: true,
+        },
+        candidates: vec![ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: format!("127.0.0.1:{}", bus_handle.local_addr().port()),
+            priority: 100,
+        }],
+        mac_address: None,
+        allow_remote: true,
+        probe_port: None,
+        apollo_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
+        apollo_https_port: Some(DEFAULT_LINKPULSE_HTTPS_PORT),
+    };
+    ws_stream
+        .send(WsMessage::Text(
+            serde_json::to_string(&SignalingMessage::RegisterDevice {
+                device: reg_payload,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = ws_stream.next().await;
+    let _ = ws_stream.next().await;
+
+    // Create a real SPKI-bound SessionGrant via ControlClient (`POST /api/v1/sessions`).
+    let control_client = ControlClient::new(&http_base).expect("control client");
+    let grant = control_client
+        .create_session(
+            &alice.access_token,
+            &SessionRequest {
+                target_device_id: host_id.device_id.clone(),
+                quality: QualityPreset::Balanced,
+                view_only: false,
+                virtual_display: false,
+                client_width: 1920,
+                client_height: 1080,
+                client_fps: 60,
+                client_cert_pem: None,
+                client_unique_id: None,
+                client_name: Some("I14 Controller".to_string()),
+                controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+                requested_permissions: Some(SessionPermission::control_only()),
+            },
+        )
+        .await
+        .expect("create real SessionGrant");
+
+    // 2. Start production AuthenticatedRelayEndpoint backed by ControlClientRelayTicketVerifier.
+    let server_verifier = Arc::new(
+        ControlClientRelayTicketVerifier::new(
+            control_client.clone(),
+            &alice.access_token,
+            "",
+        )
+        .expect("verifier"),
+    );
+    let relay_endpoint = AuthenticatedRelayEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        bus_handle.local_addr(),
+        Arc::clone(&server_verifier) as Arc<dyn RelayTicketVerifier>,
+    )
+    .await
+    .expect("start AuthenticatedRelayEndpoint");
+    server_verifier.set_relay_url(relay_endpoint.relay_url());
+
+    // 3. Construct production ControlClientRelayTicketProvider + P2pRelayTransport.
+    let ticket_provider = Arc::new(
+        ControlClientRelayTicketProvider::new(
+            control_client,
+            &alice.access_token,
+            &client_id.spki_sha256,
+        )
+        .expect("ticket provider")
+        .with_session_grant(&grant)
+        .with_relay_hint_url(relay_endpoint.relay_url()),
+    );
+    let relay_transport = Arc::new(
+        P2pRelayTransport::default()
+            .with_ticket_provider(Arc::clone(&ticket_provider) as Arc<dyn RelayTicketProvider>)
+            .with_expected_server_spki(host_id.spki_sha256.clone())
+            .with_controller_spki(client_id.spki_sha256.clone()),
+    );
+
+    // 4a. UnifiedRouteSelector::new() + set_relay_transport() falls back cleanly when LAN/mesh are absent.
+    let selector = UnifiedRouteSelector::new();
+    selector.set_relay_transport(Some(Arc::clone(&relay_transport)));
+    assert!(selector.has_relay_transport());
+
+    let mut clash_only_req = RouteRequest::new(
+        &host_id.device_id,
+        vec![ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: "198.18.0.1:48189".to_string(),
+            priority: 300,
+        }],
+    );
+    clash_only_req.expected_host_spki = Some(host_id.spki_sha256.clone());
+
+    let relay_route = {
+        let _env_lock = relay_url_env_lock().lock().await;
+        let _env_guard = RelayUrlEnvGuard::set(&relay_endpoint.relay_url());
+        selector
+            .prepare_route(&clash_only_req)
+            .await
+            .expect("UnifiedRouteSelector falls back to P2pRelayTransport")
+    };
+    let issued_ticket = ticket_provider
+        .last_ticket()
+        .expect("ControlClientRelayTicketProvider recorded issued ticket");
+    server_verifier.register_ticket_metadata(&issued_ticket, Some(grant.expires_at));
+
+    assert_eq!(relay_route.kind, RouteKind::Relay);
+    assert_eq!(relay_route.stream_http_port, 0);
+    assert_eq!(relay_route.stream_https_port, 0);
+    assert_eq!(relay_route.mtu_packet_size, 1024);
+    assert_eq!(
+        selector.check_media_reachability(&relay_route),
+        Err(MediaRouteUnreachableReason::RelayBusinessOnly)
+    );
+    let (_cli1, _ctrl1) = run_control_ping_pong(
+        &relay_route,
+        &client_id,
+        &host_id.spki_sha256,
+        &host_id.device_id,
+    )
+    .await;
+    assert_eq!(relay_endpoint.verified_handshakes(), 1);
+    drop(relay_route);
+
+    // 4b. UnifiedRouteSelector::with_relay_transport() with direct reachability probe falls back
+    //     automatically to RouteKind::Relay when LAN and virtual-mesh endpoints are unreachable!
+    let dead_lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_lan_port = dead_lan.local_addr().unwrap().port();
+    drop(dead_lan);
+    let dead_mesh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_mesh_port = dead_mesh.local_addr().unwrap().port();
+    drop(dead_mesh);
+
+    let probing_selector = UnifiedRouteSelector::with_relay_transport(Arc::clone(&relay_transport))
+        .with_direct_probe_timeout(Some(Duration::from_millis(200)));
+
+    let mut unreachable_req = RouteRequest::new(
+        &host_id.device_id,
+        vec![
+            ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: format!("127.0.0.1:{dead_lan_port}"),
+                priority: 120,
+            },
+            ConnectionCandidate {
+                candidate_type: CandidateType::P2pVirtual,
+                addr: format!("127.0.0.1:{dead_mesh_port}"),
+                priority: 80,
+            },
+        ],
+    );
+    unreachable_req.lan_ctrl_port = dead_lan_port;
+    unreachable_req.expected_host_spki = Some(host_id.spki_sha256.clone());
+
+    let probed_relay_route = {
+        let _env_lock = relay_url_env_lock().lock().await;
+        let _env_guard = RelayUrlEnvGuard::set(&relay_endpoint.relay_url());
+        probing_selector
+            .prepare_route(&unreachable_req)
+            .await
+            .expect("probing selector falls back to Relay when LAN and mesh are unreachable")
+    };
+    let issued_ticket2 = ticket_provider
+        .last_ticket()
+        .expect("second issued ticket");
+    server_verifier.register_ticket_metadata(&issued_ticket2, Some(grant.expires_at));
+
+    assert_eq!(probed_relay_route.kind, RouteKind::Relay);
+    assert_eq!(
+        probing_selector.check_media_reachability(&probed_relay_route),
+        Err(MediaRouteUnreachableReason::RelayBusinessOnly)
+    );
+    let (_cli2, _ctrl2) = run_control_ping_pong(
+        &probed_relay_route,
+        &client_id,
+        &host_id.spki_sha256,
+        &host_id.device_id,
+    )
+    .await;
+    assert_eq!(relay_endpoint.verified_handshakes(), 2);
+    assert_eq!(relay_endpoint.rejected_handshakes(), 0);
+
+    drop(probed_relay_route);
+    drop(ws_stream);
+    bus_handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_rejects_unauthenticated_forged_revoked_expired_and_spki_mismatched_before_bridging_any_byte() {
+    let host_id =
+        generate_self_signed_identity("host-i15-auth", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-i15-auth", &["localhost", "127.0.0.1"]).unwrap();
+    let rogue_id =
+        generate_self_signed_identity("ctrl-i15-rogue", &["localhost", "127.0.0.1"]).unwrap();
+
+    let bus_handle =
+        start_real_bus_server(host_id.clone(), vec![client_id.spki_sha256.clone()]).await;
+
+    let verifier = Arc::new(StaticRelayTicketVerifier::new());
+    let endpoint = AuthenticatedRelayEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        bus_handle.local_addr(),
+        Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>,
+    )
+    .await
+    .expect("start AuthenticatedRelayEndpoint");
+
+    let valid_ticket = make_relay_ticket(
+        &host_id.device_id,
+        &client_id.spki_sha256,
+        endpoint.relay_url(),
+        "lpr1.valid-signed-token-001",
+    );
+    verifier.register_ticket(valid_ticket.clone(), None);
+
+    // 1. Missing preamble / raw TLS ClientHello bytes sent directly to relay endpoint -> rejected
+    //    immediately with ZERO bytes bridged.
+    {
+        let mut raw = TcpStream::connect(endpoint.local_addr()).await.unwrap();
+        let fake_tls_client_hello = b"\x16\x03\x01\x00\x10\x01\x00\x00\x0c\x03\x03raw-tls-hello";
+        raw.write_all(fake_tls_client_hello).await.unwrap();
+        let mut resp = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), BufReader::new(&mut raw).read_line(&mut resp))
+            .await
+            .expect("raw TLS rejection must not hang");
+        assert!(
+            resp.starts_with("ERR "),
+            "expected ERR response for raw TLS ClientHello, got {resp:?}"
+        );
+    }
+
+    // 2. Forged/tampered token in LP-RELAY-V1 preamble -> rejected before bridging any byte.
+    {
+        let mut forged = valid_ticket.clone();
+        forged.token = "lpr1.forged-tampered-token".to_string();
+        let line = format_lprelay_handshake(&forged).unwrap();
+        let mut s = TcpStream::connect(endpoint.local_addr()).await.unwrap();
+        s.write_all(line.as_bytes()).await.unwrap();
+        s.write_all(b"\x16\x03\x01should-never-be-bridged").await.unwrap();
+        let mut resp = String::new();
+        let _ = BufReader::new(&mut s).read_line(&mut resp).await;
+        assert!(resp.starts_with("ERR "), "expected ERR on forged token, got {resp:?}");
+    }
+
+    // 3. SPKI-mismatched LP-RELAY-V1 preamble (valid ticket_id + token, wrong controller SPKI)
+    //    -> rejected before bridging any byte!
+    {
+        let mut wrong_spki = valid_ticket.clone();
+        wrong_spki.controller_spki_sha256 = rogue_id.spki_sha256.clone();
+        let line = format_lprelay_handshake(&wrong_spki).unwrap();
+        let mut s = TcpStream::connect(endpoint.local_addr()).await.unwrap();
+        s.write_all(line.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        let _ = BufReader::new(&mut s).read_line(&mut resp).await;
+        assert!(resp.starts_with("ERR "), "expected ERR on SPKI mismatch, got {resp:?}");
+    }
+
+    // 4. Expired associated grant (ticket unexpired, grant already expired) -> rejected before bridging.
+    let expired_grant_ticket = make_relay_ticket(
+        &host_id.device_id,
+        &client_id.spki_sha256,
+        endpoint.relay_url(),
+        "lpr1.expired-grant-token",
+    );
+    verifier.register_ticket(
+        expired_grant_ticket.clone(),
+        Some(Utc::now() - ChronoDuration::seconds(2)),
+    );
+    {
+        let line = format_lprelay_handshake(&expired_grant_ticket).unwrap();
+        let mut s = TcpStream::connect(endpoint.local_addr()).await.unwrap();
+        s.write_all(line.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        let _ = BufReader::new(&mut s).read_line(&mut resp).await;
+        assert!(resp.starts_with("ERR "), "expected ERR on expired grant, got {resp:?}");
+    }
+
+    // 5. Revoked ticket -> rejected before bridging any byte.
+    let revoked_ticket = make_relay_ticket(
+        &host_id.device_id,
+        &client_id.spki_sha256,
+        endpoint.relay_url(),
+        "lpr1.revoked-token",
+    );
+    verifier.register_ticket(revoked_ticket.clone(), None);
+    verifier.revoke_ticket(revoked_ticket.ticket_id);
+    {
+        let line = format_lprelay_handshake(&revoked_ticket).unwrap();
+        let mut s = TcpStream::connect(endpoint.local_addr()).await.unwrap();
+        s.write_all(line.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        let _ = BufReader::new(&mut s).read_line(&mut resp).await;
+        assert!(resp.starts_with("ERR "), "expected ERR on revoked ticket, got {resp:?}");
+    }
+
+    // Wait briefly so all rejected connection handlers finalize counters, then assert ZERO bytes
+    // were bridged across all 5 unauthorized attempts!
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(endpoint.verified_handshakes(), 0);
+    assert_eq!(endpoint.rejected_handshakes(), 5);
+    assert_eq!(
+        endpoint.bridged_bytes(),
+        0,
+        "ZERO bytes may be bridged for missing/forged/SPKI-mismatched/expired/revoked handshakes"
+    );
+
+    // 6. Legitimate authenticated LP-RELAY-V1 connection succeeds and bridges TLS 1.3 + h2 mTLS.
+    let transport = P2pRelayTransport::default()
+        .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(valid_ticket)))
+        .with_ticket_verifier(Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>)
+        .with_expected_server_spki(host_id.spki_sha256.clone())
+        .with_controller_spki(client_id.spki_sha256.clone());
+    let route = transport
+        .prepare_route(&RouteRequest::new(&host_id.device_id, vec![]))
+        .await
+        .expect("legitimate authenticated relay route");
+    let (_cli, _ctrl) =
+        run_control_ping_pong(&route, &client_id, &host_id.spki_sha256, &host_id.device_id).await;
+    assert_eq!(endpoint.verified_handshakes(), 1);
+    assert!(endpoint.bridged_bytes() > 0);
+
+    drop(route);
+    bus_handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_bridge_terminates_live_tunnel_at_min_ticket_or_grant_expiry() {
+    let host_id =
+        generate_self_signed_identity("host-i15-ttl", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-i15-ttl", &["localhost", "127.0.0.1"]).unwrap();
+
+    let bus_handle =
+        start_real_bus_server(host_id.clone(), vec![client_id.spki_sha256.clone()]).await;
+
+    let verifier = Arc::new(StaticRelayTicketVerifier::new());
+    let endpoint = AuthenticatedRelayEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        bus_handle.local_addr(),
+        Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>,
+    )
+    .await
+    .expect("start AuthenticatedRelayEndpoint");
+
+    // Case 1: grant_expires_at (1s) < ticket.expires_at (60s) -> bridge MUST terminate at grant_expires_at!
+    {
+        let now = Utc::now();
+        let grant_deadline = now + ChronoDuration::milliseconds(900);
+        let mut ticket = make_relay_ticket(
+            &host_id.device_id,
+            &client_id.spki_sha256,
+            endpoint.relay_url(),
+            "lpr1.grant-shorter-than-ticket",
+        );
+        ticket.expires_at = now + ChronoDuration::seconds(60);
+        verifier.register_ticket(ticket.clone(), Some(grant_deadline));
+
+        let provider = Arc::new(
+            StaticRelayTicketProvider::new(ticket).with_grant_expires_at(grant_deadline),
+        );
+        let transport = P2pRelayTransport::default()
+            .with_ticket_provider(provider)
+            .with_ticket_verifier(Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>)
+            .with_expected_server_spki(host_id.spki_sha256.clone())
+            .with_controller_spki(client_id.spki_sha256.clone());
+
+        let route = transport
+            .prepare_route(&RouteRequest::new(&host_id.device_id, vec![]))
+            .await
+            .expect("prepare route with grant_deadline < ticket.expires_at");
+        let metrics = transport.last_relay_metrics().unwrap();
+        assert_eq!(metrics.effective_expires_at(), grant_deadline);
+
+        let (live_cli, mut live_ctrl) =
+            run_control_ping_pong(&route, &client_id, &host_id.spki_sha256, &host_id.device_id)
+                .await;
+        assert!(!metrics.is_closed());
+        assert!(!metrics.is_expired());
+
+        // Wait past grant_deadline (well before ticket.expires_at = +60s).
+        let mut expired = false;
+        for _ in 0..50 {
+            if metrics.is_closed() && metrics.is_expired() {
+                expired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            expired,
+            "RelayBusBridge MUST terminate immediately at grant_expires_at (min deadline), stats={:?}",
+            metrics.snapshot()
+        );
+
+        let ping_after_exp = tokio::time::timeout(
+            Duration::from_secs(2),
+            live_cli.ping(&mut live_ctrl, 777),
+        )
+        .await
+        .expect("ping after grant expiry must not hang");
+        assert!(
+            ping_after_exp.is_err(),
+            "live bridged BusClient must terminate when grant_expires_at elapses"
+        );
+        assert!(
+            TcpStream::connect(metrics.local_addr()).await.is_err(),
+            "expired bridge must stop accepting new connections"
+        );
+        drop(route);
+    }
+
+    // Case 2: ticket.expires_at (1s) < grant_expires_at (60s) -> bridge MUST terminate at ticket.expires_at!
+    {
+        let now = Utc::now();
+        let ticket_deadline = now + ChronoDuration::milliseconds(900);
+        let grant_deadline = now + ChronoDuration::seconds(60);
+        let mut ticket = make_relay_ticket(
+            &host_id.device_id,
+            &client_id.spki_sha256,
+            endpoint.relay_url(),
+            "lpr1.ticket-shorter-than-grant",
+        );
+        ticket.expires_at = ticket_deadline;
+        verifier.register_ticket(ticket.clone(), Some(grant_deadline));
+
+        let transport = P2pRelayTransport::default()
+            .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
+            .with_grant_expires_at(grant_deadline)
+            .with_ticket_verifier(Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>)
+            .with_expected_server_spki(host_id.spki_sha256.clone())
+            .with_controller_spki(client_id.spki_sha256.clone());
+
+        let route = transport
+            .prepare_route(&RouteRequest::new(&host_id.device_id, vec![]))
+            .await
+            .expect("prepare route with ticket_deadline < grant_deadline");
+        let metrics = transport.last_relay_metrics().unwrap();
+        assert_eq!(metrics.effective_expires_at(), ticket_deadline);
+
+        let (live_cli, mut live_ctrl) =
+            run_control_ping_pong(&route, &client_id, &host_id.spki_sha256, &host_id.device_id)
+                .await;
+
+        let mut expired = false;
+        for _ in 0..50 {
+            if metrics.is_closed() && metrics.is_expired() {
+                expired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            expired,
+            "RelayBusBridge MUST terminate immediately at ticket.expires_at (min deadline), stats={:?}",
+            metrics.snapshot()
+        );
+
+        let ping_after_exp = tokio::time::timeout(
+            Duration::from_secs(2),
+            live_cli.ping(&mut live_ctrl, 888),
+        )
+        .await
+        .expect("ping after ticket expiry must not hang");
+        assert!(
+            ping_after_exp.is_err(),
+            "live bridged BusClient must terminate when ticket.expires_at elapses"
+        );
+        drop(route);
+    }
+
+    bus_handle.shutdown();
 }

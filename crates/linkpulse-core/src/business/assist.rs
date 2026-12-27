@@ -76,6 +76,11 @@ pub struct AssistRevocationEvent {
 /// Callback invoked synchronously when a remote-assist ticket/session is revoked or expires.
 pub type AssistRevocationCallback = Arc<dyn Fn(AssistRevocationEvent) + Send + Sync>;
 
+/// Callback invoked synchronously when an active temporary remote-assist session expires or is
+/// manually revoked, notifying active media-session managers with
+/// `(session_id, controller_spki_sha256, reason)` so ONLY that temporary session is disconnected.
+pub type AssistMediaRevocationCallback = Arc<dyn Fn(Uuid, &str, &str) + Send + Sync>;
+
 /// Snapshot of an active remote-assist session currently bound to a controller SPKI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveAssistSession {
@@ -112,21 +117,39 @@ pub struct VerifiedTrustAssertion {
 
 /// RAII handle for the background expiry scanner spawned by [`AssistModule::spawn_expiry_reaper`].
 ///
-/// Dropping the handle automatically signals the background task to stop.
+/// Dropping the handle automatically signals shutdown via its `watch::Sender<bool>` stop guard
+/// and aborts the background task so no orphan reaper task outlives the host lifecycle.
 pub struct AssistReaperHandle {
     shutdown_tx: watch::Sender<bool>,
+    stopped_rx: watch::Receiver<bool>,
     task: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for AssistReaperHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AssistReaperHandle")
-            .field("running", &self.task.is_some())
+            .field("running", &self.is_running())
             .finish()
     }
 }
 
 impl AssistReaperHandle {
+    /// Returns `true` while the background expiry reaper task is still running.
+    pub fn is_running(&self) -> bool {
+        !*self.stopped_rx.borrow()
+            && self.task.as_ref().is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Returns a `watch::Receiver<bool>` that flips to `true` once the reaper task has exited.
+    pub fn subscribe_stopped(&self) -> watch::Receiver<bool> {
+        self.stopped_rx.clone()
+    }
+
+    /// Signals the background expiry reaper to stop without consuming the handle.
+    pub fn signal_stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
     /// Gracefully stops the background expiry reaper and awaits its termination.
     pub async fn stop(mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -300,6 +323,7 @@ pub struct AssistModule {
     runtime: Mutex<AssistRuntimeState>,
     session_authority: RwLock<Option<Arc<dyn SessionAuthority>>>,
     revocation_callback: RwLock<Option<AssistRevocationCallback>>,
+    media_revocation_callback: RwLock<Option<AssistMediaRevocationCallback>>,
     revocation_tx: broadcast::Sender<AssistRevocationEvent>,
     max_failed_attempts: u32,
     cooldown_secs: i64,
@@ -327,6 +351,7 @@ impl Default for AssistModule {
             runtime: Mutex::new(AssistRuntimeState::default()),
             session_authority: RwLock::new(None),
             revocation_callback: RwLock::new(None),
+            media_revocation_callback: RwLock::new(None),
             revocation_tx,
             max_failed_attempts: MAX_FAILED_ASSIST_ATTEMPTS,
             cooldown_secs: ASSIST_COOLDOWN_SECS,
@@ -368,6 +393,7 @@ impl AssistModule {
             runtime: Mutex::new(AssistRuntimeState::default()),
             session_authority: RwLock::new(None),
             revocation_callback: RwLock::new(None),
+            media_revocation_callback: RwLock::new(None),
             revocation_tx,
             max_failed_attempts: MAX_FAILED_ASSIST_ATTEMPTS,
             cooldown_secs: ASSIST_COOLDOWN_SECS,
@@ -375,8 +401,9 @@ impl AssistModule {
         })
     }
 
-    /// Binds a [`SessionAuthority`] whose `revoke()` is automatically invoked whenever an
-    /// active remote-assist session expires or is manually revoked.
+    /// Binds a [`SessionAuthority`] whose `revoke_session()` is automatically invoked whenever an
+    /// active temporary remote-assist session expires or is manually revoked, preserving
+    /// independent persistent paired controller trust in `TrustStore`.
     pub fn with_session_authority(self, authority: Arc<dyn SessionAuthority>) -> Self {
         self.set_session_authority(Some(authority));
         self
@@ -404,6 +431,30 @@ impl AssistModule {
     pub fn set_revocation_callback(&self, callback: Option<AssistRevocationCallback>) {
         let mut guard = self
             .revocation_callback
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = callback;
+    }
+
+    /// Registers an optional media-session revocation callback invoked with
+    /// `(session_id, controller_spki_sha256, reason)` whenever an active temporary remote-assist
+    /// session expires or is manually revoked, ensuring both host bus and active media sessions
+    /// are notified immediately without disturbing persistent controller trust.
+    pub fn with_media_revocation_callback<F>(self, callback: F) -> Self
+    where
+        F: Fn(Uuid, &str, &str) + Send + Sync + 'static,
+    {
+        self.set_media_revocation_callback(Some(Arc::new(callback)));
+        self
+    }
+
+    /// Replaces or clears the optional media-session revocation callback.
+    pub fn set_media_revocation_callback(
+        &self,
+        callback: Option<AssistMediaRevocationCallback>,
+    ) {
+        let mut guard = self
+            .media_revocation_callback
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = callback;
@@ -981,8 +1032,8 @@ impl AssistModule {
     }
 
     /// Scans all tickets and active sessions against the current UTC wall clock, automatically
-    /// revoking and kicking every expired active session via [`SessionAuthority::revoke`] and
-    /// any registered revocation callback.
+    /// revoking and kicking every expired active temporary session via
+    /// [`SessionAuthority::revoke_session`] and any registered revocation/media callbacks.
     pub async fn reap_expired_sessions(
         &self,
     ) -> Result<Vec<AssistRevocationEvent>, FoundationError> {
@@ -1046,23 +1097,44 @@ impl AssistModule {
         Ok(events)
     }
 
-    /// Spawns a background Tokio task that periodically drives [`Self::reap_expired_sessions`].
+    /// Spawns a lifecycle-owned background Tokio task that periodically drives
+    /// [`Self::reap_expired_sessions`].
+    ///
+    /// Dropping the returned [`AssistReaperHandle`] immediately triggers its `watch::Sender<bool>`
+    /// stop guard and aborts the background task cleanly.
     pub fn spawn_expiry_reaper(self: &Arc<Self>, interval: StdDuration) -> AssistReaperHandle {
-        let module = Arc::clone(self);
+        let module = Arc::downgrade(self);
         let tick_interval = interval.max(StdDuration::from_millis(50));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (stopped_tx, stopped_rx) = watch::channel(false);
 
         let task = tokio::spawn(async move {
+            struct StoppedGuard(watch::Sender<bool>);
+            impl Drop for StoppedGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let _stopped_guard = StoppedGuard(stopped_tx);
+
             let mut ticker = tokio::time::interval(tick_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
                     _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        let Some(module) = module.upgrade() else {
+                            break;
+                        };
                         if let Err(err) = module.reap_expired_sessions().await {
                             tracing::warn!(error = %err, "Assist expiry reaper failed to revoke expired session");
                         }
@@ -1073,6 +1145,7 @@ impl AssistModule {
 
         AssistReaperHandle {
             shutdown_tx,
+            stopped_rx,
             task: Some(task),
         }
     }
@@ -1531,14 +1604,26 @@ impl AssistModule {
         }
         let _ = self.revocation_tx.send(event.clone());
 
-        if let Some(spki) = spki_to_revoke.map(str::trim).filter(|s| !s.is_empty()) {
+        if let (Some(session_id), Some(spki)) = (
+            event.session_id,
+            spki_to_revoke.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let media_cb = self
+                .media_revocation_callback
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = media_cb {
+                cb(session_id, spki, &event.reason);
+            }
+
             let authority = self
                 .session_authority
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(auth) = authority {
-                auth.revoke(spki, &event.reason).await?;
+                auth.revoke_session(session_id, spki, &event.reason).await?;
             }
         }
         Ok(())
