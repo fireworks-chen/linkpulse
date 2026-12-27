@@ -206,6 +206,23 @@ mod tests {
             Some("Alice")
         );
 
+        // Verify atomic overwrite leaves no stray temp files behind.
+        initial.allow_remote = true;
+        store.save(&initial).expect("atomic overwrite state");
+        let reloaded2 = store.load().expect("reload overwritten state");
+        assert!(reloaded2.allow_remote);
+        let stray_tmps: Vec<_> = fs::read_dir(&dir)
+            .expect("read test dir")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect();
+        assert!(stray_tmps.is_empty(), "leftover tmp files: {stray_tmps:?}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

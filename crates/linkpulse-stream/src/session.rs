@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_short, c_uchar, c_uint, c_void, CString};
 use std::panic::catch_unwind;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use linkpulse_proto::{InputEvent, QualityPreset, VideoCodec};
@@ -425,16 +425,126 @@ pub trait ConnectionEventListener: Send + Sync {
 }
 
 struct ActiveCallbacks {
+    epoch: u64,
+    stopping: AtomicBool,
     video_sink: Arc<dyn VideoFrameSink>,
     audio_sink: Option<Arc<dyn AudioSampleSink>>,
     listener: Option<Arc<dyn ConnectionEventListener>>,
     negotiated_video_format: AtomicI32,
 }
 
+/// Synchronizes concurrent `Li*` FFI calls against `LiStopConnection()` teardown.
+///
+/// Readers (`send_*`, `estimated_rtt_info`, `request_idr_frame`, `host_feature_flags`)
+/// acquire a shared read lock and verify `*active == true` across the entire C FFI call,
+/// while `stop()` acquires the exclusive write lock, flips `*active = false`, and runs
+/// `LiStopConnection()` inside the write lock so `enetMutex` / `batchedInputMutex` cannot
+/// be destroyed underneath a concurrent FFI caller.
+struct SessionLifecycle {
+    active: RwLock<bool>,
+}
+
+impl SessionLifecycle {
+    fn new_active() -> Self {
+        Self {
+            active: RwLock::new(true),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.read().map(|guard| *guard).unwrap_or(false)
+    }
+
+    fn with_active<R>(&self, f: impl FnOnce() -> R) -> Result<R, StreamError> {
+        let guard = self
+            .active
+            .read()
+            .map_err(|_| StreamError::SessionNotActive)?;
+        if !*guard {
+            return Err(StreamError::SessionNotActive);
+        }
+        Ok(f())
+    }
+
+    fn stop_with(&self, teardown: impl FnOnce()) -> bool {
+        let mut guard = self
+            .active
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            *guard = false;
+            teardown();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // `moonlight-common-c` maintains process-global stream state, so at most one
 // active `MoonlightSession` may exist at a time.
 static SESSION_GUARD: Mutex<bool> = Mutex::new(false);
+// Monotonically increasing epoch bound to each started session so delayed callbacks
+// from `Connection.c`'s detached `AsyncTerm` thread cannot terminate a newer session.
+static ACTIVE_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CALLBACKS: RwLock<Option<Arc<ActiveCallbacks>>> = RwLock::new(None);
+
+const TERMINATION_SLOT_COUNT: usize = 64;
+const ZERO_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TERMINATION_SLOT_EPOCHS: [AtomicU64; TERMINATION_SLOT_COUNT] =
+    [ZERO_EPOCH; TERMINATION_SLOT_COUNT];
+
+macro_rules! termination_trampoline_table {
+    ($($idx:literal),* $(,)?) => {
+        [$(cb_connection_terminated_slot::<$idx> as unsafe extern "C" fn(c_int)),*]
+    };
+}
+
+const TERMINATION_TRAMPOLINES: [unsafe extern "C" fn(c_int); TERMINATION_SLOT_COUNT] =
+    termination_trampoline_table!(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+    );
+
+fn next_session_epoch() -> u64 {
+    loop {
+        let prev = ACTIVE_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+        let next = prev.wrapping_add(1);
+        if next != 0 {
+            return next;
+        }
+    }
+}
+
+fn termination_slot_index(epoch: u64) -> usize {
+    (epoch as usize) % TERMINATION_SLOT_COUNT
+}
+
+fn register_termination_slot(epoch: u64) -> unsafe extern "C" fn(c_int) {
+    let slot = termination_slot_index(epoch);
+    TERMINATION_SLOT_EPOCHS[slot].store(epoch, Ordering::Release);
+    TERMINATION_TRAMPOLINES[slot]
+}
+
+fn invalidate_termination_slot(epoch: u64) {
+    let slot = termination_slot_index(epoch);
+    let _ = TERMINATION_SLOT_EPOCHS[slot].compare_exchange(
+        epoch,
+        0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+fn clear_active_callbacks_for_epoch(epoch: u64) {
+    if let Ok(mut slot) = ACTIVE_CALLBACKS.write() {
+        if slot.as_ref().is_some_and(|cbs| cbs.epoch == epoch) {
+            *slot = None;
+        }
+    }
+}
 
 thread_local! {
     static FRAME_REASSEMBLY_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256 * 1024));
@@ -466,7 +576,8 @@ pub unsafe fn reassemble_decode_unit_into(du: &ffi::DecodeUnit, out: &mut Vec<u8
 
 /// Active `moonlight-common-c` streaming session. Automatically stops and cleans up on `Drop`.
 pub struct MoonlightSession {
-    active: AtomicBool,
+    lifecycle: SessionLifecycle,
+    epoch: u64,
     callbacks: Arc<ActiveCallbacks>,
     // Keep C strings alive for the lifetime of the session.
     _address: CString,
@@ -527,7 +638,12 @@ impl MoonlightSession {
             .filter(|s| !s.is_empty())
             .and_then(|s| CString::new(s).ok());
 
+        let session_epoch = next_session_epoch();
+        let termination_cb = register_termination_slot(session_epoch);
+
         let callbacks = Arc::new(ActiveCallbacks {
+            epoch: session_epoch,
+            stopping: AtomicBool::new(false),
             video_sink,
             audio_sink: if config.audio_enabled {
                 audio_sink
@@ -538,11 +654,15 @@ impl MoonlightSession {
             negotiated_video_format: AtomicI32::new(0),
         });
 
-        {
-            let mut slot = ACTIVE_CALLBACKS
-                .write()
-                .map_err(|_| StreamError::ConnectionFailed("callbacks lock poisoned".into()))?;
-            *slot = Some(Arc::clone(&callbacks));
+        match ACTIVE_CALLBACKS.write() {
+            Ok(mut slot) => *slot = Some(Arc::clone(&callbacks)),
+            Err(_) => {
+                invalidate_termination_slot(session_epoch);
+                release_session_slot();
+                return Err(StreamError::ConnectionFailed(
+                    "callbacks lock poisoned".into(),
+                ));
+            }
         }
 
         let mut ffi_server_info = ffi::ServerInformation::default();
@@ -589,7 +709,7 @@ impl MoonlightSession {
         cl_callbacks.stage_complete = Some(cb_stage_complete);
         cl_callbacks.stage_failed = Some(cb_stage_failed);
         cl_callbacks.connection_started = Some(cb_connection_started);
-        cl_callbacks.connection_terminated = Some(cb_connection_terminated);
+        cl_callbacks.connection_terminated = Some(termination_cb);
         cl_callbacks.connection_status_update = Some(cb_connection_status_update);
         cl_callbacks.set_hdr_mode = Some(cb_set_hdr_mode);
 
@@ -608,9 +728,9 @@ impl MoonlightSession {
         };
 
         if err != 0 {
-            if let Ok(mut slot) = ACTIVE_CALLBACKS.write() {
-                *slot = None;
-            }
+            callbacks.stopping.store(true, Ordering::Release);
+            invalidate_termination_slot(session_epoch);
+            clear_active_callbacks_for_epoch(session_epoch);
             release_session_slot();
             return Err(StreamError::ConnectionFailed(format!(
                 "LiStartConnection failed with code {err}"
@@ -618,7 +738,8 @@ impl MoonlightSession {
         }
 
         Ok(Self {
-            active: AtomicBool::new(true),
+            lifecycle: SessionLifecycle::new_active(),
+            epoch: session_epoch,
             callbacks,
             _address: address,
             _app_version: app_version,
@@ -629,7 +750,12 @@ impl MoonlightSession {
 
     /// Returns true while the session has not been stopped.
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.lifecycle.is_active()
+    }
+
+    /// Returns the monotonically increasing global epoch assigned to this session.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Returns the negotiated `VIDEO_FORMAT_*` code reported by `DecoderRendererSetup`.
@@ -646,26 +772,26 @@ impl MoonlightSession {
 
     /// Returns `(estimated_rtt_ms, estimated_rtt_variance_ms)` from ENet statistics.
     pub fn estimated_rtt_info(&self) -> Option<(u32, u32)> {
-        if !self.is_active() {
-            return None;
-        }
-        let mut rtt = 0u32;
-        let mut variance = 0u32;
-        let ok = unsafe { ffi::LiGetEstimatedRttInfo(&mut rtt, &mut variance) };
-        if ok {
-            Some((rtt, variance))
-        } else {
-            None
-        }
+        self.lifecycle
+            .with_active(|| {
+                let mut rtt = 0u32;
+                let mut variance = 0u32;
+                let ok = unsafe { ffi::LiGetEstimatedRttInfo(&mut rtt, &mut variance) };
+                if ok {
+                    Some((rtt, variance))
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
     }
 
     /// Requests an IDR keyframe from the host.
     pub fn request_idr_frame(&self) {
-        if self.is_active() {
-            unsafe {
-                ffi::LiRequestIdrFrame();
-            }
-        }
+        let _ = self.lifecycle.with_active(|| unsafe {
+            ffi::LiRequestIdrFrame();
+        });
     }
 
     /// Dispatches a high-level `linkpulse_proto::InputEvent` over the Moonlight input stream.
@@ -690,8 +816,9 @@ impl MoonlightSession {
 
     /// Sends a relative mouse movement delta (`LiSendMouseMoveEvent`).
     pub fn send_mouse_move(&self, dx: i16, dy: i16) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe { ffi::LiSendMouseMoveEvent(dx as c_short, dy as c_short) };
+        let rc = self.lifecycle.with_active(|| unsafe {
+            ffi::LiSendMouseMoveEvent(dx as c_short, dy as c_short)
+        })?;
         map_input_rc("LiSendMouseMoveEvent", rc)
     }
 
@@ -704,15 +831,14 @@ impl MoonlightSession {
         reference_width: i16,
         reference_height: i16,
     ) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe {
+        let rc = self.lifecycle.with_active(|| unsafe {
             ffi::LiSendMousePositionEvent(
                 x as c_short,
                 y as c_short,
                 reference_width as c_short,
                 reference_height as c_short,
             )
-        };
+        })?;
         map_input_rc("LiSendMousePositionEvent", rc)
     }
 
@@ -721,27 +847,30 @@ impl MoonlightSession {
     /// `button` uses `BUTTON_LEFT` (1), `BUTTON_MIDDLE` (2), `BUTTON_RIGHT` (3),
     /// `BUTTON_X1` (4), or `BUTTON_X2` (5).
     pub fn send_mouse_button(&self, button: u8, pressed: bool) -> Result<(), StreamError> {
-        self.ensure_active()?;
         let action = if pressed {
             ffi::BUTTON_ACTION_PRESS
         } else {
             ffi::BUTTON_ACTION_RELEASE
         };
-        let rc = unsafe { ffi::LiSendMouseButtonEvent(action, button as c_int) };
+        let rc = self.lifecycle.with_active(|| unsafe {
+            ffi::LiSendMouseButtonEvent(action, button as c_int)
+        })?;
         map_input_rc("LiSendMouseButtonEvent", rc)
     }
 
     /// Sends a high-resolution vertical scroll event (`LiSendHighResScrollEvent`).
     pub fn send_high_res_scroll(&self, delta_y: i16) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe { ffi::LiSendHighResScrollEvent(delta_y as c_short) };
+        let rc = self
+            .lifecycle
+            .with_active(|| unsafe { ffi::LiSendHighResScrollEvent(delta_y as c_short) })?;
         map_input_rc("LiSendHighResScrollEvent", rc)
     }
 
     /// Sends a high-resolution horizontal scroll event (`LiSendHighResHScrollEvent`).
     pub fn send_high_res_hscroll(&self, delta_x: i16) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe { ffi::LiSendHighResHScrollEvent(delta_x as c_short) };
+        let rc = self
+            .lifecycle
+            .with_active(|| unsafe { ffi::LiSendHighResHScrollEvent(delta_x as c_short) })?;
         map_input_rc("LiSendHighResHScrollEvent", rc)
     }
 
@@ -752,36 +881,36 @@ impl MoonlightSession {
         pressed: bool,
         modifiers: u8,
     ) -> Result<(), StreamError> {
-        self.ensure_active()?;
         let action = if pressed {
             ffi::KEY_ACTION_DOWN
         } else {
             ffi::KEY_ACTION_UP
         };
-        let rc = unsafe { ffi::LiSendKeyboardEvent(vk as c_short, action, modifiers as c_char) };
+        let rc = self.lifecycle.with_active(|| unsafe {
+            ffi::LiSendKeyboardEvent(vk as c_short, action, modifiers as c_char)
+        })?;
         map_input_rc("LiSendKeyboardEvent", rc)
     }
 
     /// Sends a UTF-8 text input event (`LiSendUtf8TextEvent`).
     pub fn send_utf8_text(&self, text: &str) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        if text.is_empty() {
-            return Ok(());
-        }
         let len = c_uint::try_from(text.len()).map_err(|_| {
             StreamError::InvalidArgument("UTF-8 text input exceeds maximum C length".into())
         })?;
-        let rc = unsafe { ffi::LiSendUtf8TextEvent(text.as_ptr() as *const c_char, len) };
+        let rc = self.lifecycle.with_active(|| {
+            if text.is_empty() {
+                return 0;
+            }
+            unsafe { ffi::LiSendUtf8TextEvent(text.as_ptr() as *const c_char, len) }
+        })?;
         map_input_rc("LiSendUtf8TextEvent", rc)
     }
 
     /// Returns the host's extended feature flags (`LiGetHostFeatureFlags`, e.g. `LI_FF_PEN_TOUCH_EVENTS`).
     pub fn host_feature_flags(&self) -> u32 {
-        if self.is_active() {
-            unsafe { ffi::LiGetHostFeatureFlags() }
-        } else {
-            0
-        }
+        self.lifecycle
+            .with_active(|| unsafe { ffi::LiGetHostFeatureFlags() })
+            .unwrap_or(0)
     }
 
     /// Returns true if the remote host advertises native pen/multi-touch input support.
@@ -802,8 +931,7 @@ impl MoonlightSession {
         contact_area_minor: f32,
         rotation: u16,
     ) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe {
+        let rc = self.lifecycle.with_active(|| unsafe {
             ffi::LiSendTouchEvent(
                 event_type,
                 pointer_id,
@@ -814,7 +942,7 @@ impl MoonlightSession {
                 contact_area_minor,
                 rotation,
             )
-        };
+        })?;
         map_input_rc("LiSendTouchEvent", rc)
     }
 
@@ -833,8 +961,7 @@ impl MoonlightSession {
         rotation: u16,
         tilt: u8,
     ) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe {
+        let rc = self.lifecycle.with_active(|| unsafe {
             ffi::LiSendPenEvent(
                 event_type,
                 tool_type,
@@ -847,7 +974,7 @@ impl MoonlightSession {
                 rotation,
                 tilt,
             )
-        };
+        })?;
         map_input_rc("LiSendPenEvent", rc)
     }
 
@@ -860,8 +987,7 @@ impl MoonlightSession {
         supported_button_flags: u32,
         capabilities: u16,
     ) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe {
+        let rc = self.lifecycle.with_active(|| unsafe {
             ffi::LiSendControllerArrivalEvent(
                 controller_number,
                 active_gamepad_mask,
@@ -869,7 +995,7 @@ impl MoonlightSession {
                 supported_button_flags,
                 capabilities,
             )
-        };
+        })?;
         map_input_rc("LiSendControllerArrivalEvent", rc)
     }
 
@@ -887,8 +1013,7 @@ impl MoonlightSession {
         right_stick_x: i16,
         right_stick_y: i16,
     ) -> Result<(), StreamError> {
-        self.ensure_active()?;
-        let rc = unsafe {
+        let rc = self.lifecycle.with_active(|| unsafe {
             ffi::LiSendMultiControllerEvent(
                 controller_number,
                 active_gamepad_mask,
@@ -900,30 +1025,26 @@ impl MoonlightSession {
                 right_stick_x as c_short,
                 right_stick_y as c_short,
             )
-        };
+        })?;
         map_input_rc("LiSendMultiControllerEvent", rc)
     }
 
     /// Interrupts and cleanly stops the `moonlight-common-c` session (idempotent).
+    ///
+    /// Acquires the exclusive lifecycle write lock before flipping active to `false`
+    /// and invoking `LiStopConnection()`, preventing concurrent `send_*` / RTT / IDR
+    /// calls from racing with C mutex teardown (`enetMutex` / `batchedInputMutex`).
     pub fn stop(&self) {
-        if self.active.swap(false, Ordering::AcqRel) {
+        self.lifecycle.stop_with(|| {
+            self.callbacks.stopping.store(true, Ordering::Release);
+            invalidate_termination_slot(self.epoch);
             unsafe {
                 ffi::LiInterruptConnection();
                 ffi::LiStopConnection();
             }
-            if let Ok(mut slot) = ACTIVE_CALLBACKS.write() {
-                *slot = None;
-            }
+            clear_active_callbacks_for_epoch(self.epoch);
             release_session_slot();
-        }
-    }
-
-    fn ensure_active(&self) -> Result<(), StreamError> {
-        if self.is_active() {
-            Ok(())
-        } else {
-            Err(StreamError::SessionNotActive)
-        }
+        });
     }
 }
 
@@ -969,7 +1090,79 @@ fn strip_port_from_addr(addr: &str) -> &str {
 }
 
 fn get_active_callbacks() -> Option<Arc<ActiveCallbacks>> {
-    ACTIVE_CALLBACKS.read().ok().and_then(|g| g.clone())
+    let current_epoch = ACTIVE_SESSION_EPOCH.load(Ordering::Acquire);
+    if current_epoch == 0 {
+        return None;
+    }
+    ACTIVE_CALLBACKS
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|cbs| cbs.epoch == current_epoch).cloned())
+}
+
+fn get_active_callbacks_for_epoch(epoch: u64) -> Option<Arc<ActiveCallbacks>> {
+    if epoch == 0 {
+        return None;
+    }
+    let current_epoch = ACTIVE_SESSION_EPOCH.load(Ordering::Acquire);
+    if epoch != current_epoch {
+        return None;
+    }
+    ACTIVE_CALLBACKS
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|cbs| cbs.epoch == epoch).cloned())
+}
+
+fn dispatch_connection_terminated(expected_epoch: u64, error_code: c_int) {
+    let _ = catch_unwind(|| {
+        if expected_epoch == 0 {
+            tracing::debug!(
+                error_code,
+                "Ignoring stale Moonlight connection_terminated callback from stopped session"
+            );
+            return;
+        }
+        let current_epoch = ACTIVE_SESSION_EPOCH.load(Ordering::Acquire);
+        if expected_epoch != current_epoch {
+            tracing::warn!(
+                expected_epoch,
+                current_epoch,
+                error_code,
+                "Ignoring stale Moonlight connection_terminated callback from previous session epoch"
+            );
+            return;
+        }
+        let Some(cbs) = get_active_callbacks_for_epoch(expected_epoch) else {
+            tracing::debug!(
+                expected_epoch,
+                error_code,
+                "Ignoring Moonlight connection_terminated callback without matching active session"
+            );
+            return;
+        };
+        if cbs.stopping.load(Ordering::Acquire) {
+            tracing::debug!(
+                epoch = expected_epoch,
+                error_code,
+                "Ignoring Moonlight connection_terminated callback during explicit stop"
+            );
+            return;
+        }
+        tracing::info!(
+            epoch = expected_epoch,
+            error_code,
+            "Moonlight streaming connection terminated"
+        );
+        if let Some(listener) = &cbs.listener {
+            listener.connection_terminated(error_code);
+        }
+    });
+}
+
+unsafe extern "C" fn cb_connection_terminated_slot<const SLOT: usize>(error_code: c_int) {
+    let expected_epoch = TERMINATION_SLOT_EPOCHS[SLOT].load(Ordering::Acquire);
+    dispatch_connection_terminated(expected_epoch, error_code);
 }
 
 // --- C callback trampolines (all panic-shielded via `catch_unwind`) ---
@@ -1164,17 +1357,6 @@ unsafe extern "C" fn cb_connection_started() {
     });
 }
 
-unsafe extern "C" fn cb_connection_terminated(error_code: c_int) {
-    let _ = catch_unwind(|| {
-        tracing::info!(error_code, "Moonlight streaming connection terminated");
-        if let Some(cbs) = get_active_callbacks() {
-            if let Some(listener) = &cbs.listener {
-                listener.connection_terminated(error_code);
-            }
-        }
-    });
-}
-
 unsafe extern "C" fn cb_connection_status_update(status: c_int) {
     let _ = catch_unwind(|| {
         if let Some(cbs) = get_active_callbacks() {
@@ -1300,5 +1482,272 @@ mod tests {
             AUDIO_RENDERER_CAPABILITIES & ffi::CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION,
             0
         );
+    }
+
+    struct NoopVideoSink;
+    impl VideoFrameSink for NoopVideoSink {
+        fn submit_decode_unit(
+            &self,
+            _video_format: i32,
+            _frame_type: VideoFrameType,
+            _payload: &[u8],
+            _pts_us: u64,
+        ) -> i32 {
+            DR_OK
+        }
+    }
+
+    struct RecordingListener {
+        terminated_codes: Mutex<Vec<i32>>,
+    }
+
+    impl RecordingListener {
+        fn new() -> Self {
+            Self {
+                terminated_codes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn codes(&self) -> Vec<i32> {
+            self.terminated_codes.lock().unwrap().clone()
+        }
+    }
+
+    impl ConnectionEventListener for RecordingListener {
+        fn connection_terminated(&self, error_code: i32) {
+            self.terminated_codes.lock().unwrap().push(error_code);
+        }
+    }
+
+    #[test]
+    fn session_epoch_isolates_delayed_async_term_from_newer_session() {
+        static GLOBAL_EPOCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _test_guard = GLOBAL_EPOCH_TEST_LOCK.lock().unwrap();
+
+        let listener1 = Arc::new(RecordingListener::new());
+        let epoch1 = next_session_epoch();
+        let term_cb1 = register_termination_slot(epoch1);
+        let cbs1 = Arc::new(ActiveCallbacks {
+            epoch: epoch1,
+            stopping: AtomicBool::new(false),
+            video_sink: Arc::new(NoopVideoSink),
+            audio_sink: None,
+            listener: Some(listener1.clone()),
+            negotiated_video_format: AtomicI32::new(0),
+        });
+        *ACTIVE_CALLBACKS.write().unwrap() = Some(Arc::clone(&cbs1));
+
+        // Active session 1 receives its own termination callback.
+        unsafe { term_cb1(-100) };
+        assert_eq!(listener1.codes(), vec![-100]);
+
+        // Stop session 1: mark stopping, invalidate its slot, clear callbacks.
+        cbs1.stopping.store(true, Ordering::Release);
+        invalidate_termination_slot(epoch1);
+        clear_active_callbacks_for_epoch(epoch1);
+
+        // Late callback after stop (before session 2) is dropped.
+        unsafe { term_cb1(-102) };
+        assert_eq!(listener1.codes(), vec![-100]);
+
+        // Start session 2 with a strictly newer epoch.
+        let listener2 = Arc::new(RecordingListener::new());
+        let epoch2 = next_session_epoch();
+        assert!(epoch2 > epoch1);
+        let term_cb2 = register_termination_slot(epoch2);
+        let cbs2 = Arc::new(ActiveCallbacks {
+            epoch: epoch2,
+            stopping: AtomicBool::new(false),
+            video_sink: Arc::new(NoopVideoSink),
+            audio_sink: None,
+            listener: Some(listener2.clone()),
+            negotiated_video_format: AtomicI32::new(0),
+        });
+        *ACTIVE_CALLBACKS.write().unwrap() = Some(Arc::clone(&cbs2));
+
+        // Delayed AsyncTerm callback from session 1 via its trampoline MUST NOT kill session 2.
+        unsafe { term_cb1(-102) };
+        // Even if AsyncTerm had already loaded `epoch1` before slot invalidation, epoch check drops it.
+        dispatch_connection_terminated(epoch1, -103);
+        assert!(
+            listener2.codes().is_empty(),
+            "stale session 1 callback must never reach session 2 listener"
+        );
+        assert_eq!(listener1.codes(), vec![-100]);
+
+        // Session 2's own termination callback still delivers normally.
+        unsafe { term_cb2(-101) };
+        assert_eq!(listener2.codes(), vec![-101]);
+
+        // Clean up global state.
+        cbs2.stopping.store(true, Ordering::Release);
+        invalidate_termination_slot(epoch2);
+        clear_active_callbacks_for_epoch(epoch2);
+    }
+
+    #[test]
+    fn lifecycle_rwlock_prevents_concurrent_ffi_overlap_with_stop() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        for _round in 0..16 {
+            let lifecycle = Arc::new(SessionLifecycle::new_active());
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let teardown_started = Arc::new(AtomicBool::new(false));
+            let teardown_count = Arc::new(AtomicUsize::new(0));
+            let reader_overlap_detected = Arc::new(AtomicBool::new(false));
+            let stop_overlap_detected = Arc::new(AtomicBool::new(false));
+
+            let num_readers = 6;
+            let num_stoppers = 2;
+            let barrier = Arc::new(Barrier::new(num_readers + num_stoppers));
+
+            let mut handles = Vec::new();
+            for _ in 0..num_readers {
+                let lc = Arc::clone(&lifecycle);
+                let in_flight = Arc::clone(&in_flight);
+                let teardown_started = Arc::clone(&teardown_started);
+                let overlap = Arc::clone(&reader_overlap_detected);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..500 {
+                        let res = lc.with_active(|| {
+                            in_flight.fetch_add(1, Ordering::AcqRel);
+                            if teardown_started.load(Ordering::Acquire) {
+                                overlap.store(true, Ordering::Release);
+                            }
+                            std::thread::yield_now();
+                            if teardown_started.load(Ordering::Acquire) {
+                                overlap.store(true, Ordering::Release);
+                            }
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                        });
+                        if res.is_err() {
+                            assert!(matches!(res, Err(StreamError::SessionNotActive)));
+                            break;
+                        }
+                    }
+                }));
+            }
+
+            for _ in 0..num_stoppers {
+                let lc = Arc::clone(&lifecycle);
+                let in_flight = Arc::clone(&in_flight);
+                let teardown_started = Arc::clone(&teardown_started);
+                let teardown_count = Arc::clone(&teardown_count);
+                let stop_overlap = Arc::clone(&stop_overlap_detected);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    std::thread::yield_now();
+                    lc.stop_with(|| {
+                        if in_flight.load(Ordering::Acquire) != 0 {
+                            stop_overlap.store(true, Ordering::Release);
+                        }
+                        teardown_started.store(true, Ordering::Release);
+                        std::thread::yield_now();
+                        if in_flight.load(Ordering::Acquire) != 0 {
+                            stop_overlap.store(true, Ordering::Release);
+                        }
+                        teardown_count.fetch_add(1, Ordering::AcqRel);
+                    });
+                }));
+            }
+
+            for h in handles {
+                h.join().expect("worker thread panicked");
+            }
+
+            assert!(!lifecycle.is_active());
+            assert_eq!(teardown_count.load(Ordering::Acquire), 1);
+            assert!(
+                !reader_overlap_detected.load(Ordering::Acquire),
+                "reader FFI executed after teardown began"
+            );
+            assert!(
+                !stop_overlap_detected.load(Ordering::Acquire),
+                "stop teardown ran while FFI reader was still in flight"
+            );
+            assert!(matches!(
+                lifecycle.with_active(|| ()),
+                Err(StreamError::SessionNotActive)
+            ));
+        }
+    }
+
+    #[test]
+    fn stopped_moonlight_session_rejects_all_ffi_calls_without_invoking_c() {
+        let callbacks = Arc::new(ActiveCallbacks {
+            epoch: 0,
+            stopping: AtomicBool::new(true),
+            video_sink: Arc::new(NoopVideoSink),
+            audio_sink: None,
+            listener: None,
+            negotiated_video_format: AtomicI32::new(0),
+        });
+        let session = MoonlightSession {
+            lifecycle: SessionLifecycle {
+                active: RwLock::new(false),
+            },
+            epoch: 0,
+            callbacks,
+            _address: CString::new("127.0.0.1").unwrap(),
+            _app_version: CString::new("7.1.431.-1").unwrap(),
+            _gfe_version: None,
+            _rtsp_url: None,
+        };
+
+        assert!(!session.is_active());
+        assert_eq!(session.estimated_rtt_info(), None);
+        assert_eq!(session.estimated_rtt_ms(), None);
+        assert_eq!(session.host_feature_flags(), 0);
+        session.request_idr_frame();
+        assert!(matches!(
+            session.send_mouse_move(1, 2),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_mouse_position(1, 2, 1920, 1080),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_mouse_button(1, true),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_high_res_scroll(120),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_high_res_hscroll(120),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_keyboard_vk(0x41, true, 0),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_utf8_text("hi"),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_touch_event(0, 1, 0.5, 0.5, 1.0, 0.1, 0.1, 0),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_pen_event(0, 1, 0, 0.5, 0.5, 1.0, 0.1, 0.1, 0, 0),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_controller_arrival(0, 1, 1, 0, 0),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
+            session.send_multi_controller_event(0, 1, 0, 0, 0, 0, 0, 0, 0),
+            Err(StreamError::SessionNotActive)
+        ));
+        // Calling stop() on an already-stopped session must be a safe no-op.
+        session.stop();
     }
 }
