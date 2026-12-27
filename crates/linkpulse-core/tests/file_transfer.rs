@@ -238,6 +238,19 @@ fn create_dir_link_for_test(link_path: &Path, target_dir: &Path) -> bool {
     }
 }
 
+/// Attempts to create a file symlink (`link_path` -> `target_file`). Returns `false` if the host
+/// OS denies unprivileged file symlink creation (e.g. Windows without Developer Mode).
+fn try_create_file_symlink_for_test(link_path: &Path, target_file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target_file, link_path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target_file, link_path).is_ok()
+    }
+}
+
 #[tokio::test]
 async fn unified_transfer_manager_serves_all_four_entry_points_and_snapshots() {
     // Verify Default compatibility with `business/mod.rs`.
@@ -3798,23 +3811,87 @@ async fn c10_disk_backed_resume_enforces_conflict_policy_and_same_instance_sessi
         task.await.unwrap().unwrap();
     }
 
-    // --- Part 3: Cross-restart disk-backed resume on a BRAND-NEW server instance `module2` ---
+    // --- Part 3: Cross-restart disk-backed resume on BRAND-NEW server instances (C10) ---
+    let sid_3 = Uuid::new_v4();
+
+    // 3a. Cross-restart resume with PRESERVED `session_id = sid_1` (same peer, same session,
+    //     matching full metadata) SUCCEEDS without needing a session-rebinding grant!
+    {
+        let module2_preserved = Arc::new(FileTransferModule::with_root(host_root.path()));
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module2_preserved.manager),
+            "peer-a",
+            &spki_a,
+            sid_1,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module2_preserved);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: true,
+                resume_offset,
+                ..
+            } if transfer_id == tid_main && resume_offset == half as u64
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: tid_main,
+            expected_sha256: expected_sha.clone(),
+        }))
+        .await
+        .unwrap();
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: tid_main,
+            offset: half as u64,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[half..]),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await; // Progress
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Complete { transfer_id, ref sha256, .. }
+                if transfer_id == tid_main && sha256 == &expected_sha
+        ));
+        drop(s);
+        task.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(&final_dest).unwrap(), full_payload);
+        assert!(!has_any_part_files(host_root.path()));
+    }
+
+    // Restore the paused pre-restart staging state to test different-session cross-restart rules!
+    let _ = std::fs::remove_file(&final_dest);
+    std::fs::write(&part_path, &saved_part_bytes).unwrap();
+    std::fs::write(&meta_path, &saved_meta_bytes).unwrap();
+
     let module2 = Arc::new(FileTransferModule::with_root(host_root.path()));
 
-    // 3a. Different peer SPKI (`spki_b`) -> REJECTED!
-    // 3b. Same peer SPKI (`spki_a`), new post-restart `sid_restarted`, MISMATCHED `conflict_policy` -> REJECTED!
-    for (spki, sid, policy, remote_dir, total_len) in [
-        (&spki_b, sid_restarted, ConflictPolicy::Overwrite, "vault", full_payload.len() as u64),
-        (&spki_a, sid_restarted, ConflictPolicy::Rename, "vault", full_payload.len() as u64),
-        (&spki_a, sid_restarted, ConflictPolicy::Skip, "vault", full_payload.len() as u64),
-        (&spki_a, sid_restarted, ConflictPolicy::Overwrite, "other_dir", full_payload.len() as u64),
-        (&spki_a, sid_restarted, ConflictPolicy::Overwrite, "vault", (full_payload.len() + 1) as u64),
-    ] {
+    // 3b. UNAUTHORIZED different-session cross-restart resume (`sid_restarted != sid_1`) MUST BE
+    //     REJECTED FAIL-CLOSED even when `owner_spki_sha256` and the FULL metadata tuple match!
+    {
         let (ctx, _cancel) = build_test_context_with_identity(
             Arc::clone(&module2.manager),
-            "peer-check",
-            spki,
-            sid,
+            "peer-a",
+            &spki_a,
+            sid_restarted,
             all_xfer,
         );
         let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
@@ -3827,10 +3904,10 @@ async fn c10_disk_backed_resume_enforces_conflict_policy_and_same_instance_sessi
             direction: TransferDirection::Upload,
             source_kind: TransferSourceKind::FileManager,
             file_name: "persisted.bin".to_string(),
-            remote_dir: remote_dir.to_string(),
-            total_bytes: total_len,
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
             resume_offset: half as u64,
-            conflict_policy: policy,
+            conflict_policy: ConflictPolicy::Overwrite,
         }))
         .await
         .unwrap();
@@ -3844,13 +3921,13 @@ async fn c10_disk_backed_resume_enforces_conflict_policy_and_same_instance_sessi
                     ..
                 } if transfer_id == tid_main
             ),
-            "cross-restart resume with mismatched tuple ({policy:?}, {remote_dir}, {total_len}) MUST be rejected"
+            "C10: unauthorized different-session cross-restart resume MUST be rejected fail-closed"
         );
         drop(s);
         task.await.unwrap().unwrap();
     }
 
-    // 3c. Legacy metadata missing `manager_instance_id` fails closed on mismatched `session_id`!
+    // 3c. Legacy metadata missing `manager_instance_id` ALSO fails closed on mismatched `session_id`!
     {
         let mut legacy_json: serde_json::Value =
             serde_json::from_slice(&saved_meta_bytes).unwrap();
@@ -3900,8 +3977,82 @@ async fn c10_disk_backed_resume_enforces_conflict_policy_and_same_instance_sessi
         std::fs::write(&meta_path, &saved_meta_bytes).unwrap();
     }
 
-    // 3d. Legitimate cross-restart resume on `module2` with same `spki_a`, new `sid_restarted`,
-    //     and matching FULL `(direction, file_name, remote_dir, total_bytes, conflict_policy)` SUCCEEDS!
+    // 3d. `authorize_restart_resume` MUST verify persisted `(owner_spki, original_session_id)`:
+    //     wrong SPKI or wrong original_session_id MUST be rejected with Unauthorized!
+    assert!(matches!(
+        module2
+            .manager
+            .authorize_restart_resume(tid_main, &spki_b, sid_1, sid_restarted),
+        Err(FoundationError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        module2
+            .manager
+            .authorize_restart_resume(tid_main, &spki_a, sid_2, sid_restarted),
+        Err(FoundationError::Unauthorized(_))
+    ));
+
+    // Register explicit one-time restart-resume grant for `(tid_main, spki_a, sid_1 -> sid_restarted)`.
+    module2
+        .manager
+        .authorize_restart_resume(tid_main, &spki_a, sid_1, sid_restarted)
+        .expect("explicit restart-resume authorization should succeed");
+
+    // 3e. Even WITH a valid grant for `(spki_a, sid_restarted)`:
+    //     - Different peer (`spki_b`) -> REJECTED!
+    //     - Different unauthorized session (`sid_3`) -> REJECTED!
+    //     - Mismatched `conflict_policy`, `remote_dir`, or `total_bytes` -> REJECTED!
+    for (spki, sid, policy, remote_dir, total_len) in [
+        (&spki_b, sid_restarted, ConflictPolicy::Overwrite, "vault", full_payload.len() as u64),
+        (&spki_a, sid_3, ConflictPolicy::Overwrite, "vault", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Rename, "vault", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Skip, "vault", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Overwrite, "other_dir", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Overwrite, "vault", (full_payload.len() + 1) as u64),
+    ] {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module2.manager),
+            "peer-check",
+            spki,
+            sid,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module2);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: remote_dir.to_string(),
+            total_bytes: total_len,
+            resume_offset: half as u64,
+            conflict_policy: policy,
+        }))
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                recv_transfer_msg(&mut s).await,
+                TransferMessage::Accept {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    ..
+                } if transfer_id == tid_main
+            ),
+            "cross-restart resume with mismatched identity/tuple ({sid}, {policy:?}, {remote_dir}, {total_len}) MUST be rejected"
+        );
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // 3f. Legitimate explicitly authorized restart-resume on `module2` with `(spki_a, sid_restarted)`
+    //     and matching FULL tuple SUCCEEDS, consumes the one-time grant, and rebinds to `sid_restarted`!
+    let split_mid = half + 16 * 1024;
     {
         let (ctx, _cancel) = build_test_context_with_identity(
             Arc::clone(&module2.manager),
@@ -3936,6 +4087,98 @@ async fn c10_disk_backed_resume_enforces_conflict_policy_and_same_instance_sessi
                 ..
             } if transfer_id == tid_main && resume_offset == half as u64
         ));
+        // Upload an intermediate chunk and pause cleanly so `.lp.part.meta` persists `sid_restarted`.
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: tid_main,
+            offset: half as u64,
+            data_b64: base64::engine::general_purpose::STANDARD
+                .encode(&full_payload[half..split_mid]),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await; // Progress
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // 3g. Verify one-time consumption & rebinding: old `sid_1` AND third `sid_3` are BOTH rejected!
+    for rejected_sid in [sid_1, sid_3] {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module2.manager),
+            "peer-a",
+            &spki_a,
+            rejected_sid,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module2);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: split_mid as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                recv_transfer_msg(&mut s).await,
+                TransferMessage::Accept {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    ..
+                } if transfer_id == tid_main
+            ),
+            "after one-time grant rebinding to sid_restarted, session {rejected_sid} MUST be rejected"
+        );
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // 3h. Rebound session `sid_restarted` completes the remaining bytes with exact SHA-256 fidelity!
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module2.manager),
+            "peer-a",
+            &spki_a,
+            sid_restarted,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module2);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: split_mid as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: true,
+                resume_offset,
+                ..
+            } if transfer_id == tid_main && resume_offset == split_mid as u64
+        ));
         s.send(BusFrame::Transfer(TransferMessage::VerifyUpload {
             transfer_id: tid_main,
             expected_sha256: expected_sha.clone(),
@@ -3944,8 +4187,8 @@ async fn c10_disk_backed_resume_enforces_conflict_policy_and_same_instance_sessi
         .unwrap();
         s.send(BusFrame::Transfer(TransferMessage::Chunk {
             transfer_id: tid_main,
-            offset: half as u64,
-            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[half..]),
+            offset: split_mid as u64,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[split_mid..]),
             eof: true,
         }))
         .await
@@ -4148,4 +4391,196 @@ async fn i12_stream_cleanup_paused_records_bounded_by_cap_and_ttl_with_staging_c
 
     drop(s);
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn c09_staging_cleanup_refuses_reparse_or_symlink_and_preserves_external_targets() {
+    let host_root = TempTestDir::new("c09-cleanup-root");
+    let outside = TempTestDir::new("c09-cleanup-outside");
+
+    let outside_secret = outside.path().join("external_secret.txt");
+    let secret_bytes = b"EXTERNAL_SECRET_MUST_NEVER_BE_TRUNCATED_OR_DELETED_BY_CLEANUP";
+    std::fs::write(&outside_secret, secret_bytes).unwrap();
+
+    let spki = "d".repeat(64);
+    let sid = Uuid::new_v4();
+    let owner = TransferOwner::new(&spki, sid);
+    let perms = ToolPermission {
+        file_upload: true,
+        ..ToolPermission::none()
+    };
+    let module = Arc::new(FileTransferModule::with_root(host_root.path()));
+
+    // Helper: start an upload, send partial chunk, close stream cleanly so the transfer is Paused
+    // with `.lp.part` + `.lp.part.meta` persisted on disk and no open file handle.
+    let start_and_pause = |file_name: &'static str, remote_dir: &'static str| {
+        let m = Arc::clone(&module);
+        let spki = spki.clone();
+        async move {
+            let tid = Uuid::new_v4();
+            let (ctx, _cancel) = build_test_context_with_identity(
+                Arc::clone(&m.manager),
+                "ctrl-c09-clean",
+                &spki,
+                sid,
+                perms,
+            );
+            let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+            let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+            s.send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: tid,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: file_name.to_string(),
+                remote_dir: remote_dir.to_string(),
+                total_bytes: 32 * 1024,
+                resume_offset: 0,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_transfer_msg(&mut s).await,
+                TransferMessage::Accept { accepted: true, .. }
+            ));
+            s.send(BusFrame::Transfer(TransferMessage::Chunk {
+                transfer_id: tid,
+                offset: 0,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(b"partial-staging-data"),
+                eof: false,
+            }))
+            .await
+            .unwrap();
+            let _ = recv_transfer_msg(&mut s).await; // Progress
+            drop(s);
+            task.await.unwrap().unwrap();
+            tid
+        }
+    };
+
+    // --- Case 1: Reparse point / junction planted at `.lp.part.meta` ---
+    let tid_meta_junc = start_and_pause("meta_junc.bin", "").await;
+    let part_1 = staging_part_path_for(&host_root.path().join("meta_junc.bin"), tid_meta_junc);
+    let meta_1 = staging_meta_path_for(&part_1);
+    assert!(part_1.exists() && meta_1.exists());
+    std::fs::remove_file(&meta_1).unwrap();
+    assert!(
+        create_dir_link_for_test(&meta_1, outside.path()),
+        "test environment must support directory symlink or Windows NTFS junction"
+    );
+
+    module
+        .manager
+        .cancel_for_owner(&owner, tid_meta_junc, Some("c09 meta junction".to_string()))
+        .expect("cancel proceeds safely");
+    assert!(
+        !part_1.exists(),
+        "legitimate regular .lp.part sibling must still be deleted via handle-based cleanup"
+    );
+    assert!(
+        std::fs::symlink_metadata(&meta_1).is_ok(),
+        "reparse point / junction at .lp.part.meta must be refused, not followed"
+    );
+    assert_eq!(std::fs::read(&outside_secret).unwrap(), secret_bytes);
+    let _ = std::fs::remove_dir(&meta_1).or_else(|_| std::fs::remove_file(&meta_1));
+
+    // --- Case 2: Reparse point / junction planted at `.lp.part` ---
+    let tid_part_junc = start_and_pause("part_junc.bin", "").await;
+    let part_2 = staging_part_path_for(&host_root.path().join("part_junc.bin"), tid_part_junc);
+    let meta_2 = staging_meta_path_for(&part_2);
+    assert!(part_2.exists() && meta_2.exists());
+    std::fs::remove_file(&part_2).unwrap();
+    assert!(create_dir_link_for_test(&part_2, outside.path()));
+
+    module
+        .manager
+        .cancel_for_owner(&owner, tid_part_junc, Some("c09 part junction".to_string()))
+        .expect("cancel proceeds safely");
+    assert!(
+        !meta_2.exists(),
+        "legitimate regular .lp.part.meta sibling must still be deleted via handle-based cleanup"
+    );
+    assert!(
+        std::fs::symlink_metadata(&part_2).is_ok(),
+        "reparse point / junction at .lp.part must be refused, not followed"
+    );
+    assert_eq!(std::fs::read(&outside_secret).unwrap(), secret_bytes);
+    let _ = std::fs::remove_dir(&part_2).or_else(|_| std::fs::remove_file(&part_2));
+
+    // --- Case 3: File symlink planted at `.lp.part` AND `.lp.part.meta` pointing directly to
+    //     `outside_secret` (runs whenever OS permits file symlinks) ---
+    let tid_file_link = start_and_pause("file_link.bin", "").await;
+    let part_3 = staging_part_path_for(&host_root.path().join("file_link.bin"), tid_file_link);
+    let meta_3 = staging_meta_path_for(&part_3);
+    assert!(part_3.exists() && meta_3.exists());
+    std::fs::remove_file(&part_3).unwrap();
+    std::fs::remove_file(&meta_3).unwrap();
+    let created_part_sym = try_create_file_symlink_for_test(&part_3, &outside_secret);
+    let created_meta_sym = try_create_file_symlink_for_test(&meta_3, &outside_secret);
+    if created_part_sym || created_meta_sym {
+        module
+            .manager
+            .cancel_for_owner(&owner, tid_file_link, Some("c09 file symlink".to_string()))
+            .expect("cancel proceeds safely");
+        assert_eq!(
+            std::fs::read(&outside_secret).unwrap(),
+            secret_bytes,
+            "C09: external symlink target MUST NOT be truncated, modified, or deleted by cleanup"
+        );
+        if created_part_sym {
+            assert!(
+                std::fs::symlink_metadata(&part_3).is_ok(),
+                "file symlink at .lp.part must be refused by handle-anchored cleanup"
+            );
+            let _ = std::fs::remove_file(&part_3);
+        }
+        if created_meta_sym {
+            assert!(
+                std::fs::symlink_metadata(&meta_3).is_ok(),
+                "file symlink at .lp.part.meta must be refused by handle-anchored cleanup"
+            );
+            let _ = std::fs::remove_file(&meta_3);
+        }
+    }
+
+    // --- Case 4: Parent subdir swapped with junction pointing to `outside` containing EXACT
+    //     same-basename decoy `.lp.part` & `.lp.part.meta` files! ---
+    let tid_parent_junc = start_and_pause("nested_victim.bin", "swap_parent").await;
+    let parent_dir = host_root.path().join("swap_parent");
+    let part_4 = staging_part_path_for(&parent_dir.join("nested_victim.bin"), tid_parent_junc);
+    let part_4_name = part_4.file_name().unwrap().to_os_string();
+    let meta_4_name = staging_meta_path_for(&part_4)
+        .file_name()
+        .unwrap()
+        .to_os_string();
+
+    let decoy_part = outside.path().join(&part_4_name);
+    let decoy_meta = outside.path().join(&meta_4_name);
+    std::fs::write(&decoy_part, b"OUTSIDE_DECOY_PART_UNTOUCHED").unwrap();
+    std::fs::write(&decoy_meta, b"OUTSIDE_DECOY_META_UNTOUCHED").unwrap();
+
+    std::fs::remove_dir_all(&parent_dir).unwrap();
+    assert!(create_dir_link_for_test(&parent_dir, outside.path()));
+
+    module
+        .manager
+        .cancel_for_owner(
+            &owner,
+            tid_parent_junc,
+            Some("c09 parent dir junction".to_string()),
+        )
+        .expect("cancel proceeds safely");
+
+    assert_eq!(
+        std::fs::read(&decoy_part).unwrap(),
+        b"OUTSIDE_DECOY_PART_UNTOUCHED",
+        "C09: anchored cleanup MUST refuse parent directory junction and leave external decoy .lp.part untouched"
+    );
+    assert_eq!(
+        std::fs::read(&decoy_meta).unwrap(),
+        b"OUTSIDE_DECOY_META_UNTOUCHED",
+        "C09: anchored cleanup MUST refuse parent directory junction and leave external decoy .lp.part.meta untouched"
+    );
+    assert_eq!(std::fs::read(&outside_secret).unwrap(), secret_bytes);
+    let _ = std::fs::remove_dir(&parent_dir).or_else(|_| std::fs::remove_file(&parent_dir));
 }

@@ -1863,6 +1863,8 @@ async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
         generate_self_signed_identity("ctrl-resume", &["localhost", "127.0.0.1"]).unwrap();
     let perm = full_p3_permissions();
     let transfer_id = Uuid::new_v4();
+    let session_id_1 = Uuid::new_v4();
+    let session_id_2 = Uuid::new_v4();
 
     // --- Instance #1: Upload first 128 KiB, drop Transfer stream (simulated stream cut), then
     //     resume on stream #2 up to 320 KiB, pause, and shut down BusServer #1 completely! ---
@@ -1895,7 +1897,7 @@ async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
         .unwrap();
         let mut control1 = client1.open_stream(BusStreamKind::Control).await.unwrap();
         client1
-            .authorize_session(&mut control1, Uuid::new_v4(), None, perm)
+            .authorize_session(&mut control1, session_id_1, None, perm)
             .await
             .unwrap();
 
@@ -2076,12 +2078,63 @@ async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
     .unwrap();
     let mut control2 = client2.open_stream(BusStreamKind::Control).await.unwrap();
     client2
-        .authorize_session(&mut control2, Uuid::new_v4(), None, perm)
+        .authorize_session(&mut control2, session_id_2, None, perm)
         .await
         .unwrap();
     let mut stream3 = client2.open_stream(BusStreamKind::Transfer).await.unwrap();
 
-    // 1. Mismatched resume_offset MUST be rejected and report actual `.part` offset (`split2`).
+    // 0. C10: Unauthorized different-session cross-restart resume MUST be REJECTED fail-closed
+    //    (and MUST NOT leak the persisted `.lp.part` offset!).
+    stream3
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "resumed_archive.bin".to_string(),
+            remote_dir: "backups".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: split2 as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            recv_transfer_msg(&mut stream3).await,
+            TransferMessage::Accept {
+                transfer_id: tid,
+                accepted: false,
+                resume_offset: 0,
+                ..
+            } if tid == transfer_id
+        ),
+        "C10: different-session cross-restart resume without explicit authorize_restart_resume MUST be rejected fail-closed"
+    );
+
+    // Wrong original_session_id MUST be rejected by `authorize_restart_resume`.
+    assert!(matches!(
+        host_transfer2.manager.authorize_restart_resume(
+            transfer_id,
+            &client_id.spki_sha256,
+            Uuid::new_v4(),
+            session_id_2,
+        ),
+        Err(FoundationError::Unauthorized(_))
+    ));
+
+    // Register explicit one-time restart-resume grant binding `(transfer_id, client_spki, session_id_1 -> session_id_2)`.
+    host_transfer2
+        .manager
+        .authorize_restart_resume(
+            transfer_id,
+            &client_id.spki_sha256,
+            session_id_1,
+            session_id_2,
+        )
+        .expect("explicit restart-resume authorization should succeed");
+
+    // 1. Mismatched resume_offset MUST be rejected and report actual `.part` offset (`split2`),
+    //    preserving the authorized one-time grant for the immediate offset retry!
     stream3
         .send(BusFrame::Transfer(TransferMessage::Start {
             transfer_id,
