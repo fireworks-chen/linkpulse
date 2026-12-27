@@ -9,8 +9,8 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use windows::core::{s, Interface, BOOL, PCSTR};
-use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::core::{s, Interface, BOOL, HRESULT, PCSTR};
+use windows::Win32::Foundation::{HMODULE, HWND, S_OK};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, ID3DInclude, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -203,6 +203,29 @@ struct RenderUniforms {
     uv_scale: [f32; 2],
     y_uv_max: [f32; 2],
     c_uv_max: [f32; 2],
+}
+
+/// Returns `true` strictly when `IDXGISwapChain1::Present` returned `S_OK`, excluding
+/// non-displayed success status codes such as `DXGI_STATUS_OCCLUDED`, `DXGI_STATUS_CLIPPED`,
+/// `DXGI_STATUS_MODE_CHANGED`, and `S_FALSE`.
+#[inline]
+pub(crate) fn is_strict_present_ok(hr: HRESULT) -> bool {
+    hr == S_OK
+}
+
+/// Atomically claims the one-shot `FirstFramePresented` transition when a newly decoded video
+/// frame was drawn and `IDXGISwapChain1::Present` strictly returned `S_OK`.
+#[inline]
+pub(crate) fn try_claim_first_frame_presented(
+    hr: HRESULT,
+    is_new_video_frame: bool,
+    video_drawn: bool,
+    first_frame_presented: &AtomicBool,
+) -> bool {
+    if !is_strict_present_ok(hr) || !is_new_video_frame || !video_drawn {
+        return false;
+    }
+    !first_frame_presented.swap(true, Ordering::AcqRel)
 }
 
 /// Computes `(uv_scale, y_uv_max, c_uv_max)` for sampling a `visible_w × visible_h` video frame
@@ -910,12 +933,17 @@ impl D3d11Renderer {
             return PresentOutcome::DeviceResetNeedIdr;
         }
 
-        if hr.is_ok() && is_new_video_frame && video_drawn {
+        if is_strict_present_ok(hr) && is_new_video_frame && video_drawn {
             self.rendered_frames.fetch_add(1, Ordering::Release);
-            if !self.first_frame_presented.swap(true, Ordering::AcqRel) {
-                if let Some(ref on_control) = self.on_control {
-                    on_control(PlayerControlEvent::FirstFramePresented);
-                }
+        }
+        if try_claim_first_frame_presented(
+            hr,
+            is_new_video_frame,
+            video_drawn,
+            &self.first_frame_presented,
+        ) {
+            if let Some(ref on_control) = self.on_control {
+                on_control(PlayerControlEvent::FirstFramePresented);
             }
         }
         PresentOutcome::Presented
@@ -2035,5 +2063,76 @@ pub(crate) fn probe_shader_clamping_and_1to1_sharpness() -> Result<(), NativePla
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{
+        DXGI_STATUS_CLIPPED, DXGI_STATUS_MODE_CHANGED, DXGI_STATUS_OCCLUDED, E_FAIL, S_FALSE,
+    };
+
+    #[test]
+    fn strict_present_ok_excludes_non_displayed_success_codes() {
+        assert!(is_strict_present_ok(S_OK));
+
+        // Non-displayed DXGI_STATUS_* and S_FALSE satisfy HRESULT::is_ok(), so strict S_OK
+        // comparison is required to avoid firing FirstFramePresented while occluded/skipped.
+        for non_displayed_ok in [
+            DXGI_STATUS_OCCLUDED,
+            DXGI_STATUS_CLIPPED,
+            DXGI_STATUS_MODE_CHANGED,
+            S_FALSE,
+        ] {
+            assert!(
+                non_displayed_ok.is_ok(),
+                "expected 0x{:08X} to have success severity bit",
+                non_displayed_ok.0 as u32
+            );
+            assert!(
+                !is_strict_present_ok(non_displayed_ok),
+                "0x{:08X} must NOT be treated as strictly presented S_OK",
+                non_displayed_ok.0 as u32
+            );
+        }
+
+        for error_hr in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, E_FAIL] {
+            assert!(!is_strict_present_ok(error_hr));
+        }
+    }
+
+    #[test]
+    fn try_claim_first_frame_presented_requires_strict_s_ok_and_fires_once() {
+        let latched = AtomicBool::new(false);
+
+        // Occluded or non-S_OK presents must not emit or poison the one-shot latch.
+        assert!(!try_claim_first_frame_presented(
+            DXGI_STATUS_OCCLUDED,
+            true,
+            true,
+            &latched
+        ));
+        assert!(!try_claim_first_frame_presented(
+            DXGI_STATUS_CLIPPED,
+            true,
+            true,
+            &latched
+        ));
+        assert!(!try_claim_first_frame_presented(S_FALSE, true, true, &latched));
+        assert!(!try_claim_first_frame_presented(E_FAIL, true, true, &latched));
+        assert!(!latched.load(Ordering::Acquire));
+
+        // HUD-only / non-new-frame / undrawn video S_OK presents must also not emit.
+        assert!(!try_claim_first_frame_presented(S_OK, false, true, &latched));
+        assert!(!try_claim_first_frame_presented(S_OK, true, false, &latched));
+        assert!(!latched.load(Ordering::Acquire));
+
+        // First real visible S_OK present after earlier occluded presents emits once.
+        assert!(try_claim_first_frame_presented(S_OK, true, true, &latched));
+        assert!(latched.load(Ordering::Acquire));
+
+        // Subsequent S_OK presents never emit again.
+        assert!(!try_claim_first_frame_presented(S_OK, true, true, &latched));
     }
 }

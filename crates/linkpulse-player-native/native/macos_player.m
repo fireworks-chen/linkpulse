@@ -4139,13 +4139,42 @@ static void lp_detach_hud_button(LPHudButton *btn) {
         [encoder endEncoding];
 
         BOOL shouldNotifyFirstFrame = !atomic_load_explicit(&_firstFramePresentedNotified, memory_order_acquire);
-        __weak LPPlayerEngine *weakSelf = shouldNotifyFirstFrame ? self : nil;
+        BOOL useCompletedHandlerFallback = NO;
+        if (shouldNotifyFirstFrame) {
+            if (@available(macOS 10.15.4, *)) {
+                if ([drawable respondsToSelector:@selector(addPresentedHandler:)]) {
+                    __weak LPPlayerEngine *weakSelf = self;
+                    [drawable addPresentedHandler:^(id<MTLDrawable> presentedDrawable) {
+                        if (presentedDrawable == nil) {
+                            return;
+                        }
+                        if (@available(macOS 10.15.4, *)) {
+                            if ([presentedDrawable respondsToSelector:@selector(presentedTime)] &&
+                                !(presentedDrawable.presentedTime > 0.0)) {
+                                return;
+                            }
+                        }
+                        LPPlayerEngine *strong = weakSelf;
+                        if (strong != nil &&
+                            !atomic_load_explicit(&strong->_closed, memory_order_acquire)) {
+                            [strong emitControlEvent:LP_CONTROL_FIRST_FRAME_PRESENTED boolValue:YES];
+                        }
+                    }];
+                } else {
+                    useCompletedHandlerFallback = YES;
+                }
+            } else {
+                useCompletedHandlerFallback = YES;
+            }
+        }
+
+        __weak LPPlayerEngine *weakSelfForFallback = useCompletedHandlerFallback ? self : nil;
         [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             CFRelease(cvTexY);
             CFRelease(cvTexUV);
             CVPixelBufferRelease(retainedBuffer);
-            if (shouldNotifyFirstFrame && buffer.status == MTLCommandBufferStatusCompleted) {
-                LPPlayerEngine *strong = weakSelf;
+            if (useCompletedHandlerFallback && buffer.status == MTLCommandBufferStatusCompleted) {
+                LPPlayerEngine *strong = weakSelfForFallback;
                 if (strong != nil &&
                     !atomic_load_explicit(&strong->_closed, memory_order_acquire)) {
                     [strong emitControlEvent:LP_CONTROL_FIRST_FRAME_PRESENTED boolValue:YES];
