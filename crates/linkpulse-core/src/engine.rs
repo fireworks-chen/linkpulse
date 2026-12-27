@@ -9,12 +9,13 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use linkpulse_proto::{
-    AuthResponse, CandidateType, ConnectionCandidate, ConnectionState, DeviceCapabilities,
-    DeviceInfo, DeviceOs, DeviceStatus, HostRuntimeStatus, LanPairDecision, LanPairStatusResponse,
-    LanTrustCodeTicket, LinkPulsePermission, LocalHostState, LoginRequest, PermissionPreset,
-    QrSessionConfirmResponse, QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset,
-    RegisterRequest, RemoteAuthPolicy, SessionGrant, SessionRequest, SignalingMessage, UserProfile,
-    VideoCodec, WakeDeviceResponse, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    AuthResponse, CandidateType, ConnectionCandidate, ConnectionState, ConsumeSessionRequest,
+    ConsumeSessionResponse, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceStatus,
+    HostRuntimeStatus, LanPairDecision, LanPairStatusResponse, LanTrustCodeTicket,
+    LinkPulsePermission, LocalHostState, LoginRequest, PermissionPreset, QrSessionConfirmResponse,
+    QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset, RegisterRequest,
+    RemoteAuthPolicy, SessionGrant, SessionRequest, SignalingMessage, UserProfile, VideoCodec,
+    WakeDeviceResponse, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -24,22 +25,23 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    auth_policy::AccountDirectoryProvider,
+    auth_policy::{AccountDirectoryProvider, ControlServerAccountDirectory},
     client::{normalize_base_url, run_signaling_loop, ControlClient},
     discovery::{
         DeviceRole, DiscoveredPeer, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
         DEFAULT_UDP_DISCOVERY_PORT,
     },
+    foundation::{auth::DefaultSessionAuthority, transport::UnifiedRouteSelector},
     host_control::{HostControlContract, HostControlError, NoopHostControl},
     lan_pair::{
         compute_account_hash, LanPairError, LanPairHostMetadata, LanPairIncomingEvent,
         LanPairingServer, OtpEnvelopeCipher,
     },
     network::LocalMachineProfile,
-    rtt::{probe_device_rtt, RttResponder, DEFAULT_PROBE_PORT},
+    rtt::{probe_device_rtt, RttResponder},
     storage::{CredentialStore, FileCredentialStore, PersistedState, DEFAULT_SERVER_URL},
-    transport::{LanDirectTransport, PreparedRoute, ResolvedRoute, RouteRequest, TransportLayer},
-    trust_store::{TrustOrigin, TrustStore, TrustedHostRecord},
+    transport::{PreparedRoute, ResolvedRoute, RouteRequest},
+    trust_store::{SecretVault, TrustOrigin, TrustStore, TrustedHostRecord},
     wol, CoreError,
 };
 
@@ -76,6 +78,8 @@ pub struct EngineConfig {
     pub otp_cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
     /// Optional Control Server account verifier / directory hook for `SameAccountRequired`.
     pub account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+    /// Optional OS-protected [`SecretVault`] used by [`FileCredentialStore`] to encrypt JWTs.
+    pub secret_vault: Option<Arc<dyn SecretVault>>,
 }
 
 impl fmt::Debug for EngineConfig {
@@ -98,6 +102,7 @@ impl fmt::Debug for EngineConfig {
             .field("has_custom_discovery_backend", &self.discovery_backend.is_some())
             .field("has_custom_otp_cipher", &self.otp_cipher.is_some())
             .field("has_account_provider", &self.account_provider.is_some())
+            .field("has_secret_vault", &self.secret_vault.is_some())
             .finish()
     }
 }
@@ -123,6 +128,7 @@ impl EngineConfig {
             discovery_backend: None,
             otp_cipher: None,
             account_provider: None,
+            secret_vault: None,
         }
     }
 }
@@ -250,8 +256,12 @@ impl SharedState {
             host_port: self.profile.host_port,
             https_port: self.profile.host_port.saturating_sub(5),
             lan_ctrl_port: self.lan_ctrl_port,
-            probe_port: self.profile.probe_port,
-            allow_remote: self.persisted.allow_remote,
+            probe_port: if self.role.can_host() {
+                self.profile.probe_port
+            } else {
+                0
+            },
+            allow_remote: self.role.can_host() && self.persisted.allow_remote,
             virtual_display: self.profile.capabilities.virtual_display,
             codecs: self.profile.capabilities.codecs.clone(),
             // Never broadcast a fabricated SPKI before the host streaming engine provides one.
@@ -293,10 +303,13 @@ pub struct LinkPulseEngine {
     trust_store: Arc<TrustStore>,
     host_control: Arc<dyn HostControlContract>,
     account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+    default_account_directory: Option<Arc<ControlServerAccountDirectory>>,
+    session_authority: Arc<DefaultSessionAuthority>,
+    route_selector: Arc<UnifiedRouteSelector>,
     shared: Arc<RwLock<SharedState>>,
     discovery: Option<Arc<LanDiscovery>>,
     lan_pair_server: Option<Arc<LanPairingServer>>,
-    _rtt_responder: RttResponder,
+    _rtt_responder: Option<RttResponder>,
     signaling: AsyncMutex<Option<SignalingRuntime>>,
     events_tx: broadcast::Sender<EngineEvent>,
     background_tasks: AsyncMutex<Vec<JoinHandle<()>>>,
@@ -304,7 +317,10 @@ pub struct LinkPulseEngine {
 
 impl LinkPulseEngine {
     pub async fn start(config: EngineConfig) -> Result<Arc<Self>, CoreError> {
-        let store: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::new(&config.data_dir));
+        let store: Arc<dyn CredentialStore> = match config.secret_vault.clone() {
+            Some(vault) => Arc::new(FileCredentialStore::with_vault(&config.data_dir, vault)),
+            None => Arc::new(FileCredentialStore::new(&config.data_dir)),
+        };
         Self::start_with_store(config, store).await
     }
 
@@ -330,10 +346,38 @@ impl LinkPulseEngine {
                 config.auth_policy
             };
 
-        let rtt_responder = RttResponder::start(Some(DEFAULT_PROBE_PORT))
-            .await
-            .map_err(|err| CoreError::Network(format!("failed to bind RTT probe port: {err}")))?;
-        let probe_port = rtt_responder.port();
+        // Wire real ControlServerAccountDirectory automatically unless a custom AccountDirectoryProvider
+        // was injected by the caller or test harness.
+        let (effective_account_provider, default_account_directory): (
+            Option<Arc<dyn AccountDirectoryProvider>>,
+            Option<Arc<ControlServerAccountDirectory>>,
+        ) = match config.account_provider.clone() {
+            Some(custom) => (Some(custom), None),
+            None => match ControlClient::new(&persisted.server_url) {
+                Ok(client) => {
+                    let dir = Arc::new(match persisted.access_token.clone() {
+                        Some(tok) => ControlServerAccountDirectory::with_credentials(
+                            client,
+                            tok,
+                            persisted.user.clone(),
+                        ),
+                        None => ControlServerAccountDirectory::new(client),
+                    });
+                    let trait_obj: Arc<dyn AccountDirectoryProvider> = dir.clone();
+                    (Some(trait_obj), Some(dir))
+                }
+                Err(_) => (None, None),
+            },
+        };
+
+        // Initial probe_port placeholder: ControllerOnly strictly uses `0` and never binds an RTT
+        // responder; HostAndController multiplexes RTT onto the `:48192` UDP discovery socket
+        // (or falls back to an ephemeral responder only when UDP discovery is disabled).
+        let initial_probe_port = if config.role.can_host() && config.enable_udp_discovery {
+            config.udp_discovery_port
+        } else {
+            0
+        };
 
         let name_override = config
             .device_name_override
@@ -343,7 +387,7 @@ impl LinkPulseEngine {
             persisted.device_id.clone(),
             name_override,
             config.host_port,
-            probe_port,
+            initial_probe_port,
         );
 
         let initial_host_status = config.host_control.status().await.ok();
@@ -400,7 +444,7 @@ impl LinkPulseEngine {
                 Arc::clone(&trust_store),
                 Arc::clone(&config.host_control),
                 config.otp_cipher.clone(),
-                config.account_provider.clone(),
+                effective_account_provider.clone(),
                 Some(pair_incoming_tx),
             )
             .await
@@ -419,6 +463,9 @@ impl LinkPulseEngine {
         };
 
         let should_connect = persisted.access_token.is_some();
+        let initial_account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
+        let local_device_id = profile.device_id.clone();
+
         let (events_tx, _) = broadcast::channel(128);
         let shared = Arc::new(RwLock::new(SharedState {
             persisted,
@@ -443,17 +490,25 @@ impl LinkPulseEngine {
         };
 
         let discovery = if let Some(custom_backend) = config.discovery_backend {
-            let _ = custom_backend.update_announcement(&initial_announcement);
             let udp = if config.enable_udp_discovery {
                 crate::discovery::UdpBroadcastDiscovery::start(
                     config.udp_discovery_port,
-                    initial_announcement,
+                    initial_announcement.clone(),
                 )
                 .ok()
                 .map(Arc::new)
             } else {
                 None
             };
+            let mut backend_ann = initial_announcement;
+            if let Some(ref u) = udp {
+                backend_ann.probe_port = if config.role.can_host() {
+                    u.local_addr().port()
+                } else {
+                    0
+                };
+            }
+            let _ = custom_backend.update_announcement(&backend_ann);
             Some(Arc::new(LanDiscovery::with_backend(custom_backend, udp)))
         } else if config.enable_mdns || config.enable_udp_discovery {
             match LanDiscovery::start_with_options(
@@ -472,11 +527,50 @@ impl LinkPulseEngine {
             None
         };
 
+        // Strictly gate RTT responder by DeviceRole:
+        // - ControllerOnly: never starts any RTT responder (`probe_port = 0`).
+        // - HostAndController: reuses the bound `:48192` UDP discovery socket (never double-binds
+        //   `:48192` and never binds legacy `47990`); only starts an ephemeral responder if UDP
+        //   discovery is disabled.
+        let (resolved_probe_port, rtt_responder) = if !config.role.can_host() {
+            (0u16, None)
+        } else if let Some(udp_port) = discovery.as_ref().and_then(|d| d.udp_local_port()) {
+            (udp_port, None)
+        } else {
+            let responder = RttResponder::start(None)
+                .await
+                .map_err(|err| CoreError::Network(format!("failed to bind ephemeral RTT probe port: {err}")))?;
+            let port = responder.port();
+            (port, Some(responder))
+        };
+
+        {
+            let mut guard = shared.write().expect("shared state poisoned");
+            if guard.profile.probe_port != resolved_probe_port {
+                guard.profile.probe_port = resolved_probe_port;
+                let updated_ann = guard.build_announcement();
+                drop(guard);
+                if let Some(ref disc) = discovery {
+                    let _ = disc.update_announcement(&updated_ann);
+                }
+            }
+        }
+
+        let session_authority = Arc::new(
+            DefaultSessionAuthority::new(local_device_id, Arc::clone(&trust_store))
+                .with_local_account(initial_account_id)
+                .with_account_provider(effective_account_provider.clone()),
+        );
+        let route_selector = Arc::new(UnifiedRouteSelector::new());
+
         let engine = Arc::new(Self {
             store,
             trust_store,
             host_control: config.host_control,
-            account_provider: config.account_provider,
+            account_provider: effective_account_provider,
+            default_account_directory,
+            session_authority,
+            route_selector,
             shared,
             discovery,
             lan_pair_server,
@@ -527,6 +621,18 @@ impl LinkPulseEngine {
 
     pub fn host_control(&self) -> Arc<dyn HostControlContract> {
         Arc::clone(&self.host_control)
+    }
+
+    pub fn session_authority(&self) -> Arc<DefaultSessionAuthority> {
+        Arc::clone(&self.session_authority)
+    }
+
+    pub fn route_selector(&self) -> Arc<UnifiedRouteSelector> {
+        Arc::clone(&self.route_selector)
+    }
+
+    pub fn account_provider(&self) -> Option<Arc<dyn AccountDirectoryProvider>> {
+        self.account_provider.clone()
     }
 
     pub fn device_role(&self) -> DeviceRole {
@@ -619,8 +725,16 @@ impl LinkPulseEngine {
 
         if changed {
             self.stop_signaling().await;
+            if let Some(ref dir) = self.default_account_directory {
+                dir.clear_credentials();
+                if let Ok(client) = ControlClient::new(&self.server_url()) {
+                    dir.update_server_client(client);
+                }
+            }
+            self.session_authority
+                .set_account_context(None, self.account_provider.clone());
             if let Some(ref server) = self.lan_pair_server {
-                server.set_account_context(None, None, None);
+                server.set_account_context(None, None, self.account_provider.clone());
             }
             if let Some(ref disc) = self.discovery {
                 let _ = disc.update_announcement(&ann);
@@ -676,8 +790,13 @@ impl LinkPulseEngine {
             self.store.save(&guard.persisted)?;
             guard.build_announcement()
         };
+        if let Some(ref dir) = self.default_account_directory {
+            dir.clear_credentials();
+        }
+        self.session_authority
+            .set_account_context(None, self.account_provider.clone());
         if let Some(ref server) = self.lan_pair_server {
-            server.set_account_context(None, None, None);
+            server.set_account_context(None, None, self.account_provider.clone());
         }
         if let Some(ref disc) = self.discovery {
             let _ = disc.update_announcement(&ann);
@@ -824,11 +943,15 @@ impl LinkPulseEngine {
     pub fn local_host_state(&self) -> LocalHostState {
         let guard = self.shared.read().expect("shared state poisoned");
         LocalHostState {
-            allow_remote: guard.persisted.allow_remote,
+            allow_remote: guard.role.can_host() && guard.persisted.allow_remote,
             local_ip: guard.profile.local_ip.clone(),
             host_port: guard.profile.host_port,
             active_sessions: guard.active_sessions,
-            probe_port: guard.profile.probe_port,
+            probe_port: if guard.role.can_host() {
+                guard.profile.probe_port
+            } else {
+                0
+            },
             device_id: guard.profile.device_id.clone(),
             device_name: guard.profile.device_name.clone(),
             mac_address: guard.profile.mac_address.clone(),
@@ -836,6 +959,11 @@ impl LinkPulseEngine {
     }
 
     pub async fn set_allow_remote(&self, allow: bool) -> Result<LocalHostState, CoreError> {
+        if allow && !self.device_role().can_host() {
+            return Err(CoreError::InvalidConfig(
+                "当前设备处于仅主控模式，不支持开启被控远程访问".to_string(),
+            ));
+        }
         // Security invariant (P0-6): invoke platform host_control FIRST and propagate any failure;
         // never pretend remote access was disabled if stopping the host engine failed.
         let runtime_status = self.host_control.set_allow_remote(allow).await?;
@@ -869,7 +997,7 @@ impl LinkPulseEngine {
                 allow_remote: allow,
                 candidates,
                 mac_address: guard.profile.mac_address.clone(),
-                probe_port: Some(guard.profile.probe_port),
+                probe_port: (guard.profile.probe_port > 0).then_some(guard.profile.probe_port),
             };
             let mdns_ann = guard.build_announcement();
             let host_state = LocalHostState {
@@ -1004,7 +1132,7 @@ impl LinkPulseEngine {
         req.lan_ctrl_port = target_view.lan_ctrl_port;
         req.expected_host_spki = target_view.host_spki_sha256;
 
-        LanDirectTransport
+        self.route_selector
             .prepare_route(&req)
             .await
             .map_err(|err| CoreError::Transport(err.to_string()))
@@ -1092,6 +1220,20 @@ impl LinkPulseEngine {
         &self,
         req: &SessionRequest,
     ) -> Result<(SessionGrant, ResolvedRoute), CoreError> {
+        let (grant, prepared) = self.request_session_grant_prepared(req).await?;
+        let route = ResolvedRoute {
+            candidate: prepared.candidate,
+            transport_name: prepared.transport_name,
+        };
+        Ok((grant, route))
+    }
+
+    /// Requests a [`SessionGrant`] from the Control Server and prepares a unified
+    /// [`PreparedRoute`] via [`UnifiedRouteSelector`] (LAN -> existing virtual mesh -> fallback).
+    pub async fn request_session_grant_prepared(
+        &self,
+        req: &SessionRequest,
+    ) -> Result<(SessionGrant, PreparedRoute), CoreError> {
         let token = self.require_token()?;
         let client = self.control_client()?;
         let grant = client.create_session(&token, req).await?;
@@ -1106,12 +1248,48 @@ impl LinkPulseEngine {
             }
         }
 
-        let route = LanDirectTransport
-            .select_route(&candidates)
+        let target_view = self
+            .device_views()
+            .into_iter()
+            .find(|v| v.device.device_id == req.target_device_id);
+        let http_port = target_view
+            .as_ref()
+            .and_then(|v| v.device.apollo_http_port)
+            .unwrap_or(DEFAULT_LINKPULSE_HTTP_PORT);
+        let https_port = target_view
+            .as_ref()
+            .and_then(|v| v.device.apollo_https_port)
+            .unwrap_or_else(|| http_port.saturating_sub(5));
+        let lan_ctrl_port = target_view
+            .as_ref()
+            .map(|v| v.lan_ctrl_port)
+            .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
+        let expected_host_spki = target_view.and_then(|v| v.host_spki_sha256);
+
+        let mut route_req = RouteRequest::new(&req.target_device_id, candidates);
+        route_req.stream_http_port = http_port;
+        route_req.stream_https_port = https_port;
+        route_req.lan_ctrl_port = lan_ctrl_port;
+        route_req.expected_host_spki = expected_host_spki;
+
+        let prepared = self
+            .route_selector
+            .prepare_route(&route_req)
             .await
             .map_err(|err| CoreError::Transport(err.to_string()))?;
 
-        Ok((grant, route))
+        Ok((grant, prepared))
+    }
+
+    /// Consumes a one-time Control Server [`SessionGrant`] via `POST /api/v1/sessions/{id}/consume`.
+    pub async fn consume_session_grant(
+        &self,
+        session_id: Uuid,
+        req: &ConsumeSessionRequest,
+    ) -> Result<ConsumeSessionResponse, CoreError> {
+        let token = self.require_token()?;
+        let client = self.control_client()?;
+        client.consume_session(&token, session_id, req).await
     }
 
     /// Wakes an offline device via Wake-on-LAN (102-byte magic packet).
@@ -1329,6 +1507,13 @@ impl LinkPulseEngine {
             let account_hash = compute_account_hash(&account_id);
             (account_id, account_hash, guard.build_announcement())
         };
+        if let Some(ref dir) = self.default_account_directory {
+            dir.set_credentials(auth.access_token.clone(), Some(auth.user.clone()));
+        }
+        self.session_authority.set_account_context(
+            Some(account_id.clone()),
+            self.account_provider.clone(),
+        );
         if let Some(ref server) = self.lan_pair_server {
             server.set_account_context(
                 Some(account_id),
@@ -1376,7 +1561,7 @@ impl LinkPulseEngine {
             move || {
                 let mut guard = shared_for_reg.write().expect("shared state poisoned");
                 guard.profile.refresh_network();
-                let allow = guard.persisted.allow_remote;
+                let allow = guard.role.can_host() && guard.persisted.allow_remote;
                 guard.profile.to_register_payload(allow)
             },
             outbound_rx,

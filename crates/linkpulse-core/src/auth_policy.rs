@@ -1,11 +1,23 @@
-use std::sync::Arc;
+use std::{
+    fmt::Write as _,
+    sync::{Arc, RwLock},
+};
 
 use async_trait::async_trait;
-use chrono::Utc;
-use linkpulse_proto::{AccountTrustAssertion, DeviceInfo, RemoteAuthPolicy};
+use chrono::{DateTime, Utc};
+use linkpulse_proto::{
+    AccountTrustAssertion, ConsumeSessionRequest, ConsumeSessionResponse, DeviceInfo,
+    RemoteAuthPolicy, UserProfile,
+};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+use uuid::Uuid;
 
-use crate::CoreError;
+use crate::{
+    client::{normalize_base_url, ControlClient, TrustAssertionVerifyRequest},
+    lan_pair::compute_account_hash,
+    CoreError,
+};
 
 /// Errors returned when [`AuthGate`] denies a pairing or session request under the active policy.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -59,6 +71,7 @@ pub trait AccountDirectoryProvider: Send + Sync {
 pub struct AuthGate {
     policy: RemoteAuthPolicy,
     local_account_id: Option<String>,
+    target_device_id: Option<String>,
     account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
 }
 
@@ -73,12 +86,18 @@ impl AuthGate {
         Self {
             policy,
             local_account_id: None,
+            target_device_id: None,
             account_provider: None,
         }
     }
 
     pub fn with_local_account(mut self, account_id: Option<String>) -> Self {
         self.local_account_id = account_id;
+        self
+    }
+
+    pub fn with_target_device_id(mut self, target_device_id: Option<String>) -> Self {
+        self.target_device_id = target_device_id;
         self
     }
 
@@ -100,10 +119,21 @@ impl AuthGate {
         client_spki_sha256: &str,
         assertion: Option<&AccountTrustAssertion>,
     ) -> Result<AuthDecision, AuthGateError> {
+        self.evaluate_pair_at(client_spki_sha256, assertion, Utc::now())
+            .await
+    }
+
+    /// Evaluates an incoming pairing request at an explicit clock timestamp `now`.
+    pub async fn evaluate_pair_at(
+        &self,
+        client_spki_sha256: &str,
+        assertion: Option<&AccountTrustAssertion>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthDecision, AuthGateError> {
         match self.policy {
             RemoteAuthPolicy::LanLocalTrust => Ok(AuthDecision::RequireUserConfirmation),
             RemoteAuthPolicy::SameAccountPreferred => match assertion {
-                Some(assn) => match self.verify_same_account(client_spki_sha256, assn).await {
+                Some(assn) => match self.verify_same_account(client_spki_sha256, assn, now).await {
                     Ok(()) => Ok(AuthDecision::AllowTrusted),
                     Err(_) => Ok(AuthDecision::RequireUserConfirmation),
                 },
@@ -111,7 +141,7 @@ impl AuthGate {
             },
             RemoteAuthPolicy::SameAccountRequired => {
                 let assn = assertion.ok_or(AuthGateError::AccountAssertionRequired)?;
-                self.verify_same_account(client_spki_sha256, assn).await?;
+                self.verify_same_account(client_spki_sha256, assn, now).await?;
                 Ok(AuthDecision::AllowTrusted)
             }
         }
@@ -123,6 +153,18 @@ impl AuthGate {
         client_spki_sha256: &str,
         is_locally_trusted: bool,
         assertion: Option<&AccountTrustAssertion>,
+    ) -> Result<(), AuthGateError> {
+        self.evaluate_session_at(client_spki_sha256, is_locally_trusted, assertion, Utc::now())
+            .await
+    }
+
+    /// Evaluates whether a controller may open a remote session at an explicit clock timestamp `now`.
+    pub async fn evaluate_session_at(
+        &self,
+        client_spki_sha256: &str,
+        is_locally_trusted: bool,
+        assertion: Option<&AccountTrustAssertion>,
+        now: DateTime<Utc>,
     ) -> Result<(), AuthGateError> {
         match self.policy {
             RemoteAuthPolicy::LanLocalTrust => {
@@ -137,7 +179,11 @@ impl AuthGate {
                     return Ok(());
                 }
                 if let Some(assn) = assertion {
-                    if self.verify_same_account(client_spki_sha256, assn).await.is_ok() {
+                    if self
+                        .verify_same_account(client_spki_sha256, assn, now)
+                        .await
+                        .is_ok()
+                    {
                         return Ok(());
                     }
                 }
@@ -145,7 +191,7 @@ impl AuthGate {
             }
             RemoteAuthPolicy::SameAccountRequired => {
                 let assn = assertion.ok_or(AuthGateError::AccountAssertionRequired)?;
-                self.verify_same_account(client_spki_sha256, assn).await
+                self.verify_same_account(client_spki_sha256, assn, now).await
             }
         }
     }
@@ -154,14 +200,34 @@ impl AuthGate {
         &self,
         client_spki_sha256: &str,
         assertion: &AccountTrustAssertion,
+        now: DateTime<Utc>,
     ) -> Result<(), AuthGateError> {
-        if assertion.is_expired(Utc::now()) {
+        if assertion.is_expired(now) {
             return Err(AuthGateError::AccountAssertionExpired);
+        }
+        if assertion.issued_at >= assertion.expires_at {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "assertion time window invalid".to_string(),
+            ));
         }
         if assertion.client_spki_sha256 != client_spki_sha256 {
             return Err(AuthGateError::AccountAssertionInvalid(
                 "client SPKI mismatch".to_string(),
             ));
+        }
+        if let (Some(expected_target), Some(actual_target)) = (
+            self.target_device_id.as_deref(),
+            assertion
+                .target_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            if actual_target != expected_target {
+                return Err(AuthGateError::AccountAssertionInvalid(
+                    "assertion target device mismatch".to_string(),
+                ));
+            }
         }
 
         let provider = self.account_provider.as_ref().ok_or_else(|| {
@@ -185,6 +251,302 @@ impl AuthGate {
             });
         }
         Ok(())
+    }
+}
+
+/// Computes the canonical HMAC-SHA256 hex signature over an [`AccountTrustAssertion`].
+pub fn compute_assertion_hmac_signature(
+    secret: &[u8],
+    assertion: &AccountTrustAssertion,
+) -> String {
+    let target = assertion.target_device_id.as_deref().unwrap_or("");
+    let canonical = format!(
+        "LP-ASSERTION-v1|{}|{}|{}|{}|{}|{}|{}|{}",
+        assertion.issuer.trim(),
+        assertion.account_id.trim(),
+        assertion.account_hash.trim(),
+        assertion.client_device_id.trim(),
+        assertion.client_spki_sha256.trim(),
+        target.trim(),
+        assertion.issued_at.timestamp(),
+        assertion.expires_at.timestamp(),
+    );
+    let mac = hmac_sha256(secret, canonical.as_bytes());
+    let mut out = String::with_capacity(mac.len() * 2);
+    for b in mac {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Verifies an [`AccountTrustAssertion`] signature in constant time against `secret`.
+pub fn verify_assertion_hmac_signature(secret: &[u8], assertion: &AccountTrustAssertion) -> bool {
+    let provided = assertion.signature.trim().to_ascii_lowercase();
+    if provided.is_empty() {
+        return false;
+    }
+    let expected = compute_assertion_hmac_signature(secret, assertion);
+    ct_eq_bytes(provided.as_bytes(), expected.as_bytes())
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut block_key = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        block_key[..32].copy_from_slice(&hashed);
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block_key[i];
+        opad[i] ^= block_key[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone)]
+struct AccountDirectoryCredentials {
+    access_token: String,
+    user: Option<UserProfile>,
+}
+
+/// Real [`AccountDirectoryProvider`] backed by the LinkPulse Control Server HTTP API.
+///
+/// Supports dynamic credential updates (login / logout / server switch), `/api/v1/auth/me`
+/// account resolution, `/api/v1/devices` directory queries, `/api/v1/sessions/{id}/consume`,
+/// and fail-closed cryptographic verification of [`AccountTrustAssertion`].
+pub struct ControlServerAccountDirectory {
+    client: RwLock<ControlClient>,
+    credentials: RwLock<Option<AccountDirectoryCredentials>>,
+    local_hmac_secret: RwLock<Option<Vec<u8>>>,
+}
+
+impl ControlServerAccountDirectory {
+    pub fn new(client: ControlClient) -> Self {
+        Self {
+            client: RwLock::new(client),
+            credentials: RwLock::new(None),
+            local_hmac_secret: RwLock::new(None),
+        }
+    }
+
+    pub fn with_credentials(
+        client: ControlClient,
+        access_token: String,
+        user: Option<UserProfile>,
+    ) -> Self {
+        let trimmed = access_token.trim().to_string();
+        let creds = (!trimmed.is_empty()).then_some(AccountDirectoryCredentials {
+            access_token: trimmed,
+            user,
+        });
+        Self {
+            client: RwLock::new(client),
+            credentials: RwLock::new(creds),
+            local_hmac_secret: RwLock::new(None),
+        }
+    }
+
+    /// Configures an optional local HMAC-SHA256 verifier secret for offline/in-process
+    /// assertion verification (e.g. shared server key in integrated tests).
+    pub fn with_hmac_verifier_secret(self, secret: Vec<u8>) -> Self {
+        if let Ok(mut guard) = self.local_hmac_secret.write() {
+            *guard = Some(secret);
+        }
+        self
+    }
+
+    pub fn client(&self) -> ControlClient {
+        self.client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn update_server_client(&self, client: ControlClient) {
+        if let Ok(mut guard) = self.client.write() {
+            *guard = client;
+        }
+    }
+
+    pub fn set_credentials(&self, access_token: String, user: Option<UserProfile>) {
+        let trimmed = access_token.trim().to_string();
+        if let Ok(mut guard) = self.credentials.write() {
+            *guard = (!trimmed.is_empty()).then_some(AccountDirectoryCredentials {
+                access_token: trimmed,
+                user,
+            });
+        }
+    }
+
+    pub fn clear_credentials(&self) {
+        if let Ok(mut guard) = self.credentials.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn access_token(&self) -> Option<String> {
+        self.credentials
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.access_token.clone())
+    }
+
+    pub async fn consume_session(
+        &self,
+        session_id: Uuid,
+        req: &ConsumeSessionRequest,
+    ) -> Result<ConsumeSessionResponse, CoreError> {
+        let token = self.access_token().ok_or(CoreError::Unauthenticated)?;
+        let client = self.client();
+        client.consume_session(&token, session_id, req).await
+    }
+}
+
+#[async_trait]
+impl AccountDirectoryProvider for ControlServerAccountDirectory {
+    async fn current_account_id(&self) -> Option<String> {
+        let snapshot = self
+            .credentials
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        if let Some(user) = snapshot.user {
+            return Some(user.user_id);
+        }
+        let client = self.client();
+        match client.me(&snapshot.access_token).await {
+            Ok(profile) => {
+                let uid = profile.user_id.clone();
+                if let Ok(mut guard) = self.credentials.write() {
+                    if let Some(ref mut creds) = *guard {
+                        if creds.access_token == snapshot.access_token {
+                            creds.user = Some(profile);
+                        }
+                    }
+                }
+                Some(uid)
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn verify_assertion(
+        &self,
+        assertion: &AccountTrustAssertion,
+        expected_client_spki: &str,
+    ) -> Result<String, AuthGateError> {
+        if assertion.is_expired(Utc::now()) {
+            return Err(AuthGateError::AccountAssertionExpired);
+        }
+        if assertion.issued_at >= assertion.expires_at {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "assertion time window invalid".to_string(),
+            ));
+        }
+        if assertion.client_spki_sha256.trim().is_empty()
+            || assertion.client_spki_sha256 != expected_client_spki
+        {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "client SPKI mismatch".to_string(),
+            ));
+        }
+        if assertion.account_id.trim().is_empty() {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "missing account_id".to_string(),
+            ));
+        }
+        if assertion.signature.trim().is_empty() {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "missing signature".to_string(),
+            ));
+        }
+        if !assertion.account_hash.trim().is_empty()
+            && assertion.account_hash != compute_account_hash(&assertion.account_id)
+        {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "account hash mismatch".to_string(),
+            ));
+        }
+
+        let client = self.client();
+        let normalized_issuer = normalize_base_url(&assertion.issuer).map_err(|_| {
+            AuthGateError::AccountAssertionInvalid("invalid assertion issuer".to_string())
+        })?;
+        if normalized_issuer != client.base_url() {
+            return Err(AuthGateError::AccountAssertionInvalid(
+                "assertion issuer does not match configured Control Server".to_string(),
+            ));
+        }
+
+        let local_secret = self
+            .local_hmac_secret
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(secret) = local_secret {
+            if !verify_assertion_hmac_signature(&secret, assertion) {
+                return Err(AuthGateError::AccountAssertionInvalid(
+                    "invalid HMAC assertion signature".to_string(),
+                ));
+            }
+            return Ok(assertion.account_id.clone());
+        }
+
+        let token = self
+            .access_token()
+            .ok_or(AuthGateError::LocalAccountUnconfigured)?;
+        let verify_req = TrustAssertionVerifyRequest {
+            assertion: assertion.clone(),
+            expected_client_spki: expected_client_spki.to_string(),
+        };
+        match client.verify_trust_assertion(&token, &verify_req).await {
+            Ok(resp) if resp.valid && resp.account_id == assertion.account_id => {
+                Ok(resp.account_id)
+            }
+            Ok(_) => Err(AuthGateError::AccountAssertionInvalid(
+                "Control Server rejected account trust assertion".to_string(),
+            )),
+            Err(CoreError::Server { message, .. }) => {
+                Err(AuthGateError::AccountAssertionInvalid(message))
+            }
+            Err(err) => Err(AuthGateError::AccountAssertionInvalid(format!(
+                "控制服务器验签不可用，已拒绝放行: {err}"
+            ))),
+        }
+    }
+
+    async fn list_account_devices(&self) -> Result<Vec<DeviceInfo>, CoreError> {
+        let token = self.access_token().ok_or(CoreError::Unauthenticated)?;
+        let client = self.client();
+        client.list_devices(&token).await
     }
 }
 
@@ -388,5 +750,122 @@ mod tests {
             gate.evaluate_pair(spki, None).await.expect("fallback"),
             AuthDecision::RequireUserConfirmation
         );
+    }
+
+    #[tokio::test]
+    async fn control_server_account_directory_verifies_hmac_and_server_endpoints_fail_closed() {
+        use axum::{routing::get, routing::post, Json, Router};
+        use tokio::net::TcpListener;
+
+        let shared_secret = b"control-server-assertion-hmac-secret".to_vec();
+        let secret_for_route = shared_secret.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v1/auth/me",
+                get(|| async {
+                    Json(linkpulse_proto::UserProfile {
+                        user_id: "user-alice".to_string(),
+                        account: "alice@linkpulse.dev".to_string(),
+                        display_name: "Alice".to_string(),
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/devices",
+                get(|| async { Json(Vec::<DeviceInfo>::new()) }),
+            )
+            .route(
+                "/api/v1/auth/trust-assertion/verify",
+                post(
+                    move |Json(req): Json<crate::client::TrustAssertionVerifyRequest>| {
+                        let secret = secret_for_route.clone();
+                        async move {
+                            let valid = req.assertion.client_spki_sha256
+                                == req.expected_client_spki
+                                && verify_assertion_hmac_signature(&secret, &req.assertion);
+                            Json(crate::client::TrustAssertionVerifyResponse {
+                                valid,
+                                account_id: req.assertion.account_id,
+                            })
+                        }
+                    },
+                ),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = crate::client::ControlClient::new(&base_url).unwrap();
+        let dir = ControlServerAccountDirectory::with_credentials(
+            client.clone(),
+            "jwt-token-alice".to_string(),
+            None,
+        );
+
+        // Resolves account via /api/v1/auth/me and caches it.
+        assert_eq!(
+            dir.current_account_id().await.as_deref(),
+            Some("user-alice")
+        );
+        assert!(dir.list_account_devices().await.is_ok());
+
+        let spki = "spki-4444";
+        let now = Utc::now();
+        let mut assn = AccountTrustAssertion {
+            issuer: base_url.clone(),
+            account_id: "user-alice".to_string(),
+            account_hash: crate::lan_pair::compute_account_hash("user-alice"),
+            client_device_id: "mac-1".to_string(),
+            client_spki_sha256: spki.to_string(),
+            target_device_id: None,
+            issued_at: now - Duration::seconds(5),
+            expires_at: now + Duration::minutes(5),
+            signature: String::new(),
+        };
+        assn.signature = compute_assertion_hmac_signature(&shared_secret, &assn);
+
+        // Valid signature passes against Control Server verify endpoint.
+        assert_eq!(
+            dir.verify_assertion(&assn, spki).await,
+            Ok("user-alice".to_string())
+        );
+
+        // Forged signature fails closed.
+        let mut forged = assn.clone();
+        forged.signature = "deadbeef".to_string();
+        assert!(matches!(
+            dir.verify_assertion(&forged, spki).await,
+            Err(AuthGateError::AccountAssertionInvalid(_))
+        ));
+
+        // Wrong issuer fails closed.
+        let mut wrong_issuer = assn.clone();
+        wrong_issuer.issuer = "https://evil.example.com".to_string();
+        assert!(matches!(
+            dir.verify_assertion(&wrong_issuer, spki).await,
+            Err(AuthGateError::AccountAssertionInvalid(_))
+        ));
+
+        // Unreachable Control Server without local verifier key fails closed.
+        let dead_client = crate::client::ControlClient::new("http://127.0.0.1:9").unwrap();
+        let dead_dir = ControlServerAccountDirectory::with_credentials(
+            dead_client,
+            "jwt".to_string(),
+            Some(linkpulse_proto::UserProfile {
+                user_id: "user-alice".to_string(),
+                account: "alice@linkpulse.dev".to_string(),
+                display_name: "Alice".to_string(),
+            }),
+        );
+        let mut dead_assn = assn.clone();
+        dead_assn.issuer = "http://127.0.0.1:9".to_string();
+        assert!(matches!(
+            dead_dir.verify_assertion(&dead_assn, spki).await,
+            Err(AuthGateError::AccountAssertionInvalid(_))
+        ));
     }
 }

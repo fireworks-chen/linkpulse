@@ -107,7 +107,7 @@ impl LocalMachineProfile {
             candidates: self.candidates(),
             mac_address: self.mac_address.clone(),
             allow_remote,
-            probe_port: Some(self.probe_port),
+            probe_port: (self.probe_port > 0).then_some(self.probe_port),
             apollo_http_port: Some(self.host_port),
             apollo_https_port: Some(self.host_port.saturating_sub(5)),
         }
@@ -481,6 +481,8 @@ pub fn is_mesh_vpn_iface(name: &str) -> bool {
     lower.starts_with("tailscale")
         || lower.starts_with("wg")
         || lower.starts_with("zt")
+        || lower == "et0"
+        || lower.starts_with("et-")
         || lower.contains("zerotier")
         || lower.contains("wireguard")
         || lower.contains("wintun")
@@ -595,6 +597,14 @@ mod tests {
         );
         assert_eq!(
             classify_ipv4_endpoint("WinTun Userspace Tunnel", Ipv4Addr::new(10, 200, 0, 2)),
+            EndpointKind::P2pVirtual
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("easytier0", Ipv4Addr::new(10, 126, 126, 5)),
+            EndpointKind::P2pVirtual
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("et0", Ipv4Addr::new(10, 144, 144, 9)),
             EndpointKind::P2pVirtual
         );
 

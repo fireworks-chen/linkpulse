@@ -18,10 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 
-use crate::{
-    network::{is_proxy_tun_ipv4, lan_broadcast_ipv4_addrs},
-    rtt::DEFAULT_PROBE_PORT,
-};
+use crate::network::{is_proxy_tun_ipv4, lan_broadcast_ipv4_addrs};
 
 pub const MDNS_SERVICE_TYPE: &str = "_linkpulse._udp.local.";
 pub const MDNS_TXT_PROTOCOL_VERSION: u8 = 2;
@@ -163,7 +160,7 @@ impl LocalMdnsAnnouncement {
             host_port: DEFAULT_LINKPULSE_HTTP_PORT,
             https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
             lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
-            probe_port: DEFAULT_PROBE_PORT,
+            probe_port: DEFAULT_UDP_DISCOVERY_PORT,
             allow_remote: true,
             virtual_display: false,
             codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
@@ -755,18 +752,26 @@ impl UdpBroadcastDiscovery {
         } else {
             port
         };
-        let socket = match UdpSocket::bind(("0.0.0.0", port)) {
-            Ok(sock) => sock,
-            Err(err) if port != 0 => {
-                tracing::debug!(
-                    port,
-                    error = %err,
-                    "UDP discovery port busy; falling back to ephemeral probe socket"
-                );
-                UdpSocket::bind("0.0.0.0:0")
-                    .map_err(|e| DiscoveryError::Unavailable(e.to_string()))?
+        // Security & role isolation: ControllerOnly must NEVER bind the fixed host discovery/RTT
+        // port (`48192`); it uses an ephemeral probe socket to send `Discover` and receive unicast
+        // `Beacon` responses only.
+        let socket = if !announcement.role.can_host() {
+            UdpSocket::bind("0.0.0.0:0")
+                .map_err(|e| DiscoveryError::Unavailable(e.to_string()))?
+        } else {
+            match UdpSocket::bind(("0.0.0.0", port)) {
+                Ok(sock) => sock,
+                Err(err) if port != 0 => {
+                    tracing::debug!(
+                        port,
+                        error = %err,
+                        "UDP discovery port busy; falling back to ephemeral probe socket"
+                    );
+                    UdpSocket::bind("0.0.0.0:0")
+                        .map_err(|e| DiscoveryError::Unavailable(e.to_string()))?
+                }
+                Err(err) => return Err(DiscoveryError::Unavailable(err.to_string())),
             }
-            Err(err) => return Err(DiscoveryError::Unavailable(err.to_string())),
         };
         Self::spawn_with_socket(socket, target_port, None, announcement, change_tx, change_rx)
     }
@@ -799,7 +804,7 @@ impl UdpBroadcastDiscovery {
         socket: UdpSocket,
         target_port: u16,
         explicit_targets: Option<Vec<SocketAddr>>,
-        announcement: LocalMdnsAnnouncement,
+        mut announcement: LocalMdnsAnnouncement,
         change_tx: Arc<watch::Sender<u64>>,
         change_rx: watch::Receiver<u64>,
     ) -> Result<Self, DiscoveryError> {
@@ -811,6 +816,14 @@ impl UdpBroadcastDiscovery {
         let local_addr = socket
             .local_addr()
             .map_err(|err| DiscoveryError::Unavailable(err.to_string()))?;
+
+        // Advertise the exact multiplexed UDP socket port for HostAndController and `0` for
+        // ControllerOnly so RTT probes target this shared socket without binding a second port.
+        announcement.probe_port = if announcement.role.can_host() {
+            local_addr.port()
+        } else {
+            0
+        };
 
         let socket = Arc::new(socket);
         let announcement = Arc::new(RwLock::new(announcement));
@@ -867,6 +880,19 @@ impl UdpBroadcastDiscovery {
 
                     match sock_bg.recv_from(&mut buf) {
                         Ok((len, peer_addr)) => {
+                            // Multiplex lightweight 16-byte LPNG->LPON RTT echo on the same :48192
+                            // UDP socket (strictly gated by DeviceRole::can_host()).
+                            if let Some(pong) = crate::rtt::build_rtt_pong_reply(&buf[..len]) {
+                                let can_host = ann_bg
+                                    .read()
+                                    .map(|g| g.role.can_host())
+                                    .unwrap_or_else(|e| e.into_inner().role.can_host());
+                                if can_host {
+                                    let _ = sock_bg.send_to(&pong, peer_addr);
+                                }
+                                continue;
+                            }
+
                             let Ok(packet) =
                                 serde_json::from_slice::<UdpDiscoveryPacket>(&buf[..len])
                             else {
@@ -1118,8 +1144,14 @@ impl UdpBroadcastDiscovery {
     }
 
     pub fn update_announcement(&self, announcement: &LocalMdnsAnnouncement) {
+        let mut adjusted = announcement.clone();
+        adjusted.probe_port = if adjusted.role.can_host() {
+            self.local_addr.port()
+        } else {
+            0
+        };
         if let Ok(mut guard) = self.announcement.write() {
-            *guard = announcement.clone();
+            *guard = adjusted;
         }
         self.trigger_probe();
     }
@@ -1241,7 +1273,7 @@ impl LanDiscovery {
 
     /// Starts LAN discovery with explicit toggles for mDNS and UDP broadcast fallback.
     pub fn start_with_options(
-        announcement: LocalMdnsAnnouncement,
+        mut announcement: LocalMdnsAnnouncement,
         enable_mdns: bool,
         enable_udp_fallback: bool,
         udp_port: u16,
@@ -1250,6 +1282,36 @@ impl LanDiscovery {
         let shared_tx = Arc::new(change_tx);
 
         let mut last_err: Option<DiscoveryError> = None;
+
+        // Start UDP discovery FIRST so the exact bound multiplexed RTT/discovery port (`48192` or
+        // ephemeral fallback on multi-instance hosts) is known before mDNS registers TXT `pp`.
+        let udp_fallback = if enable_udp_fallback {
+            match UdpBroadcastDiscovery::start_with_notifier(
+                udp_port,
+                announcement.clone(),
+                Arc::clone(&shared_tx),
+                change_rx.clone(),
+            ) {
+                Ok(udp) => {
+                    announcement.probe_port = if announcement.role.can_host() {
+                        udp.local_addr().port()
+                    } else {
+                        0
+                    };
+                    Some(Arc::new(udp))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "UDP broadcast discovery fallback unavailable");
+                    last_err = Some(err);
+                    None
+                }
+            }
+        } else {
+            if !announcement.role.can_host() {
+                announcement.probe_port = 0;
+            }
+            None
+        };
 
         let backend: Option<Arc<dyn LanBrowserBackend>> = if enable_mdns {
             let initial = if announcement.role.can_host() {
@@ -1266,24 +1328,6 @@ impl LanDiscovery {
                 Ok(mdns) => Some(Arc::new(mdns)),
                 Err(err) => {
                     tracing::warn!(error = %err, "mDNS backend unavailable; relying on UDP fallback");
-                    last_err = Some(err);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let udp_fallback = if enable_udp_fallback {
-            match UdpBroadcastDiscovery::start_with_notifier(
-                udp_port,
-                announcement,
-                Arc::clone(&shared_tx),
-                change_rx.clone(),
-            ) {
-                Ok(udp) => Some(Arc::new(udp)),
-                Err(err) => {
-                    tracing::warn!(error = %err, "UDP broadcast discovery fallback unavailable");
                     if last_err.is_none() {
                         last_err = Some(err);
                     }
@@ -1306,6 +1350,11 @@ impl LanDiscovery {
             change_rx,
             forwarder_tasks: Vec::new(),
         })
+    }
+
+    /// Returns the local UDP port bound by the multiplexed discovery/RTT fallback socket, if active.
+    pub fn udp_local_port(&self) -> Option<u16> {
+        self.udp_fallback.as_ref().map(|u| u.local_addr().port())
     }
 
     /// Constructs a [`LanDiscovery`] backed by an injected [`LanBrowserBackend`] (and optional UDP fallback).
@@ -1879,6 +1928,56 @@ mod tests {
         assert_eq!(peer.host_spki_sha256.as_deref(), Some(pinned_spki.as_str()));
         assert!(peer.allow_remote);
         assert_eq!(peer.host_port, DEFAULT_LINKPULSE_HTTP_PORT);
+
+        ctrl_udp.shutdown();
+        host_udp.shutdown();
+    }
+
+    #[tokio::test]
+    async fn udp_discovery_socket_multiplexes_rtt_for_host_and_blocks_controller_only() {
+        let host_ann = LocalMdnsAnnouncement::new(
+            "udp-rtt-host",
+            "RTT 复用主机",
+            DeviceOs::Windows,
+            "127.0.0.1",
+        );
+        assert_eq!(host_ann.probe_port, DEFAULT_UDP_DISCOVERY_PORT);
+
+        let host_udp = UdpBroadcastDiscovery::start_bound(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            host_ann,
+        )
+        .expect("start host udp");
+        let host_addr = host_udp.local_addr();
+
+        // HostAndController must reply to LPNG RTT pings directly on the discovery UDP socket.
+        let host_rtt = crate::rtt::measure_udp_rtt(host_addr, Duration::from_millis(400)).await;
+        assert!(
+            host_rtt.is_some(),
+            "HostAndController UDP discovery socket must multiplex LPNG->LPON RTT echo"
+        );
+
+        // ControllerOnly must NEVER reply to LPNG RTT pings on its UDP discovery socket.
+        let mut ctrl_ann = LocalMdnsAnnouncement::new(
+            "udp-rtt-ctrl",
+            "纯主控",
+            DeviceOs::Macos,
+            "127.0.0.1",
+        );
+        ctrl_ann.role = DeviceRole::ControllerOnly;
+        let ctrl_udp = UdpBroadcastDiscovery::start_bound(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            ctrl_ann,
+        )
+        .expect("start ctrl udp");
+        let ctrl_addr = ctrl_udp.local_addr();
+        let ctrl_rtt = crate::rtt::measure_udp_rtt(ctrl_addr, Duration::from_millis(150)).await;
+        assert!(
+            ctrl_rtt.is_none(),
+            "ControllerOnly UDP socket must never answer RTT pings"
+        );
 
         ctrl_udp.shutdown();
         host_udp.shutdown();

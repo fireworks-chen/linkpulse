@@ -7,7 +7,9 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use linkpulse_proto::{DeviceOs, LinkPulsePermission, RemoteAuthPolicy};
+use linkpulse_proto::{
+    DeviceOs, LinkPulsePermission, RemoteAuthPolicy, SessionPermission, ToolPermission,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -92,6 +94,20 @@ pub struct TrustedControllerRecord {
     pub last_seen_at: Option<DateTime<Utc>>,
 }
 
+impl TrustedControllerRecord {
+    /// Projects this controller's persisted media permission and explicit ordinary-user
+    /// [`ToolPermission`] cap into a fail-closed [`SessionPermission`] ceiling.
+    pub const fn session_permission_cap(&self, tool_permission: ToolPermission) -> SessionPermission {
+        let view = self.permission.view;
+        let input = view && self.permission.has_any_input();
+        SessionPermission {
+            view,
+            input,
+            tools: tool_permission,
+        }
+    }
+}
+
 /// Serializable root document persisted atomically to `linkpulse_trust.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustStoreSnapshot {
@@ -103,6 +119,12 @@ pub struct TrustStoreSnapshot {
     pub trusted_hosts: HashMap<String, TrustedHostRecord>,
     #[serde(default)]
     pub trusted_controllers: HashMap<String, TrustedControllerRecord>,
+    /// Persisted ordinary-user host tool permission ceilings keyed by controller `spki_sha256`.
+    ///
+    /// Legacy v1 `linkpulse_trust.json` snapshots omit this map and deserialize empty, defaulting
+    /// every tool capability to `false` (fail-closed against privilege escalation).
+    #[serde(default)]
+    pub controller_tool_permissions: HashMap<String, ToolPermission>,
 }
 
 impl Default for TrustStoreSnapshot {
@@ -112,6 +134,7 @@ impl Default for TrustStoreSnapshot {
             auth_policy: RemoteAuthPolicy::default(),
             trusted_hosts: HashMap::new(),
             trusted_controllers: HashMap::new(),
+            controller_tool_permissions: HashMap::new(),
         }
     }
 }
@@ -253,6 +276,76 @@ impl TrustStore {
         write_json_atomic(&self.path, &*guard)
     }
 
+    /// Atomically persists a trusted controller alongside its explicit ordinary-user
+    /// [`ToolPermission`] ceiling in a single `linkpulse_trust.json` write.
+    pub fn upsert_controller_with_tools(
+        &self,
+        record: TrustedControllerRecord,
+        tool_permission: ToolPermission,
+    ) -> Result<(), TrustStoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+        let spki = record.client_spki_sha256.clone();
+        guard.trusted_controllers.insert(spki.clone(), record);
+        guard
+            .controller_tool_permissions
+            .insert(spki, tool_permission);
+        write_json_atomic(&self.path, &*guard)
+    }
+
+    /// Returns the persisted ordinary-user [`ToolPermission`] ceiling for `spki_sha256`.
+    ///
+    /// Fails closed to [`ToolPermission::none`] (all `false`) when the controller is unknown
+    /// or was deserialized from a legacy snapshot without explicit tool grants.
+    pub fn get_controller_tool_permission(&self, spki_sha256: &str) -> ToolPermission {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !guard.trusted_controllers.contains_key(spki_sha256) {
+            return ToolPermission::none();
+        }
+        guard
+            .controller_tool_permissions
+            .get(spki_sha256)
+            .copied()
+            .unwrap_or_else(ToolPermission::none)
+    }
+
+    /// Updates the persisted ordinary-user [`ToolPermission`] ceiling for an already trusted
+    /// controller identified by `spki_sha256`.
+    pub fn set_controller_tool_permission(
+        &self,
+        spki_sha256: &str,
+        tool_permission: ToolPermission,
+    ) -> Result<(), TrustStoreError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+        if !guard.trusted_controllers.contains_key(spki_sha256) {
+            return Err(TrustStoreError::Vault(format!(
+                "cannot update tool permissions for untrusted controller: {spki_sha256}"
+            )));
+        }
+        guard
+            .controller_tool_permissions
+            .insert(spki_sha256.to_string(), tool_permission);
+        write_json_atomic(&self.path, &*guard)
+    }
+
+    /// Computes the full [`SessionPermission`] ceiling (`media view/input + tool cap`) for a
+    /// locally trusted controller, or `None` if `spki_sha256` is not trusted.
+    pub fn controller_session_permission_cap(&self, spki_sha256: &str) -> Option<SessionPermission> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let rec = guard.trusted_controllers.get(spki_sha256)?;
+        let tools = guard
+            .controller_tool_permissions
+            .get(spki_sha256)
+            .copied()
+            .unwrap_or_else(ToolPermission::none);
+        Some(rec.session_permission_cap(tools))
+    }
+
     pub fn remove_controller_by_spki(
         &self,
         spki_sha256: &str,
@@ -261,41 +354,115 @@ impl TrustStore {
             .state
             .write()
             .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        let removed = guard.trusted_controllers.remove(spki_sha256);
-        if removed.is_some() {
+        let removed_ctrl = guard.trusted_controllers.remove(spki_sha256);
+        let removed_tools = guard.controller_tool_permissions.remove(spki_sha256);
+        if removed_ctrl.is_some() || removed_tools.is_some() {
             write_json_atomic(&self.path, &*guard)?;
         }
-        Ok(removed)
+        Ok(removed_ctrl)
     }
 }
 
 /// Platform-extensible secret storage trait.
 ///
-/// - Default fallback: [`FileSecretVault`] (`0600` atomic file in `data_dir`)
 /// - Windows (`Track B2`): DPAPI (`CryptProtectData` / `CryptUnprotectData`)
 /// - macOS (`Track C2`): `Security.framework` Keychain
+/// - Tests only: [`InMemorySecretVault`] or explicit [`FileSecretVault::new_insecure_for_test`]
 pub trait SecretVault: Send + Sync {
     fn get_secret(&self, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError>;
     fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), TrustStoreError>;
     fn delete_secret(&self, key: &str) -> Result<(), TrustStoreError>;
 }
 
-/// File-backed fallback [`SecretVault`] storing hex-encoded secrets atomically with restricted permissions.
+/// Ephemeral in-memory [`SecretVault`] suitable for unit and integration tests without
+/// writing unencrypted secret material to disk.
+#[derive(Default)]
+pub struct InMemorySecretVault {
+    entries: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl InMemorySecretVault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SecretVault for InMemorySecretVault {
+    fn get_secret(&self, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("in-memory secret vault lock poisoned".to_string()))?;
+        Ok(guard.get(key).cloned())
+    }
+
+    fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), TrustStoreError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("in-memory secret vault lock poisoned".to_string()))?;
+        guard.insert(key.to_string(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), TrustStoreError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("in-memory secret vault lock poisoned".to_string()))?;
+        guard.remove(key);
+        Ok(())
+    }
+}
+
+/// File-backed [`SecretVault`] storing hex-encoded secrets.
+///
+/// Security invariant: silent plaintext fallback via [`FileSecretVault::new`] is **disabled**
+/// (fails closed with [`TrustStoreError::Vault`]). Only [`FileSecretVault::new_insecure_for_test`]
+/// permits writing hex-encoded test fixtures to disk.
 pub struct FileSecretVault {
     path: PathBuf,
     lock: Mutex<()>,
+    allow_insecure_plaintext: bool,
 }
 
 impl FileSecretVault {
+    /// Disabled legacy constructor that refuses silent plaintext hex fallback.
+    ///
+    /// Production code must inject an OS-protected vault (`WindowsDpapiVault` / `MacKeychainVault`).
+    /// Tests that explicitly need a disk-backed hex vault must call [`Self::new_insecure_for_test`].
+    #[deprecated(
+        note = "Plaintext FileSecretVault fallback is disabled by default; inject an OS SecretVault or call FileSecretVault::new_insecure_for_test in tests"
+    )]
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
         Self {
             path: data_dir.as_ref().join(SECRET_VAULT_FILENAME),
             lock: Mutex::new(()),
+            allow_insecure_plaintext: false,
+        }
+    }
+
+    /// Explicit opt-in constructor for tests only; stores hex-encoded secrets in `data_dir`.
+    pub fn new_insecure_for_test(data_dir: impl AsRef<Path>) -> Self {
+        Self {
+            path: data_dir.as_ref().join(SECRET_VAULT_FILENAME),
+            lock: Mutex::new(()),
+            allow_insecure_plaintext: true,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn ensure_plaintext_allowed(&self) -> Result<(), TrustStoreError> {
+        if !self.allow_insecure_plaintext {
+            return Err(TrustStoreError::Vault(
+                "已禁用明文 FileSecretVault 静默回退，请配置系统安全凭据库 (DPAPI/Keychain) 或在测试中显式使用 new_insecure_for_test"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn load_map(&self) -> Result<HashMap<String, String>, TrustStoreError> {
@@ -309,6 +476,7 @@ impl FileSecretVault {
 
 impl SecretVault for FileSecretVault {
     fn get_secret(&self, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+        self.ensure_plaintext_allowed()?;
         let _guard = self
             .lock
             .lock()
@@ -321,6 +489,7 @@ impl SecretVault for FileSecretVault {
     }
 
     fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), TrustStoreError> {
+        self.ensure_plaintext_allowed()?;
         let _guard = self
             .lock
             .lock()
@@ -331,6 +500,7 @@ impl SecretVault for FileSecretVault {
     }
 
     fn delete_secret(&self, key: &str) -> Result<(), TrustStoreError> {
+        self.ensure_plaintext_allowed()?;
         let _guard = self
             .lock
             .lock()
@@ -1090,8 +1260,8 @@ mod tests {
             Some(ctrl)
         );
 
-        // SecretVault roundtrip
-        let vault = FileSecretVault::new(&dir);
+        // SecretVault roundtrip (explicit test-only insecure file vault)
+        let vault = FileSecretVault::new_insecure_for_test(&dir);
         assert_eq!(vault.get_secret("engine/token").expect("get missing"), None);
         vault
             .set_secret("engine/token", b"\x00\x01super-secret\xff")
@@ -1104,6 +1274,152 @@ mod tests {
             .delete_secret("engine/token")
             .expect("delete secret");
         assert_eq!(vault.get_secret("engine/token").expect("get deleted"), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_secret_vault_default_constructor_refuses_plaintext_fallback() {
+        let dir = std::env::temp_dir().join(format!("linkpulse-vault-deny-{}", Uuid::new_v4()));
+        #[allow(deprecated)]
+        let vault = FileSecretVault::new(&dir);
+
+        assert!(matches!(
+            vault.set_secret("jwt", b"super-secret-jwt"),
+            Err(TrustStoreError::Vault(_))
+        ));
+        assert!(matches!(
+            vault.get_secret("jwt"),
+            Err(TrustStoreError::Vault(_))
+        ));
+        assert!(matches!(
+            vault.delete_secret("jwt"),
+            Err(TrustStoreError::Vault(_))
+        ));
+        assert!(
+            !vault.path().exists(),
+            "disabled default FileSecretVault must never create plaintext secrets file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_trust_store_deserialization_defaults_tool_permissions_to_all_false() {
+        let dir = std::env::temp_dir().join(format!("linkpulse-legacy-tools-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let spki = "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "auth_policy": "lan_local_trust",
+            "trusted_hosts": {},
+            "trusted_controllers": {
+                spki: {
+                    "client_device_id": "legacy-ctrl",
+                    "client_name": "Legacy Mac",
+                    "client_os": "macos",
+                    "client_spki_sha256": spki,
+                    "engine_client_uuid": "legacy-uuid",
+                    "permission": LinkPulsePermission::full_control(),
+                    "always_use_virtual_display": false,
+                    "origin": "lan_interactive",
+                    "account_id": null,
+                    "trusted_at": Utc::now(),
+                    "last_seen_at": null
+                }
+            }
+        });
+        fs::write(
+            dir.join(TRUST_STORE_FILENAME),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .expect("write legacy trust json");
+
+        let store = TrustStore::open(&dir).expect("open legacy trust store");
+        let tools = store.get_controller_tool_permission(spki);
+        assert_eq!(tools, linkpulse_proto::ToolPermission::none());
+        assert!(!tools.clipboard_read);
+        assert!(!tools.clipboard_write);
+        assert!(!tools.file_upload);
+        assert!(!tools.file_download);
+        assert!(!tools.terminal);
+        assert!(!tools.port_mapping);
+
+        let cap = store
+            .controller_session_permission_cap(spki)
+            .expect("trusted controller session cap");
+        assert!(cap.view);
+        assert!(cap.input);
+        assert_eq!(cap.tools, linkpulse_proto::ToolPermission::none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controller_tool_permissions_persist_and_revoke_atomically_by_spki() {
+        let dir = std::env::temp_dir().join(format!("linkpulse-tools-revoke-{}", Uuid::new_v4()));
+        let store = TrustStore::open(&dir).expect("open trust store");
+        let spki = "spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        // Setting tool permissions for an unknown controller must fail closed.
+        let requested_tools = linkpulse_proto::ToolPermission {
+            clipboard_read: true,
+            clipboard_write: false,
+            file_upload: true,
+            file_download: true,
+            terminal: false,
+            port_mapping: false,
+        };
+        assert!(store
+            .set_controller_tool_permission(spki, requested_tools)
+            .is_err());
+
+        let ctrl = TrustedControllerRecord {
+            client_device_id: "mac-pro".to_string(),
+            client_name: "MacBook Pro".to_string(),
+            client_os: DeviceOs::Macos,
+            client_spki_sha256: spki.to_string(),
+            engine_client_uuid: Some("uuid-1".to_string()),
+            permission: LinkPulsePermission::full_control(),
+            always_use_virtual_display: false,
+            origin: TrustOrigin::LanInteractive,
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_seen_at: None,
+        };
+        store
+            .upsert_controller_with_tools(ctrl.clone(), requested_tools)
+            .expect("upsert controller with tools");
+
+        let reopened = TrustStore::open(&dir).expect("reopen trust store");
+        assert_eq!(reopened.get_controller_tool_permission(spki), requested_tools);
+
+        // Atomic SPKI revocation purges both controller trust and persisted tool caps.
+        let removed = reopened
+            .remove_controller_by_spki(spki)
+            .expect("atomic revoke");
+        assert!(removed.is_some());
+        assert_eq!(
+            reopened.get_controller_tool_permission(spki),
+            linkpulse_proto::ToolPermission::none()
+        );
+        assert!(reopened.controller_session_permission_cap(spki).is_none());
+
+        let after_revoke = TrustStore::open(&dir).expect("reopen after revoke");
+        assert!(after_revoke.get_controller_by_spki(spki).is_none());
+        assert!(!after_revoke
+            .snapshot()
+            .controller_tool_permissions
+            .contains_key(spki));
+
+        // Re-adding the controller without explicit tool grants starts back at all-false.
+        after_revoke
+            .upsert_controller(ctrl)
+            .expect("re-upsert controller");
+        assert_eq!(
+            after_revoke.get_controller_tool_permission(spki),
+            linkpulse_proto::ToolPermission::none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1096,3 +1096,297 @@ async fn controller_only_role_never_broadcasts_or_opens_lan_pair_port() {
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn controller_only_never_binds_rtt_responder_and_host_multiplexes_udp_48192_e2e() {
+    let ctrl_dir = std::env::temp_dir().join(format!("lp-ctrl-nortt-{}", Uuid::new_v4()));
+    let mut ctrl_cfg = EngineConfig::new(ctrl_dir.clone());
+    ctrl_cfg.role = DeviceRole::ControllerOnly;
+    ctrl_cfg.enable_mdns = false;
+    ctrl_cfg.enable_udp_discovery = true;
+    ctrl_cfg.udp_discovery_port = 0;
+    ctrl_cfg.enable_lan_pair_server = false;
+
+    let ctrl_engine =
+        LinkPulseEngine::start_with_store(ctrl_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start controller-only engine");
+    assert_eq!(
+        ctrl_engine.local_host_state().probe_port,
+        0,
+        "ControllerOnly must not expose or bind any RTT responder port"
+    );
+
+    let host_dir = std::env::temp_dir().join(format!("lp-host-rtt48192-{}", Uuid::new_v4()));
+    let mut host_cfg = EngineConfig::new(host_dir.clone());
+    host_cfg.role = DeviceRole::HostAndController;
+    host_cfg.enable_mdns = false;
+    host_cfg.enable_udp_discovery = true;
+    host_cfg.enable_lan_pair_server = false;
+
+    let host_engine =
+        LinkPulseEngine::start_with_store(host_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start host engine");
+    let host_probe_port = host_engine.local_host_state().probe_port;
+    assert_ne!(host_probe_port, 0);
+    assert_ne!(
+        host_probe_port, 47990,
+        "legacy UDP 47990 must be completely removed"
+    );
+
+    // Probing host_probe_port directly gets an RTT echo over the multiplexed UDP discovery socket.
+    let target = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, host_probe_port));
+    let rtt = linkpulse_core::rtt::measure_udp_rtt(target, Duration::from_millis(500)).await;
+    assert!(
+        rtt.is_some(),
+        "HostAndController must answer RTT probes on its multiplexed UDP discovery socket"
+    );
+
+    ctrl_engine.shutdown().await;
+    host_engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&ctrl_dir);
+    let _ = std::fs::remove_dir_all(&host_dir);
+}
+
+#[tokio::test]
+async fn engine_secret_vault_jwt_and_unified_virtual_mesh_route_e2e() {
+    let server_url = spawn_control_server().await;
+    let dir = std::env::temp_dir().join(format!("lp-vault-route-e2e-{}", Uuid::new_v4()));
+    let vault = Arc::new(linkpulse_core::trust_store::InMemorySecretVault::new());
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.server_url_override = Some(server_url);
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = false;
+    cfg.secret_vault = Some(vault.clone());
+
+    let engine = LinkPulseEngine::start(cfg).await.expect("start engine with vault");
+    let auth = engine
+        .register(
+            "vault-e2e@linkpulse.dev".to_string(),
+            "supersecret".to_string(),
+            Some("Vault E2E".to_string()),
+        )
+        .await
+        .expect("register");
+
+    // 1. JWT must be stored in SecretVault and NEVER written plaintext to linkpulse_state.json.
+    let state_json = std::fs::read_to_string(dir.join("linkpulse_state.json"))
+        .expect("read linkpulse_state.json");
+    assert!(
+        !state_json.contains(&auth.access_token),
+        "JWT must never appear in linkpulse_state.json when SecretVault is configured"
+    );
+    assert!(
+        linkpulse_core::SecretVault::get_secret(
+            vault.as_ref(),
+            linkpulse_core::storage::ACCESS_TOKEN_VAULT_KEY
+        )
+        .expect("read vault")
+        .is_some()
+    );
+
+    // 2. UnifiedRouteSelector routes Tailscale/WireGuard/EasyTier virtual mesh hosts cleanly.
+    engine
+        .trust_store()
+        .upsert_host(TrustedHostRecord {
+            device_id: "remote-tailscale-host".to_string(),
+            name: "异地 Tailscale 工作站".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: "spki-efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+                .to_string(),
+            origin: TrustOrigin::LanInteractive,
+            last_known_addr: Some("100.88.10.20".to_string()),
+            stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
+            stream_https_port: Some(DEFAULT_LINKPULSE_HTTPS_PORT),
+            lan_ctrl_port: Some(DEFAULT_LINKPULSE_LAN_CTRL_PORT),
+            mac_address: None,
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        })
+        .expect("upsert virtual mesh host");
+
+    let prepared = engine
+        .prepare_route("remote-tailscale-host")
+        .await
+        .expect("prepare route for virtual mesh host");
+    assert_eq!(prepared.dial_host, "100.88.10.20");
+    assert_eq!(prepared.kind, RouteKind::P2pTunnel);
+    assert!(prepared.is_remote);
+    assert_eq!(prepared.mtu_packet_size, 1024);
+
+    // 3. Real ControlServerAccountDirectory is automatically wired inside LinkPulseEngine.
+    let acct_provider = engine
+        .account_provider()
+        .expect("ControlServerAccountDirectory should be wired automatically");
+    assert_eq!(
+        acct_provider.current_account_id().await.as_deref(),
+        Some(auth.user.user_id.as_str())
+    );
+
+    // 4. End-to-end SessionGrant issuance + one-time consume_session_grant + DefaultSessionAuthority intersection & revoke.
+    let host_dir = std::env::temp_dir().join(format!("lp-vault-host-e2e-{}", Uuid::new_v4()));
+    let mut host_cfg = EngineConfig::new(host_dir.clone());
+    host_cfg.server_url_override = Some(engine.server_url());
+    host_cfg.enable_mdns = false;
+    host_cfg.enable_udp_discovery = false;
+    host_cfg.enable_lan_pair_server = false;
+    let host_engine =
+        LinkPulseEngine::start_with_store(host_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start host engine");
+    host_engine
+        .login(
+            "vault-e2e@linkpulse.dev".to_string(),
+            "supersecret".to_string(),
+        )
+        .await
+        .expect("host login");
+    let host_id = host_engine.local_host_state().device_id;
+
+    wait_for_condition(
+        || {
+            engine
+                .devices()
+                .iter()
+                .any(|d| d.device_id == host_id && d.status == DeviceStatus::Online)
+        },
+        Duration::from_secs(6),
+    )
+    .await;
+
+    let ctrl_spki = "spki-abababababababababababababababababababababababababababababababab";
+    let grant_req = SessionRequest {
+        target_device_id: host_id.clone(),
+        quality: QualityPreset::Balanced,
+        view_only: false,
+        virtual_display: false,
+        client_width: 1920,
+        client_height: 1080,
+        client_fps: 60,
+        client_cert_pem: None,
+        client_unique_id: None,
+        client_name: Some("Vault Controller".to_string()),
+        controller_spki_sha256: Some(ctrl_spki.to_string()),
+        requested_permissions: Some(linkpulse_proto::SessionPermission {
+            view: true,
+            input: true,
+            tools: linkpulse_proto::ToolPermission {
+                clipboard_read: true,
+                clipboard_write: false,
+                file_upload: true,
+                file_download: false,
+                terminal: true,
+                port_mapping: false,
+            },
+        }),
+    };
+    let (grant, prepared_grant_route) = engine
+        .request_session_grant_prepared(&grant_req)
+        .await
+        .expect("request_session_grant_prepared");
+    assert_eq!(prepared_grant_route.kind, RouteKind::LanDirect);
+
+    // Host consumes the one-time grant against real Control Server; replay must be rejected.
+    let consume_req = linkpulse_proto::ConsumeSessionRequest {
+        token: grant.token.clone(),
+        controller_spki_sha256: Some(ctrl_spki.to_string()),
+    };
+    let consumed = host_engine
+        .consume_session_grant(grant.session_id, &consume_req)
+        .await
+        .expect("first consume_session_grant should succeed");
+    assert!(consumed.valid);
+    assert_eq!(consumed.target_device_id, host_id);
+    assert!(
+        host_engine
+            .consume_session_grant(grant.session_id, &consume_req)
+            .await
+            .is_err(),
+        "replaying a consumed SessionGrant must fail"
+    );
+
+    // Host DefaultSessionAuthority enforces requested ∩ trust_cap ∩ grant_scope and atomic revoke.
+    host_engine
+        .trust_store()
+        .upsert_controller_with_tools(
+            linkpulse_core::TrustedControllerRecord {
+                client_device_id: engine.local_host_state().device_id,
+                client_name: "Vault Controller".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: ctrl_spki.to_string(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(5),
+                last_seen_at: None,
+            },
+            linkpulse_proto::ToolPermission {
+                clipboard_read: true,
+                clipboard_write: true,
+                file_upload: false,
+                file_download: false,
+                terminal: false,
+                port_mapping: false,
+            },
+        )
+        .expect("seed host trust cap");
+
+    use linkpulse_core::foundation::{SessionAuthRequest, SessionAuthority};
+    let authority = host_engine.session_authority();
+    let decision = authority
+        .authorize(SessionAuthRequest {
+            session_id: grant.session_id,
+            controller_device_id: engine.local_host_state().device_id,
+            controller_spki_sha256: ctrl_spki.to_string(),
+            target_device_id: host_id.clone(),
+            requested_permissions: linkpulse_proto::SessionPermission {
+                view: true,
+                input: true,
+                tools: linkpulse_proto::ToolPermission::all_enabled(),
+            },
+            grant: Some(grant.clone()),
+            account_assertion: None,
+            now: Utc::now(),
+        })
+        .await
+        .expect("authorize intersected permissions");
+    assert!(decision.allowed);
+    assert!(decision.effective_permissions.view);
+    assert!(decision.effective_permissions.input);
+    assert!(decision.effective_permissions.tools.clipboard_read);
+    assert!(!decision.effective_permissions.tools.clipboard_write);
+    assert!(!decision.effective_permissions.tools.file_upload);
+    assert!(!decision.effective_permissions.tools.terminal);
+
+    authority
+        .revoke(ctrl_spki, "e2e revoke")
+        .await
+        .expect("atomic revoke");
+    assert!(
+        authority
+            .authorize(SessionAuthRequest {
+                session_id: grant.session_id,
+                controller_device_id: engine.local_host_state().device_id,
+                controller_spki_sha256: ctrl_spki.to_string(),
+                target_device_id: host_id,
+                requested_permissions: linkpulse_proto::SessionPermission::control_only(),
+                grant: Some(grant),
+                account_assertion: None,
+                now: Utc::now(),
+            })
+            .await
+            .is_err(),
+        "revoked SPKI must be rejected"
+    );
+
+    host_engine.shutdown().await;
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&host_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}

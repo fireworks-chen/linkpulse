@@ -3,12 +3,13 @@ use std::time::Duration;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use linkpulse_proto::{
-    AuthResponse, ConnectionState, DeviceInfo, DeviceRegisterPayload, LoginRequest,
+    AccountTrustAssertion, AuthResponse, ConnectionState, ConsumeSessionRequest,
+    ConsumeSessionResponse, DeviceInfo, DeviceRegisterPayload, LoginRequest,
     QrSessionConfirmResponse, QrSessionCreateResponse, QrSessionStatusResponse, RegisterRequest,
     SessionGrant, SessionRequest, SignalingMessage, UserProfile, WakeDeviceResponse,
 };
 use reqwest::StatusCode;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{
     connect_async,
@@ -18,11 +19,35 @@ use tokio_tungstenite::{
         Message,
     },
 };
+use uuid::Uuid;
 
 use crate::CoreError;
 
 /// HTTP header carrying the creator-bound secret credential for polling QR login status.
 pub const QR_POLL_TOKEN_HEADER: &str = "x-linkpulse-qr-token";
+
+/// Request payload for `POST /api/v1/auth/trust-assertion`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustAssertionIssueRequest {
+    pub client_device_id: String,
+    pub client_spki_sha256: String,
+    #[serde(default)]
+    pub target_device_id: Option<String>,
+}
+
+/// Request payload for `POST /api/v1/auth/trust-assertion/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustAssertionVerifyRequest {
+    pub assertion: AccountTrustAssertion,
+    pub expected_client_spki: String,
+}
+
+/// Response payload returned by `POST /api/v1/auth/trust-assertion/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustAssertionVerifyResponse {
+    pub valid: bool,
+    pub account_id: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct ControlClient {
@@ -195,6 +220,94 @@ impl ControlClient {
         let resp = self
             .http
             .post(format!("{}/api/v1/sessions", self.base_url))
+            .bearer_auth(token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+        decode_response(resp).await
+    }
+
+    pub async fn consume_session(
+        &self,
+        token: &str,
+        session_id: Uuid,
+        req: &ConsumeSessionRequest,
+    ) -> Result<ConsumeSessionResponse, CoreError> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/sessions/{session_id}/consume",
+                self.base_url
+            ))
+            .bearer_auth(token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+        decode_response(resp).await
+    }
+
+    pub async fn revoke_session(&self, token: &str, session_id: Uuid) -> Result<(), CoreError> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/sessions/{session_id}/revoke",
+                self.base_url
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            let fallback = match status {
+                StatusCode::UNAUTHORIZED => "身份验证失败，请重新登录".to_string(),
+                StatusCode::FORBIDDEN => "当前操作无权限".to_string(),
+                StatusCode::NOT_FOUND => "请求的会话不存在".to_string(),
+                _ => format!("服务器返回错误 ({status})"),
+            };
+            let message = resp
+                .json::<ApiErrorPayload>()
+                .await
+                .map(|p| p.error)
+                .unwrap_or(fallback);
+            Err(CoreError::Server {
+                status: status.as_u16(),
+                message,
+            })
+        }
+    }
+
+    pub async fn issue_trust_assertion(
+        &self,
+        token: &str,
+        req: &TrustAssertionIssueRequest,
+    ) -> Result<AccountTrustAssertion, CoreError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/auth/trust-assertion", self.base_url))
+            .bearer_auth(token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+        decode_response(resp).await
+    }
+
+    pub async fn verify_trust_assertion(
+        &self,
+        token: &str,
+        req: &TrustAssertionVerifyRequest,
+    ) -> Result<TrustAssertionVerifyResponse, CoreError> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/auth/trust-assertion/verify",
+                self.base_url
+            ))
             .bearer_auth(token)
             .json(req)
             .send()

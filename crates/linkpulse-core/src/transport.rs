@@ -109,61 +109,121 @@ pub trait TransportLayer: Send + Sync {
     /// (`is_remote = true`, matching upstream Moonlight `RI_VPN` / `STREAM_CFG_REMOTE`).
     async fn prepare_route(&self, request: &RouteRequest) -> Result<PreparedRoute, TransportError> {
         let resolved = self.select_route(&request.candidates).await?;
-        let dial_host = extract_host_from_addr(&resolved.candidate.addr);
-        let kind = effective_route_kind(&resolved.candidate);
-        let is_remote = !matches!(kind, RouteKind::LanDirect);
-        let mtu_packet_size = if is_remote {
-            REMOTE_MTU_PACKET_SIZE
-        } else {
-            LAN_MTU_PACKET_SIZE
-        };
-
-        Ok(PreparedRoute {
-            dial_host,
-            stream_http_port: request.stream_http_port,
-            stream_https_port: request.stream_https_port,
-            lan_ctrl_port: request.lan_ctrl_port,
-            kind,
-            is_remote,
-            mtu_packet_size,
-            candidate: resolved.candidate,
-            transport_name: resolved.transport_name,
-            lease: Box::new(NoopRouteLease),
-        })
+        Ok(build_prepared_route(
+            resolved,
+            request,
+            Box::new(NoopRouteLease),
+        ))
     }
 }
 
 pub struct LanDirectTransport;
 
-fn candidate_ipv4(c: &ConnectionCandidate) -> Option<std::net::Ipv4Addr> {
+pub(crate) fn build_prepared_route(
+    resolved: ResolvedRoute,
+    request: &RouteRequest,
+    lease: Box<dyn RouteLease>,
+) -> PreparedRoute {
+    let dial_host = extract_host_from_addr(&resolved.candidate.addr);
+    let kind = effective_route_kind(&resolved.candidate);
+    let is_remote = !matches!(kind, RouteKind::LanDirect);
+    let mtu_packet_size = if is_remote {
+        REMOTE_MTU_PACKET_SIZE
+    } else {
+        LAN_MTU_PACKET_SIZE
+    };
+
+    PreparedRoute {
+        dial_host,
+        stream_http_port: request.stream_http_port,
+        stream_https_port: request.stream_https_port,
+        lan_ctrl_port: request.lan_ctrl_port,
+        kind,
+        is_remote,
+        mtu_packet_size,
+        candidate: resolved.candidate,
+        transport_name: resolved.transport_name,
+        lease,
+    }
+}
+
+fn candidate_ip(c: &ConnectionCandidate) -> Option<IpAddr> {
     if let Ok(sock) = c.addr.parse::<SocketAddr>() {
-        if let IpAddr::V4(v4) = sock.ip() {
-            return Some(v4);
-        }
+        return Some(sock.ip());
     }
-    if let Ok(IpAddr::V4(v4)) = extract_host_from_addr(&c.addr).parse::<IpAddr>() {
-        return Some(v4);
+    extract_host_from_addr(&c.addr).parse::<IpAddr>().ok()
+}
+
+fn candidate_ipv4(c: &ConnectionCandidate) -> Option<std::net::Ipv4Addr> {
+    match candidate_ip(c)? {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
     }
-    None
+}
+
+fn is_tailscale_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
 }
 
 fn is_proxy_tun_candidate(c: &ConnectionCandidate) -> bool {
     candidate_ipv4(c).is_some_and(is_proxy_tun_ipv4)
 }
 
-fn effective_route_kind(c: &ConnectionCandidate) -> RouteKind {
+pub(crate) fn effective_route_kind(c: &ConnectionCandidate) -> RouteKind {
     match c.candidate_type {
         CandidateType::Relay => RouteKind::Relay,
         CandidateType::P2pVirtual => RouteKind::P2pTunnel,
-        CandidateType::LanIpv4 | CandidateType::LanIpv6 => {
-            if candidate_ipv4(c).is_some_and(|v4| classify_ipv4_addr(v4) == EndpointKind::P2pVirtual)
-            {
+        CandidateType::LanIpv4 | CandidateType::LanIpv6 => match candidate_ip(c) {
+            Some(IpAddr::V4(v4)) if classify_ipv4_addr(v4) == EndpointKind::P2pVirtual => {
                 RouteKind::P2pTunnel
-            } else {
-                RouteKind::LanDirect
             }
-        }
+            Some(IpAddr::V6(v6)) if is_tailscale_ipv6(v6) => RouteKind::P2pTunnel,
+            _ => RouteKind::LanDirect,
+        },
     }
+}
+
+pub(crate) fn select_direct_or_virtual_route(
+    candidates: &[ConnectionCandidate],
+) -> Result<ResolvedRoute, TransportError> {
+    // Tier 1: Direct physical LAN (LanIpv4 / LanIpv6), excluding local proxy TUN fake-IPs
+    // (`198.18.0.0/15`) and separating Tailscale/WireGuard/ZeroTier/EasyTier into Tier 2.
+    if let Some(lan) = candidates
+        .iter()
+        .filter(|c| !is_proxy_tun_candidate(c))
+        .filter(|c| effective_route_kind(c) == RouteKind::LanDirect)
+        .max_by_key(|c| {
+            let v4_tiebreak = u8::from(candidate_ipv4(c).is_some());
+            (c.priority, v4_tiebreak)
+        })
+    {
+        return Ok(ResolvedRoute {
+            candidate: lan.clone(),
+            transport_name: "lan-direct-v1",
+        });
+    }
+
+    // Tier 2: Existing virtual mesh VPN (`P2pVirtual`: Tailscale / WireGuard / ZeroTier / EasyTier),
+    // prioritized below `LanDirect` and above `Relay` with remote MTU (`1024`).
+    if let Some(p2p) = candidates
+        .iter()
+        .filter(|c| !is_proxy_tun_candidate(c))
+        .filter(|c| effective_route_kind(c) == RouteKind::P2pTunnel)
+        .max_by_key(|c| {
+            let v4_tiebreak = u8::from(candidate_ipv4(c).is_some());
+            (c.priority, v4_tiebreak)
+        })
+    {
+        let mut normalized = p2p.clone();
+        normalized.candidate_type = CandidateType::P2pVirtual;
+        return Ok(ResolvedRoute {
+            candidate: normalized,
+            transport_name: "p2p-virtual-v1",
+        });
+    }
+
+    Err(TransportError::NoReachableCandidate)
 }
 
 fn extract_host_from_addr(addr: &str) -> String {
@@ -190,37 +250,7 @@ impl TransportLayer for LanDirectTransport {
         &self,
         candidates: &[ConnectionCandidate],
     ) -> Result<ResolvedRoute, TransportError> {
-        // Tier 1: Direct physical LAN (LanIpv4 / LanIpv6), excluding local proxy TUN fake-IPs
-        // (`198.18.0.0/15`) and separating Tailscale/CGNAT (`100.64.0.0/10`) into Tier 2.
-        if let Some(lan) = candidates
-            .iter()
-            .filter(|c| !is_proxy_tun_candidate(c))
-            .filter(|c| effective_route_kind(c) == RouteKind::LanDirect)
-            .max_by_key(|c| c.priority)
-        {
-            return Ok(ResolvedRoute {
-                candidate: lan.clone(),
-                transport_name: "lan-direct-v1",
-            });
-        }
-
-        // Tier 2: Cross-network Mesh VPN (`P2pVirtual`: Tailscale / ZeroTier / WireGuard / WinTun),
-        // prioritized below `LanDirect` and above `Relay`.
-        if let Some(p2p) = candidates
-            .iter()
-            .filter(|c| !is_proxy_tun_candidate(c))
-            .filter(|c| effective_route_kind(c) == RouteKind::P2pTunnel)
-            .max_by_key(|c| c.priority)
-        {
-            let mut normalized = p2p.clone();
-            normalized.candidate_type = CandidateType::P2pVirtual;
-            return Ok(ResolvedRoute {
-                candidate: normalized,
-                transport_name: "p2p-virtual-v1",
-            });
-        }
-
-        Err(TransportError::NoReachableCandidate)
+        select_direct_or_virtual_route(candidates)
     }
 }
 
