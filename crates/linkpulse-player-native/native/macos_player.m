@@ -68,9 +68,6 @@
 // Relative pointer capture coalescing window (4ms = max 250Hz with subpixel accumulation).
 #define LP_REL_MOUSE_COALESCE_INTERVAL_NS (4ULL * 1000000ULL)
 
-// DisplayLink fallback threshold when CAMetalDisplayLink does not tick (headless / occluded / virtual display).
-#define LP_DISPLAY_LINK_FALLBACK_NS (100ULL * 1000000ULL)
-
 // VideoToolbox consecutive decode failure count that forces a fresh session rebuild on next IDR.
 #define LP_VT_REBUILD_FAILURE_THRESHOLD 10
 
@@ -1272,9 +1269,6 @@ static void lp_teardown_vt_session(
     BOOL _hasDisplayLink;
     BOOL _renderQueueScheduled;
     BOOL _displayLinkRenderInFlight;
-    BOOL _fallbackWatchdogArmed;
-    uint64_t _displayLinkAttachedNs;
-    uint64_t _lastDisplayLinkTickNs;
     CGFloat _drawableWidth;
     CGFloat _drawableHeight;
     uint32_t _videoWidth;
@@ -2961,16 +2955,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 metalLayer.displaySyncEnabled = YES;
                 [displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 
-                uint64_t attachedNs = lp_monotonic_ns();
                 os_unfair_lock_lock(&_renderLock);
                 _displayLinkProxy = proxy;
                 _metalDisplayLink = displayLink;
                 _hasDisplayLink = YES;
-                _displayLinkAttachedNs = attachedNs;
-                _lastDisplayLinkTickNs = 0;
-                if (_hasPendingFrame || _needsRedraw) {
-                    [self scheduleRenderLocked];
-                }
                 os_unfair_lock_unlock(&_renderLock);
             }
         }
@@ -3439,73 +3427,29 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (_metalLayer == nil || _drawableWidth < 1.0 || _drawableHeight < 1.0) {
         return;
     }
-    if (_renderQueueScheduled || _displayLinkRenderInFlight) {
+    // When CAMetalDisplayLink is attached (macOS 14+), QuartzCore strictly forbids calling
+    // -[CAMetalLayer nextDrawable] (throws CAMetalLayerInvalidOperation). The active display link
+    // already owns all drawables and will pick up _hasPendingFrame/_needsRedraw on the next VSync.
+    if (_hasDisplayLink) {
         return;
     }
-
-    if (!_hasDisplayLink) {
-        _renderQueueScheduled = YES;
-        dispatch_async(_renderQueue, ^{
-            [self performSerialRenderWithProvidedDrawable:nil fromDisplayLink:NO];
-        });
+    if (_renderQueueScheduled) {
         return;
     }
-
-    uint64_t nowNs = lp_monotonic_ns();
-    uint64_t refNs = _lastDisplayLinkTickNs != 0 ? _lastDisplayLinkTickNs : _displayLinkAttachedNs;
-    if (nowNs > refNs && (nowNs - refNs) >= LP_DISPLAY_LINK_FALLBACK_NS) {
-        _renderQueueScheduled = YES;
-        dispatch_async(_renderQueue, ^{
-            [self performSerialRenderWithProvidedDrawable:nil fromDisplayLink:NO];
-        });
-    } else if (!_fallbackWatchdogArmed) {
-        _fallbackWatchdogArmed = YES;
-        dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)LP_DISPLAY_LINK_FALLBACK_NS),
-            _renderQueue,
-            ^{
-                [self checkDisplayLinkFallbackOnSerialQueue];
-            }
-        );
-    }
-}
-
-- (void)checkDisplayLinkFallbackOnSerialQueue {
-    BOOL shouldFallback = NO;
-    os_unfair_lock_lock(&_renderLock);
-    _fallbackWatchdogArmed = NO;
-    if (!atomic_load_explicit(&_closed, memory_order_acquire) &&
-        (_hasPendingFrame || _needsRedraw) &&
-        !_renderQueueScheduled &&
-        !_displayLinkRenderInFlight &&
-        _metalLayer != nil &&
-        _drawableWidth >= 1.0 &&
-        _drawableHeight >= 1.0) {
-        uint64_t nowNs = lp_monotonic_ns();
-        uint64_t refNs = _lastDisplayLinkTickNs != 0 ? _lastDisplayLinkTickNs : _displayLinkAttachedNs;
-        if (!_hasDisplayLink || (nowNs > refNs && (nowNs - refNs) >= LP_DISPLAY_LINK_FALLBACK_NS)) {
-            _renderQueueScheduled = YES;
-            shouldFallback = YES;
-        }
-    }
-    os_unfair_lock_unlock(&_renderLock);
-
-    if (shouldFallback) {
+    _renderQueueScheduled = YES;
+    dispatch_async(_renderQueue, ^{
         [self performSerialRenderWithProvidedDrawable:nil fromDisplayLink:NO];
-    }
+    });
 }
 
 - (void)handleMetalDisplayLinkUpdate:(CAMetalDisplayLinkUpdate *)update API_AVAILABLE(macos(14.0)) {
     if (atomic_load_explicit(&_closed, memory_order_acquire)) {
         return;
     }
-    uint64_t nowNs = lp_monotonic_ns();
     os_unfair_lock_lock(&_renderLock);
-    _lastDisplayLinkTickNs = nowNs;
     BOOL shouldDraw = (_hasPendingFrame || _needsRedraw) &&
                       (_pendingPixelBuffer != NULL || _latestPixelBuffer != NULL) &&
                       !_displayLinkRenderInFlight &&
-                      !_renderQueueScheduled &&
                       _drawableWidth >= 1.0 &&
                       _drawableHeight >= 1.0;
     if (shouldDraw) {
@@ -3525,9 +3469,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
-    dispatch_async(_renderQueue, ^{
-        [self performSerialRenderWithProvidedDrawable:drawable fromDisplayLink:YES];
-    });
+    // Encode and commit synchronously inside the CAMetalDisplayLink callback (runs serialized on
+    // the main RunLoop; GPU submission takes <0.2ms and satisfies QuartzCore's presentation deadline
+    // so full 60/120Hz cadence is preserved without dropping ticks).
+    [self performSerialRenderWithProvidedDrawable:drawable fromDisplayLink:YES];
 }
 
 - (void)enqueueDecodedPixelBuffer:(CVPixelBufferRef)pixelBuffer {
@@ -3719,7 +3664,14 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     MTLPixelFormat uvFormat = is10Bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
 
     @autoreleasepool {
-        id<CAMetalDrawable> drawable = providedDrawable != nil ? providedDrawable : [layer nextDrawable];
+        id<CAMetalDrawable> drawable = providedDrawable;
+        if (drawable == nil) {
+            if (_hasDisplayLink) {
+                // Never call -[CAMetalLayer nextDrawable] while CAMetalDisplayLink is attached.
+                return;
+            }
+            drawable = [layer nextDrawable];
+        }
         if (drawable == nil || atomic_load_explicit(&_closed, memory_order_acquire)) {
             static atomic_uint_fast32_t s_noDrawableLogs = 0;
             uint32_t c = atomic_fetch_add_explicit(&s_noDrawableLogs, 1, memory_order_relaxed);
