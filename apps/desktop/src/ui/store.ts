@@ -18,6 +18,8 @@ import {
   DEFAULT_TOOL_CAPABILITIES,
   type AssistRedeemRequest,
   type AssistRedeemResponse,
+  type AuthResponse,
+  type AuthSessionState,
   type ClientLockStatus,
   type ConnectionState,
   type DeviceInfo,
@@ -29,6 +31,7 @@ import {
   type LocalHostState,
   type NativeSessionDescriptor,
   type NoticeTone,
+  type PartnerFavorite,
   type QualityPreset,
   type QrSessionConfirmResponse,
   type SessionEndedEvent,
@@ -433,6 +436,25 @@ function formatErrorMessage(err: unknown): string {
   return "操作失败，请稍后重试";
 }
 
+/**
+ * Derives a stable account-scope key from `AuthSessionState` (C15).
+ * Returns `null` when unauthenticated (`local_offline` scope), or
+ * `<normalized_server_url>::<user_id_or_account>` when authenticated.
+ */
+export function deriveAccountIdentityKey(
+  auth: AuthSessionState | null | undefined
+): string | null {
+  if (!auth?.authenticated || !auth.user) {
+    return null;
+  }
+  const userId = cleanOptionalId(auth.user.user_id) ?? cleanOptionalId(auth.user.account);
+  if (!userId) {
+    return null;
+  }
+  const serverUrl = auth.server_url?.trim().replace(/\/+$/, "") ?? "";
+  return serverUrl ? `${serverUrl}::${userId}` : userId;
+}
+
 export interface RedeemedAssistState {
   assist_id: string;
   target_device_id: string;
@@ -474,6 +496,16 @@ export interface DesktopStore {
   start: () => Promise<() => void>;
   hydrate: () => Promise<void>;
   dispose: () => void;
+  getAccountGeneration: () => number;
+  setAuthState: (auth: AuthSessionState) => boolean;
+  syncAuthState: () => Promise<AuthSessionState>;
+  loginAccount: (account: string, password: string) => Promise<AuthResponse>;
+  registerAccount: (
+    account: string,
+    password: string,
+    displayName?: string
+  ) => Promise<AuthResponse>;
+  logoutAccount: () => Promise<void>;
   startConnection: (
     request: SessionRequest,
     options?: StartConnectionOptions
@@ -495,6 +527,8 @@ export interface DesktopStore {
   respondToIncomingLanPair: (requestId: string, decision: LanPairDecision) => Promise<void>;
   setAllowRemote: (allow: boolean) => Promise<LocalHostState>;
   refreshDevices: () => Promise<DeviceInfo[]>;
+  refreshPartnerFavorites: () => Promise<PartnerFavorite[]>;
+  refreshDeviceRemarks: () => Promise<Record<string, string>>;
   sendHostSas: () => Promise<void>;
   confirmQrLogin: (qrId: string) => Promise<QrSessionConfirmResponse>;
   dismissNotice: (id: number) => void;
@@ -599,6 +633,16 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   // Connection cancellation / re-entrancy protection
   let connectEpoch = 0;
   let activeConnectEpoch: number | null = null;
+
+  // Account identity isolation & stale-response rejection state (C15)
+  let accountGeneration = 0;
+  let activeAccountId: string | null = deriveAccountIdentityKey(snapshot.auth);
+  let hydrateEpoch = 0;
+  let authSyncEpoch = 0;
+  let authActionEpoch = 0;
+  let devicesFetchEpoch = 0;
+  let favoritesFetchEpoch = 0;
+  let remarksFetchEpoch = 0;
 
   // Session event sequencing & deduplication state
   let activeBackendAttemptId: string | null = null;
@@ -1059,7 +1103,110 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     };
   };
 
+  const clearHydrateLoadingIfCurrent = (myHydrateEpoch: number): void => {
+    if (!disposed && myHydrateEpoch === hydrateEpoch && snapshot.loading) {
+      setState((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+    }
+  };
+
+  /**
+   * Reconciles incoming `AuthSessionState` with `activeAccountId` (C15).
+   * Whenever the authenticated identity changes (login, logout, account switch, or
+   * server change), advances `accountGeneration` and IMMEDIATELY AND SYNCHRONOUSLY
+   * clears all account-bound state BEFORE any async refresh is dispatched.
+   */
+  const reconcileAuthState = (
+    nextAuth: AuthSessionState
+  ): { changed: boolean; generation: number } => {
+    const nextAccountId = deriveAccountIdentityKey(nextAuth);
+    if (nextAccountId === activeAccountId) {
+      setState((prev) =>
+        prev.auth.authenticated === nextAuth.authenticated &&
+        prev.auth.server_url === nextAuth.server_url &&
+        prev.auth.connection_state === nextAuth.connection_state &&
+        prev.auth.user?.user_id === nextAuth.user?.user_id &&
+        prev.auth.user?.account === nextAuth.user?.account &&
+        prev.auth.user?.display_name === nextAuth.user?.display_name
+          ? prev
+          : { ...prev, auth: nextAuth }
+      );
+      return { changed: false, generation: accountGeneration };
+    }
+
+    const wasAuthenticated = activeAccountId !== null;
+    const isLoggingOut = wasAuthenticated && nextAccountId === null;
+
+    accountGeneration += 1;
+    activeAccountId = nextAccountId;
+    devicesFetchEpoch += 1;
+    favoritesFetchEpoch += 1;
+    remarksFetchEpoch += 1;
+    clearLastRedeemedAssist();
+
+    const clearedGrantSessionId =
+      snapshot.activeGrant?.session_id ?? snapshot.redeemedAssist?.grant.session_id ?? null;
+    const shouldClearSession =
+      isLoggingOut ||
+      (clearedGrantSessionId !== null &&
+        (snapshot.activeSession?.session_id === clearedGrantSessionId ||
+          snapshot.connection?.sessionId === clearedGrantSessionId));
+
+    if (shouldClearSession) {
+      connectEpoch += 1;
+      activeConnectEpoch = null;
+      retireCurrentTracking(snapshot.connection?.targetDeviceId ?? null);
+    }
+
+    setState((prev) => ({
+      ...prev,
+      auth: nextAuth,
+      devices: [],
+      favorites: [],
+      deviceRemarks: {},
+      activeGrant: null,
+      redeemedAssist: null,
+      assistIdentity: null,
+      assistTicket: null,
+      portForwardRules: {},
+      transfers: [],
+      trustedHosts: prev.trustedHosts.filter(
+        (host) => host.origin !== "same_account" && !host.account_id
+      ),
+      activeSession: shouldClearSession ? null : prev.activeSession,
+      connection: shouldClearSession ? null : prev.connection,
+    }));
+
+    return { changed: true, generation: accountGeneration };
+  };
+
+  const setAuthState = (nextAuth: AuthSessionState): boolean => {
+    authActionEpoch += 1;
+    authSyncEpoch += 1;
+    return reconcileAuthState(nextAuth).changed;
+  };
+
+  const syncAuthState = async (): Promise<AuthSessionState> => {
+    authSyncEpoch += 1;
+    const myAuthSyncEpoch = authSyncEpoch;
+    try {
+      const nextAuth = await bridge.fetchAuthState();
+      if (disposed || myAuthSyncEpoch !== authSyncEpoch) {
+        return snapshot.auth;
+      }
+      reconcileAuthState(nextAuth);
+      return nextAuth;
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
+  };
+
   const hydrate = async (): Promise<void> => {
+    hydrateEpoch += 1;
+    const myHydrateEpoch = hydrateEpoch;
+    authSyncEpoch += 1;
+    const myAuthSyncEpoch = authSyncEpoch;
+
     setState((prev) => ({
       ...prev,
       runtime: bridge.isTauriRuntime() ? "tauri" : "browser_preview",
@@ -1067,9 +1214,35 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
       lastError: null,
     }));
 
+    let capturedAccountGen = accountGeneration;
+    let accountChanged = false;
+
     try {
+      // Phase 1: Resolve auth identity FIRST and synchronously purge account-bound
+      // state upon any identity change BEFORE issuing account-scoped fetches (C15).
+      const auth = await bridge.fetchAuthState();
+
+      if (
+        disposed ||
+        myHydrateEpoch !== hydrateEpoch ||
+        myAuthSyncEpoch !== authSyncEpoch
+      ) {
+        clearHydrateLoadingIfCurrent(myHydrateEpoch);
+        return;
+      }
+
+      const reconciled = reconcileAuthState(auth);
+      capturedAccountGen = reconciled.generation;
+      accountChanged = reconciled.changed;
+
+      devicesFetchEpoch += 1;
+      const myDevicesEpoch = devicesFetchEpoch;
+      favoritesFetchEpoch += 1;
+      const myFavEpoch = favoritesFetchEpoch;
+      remarksFetchEpoch += 1;
+      const myRemarksEpoch = remarksFetchEpoch;
+
       const [
-        auth,
         authPolicy,
         qualityPreset,
         devices,
@@ -1079,7 +1252,6 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         trustedClients,
         activeSession,
       ] = await Promise.all([
-        bridge.fetchAuthState(),
         bridge.fetchAuthPolicy(),
         bridge.fetchQualityPreset(),
         bridge.fetchDevices(),
@@ -1089,6 +1261,16 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         bridge.listTrustedClients().catch(() => []),
         bridge.getActiveSession().catch(() => null),
       ]);
+
+      // Reject stale response if account identity changed or a newer hydrate superseded us.
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myHydrateEpoch !== hydrateEpoch
+      ) {
+        clearHydrateLoadingIfCurrent(myHydrateEpoch);
+        return;
+      }
 
       // Optional Wave 2 v3 queries degrade cleanly when not yet registered in native binary.
       const [assistRes, favRes, remarkRes, prefsRes, lockRes] = await Promise.all([
@@ -1114,6 +1296,16 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
           null
         ),
       ]);
+
+      // Reject stale response if account identity changed while v3 fetches were in flight (C15).
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myHydrateEpoch !== hydrateEpoch
+      ) {
+        clearHydrateLoadingIfCurrent(myHydrateEpoch);
+        return;
+      }
 
       const unavailable = new Set<string>();
       for (const res of [assistRes, favRes, remarkRes, prefsRes, lockRes]) {
@@ -1147,15 +1339,33 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         auth,
         authPolicy,
         qualityPreset,
-        devices,
+        devices: myDevicesEpoch === devicesFetchEpoch ? devices : prev.devices,
         localHost,
         hostRuntimeStatus,
         trustedHosts,
         trustedClients,
         activeSession,
-        assistIdentity: assistRes.ok ? assistRes.value : prev.assistIdentity,
-        favorites: favRes.ok ? favRes.value : prev.favorites,
-        deviceRemarks: remarkRes.ok ? remarkRes.value : prev.deviceRemarks,
+        assistIdentity: assistRes.ok
+          ? assistRes.value
+          : accountChanged
+            ? null
+            : prev.assistIdentity,
+        favorites:
+          myFavEpoch === favoritesFetchEpoch
+            ? favRes.ok
+              ? favRes.value
+              : accountChanged
+                ? []
+                : prev.favorites
+            : prev.favorites,
+        deviceRemarks:
+          myRemarksEpoch === remarksFetchEpoch
+            ? remarkRes.ok
+              ? remarkRes.value
+              : accountChanged
+                ? {}
+                : prev.deviceRemarks
+            : prev.deviceRemarks,
         desktopPrefs: prefsRes.ok ? prefsRes.value : prev.desktopPrefs,
         clientLock: nextClientLock,
         unavailableCommands: Array.from(unavailable),
@@ -1201,6 +1411,14 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         }));
         throw err;
       }
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myHydrateEpoch !== hydrateEpoch
+      ) {
+        clearHydrateLoadingIfCurrent(myHydrateEpoch);
+        return;
+      }
       setState((prev) => ({
         ...prev,
         loading: false,
@@ -1215,6 +1433,12 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     disposed = true;
     subscribeEpoch += 1;
     connectEpoch += 1;
+    hydrateEpoch += 1;
+    authSyncEpoch += 1;
+    authActionEpoch += 1;
+    devicesFetchEpoch += 1;
+    favoritesFetchEpoch += 1;
+    remarksFetchEpoch += 1;
     activeConnectEpoch = null;
     releaseEngineListeners();
   };
@@ -1286,8 +1510,13 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   const redeemAssistCode = async (
     request: AssistRedeemRequest
   ): Promise<AssistRedeemResponse> => {
+    const capturedAccountGen = accountGeneration;
     try {
       const response = await bridge.assistRedeem(request);
+      if (disposed || capturedAccountGen !== accountGeneration) {
+        clearLastRedeemedAssist(response.grant.session_id);
+        throw new Error("当前账号状态已变更，已丢弃过期的远程协助授权");
+      }
       setRedeemedAssist(response);
       return response;
     } catch (err) {
@@ -1302,6 +1531,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   ): Promise<NativeSessionDescriptor | null> => {
     connectEpoch += 1;
     const myEpoch = connectEpoch;
+    const capturedAccountGen = accountGeneration;
     const hadPreviousAttempt =
       activeConnectEpoch !== null ||
       snapshot.activeSession !== null ||
@@ -1403,7 +1633,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
       } catch {
         // Proceed with the newer attempt even if stopping the stale session failed.
       }
-      if (myEpoch !== connectEpoch) {
+      if (myEpoch !== connectEpoch || capturedAccountGen !== accountGeneration) {
         return null;
       }
     }
@@ -1421,7 +1651,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         ? await bridge.startRemoteSession(request, startOptions)
         : await bridge.startRemoteSession(request);
 
-      if (myEpoch !== connectEpoch) {
+      if (myEpoch !== connectEpoch || capturedAccountGen !== accountGeneration) {
         addBounded(retiredSessionIds, descriptor.session_id);
         // Only tear down if no newer connection has superseded us.
         if (activeConnectEpoch === null) {
@@ -1452,8 +1682,9 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
 
       return descriptor;
     } catch (err) {
-      if (myEpoch !== connectEpoch) {
-        // Stale rejection from a cancelled or superseded connection attempt.
+      if (myEpoch !== connectEpoch || capturedAccountGen !== accountGeneration) {
+        // Stale rejection from a cancelled, superseded, or cross-account connection attempt.
+        reportClientLockRejection(err);
         return null;
       }
 
@@ -1569,10 +1800,179 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   };
 
   const refreshDevices = async (): Promise<DeviceInfo[]> => {
+    const capturedAccountGen = accountGeneration;
+    devicesFetchEpoch += 1;
+    const myFetchEpoch = devicesFetchEpoch;
     try {
       const devices = await bridge.refreshDevices();
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myFetchEpoch !== devicesFetchEpoch
+      ) {
+        return snapshot.devices;
+      }
       setState((prev) => ({ ...prev, devices }));
       return devices;
+    } catch (err) {
+      reportClientLockRejection(err);
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myFetchEpoch !== devicesFetchEpoch
+      ) {
+        return snapshot.devices;
+      }
+      throw err;
+    }
+  };
+
+  const refreshPartnerFavorites = async (): Promise<PartnerFavorite[]> => {
+    const capturedAccountGen = accountGeneration;
+    favoritesFetchEpoch += 1;
+    const myFetchEpoch = favoritesFetchEpoch;
+    try {
+      const favorites = await bridge.favoriteList();
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myFetchEpoch !== favoritesFetchEpoch
+      ) {
+        return snapshot.favorites;
+      }
+      setState((prev) => ({ ...prev, favorites }));
+      return favorites;
+    } catch (err) {
+      reportClientLockRejection(err);
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myFetchEpoch !== favoritesFetchEpoch
+      ) {
+        return snapshot.favorites;
+      }
+      throw err;
+    }
+  };
+
+  const refreshDeviceRemarks = async (): Promise<Record<string, string>> => {
+    const capturedAccountGen = accountGeneration;
+    remarksFetchEpoch += 1;
+    const myFetchEpoch = remarksFetchEpoch;
+    try {
+      const deviceRemarks = await bridge.deviceRemarkList();
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myFetchEpoch !== remarksFetchEpoch
+      ) {
+        return snapshot.deviceRemarks;
+      }
+      setState((prev) => ({ ...prev, deviceRemarks }));
+      return deviceRemarks;
+    } catch (err) {
+      reportClientLockRejection(err);
+      if (
+        disposed ||
+        capturedAccountGen !== accountGeneration ||
+        myFetchEpoch !== remarksFetchEpoch
+      ) {
+        return snapshot.deviceRemarks;
+      }
+      throw err;
+    }
+  };
+
+  const refreshAccountScopedSlices = async (expectedGen: number): Promise<void> => {
+    if (disposed || expectedGen !== accountGeneration) {
+      return;
+    }
+    await Promise.allSettled([
+      refreshDevices(),
+      refreshPartnerFavorites(),
+      refreshDeviceRemarks(),
+    ]);
+  };
+
+  const loginAccount = async (account: string, password: string): Promise<AuthResponse> => {
+    authActionEpoch += 1;
+    const myAuthActionEpoch = authActionEpoch;
+    try {
+      const authRes = await bridge.loginAccount(account, password);
+      if (disposed || myAuthActionEpoch !== authActionEpoch) {
+        return authRes;
+      }
+      authSyncEpoch += 1;
+      const { generation } = reconcileAuthState({
+        authenticated: true,
+        server_url: snapshot.auth.server_url,
+        user: authRes.user,
+        connection_state: "connected",
+      });
+      await refreshAccountScopedSlices(generation);
+      return authRes;
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
+  };
+
+  const registerAccount = async (
+    account: string,
+    password: string,
+    displayName?: string
+  ): Promise<AuthResponse> => {
+    authActionEpoch += 1;
+    const myAuthActionEpoch = authActionEpoch;
+    try {
+      const authRes = await bridge.registerAccount(account, password, displayName);
+      if (disposed || myAuthActionEpoch !== authActionEpoch) {
+        return authRes;
+      }
+      authSyncEpoch += 1;
+      const { generation } = reconcileAuthState({
+        authenticated: true,
+        server_url: snapshot.auth.server_url,
+        user: authRes.user,
+        connection_state: "connected",
+      });
+      await refreshAccountScopedSlices(generation);
+      return authRes;
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
+  };
+
+  const logoutAccount = async (): Promise<void> => {
+    authActionEpoch += 1;
+    const myAuthActionEpoch = authActionEpoch;
+    try {
+      await bridge.logoutAccount();
+      if (disposed || myAuthActionEpoch !== authActionEpoch) {
+        return;
+      }
+      authSyncEpoch += 1;
+      const { changed, generation } = reconcileAuthState({
+        authenticated: false,
+        server_url: snapshot.auth.server_url,
+        user: null,
+        connection_state: "disconnected",
+      });
+      if (!changed) {
+        connectEpoch += 1;
+        activeConnectEpoch = null;
+        retireCurrentTracking(snapshot.connection?.targetDeviceId ?? null);
+        clearLastRedeemedAssist();
+        setState((prev) => ({
+          ...prev,
+          activeSession: null,
+          activeGrant: null,
+          redeemedAssist: null,
+          connection: null,
+        }));
+      }
+      await refreshAccountScopedSlices(generation);
     } catch (err) {
       reportClientLockRejection(err);
       throw err;
@@ -1627,6 +2027,12 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     start,
     hydrate,
     dispose,
+    getAccountGeneration: () => accountGeneration,
+    setAuthState,
+    syncAuthState,
+    loginAccount,
+    registerAccount,
+    logoutAccount,
     startConnection,
     cancelConnection,
     stopSession,
@@ -1642,6 +2048,8 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     respondToIncomingLanPair,
     setAllowRemote,
     refreshDevices,
+    refreshPartnerFavorites,
+    refreshDeviceRemarks,
     sendHostSas,
     confirmQrLogin,
     dismissNotice,
