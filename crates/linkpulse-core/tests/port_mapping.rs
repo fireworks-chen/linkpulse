@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use linkpulse_core::business::port_mapping::{
-    LocalForwardListener, PortForwardClient, PortForwardPolicy, PortMappingModule,
-    DEFAULT_LOCAL_BIND,
+    AllowedForwardTarget, LocalForwardListener, PortForwardClient, PortForwardPolicy,
+    PortMappingModule, DEFAULT_LOCAL_BIND,
 };
 use linkpulse_core::foundation::bus::{BusClient, BusServer, BusServerConfig};
 use linkpulse_core::foundation::tls::{generate_self_signed_identity, BusTlsServerConfig};
@@ -25,16 +25,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-fn build_context(
+fn build_context_with_identity(
+    peer_device_id: &str,
+    peer_spki_sha256: String,
+    session_id: Uuid,
     permissions: SessionPermission,
 ) -> (Arc<BusinessContext>, watch::Sender<bool>) {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (event_tx, _event_rx) = mpsc::channel(32);
     let ctx = Arc::new(BusinessContext {
-        session_id: Uuid::new_v4(),
+        session_id,
         attempt_id: Some(Uuid::new_v4()),
-        peer_device_id: "ctrl-test".to_string(),
-        peer_spki_sha256: "a".repeat(64),
+        peer_device_id: peer_device_id.to_string(),
+        peer_spki_sha256,
         effective_permissions: permissions,
         host_capabilities: HostCapabilities::default(),
         cancel_rx,
@@ -42,6 +45,12 @@ fn build_context(
         transfer_sink: Arc::new(NoopTransferSink),
     });
     (ctx, cancel_tx)
+}
+
+fn build_context(
+    permissions: SessionPermission,
+) -> (Arc<BusinessContext>, watch::Sender<bool>) {
+    build_context_with_identity("ctrl-test", "a".repeat(64), Uuid::new_v4(), permissions)
 }
 
 fn port_mapping_permission() -> SessionPermission {
@@ -420,6 +429,29 @@ async fn non_allowlisted_target_is_rejected_with_stream_opened_false() {
         BusFrame::Forward(ForwardMessage::StreamOpened { conn_id, ok: false, .. }) if conn_id == denied_id
     ));
 
+    let strict_rule = sample_rule(
+        "strict",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        echo_addr.port(),
+    );
+    client_stream2
+        .send(BusFrame::Forward(ForwardMessage::UpsertRule {
+            rule: strict_rule,
+        }))
+        .await
+        .unwrap();
+    let upsert_reply = tokio::time::timeout(Duration::from_secs(2), client_stream2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        upsert_reply,
+        BusFrame::Forward(ForwardMessage::RulesSnapshot { ref rules })
+            if rules.len() == 1 && rules[0].id == "strict"
+    ));
+
     let allowed_id = Uuid::new_v4();
     client_stream2
         .send(BusFrame::Forward(ForwardMessage::OpenStream {
@@ -712,6 +744,29 @@ async fn per_connection_buffer_limit_protects_against_oom() {
         let m = Arc::clone(&module);
         tokio::spawn(async move { m.handle(ctx, host_stream).await })
     };
+
+    let oom_rule = sample_rule(
+        "oom-guard",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        stall_addr.port(),
+    );
+    client_stream
+        .send(BusFrame::Forward(ForwardMessage::UpsertRule {
+            rule: oom_rule,
+        }))
+        .await
+        .unwrap();
+    let upsert_reply = tokio::time::timeout(Duration::from_secs(2), client_stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        upsert_reply,
+        BusFrame::Forward(ForwardMessage::RulesSnapshot { ref rules })
+            if rules.len() == 1 && rules[0].id == "oom-guard"
+    ));
 
     let conn_id = Uuid::new_v4();
     client_stream
@@ -1071,4 +1126,708 @@ async fn rule_disable_target_mismatch_and_controller_cancel_cleanup() {
 
     let _ = echo_stop.send(true);
     mod_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reserved_linkpulse_ports_rejected_even_when_allowlisted_or_loopback() {
+    let reserved_ports = [
+        0u16, 47984, 47989, 48010, 48100, 48150, 48191, 48192, 48210, 48299,
+    ];
+
+    // 1. Policy APIs reject reserved ports unconditionally (loopback and explicit allowlists).
+    let mut manual_policy = PortForwardPolicy::default();
+    for port in reserved_ports {
+        assert!(
+            AllowedForwardTarget::new("127.0.0.1", port).is_err(),
+            "AllowedForwardTarget::new must reject reserved port {port}"
+        );
+        assert!(
+            PortForwardPolicy::default()
+                .with_allowed_target("127.0.0.1", port)
+                .is_err(),
+            "with_allowed_target must reject reserved port {port}"
+        );
+        assert!(
+            PortForwardPolicy::strict_allowlist([("127.0.0.1", port)]).is_err(),
+            "strict_allowlist must reject reserved port {port}"
+        );
+
+        // Even if someone manually inserts into the public `allowed_targets` set,
+        // `validate_target` and `validate_rule` MUST reject before any allowlist/loopback check.
+        manual_policy.allowed_targets.insert(AllowedForwardTarget {
+            host: "127.0.0.1".to_string(),
+            port,
+        });
+        assert!(
+            manual_policy.validate_target("127.0.0.1", port).is_err(),
+            "manually allowlisted 127.0.0.1:{port} MUST be rejected"
+        );
+        assert!(
+            manual_policy.validate_target("::1", port).is_err(),
+            "loopback [::1]:{port} MUST be rejected"
+        );
+        assert!(
+            manual_policy
+                .validate_rule(&sample_rule("r", DEFAULT_LOCAL_BIND, 0, "127.0.0.1", port))
+                .is_err(),
+            "validate_rule must reject reserved port {port}"
+        );
+    }
+
+    // 2. Host PortMappingModule with manually injected reserved allowlist entries STILL rejects
+    //    both `UpsertRule` and `OpenStream` for every reserved port!
+    let module = Arc::new(PortMappingModule::new(manual_policy));
+    let (ctx, _cancel) = build_context(port_mapping_permission());
+    let (mut client_stream, host_stream) = BusStream::pair(BusStreamKind::Forward, 128);
+    let mod_task = {
+        let m = Arc::clone(&module);
+        tokio::spawn(async move { m.handle(ctx, host_stream).await })
+    };
+
+    for port in [48191u16, 48192, 47989, 48150, 48210] {
+        let rule_id = format!("reserved-{port}");
+        client_stream
+            .send(BusFrame::Forward(ForwardMessage::UpsertRule {
+                rule: sample_rule(&rule_id, DEFAULT_LOCAL_BIND, 0, "127.0.0.1", port),
+            }))
+            .await
+            .unwrap();
+        let snap = tokio::time::timeout(Duration::from_secs(2), client_stream.recv())
+            .await
+            .expect("UpsertRule snapshot timeout")
+            .expect("snapshot frame");
+        match snap {
+            BusFrame::Forward(ForwardMessage::RulesSnapshot { rules }) => {
+                assert!(
+                    rules.is_empty(),
+                    "reserved port {port} rule MUST NOT be persisted: {rules:?}"
+                );
+            }
+            other => panic!("expected RulesSnapshot, got {other:?}"),
+        }
+
+        let conn_id = Uuid::new_v4();
+        client_stream
+            .send(BusFrame::Forward(ForwardMessage::OpenStream {
+                rule_id,
+                conn_id,
+                target_host: "127.0.0.1".to_string(),
+                target_port: port,
+            }))
+            .await
+            .unwrap();
+        let opened = tokio::time::timeout(Duration::from_secs(2), client_stream.recv())
+            .await
+            .expect("OpenStream reply timeout")
+            .expect("StreamOpened frame");
+        match opened {
+            BusFrame::Forward(ForwardMessage::StreamOpened {
+                conn_id: got_id,
+                ok,
+                error,
+            }) => {
+                assert_eq!(got_id, conn_id);
+                assert!(!ok, "OpenStream to reserved port {port} MUST fail");
+                assert!(
+                    error.as_deref().is_some_and(|e| e.contains("保留")),
+                    "expected reserved-port rejection reason for {port}, got: {error:?}"
+                );
+            }
+            other => panic!("expected StreamOpened(ok=false), got {other:?}"),
+        }
+    }
+
+    assert_eq!(module.tracked_rule_count(), 0);
+    assert_eq!(module.active_connection_count(), 0);
+    drop(client_stream);
+    mod_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cross_client_rule_isolation_foreign_removal_rejection_and_open_stream_rule_enforcement() {
+    let (echo_a_addr, echo_a_active, echo_a_stop) = spawn_tcp_echo_server().await;
+    let (echo_b_addr, _echo_b_active, echo_b_stop) = spawn_tcp_echo_server().await;
+
+    let module = Arc::new(PortMappingModule::default());
+
+    let spki_a = "a".repeat(64);
+    let spki_b = "b".repeat(64);
+    let session_a1 = Uuid::new_v4();
+    let session_a2 = Uuid::new_v4();
+    let session_b = Uuid::new_v4();
+
+    let (ctx_a1, cancel_a1) =
+        build_context_with_identity("peer-a", spki_a.clone(), session_a1, port_mapping_permission());
+    let (ctx_a2, _cancel_a2) =
+        build_context_with_identity("peer-a", spki_a.clone(), session_a2, port_mapping_permission());
+    let (ctx_b, _cancel_b) =
+        build_context_with_identity("peer-b", spki_b.clone(), session_b, port_mapping_permission());
+
+    let (client_a1_stream, host_a1_stream) = BusStream::pair(BusStreamKind::Forward, 64);
+    let (mut client_a2_stream, host_a2_stream) = BusStream::pair(BusStreamKind::Forward, 64);
+    let (mut client_b_stream, host_b_stream) = BusStream::pair(BusStreamKind::Forward, 64);
+
+    let mod_a1 = {
+        let m = Arc::clone(&module);
+        tokio::spawn(async move { m.handle(ctx_a1, host_a1_stream).await })
+    };
+    let mod_a2 = {
+        let m = Arc::clone(&module);
+        tokio::spawn(async move { m.handle(ctx_a2, host_a2_stream).await })
+    };
+    let mod_b = {
+        let m = Arc::clone(&module);
+        tokio::spawn(async move { m.handle(ctx_b, host_b_stream).await })
+    };
+
+    // 1. Peer A (session A1) creates rules `"shared-id"` and `"a-secret"` and opens a live echo TCP conn.
+    let fwd_a1 = PortForwardClient::new(client_a1_stream).expect("create client A1");
+    let rule_a_shared = sample_rule(
+        "shared-id",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        echo_a_addr.port(),
+    );
+    let listener_a1 = fwd_a1
+        .start_listener(&rule_a_shared)
+        .await
+        .expect("start listener A1");
+    let rule_a_secret = sample_rule(
+        "a-secret",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        echo_a_addr.port(),
+    );
+    let snap_a1 = fwd_a1
+        .upsert_rule(rule_a_secret)
+        .await
+        .expect("upsert a-secret");
+    assert_eq!(snap_a1.len(), 2);
+
+    let mut tcp_a1 = TcpStream::connect(listener_a1.local_addr()).await.unwrap();
+    tcp_a1.write_all(b"peer-a-alive").await.unwrap();
+    let mut buf_a1 = [0u8; 12];
+    tcp_a1.read_exact(&mut buf_a1).await.unwrap();
+    assert_eq!(&buf_a1, b"peer-a-alive");
+    assert_eq!(echo_a_active.load(Ordering::SeqCst), 1);
+
+    // 2. Peer B MUST see ZERO rules in ListRules (cannot see Peer A's rules).
+    client_b_stream
+        .send(BusFrame::Forward(ForwardMessage::ListRules))
+        .await
+        .unwrap();
+    let b_list = tokio::time::timeout(Duration::from_secs(2), client_b_stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        b_list,
+        BusFrame::Forward(ForwardMessage::RulesSnapshot { ref rules }) if rules.is_empty()
+    ));
+
+    // 3. Even same SPKI under a DIFFERENT session (session A2) MUST see ZERO rules!
+    client_a2_stream
+        .send(BusFrame::Forward(ForwardMessage::ListRules))
+        .await
+        .unwrap();
+    let a2_list = tokio::time::timeout(Duration::from_secs(2), client_a2_stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        a2_list,
+        BusFrame::Forward(ForwardMessage::RulesSnapshot { ref rules }) if rules.is_empty()
+    ));
+
+    // 4. Peer B attempting to remove Peer A's rules (`"a-secret"`, `"shared-id"`) MUST fail to
+    //    affect Peer A's rules or Peer A's live TCP connection!
+    for guessed_id in ["a-secret", "shared-id"] {
+        client_b_stream
+            .send(BusFrame::Forward(ForwardMessage::RemoveRule {
+                rule_id: guessed_id.to_string(),
+            }))
+            .await
+            .unwrap();
+        let snap_b = tokio::time::timeout(Duration::from_secs(2), client_b_stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            snap_b,
+            BusFrame::Forward(ForwardMessage::RulesSnapshot { ref rules }) if rules.is_empty()
+        ));
+    }
+    let a1_after_b_remove = fwd_a1.list_rules().await.expect("list A1 rules");
+    assert_eq!(a1_after_b_remove.len(), 2);
+    tcp_a1.write_all(b"still-up").await.unwrap();
+    let mut buf_a1b = [0u8; 8];
+    tcp_a1.read_exact(&mut buf_a1b).await.unwrap();
+    assert_eq!(&buf_a1b, b"still-up");
+
+    // 5. Peer B upserting its own `"shared-id"` pointing to `echo_b_addr` MUST NOT overwrite
+    //    Peer A's `"shared-id"` (complete namespace isolation per `(owner_spki, session_id)`).
+    client_b_stream
+        .send(BusFrame::Forward(ForwardMessage::UpsertRule {
+            rule: sample_rule(
+                "shared-id",
+                DEFAULT_LOCAL_BIND,
+                0,
+                "127.0.0.1",
+                echo_b_addr.port(),
+            ),
+        }))
+        .await
+        .unwrap();
+    let b_upsert = tokio::time::timeout(Duration::from_secs(2), client_b_stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match b_upsert {
+        BusFrame::Forward(ForwardMessage::RulesSnapshot { rules }) => {
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].id, "shared-id");
+            assert_eq!(rules[0].remote_port, echo_b_addr.port());
+        }
+        other => panic!("expected RulesSnapshot for B, got {other:?}"),
+    }
+    // Peer A's `"shared-id"` still targets `echo_a_addr`!
+    let a1_rules = fwd_a1.list_rules().await.unwrap();
+    let a1_shared = a1_rules.iter().find(|r| r.id == "shared-id").unwrap();
+    assert_eq!(a1_shared.remote_port, echo_a_addr.port());
+
+    // 6. Peer B `OpenStream` MUST be rejected for:
+    //    (a) missing rule, (b) foreign-owned rule (`"a-secret"`),
+    //    (c) target mismatch against Peer B's own `"shared-id"`,
+    //    (d) disabled rule owned by Peer B.
+    let mut b_disabled = sample_rule(
+        "b-disabled",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        echo_b_addr.port(),
+    );
+    b_disabled.enabled = false;
+    client_b_stream
+        .send(BusFrame::Forward(ForwardMessage::UpsertRule {
+            rule: b_disabled,
+        }))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_b_stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    for (rule_id, port, case_name) in [
+        ("does-not-exist", echo_b_addr.port(), "missing rule"),
+        ("a-secret", echo_a_addr.port(), "foreign-owned rule"),
+        (
+            "shared-id",
+            echo_a_addr.port(),
+            "target mismatch on own rule",
+        ),
+        ("b-disabled", echo_b_addr.port(), "disabled own rule"),
+    ] {
+        let cid = Uuid::new_v4();
+        client_b_stream
+            .send(BusFrame::Forward(ForwardMessage::OpenStream {
+                rule_id: rule_id.to_string(),
+                conn_id: cid,
+                target_host: "127.0.0.1".to_string(),
+                target_port: port,
+            }))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), client_b_stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match reply {
+            BusFrame::Forward(ForwardMessage::StreamOpened {
+                conn_id,
+                ok,
+                error,
+            }) => {
+                assert_eq!(conn_id, cid);
+                assert!(!ok, "OpenStream MUST be rejected for {case_name}");
+                assert!(error.as_deref().is_some_and(|e| !e.is_empty()));
+            }
+            other => panic!("expected StreamOpened(ok=false) for {case_name}, got {other:?}"),
+        }
+    }
+
+    // Peer B `OpenStream` for its OWN enabled `"shared-id"` with MATCHING target MUST succeed!
+    let ok_cid = Uuid::new_v4();
+    client_b_stream
+        .send(BusFrame::Forward(ForwardMessage::OpenStream {
+            rule_id: "shared-id".to_string(),
+            conn_id: ok_cid,
+            target_host: "127.0.0.1".to_string(),
+            target_port: echo_b_addr.port(),
+        }))
+        .await
+        .unwrap();
+    let ok_reply = tokio::time::timeout(Duration::from_secs(2), client_b_stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ok_reply,
+        BusFrame::Forward(ForwardMessage::StreamOpened { conn_id, ok: true, error: None })
+            if conn_id == ok_cid
+    ));
+
+    // 7. Revoking Peer A's session A1 MUST clean up ONLY Peer A1's rules (`"a-secret"`, `"shared-id"`),
+    //    leaving Peer B's rules (`"shared-id"`, `"b-disabled"`) completely intact!
+    let _ = cancel_a1.send(true);
+    let mod_a1_res = tokio::time::timeout(Duration::from_secs(2), mod_a1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(mod_a1_res, Err(FoundationError::Revoked(_))));
+
+    assert!(module
+        .rule_stats_for_session(&spki_a, session_a1, "a-secret")
+        .is_none());
+    assert!(module
+        .rule_stats_for_session(&spki_a, session_a1, "shared-id")
+        .is_none());
+    assert!(module
+        .rule_stats_for_session(&spki_b, session_b, "shared-id")
+        .is_some());
+    assert_eq!(module.tracked_rule_count(), 2);
+
+    drop(tcp_a1);
+    drop(client_a2_stream);
+    drop(client_b_stream);
+    mod_a2.await.unwrap().unwrap();
+    mod_b.await.unwrap().unwrap();
+    assert_eq!(module.tracked_rule_count(), 0);
+    assert_eq!(module.active_connection_count(), 0);
+
+    let _ = echo_a_stop.send(true);
+    let _ = echo_b_stop.send(true);
+}
+
+#[tokio::test]
+async fn directional_tcp_half_close_drains_full_response_after_client_shutdown_write() {
+    // 1. Remote server that reads until client TCP EOF (requires genuine half-close!), then
+    //    streams back a multi-chunk response larger than several 16 KiB frames and closes.
+    let hc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hc_addr = hc_listener.local_addr().unwrap();
+    let (hc_stop_tx, mut hc_stop_rx) = watch::channel(false);
+
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = hc_stop_rx.changed() => {
+                    if *hc_stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = hc_listener.accept() => res,
+            };
+            let Ok((mut sock, _)) = accepted else {
+                break;
+            };
+            let _ = sock.set_nodelay(true);
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                // Wait strictly for client write half-close (EOF)!
+                if sock.read_to_end(&mut req).await.is_err() {
+                    return;
+                }
+                // Build a 96 KiB response derived from the full request (proves entire request
+                // drained BEFORE write_half.shutdown() AND full response drains AFTER client FIN).
+                let mut resp = Vec::with_capacity(req.len() * 2 + 16);
+                resp.extend_from_slice(b"HALFCLOSE_OK:");
+                resp.extend_from_slice(&req);
+                for b in req.iter().rev() {
+                    resp.push(b.wrapping_add(1));
+                }
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // 2. Reverse half-close server: immediately writes banner + shutdown(Write), then reads
+    //    client upload until EOF and sends length over a oneshot channel.
+    let rev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rev_addr = rev_listener.local_addr().unwrap();
+    let (rev_received_tx, rev_received_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        if let Ok((sock, _)) = rev_listener.accept().await {
+            let _ = sock.set_nodelay(true);
+            let (mut r, mut w) = sock.into_split();
+            let _ = w.write_all(b"SERVER_BANNER_EOF_FIRST").await;
+            let _ = w.shutdown().await;
+            let mut uploaded = Vec::new();
+            let _ = r.read_to_end(&mut uploaded).await;
+            let _ = rev_received_tx.send(uploaded);
+        }
+    });
+
+    let module = Arc::new(PortMappingModule::default());
+    let (ctx, _cancel) = build_context(port_mapping_permission());
+    let (client_stream, host_stream) = BusStream::pair(BusStreamKind::Forward, 128);
+    let mod_task = {
+        let m = Arc::clone(&module);
+        tokio::spawn(async move { m.handle(ctx, host_stream).await })
+    };
+
+    let fwd_client = PortForwardClient::new(client_stream).expect("create PortForwardClient");
+
+    // Client->Server half-close test: write 48 KiB, shutdown(Write), receive full ~96 KiB response.
+    let hc_rule = sample_rule(
+        "half-close-req-resp",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        hc_addr.port(),
+    );
+    let hc_handle = fwd_client
+        .start_listener(&hc_rule)
+        .await
+        .expect("start half-close listener");
+
+    let req_payload: Vec<u8> = (0usize..(48 * 1024 + 321))
+        .map(|i| ((i.wrapping_mul(29) ^ 0x5A) & 0xff) as u8)
+        .collect();
+    let mut expected_resp = Vec::with_capacity(req_payload.len() * 2 + 16);
+    expected_resp.extend_from_slice(b"HALFCLOSE_OK:");
+    expected_resp.extend_from_slice(&req_payload);
+    for b in req_payload.iter().rev() {
+        expected_resp.push(b.wrapping_add(1));
+    }
+
+    let tcp = TcpStream::connect(hc_handle.local_addr()).await.unwrap();
+    let _ = tcp.set_nodelay(true);
+    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+    tcp_w.write_all(&req_payload).await.unwrap();
+    // Genuine TCP half-close on client write direction while read direction remains open!
+    tcp_w.shutdown().await.unwrap();
+
+    let mut actual_resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tcp_r.read_to_end(&mut actual_resp))
+        .await
+        .expect("timed out waiting for response after client half-close")
+        .expect("read_to_end after half-close");
+    assert_eq!(
+        actual_resp.len(),
+        expected_resp.len(),
+        "truncated or mismatched response after half-close"
+    );
+    assert_eq!(actual_resp, expected_resp);
+    drop(tcp_w);
+    drop(tcp_r);
+
+    // Server->Client half-close test: server sends banner + FIN, client reads EOF then uploads 32 KiB.
+    let rev_rule = sample_rule(
+        "half-close-reverse",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        rev_addr.port(),
+    );
+    let rev_handle = fwd_client
+        .start_listener(&rev_rule)
+        .await
+        .expect("start reverse half-close listener");
+
+    let rev_tcp = TcpStream::connect(rev_handle.local_addr()).await.unwrap();
+    let _ = rev_tcp.set_nodelay(true);
+    let (mut rev_r, mut rev_w) = rev_tcp.into_split();
+    let mut banner = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), rev_r.read_to_end(&mut banner))
+        .await
+        .expect("timed out waiting for server banner EOF")
+        .expect("read server banner");
+    assert_eq!(banner, b"SERVER_BANNER_EOF_FIRST");
+
+    let upload_payload: Vec<u8> = (0usize..(32 * 1024 + 77))
+        .map(|i| ((i.wrapping_mul(13) ^ 0xA5) & 0xff) as u8)
+        .collect();
+    rev_w.write_all(&upload_payload).await.unwrap();
+    rev_w.shutdown().await.unwrap();
+
+    let server_got = tokio::time::timeout(Duration::from_secs(5), rev_received_rx)
+        .await
+        .expect("timed out waiting for server to receive post-half-close upload")
+        .expect("server upload channel");
+    assert_eq!(server_got, upload_payload);
+    drop(rev_w);
+    drop(rev_r);
+
+    wait_until(Duration::from_secs(3), || {
+        module.active_connection_count() == 0 && fwd_client.active_connection_count() == 0
+    })
+    .await;
+
+    let remote_stats = fwd_client
+        .query_stats("half-close-req-resp")
+        .await
+        .expect("query half-close stats");
+    assert_eq!(remote_stats.active_connections, 0);
+    assert_eq!(remote_stats.bytes_tx, req_payload.len() as u64);
+    assert_eq!(remote_stats.bytes_rx, expected_resp.len() as u64);
+
+    fwd_client.shutdown().await;
+    let _ = hc_stop_tx.send(true);
+    mod_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn per_rule_counters_are_bounded_and_cleaned_up_on_delete_and_session_end() {
+    let (echo_addr, _echo_active, echo_stop) = spawn_tcp_echo_server().await;
+
+    let policy = PortForwardPolicy::default().with_max_rules(4);
+    let module = Arc::new(PortMappingModule::new(policy));
+
+    // Part 1: Verify counter cleanup on RemoveRule and zero counter leak from unknown OpenStreams.
+    {
+        let spki = "c".repeat(64);
+        let session_id = Uuid::new_v4();
+        let (ctx, _cancel) =
+            build_context_with_identity("peer-c", spki.clone(), session_id, port_mapping_permission());
+        let (client_stream, host_stream) = BusStream::pair(BusStreamKind::Forward, 64);
+        let mod_task = {
+            let m = Arc::clone(&module);
+            tokio::spawn(async move { m.handle(ctx, host_stream).await })
+        };
+
+        let fwd = PortForwardClient::new(client_stream).expect("create client");
+        let rule = sample_rule(
+            "counter-rule-1",
+            DEFAULT_LOCAL_BIND,
+            0,
+            "127.0.0.1",
+            echo_addr.port(),
+        );
+        let handle = fwd.start_listener(&rule).await.expect("start listener");
+
+        let mut tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+        tcp.write_all(b"count-me-123456").await.unwrap();
+        let mut buf = [0u8; 15];
+        tcp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"count-me-123456");
+        drop(tcp);
+
+        wait_until(Duration::from_secs(2), || {
+            module.active_connection_count() == 0
+        })
+        .await;
+
+        assert_eq!(module.tracked_rule_count(), 1);
+        let st = module
+            .rule_stats_for_session(&spki, session_id, "counter-rule-1")
+            .expect("stats exist while rule exists");
+        assert_eq!(st.bytes_tx, 15);
+        assert_eq!(st.bytes_rx, 15);
+
+        // RemoveRule MUST atomically drop both the rule AND its counters.
+        let remaining = fwd.remove_rule("counter-rule-1").await.expect("remove_rule");
+        assert!(remaining.is_empty());
+        assert_eq!(module.tracked_rule_count(), 0);
+        assert!(module.rule_stats("counter-rule-1").is_none());
+        assert!(module
+            .rule_stats_for_session(&spki, session_id, "counter-rule-1")
+            .is_none());
+        assert!(fwd.local_stats("counter-rule-1").is_none());
+
+        // Repeatedly creating and deleting many distinct rule IDs (exceeding max_rules = 4)
+        // MUST NEVER accumulate leaked counters.
+        for i in 0..25u32 {
+            let rid = format!("churn-{i}");
+            let r = sample_rule(&rid, DEFAULT_LOCAL_BIND, 0, "127.0.0.1", echo_addr.port());
+            let snap = fwd.upsert_rule(r).await.expect("upsert churn");
+            assert_eq!(snap.len(), 1);
+            assert_eq!(module.tracked_rule_count(), 1);
+            let snap_after = fwd.remove_rule(&rid).await.expect("remove churn");
+            assert!(snap_after.is_empty());
+            assert_eq!(module.tracked_rule_count(), 0);
+            assert!(module.rule_stats(&rid).is_none());
+        }
+
+        // Leave 2 rules active and close the session normally -> session end MUST clean them up.
+        for rid in ["sess-end-1", "sess-end-2"] {
+            let r = sample_rule(rid, DEFAULT_LOCAL_BIND, 0, "127.0.0.1", echo_addr.port());
+            let _ = fwd.upsert_rule(r).await.expect("upsert session rule");
+        }
+        assert_eq!(module.tracked_rule_count(), 2);
+
+        fwd.shutdown().await;
+        mod_task.await.unwrap().unwrap();
+        assert_eq!(module.tracked_rule_count(), 0);
+        assert!(module.rule_stats("sess-end-1").is_none());
+        assert!(module.rule_stats("sess-end-2").is_none());
+    }
+
+    // Part 2: Raw OpenStream probes for unknown rule IDs MUST NEVER allocate counter entries,
+    //         and session revocation MUST remove all remaining rule counters.
+    {
+        let (ctx, cancel_tx) = build_context(port_mapping_permission());
+        let (mut raw_client, host_stream) = BusStream::pair(BusStreamKind::Forward, 64);
+        let mod_task = {
+            let m = Arc::clone(&module);
+            tokio::spawn(async move { m.handle(ctx, host_stream).await })
+        };
+
+        for i in 0..20u32 {
+            let cid = Uuid::new_v4();
+            raw_client
+                .send(BusFrame::Forward(ForwardMessage::OpenStream {
+                    rule_id: format!("ghost-{i}"),
+                    conn_id: cid,
+                    target_host: "127.0.0.1".to_string(),
+                    target_port: echo_addr.port(),
+                }))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), raw_client.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                reply,
+                BusFrame::Forward(ForwardMessage::StreamOpened { conn_id, ok: false, .. })
+                    if conn_id == cid
+            ));
+        }
+        assert_eq!(
+            module.tracked_rule_count(),
+            0,
+            "rejected OpenStreams for unknown rule_ids must not leak counters"
+        );
+
+        raw_client
+            .send(BusFrame::Forward(ForwardMessage::UpsertRule {
+                rule: sample_rule(
+                    "revoke-cleanup",
+                    DEFAULT_LOCAL_BIND,
+                    0,
+                    "127.0.0.1",
+                    echo_addr.port(),
+                ),
+            }))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), raw_client.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(module.tracked_rule_count(), 1);
+
+        let _ = cancel_tx.send(true);
+        let res = mod_task.await.unwrap();
+        assert!(matches!(res, Err(FoundationError::Revoked(_))));
+        assert_eq!(module.tracked_rule_count(), 0);
+        assert!(module.rule_stats("revoke-cleanup").is_none());
+    }
+
+    let _ = echo_stop.send(true);
 }
