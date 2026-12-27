@@ -8,6 +8,21 @@ use linkpulse_proto::{
 
 pub const DEFAULT_HOST_PORT: u16 = DEFAULT_LINKPULSE_HTTP_PORT;
 
+/// Classification of a local IPv4 interface/endpoint for LAN direct vs cross-network Mesh VPN
+/// (`RI_VPN`) vs local proxy fake-IP TUN filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EndpointKind {
+    /// Physical RFC1918 / local LAN adapter (Wi-Fi / Ethernet).
+    LanDirect,
+    /// Cross-network Mesh VPN interface (Tailscale `100.64.0.0/10`, WireGuard `wg*`,
+    /// ZeroTier `zt*`/`zerotier*`, `utun*` carrying `100.64.0.0/10`, WinTun/WireGuardNT).
+    P2pVirtual,
+    /// Local proxy fake-IP TUN adapter (Clash / Mihomo / Surge / Sing-Box `198.18.0.0/15`, etc.).
+    ProxyTun,
+    /// Loopback, link-local, or non-routable local hypervisor/container bridge.
+    Ignored,
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalMachineProfile {
     pub device_id: String,
@@ -16,6 +31,7 @@ pub struct LocalMachineProfile {
     pub os_version: String,
     pub local_ip: String,
     pub ipv6_addrs: Vec<String>,
+    pub virtual_ipv4_addrs: Vec<String>,
     pub mac_address: Option<String>,
     pub display_label: String,
     pub codec_label: String,
@@ -35,6 +51,7 @@ impl LocalMachineProfile {
         let os_version = detect_os_version();
         let (local_ip, primary_iface) = detect_primary_lan_ipv4();
         let ipv6_addrs = detect_local_ipv6();
+        let virtual_ipv4_addrs = detect_p2p_virtual_ipv4s();
         let mac_address = detect_mac_address(primary_iface.as_deref());
         let device_name = name_override
             .filter(|s| !s.trim().is_empty())
@@ -49,6 +66,7 @@ impl LocalMachineProfile {
             os_version,
             local_ip,
             ipv6_addrs,
+            virtual_ipv4_addrs,
             mac_address,
             display_label,
             codec_label,
@@ -62,13 +80,19 @@ impl LocalMachineProfile {
         let (local_ip, primary_iface) = detect_primary_lan_ipv4();
         self.local_ip = local_ip;
         self.ipv6_addrs = detect_local_ipv6();
+        self.virtual_ipv4_addrs = detect_p2p_virtual_ipv4s();
         if let Some(mac) = detect_mac_address(primary_iface.as_deref()) {
             self.mac_address = Some(mac);
         }
     }
 
     pub fn candidates(&self) -> Vec<ConnectionCandidate> {
-        build_candidates(&self.local_ip, &self.ipv6_addrs, self.host_port)
+        build_candidates_with_virtual(
+            &self.local_ip,
+            &self.ipv6_addrs,
+            &self.virtual_ipv4_addrs,
+            self.host_port,
+        )
     }
 
     pub fn to_register_payload(&self, allow_remote: bool) -> DeviceRegisterPayload {
@@ -95,20 +119,70 @@ pub fn build_candidates(
     ipv6_addrs: &[String],
     host_port: u16,
 ) -> Vec<ConnectionCandidate> {
+    build_candidates_with_virtual(local_ip, ipv6_addrs, &[], host_port)
+}
+
+pub fn build_candidates_with_virtual(
+    local_ip: &str,
+    ipv6_addrs: &[String],
+    virtual_ipv4_addrs: &[String],
+    host_port: u16,
+) -> Vec<ConnectionCandidate> {
     let mut out = Vec::new();
-    if !local_ip.is_empty() {
-        out.push(ConnectionCandidate {
-            candidate_type: CandidateType::LanIpv4,
-            addr: format!("{local_ip}:{host_port}"),
-            priority: 100,
-        });
+    let trimmed_local = local_ip.trim();
+    if !trimmed_local.is_empty() {
+        let local_kind = trimmed_local
+            .parse::<Ipv4Addr>()
+            .map(classify_ipv4_addr)
+            .unwrap_or(EndpointKind::LanDirect);
+        match local_kind {
+            EndpointKind::ProxyTun => {}
+            EndpointKind::P2pVirtual => {
+                out.push(ConnectionCandidate {
+                    candidate_type: CandidateType::P2pVirtual,
+                    addr: format!("{trimmed_local}:{host_port}"),
+                    priority: 70,
+                });
+            }
+            EndpointKind::LanDirect | EndpointKind::Ignored => {
+                out.push(ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: format!("{trimmed_local}:{host_port}"),
+                    priority: 100,
+                });
+            }
+        }
     }
     for (idx, ip6) in ipv6_addrs.iter().take(2).enumerate() {
-        out.push(ConnectionCandidate {
-            candidate_type: CandidateType::LanIpv6,
-            addr: format!("[{ip6}]:{host_port}"),
-            priority: 90u16.saturating_sub(idx as u16),
-        });
+        let addr = format!("[{ip6}]:{host_port}");
+        if !out.iter().any(|c| c.addr == addr) {
+            out.push(ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv6,
+                addr,
+                priority: 90u16.saturating_sub(idx as u16),
+            });
+        }
+    }
+    let mut virtual_priority: u16 = 70;
+    for vip in virtual_ipv4_addrs.iter().take(4) {
+        let trimmed = vip.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+            if is_proxy_tun_ipv4(v4) || v4.is_loopback() || v4.is_unspecified() {
+                continue;
+            }
+        }
+        let addr = format!("{trimmed}:{host_port}");
+        if !out.iter().any(|c| c.addr == addr) {
+            out.push(ConnectionCandidate {
+                candidate_type: CandidateType::P2pVirtual,
+                addr,
+                priority: virtual_priority,
+            });
+            virtual_priority = virtual_priority.saturating_sub(1);
+        }
     }
     out
 }
@@ -205,67 +279,106 @@ fn default_capabilities_for_os(os: DeviceOs) -> (String, String, DeviceCapabilit
 }
 
 /// Detects the primary LAN IPv4 address and its OS interface name.
+///
+/// Strongly prefers physical LAN adapters (`EndpointKind::LanDirect`), ignoring local proxy
+/// fake-IP TUN adapters (`198.18.0.0/15`), and gracefully falls back to a Mesh VPN
+/// (`EndpointKind::P2pVirtual`, e.g. Tailscale/WireGuard/ZeroTier) if no physical LAN exists.
 pub fn detect_primary_lan_ipv4() -> (String, Option<String>) {
     let ifaces = get_if_addrs().unwrap_or_default();
 
-    // First ask OS routing table for an outbound LAN IPv4, but ONLY accept it if it is a
-    // real RFC1918 LAN address on a non-virtual interface (ignoring Clash/Surge/Mihomo
-    // 198.18.0.0/15 TUN fake-IP adapters and Tailscale/VPN tunnels).
+    // First ask OS routing table for an outbound LAN IPv4, accepting only real physical
+    // `EndpointKind::LanDirect` adapters (ignoring Clash/Mihomo 198.18.0.0/15 TUN fake-IPs
+    // and keeping Mesh VPN tunnels separated as P2pVirtual).
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("192.168.255.254:80").is_ok() || sock.connect("10.255.255.254:80").is_ok() {
             if let Ok(local_addr) = sock.local_addr() {
                 if let IpAddr::V4(ip) = local_addr.ip() {
-                    if is_usable_lan_ipv4(ip) {
-                        let iface_name = ifaces.iter().find_map(|iface| match &iface.addr {
-                            IfAddr::V4(v4) if v4.ip == ip && !is_virtual_iface(&iface.name) => {
-                                Some(iface.name.clone())
-                            }
-                            _ => None,
-                        });
-                        if iface_name.is_some() {
-                            return (ip.to_string(), iface_name);
+                    let iface_name = ifaces.iter().find_map(|iface| match &iface.addr {
+                        IfAddr::V4(v4)
+                            if v4.ip == ip
+                                && classify_ipv4_endpoint(&iface.name, v4.ip)
+                                    == EndpointKind::LanDirect =>
+                        {
+                            Some(iface.name.clone())
                         }
+                        _ => None,
+                    });
+                    if iface_name.is_some() {
+                        return (ip.to_string(), iface_name);
                     }
                 }
             }
         }
     }
 
-    // Score interfaces to strongly prefer physical RFC1918 LAN adapters (Wi-Fi / Ethernet)
-    // and exclude TUN/proxy fake-IP ranges like 198.18.0.0/15.
-    let mut best: Option<(i32, Ipv4Addr, String)> = None;
+    // Score interfaces: prefer physical RFC1918 LAN adapters (`LanDirect`), fall back to
+    // Mesh VPN (`P2pVirtual`) when no physical LAN is present, and always reject `ProxyTun`.
+    let mut best_lan: Option<(i32, Ipv4Addr, String)> = None;
+    let mut best_p2p: Option<(i32, Ipv4Addr, String)> = None;
     for iface in &ifaces {
         if iface.is_loopback() {
             continue;
         }
         if let IfAddr::V4(v4) = &iface.addr {
             let ip = v4.ip;
-            if !is_usable_lan_ipv4(ip) {
-                continue;
-            }
-            let mut score = 0;
-            let [a, b, _, _] = ip.octets();
-            if a == 192 && b == 168 {
-                score += 100;
-            } else if a == 10 || (a == 172 && (16..=31).contains(&b)) {
-                score += 80;
-            }
-            if is_virtual_iface(&iface.name) {
-                score -= 120;
-            } else {
-                score += 40;
-            }
-            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-                best = Some((score, ip, iface.name.clone()));
+            match classify_ipv4_endpoint(&iface.name, ip) {
+                EndpointKind::LanDirect => {
+                    let mut score = 40;
+                    let [a, b, _, _] = ip.octets();
+                    if a == 192 && b == 168 {
+                        score += 100;
+                    } else if a == 10 || (a == 172 && (16..=31).contains(&b)) {
+                        score += 80;
+                    }
+                    if best_lan.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                        best_lan = Some((score, ip, iface.name.clone()));
+                    }
+                }
+                EndpointKind::P2pVirtual => {
+                    let mut score = 20;
+                    if is_cgnat_tailscale_ipv4(ip) {
+                        score += 30;
+                    }
+                    if best_p2p.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                        best_p2p = Some((score, ip, iface.name.clone()));
+                    }
+                }
+                EndpointKind::ProxyTun | EndpointKind::Ignored => continue,
             }
         }
     }
 
-    if let Some((_, ip, name)) = best {
+    if let Some((_, ip, name)) = best_lan {
+        return (ip.to_string(), Some(name));
+    }
+    if let Some((_, ip, name)) = best_p2p {
         return (ip.to_string(), Some(name));
     }
 
     ("127.0.0.1".to_string(), None)
+}
+
+/// Collects usable cross-network Mesh VPN IPv4 addresses (Tailscale `100.64.0.0/10`,
+/// WireGuard `wg*`, ZeroTier `zt*`/`zerotier*`, WinTun, `utun*` on `100.64.0.0/10`)
+/// while excluding local proxy fake-IP TUN adapters (`198.18.0.0/15`).
+pub fn detect_p2p_virtual_ipv4s() -> Vec<String> {
+    let mut addrs = Vec::new();
+    if let Ok(ifaces) = get_if_addrs() {
+        for iface in ifaces {
+            if iface.is_loopback() {
+                continue;
+            }
+            if let IfAddr::V4(v4) = iface.addr {
+                if classify_ipv4_endpoint(&iface.name, v4.ip) == EndpointKind::P2pVirtual {
+                    let s = v4.ip.to_string();
+                    if !addrs.contains(&s) {
+                        addrs.push(s);
+                    }
+                }
+            }
+        }
+    }
+    addrs
 }
 
 pub fn detect_local_ipv6() -> Vec<String> {
@@ -312,6 +425,9 @@ pub fn lan_broadcast_ipv4_addrs() -> Vec<Ipv4Addr> {
                 continue;
             }
             if let IfAddr::V4(v4) = iface.addr {
+                if is_proxy_tun_ipv4(v4.ip) {
+                    continue;
+                }
                 if let Some(bcast) = v4.broadcast {
                     if !bcast.is_loopback() && !result.contains(&bcast) {
                         result.push(bcast);
@@ -330,18 +446,91 @@ pub fn lan_broadcast_ipv4_addrs() -> Vec<Ipv4Addr> {
     result
 }
 
+/// Returns `true` ONLY for local proxy fake-IP TUN ranges (`198.18.0.0/15`, used by Clash /
+/// Mihomo / Surge / Sing-Box). Tailscale / CGNAT (`100.64.0.0/10`) is NOT treated as a proxy TUN
+/// and is instead classified as [`EndpointKind::P2pVirtual`].
 pub fn is_proxy_tun_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
-    // 198.18.0.0/15 (Clash / Mihomo / Surge / Sing-Box fake-ip TUN) and 100.64.0.0/10 (CGNAT/Tailscale)
-    (a == 198 && (b == 18 || b == 19)) || (a == 100 && (64..=127).contains(&b))
+    a == 198 && (b == 18 || b == 19)
 }
 
-fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !is_proxy_tun_ipv4(ip)
+/// Returns `true` for RFC 6598 CGNAT / Tailscale overlay IPv4 addresses (`100.64.0.0/10`).
+pub fn is_cgnat_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
 }
 
-fn is_virtual_iface(name: &str) -> bool {
-    let lower = name.to_lowercase();
+/// Returns `true` when the OS adapter name explicitly belongs to a local proxy TUN tool.
+pub fn is_proxy_tun_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("clash")
+        || lower.contains("mihomo")
+        || lower.contains("meta")
+        || lower.contains("sing")
+        || lower.contains("surge")
+        || lower.contains("loon")
+        || lower.contains("shadowrocket")
+        || lower.contains("nekoray")
+        || lower.contains("v2ray")
+}
+
+/// Returns `true` when the OS adapter name belongs to a cross-network Mesh VPN
+/// (Tailscale, WireGuard, ZeroTier, WinTun / WireGuardNT, Radmin, EasyTier).
+pub fn is_mesh_vpn_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("tailscale")
+        || lower.starts_with("wg")
+        || lower.starts_with("zt")
+        || lower.contains("zerotier")
+        || lower.contains("wireguard")
+        || lower.contains("wintun")
+        || lower.contains("radmin")
+        || lower.contains("easytier")
+}
+
+/// Classifies an `(interface_name, ipv4)` pair into [`EndpointKind`], distinguishing physical
+/// LAN interfaces, cross-network Mesh VPNs (`P2pVirtual`), local proxy fake-IP TUNs (`ProxyTun`),
+/// and non-routable local/hypervisor bridges (`Ignored`).
+pub fn classify_ipv4_endpoint(iface_name: &str, ip: Ipv4Addr) -> EndpointKind {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+        return EndpointKind::Ignored;
+    }
+    // Check proxy fake-IP / proxy adapter names FIRST so Clash/Mihomo running on `utun*` or
+    // `wintun` with `198.18.0.0/15` is never mistaken for a usable Mesh VPN.
+    if is_proxy_tun_ipv4(ip) || is_proxy_tun_iface(iface_name) {
+        return EndpointKind::ProxyTun;
+    }
+    // Tailscale (`100.64.0.0/10`) on `tailscale*`, `utun*`, `Tailscale`, etc.
+    if is_cgnat_tailscale_ipv4(ip) {
+        return EndpointKind::P2pVirtual;
+    }
+    // Explicit Mesh VPN adapters (`wg*`, `zt*`/`zerotier*`, `tailscale*`, `wintun`, etc.).
+    if is_mesh_vpn_iface(iface_name) {
+        return EndpointKind::P2pVirtual;
+    }
+    if is_non_lan_virtual_iface(iface_name) {
+        return EndpointKind::Ignored;
+    }
+    EndpointKind::LanDirect
+}
+
+/// Classifies a standalone IPv4 address without an OS interface name (used when inspecting
+/// remote connection candidates or cached addresses).
+pub fn classify_ipv4_addr(ip: Ipv4Addr) -> EndpointKind {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+        return EndpointKind::Ignored;
+    }
+    if is_proxy_tun_ipv4(ip) {
+        return EndpointKind::ProxyTun;
+    }
+    if is_cgnat_tailscale_ipv4(ip) {
+        return EndpointKind::P2pVirtual;
+    }
+    EndpointKind::LanDirect
+}
+
+fn is_non_lan_virtual_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     lower.starts_with("utun")
         || lower.starts_with("tun")
         || lower.starts_with("tap")
@@ -350,20 +539,117 @@ fn is_virtual_iface(name: &str) -> bool {
         || lower.starts_with("bridge")
         || lower.starts_with("docker")
         || lower.starts_with("veth")
-        || lower.starts_with("tailscale")
-        || lower.starts_with("wg")
         || lower.starts_with("lo")
-        || lower.contains("wintun")
-        || lower.contains("clash")
-        || lower.contains("mihomo")
-        || lower.contains("meta")
-        || lower.contains("sing")
         || lower.contains("vethernet")
         || lower.contains("wsl")
         || lower.contains("vmware")
         || lower.contains("vmnet")
         || lower.contains("virtual")
         || lower.contains("vbox")
-        || lower.contains("zerotier")
-        || lower.contains("radmin")
+}
+
+fn is_virtual_iface(name: &str) -> bool {
+    is_proxy_tun_iface(name) || is_mesh_vpn_iface(name) || is_non_lan_virtual_iface(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_mesh_vpn_vs_proxy_tun_vs_physical_lan() {
+        // Physical LAN
+        assert_eq!(
+            classify_ipv4_endpoint("en0", Ipv4Addr::new(192, 168, 1, 88)),
+            EndpointKind::LanDirect
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("Ethernet", Ipv4Addr::new(10, 0, 0, 15)),
+            EndpointKind::LanDirect
+        );
+
+        // Tailscale 100.64.0.0/10 on tailscale* and macOS utun*
+        assert!(!is_proxy_tun_ipv4(Ipv4Addr::new(100, 64, 12, 34)));
+        assert!(!is_proxy_tun_ipv4(Ipv4Addr::new(100, 100, 1, 2)));
+        assert_eq!(
+            classify_ipv4_endpoint("tailscale0", Ipv4Addr::new(100, 64, 12, 34)),
+            EndpointKind::P2pVirtual
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("utun4", Ipv4Addr::new(100, 100, 20, 5)),
+            EndpointKind::P2pVirtual
+        );
+
+        // WireGuard / ZeroTier / WinTun Mesh VPNs
+        assert_eq!(
+            classify_ipv4_endpoint("wg0", Ipv4Addr::new(10, 8, 0, 2)),
+            EndpointKind::P2pVirtual
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("zt3j2k1l", Ipv4Addr::new(10, 147, 20, 5)),
+            EndpointKind::P2pVirtual
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("ZeroTier One", Ipv4Addr::new(172, 24, 0, 8)),
+            EndpointKind::P2pVirtual
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("WinTun Userspace Tunnel", Ipv4Addr::new(10, 200, 0, 2)),
+            EndpointKind::P2pVirtual
+        );
+
+        // Clash / Mihomo / Sing-Box proxy fake-IP TUN must remain blocked as ProxyTun
+        assert!(is_proxy_tun_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_proxy_tun_ipv4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert_eq!(
+            classify_ipv4_endpoint("utun3", Ipv4Addr::new(198, 18, 0, 1)),
+            EndpointKind::ProxyTun
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("wintun", Ipv4Addr::new(198, 18, 0, 1)),
+            EndpointKind::ProxyTun
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("Clash Meta", Ipv4Addr::new(10, 0, 0, 1)),
+            EndpointKind::ProxyTun
+        );
+
+        // Loopback, link-local, and local container/VM bridges are Ignored
+        assert_eq!(
+            classify_ipv4_endpoint("lo0", Ipv4Addr::LOCALHOST),
+            EndpointKind::Ignored
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("docker0", Ipv4Addr::new(172, 17, 0, 1)),
+            EndpointKind::Ignored
+        );
+        assert_eq!(
+            classify_ipv4_endpoint("en0", Ipv4Addr::new(169, 254, 1, 2)),
+            EndpointKind::Ignored
+        );
+    }
+
+    #[test]
+    fn build_candidates_with_virtual_publishes_lan_and_p2p_virtual_candidates() {
+        let candidates = build_candidates_with_virtual(
+            "192.168.1.88",
+            &["fe80::1".to_string()],
+            &["100.64.10.20".to_string(), "198.18.0.1".to_string()],
+            48189,
+        );
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].candidate_type, CandidateType::LanIpv4);
+        assert_eq!(candidates[0].addr, "192.168.1.88:48189");
+        assert_eq!(candidates[0].priority, 100);
+        assert_eq!(candidates[1].candidate_type, CandidateType::LanIpv6);
+        assert_eq!(candidates[2].candidate_type, CandidateType::P2pVirtual);
+        assert_eq!(candidates[2].addr, "100.64.10.20:48189");
+        assert_eq!(candidates[2].priority, 70);
+
+        // Tailscale-only local_ip is automatically tagged as P2pVirtual (not LanIpv4).
+        let ts_only = build_candidates_with_virtual("100.100.5.6", &[], &[], 48189);
+        assert_eq!(ts_only.len(), 1);
+        assert_eq!(ts_only[0].candidate_type, CandidateType::P2pVirtual);
+        assert_eq!(ts_only[0].addr, "100.100.5.6:48189");
+    }
 }

@@ -23,6 +23,71 @@ pub const DEFAULT_LAN_MTU_PACKET_SIZE: u32 = 1392;
 /// Default UDP video packet size for remote / tunnel links (avoids WAN fragmentation).
 pub const DEFAULT_REMOTE_MTU_PACKET_SIZE: u32 = 1024;
 
+/// Video renderer capabilities advertised to `moonlight-common-c`.
+///
+/// Matches upstream `moonlight-qt` (`vt_metal.mm` / `d3d11va.cpp`): deliberately disables
+/// `CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC` (multi-ref H.264 RFI triggers corruption
+/// on packet loss) while enabling HEVC and AV1 reference frame invalidation.
+pub(crate) const VIDEO_RENDERER_CAPABILITIES: c_int = ffi::CAPABILITY_DIRECT_SUBMIT
+    | ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
+    | ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
+
+/// Audio renderer capabilities advertised to `moonlight-common-c`.
+///
+/// Omits `CAPABILITY_DIRECT_SUBMIT` so Opus decoding or audio device hot-swaps never stall
+/// `moonlight-common-c`'s UDP receive thread.
+pub(crate) const AUDIO_RENDERER_CAPABILITIES: c_int =
+    ffi::CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION;
+
+/// Computes the recommended streaming bitrate in kbps matching upstream Moonlight Qt's
+/// `StreamingPreferences::getDefaultBitrate(width, height, fps, yuv444)`
+/// (`streamingpreferences.cpp:367`):
+///
+/// - Linear scaling up to 60 FPS; non-linear `sqrt(fps / 60.0) * 60.0` scaling above 60 FPS.
+/// - Piecewise linear pixel-count interpolation across standard 360p–4K anchors.
+/// - Doubles bitrate when `yuv444` (4:4:4 chroma) is enabled.
+pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32, yuv444: bool) -> u32 {
+    const RES_TABLE: [(u64, f64); 6] = [
+        (640 * 360, 1.0),
+        (854 * 480, 2.0),
+        (1280 * 720, 5.0),
+        (1920 * 1080, 10.0),
+        (2560 * 1440, 20.0),
+        (3840 * 2160, 40.0),
+    ];
+
+    let effective_fps = fps.max(1) as f64;
+    let frame_rate_factor = if fps <= 60 {
+        effective_fps / 30.0
+    } else {
+        ((effective_fps / 60.0).sqrt() * 60.0) / 30.0
+    };
+
+    let pixels = (width as u64).saturating_mul(height as u64);
+    let mut resolution_factor = RES_TABLE[RES_TABLE.len() - 1].1;
+    for (i, &(table_pixels, factor)) in RES_TABLE.iter().enumerate() {
+        if pixels == table_pixels {
+            resolution_factor = factor;
+            break;
+        } else if pixels < table_pixels {
+            if i == 0 {
+                resolution_factor = factor;
+            } else {
+                let (prev_pixels, prev_factor) = RES_TABLE[i - 1];
+                let ratio = (pixels - prev_pixels) as f64 / (table_pixels - prev_pixels) as f64;
+                resolution_factor = ratio * (factor - prev_factor) + prev_factor;
+            }
+            break;
+        }
+    }
+
+    if yuv444 {
+        resolution_factor *= 2.0;
+    }
+
+    ((resolution_factor * frame_rate_factor).round() as u32).max(1) * 1000
+}
+
 /// Video frame type passed to `VideoFrameSink::submit_decode_unit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFrameType {
@@ -226,6 +291,10 @@ impl StreamConfig {
                 }
                 if self.chroma_444 {
                     mask |= ffi::VIDEO_FORMAT_AV1_HIGH8_444 | ffi::VIDEO_FORMAT_H265_REXT8_444;
+                    if self.hdr {
+                        mask |=
+                            ffi::VIDEO_FORMAT_AV1_HIGH10_444 | ffi::VIDEO_FORMAT_H265_REXT10_444;
+                    }
                 }
                 mask
             }
@@ -507,17 +576,14 @@ impl MoonlightSession {
         dr_callbacks.stop = Some(cb_video_stop);
         dr_callbacks.cleanup = Some(cb_video_cleanup);
         dr_callbacks.submit_decode_unit = Some(cb_video_submit_decode_unit);
-        dr_callbacks.capabilities = ffi::CAPABILITY_DIRECT_SUBMIT
-            | ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC
-            | ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC;
+        dr_callbacks.capabilities = VIDEO_RENDERER_CAPABILITIES;
 
         ar_callbacks.init = Some(cb_audio_init);
         ar_callbacks.start = Some(cb_audio_start);
         ar_callbacks.stop = Some(cb_audio_stop);
         ar_callbacks.cleanup = Some(cb_audio_cleanup);
         ar_callbacks.decode_and_play_sample = Some(cb_audio_decode_and_play);
-        ar_callbacks.capabilities =
-            ffi::CAPABILITY_DIRECT_SUBMIT | ffi::CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION;
+        ar_callbacks.capabilities = AUDIO_RENDERER_CAPABILITIES;
 
         cl_callbacks.stage_starting = Some(cb_stage_starting);
         cl_callbacks.stage_complete = Some(cb_stage_complete);
@@ -1165,5 +1231,74 @@ mod tests {
     fn video_frame_type_conversion() {
         assert!(VideoFrameType::from_ffi(ffi::FRAME_TYPE_IDR).is_idr());
         assert!(!VideoFrameType::from_ffi(ffi::FRAME_TYPE_PFRAME).is_idr());
+    }
+
+    #[test]
+    fn recommended_bitrate_matches_upstream_moonlight_qt() {
+        // Exact anchor resolutions at 30 / 60 / 120 FPS (4:2:0)
+        assert_eq!(recommended_bitrate_kbps(640, 360, 30, false), 1_000);
+        assert_eq!(recommended_bitrate_kbps(854, 480, 60, false), 4_000);
+        assert_eq!(recommended_bitrate_kbps(1280, 720, 30, false), 5_000);
+        assert_eq!(recommended_bitrate_kbps(1280, 720, 60, false), 10_000);
+        assert_eq!(recommended_bitrate_kbps(1920, 1080, 30, false), 10_000);
+        assert_eq!(recommended_bitrate_kbps(1920, 1080, 60, false), 20_000);
+        assert_eq!(recommended_bitrate_kbps(2560, 1440, 60, false), 40_000);
+        assert_eq!(recommended_bitrate_kbps(3840, 2160, 60, false), 80_000);
+
+        // Non-linear >60 FPS scaling: sqrt(fps / 60.0) * 60 / 30
+        assert_eq!(recommended_bitrate_kbps(1920, 1080, 120, false), 28_000);
+        assert_eq!(recommended_bitrate_kbps(2560, 1440, 120, false), 57_000);
+        assert_eq!(recommended_bitrate_kbps(3840, 2160, 120, false), 113_000);
+
+        // Linear interpolation between 720p (factor 5) and 1080p (factor 10):
+        // 1600x900 -> ratio 0.45 -> factor 7.25 -> at 60fps: round(14.5) * 1000 = 15_000
+        assert_eq!(recommended_bitrate_kbps(1600, 900, 60, false), 15_000);
+
+        // Below-minimum and above-maximum resolution clamping
+        assert_eq!(recommended_bitrate_kbps(320, 240, 30, false), 1_000);
+        assert_eq!(recommended_bitrate_kbps(5120, 2880, 60, false), 80_000);
+
+        // YUV 4:4:4 doubles bitrate
+        assert_eq!(recommended_bitrate_kbps(1920, 1080, 60, true), 40_000);
+        assert_eq!(recommended_bitrate_kbps(2560, 1440, 60, true), 80_000);
+    }
+
+    #[test]
+    fn av1_supported_video_formats_includes_10bit_444_masks() {
+        let mut cfg = StreamConfig::from_preset("192.168.1.88".into(), QualityPreset::Balanced);
+        cfg.codec = VideoCodec::Av1;
+        cfg.hdr = true;
+        cfg.chroma_444 = true;
+
+        let mask = cfg.supported_video_formats();
+        assert_ne!(mask & ffi::VIDEO_FORMAT_AV1_MAIN8, 0);
+        assert_ne!(mask & ffi::VIDEO_FORMAT_AV1_MAIN10, 0);
+        assert_ne!(mask & ffi::VIDEO_FORMAT_AV1_HIGH8_444, 0);
+        assert_ne!(mask & ffi::VIDEO_FORMAT_AV1_HIGH10_444, 0);
+        assert_ne!(mask & ffi::VIDEO_FORMAT_H265_REXT8_444, 0);
+        assert_ne!(mask & ffi::VIDEO_FORMAT_H265_REXT10_444, 0);
+    }
+
+    #[test]
+    fn renderer_capabilities_disable_avc_rfi_and_audio_direct_submit() {
+        assert_ne!(VIDEO_RENDERER_CAPABILITIES & ffi::CAPABILITY_DIRECT_SUBMIT, 0);
+        assert_eq!(
+            VIDEO_RENDERER_CAPABILITIES & ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC,
+            0
+        );
+        assert_ne!(
+            VIDEO_RENDERER_CAPABILITIES & ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC,
+            0
+        );
+        assert_ne!(
+            VIDEO_RENDERER_CAPABILITIES & ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1,
+            0
+        );
+
+        assert_eq!(AUDIO_RENDERER_CAPABILITIES & ffi::CAPABILITY_DIRECT_SUBMIT, 0);
+        assert_ne!(
+            AUDIO_RENDERER_CAPABILITIES & ffi::CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION,
+            0
+        );
     }
 }

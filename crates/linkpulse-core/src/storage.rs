@@ -25,7 +25,7 @@ fn default_true() -> bool {
 }
 
 fn default_quality() -> QualityPreset {
-    QualityPreset::Original
+    QualityPreset::Balanced
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +53,7 @@ impl Default for PersistedState {
             device_id: default_device_id(),
             device_name: None,
             allow_remote: true,
-            quality: QualityPreset::Original,
+            quality: QualityPreset::Balanced,
             access_token: None,
             user: None,
         }
@@ -168,6 +168,7 @@ mod tests {
         let mut initial = store.load().expect("initial load");
         assert!(!initial.device_id.is_empty());
         assert_eq!(initial.server_url, DEFAULT_SERVER_URL);
+        assert_eq!(initial.quality, QualityPreset::Balanced);
 
         initial.server_url = "http://192.168.1.10:8787".to_string();
         initial.allow_remote = false;

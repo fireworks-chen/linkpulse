@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -9,25 +11,29 @@ use std::{
 
 use chrono::Utc;
 use linkpulse_core::{
-    compute_sas_code, fetch_lan_host_banner, poll_lan_pair_status, request_lan_pair,
-    sas_envelope_context, EngineEvent, LanDirectTransport, LinkPulseEngine, OtpEnvelopeCipher,
-    PreparedRoute, RouteRequest, Sha256StreamOtpCipher, TransportLayer, TrustOrigin, TrustStore,
-    TrustedHostRecord,
+    compute_sas_code, fetch_lan_host_banner,
+    network::{classify_ipv4_addr, EndpointKind},
+    poll_lan_pair_status, request_lan_pair, sas_envelope_context, EngineEvent, LanDirectTransport,
+    LinkPulseEngine, OtpEnvelopeCipher, PreparedRoute, RouteRequest, Sha256StreamOtpCipher,
+    TransportLayer, TrustOrigin, TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::{
     active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
     NativeSessionDescriptor, NativeVideoCodec, PlayerControlEvent, PlayerInputEvent,
 };
 use linkpulse_proto::{
-    CandidateType, ConnectionCandidate, DeviceOs, LanPairRequest, LanPairStatus, PermissionPreset,
-    SessionRequest, SignalingMessage, VideoCodec, DEFAULT_LINKPULSE_HTTPS_PORT,
+    CandidateType, ConnectionCandidate, DeviceCapabilities, DeviceOs, HostCapabilities,
+    HostSupportLevel, LanPairRequest, LanPairStatus, PermissionPreset, SessionRequest,
+    SignalingMessage, VideoCodec, VirtualDisplayCapability, DEFAULT_LINKPULSE_HTTPS_PORT,
     DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use linkpulse_stream::{
     ffi::{
-        MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_EXTENDED, SCM_HEVC, VIDEO_FORMAT_MASK_AV1,
+        CONN_STATUS_OKAY, CONN_STATUS_POOR, MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_EXTENDED,
+        SCM_AV1_MAIN10, SCM_AV1_MAIN8, SCM_HEVC, SCM_HEVC_MAIN10, VIDEO_FORMAT_MASK_AV1,
         VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
     },
+    session::recommended_bitrate_kbps,
     ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
     PairingCrypto, StreamConfig, VideoFrameSink, VideoFrameType, VideoSetupInfo, DR_NEED_IDR,
     DR_OK,
@@ -62,6 +68,8 @@ struct ActiveStreamSession {
     moonlight: Arc<Mutex<Option<MoonlightSession>>>,
     apollo: ApolloClient,
     view_only: Arc<AtomicBool>,
+    launched_virtual_display: bool,
+    virtual_display_pref: Arc<AtomicBool>,
     _route: PreparedRoute,
     telemetry_task: JoinHandle<()>,
 }
@@ -69,6 +77,16 @@ struct ActiveStreamSession {
 impl ActiveStreamSession {
     fn is_view_only(&self) -> bool {
         self.view_only.load(Ordering::Acquire)
+    }
+
+    fn should_cancel_on_disconnect(&self) -> bool {
+        let config_dirty =
+            self.virtual_display_pref.load(Ordering::Acquire) != self.launched_virtual_display;
+        should_cancel_host_on_disconnect(
+            self.is_view_only(),
+            self.launched_virtual_display,
+            config_dirty,
+        )
     }
 
     fn shutdown_sync(&self) {
@@ -85,6 +103,9 @@ impl ActiveStreamSession {
 pub struct LiveStreamingController {
     identity: ClientIdentity,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
+    /// Tracks the virtual display mode of the last launched session per `target_device_id`,
+    /// so reconnects only `/cancel` when virtual-display topology actually changes.
+    last_launched_virtual_display: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl LiveStreamingController {
@@ -94,6 +115,7 @@ impl LiveStreamingController {
         Ok(Self {
             identity,
             active: Arc::new(Mutex::new(None)),
+            last_launched_virtual_display: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -175,13 +197,20 @@ impl LiveStreamingController {
         let host_ip = prepared_route.dial_host.clone();
         let allow_auto_trust = has_control_signaling || engine.auto_approve_lan_pair();
 
-        // If we do not yet have a valid SPKI hint (e.g. device discovered via Control Server only
-        // or upgraded from an older install), fetch the live host banner from `:48191` so
-        // same-account and dev auto-trust flows can pin the host fingerprint automatically.
+        // Proactively fetch live host banner from `:48191` (short timeout so legacy hosts don't stall).
+        // Supplies both real display caps (`max_width`/`max_height`/`max_fps`) and SPKI pin hints.
+        let host_banner = tokio::time::timeout(
+            Duration::from_millis(1200),
+            fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+
         if !pinned_spki_hint.as_deref().is_some_and(is_valid_spki_pin) && allow_auto_trust {
-            if let Ok(banner) = fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port).await {
+            if let Some(ref banner) = host_banner {
                 if is_valid_spki_pin(&banner.host_spki_sha256) {
-                    pinned_spki_hint = Some(banner.host_spki_sha256);
+                    pinned_spki_hint = Some(banner.host_spki_sha256.clone());
                 }
             }
         }
@@ -230,9 +259,10 @@ impl LiveStreamingController {
                 let is_refused = err_str.contains("ConnectionRefused")
                     || err_str.contains("10061")
                     || err_str.contains("拒绝");
-                if fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port)
-                    .await
-                    .is_ok()
+                if host_banner.is_some()
+                    || fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port)
+                        .await
+                        .is_ok()
                 {
                     if is_refused {
                         return Err(format!(
@@ -473,57 +503,129 @@ impl LiveStreamingController {
             .map_err(|err| format!("获取远端桌面应用列表失败: {err}"))?
             .ok_or_else(|| "远端主机未配置可用的桌面入口".to_string())?;
 
+        let preset_cfg = StreamConfig::from_preset(host_ip.clone(), request.quality);
+        let host_display_caps = extract_host_display_caps(
+            host_banner.as_ref().map(|b| &b.capabilities),
+            target_device.as_ref().map(|d| &d.capabilities),
+        );
+        let effective = resolve_effective_stream_params(
+            preset_cfg.width,
+            preset_cfg.height,
+            preset_cfg.fps,
+            preset_cfg.bitrate_kbps,
+            request.client_width,
+            request.client_height,
+            request.client_fps,
+            false,
+            host_display_caps,
+        );
+
+        let advertised_codecs = host_banner
+            .as_ref()
+            .filter(|b| !b.capabilities.codecs.is_empty())
+            .map(|b| b.capabilities.codecs.as_slice())
+            .or_else(|| {
+                target_device
+                    .as_ref()
+                    .map(|d| d.capabilities.codecs.as_slice())
+            });
         let negotiated_codec = negotiate_stream_codec(
             server_info.server_codec_mode_support,
-            target_device
-                .as_ref()
-                .map(|d| d.capabilities.codecs.as_slice()),
+            server_info.max_luma_pixels_hevc,
+            effective.width,
+            effective.height,
+            advertised_codecs,
         );
         let native_codec =
             NativeVideoCodec::from_proto_codec(negotiated_codec).unwrap_or(NativeVideoCodec::H264);
 
-        let mut stream_cfg = StreamConfig::from_preset(host_ip.clone(), request.quality)
-            .with_remote_route(
-                prepared_route.is_remote,
-                Some(prepared_route.mtu_packet_size as u32),
+        let host_virtual_display_supported = is_host_virtual_display_supported(
+            server_info.virtual_display_capable,
+            server_info.virtual_display_driver_ready,
+            host_banner.as_ref().map(|b| &b.capabilities),
+            target_device.as_ref().map(|d| &d.capabilities),
+        );
+        let effective_virtual_display = request.virtual_display && host_virtual_display_supported;
+        if request.virtual_display && !host_virtual_display_supported {
+            tracing::info!(
+                %session_id,
+                target_device = %request.target_device_id,
+                "Host virtual display not ready/supported; falling back to physical display"
             );
-        if request.client_width > 0 && request.client_height > 0 {
-            stream_cfg.width = request.client_width;
-            stream_cfg.height = request.client_height;
         }
-        if request.client_fps > 0 {
-            stream_cfg.fps = request.client_fps;
-        }
-        stream_cfg.virtual_display = request.virtual_display;
+
+        let mut stream_cfg = preset_cfg.with_remote_route(
+            prepared_route.is_remote,
+            Some(prepared_route.mtu_packet_size as u32),
+        );
+        stream_cfg.width = effective.width;
+        stream_cfg.height = effective.height;
+        stream_cfg.fps = effective.fps;
+        stream_cfg.bitrate_kbps = effective.bitrate_kbps;
+        stream_cfg.virtual_display = effective_virtual_display;
         stream_cfg.chroma_444 = false;
         stream_cfg.codec = negotiated_codec;
 
         let (rikey, rikey_id) = PairingCrypto::generate_rikey_and_id()
             .map_err(|err| format!("生成会话加密密钥失败: {err}"))?;
 
-        // When starting a fresh interactive control session, cancel any stale/orphaned host
-        // session first so Apollo applies the exact requested virtualDisplay / resolution / FPS
-        // instead of silently resuming an older virtual-display session.
-        if !request.view_only && server_info.current_game != 0 {
+        let previous_virtual_display = self
+            .last_launched_virtual_display
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&request.target_device_id).copied());
+
+        // Only `/cancel` when the existing host session conflicts with the requested config
+        // (e.g. different app or toggled virtual display mode); otherwise prefer `launch_or_resume`
+        // to preserve remote desktop state. View-only connections never cancel the host session.
+        let need_cancel_first = should_cancel_before_launch(
+            request.view_only,
+            server_info.current_game,
+            app_id,
+            previous_virtual_display,
+            stream_cfg.virtual_display,
+        );
+
+        let launch = if need_cancel_first {
             tracing::info!(
                 %session_id,
                 stale_app_id = server_info.current_game,
-                "Cancelling stale host session before launching fresh desktop stream"
+                target_app_id = app_id,
+                previous_virtual_display = ?previous_virtual_display,
+                requested_virtual_display = stream_cfg.virtual_display,
+                "Cancelling conflicting host session before fresh launch"
             );
             let _ = apollo.cancel_session().await;
             tokio::time::sleep(Duration::from_millis(350)).await;
-        }
-
-        let launch = if request.view_only {
-            apollo
-                .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
-                .await
-        } else {
             apollo
                 .launch(app_id, &stream_cfg, &rikey, rikey_id)
                 .await
+        } else {
+            match apollo
+                .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
+                .await
+            {
+                Ok(res) => Ok(res),
+                Err(err) if !request.view_only && server_info.current_game != 0 => {
+                    tracing::warn!(
+                        %session_id,
+                        error = %err,
+                        "Resume failed on active host session; cancelling and retrying fresh launch"
+                    );
+                    let _ = apollo.cancel_session().await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    apollo
+                        .launch(app_id, &stream_cfg, &rikey, rikey_id)
+                        .await
+                }
+                Err(err) => Err(err),
+            }
         }
         .map_err(|err| format!("启动远程桌面会话失败: {err}"))?;
+
+        if let Ok(mut map) = self.last_launched_virtual_display.lock() {
+            map.insert(request.target_device_id.clone(), stream_cfg.virtual_display);
+        }
 
         tracing::info!(
             %session_id,
@@ -532,8 +634,12 @@ impl LiveStreamingController {
             width = stream_cfg.width,
             height = stream_cfg.height,
             fps = stream_cfg.fps,
+            bitrate_kbps = stream_cfg.bitrate_kbps,
+            host_display_caps = ?host_display_caps,
             codec = ?stream_cfg.codec,
             virtual_display = stream_cfg.virtual_display,
+            is_remote = stream_cfg.is_remote,
+            mtu_packet_size = stream_cfg.mtu_packet_size,
             rtsp_url = %launch.session_url,
             "Host accepted desktop launch/resume"
         );
@@ -541,6 +647,7 @@ impl LiveStreamingController {
         let moonlight_slot: Arc<Mutex<Option<MoonlightSession>>> = Arc::new(Mutex::new(None));
         let player_slot: Arc<OnceLock<Arc<NativePlayerWindow>>> = Arc::new(OnceLock::new());
         let view_only_flag = Arc::new(AtomicBool::new(request.view_only));
+        let virtual_display_pref = Arc::new(AtomicBool::new(stream_cfg.virtual_display));
         let audio_enabled = Arc::new(AtomicBool::new(stream_cfg.audio_enabled));
         let frame_counter = Arc::new(AtomicU64::new(0));
         let active_width = Arc::new(AtomicU32::new(stream_cfg.width));
@@ -599,6 +706,7 @@ impl LiveStreamingController {
         let active_for_ctrl = Arc::clone(&self.active);
         let audio_for_ctrl = Arc::clone(&audio_enabled);
         let view_only_for_ctrl = Arc::clone(&view_only_flag);
+        let virtual_display_for_ctrl = Arc::clone(&virtual_display_pref);
         let player_for_ctrl = Arc::clone(&player_slot);
         let moonlight_for_ctrl = Arc::clone(&moonlight_slot);
         let handle_for_ctrl = app_handle.clone();
@@ -613,15 +721,15 @@ impl LiveStreamingController {
                     tauri::async_runtime::spawn(async move {
                         let taken = active_ref.lock().ok().and_then(|mut g| g.take());
                         if let Some(sess) = taken {
-                            let cancel_host =
-                                should_cancel_host_on_disconnect(sess.is_view_only());
+                            let cancel_host = sess.should_cancel_on_disconnect();
                             sess.shutdown_sync();
                             if cancel_host {
                                 let _ = sess.apollo.cancel_session().await;
                             } else {
                                 tracing::info!(
                                     session_id = %sess.descriptor.session_id,
-                                    "View-only session disconnected; preserving active host desktop session"
+                                    view_only = sess.is_view_only(),
+                                    "Disconnected while preserving active host desktop session for /resume"
                                 );
                             }
                         }
@@ -709,7 +817,46 @@ impl LiveStreamingController {
                         },
                     );
                 }
-                PlayerControlEvent::ToggleVirtualDisplay(_) => {}
+                PlayerControlEvent::ToggleVirtualDisplay(enabled) => {
+                    if enabled && !host_virtual_display_supported {
+                        virtual_display_for_ctrl.store(false, Ordering::Release);
+                        let _ = handle_for_ctrl.emit(
+                            "linkpulse://session-status",
+                            SessionStatusEvent {
+                                session_id: session_id.to_string(),
+                                target_device_id: ctrl_target_id.clone(),
+                                phase: "virtual_display_off".to_string(),
+                                message: "目标主机暂未启用虚拟屏驱动，当前继续使用物理显示器"
+                                    .to_string(),
+                            },
+                        );
+                        return;
+                    }
+                    virtual_display_for_ctrl.store(enabled, Ordering::Release);
+                    if let Ok(mut guard) = active_for_ctrl.lock() {
+                        if let Some(sess) = guard.as_mut() {
+                            sess.descriptor.virtual_display = enabled;
+                        }
+                    }
+                    let _ = handle_for_ctrl.emit(
+                        "linkpulse://session-status",
+                        SessionStatusEvent {
+                            session_id: session_id.to_string(),
+                            target_device_id: ctrl_target_id.clone(),
+                            phase: if enabled {
+                                "virtual_display_on".to_string()
+                            } else {
+                                "virtual_display_off".to_string()
+                            },
+                            message: if enabled {
+                                "已开启虚拟屏偏好，重新连接后将自动切换至独立虚拟显示器"
+                                    .to_string()
+                            } else {
+                                "已关闭虚拟屏偏好，重新连接后将使用物理显示器".to_string()
+                            },
+                        },
+                    );
+                }
             }
         });
 
@@ -722,7 +869,7 @@ impl LiveStreamingController {
                 fps: stream_cfg.fps,
                 codec: native_codec,
                 view_only: request.view_only,
-                virtual_display: request.virtual_display,
+                virtual_display: stream_cfg.virtual_display,
                 on_input,
                 on_control,
             })
@@ -751,6 +898,7 @@ impl LiveStreamingController {
             target_device_id: request.target_device_id.clone(),
             app_handle: app_handle.clone(),
             active: Arc::clone(&self.active),
+            last_conn_status: AtomicI32::new(CONN_STATUS_OKAY),
         });
 
         let server_info_owned = server_info.clone();
@@ -775,7 +923,7 @@ impl LiveStreamingController {
             Ok(session) => session,
             Err(err) => {
                 player.close();
-                if should_cancel_host_on_disconnect(view_only_flag.load(Ordering::Acquire)) {
+                if !view_only_flag.load(Ordering::Acquire) && !launch.resumed {
                     let _ = apollo.cancel_session().await;
                 }
                 return Err(format!("建立远程串流连接失败: {err}"));
@@ -853,7 +1001,7 @@ impl LiveStreamingController {
             quality: request.quality,
             backend: active_backend(),
             view_only: request.view_only,
-            virtual_display: request.virtual_display,
+            virtual_display: stream_cfg.virtual_display,
         };
 
         if let Ok(mut guard) = self.active.lock() {
@@ -863,6 +1011,8 @@ impl LiveStreamingController {
                 moonlight: moonlight_slot,
                 apollo,
                 view_only: view_only_flag,
+                launched_virtual_display: stream_cfg.virtual_display,
+                virtual_display_pref,
                 _route: prepared_route,
                 telemetry_task,
             });
@@ -882,14 +1032,15 @@ impl LiveStreamingController {
     pub async fn stop_session(&self) {
         let taken = self.active.lock().ok().and_then(|mut g| g.take());
         if let Some(sess) = taken {
-            let cancel_host = should_cancel_host_on_disconnect(sess.is_view_only());
+            let cancel_host = sess.should_cancel_on_disconnect();
             sess.shutdown_sync();
             if cancel_host {
                 let _ = sess.apollo.cancel_session().await;
             } else {
                 tracing::info!(
                     session_id = %sess.descriptor.session_id,
-                    "Stopped view-only session without terminating remote desktop session"
+                    view_only = sess.is_view_only(),
+                    "Stopped session while preserving remote desktop session for /resume"
                 );
             }
         }
@@ -945,10 +1096,18 @@ async fn prepare_session_route(
                 format!("{addr}:{http_port}")
             };
             if !candidates.iter().any(|existing| existing.addr == formatted) {
+                let host_part = addr.split(':').next().unwrap_or(addr);
+                let is_p2p = host_part
+                    .parse::<Ipv4Addr>()
+                    .is_ok_and(|ip| classify_ipv4_addr(ip) == EndpointKind::P2pVirtual);
                 candidates.push(ConnectionCandidate {
-                    candidate_type: CandidateType::LanIpv4,
+                    candidate_type: if is_p2p {
+                        CandidateType::P2pVirtual
+                    } else {
+                        CandidateType::LanIpv4
+                    },
                     addr: formatted,
-                    priority: 95,
+                    priority: if is_p2p { 70 } else { 95 },
                 });
             }
         }
@@ -963,7 +1122,7 @@ async fn prepare_session_route(
     let prepared = LanDirectTransport
         .prepare_route(&route_req)
         .await
-        .map_err(|err| format!("无法为 {device_name} 准备局域网连接路由: {err}"))?;
+        .map_err(|err| format!("无法为 {device_name} 准备可用连接路由: {err}"))?;
 
     Ok((session_id, prepared, has_control_signaling))
 }
@@ -1142,8 +1301,225 @@ fn should_forward_input(view_only: &AtomicBool) -> bool {
     !view_only.load(Ordering::Acquire)
 }
 
-fn should_cancel_host_on_disconnect(view_only: bool) -> bool {
-    !view_only
+/// Determines whether disconnecting should invoke `/cancel` on the host.
+///
+/// - View-only sessions NEVER cancel the host session.
+/// - Normal physical-display sessions preserve the host session so reconnects hit `/resume`.
+/// - Isolated virtual-display sessions or dirty config transitions cancel cleanly so the host
+///   restores its physical display / picks up the new virtual-display setting on next launch.
+fn should_cancel_host_on_disconnect(
+    view_only: bool,
+    launched_virtual_display: bool,
+    config_dirty: bool,
+) -> bool {
+    if view_only {
+        return false;
+    }
+    launched_virtual_display || config_dirty
+}
+
+/// Determines whether we must `/cancel` an active host session before launching.
+fn should_cancel_before_launch(
+    view_only: bool,
+    current_game: u32,
+    target_app_id: i32,
+    previous_virtual_display: Option<bool>,
+    requested_virtual_display: bool,
+) -> bool {
+    if view_only || current_game == 0 {
+        return false;
+    }
+    if current_game != (target_app_id as u32) {
+        return true;
+    }
+    if let Some(prev_vd) = previous_virtual_display {
+        if prev_vd != requested_virtual_display {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostDisplayCaps {
+    max_width: u32,
+    max_height: u32,
+    max_fps: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EffectiveStreamParams {
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+}
+
+fn parse_resolution_label(raw: &str) -> Option<(u32, u32)> {
+    let normalized = raw.trim().replace('×', "x").replace('X', "x");
+    let (w_str, h_str) = normalized.split_once('x')?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if w >= 2 && h >= 2 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn extract_host_display_caps(
+    host_caps: Option<&HostCapabilities>,
+    device_caps: Option<&DeviceCapabilities>,
+) -> Option<HostDisplayCaps> {
+    if let Some(caps) = host_caps {
+        if matches!(
+            caps.support_level,
+            HostSupportLevel::FullHost | HostSupportLevel::ViewOnlyHost
+        ) && caps.max_width >= 2
+            && caps.max_height >= 2
+            && caps.max_fps > 0
+        {
+            return Some(HostDisplayCaps {
+                max_width: caps.max_width,
+                max_height: caps.max_height,
+                max_fps: caps.max_fps,
+            });
+        }
+    }
+    if let Some(dev_caps) = device_caps {
+        let (max_width, max_height) = parse_resolution_label(&dev_caps.max_resolution).unwrap_or((0, 0));
+        if (max_width >= 2 && max_height >= 2) || dev_caps.max_fps > 0 {
+            return Some(HostDisplayCaps {
+                max_width,
+                max_height,
+                max_fps: dev_caps.max_fps,
+            });
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_effective_stream_params(
+    preset_width: u32,
+    preset_height: u32,
+    preset_fps: u32,
+    preset_cap_bitrate_kbps: u32,
+    req_width: u32,
+    req_height: u32,
+    req_fps: u32,
+    chroma_444: bool,
+    host_caps: Option<HostDisplayCaps>,
+) -> EffectiveStreamParams {
+    let mut width = if req_width > 0 && req_height > 0 {
+        req_width
+    } else {
+        preset_width
+    };
+    let mut height = if req_width > 0 && req_height > 0 {
+        req_height
+    } else {
+        preset_height
+    };
+    let mut fps = if req_fps > 0 { req_fps } else { preset_fps };
+
+    if let Some(caps) = host_caps {
+        if caps.max_width >= 2
+            && caps.max_height >= 2
+            && (width > caps.max_width || height > caps.max_height)
+        {
+            let scale_w = caps.max_width as f64 / width as f64;
+            let scale_h = caps.max_height as f64 / height as f64;
+            let scale = scale_w.min(scale_h);
+            width = ((width as f64 * scale).round() as u32).clamp(2, caps.max_width);
+            height = ((height as f64 * scale).round() as u32).clamp(2, caps.max_height);
+        }
+        if caps.max_fps > 0 {
+            fps = fps.min(caps.max_fps).max(1);
+        }
+    }
+
+    // Video encoders require even dimensions for 4:2:0 subsampling.
+    width = (width & !1).max(2);
+    height = (height & !1).max(2);
+    fps = fps.max(1);
+
+    let recommended = recommended_bitrate_kbps(width, height, fps, chroma_444);
+    let bitrate_kbps = recommended.min(preset_cap_bitrate_kbps.max(1_000)).max(1_000);
+
+    EffectiveStreamParams {
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+    }
+}
+
+fn is_host_virtual_display_supported(
+    server_vd_capable: Option<bool>,
+    server_vd_driver_ready: Option<bool>,
+    host_caps: Option<&HostCapabilities>,
+    device_caps: Option<&DeviceCapabilities>,
+) -> bool {
+    if server_vd_capable == Some(false) || server_vd_driver_ready == Some(false) {
+        return false;
+    }
+    if server_vd_capable == Some(true) && server_vd_driver_ready.unwrap_or(true) {
+        return true;
+    }
+    if let Some(caps) = host_caps {
+        if matches!(
+            caps.support_level,
+            HostSupportLevel::FullHost | HostSupportLevel::ViewOnlyHost
+        ) {
+            return matches!(
+                caps.virtual_display,
+                VirtualDisplayCapability::Ready | VirtualDisplayCapability::ExperimentalOptIn
+            );
+        }
+    }
+    device_caps.is_some_and(|d| d.virtual_display)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalDecoderCapabilities {
+    hevc: bool,
+    av1: bool,
+}
+
+fn detect_local_decoder_capabilities() -> LocalDecoderCapabilities {
+    #[cfg(target_os = "windows")]
+    {
+        // Built-in Media Foundation MFT fallback only supports H.264; only negotiate HEVC/AV1
+        // when FFmpeg D3D11VA DLLs are confirmed available.
+        let has_ffmpeg_d3d11va =
+            linkpulse_player_native::sys_windows::is_ffmpeg_d3d11va_available();
+        if !has_ffmpeg_d3d11va {
+            tracing::warn!(
+                "FFmpeg D3D11VA DLLs unavailable on Windows; forcing H.264 for Media Foundation MFT"
+            );
+        }
+        LocalDecoderCapabilities {
+            hevc: has_ffmpeg_d3d11va,
+            av1: has_ffmpeg_d3d11va,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Apple Silicon M1/M2 lack hardware AV1 decode; prefer VideoToolbox HEVC until
+        // explicit hardware AV1 support is probed and confirmed.
+        LocalDecoderCapabilities {
+            hevc: true,
+            av1: false,
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        LocalDecoderCapabilities {
+            hevc: true,
+            av1: false,
+        }
+    }
 }
 
 fn compute_hud_telemetry(
@@ -1166,17 +1542,60 @@ fn compute_hud_telemetry(
 
 fn negotiate_stream_codec(
     server_codec_mode_support: i32,
+    max_luma_pixels_hevc: Option<u32>,
+    width: u32,
+    height: u32,
     advertised_codecs: Option<&[VideoCodec]>,
 ) -> VideoCodec {
+    negotiate_stream_codec_with_caps(
+        server_codec_mode_support,
+        max_luma_pixels_hevc,
+        width,
+        height,
+        advertised_codecs,
+        detect_local_decoder_capabilities(),
+    )
+}
+
+fn negotiate_stream_codec_with_caps(
+    server_codec_mode_support: i32,
+    max_luma_pixels_hevc: Option<u32>,
+    width: u32,
+    height: u32,
+    advertised_codecs: Option<&[VideoCodec]>,
+    local_caps: LocalDecoderCapabilities,
+) -> VideoCodec {
+    if !local_caps.hevc && !local_caps.av1 {
+        return VideoCodec::H264;
+    }
+
+    let frame_pixels = (width as u64).saturating_mul(height as u64);
+    let hevc_luma_ok = match max_luma_pixels_hevc {
+        Some(0) => false,
+        Some(limit) if frame_pixels > 0 => frame_pixels <= limit as u64,
+        _ => true,
+    };
+
     if server_codec_mode_support != 0 {
-        if (server_codec_mode_support & SCM_HEVC) != 0 {
+        let server_has_av1 =
+            (server_codec_mode_support & (SCM_AV1_MAIN8 | SCM_AV1_MAIN10)) != 0;
+        let server_has_hevc =
+            hevc_luma_ok && (server_codec_mode_support & (SCM_HEVC | SCM_HEVC_MAIN10)) != 0;
+
+        if local_caps.av1 && server_has_av1 {
+            return VideoCodec::Av1;
+        }
+        if local_caps.hevc && server_has_hevc {
             return VideoCodec::Hevc;
         }
         return VideoCodec::H264;
     }
 
     if let Some(codecs) = advertised_codecs {
-        if codecs.contains(&VideoCodec::Hevc) {
+        if local_caps.av1 && codecs.contains(&VideoCodec::Av1) {
+            return VideoCodec::Av1;
+        }
+        if local_caps.hevc && hevc_luma_ok && codecs.contains(&VideoCodec::Hevc) {
             return VideoCodec::Hevc;
         }
         if codecs.contains(&VideoCodec::H264) {
@@ -1184,7 +1603,36 @@ fn negotiate_stream_codec(
         }
     }
 
-    VideoCodec::Hevc
+    if local_caps.hevc && hevc_luma_ok {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    }
+}
+
+fn video_submit_error_action(err: &NativePlayerError) -> (i32, bool) {
+    match err {
+        NativePlayerError::NeedIdr => (DR_NEED_IDR, false),
+        NativePlayerError::VideoDecodeFailed(_) => (DR_NEED_IDR, true),
+        NativePlayerError::Closed => (DR_OK, false),
+        _ => (DR_OK, true),
+    }
+}
+
+fn connection_status_notice(
+    prev_status: i32,
+    new_status: i32,
+) -> Option<(&'static str, &'static str)> {
+    match new_status {
+        CONN_STATUS_POOR if prev_status != CONN_STATUS_POOR => Some((
+            "network_poor",
+            "当前网络波动较大，画面可能出现卡顿，建议切换「流畅」画质",
+        )),
+        CONN_STATUS_OKAY if prev_status == CONN_STATUS_POOR => {
+            Some(("network_okay", "网络连接已恢复稳定"))
+        }
+        _ => None,
+    }
 }
 
 fn send_ctrl_alt_del_sequence(session: &MoonlightSession) -> Result<(), linkpulse_stream::StreamError> {
@@ -1258,30 +1706,32 @@ impl VideoFrameSink for NativeVideoBridge {
                 }
                 DR_OK
             }
-            Err(NativePlayerError::NeedIdr) => {
-                if prev == 0 {
-                    tracing::info!(
-                        ?codec,
-                        is_idr = frame_type.is_idr(),
-                        bytes = payload.len(),
-                        "Decoder requested IDR keyframe"
-                    );
-                }
-                DR_NEED_IDR
-            }
             Err(err) => {
-                static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
-                let c = ERR_COUNT.fetch_add(1, Ordering::Relaxed);
-                if c < 10 || (c % 120) == 0 {
-                    tracing::warn!(
-                        ?codec,
-                        is_idr = frame_type.is_idr(),
-                        bytes = payload.len(),
-                        error = %err,
-                        "Native GPU video frame submit failed"
-                    );
+                let (dr_code, should_warn) = video_submit_error_action(&err);
+                if matches!(err, NativePlayerError::NeedIdr) {
+                    if prev == 0 {
+                        tracing::info!(
+                            ?codec,
+                            is_idr = frame_type.is_idr(),
+                            bytes = payload.len(),
+                            "Decoder requested IDR keyframe"
+                        );
+                    }
+                } else if should_warn {
+                    static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
+                    let c = ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                    if c < 10 || (c % 60) == 0 {
+                        tracing::warn!(
+                            ?codec,
+                            is_idr = frame_type.is_idr(),
+                            bytes = payload.len(),
+                            dr_code,
+                            error = %err,
+                            "Native GPU video frame submit failed; requesting IDR recovery when applicable"
+                        );
+                    }
                 }
-                DR_OK
+                dr_code
             }
         }
     }
@@ -1306,16 +1756,22 @@ impl AudioSampleSink for NativeAudioBridge {
     }
 
     fn submit_opus_packet(&self, payload: &[u8]) {
-        if !self.audio_enabled.load(Ordering::Relaxed) || payload.is_empty() {
+        if !self.audio_enabled.load(Ordering::Relaxed) {
             return;
         }
+        // Forward empty slices (`&[]`) verbatim so the native player executes Opus PLC
+        // packet-loss concealment rather than dropping the loss signal.
         static AUDIO_ERRS: AtomicU64 = AtomicU64::new(0);
         if let Err(err) = self.player.submit_opus_packet(payload) {
             let c = AUDIO_ERRS.fetch_add(1, Ordering::Relaxed);
             if c < 10 || (c % 200) == 0 {
+                let toc = payload
+                    .first()
+                    .map(|b| format!("0x{b:02x}"))
+                    .unwrap_or_else(|| "plc".to_string());
                 tracing::warn!(
                     bytes = payload.len(),
-                    toc = format_args!("0x{:02x}", payload[0]),
+                    %toc,
                     error = %err,
                     "Native Opus audio packet playback failed"
                 );
@@ -1329,6 +1785,7 @@ struct NativeConnectionBridge {
     target_device_id: String,
     app_handle: AppHandle,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
+    last_conn_status: AtomicI32,
 }
 
 impl ConnectionEventListener for NativeConnectionBridge {
@@ -1339,6 +1796,32 @@ impl ConnectionEventListener for NativeConnectionBridge {
             error_code,
             "Moonlight connection stage failed"
         );
+    }
+
+    fn connection_status_update(&self, status: i32) {
+        let prev = self.last_conn_status.swap(status, Ordering::AcqRel);
+        if let Some((phase, message)) = connection_status_notice(prev, status) {
+            if status == CONN_STATUS_POOR {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    target_device = %self.target_device_id,
+                    "Moonlight reported poor network connection (CONN_STATUS_POOR)"
+                );
+            } else {
+                tracing::info!(
+                    session_id = %self.session_id,
+                    target_device = %self.target_device_id,
+                    "Moonlight reported network connection recovered (CONN_STATUS_OKAY)"
+                );
+            }
+            emit_status(
+                &self.app_handle,
+                self.session_id,
+                &self.target_device_id,
+                phase,
+                message.to_string(),
+            );
+        }
     }
 
     fn connection_terminated(&self, error_code: i32) {
@@ -1395,14 +1878,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn streaming_view_only_blocks_all_input() {
+    fn streaming_view_only_blocks_all_input_and_preserves_resume() {
         let view_only = AtomicBool::new(true);
         assert!(!should_forward_input(&view_only));
-        assert!(!should_cancel_host_on_disconnect(true));
+        // View-only sessions NEVER cancel host, even if virtual display or config is dirty.
+        assert!(!should_cancel_host_on_disconnect(true, false, false));
+        assert!(!should_cancel_host_on_disconnect(true, true, true));
 
         view_only.store(false, Ordering::Release);
         assert!(should_forward_input(&view_only));
-        assert!(should_cancel_host_on_disconnect(false));
+        // Normal physical-display disconnect preserves session for `/resume`.
+        assert!(!should_cancel_host_on_disconnect(false, false, false));
+        // Virtual display or toggled preference cancels cleanly to restore/reapply topology.
+        assert!(should_cancel_host_on_disconnect(false, true, false));
+        assert!(should_cancel_host_on_disconnect(false, false, true));
+
+        // Pre-launch cancel only happens on conflict (different app or virtual-display switch).
+        assert!(!should_cancel_before_launch(true, 100, 200, Some(false), true));
+        assert!(!should_cancel_before_launch(false, 0, 100, Some(false), true));
+        assert!(!should_cancel_before_launch(false, 100, 100, Some(false), false));
+        assert!(!should_cancel_before_launch(false, 100, 100, None, false));
+        assert!(should_cancel_before_launch(false, 999, 100, Some(false), false));
+        assert!(should_cancel_before_launch(false, 100, 100, Some(false), true));
 
         view_only.store(true, Ordering::Release);
         assert!(!should_forward_input(&view_only));
@@ -1421,15 +1918,220 @@ mod tests {
     }
 
     #[test]
-    fn codec_negotiation_respects_host_capabilities() {
-        assert_eq!(negotiate_stream_codec(SCM_HEVC, None), VideoCodec::Hevc);
+    fn codec_negotiation_respects_host_and_local_decoder_capabilities() {
+        let win_no_ffmpeg = LocalDecoderCapabilities {
+            hevc: false,
+            av1: false,
+        };
+        let win_ffmpeg = LocalDecoderCapabilities {
+            hevc: true,
+            av1: true,
+        };
+        let mac_hevc_only = LocalDecoderCapabilities {
+            hevc: true,
+            av1: false,
+        };
+
+        // Windows without FFmpeg DLLs MUST force H.264 regardless of host SCM flags.
         assert_eq!(
-            negotiate_stream_codec(linkpulse_stream::ffi::SCM_H264, None),
+            negotiate_stream_codec_with_caps(
+                SCM_AV1_MAIN8 | SCM_HEVC | SCM_HEVC_MAIN10,
+                Some(1_869_449_984),
+                2560,
+                1440,
+                None,
+                win_no_ffmpeg
+            ),
+            VideoCodec::H264
+        );
+
+        // Both host and local support AV1 -> select AV1 (8-bit or 10-bit).
+        assert_eq!(
+            negotiate_stream_codec_with_caps(
+                SCM_AV1_MAIN8 | SCM_HEVC,
+                Some(1_869_449_984),
+                2560,
+                1440,
+                None,
+                win_ffmpeg
+            ),
+            VideoCodec::Av1
+        );
+        assert_eq!(
+            negotiate_stream_codec_with_caps(
+                SCM_AV1_MAIN10 | SCM_HEVC,
+                Some(1_869_449_984),
+                2560,
+                1440,
+                None,
+                win_ffmpeg
+            ),
+            VideoCodec::Av1
+        );
+
+        // macOS without confirmed AV1 hardware decode prefers HEVC even when host advertises AV1.
+        assert_eq!(
+            negotiate_stream_codec_with_caps(
+                SCM_AV1_MAIN8 | SCM_HEVC,
+                Some(1_869_449_984),
+                2560,
+                1440,
+                None,
+                mac_hevc_only
+            ),
+            VideoCodec::Hevc
+        );
+        assert_eq!(
+            negotiate_stream_codec_with_caps(
+                SCM_HEVC_MAIN10,
+                Some(1_869_449_984),
+                2560,
+                1440,
+                None,
+                mac_hevc_only
+            ),
+            VideoCodec::Hevc
+        );
+
+        // max_luma_pixels_hevc == 0 or smaller than target frame disables HEVC -> H.264.
+        assert_eq!(
+            negotiate_stream_codec_with_caps(
+                SCM_HEVC,
+                Some(0),
+                1920,
+                1080,
+                None,
+                mac_hevc_only
+            ),
             VideoCodec::H264
         );
         assert_eq!(
-            negotiate_stream_codec(0, Some(&[VideoCodec::H264])),
+            negotiate_stream_codec_with_caps(
+                SCM_HEVC,
+                Some(2_073_600), // 1080p max
+                3840,
+                2160,
+                None,
+                mac_hevc_only
+            ),
             VideoCodec::H264
         );
+
+        // H.264-only host
+        assert_eq!(
+            negotiate_stream_codec_with_caps(
+                linkpulse_stream::ffi::SCM_H264,
+                None,
+                1920,
+                1080,
+                None,
+                win_ffmpeg
+            ),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_stream_codec_with_caps(
+                0,
+                None,
+                1920,
+                1080,
+                Some(&[VideoCodec::H264]),
+                win_ffmpeg
+            ),
+            VideoCodec::H264
+        );
+    }
+
+    #[test]
+    fn host_caps_clamp_resolution_fps_and_recalculate_bitrate() {
+        // MacBook Air 2560x1664 @ 60Hz caps Original 4K@120 / 90 Mbps -> 2560x1440 @ 60Hz / 40 Mbps.
+        let mba_caps = HostDisplayCaps {
+            max_width: 2560,
+            max_height: 1664,
+            max_fps: 60,
+        };
+        let eff = resolve_effective_stream_params(
+            3840,
+            2160,
+            120,
+            90_000,
+            3840,
+            2160,
+            120,
+            false,
+            Some(mba_caps),
+        );
+        assert_eq!(eff.width, 2560);
+        assert_eq!(eff.height, 1440);
+        assert_eq!(eff.fps, 60);
+        assert_eq!(eff.bitrate_kbps, 40_000);
+
+        // Balanced preset (2560x1440@60, cap 35 Mbps) against 1080p@60 host -> 1920x1080@60 / 20 Mbps.
+        let fhd_caps = HostDisplayCaps {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+        };
+        let eff_fhd = resolve_effective_stream_params(
+            2560,
+            1440,
+            60,
+            35_000,
+            2560,
+            1440,
+            60,
+            false,
+            Some(fhd_caps),
+        );
+        assert_eq!(eff_fhd.width, 1920);
+        assert_eq!(eff_fhd.height, 1080);
+        assert_eq!(eff_fhd.fps, 60);
+        assert_eq!(eff_fhd.bitrate_kbps, 20_000);
+
+        // Balanced preset on 4K@120 host stays capped at preset bitrate ceiling (35 Mbps).
+        let uhd_caps = HostDisplayCaps {
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 120,
+        };
+        let eff_bal = resolve_effective_stream_params(
+            2560,
+            1440,
+            60,
+            35_000,
+            2560,
+            1440,
+            60,
+            false,
+            Some(uhd_caps),
+        );
+        assert_eq!(eff_bal.width, 2560);
+        assert_eq!(eff_bal.height, 1440);
+        assert_eq!(eff_bal.fps, 60);
+        assert_eq!(eff_bal.bitrate_kbps, 35_000);
+    }
+
+    #[test]
+    fn video_decode_failed_requests_idr_and_conn_status_emits_transitions() {
+        let (code_idr, warn_idr) = video_submit_error_action(&NativePlayerError::NeedIdr);
+        assert_eq!(code_idr, DR_NEED_IDR);
+        assert!(!warn_idr);
+
+        let (code_fail, warn_fail) =
+            video_submit_error_action(&NativePlayerError::VideoDecodeFailed("bad slice".into()));
+        assert_eq!(code_fail, DR_NEED_IDR);
+        assert!(warn_fail);
+
+        let (code_closed, warn_closed) = video_submit_error_action(&NativePlayerError::Closed);
+        assert_eq!(code_closed, DR_OK);
+        assert!(!warn_closed);
+
+        // Connection status transitions
+        assert_eq!(connection_status_notice(CONN_STATUS_OKAY, CONN_STATUS_OKAY), None);
+        let poor = connection_status_notice(CONN_STATUS_OKAY, CONN_STATUS_POOR);
+        assert_eq!(poor.map(|(p, _)| p), Some("network_poor"));
+        assert_eq!(connection_status_notice(CONN_STATUS_POOR, CONN_STATUS_POOR), None);
+        let recovered = connection_status_notice(CONN_STATUS_POOR, CONN_STATUS_OKAY);
+        assert_eq!(recovered.map(|(p, _)| p), Some("network_okay"));
     }
 }

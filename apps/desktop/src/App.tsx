@@ -74,7 +74,8 @@ export function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() =>
     tauri ? "" : "workstation"
   );
-  const [quality, setQuality] = useState<QualityPreset>("original");
+  const [quality, setQuality] = useState<QualityPreset>("balanced");
+  const [virtualDisplay, setVirtualDisplay] = useState<boolean>(false);
   const [hostState, setHostState] = useState<LocalHostState>(DEFAULT_LOCAL_HOST);
   const [hostRuntimeStatus, setHostRuntimeStatus] = useState<HostRuntimeStatus | null>(null);
   const [authPolicy, setAuthPolicy] = useState<RemoteAuthPolicy>("lan_local_trust");
@@ -159,7 +160,12 @@ export function App() {
         onWolExecuted: ({ target_device_id, mac_address }) => {
           showNotice(`已为 ${target_device_id} (${mac_address}) 广播局域网 WOL 魔术包`);
         },
-        onSessionStatus: ({ message }) => {
+        onSessionStatus: ({ phase, message }) => {
+          if (phase === "virtual_display_on") {
+            setVirtualDisplay(true);
+          } else if (phase === "virtual_display_off") {
+            setVirtualDisplay(false);
+          }
           showNotice(message);
         },
         onSessionEnded: ({ reason }) => {
@@ -372,9 +378,9 @@ export function App() {
         target_device_id: selectedDevice.device_id,
         quality,
         view_only: viewOnly,
-        // Default to physical desktop capture so attached monitors never open onto a blank
-        // secondary SudoVDA virtual screen; virtual display can be toggled explicitly when needed.
-        virtual_display: false,
+        // Default to physical desktop capture (virtualDisplay=false) so attached monitors never
+        // open onto a blank secondary virtual screen; users can opt-in explicitly per connection.
+        virtual_display: Boolean(virtualDisplay && selectedDevice.capabilities.virtual_display),
         client_width: quality === "smooth" ? 1920 : quality === "balanced" ? 2560 : 3840,
         client_height: quality === "smooth" ? 1080 : quality === "balanced" ? 1440 : 2160,
         client_fps: profile.fps,
@@ -426,6 +432,8 @@ export function App() {
           onSelectDevice={setSelectedDeviceId}
           quality={quality}
           onSelectQuality={(q) => void handleSelectQuality(q)}
+          virtualDisplay={virtualDisplay}
+          onToggleVirtualDisplay={setVirtualDisplay}
           hostState={hostState}
           hostRuntimeStatus={hostRuntimeStatus}
           authPolicy={authPolicy}

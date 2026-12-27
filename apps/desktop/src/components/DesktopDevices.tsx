@@ -28,6 +28,8 @@ interface DesktopDevicesProps {
   onSelectDevice: (deviceId: string) => void;
   quality: QualityPreset;
   onSelectQuality: (quality: QualityPreset) => void;
+  virtualDisplay: boolean;
+  onToggleVirtualDisplay: (enabled: boolean) => void;
   hostState: LocalHostState;
   hostRuntimeStatus: HostRuntimeStatus | null;
   authPolicy: RemoteAuthPolicy;
@@ -66,6 +68,8 @@ export function DesktopDevices({
   onSelectDevice,
   quality,
   onSelectQuality,
+  virtualDisplay,
+  onToggleVirtualDisplay,
   hostState,
   hostRuntimeStatus,
   authPolicy,
@@ -96,6 +100,7 @@ export function DesktopDevices({
   const selectedDevice: DeviceInfo | undefined =
     devices.find((d) => d.device_id === selectedDeviceId) ?? devices[0];
   const isOnline = selectedDevice?.status === "online";
+  const virtualDisplaySupported = Boolean(selectedDevice?.capabilities.virtual_display);
   const qualityIndex = QUALITY_META[quality].index;
   const userName = user?.display_name || user?.account || "";
 
@@ -582,36 +587,80 @@ export function DesktopDevices({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-title text-title-sm text-on-surface">连接信息</h2>
 
-                {/* 画质 Segmented Control */}
-                <div className="flex items-center gap-2">
-                  <span className="font-label text-label-sm text-on-surface-variant">画质</span>
-                  <div
-                    className="relative inline-grid grid-cols-3 p-0.5 rounded bg-surface-container-low border border-outline-variant"
-                    role="tablist"
-                    aria-label="画质选择"
+                <div className="flex flex-wrap items-center gap-4">
+                  {/* 虚拟屏轻量开关（默认关闭避免副屏黑屏，按需一键开启） */}
+                  <label
+                    className={`inline-flex items-center gap-2 select-none ${
+                      virtualDisplaySupported ? "cursor-pointer" : "opacity-50 cursor-not-allowed"
+                    }`}
+                    title={
+                      virtualDisplaySupported
+                        ? "开启后使用被控端独立虚拟显示器（默认关闭以直连物理主屏）"
+                        : "当前目标设备暂不支持虚拟屏，将使用物理显示器"
+                    }
                   >
-                    <div
-                      className="seg-thumb absolute top-0.5 bottom-0.5 left-0.5 w-[48px] rounded-sm bg-surface shadow-sm"
-                      style={{ transform: `translateX(${qualityIndex * 48}px)` }}
-                      aria-hidden="true"
-                    />
-                    {QUALITY_ORDER.map((preset) => {
-                      const active = quality === preset;
-                      return (
-                        <button
-                          key={preset}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          onClick={() => onSelectQuality(preset)}
-                          className={`relative z-10 w-[48px] py-1 text-center font-label text-label-sm transition-colors duration-state-change ${
-                            active ? "text-on-surface" : "text-on-surface-variant"
+                    <span className="font-label text-label-sm text-on-surface-variant">虚拟屏</span>
+                    <span className="relative inline-flex items-center">
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        {...({ switch: "" } as Record<string, string>)}
+                        checked={virtualDisplaySupported && virtualDisplay}
+                        disabled={!virtualDisplaySupported}
+                        onChange={(e) => onToggleVirtualDisplay(e.target.checked)}
+                        aria-label="启用虚拟屏"
+                        className="peer sr-only"
+                      />
+                      <span
+                        aria-hidden="true"
+                        className={`inline-flex h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors duration-spring-switch ease-spring-switch peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-primary ${
+                          virtualDisplaySupported && virtualDisplay
+                            ? "bg-primary"
+                            : "bg-surface-container-high"
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-surface shadow-sm transition-transform duration-spring-switch ease-spring-switch ${
+                            virtualDisplaySupported && virtualDisplay
+                              ? "translate-x-4"
+                              : "translate-x-0"
                           }`}
-                        >
-                          {QUALITY_META[preset].label}
-                        </button>
-                      );
-                    })}
+                        />
+                      </span>
+                    </span>
+                  </label>
+
+                  {/* 画质 Segmented Control */}
+                  <div className="flex items-center gap-2">
+                    <span className="font-label text-label-sm text-on-surface-variant">画质</span>
+                    <div
+                      className="relative inline-grid grid-cols-3 p-0.5 rounded bg-surface-container-low border border-outline-variant"
+                      role="tablist"
+                      aria-label="画质选择"
+                    >
+                      <div
+                        className="seg-thumb absolute top-0.5 bottom-0.5 left-0.5 w-[48px] rounded-sm bg-surface shadow-sm"
+                        style={{ transform: `translateX(${qualityIndex * 48}px)` }}
+                        aria-hidden="true"
+                      />
+                      {QUALITY_ORDER.map((preset) => {
+                        const active = quality === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => onSelectQuality(preset)}
+                            className={`relative z-10 w-[48px] py-1 text-center font-label text-label-sm transition-colors duration-state-change ${
+                              active ? "text-on-surface" : "text-on-surface-variant"
+                            }`}
+                          >
+                            {QUALITY_META[preset].label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               </div>

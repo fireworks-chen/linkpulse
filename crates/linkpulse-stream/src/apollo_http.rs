@@ -530,6 +530,9 @@ pub struct ApolloClient {
     client_device_name: String,
     identity: ClientIdentity,
     http_client: reqwest::Client,
+    /// Cached SPKI-pinned mTLS `reqwest::Client` keyed by normalized server SPKI,
+    /// avoiding repeated rustls config rebuilds and TLS handshakes across heartbeats/clipboard calls.
+    cached_https_client: Arc<RwLock<Option<(String, reqwest::Client)>>>,
     pin_dispatch_delay: Duration,
     pinned_server_spki: Arc<RwLock<Option<String>>>,
 }
@@ -558,7 +561,8 @@ impl ApolloClient {
         let http_client = reqwest::Client::builder()
             .no_proxy()
             .http1_only()
-            .pool_max_idle_per_host(0)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| StreamError::Http(format!("failed to build HTTP client: {e}")))?;
@@ -570,6 +574,7 @@ impl ApolloClient {
             client_device_name: DEFAULT_CLIENT_DEVICE_NAME.to_string(),
             identity,
             http_client,
+            cached_https_client: Arc::new(RwLock::new(None)),
             pin_dispatch_delay: DEFAULT_PIN_DISPATCH_DELAY,
             pinned_server_spki: Arc::new(RwLock::new(None)),
         })
@@ -593,6 +598,7 @@ impl ApolloClient {
     pub fn with_pinned_server_spki(mut self, spki: impl Into<String>) -> Self {
         let normalized = spki.into().trim().to_ascii_lowercase();
         self.pinned_server_spki = Arc::new(RwLock::new(Some(normalized)));
+        self.cached_https_client = Arc::new(RwLock::new(None));
         self
     }
 
@@ -603,7 +609,14 @@ impl ApolloClient {
             .pinned_server_spki
             .write()
             .map_err(|_| StreamError::Http("pinned_server_spki lock poisoned".into()))?;
+        let changed = slot.as_deref() != Some(normalized.as_str());
         *slot = Some(normalized);
+        drop(slot);
+        if changed {
+            if let Ok(mut cache) = self.cached_https_client.write() {
+                *cache = None;
+            }
+        }
         Ok(())
     }
 
@@ -1284,7 +1297,8 @@ impl ApolloClient {
         reqwest::Client::builder()
             .no_proxy() // Bypass system proxy for LAN Apollo connections (preserve fix d3ebaa5).
             .http1_only()
-            .pool_max_idle_per_host(0)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(5))
             .use_preconfigured_tls(tls_config)
             .build()
@@ -1294,6 +1308,29 @@ impl ApolloClient {
     fn build_pinned_https_client(&self, expected_spki: &str) -> Result<reqwest::Client, StreamError> {
         let verifier = Arc::new(SpkiPinServerCertVerifier::new(expected_spki)?);
         self.build_https_client_with_verifier(verifier)
+    }
+
+    /// Returns a cached SPKI-pinned mTLS `reqwest::Client` for `expected_spki`, building and
+    /// caching one on first use (or after a SPKI change). Keeps `Resumption::disabled()` on the
+    /// underlying rustls `ClientConfig` so new connections always present the client certificate
+    /// to Apollo/Sunshine while live HTTP/1.1 keep-alive connections skip repeated TLS handshakes.
+    fn get_or_build_pinned_https_client(
+        &self,
+        expected_spki: &str,
+    ) -> Result<reqwest::Client, StreamError> {
+        let normalized = normalize_and_validate_spki(expected_spki)?;
+        if let Ok(guard) = self.cached_https_client.read() {
+            if let Some((ref cached_spki, ref client)) = *guard {
+                if constant_time_eq_bytes(cached_spki.as_bytes(), normalized.as_bytes()) {
+                    return Ok(client.clone());
+                }
+            }
+        }
+        let client = self.build_pinned_https_client(&normalized)?;
+        if let Ok(mut guard) = self.cached_https_client.write() {
+            *guard = Some((normalized, client.clone()));
+        }
+        Ok(client)
     }
 
     fn require_pinned_spki(&self) -> Result<String, StreamError> {
@@ -1317,7 +1354,6 @@ impl ApolloClient {
             let resp = self
                 .http_client
                 .get(url)
-                .header(reqwest::header::CONNECTION, "close")
                 .timeout(timeout)
                 .send()
                 .await
@@ -1332,12 +1368,9 @@ impl ApolloClient {
         expected_spki: &str,
         timeout: Duration,
     ) -> Result<String, StreamError> {
-        // Build an isolated client per mTLS request alongside Resumption::disabled() to guarantee
-        // fresh client certificate presentation on every Apollo connection (preserve fix 57becb1).
-        let fresh_https = self.build_pinned_https_client(expected_spki)?;
-        let resp = fresh_https
+        let https_client = self.get_or_build_pinned_https_client(expected_spki)?;
+        let resp = https_client
             .get(url)
-            .header(reqwest::header::CONNECTION, "close")
             .timeout(timeout)
             .send()
             .await
@@ -1352,10 +1385,9 @@ impl ApolloClient {
         timeout: Duration,
     ) -> Result<String, StreamError> {
         let expected_spki = self.require_pinned_spki()?;
-        let fresh_https = self.build_pinned_https_client(&expected_spki)?;
-        let resp = fresh_https
+        let https_client = self.get_or_build_pinned_https_client(&expected_spki)?;
+        let resp = https_client
             .post(url)
-            .header(reqwest::header::CONNECTION, "close")
             .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(body.to_string())
             .timeout(timeout)
@@ -1964,5 +1996,56 @@ fn hex_nibble(b: u8) -> Result<u8, StreamError> {
         _ => Err(StreamError::InvalidArgument(format!(
             "invalid hex character: 0x{b:02x}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apollo_client_caches_pinned_https_client_and_invalidates_on_pin_change() {
+        let identity = ClientIdentity::generate_ephemeral().expect("ephemeral identity");
+        let spki_a =
+            "spki-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let spki_b =
+            "spki-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        let client = ApolloClient::with_default_ports("127.0.0.1", identity)
+            .expect("create ApolloClient")
+            .with_pinned_server_spki(spki_a);
+
+        // First call builds and populates the cached pinned HTTPS client.
+        assert!(client.cached_https_client.read().unwrap().is_none());
+        let _ = client
+            .get_or_build_pinned_https_client(spki_a)
+            .expect("build cached HTTPS client");
+        assert_eq!(
+            client
+                .cached_https_client
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|(s, _)| s.as_str()),
+            Some(spki_a)
+        );
+
+        // Updating pinned SPKI invalidates the stale cached client until rebuilt.
+        client
+            .set_pinned_server_spki(spki_b)
+            .expect("update pinned SPKI");
+        assert!(client.cached_https_client.read().unwrap().is_none());
+        let _ = client
+            .get_or_build_pinned_https_client(spki_b)
+            .expect("rebuild cached HTTPS client");
+        assert_eq!(
+            client
+                .cached_https_client
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|(s, _)| s.as_str()),
+            Some(spki_b)
+        );
     }
 }
