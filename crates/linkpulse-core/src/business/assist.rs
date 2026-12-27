@@ -1594,16 +1594,7 @@ impl AssistModule {
         event: &AssistRevocationEvent,
         spki_to_revoke: Option<&str>,
     ) -> Result<(), FoundationError> {
-        let callback = self
-            .revocation_callback
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = callback {
-            cb(event.clone());
-        }
-        let _ = self.revocation_tx.send(event.clone());
-
+        let mut auth_result = Ok(());
         if let (Some(session_id), Some(spki)) = (
             event.session_id,
             spki_to_revoke.map(str::trim).filter(|s| !s.is_empty()),
@@ -1623,10 +1614,21 @@ impl AssistModule {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(auth) = authority {
-                auth.revoke_session(session_id, spki, &event.reason).await?;
+                auth_result = auth.revoke_session(session_id, spki, &event.reason).await;
             }
         }
-        Ok(())
+
+        let callback = self
+            .revocation_callback
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = callback {
+            cb(event.clone());
+        }
+        let _ = self.revocation_tx.send(event.clone());
+
+        auth_result
     }
 }
 

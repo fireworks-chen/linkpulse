@@ -3149,7 +3149,7 @@ async fn i14_control_client_relay_provider_and_host_tunnel_end_to_end_over_ws_re
         waiting_peers: Arc<Mutex<HashMap<(Uuid, Uuid, String), oneshot::Sender<WebSocket>>>>,
     }
 
-    async fn bridge_two_ws(mut a: WebSocket, mut b: WebSocket) {
+    async fn bridge_two_ws(a: WebSocket, b: WebSocket) {
         let (mut a_tx, mut a_rx) = a.split();
         let (mut b_tx, mut b_rx) = b.split();
         let a2b = async {
