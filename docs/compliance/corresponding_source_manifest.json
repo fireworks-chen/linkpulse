@@ -1,0 +1,194 @@
+{
+  "schema_version": 1,
+  "document": "LinkPulse GPLv3 / LGPL Corresponding Source Contract Manifest",
+  "notice_document": "THIRD_PARTY_NOTICES.md",
+  "combined_distribution_license": "GPL-3.0",
+  "written_offer_years": 3,
+  "written_offer_contact": "https://github.com/fireworks-chen/linkpulse/issues",
+  "release_gate_requirements": {
+    "require_valid_manifest_in_ci": true,
+    "require_verified_engine_sha256_stamp_before_publish": true,
+    "forbid_publish_when_allow_missing_engine": true,
+    "forbid_publish_when_allow_unverified_engine_sha": true,
+    "require_release_provenance_artifact": true,
+    "reject_placeholder_patterns": [
+      "TBD",
+      "TODO",
+      "PLACEHOLDER",
+      "CHANGEME",
+      "UNKNOWN",
+      "N/A",
+      "example.com"
+    ]
+  },
+  "components": [
+    {
+      "id": "linkpulse",
+      "name": "LinkPulse Monorepo (Desktop, Services, Core, FFI, Server)",
+      "license": "GPL-3.0-or-later",
+      "provenance_scope": "in_repo_verified",
+      "platforms": [
+        "windows",
+        "macos",
+        "linux"
+      ],
+      "source_repository": "https://github.com/fireworks-chen/linkpulse",
+      "source_ref_policy": "Exact release git tag and 40-hex commit SHA recorded in GitHub Release notes and attached corresponding-source provenance artifact",
+      "build_recipe": {
+        "files": [
+          "Cargo.toml",
+          "Cargo.lock",
+          "package.json",
+          "pnpm-lock.yaml",
+          "scripts/windows/installer.nsi",
+          "scripts/macos/package_and_notarize.sh",
+          ".github/workflows/build-windows-allinone.yml",
+          ".github/workflows/build-macos-allinone.yml",
+          ".github/workflows/build-windows-host.yml"
+        ],
+        "notes": "Complete source tree, Cargo/pnpm lockfiles, and installer packaging scripts reside directly in this repository."
+      }
+    },
+    {
+      "id": "moonlight-common-c",
+      "name": "moonlight-common-c (including vendored ENet and nanors)",
+      "license": "GPL-3.0-or-later",
+      "provenance_scope": "in_repo_verified",
+      "platforms": [
+        "windows",
+        "macos",
+        "ios",
+        "android"
+      ],
+      "in_repo_path": "third_party/moonlight-common-c",
+      "source_repository": "https://github.com/moonlight-stream/moonlight-common-c",
+      "pinned_git_tree_sha": "5836567e1c5e3412bf6ded4ddd67658767b16172",
+      "custom_network_patches": 0,
+      "verification": {
+        "command": "git rev-parse HEAD:third_party/moonlight-common-c",
+        "must_equal": "5836567e1c5e3412bf6ded4ddd67658767b16172",
+        "working_tree_must_be_clean": true
+      }
+    },
+    {
+      "id": "linkpulse-engine-win",
+      "name": "LinkPulse Windows Headless Streaming Engine (Apollo / Sunshine derived)",
+      "license": "GPL-3.0-only",
+      "provenance_scope": "ci_bundled_external",
+      "platforms": [
+        "windows"
+      ],
+      "binary_artifact": "linkpulse-engine-win-x64.zip",
+      "embedded_binary_path": "core/linkpulse-engine.exe",
+      "source_repository": "https://github.com/fireworks-chen/linkpulse-engine-win",
+      "default_release_tag": "v0.1.0-win-engine",
+      "upstream_projects": [
+        {
+          "name": "ClassicOldSong/Apollo",
+          "repository": "https://github.com/ClassicOldSong/Apollo",
+          "license": "GPL-3.0-only"
+        },
+        {
+          "name": "LizardByte/Sunshine",
+          "repository": "https://github.com/LizardByte/Sunshine",
+          "license": "GPL-3.0-only"
+        }
+      ],
+      "corresponding_source_requirements": {
+        "source_archive_url_template": "https://github.com/{engine_repo}/archive/refs/tags/{engine_release_tag}.tar.gz",
+        "required_metadata_fields": [
+          "source_repository",
+          "release_tag",
+          "commit_sha",
+          "source_archive_url",
+          "patch_set_reference",
+          "build_recipe",
+          "archive_sha256",
+          "binary_sha256"
+        ],
+        "require_accessible_source_ref_in_ci": true,
+        "require_sha256_verification_stamp": true,
+        "require_provenance_artifact_attachment": true,
+        "patch_and_recipe_policy": "CI release builds MUST verify that the exact external engine tag resolves to a concrete commit SHA with accessible corresponding source, Apollo/Sunshine patch tree, and build recipe (CMake/workflow files) and attach the concrete provenance JSON artifact to the GitHub Release."
+      }
+    },
+    {
+      "id": "linkpulse-engine-mac",
+      "name": "LinkPulse macOS arm64 Headless Streaming Engine (Sunshine derived)",
+      "license": "GPL-3.0-only",
+      "provenance_scope": "ci_bundled_external",
+      "platforms": [
+        "macos"
+      ],
+      "binary_artifact": "linkpulse-mac-engine-arm64.tar.gz",
+      "embedded_binary_path": "Contents/MacOS/linkpulse-mac-engine",
+      "source_repository": "https://github.com/fireworks-chen/linkpulse-engine-mac",
+      "default_release_tag": "v0.1.0-mac-engine",
+      "upstream_projects": [
+        {
+          "name": "LizardByte/Sunshine",
+          "repository": "https://github.com/LizardByte/Sunshine",
+          "license": "GPL-3.0-only"
+        }
+      ],
+      "corresponding_source_requirements": {
+        "source_archive_url_template": "https://github.com/{engine_repo}/archive/refs/tags/{engine_release_tag}.tar.gz",
+        "required_metadata_fields": [
+          "source_repository",
+          "release_tag",
+          "commit_sha",
+          "source_archive_url",
+          "patch_set_reference",
+          "build_recipe",
+          "archive_sha256",
+          "binary_sha256"
+        ],
+        "require_accessible_source_ref_in_ci": true,
+        "require_sha256_verification_stamp": true,
+        "require_provenance_artifact_attachment": true,
+        "patch_and_recipe_policy": "CI release builds MUST verify that the exact external engine tag resolves to a concrete commit SHA with accessible corresponding source, Sunshine Apple Silicon patches, and build recipe (CMake/workflow files) and attach the concrete provenance JSON artifact to the GitHub Release."
+      }
+    },
+    {
+      "id": "ffmpeg-windows-shared",
+      "name": "FFmpeg 7.1.1 Shared Decoder Libraries (Windows All-in-One Installer Only)",
+      "license": "GPL-3.0",
+      "lgpl_upgrade_clause": "LGPL/GPL FFmpeg libraries compiled with --enable-gpl --enable-version3; redistributed under GNU GPL-3.0",
+      "provenance_scope": "ci_bundled_external",
+      "platforms": [
+        "windows"
+      ],
+      "version": "7.1.1",
+      "upstream_git_tag": "n7.1.1",
+      "binary_distribution": {
+        "provider": "GyanD/codexffmpeg",
+        "release_page": "https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1",
+        "archive_url": "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip",
+        "pinned_archive_sha256": "9f28727e8b472a04c1d2e520aaa425dca82721b995139b35710091130ea6e699",
+        "bundled_dlls": [
+          "avcodec-61.dll",
+          "avutil-59.dll",
+          "swresample-5.dll",
+          "swscale-8.dll"
+        ],
+        "bundled_notice_files": [
+          "FFMPEG-LICENSE.txt",
+          "FFMPEG-README.txt"
+        ]
+      },
+      "corresponding_source_requirements": {
+        "official_source_tarball_url": "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz",
+        "official_git_repository": "https://git.ffmpeg.org/ffmpeg.git",
+        "official_git_tag": "n7.1.1",
+        "build_recipe_repository": "https://github.com/GyanD/codexffmpeg",
+        "required_configure_flags": [
+          "--enable-gpl",
+          "--enable-version3"
+        ],
+        "require_configure_flags_extraction_from_readme": true,
+        "require_source_tarball_accessibility_check_in_ci": true,
+        "require_provenance_artifact_attachment": true
+      }
+    }
+  ]
+}

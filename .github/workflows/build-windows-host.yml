@@ -7,21 +7,98 @@ on:
         description: "Release tag to publish/update (e.g. win-host-latest or v0.2.0)"
         required: false
         default: "win-host-latest"
+      allow_missing_engine:
+        description: "Unused on host-only bundle; setting true HARD-DISABLES GitHub Release publishing"
+        type: boolean
+        required: false
+        default: false
+      allow_unverified_engine_sha:
+        description: "Unused on host-only bundle; setting true HARD-DISABLES GitHub Release publishing"
+        type: boolean
+        required: false
+        default: false
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows-host:
     name: Build Windows x64 Host Service & CLI Bundle
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      is_formal_release: ${{ steps.release_gate.outputs.is_formal_release }}
+      allow_release_publish: ${{ steps.release_gate.outputs.allow_release_publish }}
+      release_tag: ${{ steps.release_gate.outputs.release_tag }}
+      compliance_verified: ${{ steps.stage_bundle.outputs.compliance_verified }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Enforce formal release security and compliance gates
+        id: release_gate
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Test-Truthy([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+            return @("true", "1", "yes", "on") -contains $Value.Trim().ToLowerInvariant()
+          }
+
+          $isTagRef = ($env:REF_TYPE -eq "tag") -or ($env:REF_FULL -like "refs/tags/*")
+          $isReleaseEvent = ($env:EVENT_NAME -eq "release")
+          $isNonDispatch = ($env:EVENT_NAME -ne "workflow_dispatch")
+          $isFormalTagInput = (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) -and ($env:INPUT_RELEASE_TAG.Trim() -match "^v[0-9]")
+          $isFormalRelease = $isTagRef -or $isReleaseEvent -or $isNonDispatch -or $isFormalTagInput
+
+          $allowMissing = Test-Truthy $env:ALLOW_MISSING_ENGINE
+          $allowUnverifiedSha = Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA
+
+          if ($isFormalRelease) {
+            if ($allowMissing) {
+              throw "RELEASE GATE BLOCKED: allow_missing_engine is strictly forbidden on formal tag/release builds!"
+            }
+            if ($allowUnverifiedSha) {
+              throw "RELEASE GATE BLOCKED: allow_unverified_engine_sha is strictly forbidden on formal tag/release builds!"
+            }
+          }
+
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md", "docs/compliance/corresponding_source_manifest.json")) {
+            if (-not (Test-Path $complianceFile) -or (Get-Item $complianceFile).Length -le 0) {
+              throw "COMPLIANCE GATE BLOCKED: Required GPLv3 file '$complianceFile' is missing or empty!"
+            }
+          }
+
+          $resolvedTag = $env:INPUT_RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($resolvedTag)) {
+            if ($env:REF_TYPE -eq "tag") {
+              $resolvedTag = $env:REF_NAME
+            } else {
+              $resolvedTag = "win-host-latest"
+            }
+          }
+
+          $formalValue = if ($isFormalRelease) { "true" } else { "false" }
+          $allowPublishValue = if ((-not $allowMissing) -and (-not $allowUnverifiedSha)) { "true" } else { "false" }
+
+          "IS_FORMAL_RELEASE=$formalValue" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "is_formal_release=$formalValue" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "allow_release_publish=$allowPublishValue" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "release_tag=$resolvedTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,11 +116,28 @@ jobs:
       - name: Build release linkpulse-service.exe and linkpulse-host.exe
         run: cargo build --release -p linkpulse-host-win --bin linkpulse-service --bin linkpulse-host
 
-      - name: Stage Windows host bundle
+      - name: Stage Windows host bundle and verify compliance
+        id: stage_bundle
         shell: pwsh
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.release_gate.outputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+
+          function Test-Truthy([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+            return @("true", "1", "yes", "on") -contains $Value.Trim().ToLowerInvariant()
+          }
+
+          $allowMissing = Test-Truthy $env:ALLOW_MISSING_ENGINE
+          $allowUnverifiedSha = Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA
+
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md", "docs/compliance/corresponding_source_manifest.json")) {
             if (-not (Test-Path $complianceFile) -or (Get-Item $complianceFile).Length -le 0) {
               throw "COMPLIANCE GATE BLOCKED: Required GPLv3 file '$complianceFile' is missing or empty!"
             }
@@ -60,50 +154,215 @@ jobs:
           Copy-Item "scripts/windows/3_环境自检.bat" "$stage/3_环境自检.bat"
           Copy-Item "LICENSE" "$stage/LICENSE"
           Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
+          Copy-Item "docs/compliance/corresponding_source_manifest.json" "$stage/corresponding_source_manifest.json"
 
-          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md", "corresponding_source_manifest.json")) {
             if (-not (Test-Path "$stage/$complianceFile") -or (Get-Item "$stage/$complianceFile").Length -le 0) {
               throw "COMPLIANCE GATE BLOCKED: Failed to stage required GPLv3 file '$complianceFile'!"
             }
           }
 
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -StagingDir $stage
+          if ($LASTEXITCODE -ne 0) {
+            throw "COMPLIANCE GATE BLOCKED: verify-release.ps1 failed on staged host bundle!"
+          }
+
           $zipPath = "dist/LinkPulse-Windows-Host-x64.zip"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
-          Get-FileHash $zipPath -Algorithm SHA256 | Format-List
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  LinkPulse-Windows-Host-x64.zip" | Out-File -FilePath "dist/LinkPulse-Windows-Host-x64.zip.sha256" -Encoding ascii
+          Write-Host "LinkPulse-Windows-Host-x64.zip SHA-256: $zipHash"
+
+          $stampPath = "dist/engine-sha256-verified.stamp.json"
+          $provPath = "dist/corresponding-source-provenance-windows-host.json"
+          if (Test-Path $stampPath) { Remove-Item -Force $stampPath }
+          if (Test-Path $provPath) { Remove-Item -Force $provPath }
+
+          if ((-not $allowMissing) -and (-not $allowUnverifiedSha)) {
+            $moonlightTree = (git rev-parse HEAD:third_party/moonlight-common-c).Trim()
+            $stamp = [ordered]@{
+              schema_version              = 1
+              verified                    = $true
+              platform                    = "windows-x64-host-only"
+              bundles_external_engine     = $false
+              archive_file                = "LinkPulse-Windows-Host-x64.zip"
+              archive_sha256              = $zipHash
+              allow_missing_engine        = $false
+              allow_unverified_engine_sha = $false
+              github_sha                  = $env:GITHUB_SHA
+              workflow_run_id             = $env:GITHUB_RUN_ID
+              verified_at_utc             = [DateTime]::UtcNow.ToString("o")
+            }
+            [System.IO.File]::WriteAllText($stampPath, ($stamp | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+
+            $prov = [ordered]@{
+              schema_version    = 1
+              platform          = "windows-x64-host-only"
+              release_tag       = $env:RELEASE_TAG
+              generated_at_utc  = [DateTime]::UtcNow.ToString("o")
+              contract_manifest = "docs/compliance/corresponding_source_manifest.json"
+              notice_document   = "THIRD_PARTY_NOTICES.md"
+              linkpulse         = [ordered]@{
+                source_repository = "https://github.com/fireworks-chen/linkpulse"
+                commit_sha        = $env:GITHUB_SHA
+                ref_name          = $env:GITHUB_REF_NAME
+                license           = "GPL-3.0-or-later"
+              }
+              moonlight_common_c = [ordered]@{
+                source_repository   = "https://github.com/moonlight-stream/moonlight-common-c"
+                in_repo_path        = "third_party/moonlight-common-c"
+                pinned_git_tree_sha = $moonlightTree
+                custom_patches      = 0
+                license             = "GPL-3.0-or-later"
+              }
+              bundles_external_engine = $false
+              archive_sha256          = $zipHash
+            }
+            [System.IO.File]::WriteAllText($provPath, ($prov | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+            "compliance_verified=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "compliance_verified=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: LinkPulse-Windows-Host-x64
-          path: dist/LinkPulse-Windows-Host-x64.zip
+          path: |
+            dist/LinkPulse-Windows-Host-x64.zip
+            dist/LinkPulse-Windows-Host-x64.zip.sha256
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Upload verified release bundle for publish job
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          github.event.inputs.allow_missing_engine != 'true' &&
+          github.event.inputs.allow_unverified_engine_sha != 'true' &&
+          steps.release_gate.outputs.allow_release_publish == 'true' &&
+          steps.stage_bundle.outputs.compliance_verified == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkPulse-Windows-Host-x64-release-bundle
+          path: |
+            dist/LinkPulse-Windows-Host-x64.zip
+            dist/LinkPulse-Windows-Host-x64.zip.sha256
+            dist/engine-sha256-verified.stamp.json
+            dist/corresponding-source-provenance-windows-host.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Verified Windows Host GitHub Release
+    needs: build-windows-host
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    if: >-
+      success() &&
+      inputs.allow_missing_engine != true &&
+      inputs.allow_unverified_engine_sha != true &&
+      github.event.inputs.allow_missing_engine != 'true' &&
+      github.event.inputs.allow_unverified_engine_sha != 'true' &&
+      needs.build-windows-host.outputs.allow_release_publish == 'true' &&
+      needs.build-windows-host.outputs.compliance_verified == 'true'
+
+    steps:
+      - name: Checkout repository
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          needs.build-windows-host.outputs.compliance_verified == 'true'
+        uses: actions/checkout@v4
+
+      - name: Download verified release bundle
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          needs.build-windows-host.outputs.compliance_verified == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: LinkPulse-Windows-Host-x64-release-bundle
+          path: dist
+
+      - name: Verify stamp, provenance artifact, and Publish GitHub Release
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          github.event.inputs.allow_missing_engine != 'true' &&
+          github.event.inputs.allow_unverified_engine_sha != 'true' &&
+          needs.build-windows-host.outputs.allow_release_publish == 'true' &&
+          needs.build-windows-host.outputs.compliance_verified == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ needs.build-windows-host.outputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
         run: |
-          $tag = "${{ github.event.inputs.release_tag }}"
-          if (-not $tag) {
-            if ("${{ github.ref_type }}" -eq "tag") {
-              $tag = "${{ github.ref_name }}"
-            } else {
-              $tag = "win-host-latest"
+          $ErrorActionPreference = "Stop"
+
+          function Test-Truthy([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+            return @("true", "1", "yes", "on") -contains $Value.Trim().ToLowerInvariant()
+          }
+
+          if ((Test-Truthy $env:ALLOW_MISSING_ENGINE) -or (Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA)) {
+            throw "RELEASE PUBLISH BLOCKED: GitHub Release publication is HARD-DISABLED whenever allow_missing_engine or allow_unverified_engine_sha is enabled!"
+          }
+
+          $zipPath = "dist/LinkPulse-Windows-Host-x64.zip"
+          $zipShaPath = "dist/LinkPulse-Windows-Host-x64.zip.sha256"
+          $stampPath = "dist/engine-sha256-verified.stamp.json"
+          $provPath = "dist/corresponding-source-provenance-windows-host.json"
+
+          foreach ($req in @($zipPath, $zipShaPath, $stampPath, $provPath, "docs/compliance/corresponding_source_manifest.json")) {
+            if (-not (Test-Path $req) -or (Get-Item $req).Length -le 0) {
+              throw "RELEASE PUBLISH BLOCKED: Missing verified release artifact: $req"
             }
+          }
+
+          $stamp = Get-Content -Raw -Path $stampPath | ConvertFrom-Json
+          if (($stamp.verified -ne $true) -or
+              ($stamp.allow_missing_engine -ne $false) -or
+              ($stamp.allow_unverified_engine_sha -ne $false) -or
+              ($stamp.github_sha -ne $env:GITHUB_SHA) -or
+              ($stamp.archive_sha256 -notmatch "^[0-9a-f]{64}$")) {
+            throw "RELEASE PUBLISH BLOCKED: Verification stamp failed validation!"
+          }
+
+          $expectedHash = ((Get-Content -Raw -Path $zipShaPath).Trim() -split "\s+")[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash -or $actualHash -ne $stamp.archive_sha256) {
+            throw "RELEASE PUBLISH BLOCKED: LinkPulse-Windows-Host-x64.zip SHA-256 mismatch!"
+          }
+
+          $tag = $env:RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "RELEASE PUBLISH BLOCKED: Empty release tag!"
           }
 
           $notes = @(
             '## 瞬连 LinkPulse — Windows 11 被控服务与命令行工具包 (x64)',
             '',
-            '包含 `linkpulse-service.exe`（Session 0 系统服务 + Named Pipe IPC + SudoVDA 驱动注册助手）与 `linkpulse-host.exe` CLI 工具。',
+            "包含 `linkpulse-service.exe`（Session 0 系统服务 + Named Pipe IPC + SudoVDA 驱动注册助手）与 `linkpulse-host.exe` CLI 工具（SHA-256: ``${actualHash}``）。",
             '桌面用户推荐直接使用一体化安装包 `LinkPulse-Setup-x64.exe`。',
             '',
             '- 局域网放行端口（Private/Domain）：TCP `48184,48189,48191,48210`；UDP `48198-48200,48210,5353`',
             "- Commit: ${{ github.sha }}",
+            '- Corresponding Source & Verification Artifacts: attached `corresponding-source-provenance-windows-host.json` & `engine-sha256-verified.stamp.json`',
             '- License: GPL-3.0-or-later'
           ) -join "`n"
           [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $assets = @(
+            $zipPath,
+            $zipShaPath,
+            $provPath,
+            $stampPath
+          )
 
           $exists = $false
           try {
@@ -112,10 +371,10 @@ jobs:
           } catch {}
 
           if ($exists) {
-            gh release upload $tag "dist/LinkPulse-Windows-Host-x64.zip" --clobber
+            gh release upload $tag @assets --clobber
             gh release edit $tag --title "LinkPulse Windows Host ($tag)" --notes-file "dist/release-notes.md" --prerelease
           } else {
-            gh release create $tag "dist/LinkPulse-Windows-Host-x64.zip" `
+            gh release create $tag @assets `
               --title "LinkPulse Windows Host ($tag)" `
               --notes-file "dist/release-notes.md" `
               --prerelease `

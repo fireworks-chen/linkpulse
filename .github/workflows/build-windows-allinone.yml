@@ -16,12 +16,12 @@ on:
         required: false
         default: "v0.1.0-win-engine"
       allow_missing_engine:
-        description: "Allow building desktop+service installer if external engine release is not published yet (dev-only; emits warning)"
+        description: "Dev-only workflow artifact build without external engine (HARD-DISABLES GitHub Release publishing)"
         type: boolean
         required: false
         default: false
       allow_unverified_engine_sha:
-        description: "Dev-only switch: allow continuing if external engine .sha256 checksum file is missing (mismatch ALWAYS fails)"
+        description: "Dev-only workflow artifact build when engine .sha256 is missing (mismatch ALWAYS fails; HARD-DISABLES GitHub Release publishing)"
         type: boolean
         required: false
         default: false
@@ -30,22 +30,33 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows-allinone:
     name: Build Windows x64 All-in-One Setup (.exe)
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      is_formal_release: ${{ steps.release_gate.outputs.is_formal_release }}
+      allow_release_publish: ${{ steps.release_gate.outputs.allow_release_publish }}
+      release_tag: ${{ steps.release_gate.outputs.release_tag }}
+      has_core_engine: ${{ steps.stage_payload.outputs.has_core_engine }}
+      engine_sha256_verified: ${{ steps.stage_payload.outputs.engine_sha256_verified }}
+      provenance_verified: ${{ steps.provenance.outputs.provenance_verified }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Enforce formal release security and compliance gates
+        id: release_gate
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
           REF_FULL: ${{ github.ref }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
@@ -69,22 +80,55 @@ jobs:
 
           if ($isFormalRelease) {
             if ($allowMissing) {
-              throw "RELEASE GATE BLOCKED: allow_missing_engine is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)."
+              throw "RELEASE GATE BLOCKED: allow_missing_engine is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs; GitHub Release publishing is ALWAYS disabled when enabled)."
             }
             if ($allowUnverifiedSha) {
-              throw "RELEASE GATE BLOCKED: allow_unverified_engine_sha is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)."
+              throw "RELEASE GATE BLOCKED: allow_unverified_engine_sha is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs; GitHub Release publishing is ALWAYS disabled when enabled)."
             }
           }
 
-          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md", "docs/compliance/corresponding_source_manifest.json")) {
             if (-not (Test-Path $complianceFile) -or (Get-Item $complianceFile).Length -le 0) {
-              throw "COMPLIANCE GATE BLOCKED: Required GPLv3 file '$complianceFile' is missing or empty!"
+              throw "COMPLIANCE GATE BLOCKED: Required GPLv3 compliance file '$complianceFile' is missing or empty!"
+            }
+          }
+
+          $manifest = Get-Content -Raw -Path "docs/compliance/corresponding_source_manifest.json" | ConvertFrom-Json
+          if ($manifest.schema_version -lt 1) {
+            throw "COMPLIANCE GATE BLOCKED: Invalid docs/compliance/corresponding_source_manifest.json schema_version!"
+          }
+          $moonlightEntry = $manifest.components | Where-Object { $_.id -eq "moonlight-common-c" } | Select-Object -First 1
+          if (-not $moonlightEntry) {
+            throw "COMPLIANCE GATE BLOCKED: corresponding_source_manifest.json missing moonlight-common-c component!"
+          }
+          $actualMoonlightTree = (git rev-parse HEAD:third_party/moonlight-common-c).Trim()
+          if ($actualMoonlightTree -ne $moonlightEntry.pinned_git_tree_sha) {
+            throw "COMPLIANCE GATE BLOCKED: third_party/moonlight-common-c tree SHA mismatch! expected=$($moonlightEntry.pinned_git_tree_sha) actual=$actualMoonlightTree"
+          }
+          $noticesText = Get-Content -Raw -Path "THIRD_PARTY_NOTICES.md"
+          if ($noticesText.IndexOf("docs/compliance/corresponding_source_manifest.json", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            throw "COMPLIANCE GATE BLOCKED: THIRD_PARTY_NOTICES.md must reference docs/compliance/corresponding_source_manifest.json!"
+          }
+
+          $resolvedTag = $env:INPUT_RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($resolvedTag)) {
+            if ($env:REF_TYPE -eq "tag") {
+              $resolvedTag = $env:REF_NAME
+            } else {
+              $resolvedTag = "win-allinone-latest"
             }
           }
 
           $formalValue = if ($isFormalRelease) { "true" } else { "false" }
+          $allowPublishValue = if ((-not $allowMissing) -and (-not $allowUnverifiedSha)) { "true" } else { "false" }
+
           "IS_FORMAL_RELEASE=$formalValue" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Release gate verified: event=$($env:EVENT_NAME) ref_type=$($env:REF_TYPE) ref=$($env:REF_FULL) is_formal_release=$formalValue"
+          "ALLOW_RELEASE_PUBLISH=$allowPublishValue" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "is_formal_release=$formalValue" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "allow_release_publish=$allowPublishValue" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "release_tag=$resolvedTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "Release gate verified: event=$($env:EVENT_NAME) ref_type=$($env:REF_TYPE) ref=$($env:REF_FULL) is_formal_release=$formalValue allow_release_publish=$allowPublishValue release_tag=$resolvedTag"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -162,6 +206,7 @@ jobs:
           cargo build --release -p linkpulse-server
 
       - name: Stage all-in-one payload, de-shelled engine, FFmpeg DLLs, and App-Local CRT
+        id: stage_payload
         shell: pwsh
         env:
           ENGINE_REPO: ${{ inputs.engine_repo || 'fireworks-chen/linkpulse-engine-win' }}
@@ -170,6 +215,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_FULL: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
           ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
           ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
           ENGINE_REPO_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
@@ -203,6 +250,9 @@ jobs:
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path "$stage/core", "$stage/tools" | Out-Null
 
+          $stampPath = "dist/engine-sha256-verified.stamp.json"
+          if (Test-Path $stampPath) { Remove-Item -Force $stampPath }
+
           $desktopCandidates = @(
             "target/release/linkpulse-desktop.exe",
             "apps/desktop/src-tauri/target/release/linkpulse-desktop.exe"
@@ -225,6 +275,10 @@ jobs:
             if (-not (Test-Path "$stage/$complianceFile") -or (Get-Item "$stage/$complianceFile").Length -le 0) {
               throw "Failed to stage required GPLv3 compliance file '$complianceFile'!"
             }
+          }
+          Copy-Item "docs/compliance/corresponding_source_manifest.json" "$stage/corresponding_source_manifest.json"
+          if (-not (Test-Path "$stage/corresponding_source_manifest.json") -or (Get-Item "$stage/corresponding_source_manifest.json").Length -le 0) {
+            throw "Failed to stage corresponding_source_manifest.json!"
           }
 
           # Bundle app-local MSVC runtime DLLs so end-users NEVER need VC++ Redistributable installed.
@@ -257,9 +311,17 @@ jobs:
           }
 
           # Supply-chain pinned FFmpeg 7.1.1 GPLv3 shared decoder DLLs + LICENSE + README.txt.
-          # Download or SHA-256 verification failures MUST fail the build (never warn-and-continue).
+          # Cross-check URL and SHA-256 against docs/compliance/corresponding_source_manifest.json.
+          $manifest = Get-Content -Raw -Path "docs/compliance/corresponding_source_manifest.json" | ConvertFrom-Json
+          $ffmpegManifest = $manifest.components | Where-Object { $_.id -eq "ffmpeg-windows-shared" } | Select-Object -First 1
+          if (-not $ffmpegManifest) {
+            throw "COMPLIANCE GATE BLOCKED: corresponding_source_manifest.json missing ffmpeg-windows-shared component!"
+          }
           $expectedFfmpegSha256 = "9F28727E8B472A04C1D2E520AAA425DCA82721B995139B35710091130EA6E699".ToLowerInvariant()
-          $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip"
+          if ($ffmpegManifest.binary_distribution.pinned_archive_sha256.ToLowerInvariant() -ne $expectedFfmpegSha256) {
+            throw "COMPLIANCE GATE BLOCKED: FFmpeg pinned SHA-256 mismatch between workflow and corresponding_source_manifest.json!"
+          }
+          $ffmpegUrl = $ffmpegManifest.binary_distribution.archive_url
           $ffmpegZip = "dist/ffmpeg-7.1.1-win64-shared.zip"
           $ffmpegExtract = "dist/ffmpeg-extract"
           $requiredFfmpegDlls = @("avcodec-61.dll", "avutil-59.dll", "swresample-5.dll", "swscale-8.dll")
@@ -302,6 +364,16 @@ jobs:
           Copy-Item $ffmpegReadme.FullName "$stage/FFMPEG-README.txt"
           Write-Host "Bundled FFmpeg README.txt -> $stage/FFMPEG-README.txt"
 
+          # Extract and verify FFmpeg configure flags from README.txt for GPLv3 corresponding-source provenance.
+          $readmeText = Get-Content -Raw -Path "$stage/FFMPEG-README.txt"
+          $flagTokens = [regex]::Matches($readmeText, "--(?:enable|disable|prefix|arch|target-os|cc|cxx|extra-[a-z]+)[a-zA-Z0-9_=\-\./]*") |
+            ForEach-Object { $_.Value } | Select-Object -Unique
+          if (-not ($flagTokens -contains "--enable-gpl") -or -not ($flagTokens -contains "--enable-version3")) {
+            throw "COMPLIANCE GATE BLOCKED: Bundled FFMPEG-README.txt missing required --enable-gpl / --enable-version3 configure flags!"
+          }
+          ($flagTokens -join " ") | Out-File -FilePath "dist/ffmpeg-configure-flags.txt" -Encoding utf8
+          Write-Host "Extracted $($flagTokens.Count) FFmpeg configure flags from FFMPEG-README.txt"
+
           # Download de-shelled Windows engine archive from external repository release.
           # Cross-repo access to a private ENGINE_REPO requires secrets.ENGINE_REPO_TOKEN (contents:read).
           $engineZipUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/linkpulse-engine-win-x64.zip"
@@ -310,6 +382,10 @@ jobs:
           $engineZipPath = "dist/linkpulse-engine-win-x64.zip"
           $engineSumsPath = "dist/linkpulse-engine-SHA256SUMS.txt"
           $hasCoreEngine = $false
+          $verifiedSha = $false
+          $verifiedArchiveHash = ""
+          $verifiedSumUrl = ""
+          $engineBinaryHash = ""
           $engineHeaders = @{}
           if (-not [string]::IsNullOrWhiteSpace($env:ENGINE_REPO_TOKEN)) {
             $engineHeaders["Authorization"] = "Bearer $($env:ENGINE_REPO_TOKEN)"
@@ -325,7 +401,6 @@ jobs:
             Write-Host "Downloaded linkpulse-engine-win-x64.zip ($zipSize bytes)"
 
             # Strictly verify SHA-256 against published .sha256 or SHA256SUMS.txt.
-            $verifiedSha = $false
             foreach ($sumUrl in @($engineShaUrl, $engineSumsUrl)) {
               try {
                 Invoke-WebRequest -Uri $sumUrl -OutFile $engineSumsPath -Headers $engineHeaders -UseBasicParsing
@@ -338,6 +413,8 @@ jobs:
                   }
                   Write-Host "Verified SHA-256 for linkpulse-engine-win-x64.zip ($sumUrl): $actualHash"
                   $verifiedSha = $true
+                  $verifiedArchiveHash = $actualHash
+                  $verifiedSumUrl = $sumUrl
                   break
                 }
               } catch {
@@ -346,7 +423,7 @@ jobs:
             }
             if (-not $verifiedSha) {
               if ((-not $isFormalRelease) -and ($env:EVENT_NAME -eq "workflow_dispatch") -and $allowUnverifiedSha) {
-                Write-Host "::warning::External engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because non-tag workflow_dispatch debug switch allow_unverified_engine_sha=true was explicitly passed."
+                Write-Host "::warning::External engine .sha256 / SHA256SUMS.txt missing; continuing dev-only artifact build ONLY because allow_unverified_engine_sha=true was passed (GitHub Release publishing is HARD-DISABLED)."
               } else {
                 throw "Missing or unverifiable SHA-256 checksum file (.sha256 / SHA256SUMS.txt) for linkpulse-engine-win-x64.zip! Formal tag/release builds ALWAYS require verified SHA-256 (never silently skipped)."
               }
@@ -369,6 +446,8 @@ jobs:
               throw "Extracted engine archive does not contain linkpulse-engine.exe"
             }
 
+            $engineBinaryHash = (Get-FileHash "$stage/core/linkpulse-engine.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+
             # Verify byte-for-byte intact SudoVDA driver payload is present.
             $expectedDriverFiles = @("SudoVDA.inf", "SudoVDA.dll", "sudovda.cat", "nefconc.exe")
             foreach ($df in $expectedDriverFiles) {
@@ -383,23 +462,249 @@ jobs:
               throw
             }
             if ((-not $isFormalRelease) -and ($env:EVENT_NAME -eq "workflow_dispatch") -and $allowMissing) {
-              Write-Host "::warning::External engine release $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) unavailable ($($_.Exception.Message)). Continuing ONLY because non-tag workflow_dispatch debug switch allow_missing_engine=true was explicitly passed."
-              "Engine archive $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) was not available during this build.`nReason: $($_.Exception.Message)" |
+              Write-Host "::warning::External engine release $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) unavailable ($($_.Exception.Message)). Continuing dev-only artifact build ONLY because allow_missing_engine=true was passed (GitHub Release publishing is HARD-DISABLED)."
+              "Engine archive $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) was not available during this dev-only build.`nReason: $($_.Exception.Message)" |
                 Out-File -FilePath "$stage/core/ENGINE_NOT_BUNDLED.txt" -Encoding utf8
             } else {
               throw "Failed to fetch required de-shelled engine ($engineZipUrl): $($_.Exception.Message). Formal tag/release builds require a verified engine archive (allow_missing_engine is strictly limited to non-tag workflow_dispatch debug runs)."
             }
           }
 
-          if ($isFormalRelease -and (-not $hasCoreEngine)) {
+          if ($isFormalRelease -and ((-not $hasCoreEngine) -or (-not $verifiedSha))) {
             throw "RELEASE GATE BLOCKED: Formal tag/release build MUST bundle a SHA-256 verified linkpulse-engine.exe!"
           }
 
+          $stampProduced = $false
+          if ($hasCoreEngine -and $verifiedSha -and (-not $allowMissing) -and (-not $allowUnverifiedSha)) {
+            $stamp = [ordered]@{
+              schema_version              = 1
+              verified                    = $true
+              platform                    = "windows-x64"
+              engine_repo                 = $env:ENGINE_REPO
+              engine_release_tag          = $env:ENGINE_RELEASE_TAG
+              archive_file                = "linkpulse-engine-win-x64.zip"
+              archive_url                 = $engineZipUrl
+              archive_sha256              = $verifiedArchiveHash
+              checksum_source_url         = $verifiedSumUrl
+              binary_path                 = "core/linkpulse-engine.exe"
+              binary_sha256               = $engineBinaryHash
+              allow_missing_engine        = $false
+              allow_unverified_engine_sha = $false
+              github_sha                  = $env:GITHUB_SHA
+              workflow_run_id             = $env:GITHUB_RUN_ID
+              verified_at_utc             = [DateTime]::UtcNow.ToString("o")
+            }
+            $stampJson = $stamp | ConvertTo-Json -Depth 6
+            [System.IO.File]::WriteAllText($stampPath, $stampJson, [System.Text.UTF8Encoding]::new($false))
+            $stampProduced = $true
+            Write-Host "Produced engine SHA-256 verification stamp: $stampPath"
+          } else {
+            Write-Host "Engine SHA-256 verification stamp NOT produced (has_core_engine=$hasCoreEngine verified_sha=$verifiedSha allow_missing=$allowMissing allow_unverified_sha=$allowUnverifiedSha)."
+          }
+
+          $hasCoreLower = if ($hasCoreEngine) { "true" } else { "false" }
+          $stampLower = if ($stampProduced) { "true" } else { "false" }
           "HAS_CORE_ENGINE=$hasCoreEngine" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ENGINE_SHA256_VERIFIED=$stampLower" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "has_core_engine=$hasCoreLower" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "engine_sha256_verified=$stampLower" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Validate corresponding-source manifest and generate release provenance artifact
+        id: provenance
+        shell: pwsh
+        env:
+          ENGINE_REPO: ${{ inputs.engine_repo || 'fireworks-chen/linkpulse-engine-win' }}
+          ENGINE_RELEASE_TAG: ${{ inputs.engine_release_tag || 'v0.1.0-win-engine' }}
+          ENGINE_REPO_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.release_gate.outputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Test-Truthy([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+            return @("true", "1", "yes", "on") -contains $Value.Trim().ToLowerInvariant()
+          }
+
+          $allowMissing = Test-Truthy $env:ALLOW_MISSING_ENGINE
+          $allowUnverifiedSha = Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA
+          $provenancePath = "dist/corresponding-source-provenance-windows.json"
+          if (Test-Path $provenancePath) { Remove-Item -Force $provenancePath }
+
+          if ($allowMissing -or $allowUnverifiedSha) {
+            if ($env:IS_FORMAL_RELEASE -eq "true") {
+              throw "RELEASE GATE BLOCKED: Dev bypass flags are forbidden on formal releases!"
+            }
+            Write-Host "::warning::Dev exception switch active (allow_missing_engine=$allowMissing allow_unverified_engine_sha=$allowUnverifiedSha); skipping release provenance generation and keeping GitHub Release publishing HARD-DISABLED."
+            "provenance_verified=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+
+          $stampPath = "dist/engine-sha256-verified.stamp.json"
+          if (-not (Test-Path $stampPath)) {
+            throw "RELEASE GATE BLOCKED: Missing genuine engine SHA-256 verification stamp ($stampPath)!"
+          }
+          $stamp = Get-Content -Raw -Path $stampPath | ConvertFrom-Json
+          if ((-not $stamp.verified) -or ($stamp.archive_sha256 -notmatch "^[0-9a-f]{64}$") -or ($stamp.binary_sha256 -notmatch "^[0-9a-f]{64}$")) {
+            throw "RELEASE GATE BLOCKED: Invalid engine SHA-256 verification stamp!"
+          }
+
+          $manifest = Get-Content -Raw -Path "docs/compliance/corresponding_source_manifest.json" | ConvertFrom-Json
+          $placeholderPatterns = @($manifest.release_gate_requirements.reject_placeholder_patterns)
+          function Assert-NonPlaceholder([string]$FieldName, [string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) {
+              throw "PROVENANCE GATE BLOCKED: Required field '$FieldName' is empty!"
+            }
+            foreach ($pat in $placeholderPatterns) {
+              if ($Value -match ("(?i)(^|[^a-z0-9])" + [regex]::Escape($pat) + "([^a-z0-9]|$)")) {
+                throw "PROVENANCE GATE BLOCKED: Field '$FieldName' contains forbidden placeholder token '$pat': $Value"
+              }
+            }
+          }
+
+          $moonlightTree = (git rev-parse HEAD:third_party/moonlight-common-c).Trim()
+          $moonlightManifest = $manifest.components | Where-Object { $_.id -eq "moonlight-common-c" } | Select-Object -First 1
+          if ($moonlightTree -ne $moonlightManifest.pinned_git_tree_sha) {
+            throw "PROVENANCE GATE BLOCKED: moonlight-common-c tree SHA mismatch ($moonlightTree != $($moonlightManifest.pinned_git_tree_sha))"
+          }
+
+          $apiHeaders = @{
+            "Accept"     = "application/vnd.github+json"
+            "User-Agent" = "LinkPulse-Release-Provenance-Gate"
+          }
+          $apiToken = if (-not [string]::IsNullOrWhiteSpace($env:ENGINE_REPO_TOKEN)) { $env:ENGINE_REPO_TOKEN } else { $env:GH_TOKEN }
+          if (-not [string]::IsNullOrWhiteSpace($apiToken)) {
+            $apiHeaders["Authorization"] = "Bearer $apiToken"
+          }
+
+          $commitResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/commits/$($env:ENGINE_RELEASE_TAG)" -Headers $apiHeaders -Method Get
+          $engineCommitSha = "$($commitResp.sha)".Trim().ToLowerInvariant()
+          if ($engineCommitSha -notmatch "^[0-9a-f]{40}$") {
+            throw "PROVENANCE GATE BLOCKED: Could not resolve 40-hex commit SHA for $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG)!"
+          }
+
+          $engineSourceRepo = "https://github.com/$($env:ENGINE_REPO)"
+          $engineSourceArchiveUrl = "https://github.com/$($env:ENGINE_REPO)/archive/refs/tags/$($env:ENGINE_RELEASE_TAG).tar.gz"
+          $tarCheckHeaders = @{}
+          if (-not [string]::IsNullOrWhiteSpace($apiToken)) { $tarCheckHeaders["Authorization"] = "Bearer $apiToken" }
+          $tarHead = Invoke-WebRequest -Uri $engineSourceArchiveUrl -Method Head -Headers $tarCheckHeaders -UseBasicParsing
+          if ($tarHead.StatusCode -lt 200 -or $tarHead.StatusCode -ge 400) {
+            throw "PROVENANCE GATE BLOCKED: Engine corresponding source archive is inaccessible ($engineSourceArchiveUrl, status=$($tarHead.StatusCode))!"
+          }
+
+          # Discover build recipe in the tagged engine repository tree or embedded provenance file.
+          $embeddedProvPath = Get-ChildItem -Path "dist/win-allinone-stage/core" -Include "SOURCE_PROVENANCE.json", "corresponding-source.json" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          $patchSetRef = "$engineSourceRepo/tree/$engineCommitSha"
+          $buildRecipe = ""
+          if ($embeddedProvPath) {
+            $emb = Get-Content -Raw -Path $embeddedProvPath.FullName | ConvertFrom-Json
+            if ($emb.PSObject.Properties.Match("patch_set_reference").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.patch_set_reference)")) {
+              $patchSetRef = "$($emb.patch_set_reference)"
+            }
+            if ($emb.PSObject.Properties.Match("build_recipe").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.build_recipe)")) {
+              $buildRecipe = "$($emb.build_recipe)"
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($buildRecipe)) {
+            $rootEntries = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/contents?ref=$engineCommitSha" -Headers $apiHeaders -Method Get)
+            $recipeEntry = $rootEntries | Where-Object { @("CMakeLists.txt", ".github", "Makefile", "scripts", "build.ps1") -contains $_.name } | Select-Object -First 1
+            if (-not $recipeEntry) {
+              throw "PROVENANCE GATE BLOCKED: Could not locate build recipe (CMakeLists.txt/.github/Makefile/scripts) in $($env:ENGINE_REPO)@$engineCommitSha!"
+            }
+            $buildRecipe = "$engineSourceRepo/tree/$engineCommitSha/$($recipeEntry.name)"
+          }
+
+          # Verify FFmpeg 7.1.1 corresponding source tarball accessibility and extracted configure flags.
+          $ffmpegManifest = $manifest.components | Where-Object { $_.id -eq "ffmpeg-windows-shared" } | Select-Object -First 1
+          $ffmpegSourceTarball = $ffmpegManifest.corresponding_source_requirements.official_source_tarball_url
+          $ffmpegTarHead = Invoke-WebRequest -Uri $ffmpegSourceTarball -Method Head -UseBasicParsing
+          if ($ffmpegTarHead.StatusCode -lt 200 -or $ffmpegTarHead.StatusCode -ge 400) {
+            throw "PROVENANCE GATE BLOCKED: FFmpeg corresponding source tarball is inaccessible ($ffmpegSourceTarball)!"
+          }
+          $ffmpegFlags = (Get-Content -Raw -Path "dist/ffmpeg-configure-flags.txt").Trim()
+          if (($ffmpegFlags -notmatch "--enable-gpl") -or ($ffmpegFlags -notmatch "--enable-version3")) {
+            throw "PROVENANCE GATE BLOCKED: Extracted FFmpeg configure flags missing --enable-gpl and --enable-version3!"
+          }
+
+          Assert-NonPlaceholder "engine.source_repository" $engineSourceRepo
+          Assert-NonPlaceholder "engine.release_tag" $env:ENGINE_RELEASE_TAG
+          Assert-NonPlaceholder "engine.commit_sha" $engineCommitSha
+          Assert-NonPlaceholder "engine.source_archive_url" $engineSourceArchiveUrl
+          Assert-NonPlaceholder "engine.patch_set_reference" $patchSetRef
+          Assert-NonPlaceholder "engine.build_recipe" $buildRecipe
+          Assert-NonPlaceholder "ffmpeg.official_source_tarball_url" $ffmpegSourceTarball
+          Assert-NonPlaceholder "ffmpeg.configure_flags" $ffmpegFlags
+
+          $provenance = [ordered]@{
+            schema_version               = 1
+            platform                     = "windows-x64"
+            release_tag                  = $env:RELEASE_TAG
+            generated_at_utc             = [DateTime]::UtcNow.ToString("o")
+            contract_manifest            = "docs/compliance/corresponding_source_manifest.json"
+            notice_document              = "THIRD_PARTY_NOTICES.md"
+            linkpulse                    = [ordered]@{
+              source_repository = "https://github.com/fireworks-chen/linkpulse"
+              commit_sha        = $env:GITHUB_SHA
+              ref_name          = $env:GITHUB_REF_NAME
+              license           = "GPL-3.0-or-later"
+            }
+            moonlight_common_c           = [ordered]@{
+              source_repository   = "https://github.com/moonlight-stream/moonlight-common-c"
+              in_repo_path        = "third_party/moonlight-common-c"
+              pinned_git_tree_sha = $moonlightTree
+              custom_patches      = 0
+              license             = "GPL-3.0-or-later"
+            }
+            external_engine              = [ordered]@{
+              id                  = "linkpulse-engine-win"
+              license             = "GPL-3.0-only"
+              source_repository   = $engineSourceRepo
+              release_tag         = $env:ENGINE_RELEASE_TAG
+              commit_sha          = $engineCommitSha
+              source_archive_url  = $engineSourceArchiveUrl
+              patch_set_reference = $patchSetRef
+              build_recipe        = $buildRecipe
+              archive_sha256      = $stamp.archive_sha256
+              binary_sha256       = $stamp.binary_sha256
+              checksum_source_url = $stamp.checksum_source_url
+            }
+            ffmpeg_windows_shared        = [ordered]@{
+              version                   = $ffmpegManifest.version
+              license                   = $ffmpegManifest.license
+              binary_archive_url        = $ffmpegManifest.binary_distribution.archive_url
+              binary_archive_sha256     = $ffmpegManifest.binary_distribution.pinned_archive_sha256
+              official_source_tarball   = $ffmpegSourceTarball
+              official_git_repository   = $ffmpegManifest.corresponding_source_requirements.official_git_repository
+              official_git_tag          = $ffmpegManifest.corresponding_source_requirements.official_git_tag
+              build_recipe_repository   = $ffmpegManifest.corresponding_source_requirements.build_recipe_repository
+              configure_flags           = $ffmpegFlags
+              bundled_notice_files      = @("FFMPEG-LICENSE.txt", "FFMPEG-README.txt")
+            }
+          }
+
+          $provJson = $provenance | ConvertTo-Json -Depth 8
+          [System.IO.File]::WriteAllText($provenancePath, $provJson, [System.Text.UTF8Encoding]::new($false))
+          Copy-Item $provenancePath "dist/win-allinone-stage/CORRESPONDING-SOURCE-PROVENANCE.json"
+          "provenance_verified=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Validated corresponding-source provenance artifact: $provenancePath (engine commit=$engineCommitSha)"
+
+      - name: Run compliance and staged payload verification (verify-release.ps1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -StagingDir dist/win-allinone-stage
+          if ($LASTEXITCODE -ne 0) {
+            throw "verify-release.ps1 failed with exit code $LASTEXITCODE"
+          }
 
       - name: Compile single self-contained NSIS installer (.exe)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $root = (Get-Location).Path
           $stageAbs = Join-Path $root "dist\win-allinone-stage"
           $iconAbs = Join-Path $root "apps\desktop\src-tauri\icons\icon.ico"
@@ -425,57 +730,196 @@ jobs:
           if (-not (Test-Path $outExe)) {
             throw "NSIS did not produce $outExe"
           }
+          $exeHash = (Get-FileHash $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  LinkPulse-Setup-x64.exe" | Out-File -FilePath "dist/LinkPulse-Setup-x64.exe.sha256" -Encoding ascii
           Get-Item $outExe | Select-Object Name, Length | Format-List
-          Get-FileHash $outExe -Algorithm SHA256 | Format-List
+          Write-Host "LinkPulse-Setup-x64.exe SHA-256: $exeHash"
 
-      - name: Upload all-in-one installer artifact
+      - name: Upload all-in-one installer workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: LinkPulse-Setup-x64
-          path: dist/LinkPulse-Setup-x64.exe
+          path: |
+            dist/LinkPulse-Setup-x64.exe
+            dist/LinkPulse-Setup-x64.exe.sha256
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Upload verified release bundle for publish job
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          github.event.inputs.allow_missing_engine != 'true' &&
+          github.event.inputs.allow_unverified_engine_sha != 'true' &&
+          steps.release_gate.outputs.allow_release_publish == 'true' &&
+          steps.stage_payload.outputs.engine_sha256_verified == 'true' &&
+          steps.provenance.outputs.provenance_verified == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkPulse-Setup-x64-release-bundle
+          path: |
+            dist/LinkPulse-Setup-x64.exe
+            dist/LinkPulse-Setup-x64.exe.sha256
+            dist/engine-sha256-verified.stamp.json
+            dist/corresponding-source-provenance-windows.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Verified Windows All-in-One GitHub Release
+    needs: build-windows-allinone
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    if: >-
+      success() &&
+      inputs.allow_missing_engine != true &&
+      inputs.allow_unverified_engine_sha != true &&
+      github.event.inputs.allow_missing_engine != 'true' &&
+      github.event.inputs.allow_unverified_engine_sha != 'true' &&
+      needs.build-windows-allinone.outputs.allow_release_publish == 'true' &&
+      needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
+      needs.build-windows-allinone.outputs.provenance_verified == 'true' &&
+      needs.build-windows-allinone.outputs.has_core_engine == 'true'
+
+    steps:
+      - name: Checkout repository
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
+          needs.build-windows-allinone.outputs.provenance_verified == 'true'
+        uses: actions/checkout@v4
+
+      - name: Download verified release bundle
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
+          needs.build-windows-allinone.outputs.provenance_verified == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: LinkPulse-Setup-x64-release-bundle
+          path: dist
+
+      - name: Verify engine SHA-256 stamp, provenance artifact, and Publish GitHub Release
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          github.event.inputs.allow_missing_engine != 'true' &&
+          github.event.inputs.allow_unverified_engine_sha != 'true' &&
+          needs.build-windows-allinone.outputs.allow_release_publish == 'true' &&
+          needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
+          needs.build-windows-allinone.outputs.provenance_verified == 'true' &&
+          needs.build-windows-allinone.outputs.has_core_engine == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ needs.build-windows-allinone.outputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ inputs.release_tag }}"
-          if (-not $tag) {
-            if ("${{ github.ref_type }}" -eq "tag") {
-              $tag = "${{ github.ref_name }}"
-            } else {
-              $tag = "win-allinone-latest"
+
+          function Test-Truthy([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+            return @("true", "1", "yes", "on") -contains $Value.Trim().ToLowerInvariant()
+          }
+
+          # Defense-in-depth shell guard: NEVER publish when either dev exception switch is enabled.
+          if ((Test-Truthy $env:ALLOW_MISSING_ENGINE) -or (Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA)) {
+            throw "RELEASE PUBLISH BLOCKED: GitHub Release publication is HARD-DISABLED whenever allow_missing_engine or allow_unverified_engine_sha is enabled!"
+          }
+
+          $stampPath = "dist/engine-sha256-verified.stamp.json"
+          $provPath = "dist/corresponding-source-provenance-windows.json"
+          $exePath = "dist/LinkPulse-Setup-x64.exe"
+          $exeShaPath = "dist/LinkPulse-Setup-x64.exe.sha256"
+          foreach ($req in @($stampPath, $provPath, $exePath, $exeShaPath, "docs/compliance/corresponding_source_manifest.json")) {
+            if (-not (Test-Path $req) -or (Get-Item $req).Length -le 0) {
+              throw "RELEASE PUBLISH BLOCKED: Required verified release artifact missing or empty: $req"
             }
           }
 
-          if (($env:IS_FORMAL_RELEASE -eq "true" -or $tag -match "^v[0-9]") -and ($env:HAS_CORE_ENGINE -ne "True")) {
-            throw "RELEASE GATE BLOCKED: Refusing to publish formal release '$tag' without a SHA-256 verified bundled linkpulse-engine.exe!"
+          $stamp = Get-Content -Raw -Path $stampPath | ConvertFrom-Json
+          if (($stamp.verified -ne $true) -or
+              ($stamp.allow_missing_engine -ne $false) -or
+              ($stamp.allow_unverified_engine_sha -ne $false) -or
+              ($stamp.github_sha -ne $env:GITHUB_SHA) -or
+              ($stamp.archive_sha256 -notmatch "^[0-9a-f]{64}$") -or
+              ($stamp.binary_sha256 -notmatch "^[0-9a-f]{64}$")) {
+            throw "RELEASE PUBLISH BLOCKED: Engine SHA-256 verification stamp failed validation!"
           }
 
-          $sha256 = (Get-FileHash "dist/LinkPulse-Setup-x64.exe" -Algorithm SHA256).Hash
-          $sizeMb = [Math]::Round((Get-Item "dist/LinkPulse-Setup-x64.exe").Length / 1MB, 1)
-          $engineNote = if ($env:HAS_CORE_ENGINE -eq "True") {
-            '已内置去壳无头串流引擎 (`linkpulse-engine.exe` + DirectX 着色器 + 可选自签开源 SudoVDA 驱动 `CN=sudovda@su.mk`，默认不勾选)'
-          } else {
-            '当前为桌面端与系统服务验证构建（未附带外部引擎包）'
+          $manifest = Get-Content -Raw -Path "docs/compliance/corresponding_source_manifest.json" | ConvertFrom-Json
+          $prov = Get-Content -Raw -Path $provPath | ConvertFrom-Json
+          $placeholderPatterns = @($manifest.release_gate_requirements.reject_placeholder_patterns)
+          $provCheckFields = @{
+            "external_engine.source_repository"   = "$($prov.external_engine.source_repository)"
+            "external_engine.release_tag"         = "$($prov.external_engine.release_tag)"
+            "external_engine.commit_sha"          = "$($prov.external_engine.commit_sha)"
+            "external_engine.source_archive_url"  = "$($prov.external_engine.source_archive_url)"
+            "external_engine.patch_set_reference" = "$($prov.external_engine.patch_set_reference)"
+            "external_engine.build_recipe"        = "$($prov.external_engine.build_recipe)"
+            "ffmpeg.official_source_tarball"      = "$($prov.ffmpeg_windows_shared.official_source_tarball)"
+            "ffmpeg.configure_flags"              = "$($prov.ffmpeg_windows_shared.configure_flags)"
+          }
+          foreach ($k in $provCheckFields.Keys) {
+            $v = $provCheckFields[$k]
+            if ([string]::IsNullOrWhiteSpace($v)) {
+              throw "RELEASE PUBLISH BLOCKED: Provenance field '$k' is empty!"
+            }
+            foreach ($pat in $placeholderPatterns) {
+              if ($v -match ("(?i)(^|[^a-z0-9])" + [regex]::Escape($pat) + "([^a-z0-9]|$)")) {
+                throw "RELEASE PUBLISH BLOCKED: Provenance field '$k' contains forbidden placeholder '$pat'!"
+              }
+            }
+          }
+          if ($prov.external_engine.commit_sha -notmatch "^[0-9a-f]{40}$") {
+            throw "RELEASE PUBLISH BLOCKED: Invalid external_engine.commit_sha in provenance manifest!"
+          }
+          if ($prov.external_engine.archive_sha256 -ne $stamp.archive_sha256) {
+            throw "RELEASE PUBLISH BLOCKED: Provenance engine archive_sha256 does not match verification stamp!"
+          }
+          if (($prov.ffmpeg_windows_shared.configure_flags -notmatch "--enable-gpl") -or ($prov.ffmpeg_windows_shared.configure_flags -notmatch "--enable-version3")) {
+            throw "RELEASE PUBLISH BLOCKED: Provenance FFmpeg configure flags missing --enable-gpl/--enable-version3!"
           }
 
+          $expectedExeHash = ((Get-Content -Raw -Path $exeShaPath).Trim() -split "\s+")[0].ToLowerInvariant()
+          $actualExeHash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualExeHash -ne $expectedExeHash) {
+            throw "RELEASE PUBLISH BLOCKED: LinkPulse-Setup-x64.exe SHA-256 mismatch ($actualExeHash != $expectedExeHash)!"
+          }
+
+          $tag = $env:RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "RELEASE PUBLISH BLOCKED: Empty release tag!"
+          }
+
+          $sizeMb = [Math]::Round((Get-Item $exePath).Length / 1MB, 1)
           $notes = @(
             '## 瞬连 LinkPulse — Windows 11 一体化离线安装包 (`LinkPulse-Setup-x64.exe`)',
             '',
-            "单文件开箱即用（${sizeMb} MB，SHA-256: ``${sha256}``），对外零第三方品牌界面或独立安装器：",
+            "单文件开箱即用（${sizeMb} MB，SHA-256: ``${actualExeHash}``），对外零第三方品牌界面或独立安装器：",
             '1. 内置 **瞬连 LinkPulse 一体化桌面端**（主控 + 被控融合、局域网零账号自动发现与系统托盘常驻）；',
             '2. 内置 **LinkPulseService.exe** Windows Session 0 系统服务（支持锁屏画面、UAC 授权、`Ctrl+Alt+Del` 注入与严格 DACL Named Pipe IPC，与已有同类服务和平共存）；',
-            "3. ${engineNote}；",
+            "3. 已内置经 SHA-256 严格校验的去壳无头串流引擎（`linkpulse-engine.exe` + DirectX 着色器 + 可选自签开源 SudoVDA 驱动 `CN=sudovda@su.mk`，默认不勾选；引擎源码 Commit: ``$($prov.external_engine.commit_sha)``）；",
             '4. 先于服务启动前完成受保护 `C:\ProgramData\LinkPulse` 目录、`SoftwareSASGeneration = 1` 与可选（默认不勾选）校验后的 SudoVDA 自签驱动注册；',
-            '5. 默认仅放行「专用/域网络」防火墙端口（`profile=private,domain`：TCP `48184,48189,48191,48210`；UDP `48192,48198-48200,48210,5353`；公用局域网选项默认关闭），内置 SHA-256 锁定校验的 FFmpeg 7.1.1 GPLv3 解码 DLL、`THIRD_PARTY_NOTICES.md`、`FFMPEG-LICENSE.txt` 与 App-Local MSVC 运行库。',
+            '5. 默认仅放行「专用/域网络」防火墙端口（`profile=private,domain`：TCP `48184,48189,48191,48210`；UDP `48192,48198-48200,48210,5353`；公用局域网选项默认关闭），内置 SHA-256 锁定校验的 FFmpeg 7.1.1 GPLv3 解码 DLL、`THIRD_PARTY_NOTICES.md`、`corresponding_source_manifest.json`、`FFMPEG-LICENSE.txt` 与 App-Local MSVC 运行库。',
             '',
             "- Commit: ${{ github.sha }}",
-            '- License: GPL-3.0 (see bundled `LICENSE` & `THIRD_PARTY_NOTICES.md`)'
+            "- Engine Provenance: ``$($prov.external_engine.source_repository)@$($prov.external_engine.release_tag)`` (``$($prov.external_engine.commit_sha)``)",
+            '- Corresponding Source & Verification Artifacts: attached `corresponding-source-provenance-windows.json` & `engine-sha256-verified.stamp.json`',
+            '- License: GPL-3.0 (see bundled `LICENSE`, `THIRD_PARTY_NOTICES.md` & `corresponding_source_manifest.json`)'
           ) -join "`n"
           [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $assets = @(
+            $exePath,
+            $exeShaPath,
+            $provPath,
+            $stampPath
+          )
 
           $exists = $false
           try {
@@ -484,10 +928,10 @@ jobs:
           } catch {}
 
           if ($exists) {
-            gh release upload $tag "dist/LinkPulse-Setup-x64.exe" --clobber
+            gh release upload $tag @assets --clobber
             gh release edit $tag --title "LinkPulse Windows All-in-One ($tag)" --notes-file "dist/release-notes.md" --prerelease
           } else {
-            gh release create $tag "dist/LinkPulse-Setup-x64.exe" `
+            gh release create $tag @assets `
               --title "LinkPulse Windows All-in-One ($tag)" `
               --notes-file "dist/release-notes.md" `
               --prerelease `
