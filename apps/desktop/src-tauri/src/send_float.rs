@@ -4,10 +4,10 @@
 //! Security & UX invariants:
 //! - The lightweight borderless always-on-top `"send-float"` overlay window is ONLY created and
 //!   shown when ALL of the following hold:
-//!   1. An active incoming hosted session exists (`active_hosted_session == true`) with a live
-//!      authenticated `active_peer_id`,
+//!   1. An active incoming hosted session exists (`active_hosted_session == true`) with a REAL
+//!      non-nil authenticated `session_id` AND a verified `active_peer_id`,
 //!   2. Live directional `file_upload_granted == true` (and `file_permission_granted == true`)
-//!      for THAT hosted session (never broad client-wide preferences),
+//!      for THAT hosted session (never broad client-wide trust-cap fallbacks or preferences),
 //!   3. User preference `drag_drop_float_enabled == true`,
 //!   4. The session has not been revoked (`revoked == false`).
 //! - Whenever the hosted session ends, directional upload permission is removed, the active
@@ -64,7 +64,11 @@ impl Default for SendFloatGateState {
     }
 }
 
-/// Pure fail-closed gate evaluator for displaying the host send-float overlay.
+/// Pure fail-closed gate evaluator for displaying the host send-float overlay (I18).
+///
+/// Requires a real non-nil authenticated `session_id`, verified non-empty `active_peer_id`,
+/// live directional `file_upload_granted == true`, `drag_drop_float_enabled == true`, and
+/// `revoked == false`.
 pub(crate) fn evaluate_send_float_gate(state: &SendFloatGateState) -> Result<(), String> {
     if state.revoked {
         return Err("当前被控会话已被撤权，已关闭被控端发送浮窗".to_string());
@@ -74,6 +78,15 @@ pub(crate) fn evaluate_send_float_gate(state: &SendFloatGateState) -> Result<(),
     }
     if !state.active_hosted_session {
         return Err("当前无活跃的被控会话，无法显示被控端发送浮窗".to_string());
+    }
+    match state.session_id {
+        Some(sid) if !sid.is_nil() => {}
+        _ => {
+            return Err(
+                "当前被控会话缺少有效的已认证会话标识 (session_id)，已禁用被控端发送浮窗"
+                    .to_string(),
+            );
+        }
     }
     if state
         .active_peer_id
@@ -170,7 +183,8 @@ impl SendFloatController {
     }
 
     /// Authorizes a host-side drop submission strictly against the live hosted session's
-    /// active status, non-revocation, directional upload grant, and exact target peer ID.
+    /// active status, non-revocation, non-nil authenticated `session_id`, directional upload grant,
+    /// and exact target peer ID.
     #[allow(dead_code)]
     pub(crate) fn authorize_drop_for_peer(&self, target_peer: &str) -> Result<(), String> {
         let peer = target_peer.trim();
@@ -187,12 +201,42 @@ impl SendFloatController {
         Ok(())
     }
 
-    /// Updates the live hosted session gate with explicit `session_id`, `peer_device_id`, and
-    /// directional `file_upload_granted` authorization.
+    /// Authorizes a host-side drop submission against BOTH the exact non-nil `session_id`
+    /// and exact verified `target_peer` of the live hosted session (I18).
+    #[allow(dead_code)]
+    pub(crate) fn authorize_drop_for_session_and_peer(
+        &self,
+        session_id: Uuid,
+        target_peer: &str,
+    ) -> Result<(), String> {
+        if session_id.is_nil() {
+            return Err("目标会话标识 (session_id) 不能为空 UUID，已拒绝发送浮窗拖拽传输".to_string());
+        }
+        let peer = target_peer.trim();
+        if peer.is_empty() {
+            return Err("目标对端设备标识不能为空，已拒绝发送浮窗拖拽传输".to_string());
+        }
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        evaluate_send_float_gate(&guard.gate)?;
+        if guard.gate.session_id != Some(session_id) {
+            return Err(
+                "当前活跃被控会话标识与请求目标会话不匹配，已拒绝发送浮窗拖拽传输".to_string(),
+            );
+        }
+        if guard.gate.active_peer_id.as_deref() != Some(peer) {
+            return Err(format!(
+                "当前活跃被控会话的对端与请求目标（{peer}）不匹配，已拒绝发送浮窗拖拽传输"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Updates the live hosted session gate with explicit real non-nil `session_id`, verified
+    /// `peer_device_id`, and live directional `file_upload_granted` authorization (I18).
     ///
-    /// Immediately hides and destroys the send-float overlay whenever the session ends,
-    /// directional upload authorization is lost/changed, the active session/peer changes,
-    /// or revocation occurs.
+    /// Fails closed whenever `session_id` is `None` or `Some(Uuid::nil())`, `peer_device_id`
+    /// is empty, directional upload authorization is missing/revoked, or the session/peer changes —
+    /// immediately hiding and destroying the send-float overlay window.
     pub(crate) fn sync_hosted_session(
         &self,
         active_hosted_session: bool,
@@ -202,29 +246,37 @@ impl SendFloatController {
         revoked: bool,
         app_handle: Option<&AppHandle>,
     ) -> bool {
-        let normalized_peer = if active_hosted_session && !revoked {
+        let normalized_session = if active_hosted_session && !revoked {
+            session_id.filter(|sid| !sid.is_nil())
+        } else {
+            None
+        };
+        let normalized_peer = if active_hosted_session && !revoked && normalized_session.is_some() {
             peer_device_id
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         } else {
             None
         };
-        let normalized_session = if active_hosted_session && !revoked && normalized_peer.is_some() {
-            session_id
+        let effective_session = if normalized_peer.is_some() {
+            normalized_session
         } else {
             None
         };
-        let effective_active = active_hosted_session && !revoked && normalized_peer.is_some();
+        let effective_active = active_hosted_session
+            && !revoked
+            && effective_session.is_some()
+            && normalized_peer.is_some();
         let effective_upload = effective_active && file_upload_granted;
 
         let (should_destroy, snapshot) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let session_or_peer_changed = guard.gate.active_peer_id != normalized_peer
-                || guard.gate.session_id != normalized_session;
+                || guard.gate.session_id != effective_session;
             let direction_revoked = guard.gate.file_upload_granted && !effective_upload;
 
             guard.gate.active_hosted_session = effective_active;
-            guard.gate.session_id = normalized_session;
+            guard.gate.session_id = effective_session;
             guard.gate.active_peer_id = normalized_peer;
             guard.gate.file_permission_granted = effective_upload;
             guard.gate.file_upload_granted = effective_upload;
@@ -247,8 +299,12 @@ impl SendFloatController {
         self.is_visible()
     }
 
-    /// Updates the live hosted session gate and automatically destroys the overlay when
-    /// the session ends, directional upload permission is dropped, or the session is revoked.
+    /// Legacy `session_id`-less wrapper retained strictly for call-site compatibility.
+    ///
+    /// Security invariant (I18): NEVER enables or preserves the send-float overlay without a real
+    /// non-nil authenticated `session_id` provided via [`Self::sync_hosted_session`]. Always fails
+    /// closed by forwarding `session_id: None`, immediately tearing down any open overlay.
+    #[allow(dead_code)]
     pub(crate) fn sync_host_session(
         &self,
         active_hosted_session: bool,
@@ -257,27 +313,8 @@ impl SendFloatController {
         revoked: bool,
         app_handle: Option<&AppHandle>,
     ) -> bool {
-        let current_session_id = {
-            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            let same_peer = guard.gate.active_peer_id.as_deref()
-                == active_peer_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-            if active_hosted_session && !revoked && same_peer {
-                guard.gate.session_id
-            } else {
-                None
-            }
-        };
-        self.sync_hosted_session(
-            active_hosted_session,
-            current_session_id,
-            active_peer_id,
-            file_permission_granted,
-            revoked,
-            app_handle,
-        )
+        let _ = (active_hosted_session, active_peer_id, file_permission_granted);
+        self.sync_hosted_session(false, None, None, false, revoked, app_handle)
     }
 
     /// Targeted teardown invoked when a server-pushed `SessionGrantRevoked` arrives.
@@ -291,11 +328,14 @@ impl SendFloatController {
         local_device_id: Option<&str>,
         app_handle: Option<&AppHandle>,
     ) -> bool {
+        if revoked_session_id.is_nil() {
+            return false;
+        }
         let (matched, snapshot) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let matches_session = match guard.gate.session_id {
-                Some(active_sid) => active_sid == revoked_session_id,
-                None => {
+                Some(active_sid) if !active_sid.is_nil() => active_sid == revoked_session_id,
+                _ => {
                     if !guard.gate.active_hosted_session {
                         false
                     } else {
@@ -849,18 +889,20 @@ mod tests {
     #[test]
     fn send_float_gate_enforces_active_session_permission_pref_and_revocation() {
         let ctrl = SendFloatController::new(true);
+        let sid_1 = Uuid::new_v4();
+        let sid_2 = Uuid::new_v4();
 
         // No active hosted session -> denied.
         assert!(ctrl.set_visible(true, None).is_err());
         assert!(!ctrl.is_visible());
 
         // Active hosted session WITHOUT file permission -> denied.
-        ctrl.sync_host_session(true, Some("peer-1".to_string()), false, false, None);
+        ctrl.sync_hosted_session(true, Some(sid_1), Some("peer-1".to_string()), false, false, None);
         assert!(ctrl.set_visible(true, None).is_err());
         assert!(!ctrl.is_visible());
 
-        // Active hosted session + file permission + pref enabled -> allowed.
-        ctrl.sync_host_session(true, Some("peer-1".to_string()), true, false, None);
+        // Active hosted session + real non-nil session_id + directional upload + pref enabled -> allowed.
+        ctrl.sync_hosted_session(true, Some(sid_1), Some("peer-1".to_string()), true, false, None);
         assert_eq!(ctrl.set_visible(true, None).expect("show float"), true);
         assert!(ctrl.is_visible());
 
@@ -881,11 +923,135 @@ mod tests {
         assert!(ctrl.set_visible(true, None).is_err());
 
         // Ending session cleanly also hides overlay.
-        ctrl.sync_host_session(true, Some("peer-2".to_string()), true, false, None);
+        ctrl.sync_hosted_session(true, Some(sid_2), Some("peer-2".to_string()), true, false, None);
         assert_eq!(ctrl.set_visible(true, None).expect("show peer-2"), true);
         ctrl.on_session_ended_or_revoked(false, None);
         assert!(!ctrl.is_visible());
         assert!(!ctrl.gate_state().active_hosted_session);
+    }
+
+    #[test]
+    fn send_float_i18_rejects_missing_or_nil_session_id_empty_peer_and_missing_upload_grant() {
+        let valid_sid = Uuid::new_v4();
+
+        // 1. Direct `evaluate_send_float_gate` fail-closed matrix.
+        let valid_state = SendFloatGateState {
+            active_hosted_session: true,
+            session_id: Some(valid_sid),
+            active_peer_id: Some("peer-verified-1".to_string()),
+            file_permission_granted: true,
+            file_upload_granted: true,
+            drag_drop_float_enabled: true,
+            revoked: false,
+        };
+        assert!(evaluate_send_float_gate(&valid_state).is_ok());
+
+        // Missing session_id -> fail closed.
+        let mut no_sid = valid_state.clone();
+        no_sid.session_id = None;
+        assert!(evaluate_send_float_gate(&no_sid).is_err());
+
+        // Nil session_id (`Uuid::nil()`) -> fail closed.
+        let mut nil_sid = valid_state.clone();
+        nil_sid.session_id = Some(Uuid::nil());
+        assert!(evaluate_send_float_gate(&nil_sid).is_err());
+
+        // Empty or whitespace-only peer ID -> fail closed.
+        for bad_peer in [None, Some("".to_string()), Some("   ".to_string())] {
+            let mut st = valid_state.clone();
+            st.active_peer_id = bad_peer;
+            assert!(evaluate_send_float_gate(&st).is_err());
+        }
+
+        // `file_upload_granted == false` (even if `file_permission_granted == true`) -> fail closed.
+        let mut no_upload = valid_state.clone();
+        no_upload.file_upload_granted = false;
+        assert!(evaluate_send_float_gate(&no_upload).is_err());
+
+        // 2. Controller-level enforcement: `session_id: None` blocks overlay AND rejects drops.
+        let ctrl = SendFloatController::new(true);
+        ctrl.sync_hosted_session(true, None, Some("peer-verified-1".to_string()), true, false, None);
+        assert!(!ctrl.gate_state().active_hosted_session);
+        assert!(ctrl.gate_state().session_id.is_none());
+        assert!(ctrl.set_visible(true, None).is_err());
+        assert!(!ctrl.is_visible());
+        assert!(ctrl.authorize_drop_for_peer("peer-verified-1").is_err());
+
+        // 3. `session_id: Some(Uuid::nil())` blocks overlay AND rejects drops.
+        ctrl.sync_hosted_session(
+            true,
+            Some(Uuid::nil()),
+            Some("peer-verified-1".to_string()),
+            true,
+            false,
+            None,
+        );
+        assert!(!ctrl.gate_state().active_hosted_session);
+        assert!(ctrl.gate_state().session_id.is_none());
+        assert!(ctrl.set_visible(true, None).is_err());
+        assert!(!ctrl.is_visible());
+        assert!(ctrl.authorize_drop_for_peer("peer-verified-1").is_err());
+        assert!(ctrl
+            .authorize_drop_for_session_and_peer(Uuid::nil(), "peer-verified-1")
+            .is_err());
+
+        // 4. Empty / whitespace peer ID with real non-nil session_id blocks overlay AND rejects drops.
+        for bad_peer in [None, Some("".to_string()), Some(" \t ".to_string())] {
+            ctrl.sync_hosted_session(true, Some(valid_sid), bad_peer, true, false, None);
+            assert!(!ctrl.gate_state().active_hosted_session);
+            assert!(ctrl.set_visible(true, None).is_err());
+            assert!(ctrl.authorize_drop_for_peer("peer-verified-1").is_err());
+        }
+
+        // 5. `file_upload_granted == false` with real session_id + verified peer blocks overlay & drops.
+        ctrl.sync_hosted_session(
+            true,
+            Some(valid_sid),
+            Some("peer-verified-1".to_string()),
+            false,
+            false,
+            None,
+        );
+        assert!(ctrl.set_visible(true, None).is_err());
+        assert!(ctrl.authorize_drop_for_peer("peer-verified-1").is_err());
+        assert!(ctrl
+            .authorize_drop_for_session_and_peer(valid_sid, "peer-verified-1")
+            .is_err());
+
+        // 6. Real non-nil session_id + verified peer + live directional upload -> succeeds ONLY for that session+peer.
+        ctrl.sync_hosted_session(
+            true,
+            Some(valid_sid),
+            Some("peer-verified-1".to_string()),
+            true,
+            false,
+            None,
+        );
+        assert_eq!(ctrl.set_visible(true, None).expect("show authorized overlay"), true);
+        assert!(ctrl.authorize_drop_for_peer("peer-verified-1").is_ok());
+        assert!(ctrl
+            .authorize_drop_for_session_and_peer(valid_sid, "peer-verified-1")
+            .is_ok());
+        assert!(ctrl
+            .authorize_drop_for_session_and_peer(Uuid::new_v4(), "peer-verified-1")
+            .is_err());
+
+        // Nil revocation must not disrupt a valid live session.
+        assert!(!ctrl.on_session_grant_revoked(
+            Uuid::nil(),
+            Some("host-local"),
+            Some("host-local"),
+            None
+        ));
+        assert!(ctrl.is_visible());
+
+        // 7. Legacy `sync_host_session` (without live `session_id`) MUST fail closed and tear down overlay!
+        ctrl.sync_host_session(true, Some("peer-verified-1".to_string()), true, false, None);
+        assert!(!ctrl.is_visible());
+        assert!(!ctrl.gate_state().active_hosted_session);
+        assert!(ctrl.gate_state().session_id.is_none());
+        assert!(ctrl.set_visible(true, None).is_err());
+        assert!(ctrl.authorize_drop_for_peer("peer-verified-1").is_err());
     }
 
     #[test]
