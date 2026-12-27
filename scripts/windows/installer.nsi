@@ -6,9 +6,10 @@
 ;   1. 瞬连 LinkPulse 桌面端（Apple 极简蓝白界面、主控 + 被控融合与系统托盘）
 ;   2. LinkPulseService.exe 系统服务（Session 0 锁屏/UAC/SendSAS + Named Pipe IPC）
 ;   3. 去壳无头串流引擎（$INSTDIR\core\linkpulse-engine.exe、DirectX 着色器与原样签名 SudoVDA 驱动）
-;   4. App-Local MSVC 运行库与可选预编译 FFmpeg 解码 DLL（免装 VC++ Redistributable）
-;   5. 完整局域网防火墙放行规则（TCP 48184,48189,48191,48210 / UDP 48198-48200,48210,5353）
+;   4. App-Local MSVC 运行库与预编译 FFmpeg 7.1.1 GPLv3 解码 DLL（含 LICENSE / README / THIRD_PARTY_NOTICES.md）
+;   5. 最小权限局域网防火墙放行规则（默认仅放行 profile=private,domain；公用局域网同子网放行默认关闭且可选）
 ;   6. C:\ProgramData\LinkPulse\{engine,logs} 严格 ACL 保护与 SoftwareSASGeneration = 1
+;   7. 严格安装时序：SudoVDA 驱动注册与防火墙放行完成后再启动 LinkPulseService
 ; ============================================================================
 
 Unicode True
@@ -113,34 +114,74 @@ Function LaunchLinkPulseAsUser
 FunctionEnd
 
 ; ============================================================================
-; Section 1: Core Desktop App + LinkPulseService + De-shelled Engine (Required)
+; Shared Macro: Stop LinkPulseService and poll `sc query` up to 10s for STOPPED
+; (prevents locked binaries on upgrade and DELETE_PENDING services on uninstall).
+; Strictly stops ONLY LinkPulse's own service/processes; NEVER touches ApolloService/sunshinesvc.
 ; ============================================================================
-Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_CORE
-  SectionIn RO
-
-  DetailPrint "正在停止旧版运行中的瞬连进程与 LinkPulseService 服务..."
-  ; NOTE: Strictly stop ONLY LinkPulse's own service/processes; NEVER touch ApolloService or sunshinesvc.
+!macro StopLinkPulseServiceAndWait
+  DetailPrint "正在停止旧版运行中的瞬连进程与 ${SERVICE_NAME} 服务（最长等待 10 秒）..."
   nsExec::ExecToLog 'sc.exe stop ${SERVICE_NAME}'
   Pop $0
+
+  StrCpy $R1 "0"
+  ${For} $R0 1 20
+    nsExec::ExecToStack 'sc.exe query ${SERVICE_NAME}'
+    Pop $0
+    Pop $1
+    ${If} $0 == 1060
+      ; ERROR_SERVICE_DOES_NOT_EXIST
+      StrCpy $R1 "1"
+      ${ExitFor}
+    ${EndIf}
+    nsExec::Exec 'cmd.exe /C sc.exe query ${SERVICE_NAME} | findstr /C:STOPPED >nul 2>&1'
+    Pop $2
+    ${If} $2 == 0
+      StrCpy $R1 "1"
+      ${ExitFor}
+    ${EndIf}
+    Sleep 500
+  ${Next}
+
+  ${If} $R1 != "1"
+    DetailPrint "警告: ${SERVICE_NAME} 在 10 秒内未完成停止，正在强制结束残留服务进程..."
+    nsExec::ExecToLog 'taskkill /F /IM ${SERVICE_EXE}'
+    Pop $0
+    Sleep 500
+  ${Else}
+    DetailPrint "${SERVICE_NAME} 已确认处于 STOPPED 状态。"
+  ${EndIf}
+
   nsExec::ExecToLog 'taskkill /F /IM linkpulse-desktop.exe'
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM linkpulse-host.exe'
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM linkpulse-engine.exe'
   Pop $0
-  Sleep 600
+  Sleep 300
+!macroend
+
+; ============================================================================
+; Section 1: Core Desktop App + LinkPulseService + De-shelled Engine (Required)
+; ============================================================================
+Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_CORE
+  SectionIn RO
+
+  !insertmacro StopLinkPulseServiceAndWait
 
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\linkpulse-desktop.exe"
   File "${STAGE_DIR}\linkpulse-service.exe"
   File "${STAGE_DIR}\LICENSE"
+  File "${STAGE_DIR}\THIRD_PARTY_NOTICES.md"
+  File /nonfatal "${STAGE_DIR}\FFMPEG-LICENSE.txt"
+  File /nonfatal "${STAGE_DIR}\FFMPEG-README.txt"
 
   ; App-Local MSVC CRT runtime DLLs (zero VC++ Redistributable dependency)
   File /nonfatal "${STAGE_DIR}\vcruntime140.dll"
   File /nonfatal "${STAGE_DIR}\vcruntime140_1.dll"
   File /nonfatal "${STAGE_DIR}\msvcp140.dll"
 
-  ; Optional prebuilt FFmpeg decoder DLLs (libavcodec / libavutil / libswresample / libswscale)
+  ; Prebuilt FFmpeg 7.1.1 GPLv3 shared decoder DLLs (avcodec / avutil / swresample / swscale)
   File /nonfatal "${STAGE_DIR}\avcodec*.dll"
   File /nonfatal "${STAGE_DIR}\avutil*.dll"
   File /nonfatal "${STAGE_DIR}\swresample*.dll"
@@ -175,8 +216,9 @@ Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_
   DetailPrint "正在启用服务级安全注意序列支持 (SoftwareSASGeneration = 1)..."
   WriteRegDWORD HKLM "${POLICIES_SYS_KEY}" "SoftwareSASGeneration" 1
 
-  ; Register and start LinkPulseService (never deletes or modifies ApolloService / sunshinesvc)
-  DetailPrint "正在注册并启动 ${SERVICE_NAME} 系统服务..."
+  ; Register/configure LinkPulseService NOW, but defer `sc start` until AFTER SudoVDA driver
+  ; registration and firewall rules complete (prevents race where engine launches before VDA exists).
+  DetailPrint "正在注册并配置 ${SERVICE_NAME} 系统服务（将在驱动注册完成后启动）..."
   nsExec::ExecToLog 'sc.exe create ${SERVICE_NAME} binPath= "\"$INSTDIR\${SERVICE_EXE}\"" start= auto DisplayName= "LinkPulse Remote Host Service"'
   Pop $0
   nsExec::ExecToLog 'sc.exe config ${SERVICE_NAME} binPath= "\"$INSTDIR\${SERVICE_EXE}\"" start= auto obj= LocalSystem'
@@ -184,8 +226,6 @@ Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_
   nsExec::ExecToLog 'sc.exe description ${SERVICE_NAME} "瞬连 LinkPulse 远程桌面系统服务（提供锁屏画面、UAC 权限与局域网零配置串流）"'
   Pop $0
   nsExec::ExecToLog 'sc.exe failure ${SERVICE_NAME} reset= 86400 actions= restart/3000/restart/5000/restart/10000'
-  Pop $0
-  nsExec::ExecToLog 'sc.exe start ${SERVICE_NAME}'
   Pop $0
 
   SetOutPath "$INSTDIR"
@@ -210,10 +250,11 @@ SectionEnd
 
 ; ============================================================================
 ; Section 2: Silent Idempotent SudoVDA Virtual Display Driver Registration
+; (MUST execute BEFORE LinkPulseService starts!)
 ; ============================================================================
 Section "注册内置微软签名 SudoVDA 虚拟显示器驱动（推荐）" SEC_SUDOVDA
   ${If} ${FileExists} "$INSTDIR\core\drivers\sudovda\SudoVDA.inf"
-    DetailPrint "正在使用 Win32 Crypt32 证书接口与幂等驱动检测静默注册 SudoVDA 虚拟显示器..."
+    DetailPrint "正在先于系统服务启动前校验并幂等注册 SudoVDA 虚拟显示器驱动..."
     nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXE}" --install-sudovda --driver-dir "$INSTDIR\core\drivers\sudovda"'
     Pop $0
     DetailPrint "SudoVDA 驱动注册 helper 返回码: $0"
@@ -223,51 +264,43 @@ Section "注册内置微软签名 SudoVDA 虚拟显示器驱动（推荐）" SEC
 SectionEnd
 
 ; ============================================================================
-; Section 3: LAN Firewall Rules (Private/Domain + Public LocalSubnet) & Autostart
+; Section 3: LAN Firewall Rules (Private/Domain ONLY by default) & Autostart
 ; ============================================================================
-Section "配置完整局域网防火墙与开机静默托盘自启" SEC_NET_AUTOSTART
-  DetailPrint "正在配置 Windows 防火墙放行规则（专用/域网络及公用网络同子网：TCP 48184,48189,48191,48210；UDP 48192,48198-48200,48210,5353）..."
+Section "配置专用/域网络防火墙规则与开机静默托盘自启" SEC_NET_AUTOSTART
+  DetailPrint "正在配置 Windows 专用/域网络防火墙放行规则（profile=private,domain：TCP 48184,48189,48191,48210；UDP 48192,48198-48200,48210,5353）..."
 
-  ; Clean up legacy pre-v1 firewall rule names if upgrading
+  ; Clean up legacy pre-v1 firewall rule names and any previously installed public-profile rules
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Apollo TCP"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Apollo UDP"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP (Public LAN)"'
   Pop $0
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Desktop" dir=in action=allow program="$INSTDIR\${APP_EXE}" enable=yes profile=private,domain'
   Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop (Public LAN)"'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Desktop (Public LAN)" dir=in action=allow program="$INSTDIR\${APP_EXE}" remoteip=localsubnet enable=yes profile=public'
-  Pop $0
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Streaming Engine" dir=in action=allow program="$INSTDIR\core\linkpulse-engine.exe" enable=yes profile=private,domain'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine (Public LAN)"'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Streaming Engine (Public LAN)" dir=in action=allow program="$INSTDIR\core\linkpulse-engine.exe" remoteip=localsubnet enable=yes profile=public'
   Pop $0
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream TCP" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 enable=yes profile=private,domain'
   Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP (Public LAN)"'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream TCP (Public LAN)" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 remoteip=localsubnet enable=yes profile=public'
-  Pop $0
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 enable=yes profile=private,domain'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP (Public LAN)"'
-  Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream UDP (Public LAN)" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 remoteip=localsubnet enable=yes profile=public'
   Pop $0
 
   DetailPrint "正在配置开机自动在系统托盘后台运行瞬连..."
@@ -275,18 +308,55 @@ Section "配置完整局域网防火墙与开机静默托盘自启" SEC_NET_AUTO
 SectionEnd
 
 ; ============================================================================
-; Section 4: Desktop Shortcut
+; Section 4 (Optional, UNCHECKED by default): Public LAN LocalSubnet Firewall Rules
+; ============================================================================
+Section /o "允许公用网络同子网连接（可选，公用 Wi-Fi 请勿勾选）" SEC_PUBLIC_LAN_FW
+  DetailPrint "用户显式勾选：正在添加公用网络同子网（profile=public, remoteip=localsubnet）防火墙规则..."
+
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Desktop (Public LAN)" dir=in action=allow program="$INSTDIR\${APP_EXE}" remoteip=localsubnet enable=yes profile=public'
+  Pop $0
+
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Streaming Engine (Public LAN)" dir=in action=allow program="$INSTDIR\core\linkpulse-engine.exe" remoteip=localsubnet enable=yes profile=public'
+  Pop $0
+
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream TCP (Public LAN)" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 remoteip=localsubnet enable=yes profile=public'
+  Pop $0
+
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream UDP (Public LAN)" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 remoteip=localsubnet enable=yes profile=public'
+  Pop $0
+SectionEnd
+
+; ============================================================================
+; Section 5: Desktop Shortcut
 ; ============================================================================
 Section "创建桌面快捷方式" SEC_DESKTOP
   SetOutPath "$INSTDIR"
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
+; ============================================================================
+; Hidden Post-Install Section: Start LinkPulseService AFTER SudoVDA & Firewall
+; ============================================================================
+Section "-StartLinkPulseService"
+  DetailPrint "SudoVDA 驱动与防火墙规则已就绪，正在启动 ${SERVICE_NAME} 系统服务..."
+  nsExec::ExecToLog 'sc.exe start ${SERVICE_NAME}'
+  Pop $0
+SectionEnd
+
 ; Component descriptions
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "安装瞬连 LinkPulse 一体化桌面端、LinkPulseService 系统服务、去壳无头串流引擎与本地运行库。"
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_SUDOVDA} "静默幂等注册原样微软签名 SudoVDA 虚拟显示器驱动，支持合盖/无屏高刷串流与主控端原生分辨率匹配。"
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_NET_AUTOSTART} "自动放行专用/域网络串流与局域网发现端口（TCP 48184,48189,48191,48210；UDP 48198-48200,48210,5353）并设置开机静默托盘自启。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "安装瞬连 LinkPulse 一体化桌面端、LinkPulseService 系统服务、去壳无头串流引擎、本地运行库与开源合规声明。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_SUDOVDA} "先于系统服务启动前校验并幂等注册原样微软签名 SudoVDA 虚拟显示器驱动，确保首次安装后立即识别虚拟屏。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_NET_AUTOSTART} "默认仅放行「专用/域网络」(profile=private,domain) 串流与局域网发现端口（TCP 48184,48189,48191,48210；UDP 48192,48198-48200,48210,5353），并设置开机静默托盘自启。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_PUBLIC_LAN_FW} "【安全提示：默认不勾选】仅当受信任家庭/办公局域网被 Windows 误标为「公用网络」时按需勾选（限定 remoteip=localsubnet）；若常连接咖啡厅、酒店或机场等不可信公用 Wi-Fi，请保持取消勾选。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "在桌面创建「瞬连 LinkPulse」快捷方式。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
@@ -294,20 +364,19 @@ SectionEnd
 ; Uninstaller
 ; ============================================================================
 Section "Uninstall"
-  DetailPrint "正在停止并移除 ${SERVICE_NAME} 系统服务与瞬连进程..."
   ; Strictly stop and remove ONLY LinkPulseService; NEVER touch ApolloService or sunshinesvc.
-  nsExec::ExecToLog 'sc.exe stop ${SERVICE_NAME}'
-  Pop $0
-  Sleep 800
+  !insertmacro StopLinkPulseServiceAndWait
+
+  ; Clean up any SudoVDA signing certificate previously imported by LinkPulse before removing binaries
+  ${If} ${FileExists} "$INSTDIR\${SERVICE_EXE}"
+    DetailPrint "正在检查并清理安装时导入的 SudoVDA 证书记录..."
+    nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXE}" --cleanup-sudovda-cert'
+    Pop $0
+  ${EndIf}
+
+  DetailPrint "正在移除 ${SERVICE_NAME} 系统服务..."
   nsExec::ExecToLog 'sc.exe delete ${SERVICE_NAME}'
   Pop $0
-  nsExec::ExecToLog 'taskkill /F /IM linkpulse-desktop.exe'
-  Pop $0
-  nsExec::ExecToLog 'taskkill /F /IM linkpulse-host.exe'
-  Pop $0
-  nsExec::ExecToLog 'taskkill /F /IM linkpulse-engine.exe'
-  Pop $0
-  Sleep 400
 
   DetailPrint "正在清理瞬连防火墙规则与开机自启..."
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop"'
@@ -338,6 +407,9 @@ Section "Uninstall"
   Delete "$INSTDIR\linkpulse-desktop.exe"
   Delete "$INSTDIR\linkpulse-service.exe"
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  Delete "$INSTDIR\FFMPEG-LICENSE.txt"
+  Delete "$INSTDIR\FFMPEG-README.txt"
   Delete "$INSTDIR\vcruntime140.dll"
   Delete "$INSTDIR\vcruntime140_1.dll"
   Delete "$INSTDIR\msvcp140.dll"

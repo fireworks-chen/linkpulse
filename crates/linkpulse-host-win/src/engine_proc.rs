@@ -23,6 +23,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -40,8 +41,9 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Child,
-    sync::Mutex,
+    sync::{watch, Mutex},
     task::JoinHandle,
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -634,6 +636,84 @@ impl CoreLoopbackClient {
     }
 }
 
+/// Invalid Windows session ID returned by `WTSGetActiveConsoleSessionId` when no console is attached.
+pub const INVALID_CONSOLE_SESSION_ID: u32 = 0xFFFF_FFFF;
+
+/// Returns `true` only when `session_id` represents a valid interactive console session
+/// (strictly forbidding Session `0` and `0xFFFFFFFF` so graphics capture never launches in Session 0).
+pub fn is_valid_console_session_id(session_id: u32) -> bool {
+    session_id != 0 && session_id != INVALID_CONSOLE_SESSION_ID
+}
+
+/// Windows SCM `SERVICE_CONTROL_SESSIONCHANGE` events observed by `LinkPulseService`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleSessionEvent {
+    /// Physical console attached to a session (`WTS_CONSOLE_CONNECT`).
+    ConsoleConnect,
+    /// User logged on to a session (`WTS_SESSION_LOGON`, may be local console OR remote RDP).
+    SessionLogon,
+}
+
+/// Determines whether a Windows session event targets the active physical console session.
+///
+/// Non-console RDP `SessionLogon` events carry a session ID that differs from
+/// `WTSGetActiveConsoleSessionId()`, so returning `false` prevents killing an active console
+/// streaming engine when an unrelated RDP session logs in.
+pub fn should_handle_console_session_event(
+    event: ConsoleSessionEvent,
+    event_session_id: u32,
+    active_console_session_id: u32,
+) -> bool {
+    if !is_valid_console_session_id(event_session_id)
+        || !is_valid_console_session_id(active_console_session_id)
+    {
+        return false;
+    }
+    match event {
+        ConsoleSessionEvent::ConsoleConnect | ConsoleSessionEvent::SessionLogon => {
+            event_session_id == active_console_session_id
+        }
+    }
+}
+
+/// Configuration for the engine crash auto-restart watchdog loop.
+#[derive(Debug, Clone, Copy)]
+pub struct WatchdogConfig {
+    /// How often the watchdog polls for unexpected engine exits.
+    pub poll_interval: Duration,
+    /// Initial backoff delay after the first crash or failed restart.
+    pub initial_backoff: Duration,
+    /// Maximum backoff delay for repeated crash loops.
+    pub max_backoff: Duration,
+    /// Minimum continuous uptime after which the backoff counter resets to zero.
+    pub stable_runtime: Duration,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(2),
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+            stable_runtime: Duration::from_secs(15),
+        }
+    }
+}
+
+impl WatchdogConfig {
+    /// Computes exponential backoff delay for `failure_count >= 1`, capped at `max_backoff`.
+    pub fn backoff_for_failure(&self, failure_count: u32) -> Duration {
+        if failure_count == 0 {
+            return Duration::ZERO;
+        }
+        let shift = failure_count.saturating_sub(1).min(10);
+        let mult = 1u32 << shift;
+        self.initial_backoff
+            .saturating_mul(mult)
+            .min(self.max_backoff)
+    }
+}
+
 /// Configuration for [`EngineProcessManager`].
 #[derive(Debug, Clone)]
 pub struct EngineProcessConfig {
@@ -643,6 +723,11 @@ pub struct EngineProcessConfig {
     /// `true` when running inside Windows Session 0 SCM service (`LinkPulseService`).
     pub run_in_session_0_service: bool,
     pub ready_timeout: Duration,
+    /// Maximum time to poll `WTSGetActiveConsoleSessionId` for a valid non-zero console session
+    /// during early Windows boot before deferring to the watchdog / `ConsoleConnect` event.
+    pub console_session_wait_timeout: Duration,
+    /// Polling interval while waiting for a valid active console session.
+    pub console_session_poll_interval: Duration,
 }
 
 impl Default for EngineProcessConfig {
@@ -653,6 +738,8 @@ impl Default for EngineProcessConfig {
             log_dir: default_engine_log_dir(),
             run_in_session_0_service: false,
             ready_timeout: Duration::from_secs(15),
+            console_session_wait_timeout: Duration::from_secs(15),
+            console_session_poll_interval: Duration::from_millis(500),
         }
     }
 }
@@ -666,6 +753,8 @@ impl EngineProcessConfig {
             log_dir: default_engine_log_dir(),
             run_in_session_0_service: true,
             ready_timeout: Duration::from_secs(15),
+            console_session_wait_timeout: Duration::from_secs(15),
+            console_session_poll_interval: Duration::from_millis(500),
         }
     }
 }
@@ -830,6 +919,12 @@ impl ManagedProcess {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleTransition {
+    Starting,
+    Stopping,
+}
+
 struct RunningEngine {
     pid: u32,
     console_session_id: Option<u32>,
@@ -837,32 +932,66 @@ struct RunningEngine {
     api: CoreLoopbackClient,
     process: ManagedProcess,
     log_drain_task: Option<JoinHandle<()>>,
+    started_at: Instant,
 }
 
 struct EngineManagerState {
     allow_remote: bool,
     running: Option<RunningEngine>,
+    transitioning: Option<LifecycleTransition>,
 }
 
 /// Manages the lifecycle and loopback API control plane of `linkpulse-engine.exe`.
+///
+/// Concurrency design:
+/// - `state` is a short-lived `std::sync::Mutex` that is NEVER held across any `.await`
+///   point (enforced at compile time by `Send` async trait futures), so `status()` / health
+///   RPC calls NEVER block behind 15–26s engine start/stop transitions.
+/// - `lifecycle_lock` is a dedicated async `tokio::sync::Mutex<()>` that serializes start,
+///   stop, session-change, shutdown, and watchdog restart operations.
+/// - `allow_remote_tx` immediately notifies any in-flight console-session wait or watchdog
+///   backoff sleep when remote hosting is disabled or shut down.
 pub struct EngineProcessManager {
     config: EngineProcessConfig,
-    state: Mutex<EngineManagerState>,
+    state: std::sync::Mutex<EngineManagerState>,
+    lifecycle_lock: Mutex<()>,
+    allow_remote_tx: watch::Sender<bool>,
 }
 
 impl EngineProcessManager {
     pub fn new(config: EngineProcessConfig) -> Self {
+        let (allow_remote_tx, _) = watch::channel(false);
         Self {
             config,
-            state: Mutex::new(EngineManagerState {
+            state: std::sync::Mutex::new(EngineManagerState {
                 allow_remote: false,
                 running: None,
+                transitioning: None,
             }),
+            lifecycle_lock: Mutex::new(()),
+            allow_remote_tx,
         }
     }
 
     pub fn config(&self) -> &EngineProcessConfig {
         &self.config
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, EngineManagerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sets the desired `allow_remote` policy during service boot so the watchdog and
+    /// `ConsoleConnect` handler know remote hosting should be maintained once a console session
+    /// is available.
+    pub fn set_desired_allow_remote(&self, allow: bool) {
+        {
+            let mut guard = self.lock_state();
+            guard.allow_remote = allow;
+        }
+        let _ = self.allow_remote_tx.send(allow);
     }
 
     /// Attaches an external or mock loopback Bearer engine (primarily for automated tests).
@@ -871,25 +1000,44 @@ impl EngineProcessManager {
         ready: ParsedEngineReady,
         token: impl Into<String>,
     ) -> Result<(), HostControlError> {
+        self.attach_external_engine_in_session(ready, token, None)
+            .await
+    }
+
+    /// Attaches an external or mock loopback Bearer engine tagged with a console session ID.
+    pub async fn attach_external_engine_in_session(
+        &self,
+        ready: ParsedEngineReady,
+        token: impl Into<String>,
+        console_session_id: Option<u32>,
+    ) -> Result<(), HostControlError> {
         let api = CoreLoopbackClient::new(ready.base_url(), token)
             .map_err(|err| HostControlError::Internal(err.to_string()))?;
-        let mut guard = self.state.lock().await;
-        guard.allow_remote = true;
-        guard.running = Some(RunningEngine {
-            pid: ready.pid,
-            console_session_id: None,
-            ready,
-            api,
-            process: ManagedProcess::ExternalMock,
-            log_drain_task: None,
-        });
+        {
+            let mut guard = self.lock_state();
+            guard.allow_remote = true;
+            guard.transitioning = None;
+            guard.running = Some(RunningEngine {
+                pid: ready.pid,
+                console_session_id,
+                ready,
+                api,
+                process: ManagedProcess::ExternalMock,
+                log_drain_task: None,
+                started_at: Instant::now(),
+            });
+        }
+        let _ = self.allow_remote_tx.send(true);
         Ok(())
     }
 
     /// Returns the live [`HostRuntimeStatus`] snapshot (`host.get_status`).
+    ///
+    /// Never acquires `lifecycle_lock`, so status/health checks respond immediately even while
+    /// a 15–26s engine start or stop transition is in progress.
     pub async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
-        let (allow_remote, ready_opt, api_opt, binary_exists) = {
-            let mut guard = self.state.lock().await;
+        let (allow_remote, ready_opt, api_opt, transitioning, binary_exists) = {
+            let mut guard = self.lock_state();
             Self::reap_if_exited(&mut guard);
             let binary_exists = self.resolved_binary_path().is_some();
             match guard.running.as_ref() {
@@ -897,27 +1045,31 @@ impl EngineProcessManager {
                     guard.allow_remote,
                     Some(running.ready.clone()),
                     Some(running.api.clone()),
+                    guard.transitioning,
                     binary_exists,
                 ),
-                None => (guard.allow_remote, None, None, binary_exists),
+                None => (
+                    guard.allow_remote,
+                    None,
+                    None,
+                    guard.transitioning,
+                    binary_exists,
+                ),
             }
         };
 
         Ok(self
-            .assemble_status(allow_remote, ready_opt, api_opt, binary_exists)
+            .assemble_status(allow_remote, ready_opt, api_opt, transitioning, binary_exists)
             .await)
     }
 
     /// Refreshes hardware/driver/engine probes (`host.probe`).
     pub async fn probe(&self, allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
         if allow_remote {
-            let mut guard = self.state.lock().await;
-            Self::reap_if_exited(&mut guard);
-            guard.allow_remote = true;
-            if guard.running.is_none() {
-                if let Err(err) = self.start_engine_locked(&mut guard).await {
-                    tracing::warn!(error = %err, "Engine probe auto-start did not succeed");
-                }
+            self.set_desired_allow_remote(true);
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            if let Err(err) = self.ensure_started_serialized(None).await {
+                tracing::warn!(error = %err, "Engine probe auto-start did not succeed");
             }
         }
         self.status().await
@@ -931,16 +1083,16 @@ impl EngineProcessManager {
         &self,
         allow: bool,
     ) -> Result<HostRuntimeStatus, HostControlError> {
+        // Publish desired policy immediately so any in-flight console-session poll or watchdog
+        // backoff cancels right away when disabling.
+        self.set_desired_allow_remote(allow);
+
         {
-            let mut guard = self.state.lock().await;
-            Self::reap_if_exited(&mut guard);
-            guard.allow_remote = allow;
+            let _lifecycle = self.lifecycle_lock.lock().await;
             if allow {
-                if guard.running.is_none() {
-                    self.start_engine_locked(&mut guard).await?;
-                }
+                self.ensure_started_serialized(None).await?;
             } else {
-                Self::stop_engine_locked(&mut guard).await;
+                self.stop_engine_serialized().await;
             }
         }
         self.status().await
@@ -948,28 +1100,228 @@ impl EngineProcessManager {
 
     /// Rebuilds the engine into `new_session_id` when Windows reports `WTS_CONSOLE_CONNECT`.
     pub async fn handle_console_session_change(&self, new_session_id: u32) {
-        let mut guard = self.state.lock().await;
-        Self::reap_if_exited(&mut guard);
-        if !guard.allow_remote {
+        self.handle_session_change(ConsoleSessionEvent::ConsoleConnect, new_session_id)
+            .await;
+    }
+
+    /// Handles Windows `SERVICE_CONTROL_SESSIONCHANGE` events (`ConsoleConnect` / `SessionLogon`).
+    ///
+    /// - Rejects invalid session IDs (`0` / `0xFFFFFFFF`).
+    /// - On Windows Session 0 service mode, checks `WTSGetActiveConsoleSessionId()` so a
+    ///   non-console RDP `SessionLogon` NEVER kills the active physical console streaming engine.
+    pub async fn handle_session_change(
+        &self,
+        event: ConsoleSessionEvent,
+        event_session_id: u32,
+    ) {
+        if !is_valid_console_session_id(event_session_id) {
+            tracing::debug!(
+                ?event,
+                session_id = event_session_id,
+                "Ignoring session change with invalid/Session-0 ID"
+            );
             return;
         }
-        if let Some(ref running) = guard.running {
-            if running.console_session_id == Some(new_session_id) {
-                return;
-            }
-        }
-        tracing::info!(
-            session_id = new_session_id,
-            "Active console session changed; recreating linkpulse-engine.exe in new session"
+
+        let target_console_sid = self.resolve_active_console_session_for_event(
+            event,
+            event_session_id,
         );
-        Self::stop_engine_locked(&mut guard).await;
-        if let Err(err) = self.start_engine_locked(&mut guard).await {
+        let Some(target_sid) = target_console_sid else {
+            return;
+        };
+
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let should_recreate = {
+            let mut guard = self.lock_state();
+            Self::reap_if_exited(&mut guard);
+            if !guard.allow_remote {
+                false
+            } else if let Some(ref running) = guard.running {
+                running.console_session_id != Some(target_sid)
+            } else {
+                true
+            }
+        };
+
+        if !should_recreate {
+            tracing::debug!(
+                ?event,
+                session_id = target_sid,
+                "Engine already aligned with active console session (or allow_remote=false)"
+            );
+            return;
+        }
+
+        tracing::info!(
+            ?event,
+            session_id = target_sid,
+            "Active console session changed; recreating linkpulse-engine.exe in console session"
+        );
+        self.stop_engine_serialized().await;
+        if let Err(err) = self.ensure_started_serialized(Some(target_sid)).await {
             tracing::error!(
-                session_id = new_session_id,
+                ?event,
+                session_id = target_sid,
                 error = %err,
                 "Failed recreating engine after console session change"
             );
         }
+    }
+
+    fn resolve_active_console_session_for_event(
+        &self,
+        event: ConsoleSessionEvent,
+        event_session_id: u32,
+    ) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        if self.config.run_in_session_0_service {
+            let active_sid = unsafe {
+                windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId()
+            };
+            if !should_handle_console_session_event(event, event_session_id, active_sid) {
+                tracing::info!(
+                    ?event,
+                    event_session_id,
+                    active_console_session_id = active_sid,
+                    "Ignoring non-console session event (e.g. RDP SessionLogon) to preserve console streaming engine"
+                );
+                return None;
+            }
+            return Some(active_sid);
+        }
+
+        // Non-service / test mode: validate against the event's own session ID.
+        if should_handle_console_session_event(event, event_session_id, event_session_id) {
+            Some(event_session_id)
+        } else {
+            None
+        }
+    }
+
+    /// Spawns a background crash-recovery watchdog with default backoff settings.
+    ///
+    /// Whenever `allow_remote == true` and the supervised engine exits unexpectedly (or could
+    /// not yet start during early boot before a console session existed), the watchdog restarts
+    /// it with exponential backoff and exits immediately on `shutdown` or `allow_remote = false`.
+    pub fn spawn_watchdog(self: &Arc<Self>, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+        self.spawn_watchdog_with_config(shutdown, WatchdogConfig::default())
+    }
+
+    /// Spawns the crash-recovery watchdog with custom polling/backoff parameters (useful for tests).
+    pub fn spawn_watchdog_with_config(
+        self: &Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+        cfg: WatchdogConfig,
+    ) -> JoinHandle<()> {
+        let manager = Arc::clone(self);
+        let mut allow_rx = self.allow_remote_tx.subscribe();
+
+        tokio::spawn(async move {
+            let mut consecutive_failures: u32 = 0;
+
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+
+                // Wait for poll interval, shutdown signal, or allow_remote change.
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = allow_rx.changed() => {
+                        if !*allow_rx.borrow() {
+                            consecutive_failures = 0;
+                        }
+                    }
+                    _ = tokio::time::sleep(cfg.poll_interval) => {}
+                }
+
+                if *shutdown.borrow() {
+                    break;
+                }
+
+                let (allow_remote, needs_restart, stable_alive) = {
+                    let mut guard = manager.lock_state();
+                    let exited = Self::reap_if_exited(&mut guard);
+                    if !guard.allow_remote {
+                        (false, false, false)
+                    } else if let Some(ref running) = guard.running {
+                        let stable = running.started_at.elapsed() >= cfg.stable_runtime;
+                        (true, false, stable)
+                    } else {
+                        if exited {
+                            tracing::warn!(
+                                "Watchdog detected unexpected linkpulse-engine.exe exit; scheduling restart"
+                            );
+                        }
+                        (true, guard.transitioning.is_none(), false)
+                    }
+                };
+
+                if !allow_remote {
+                    consecutive_failures = 0;
+                    continue;
+                }
+                if stable_alive {
+                    consecutive_failures = 0;
+                    continue;
+                }
+                if !needs_restart {
+                    continue;
+                }
+
+                // Apply exponential backoff before attempting restart.
+                let delay = cfg.backoff_for_failure(consecutive_failures);
+                if !delay.is_zero() {
+                    tracing::info!(
+                        attempt = consecutive_failures + 1,
+                        backoff_ms = delay.as_millis() as u64,
+                        "Watchdog waiting backoff before restarting linkpulse-engine.exe"
+                    );
+                    let aborted = tokio::select! {
+                        _ = shutdown.changed() => *shutdown.borrow(),
+                        _ = allow_rx.changed() => !*allow_rx.borrow(),
+                        _ = tokio::time::sleep(delay) => false,
+                    };
+                    if aborted || *shutdown.borrow() {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        consecutive_failures = 0;
+                        continue;
+                    }
+                }
+
+                // Serialize with RPC lifecycle operations; re-check allow_remote inside lock.
+                let _lifecycle = manager.lifecycle_lock.lock().await;
+                if *shutdown.borrow() || !*manager.allow_remote_tx.borrow() {
+                    consecutive_failures = 0;
+                    continue;
+                }
+
+                match manager.ensure_started_serialized(None).await {
+                    Ok(()) => {
+                        tracing::info!("Watchdog ensured linkpulse-engine.exe is running");
+                    }
+                    Err(err) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let next_backoff = cfg.backoff_for_failure(consecutive_failures);
+                        tracing::warn!(
+                            failures = consecutive_failures,
+                            next_backoff_ms = next_backoff.as_millis() as u64,
+                            error = %err,
+                            "Watchdog failed to restart linkpulse-engine.exe"
+                        );
+                    }
+                }
+            }
+
+            tracing::info!("Engine crash watchdog stopped");
+        })
     }
 
     /// `host.issue_otp`
@@ -1031,15 +1383,15 @@ impl EngineProcessManager {
 
     /// Cleanly shuts down the supervised engine process (disconnecting active sessions first).
     pub async fn shutdown(&self) {
-        let mut guard = self.state.lock().await;
-        guard.allow_remote = false;
-        Self::stop_engine_locked(&mut guard).await;
+        self.set_desired_allow_remote(false);
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_engine_serialized().await;
     }
 
     async fn active_api_and_spki(
         &self,
     ) -> Result<(CoreLoopbackClient, Option<String>), HostControlError> {
-        let mut guard = self.state.lock().await;
+        let mut guard = self.lock_state();
         Self::reap_if_exited(&mut guard);
         let running = guard
             .running
@@ -1061,7 +1413,7 @@ impl EngineProcessManager {
             .or_else(|| discover_engine_binary(None))
     }
 
-    fn reap_if_exited(guard: &mut EngineManagerState) {
+    fn reap_if_exited(guard: &mut EngineManagerState) -> bool {
         let dead = guard
             .running
             .as_mut()
@@ -1073,14 +1425,34 @@ impl EngineProcessManager {
                     task.abort();
                 }
             }
+            return true;
+        }
+        false
+    }
+
+    /// Stops any running engine without holding `self.state` across async I/O or process waits.
+    /// Caller MUST hold `self.lifecycle_lock`.
+    async fn stop_engine_serialized(&self) {
+        let running_opt = {
+            let mut guard = self.lock_state();
+            let running = guard.running.take();
+            if running.is_some() {
+                guard.transitioning = Some(LifecycleTransition::Stopping);
+            }
+            running
+        };
+
+        if let Some(running) = running_opt {
+            Self::stop_running_engine_detached(running).await;
+        }
+
+        let mut guard = self.lock_state();
+        if guard.transitioning == Some(LifecycleTransition::Stopping) {
+            guard.transitioning = None;
         }
     }
 
-    async fn stop_engine_locked(guard: &mut EngineManagerState) {
-        let Some(mut running) = guard.running.take() else {
-            return;
-        };
-
+    async fn stop_running_engine_detached(mut running: RunningEngine) {
         tracing::info!(
             pid = running.pid,
             "Stopping linkpulse-engine.exe (disconnecting active sessions first)"
@@ -1104,10 +1476,61 @@ impl EngineProcessManager {
         }
     }
 
-    async fn start_engine_locked(
+    /// Starts the engine if `allow_remote == true` and no live engine is running, WITHOUT holding
+    /// `self.state` during console-session polling or process startup / handshake waits.
+    /// Caller MUST hold `self.lifecycle_lock`.
+    async fn ensure_started_serialized(
         &self,
-        guard: &mut EngineManagerState,
+        preferred_session_id: Option<u32>,
     ) -> Result<(), HostControlError> {
+        {
+            let mut guard = self.lock_state();
+            Self::reap_if_exited(&mut guard);
+            if !guard.allow_remote {
+                return Ok(());
+            }
+            if guard.running.is_some() {
+                return Ok(());
+            }
+            guard.transitioning = Some(LifecycleTransition::Starting);
+        }
+
+        let start_res = self.spawn_engine_detached(preferred_session_id).await;
+
+        match start_res {
+            Ok(running) => {
+                // Re-check whether allow_remote was turned off concurrently while starting.
+                let still_allowed = {
+                    let mut guard = self.lock_state();
+                    guard.transitioning = None;
+                    if guard.allow_remote {
+                        guard.running = Some(running);
+                        return Ok(());
+                    }
+                    false
+                };
+                if !still_allowed {
+                    tracing::info!(
+                        "allow_remote became false while engine was starting; tearing down newly spawned engine"
+                    );
+                    Self::stop_running_engine_detached(running).await;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let mut guard = self.lock_state();
+                if guard.transitioning == Some(LifecycleTransition::Starting) {
+                    guard.transitioning = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn spawn_engine_detached(
+        &self,
+        preferred_session_id: Option<u32>,
+    ) -> Result<RunningEngine, HostControlError> {
         let binary_path = self.resolved_binary_path().ok_or_else(|| {
             HostControlError::Unavailable(
                 "未找到去壳串流引擎 linkpulse-engine.exe，请使用瞬连 Windows 一体化安装包部署"
@@ -1123,38 +1546,42 @@ impl EngineProcessManager {
 
         #[cfg(target_os = "windows")]
         if self.config.run_in_session_0_service {
-            match spawn_engine_session_0(
+            let mut allow_rx = self.allow_remote_tx.subscribe();
+            let session_id = wait_for_active_console_session(
+                preferred_session_id,
+                self.config.console_session_wait_timeout,
+                self.config.console_session_poll_interval,
+                &mut allow_rx,
+            )
+            .await?;
+
+            // HARD RULE: NEVER fall back to `spawn_engine_direct` inside Session 0 — launching a
+            // graphics capture engine in Session 0 guarantees DXGI Desktop Duplication black screen.
+            return spawn_engine_session_0(
                 &binary_path,
                 &self.config.data_dir,
                 &token,
-                log_path.clone(),
+                log_path,
                 self.config.ready_timeout,
+                session_id,
             )
             .await
-            {
-                Ok(running) => {
-                    guard.running = Some(running);
-                    return Ok(());
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Session 0 CreateProcessAsUserW launch failed; falling back to direct hidden process"
-                    );
-                }
-            }
+            .map_err(|err| {
+                HostControlError::Unavailable(format!(
+                    "在控制台会话 {session_id} 启动串流引擎失败（禁止回退到 Session 0）: {err}"
+                ))
+            });
         }
 
-        let running = spawn_engine_direct(
+        let _ = preferred_session_id;
+        spawn_engine_direct(
             &binary_path,
             &self.config.data_dir,
             &token,
             log_path,
             self.config.ready_timeout,
         )
-        .await?;
-        guard.running = Some(running);
-        Ok(())
+        .await
     }
 
     async fn assemble_status(
@@ -1162,6 +1589,7 @@ impl EngineProcessManager {
         allow_remote: bool,
         ready_opt: Option<ParsedEngineReady>,
         api_opt: Option<CoreLoopbackClient>,
+        transitioning: Option<LifecycleTransition>,
         binary_exists: bool,
     ) -> HostRuntimeStatus {
         let sudovda = detect_sudovda_driver();
@@ -1241,28 +1669,34 @@ impl EngineProcessManager {
             None
         };
 
-        let summary = match degradation {
-            None => {
+        let summary = match (degradation, transitioning) {
+            (Some(HostDegradationCode::EngineNotRunning), Some(LifecycleTransition::Starting)) => {
+                "正在活跃控制台会话中启动内置串流引擎...".to_string()
+            }
+            (_, Some(LifecycleTransition::Stopping)) => {
+                "正在断开活动会话并停止内置串流引擎...".to_string()
+            }
+            (None, _) => {
                 let gpu = api_status
                     .as_ref()
                     .and_then(|s| s.gpu_adapter.as_deref())
                     .unwrap_or("硬件编码器");
                 format!("瞬连被控服务已就绪 ({gpu} · SudoVDA 虚拟屏可用)")
             }
-            Some(HostDegradationCode::EngineMissing) => {
+            (Some(HostDegradationCode::EngineMissing), _) => {
                 "未检测到内置串流引擎，请使用瞬连 Windows 安装包修复安装".to_string()
             }
-            Some(HostDegradationCode::EngineNotRunning) => {
+            (Some(HostDegradationCode::EngineNotRunning), _) => {
                 if allow_remote {
-                    "内置串流引擎尚未启动".to_string()
+                    "内置串流引擎尚未启动（等待活跃控制台会话或自动拉起中）".to_string()
                 } else {
                     "已关闭「允许本机被远程」，串流引擎已完全停止".to_string()
                 }
             }
-            Some(HostDegradationCode::VirtualDisplayDriverMissing) => {
+            (Some(HostDegradationCode::VirtualDisplayDriverMissing), _) => {
                 "瞬连被控服务已就绪（SudoVDA 虚拟屏未就绪，将使用物理显示器）".to_string()
             }
-            Some(_) => "瞬连被控服务处于降级状态".to_string(),
+            (Some(_), _) => "瞬连被控服务处于降级状态".to_string(),
         };
 
         let capabilities = HostCapabilities {
@@ -1407,7 +1841,74 @@ async fn spawn_engine_direct(
         api,
         process: ManagedProcess::TokioChild(child),
         log_drain_task: Some(drain_task),
+        started_at: Instant::now(),
     })
+}
+
+/// Polls `probe_session` until a valid non-zero interactive console session appears, aborting
+/// immediately if `allow_rx` becomes `false` or `timeout` elapses.
+async fn wait_for_valid_console_session_with_probe<F>(
+    mut probe_session: F,
+    timeout: Duration,
+    poll_interval: Duration,
+    allow_rx: &mut watch::Receiver<bool>,
+) -> Result<u32, HostControlError>
+where
+    F: FnMut() -> u32,
+{
+    let deadline = Instant::now() + timeout;
+    let poll_step = poll_interval.max(Duration::from_millis(20));
+
+    loop {
+        if !*allow_rx.borrow() {
+            return Err(HostControlError::Unavailable(
+                "已关闭被控开关，取消等待控制台会话".to_string(),
+            ));
+        }
+
+        let sid = probe_session();
+        if is_valid_console_session_id(sid) {
+            return Ok(sid);
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HostControlError::Unavailable(format!(
+                "等待活跃控制台会话超时（当前会话 ID=0x{sid:08x}，禁止在 Session 0 启动图形串流引擎）"
+            )));
+        }
+
+        let sleep_for = poll_step.min(deadline - now);
+        tokio::select! {
+            _ = allow_rx.changed() => {
+                if !*allow_rx.borrow() {
+                    return Err(HostControlError::Unavailable(
+                        "已关闭被控开关，取消等待控制台会话".to_string(),
+                    ));
+                }
+            }
+            _ = tokio::time::sleep(sleep_for) => {}
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn wait_for_active_console_session(
+    preferred_session_id: Option<u32>,
+    timeout: Duration,
+    poll_interval: Duration,
+    allow_rx: &mut watch::Receiver<bool>,
+) -> Result<u32, HostControlError> {
+    if let Some(sid) = preferred_session_id.filter(|&s| is_valid_console_session_id(s)) {
+        return Ok(sid);
+    }
+    wait_for_valid_console_session_with_probe(
+        || unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() },
+        timeout,
+        poll_interval,
+        allow_rx,
+    )
+    .await
 }
 
 #[cfg(target_os = "windows")]
@@ -1417,9 +1918,10 @@ async fn spawn_engine_session_0(
     token: &str,
     log_path: PathBuf,
     ready_timeout: Duration,
+    target_session_id: u32,
 ) -> Result<RunningEngine, WinHostError> {
     let (session_id, pid, process_handle, job_handle, stdout_file) =
-        spawn_engine_session_0_handles(binary_path, data_dir, token)?;
+        spawn_engine_session_0_handles(binary_path, data_dir, token, target_session_id)?;
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ParsedEngineReady>();
     let drain_task = tokio::task::spawn_blocking(move || {
@@ -1474,6 +1976,7 @@ async fn spawn_engine_session_0(
         api,
         process,
         log_drain_task: Some(drain_task),
+        started_at: Instant::now(),
     })
 }
 
@@ -1482,6 +1985,7 @@ fn spawn_engine_session_0_handles(
     binary_path: &Path,
     data_dir: &Path,
     token: &str,
+    target_session_id: u32,
 ) -> Result<(u32, u32, OwnedWinHandle, OwnedWinHandle, std::fs::File), WinHostError> {
     use std::ffi::c_void;
     use std::os::windows::io::FromRawHandle;
@@ -1500,18 +2004,17 @@ fn spawn_engine_session_0_handles(
         JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Pipes::CreatePipe;
-    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, ResumeThread, TerminateProcess,
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
         STARTF_USESTDHANDLES, STARTUPINFOW,
     };
 
-    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-    if session_id == 0xFFFF_FFFF {
-        return Err(WinHostError::ServiceError(
-            "当前无活跃控制台会话 (WTSGetActiveConsoleSessionId = 0xFFFFFFFF)".to_string(),
-        ));
+    let session_id = target_session_id;
+    if !is_valid_console_session_id(session_id) {
+        return Err(WinHostError::ServiceError(format!(
+            "拒绝在无效或 Session 0 会话中启动图形串流引擎 (session_id=0x{session_id:08x})"
+        )));
     }
 
     let mut self_token = HANDLE::default();
@@ -1850,5 +2353,144 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e == r"LINKPULSE_ENGINE_DATA_DIR=C:\ProgramData\LinkPulse\engine"));
+    }
+
+    #[test]
+    fn rejects_session_0_and_invalid_session_ids_and_ignores_non_console_rdp_logon() {
+        assert!(!is_valid_console_session_id(0));
+        assert!(!is_valid_console_session_id(INVALID_CONSOLE_SESSION_ID));
+        assert!(is_valid_console_session_id(1));
+        assert!(is_valid_console_session_id(2));
+
+        // Non-console RDP SessionLogon (session 2) while physical console is session 1 -> MUST ignore
+        assert!(!should_handle_console_session_event(
+            ConsoleSessionEvent::SessionLogon,
+            2,
+            1
+        ));
+        // Physical console logon on active console session 1 -> allow
+        assert!(should_handle_console_session_event(
+            ConsoleSessionEvent::SessionLogon,
+            1,
+            1
+        ));
+        // ConsoleConnect matching active console -> allow
+        assert!(should_handle_console_session_event(
+            ConsoleSessionEvent::ConsoleConnect,
+            2,
+            2
+        ));
+        // Session 0 or detached console -> always ignore
+        assert!(!should_handle_console_session_event(
+            ConsoleSessionEvent::ConsoleConnect,
+            0,
+            0
+        ));
+        assert!(!should_handle_console_session_event(
+            ConsoleSessionEvent::SessionLogon,
+            1,
+            INVALID_CONSOLE_SESSION_ID
+        ));
+    }
+
+    #[test]
+    fn watchdog_exponential_backoff_caps_at_max() {
+        let cfg = WatchdogConfig {
+            poll_interval: Duration::from_secs(1),
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(10),
+            stable_runtime: Duration::from_secs(15),
+        };
+        assert_eq!(cfg.backoff_for_failure(0), Duration::ZERO);
+        assert_eq!(cfg.backoff_for_failure(1), Duration::from_secs(1));
+        assert_eq!(cfg.backoff_for_failure(2), Duration::from_secs(2));
+        assert_eq!(cfg.backoff_for_failure(3), Duration::from_secs(4));
+        assert_eq!(cfg.backoff_for_failure(4), Duration::from_secs(8));
+        assert_eq!(cfg.backoff_for_failure(5), Duration::from_secs(10));
+        assert_eq!(cfg.backoff_for_failure(20), Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn console_session_poller_waits_past_session_0_and_invalid_id() {
+        let (tx, mut rx) = watch::channel(true);
+        let mut seq = [INVALID_CONSOLE_SESSION_ID, 0, 0, 1].into_iter();
+        let sid = wait_for_valid_console_session_with_probe(
+            || seq.next().unwrap_or(1),
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            &mut rx,
+        )
+        .await
+        .expect("must resolve to session 1 once attached");
+        assert_eq!(sid, 1);
+
+        // If console never leaves Session 0, must fail rather than returning 0.
+        let err = wait_for_valid_console_session_with_probe(
+            || 0,
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            &mut rx,
+        )
+        .await
+        .expect_err("Session 0 must never be accepted");
+        assert!(matches!(err, HostControlError::Unavailable(_)));
+
+        // Disabling allow_remote immediately cancels polling.
+        let _ = tx.send(false);
+        let err2 = wait_for_valid_console_session_with_probe(
+            || INVALID_CONSOLE_SESSION_ID,
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            &mut rx,
+        )
+        .await
+        .expect_err("disabling allow_remote must abort wait immediately");
+        assert!(matches!(err2, HostControlError::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn status_does_not_block_while_lifecycle_lock_is_held() {
+        let manager = std::sync::Arc::new(EngineProcessManager::new(EngineProcessConfig {
+            binary_path: None,
+            ..Default::default()
+        }));
+
+        // Simulate a long 15-26s start/stop holding lifecycle_lock.
+        let _held = manager.lifecycle_lock.lock().await;
+
+        let status = tokio::time::timeout(Duration::from_millis(500), manager.status())
+            .await
+            .expect("status() must not block while lifecycle_lock is held")
+            .expect("status ok");
+        assert!(!status.engine_running);
+    }
+
+    #[tokio::test]
+    async fn watchdog_stops_immediately_on_shutdown_and_disable() {
+        let manager = std::sync::Arc::new(EngineProcessManager::new(EngineProcessConfig {
+            binary_path: None,
+            ..Default::default()
+        }));
+        manager.set_desired_allow_remote(true);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = manager.spawn_watchdog_with_config(
+            shutdown_rx,
+            WatchdogConfig {
+                poll_interval: Duration::from_millis(30),
+                initial_backoff: Duration::from_millis(50),
+                max_backoff: Duration::from_millis(200),
+                stable_runtime: Duration::from_secs(1),
+            },
+        );
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        // Turning off allow_remote cancels restarts; then shutdown terminates task promptly.
+        manager.set_desired_allow_remote(false);
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("watchdog must terminate immediately on shutdown")
+            .unwrap();
     }
 }

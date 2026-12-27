@@ -695,3 +695,92 @@ async fn real_windows_named_pipe_roundtrip_with_strict_dacl() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_handle).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn persisting_controller_fails_closed_on_corrupt_state_and_surfaces_write_errors() {
+    use linkpulse_host_win::{PersistingServiceController, ServiceStateStore};
+
+    let (ready, token, mock_state) = spawn_mock_core_engine().await;
+    let tmp = std::env::temp_dir().join(format!("lp-persist-v1-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Corrupt host-state.json fails closed to allow_remote = false.
+    let state_file = tmp.join("host-state.json");
+    std::fs::write(&state_file, "{corrupt json").unwrap();
+    let store = ServiceStateStore::from_path(&state_file);
+    assert!(!store.load_fail_closed().allow_remote);
+
+    // 2. When state path is unwritable (directory collision):
+    //    - set_allow_remote(true) must return Err and refuse to start.
+    //    - set_allow_remote(false) must STILL stop the running engine AND return the save Err.
+    let unwritable = tmp.join("blocked-state.json");
+    std::fs::create_dir_all(&unwritable).unwrap();
+    let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+        binary_path: None,
+        data_dir: tmp.join("engine"),
+        log_dir: tmp.join("logs"),
+        run_in_session_0_service: false,
+        ..Default::default()
+    }));
+    let ctrl = PersistingServiceController::with_store(
+        Arc::clone(&manager),
+        ServiceStateStore::from_path(&unwritable),
+    );
+
+    assert!(ctrl.set_allow_remote(true).await.is_err());
+
+    // Attach running engine, then disable remote hosting with unwritable state path.
+    manager.attach_external_engine(ready, token).await.unwrap();
+    let disable_err = ctrl
+        .set_allow_remote(false)
+        .await
+        .expect_err("disk persistence error must not be silently ignored");
+    assert!(matches!(disable_err, HostControlError::Internal(_)));
+
+    // Engine MUST still have been stopped and active sessions disconnected!
+    let status = ctrl.status().await.unwrap();
+    assert!(!status.engine_running);
+    assert!(mock_state.inner.lock().unwrap().quit_called);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn non_console_session_change_does_not_kill_running_console_engine() {
+    use linkpulse_host_win::ConsoleSessionEvent;
+
+    let (ready, token, mock_state) = spawn_mock_core_engine().await;
+    let tmp = std::env::temp_dir().join(format!("lp-session-v1-{}", Uuid::new_v4()));
+    let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+        binary_path: None,
+        data_dir: tmp.join("engine"),
+        log_dir: tmp.join("logs"),
+        run_in_session_0_service: false,
+        ..Default::default()
+    }));
+
+    // Simulate engine running in active physical console session 1.
+    manager
+        .attach_external_engine_in_session(ready, token, Some(1))
+        .await
+        .unwrap();
+
+    // Session 0 and 0xFFFFFFFF must be ignored without touching the running engine.
+    manager
+        .handle_session_change(ConsoleSessionEvent::ConsoleConnect, 0)
+        .await;
+    manager
+        .handle_session_change(ConsoleSessionEvent::SessionLogon, 0xFFFF_FFFF)
+        .await;
+
+    // SessionLogon for the SAME active console session 1 must NOT kill/recreate the engine.
+    manager
+        .handle_session_change(ConsoleSessionEvent::SessionLogon, 1)
+        .await;
+
+    let st = manager.status().await.unwrap();
+    assert!(st.engine_running);
+    assert!(!mock_state.inner.lock().unwrap().quit_called);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

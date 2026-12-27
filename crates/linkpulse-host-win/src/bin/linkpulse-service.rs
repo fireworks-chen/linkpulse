@@ -4,20 +4,27 @@
 //! Responsibilities:
 //! - Registers as a standard `SERVICE_WIN32_OWN_PROCESS` service named `LinkPulseService`.
 //! - Listens for `SERVICE_CONTROL_STOP` / `SHUTDOWN` and `SERVICE_CONTROL_SESSIONCHANGE`
-//!   (`WTS_CONSOLE_CONNECT`) to automatically recreate `linkpulse-engine.exe` in the active
-//!   console session (lock screen / UAC / fast user switching).
-//! - Serves JSON-RPC 2.0 over `\\.\pipe\LinkPulse.HostCtrl` with strict DACL
-//!   `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)`.
-//! - Provides `--install-sudovda` / `--check-sudovda` CLI subcommands for NSIS installer
-//!   silent driver & Crypt32 certificate registration.
+//!   (`WTS_CONSOLE_CONNECT` / active-console `WTS_SESSION_LOGON`) to recreate
+//!   `linkpulse-engine.exe` in the active physical console session (ignoring non-console RDP
+//!   logons and strictly forbidding Session 0 graphics capture launches).
+//! - Supervises `linkpulse-engine.exe` with an exponential-backoff crash-recovery watchdog
+//!   whenever `allow_remote == true` (defaulting fail-closed to `false` on missing/corrupt state).
+//! - Serves JSON-RPC 2.0 over `\\.\pipe\LinkPulse.HostCtrl` with protected DACL + Medium
+//!   Mandatory Integrity Label (`S:(ML;;NW;;;ME)`), client token inspection, bounded reads, and
+//!   concurrency limiting.
+//! - Provides `--install-sudovda` / `--cleanup-sudovda-cert` / `--check-sudovda` CLI subcommands
+//!   for NSIS installer/uninstaller verified Crypt32 certificate & driver management.
 //! - On non-Windows targets, prints a clear diagnostic message and exits cleanly so
 //!   `cargo check --workspace --all-targets` passes on macOS and Linux.
 
 use std::{env, path::PathBuf, process::ExitCode};
 
-use linkpulse_host_win::sudovda::{
-    detect_sudovda_driver, discover_sudovda_driver_dir, install_sudovda_idempotent,
-    SudoVdaInstallOutcome,
+use linkpulse_host_win::{
+    engine_proc::default_engine_data_dir,
+    sudovda::{
+        cleanup_imported_sudovda_cert, detect_sudovda_driver, discover_sudovda_driver_dir,
+        install_sudovda_idempotent_with_cert_pin, SudoVdaInstallOutcome,
+    },
 };
 
 #[cfg(target_os = "windows")]
@@ -30,8 +37,10 @@ LinkPulseService — Windows Remote Host SCM Service (HOST_CONTRACT_VERSION = 1)
 用法:
   linkpulse-service.exe                            以 Windows 系统服务模式启动 (由 SCM 托管)
   linkpulse-service.exe --console                  在前台控制台模式运行 Named Pipe RPC 服务 (开发调试)
-  linkpulse-service.exe --install-sudovda [--driver-dir <dir>] [--force]
-                                                   使用 Win32 Crypt32 导入证书并幂等注册 SudoVDA 驱动
+  linkpulse-service.exe --install-sudovda [--driver-dir <dir>] [--cert-sha256 <hex>] [--force]
+                                                   校验证书指纹/签名后通过 Crypt32 导入并幂等注册 SudoVDA 驱动
+  linkpulse-service.exe --cleanup-sudovda-cert [--cert-sha256 <hex>]
+                                                   卸载时清理 LinkPulse 导入的 SudoVDA 签名证书
   linkpulse-service.exe --check-sudovda            检测本机 root\\sudomaker\\sudovda 驱动状态 (JSON)
   linkpulse-service.exe --help | --version         显示帮助或版本号
 "
@@ -63,14 +72,40 @@ fn main() -> ExitCode {
         };
     }
 
+    if args.iter().any(|a| a == "--cleanup-sudovda-cert") {
+        let explicit_sha = parse_flag_value(&args, "--cert-sha256");
+        let manifest_dir = default_engine_data_dir();
+        match cleanup_imported_sudovda_cert(&manifest_dir, explicit_sha.as_deref()) {
+            Ok(outcome) => {
+                match outcome.sha256 {
+                    Some(sha) => println!(
+                        "SudoVDA 证书清理完成 (sha256={sha}, removed_stores={:?}, manifest_removed={})",
+                        outcome.removed_from_stores, outcome.manifest_removed
+                    ),
+                    None => println!("未发现由 LinkPulse 导入的 SudoVDA 证书记录，跳过清理"),
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("错误: 清理 SudoVDA 证书失败: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     if args.iter().any(|a| a == "--install-sudovda") {
         let force = args.iter().any(|a| a == "--force");
         let explicit_dir = parse_flag_value(&args, "--driver-dir").map(PathBuf::from);
+        let explicit_sha = parse_flag_value(&args, "--cert-sha256");
         let Some(driver_dir) = discover_sudovda_driver_dir(explicit_dir.as_deref()) else {
             eprintln!("错误: 未找到 SudoVDA 驱动目录 (缺少 SudoVDA.inf)，请指定 --driver-dir");
             return ExitCode::from(2);
         };
-        match install_sudovda_idempotent(&driver_dir, force) {
+        match install_sudovda_idempotent_with_cert_pin(
+            &driver_dir,
+            force,
+            explicit_sha.as_deref(),
+        ) {
             Ok(SudoVdaInstallOutcome::AlreadyInstalled { hardware_id }) => {
                 println!("SudoVDA 驱动已安装，跳过重复注册 ({hardware_id})");
                 return ExitCode::SUCCESS;
@@ -132,27 +167,14 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
 
 #[cfg(target_os = "windows")]
 mod win_service {
-    use std::{
-        ffi::OsString,
-        fs,
-        path::{Path, PathBuf},
-        process::ExitCode,
-        sync::Arc,
-        time::Duration,
-    };
+    use std::{ffi::OsString, process::ExitCode, sync::Arc, time::Duration};
 
-    use async_trait::async_trait;
-    use linkpulse_core::{HostControlContract, HostControlError};
+    use linkpulse_core::HostControlContract;
     use linkpulse_host_win::{
-        engine_proc::{EngineProcessConfig, EngineProcessManager},
-        host_control::ServiceHostController,
+        engine_proc::{ConsoleSessionEvent, EngineProcessConfig, EngineProcessManager},
         pipe_ipc::{serve_named_pipe, HOST_CTRL_PIPE_NAME},
+        service_state::{PersistingServiceController, ServiceStateStore},
     };
-    use linkpulse_proto::{
-        EngineOtpTicket, HostRuntimeStatus, LinkPulsePermission, PairedEngineClient,
-        PermissionKind,
-    };
-    use serde::{Deserialize, Serialize};
     use tokio::sync::{mpsc, watch};
     use tracing_subscriber::EnvFilter;
     use windows_service::{
@@ -166,128 +188,6 @@ mod win_service {
     };
 
     use super::SERVICE_NAME;
-
-    const SERVICE_STATE_FILENAME: &str = "service_state.json";
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    struct PersistedServiceState {
-        #[serde(default = "default_true")]
-        allow_remote: bool,
-    }
-
-    fn default_true() -> bool {
-        true
-    }
-
-    impl Default for PersistedServiceState {
-        fn default() -> Self {
-            Self { allow_remote: true }
-        }
-    }
-
-    fn load_allow_remote(data_dir: &Path) -> bool {
-        let path = data_dir.join(SERVICE_STATE_FILENAME);
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PersistedServiceState>(&raw).ok())
-            .map(|s| s.allow_remote)
-            .unwrap_or(true)
-    }
-
-    fn save_allow_remote(data_dir: &Path, allow_remote: bool) {
-        let _ = fs::create_dir_all(data_dir);
-        let path = data_dir.join(SERVICE_STATE_FILENAME);
-        if let Ok(raw) = serde_json::to_string_pretty(&PersistedServiceState { allow_remote }) {
-            let _ = fs::write(path, raw);
-        }
-    }
-
-    /// Wraps [`ServiceHostController`] to persist `allow_remote` across service restarts/reboots.
-    struct PersistingServiceController {
-        inner: ServiceHostController,
-        state_dir: PathBuf,
-    }
-
-    impl PersistingServiceController {
-        fn new(engine: Arc<EngineProcessManager>, state_dir: PathBuf) -> Self {
-            Self {
-                inner: ServiceHostController::new(engine),
-                state_dir,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl HostControlContract for PersistingServiceController {
-        async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
-            self.inner.status().await
-        }
-
-        async fn probe(&self, allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
-            self.inner.probe(allow_remote).await
-        }
-
-        async fn set_allow_remote(
-            &self,
-            allow: bool,
-        ) -> Result<HostRuntimeStatus, HostControlError> {
-            save_allow_remote(&self.state_dir, allow);
-            self.inner.set_allow_remote(allow).await
-        }
-
-        async fn issue_engine_otp(
-            &self,
-            client_name: &str,
-        ) -> Result<EngineOtpTicket, HostControlError> {
-            self.inner.issue_engine_otp(client_name).await
-        }
-
-        async fn submit_engine_pin(
-            &self,
-            pin: &str,
-            client_name: &str,
-        ) -> Result<(), HostControlError> {
-            self.inner.submit_engine_pin(pin, client_name).await
-        }
-
-        async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
-            self.inner.list_clients().await
-        }
-
-        async fn update_client_permission(
-            &self,
-            uuid: &str,
-            perm: LinkPulsePermission,
-            always_vdisp: bool,
-        ) -> Result<(), HostControlError> {
-            self.inner
-                .update_client_permission(uuid, perm, always_vdisp)
-                .await
-        }
-
-        async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
-            self.inner.revoke_client(uuid).await
-        }
-
-        async fn disconnect_session(&self, uuid: Option<&str>) -> Result<(), HostControlError> {
-            self.inner.disconnect_session(uuid).await
-        }
-
-        async fn send_sas(&self) -> Result<(), HostControlError> {
-            self.inner.send_sas().await
-        }
-
-        async fn open_permission_settings(
-            &self,
-            kind: PermissionKind,
-        ) -> Result<(), HostControlError> {
-            self.inner.open_permission_settings(kind).await
-        }
-
-        async fn shutdown(&self) -> Result<(), HostControlError> {
-            self.inner.shutdown().await
-        }
-    }
 
     define_windows_service!(ffi_service_main, linkpulse_service_main);
 
@@ -320,18 +220,21 @@ mod win_service {
         rt.block_on(async move {
             let mut cfg = EngineProcessConfig::default();
             cfg.run_in_session_0_service = false;
-            let state_dir = cfg.data_dir.clone();
+            let state_store = ServiceStateStore::new(&cfg.data_dir);
             let engine = Arc::new(EngineProcessManager::new(cfg));
-            let controller = Arc::new(PersistingServiceController::new(
+            let controller = Arc::new(PersistingServiceController::with_store(
                 Arc::clone(&engine),
-                state_dir.clone(),
+                state_store.clone(),
             ));
 
-            if load_allow_remote(&state_dir) {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let watchdog_task = engine.spawn_watchdog(shutdown_rx.clone());
+
+            if state_store.load_fail_closed().allow_remote {
+                engine.set_desired_allow_remote(true);
                 let _ = controller.probe(true).await;
             }
 
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let ctrl_c_tx = shutdown_tx.clone();
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
@@ -351,6 +254,8 @@ mod win_service {
             {
                 tracing::error!(error = %err, "Named Pipe server exited with error");
             }
+            let _ = shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), watchdog_task).await;
             let _ = controller.shutdown().await;
         });
 
@@ -365,20 +270,27 @@ mod win_service {
 
     fn run_service_body() -> Result<(), Box<dyn std::error::Error>> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (session_tx, mut session_rx) = mpsc::unbounded_channel::<u32>();
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel::<(ConsoleSessionEvent, u32)>();
+        let shutdown_tx_for_handler = shutdown_tx.clone();
 
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
             match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
-                    let _ = shutdown_tx.send(true);
+                    let _ = shutdown_tx_for_handler.send(true);
                     ServiceControlHandlerResult::NoError
                 }
                 ServiceControl::SessionChange(param) => {
-                    if matches!(
-                        param.reason,
-                        SessionChangeReason::ConsoleConnect | SessionChangeReason::SessionLogon
-                    ) {
-                        let _ = session_tx.send(param.notification.session_id);
+                    let event = match param.reason {
+                        SessionChangeReason::ConsoleConnect => {
+                            Some(ConsoleSessionEvent::ConsoleConnect)
+                        }
+                        SessionChangeReason::SessionLogon => {
+                            Some(ConsoleSessionEvent::SessionLogon)
+                        }
+                        _ => None,
+                    };
+                    if let Some(ev) = event {
+                        let _ = session_tx.send((ev, param.notification.session_id));
                     }
                     ServiceControlHandlerResult::NoError
                 }
@@ -404,11 +316,11 @@ mod win_service {
             .build()?;
 
         let cfg = EngineProcessConfig::for_windows_service();
-        let state_dir = cfg.data_dir.clone();
+        let state_store = ServiceStateStore::new(&cfg.data_dir);
         let engine = Arc::new(EngineProcessManager::new(cfg));
-        let controller = Arc::new(PersistingServiceController::new(
+        let controller = Arc::new(PersistingServiceController::with_store(
             Arc::clone(&engine),
-            state_dir.clone(),
+            state_store.clone(),
         ));
 
         status_handle.set_service_status(ServiceStatus {
@@ -424,17 +336,21 @@ mod win_service {
         })?;
 
         rt.block_on(async move {
-            // Auto-start engine on boot if allow_remote was enabled (lock-screen ready).
-            if load_allow_remote(&state_dir) {
+            // Crash-recovery & boot-deferred watchdog loop (exits immediately on shutdown).
+            let watchdog_task = engine.spawn_watchdog(shutdown_rx.clone());
+
+            // Fail-closed boot policy: auto-start engine ONLY if state file explicitly records allow_remote = true.
+            if state_store.load_fail_closed().allow_remote {
+                engine.set_desired_allow_remote(true);
                 let boot_ctrl = Arc::clone(&controller);
                 tokio::spawn(async move {
                     if let Err(err) = boot_ctrl.probe(true).await {
-                        tracing::warn!(error = %err, "Initial service boot probe failed");
+                        tracing::warn!(error = %err, "Initial service boot probe failed (watchdog will retry)");
                     }
                 });
             }
 
-            // Watch WTS_CONSOLE_CONNECT / SessionLogon to rebuild engine across Windows sessions.
+            // Watch WTS_CONSOLE_CONNECT and active-console SessionLogon (ignoring non-console RDP logons).
             let engine_for_sessions = Arc::clone(&engine);
             let mut session_shutdown = shutdown_rx.clone();
             let session_task = tokio::spawn(async move {
@@ -445,10 +361,10 @@ mod win_service {
                                 break;
                             }
                         }
-                        maybe_sid = session_rx.recv() => {
-                            match maybe_sid {
-                                Some(sid) => {
-                                    engine_for_sessions.handle_console_session_change(sid).await;
+                        maybe_ev = session_rx.recv() => {
+                            match maybe_ev {
+                                Some((ev, sid)) => {
+                                    engine_for_sessions.handle_session_change(ev, sid).await;
                                 }
                                 None => break,
                             }
@@ -467,7 +383,10 @@ mod win_service {
                 tracing::error!(error = %err, "LinkPulseService Named Pipe server terminated");
             }
 
+            let _ = shutdown_tx.send(true);
             session_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), watchdog_task).await;
+
             let _ = status_handle.set_service_status(ServiceStatus {
                 service_type: ServiceType::OWN_PROCESS,
                 current_state: ServiceState::StopPending,
