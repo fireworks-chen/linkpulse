@@ -40,26 +40,41 @@ mobile client source trees governed by pre-distribution compliance review).
   System audio capture uses native Core Audio Process Tap with **zero virtual audio drivers** and
   **zero microphone permission (`NSMicrophoneUsageDescription` is strictly forbidden)**.
 
-### 2.3 Mandatory Corresponding Source Delivery & Written Offer (GNU GPL v3 §6)
+### 2.3 Mandatory Corresponding Source Delivery, Provenance Contract & Written Offer (GNU GPL v3 §6)
 
-In accordance with **GNU General Public License Version 3, Section 6(b) and Section 6(d)**, every
-official Windows and macOS binary release MUST satisfy all of the following Corresponding Source
-and integrity requirements:
+LinkPulse maintains a machine-verifiable Corresponding Source contract in
+[`docs/compliance/corresponding_source_manifest.json`](docs/compliance/corresponding_source_manifest.json)
+and enforces a strict distinction between **in-repo verified sources** and **CI-bundled external
+binary corresponding-source manifests**:
 
-1. **Exact Version-Matched Corresponding Source (§6(d))**: Complete machine-readable Corresponding
-   Source for LinkPulse, the external Windows/macOS GPL-3.0-only streaming engines, and Windows
-   FFmpeg 7.1.1 — matching every released commit and version tag, including build scripts, CMake/Cargo
-   definitions, NSIS/DMG packaging scripts, and interface files — is publicly available free of charge at:
-   - LinkPulse monorepo: <https://github.com/fireworks-chen/linkpulse>
-   - Windows engine source: <https://github.com/fireworks-chen/linkpulse-engine-win>
-   - macOS engine source: <https://github.com/fireworks-chen/linkpulse-engine-mac>
-   - FFmpeg 7.1.1 source & build references: Section 4 below
-2. **Mandatory In-Package License & Notice Bundling**: Every Windows installer, Windows host bundle,
-   and macOS `.app`/`.dmg` bundle MUST include verbatim `LICENSE` and `THIRD_PARTY_NOTICES.md`
-   (and on Windows, `FFMPEG-LICENSE.txt` and `FFMPEG-README.txt`). Formal tag releases enforce
-   mandatory SHA-256 verification of all external engine archives and FFmpeg archives with zero
-   silent bypasses.
-3. **Three-Year Written Offer (§6(b))**: For at least **three (3) years** from the date you
+1. **In-Repo Verified Sources (Checked Directly Against This Repository)**:
+   - **LinkPulse monorepo** (`GPL-3.0-or-later`): <https://github.com/fireworks-chen/linkpulse> —
+     complete Rust/TypeScript source, `Cargo.lock`, `pnpm-lock.yaml`, NSIS/macOS packaging scripts,
+     and CI workflow definitions are verified directly at the tagged commit SHA.
+   - **`moonlight-common-c`** (`GPL-3.0-or-later`, vendored at `third_party/moonlight-common-c`):
+     upstream provenance pinned and verified against approved git tree object SHA
+     `5836567e1c5e3412bf6ded4ddd67658767b16172` with clean working tree and `0` custom C patches
+     (enforced by `scripts/verify-release.ps1` `RL-07` & `RL-09`).
+2. **CI-Bundled External Engines & FFmpeg Corresponding-Source Manifests (Verified at Release Time)**:
+   - External engine archives (`fireworks-chen/linkpulse-engine-win` derived from Apollo/Sunshine,
+     `fireworks-chen/linkpulse-engine-mac` derived from Sunshine) and Windows FFmpeg 7.1.1 shared
+     libraries (`GyanD/codexffmpeg`) are **not** stored as source trees inside this monorepo.
+   - Accordingly, this file does **not** claim static in-repo availability of those external source
+     trees; instead, every official GitHub Release workflow (`build-windows-allinone.yml` and
+     `build-macos-allinone.yml`) MUST validate `docs/compliance/corresponding_source_manifest.json`,
+     verify the external engine archive SHA-256 stamp (`engine-sha256-verified.stamp.json`), resolve
+     and check non-placeholder corresponding-source metadata (exact repository URL, tag & 40-hex
+     commit SHA, accessible source archive URL, patch/build-recipe reference, and extracted FFmpeg
+     `--enable-gpl --enable-version3` configure flags), and attach the generated
+     `corresponding-source-provenance-*.json` artifact to the GitHub Release before publication.
+   - GitHub Release creation and asset publishing are **hard-disabled** whenever either dev switch
+     (`allow_missing_engine` or `allow_unverified_engine_sha`) is enabled — on both tag pushes and
+     manual `workflow_dispatch` runs.
+3. **Mandatory In-Package License, Notice & Manifest Bundling**: Every Windows installer, Windows
+   host bundle, and macOS `.app`/`.dmg` bundle MUST include verbatim `LICENSE`,
+   `THIRD_PARTY_NOTICES.md`, and `corresponding_source_manifest.json` (and on Windows all-in-one,
+   `FFMPEG-LICENSE.txt`, `FFMPEG-README.txt`, and `CORRESPONDING-SOURCE-PROVENANCE.json`).
+4. **Three-Year Written Offer (§6(b))**: For at least **three (3) years** from the date you
    received a LinkPulse binary distribution (and for as long as LinkPulse provides updates or
    support for that release), LinkPulse Contributors offer to provide any third party who possesses
    the object code with a complete machine-readable copy of the Corresponding Source for all
@@ -67,7 +82,7 @@ and integrity requirements:
    on a durable physical medium customarily used for software interchange for a charge no greater
    than the reasonable cost of physically performing source distribution. To exercise this offer,
    open an issue or source request at <https://github.com/fireworks-chen/linkpulse/issues> citing
-   the installer version and commit SHA shown in the release notes.
+   the installer version, commit SHA, and attached provenance artifact recorded in the release notes.
 
 ---
 
@@ -76,6 +91,10 @@ and integrity requirements:
 - **Component**: `moonlight-common-c` (vendored unmodified in `third_party/moonlight-common-c`)
 - **Upstream Repository**: <https://github.com/moonlight-stream/moonlight-common-c>
 - **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+- **Pinned Provenance**: In-repo verified git tree object SHA
+  `5836567e1c5e3412bf6ded4ddd67658767b16172` (recorded in
+  `docs/compliance/corresponding_source_manifest.json` and enforced by `scripts/verify-release.ps1`
+  `RL-07`).
 - **Patch Hygiene**: `third_party/moonlight-common-c` carries **0 custom C network-layer patches**;
   all LinkPulse signaling, authentication, HTTP/2/TLS host-bus, and session orchestration live in
   Rust workspace crates.
@@ -106,6 +125,11 @@ D3D11VA HEVC 8/10-bit and AV1 decoding on clean Windows installations.
   - GyanD build configuration, patches, and third-party codec source references:
     <https://github.com/GyanD/codexffmpeg> and the bundled `FFMPEG-README.txt` /
     `FFMPEG-LICENSE.txt` installed in the LinkPulse application directory.
+  - CI release provenance gate (`docs/compliance/corresponding_source_manifest.json` &
+    `build-windows-allinone.yml`): every published Windows all-in-one release verifies accessibility
+    of the FFmpeg 7.1.1 source tarball, extracts the actual `--enable-gpl --enable-version3`
+    configure flags from `FFMPEG-README.txt`, and attaches the resulting provenance manifest to the
+    GitHub Release.
   - Because LinkPulse redistributes these `GPL-3.0` FFmpeg binaries in its Windows installer, the
     FFmpeg 7.1.1 Corresponding Source is also covered by LinkPulse's Section 2.3 three-year Written
     Offer alongside the upstream archives above.

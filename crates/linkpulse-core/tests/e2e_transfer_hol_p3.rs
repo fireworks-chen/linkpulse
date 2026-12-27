@@ -378,12 +378,18 @@ fn create_dir_link_for_test(link_path: &Path, target_dir: &Path) -> bool {
     }
 }
 
+/// Isolates the real-time wall-clock HTTP/2 HoL latency benchmark (`write` lock) from sibling
+/// bulk-transfer/symlink tests (`read` lock) in this binary so parallel `cargo test` runs do not
+/// inject artificial ConPTY / disk / TLS-certgen scheduling contention into p95/p99 latency gates.
+static HOL_BENCH_ISOLATION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 // ============================================================================
 // 1. HTTP/2 Head-of-Line (HoL) Blocking Latency Quantile Stress Benchmark
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.write().await;
     assert_eq!(DEFAULT_LINKPULSE_LAN_CTRL_PORT, 48191);
     assert_eq!(DEFAULT_CHUNK_SIZE_BYTES, 64 * 1024);
 
@@ -529,8 +535,10 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
     )
     .await;
 
-    // --- Phase A: Idle baseline (50 Control Ping/Pong + 5 Terminal interactive echoes) ---
+    // --- Phase A: Idle baseline (50 Control Ping/Pong + 10 Terminal interactive echoes) ---
     const PROBE_COUNT: usize = 50;
+    const TERM_BASELINE_COUNT: usize = 10;
+    const TERM_LOAD_COUNT: usize = 20;
     let mut baseline_ping_samples = Vec::with_capacity(PROBE_COUNT);
     for idx in 0..PROBE_COUNT {
         let seq = 1000 + idx as u64;
@@ -541,8 +549,8 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
         baseline_ping_samples.push(rtt);
     }
 
-    let mut baseline_term_samples = Vec::with_capacity(5);
-    for idx in 0..5u32 {
+    let mut baseline_term_samples = Vec::with_capacity(TERM_BASELINE_COUNT);
+    for idx in 0..TERM_BASELINE_COUNT as u32 {
         let (cmd, marker) = build_terminal_eval_cmd(&opened_shell, 2000 + idx * 10, 7);
         let t0 = Instant::now();
         terminal
@@ -647,8 +655,10 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
     let paced_before_probes = host_transfer.manager.paced_bytes();
     let active_probes_seen_under_load = Arc::new(AtomicU64::new(0));
     let probes_seen_under_both_active = Arc::new(AtomicU64::new(0));
+    let term_probes_seen_under_load = Arc::new(AtomicU64::new(0));
+    let term_probes_seen_under_both = Arc::new(AtomicU64::new(0));
 
-    // Run 50 Control Ping/Pong probes AND concurrent real Terminal interactive echoes while bulk
+    // Run 50 Control Ping/Pong probes AND 20 concurrent real Terminal interactive echoes while bulk
     // 6 MiB upload + 6 MiB download saturate the exact same TLS 1.3 + HTTP/2 connection!
     let client_for_ping = Arc::clone(&client);
     let up_done_for_ping = Arc::clone(&upload_done);
@@ -682,9 +692,21 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
     });
 
     let shell_for_term = opened_shell.clone();
+    let up_done_for_term = Arc::clone(&upload_done);
+    let dl_done_for_term = Arc::clone(&download_done);
+    let term_under_load_counter = Arc::clone(&term_probes_seen_under_load);
+    let term_under_both_counter = Arc::clone(&term_probes_seen_under_both);
     let term_probe_task = tokio::spawn(async move {
-        let mut samples = Vec::with_capacity(8);
-        for idx in 0..8u32 {
+        let mut samples = Vec::with_capacity(TERM_LOAD_COUNT);
+        for idx in 0..TERM_LOAD_COUNT as u32 {
+            let up_active = !up_done_for_term.load(Ordering::Acquire);
+            let dl_active = !dl_done_for_term.load(Ordering::Acquire);
+            if up_active || dl_active {
+                term_under_load_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            if up_active && dl_active {
+                term_under_both_counter.fetch_add(1, Ordering::Relaxed);
+            }
             let (cmd, marker) = build_terminal_eval_cmd(&shell_for_term, 7000 + idx * 10, 9);
             let t0 = Instant::now();
             terminal
@@ -702,6 +724,8 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
             )
             .await;
             samples.push(t0.elapsed());
+            // Spread terminal echoes across active bidirectional transfer without counting sleep in RTT.
+            tokio::time::sleep(Duration::from_millis(12)).await;
         }
         (samples, terminal)
     });
@@ -712,6 +736,8 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
     let bytes_paced_during_probes = paced_after_probes.saturating_sub(paced_before_probes);
     let probes_under_active_bulk = active_probes_seen_under_load.load(Ordering::Relaxed);
     let probes_under_both_directions = probes_seen_under_both_active.load(Ordering::Relaxed);
+    let term_probes_under_active_bulk = term_probes_seen_under_load.load(Ordering::Relaxed);
+    let term_probes_under_both_directions = term_probes_seen_under_both.load(Ordering::Relaxed);
 
     // Wait for both 6 MiB transfers to finish and verify end-to-end SHA-256 integrity.
     let uploaded = up_task
@@ -762,6 +788,9 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
     let delta_p50 = load_ping_stats.p50.saturating_sub(base_ping_stats.p50);
     let delta_p95 = load_ping_stats.p95.saturating_sub(base_ping_stats.p95);
     let delta_p99 = load_ping_stats.p99.saturating_sub(base_ping_stats.p99);
+    let term_delta_p50 = load_term_stats.p50.saturating_sub(base_term_stats.p50);
+    let term_delta_p95 = load_term_stats.p95.saturating_sub(base_term_stats.p95);
+    let term_delta_p99 = load_term_stats.p99.saturating_sub(base_term_stats.p99);
 
     let total_raw_mib =
         ((upload_payload.len() + download_payload.len()) as f64) / (1024.0 * 1024.0);
@@ -775,7 +804,7 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
         transfer_elapsed.as_secs_f64()
     );
     println!(
-        "Limiter activity   : host_throttled={}, ctrl_throttled={}, sched_throttled={}, paced_during_probes={:.2} MiB, probes_under_active_bulk={}/{} (both_dir={}/{})",
+        "Limiter activity   : host_throttled={}, ctrl_throttled={}, sched_throttled={}, paced_during_probes={:.2} MiB, ping_under_bulk={}/{} (both_dir={}/{}), term_under_bulk={}/{} (both_dir={}/{})",
         host_transfer.manager.throttled_events(),
         ctrl_manager.throttled_events(),
         server_handle.scheduler().transfer_throttled_count(),
@@ -784,6 +813,10 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
         PROBE_COUNT,
         probes_under_both_directions,
         PROBE_COUNT,
+        term_probes_under_active_bulk,
+        TERM_LOAD_COUNT,
+        term_probes_under_both_directions,
+        TERM_LOAD_COUNT,
     );
     println!(
         "Control Ping base  : n={} min={:.3}ms p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms mean={:.3}ms",
@@ -815,27 +848,45 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
         ms(load_ping_stats.p99) - ms(base_ping_stats.p99),
     );
     println!(
-        "Terminal Echo base : n={} p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms",
+        "Terminal Echo base : n={} min={:.3}ms p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms mean={:.3}ms",
         base_term_stats.count,
+        ms(base_term_stats.min),
         ms(base_term_stats.p50),
         ms(base_term_stats.p95),
         ms(base_term_stats.p99),
         ms(base_term_stats.max),
+        ms(base_term_stats.mean),
     );
     println!(
-        "Terminal Echo load : n={} p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms",
+        "Terminal Echo load : n={} min={:.3}ms p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms mean={:.3}ms",
         load_term_stats.count,
+        ms(load_term_stats.min),
         ms(load_term_stats.p50),
         ms(load_term_stats.p95),
         ms(load_term_stats.p99),
         ms(load_term_stats.max),
+        ms(load_term_stats.mean),
+    );
+    println!(
+        "Terminal Echo delta: delta_p50={:.3}ms delta_p95={:.3}ms delta_p99={:.3}ms (signed: p50={:+.3}ms p95={:+.3}ms p99={:+.3}ms)",
+        ms(term_delta_p50),
+        ms(term_delta_p95),
+        ms(term_delta_p99),
+        ms(load_term_stats.p50) - ms(base_term_stats.p50),
+        ms(load_term_stats.p95) - ms(base_term_stats.p95),
+        ms(load_term_stats.p99) - ms(base_term_stats.p99),
     );
     println!("=========================================================================\n");
 
-    // Verify bulk load genuinely overlapped the probe window and engaged TokenBucketLimiter.
+    // Verify bulk load genuinely overlapped both Control Ping and Terminal echo probe windows
+    // and engaged TokenBucketLimiter.
     assert!(
         probes_under_active_bulk >= 35,
         "at least 35/50 Control Ping probes must execute while bulk transfers are actively running (actual={probes_under_active_bulk})"
+    );
+    assert!(
+        term_probes_under_active_bulk >= 15,
+        "at least 15/20 Terminal echo probes must execute while bulk transfers are actively running (actual={term_probes_under_active_bulk})"
     );
     assert!(
         bytes_paced_during_probes >= 1024 * 1024,
@@ -848,13 +899,16 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
         "TokenBucketLimiter must actively pace bulk transfer traffic"
     );
 
-    // Strict HoL SLA assertions: p95 delta <= 50 ms AND p99 <= 100 ms.
+    // Strict, independent HTTP/2 HoL SLA assertions for BOTH Control Ping AND Terminal Echo:
+    // - Control Ping: delta_p95 <= 50ms, load p95 <= 50ms, load p99 <= 100ms, delta_p99 <= 100ms
+    // - Terminal Echo (real ConPTY/PTY on same HTTP/2 connection):
+    //   load p95 <= 150ms, delta_p95 <= 150ms, load p99 <= 300ms, delta_p99 <= 300ms
     assert!(
-        delta_p95 <= Duration::from_millis(50),
-        "HTTP/2 HoL SLA FAILED: Control Ping p95 delta {:.3} ms > 50 ms (base p95={:.3}ms, load p95={:.3}ms)",
+        delta_p95 <= Duration::from_millis(50) && load_ping_stats.p95 <= Duration::from_millis(50),
+        "HTTP/2 HoL SLA FAILED: Control Ping p95 {:.3} ms (delta {:.3} ms) > 50 ms (base p95={:.3}ms)",
+        ms(load_ping_stats.p95),
         ms(delta_p95),
-        ms(base_ping_stats.p95),
-        ms(load_ping_stats.p95)
+        ms(base_ping_stats.p95)
     );
     assert!(
         load_ping_stats.p99 <= Duration::from_millis(100) && delta_p99 <= Duration::from_millis(100),
@@ -863,9 +917,20 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
         ms(delta_p99)
     );
     assert!(
-        load_term_stats.p95 <= Duration::from_secs(2),
-        "Terminal interactive echo under bulk transfer unexpectedly stalled: p95={:.3}ms",
-        ms(load_term_stats.p95)
+        load_term_stats.p95 <= Duration::from_millis(150)
+            && term_delta_p95 <= Duration::from_millis(150),
+        "HTTP/2 HoL SLA FAILED: Terminal interactive echo p95 {:.3} ms (delta {:.3} ms) > 150 ms (base p95={:.3}ms)",
+        ms(load_term_stats.p95),
+        ms(term_delta_p95),
+        ms(base_term_stats.p95)
+    );
+    assert!(
+        load_term_stats.p99 <= Duration::from_millis(300)
+            && term_delta_p99 <= Duration::from_millis(300),
+        "HTTP/2 HoL SLA FAILED: Terminal interactive echo p99 {:.3} ms (delta {:.3} ms) > 300 ms (base p99={:.3}ms)",
+        ms(load_term_stats.p99),
+        ms(term_delta_p99),
+        ms(base_term_stats.p99)
     );
 
     server_handle.shutdown();
@@ -878,6 +943,7 @@ async fn p3_http2_hol_latency_quantiles_under_concurrent_multimb_transfer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p3_four_entry_points_unified_transfer_manager_sha256_and_atomic_commit() {
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
     let host_root = TempTestDir::new("four-entries-host");
     let ctrl_root = TempTestDir::new("four-entries-ctrl");
 
@@ -1240,6 +1306,7 @@ async fn p3_four_entry_points_unified_transfer_manager_sha256_and_atomic_commit(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
     let host_root = TempTestDir::new("cleanup-host");
     let ctrl_root = TempTestDir::new("cleanup-ctrl");
 
@@ -1776,6 +1843,7 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
     let host_root = TempTestDir::new("restart-resume-host");
     let full_payload = make_deterministic_payload(512 * 1024 + 43, 91);
     let expected_sha = sha256_hex(&full_payload);
@@ -2161,6 +2229,7 @@ async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p3_path_traversal_and_symlink_escape_attacks_blocked_over_tls_h2() {
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
     let host_root = TempTestDir::new("sec-host");
     let outside = TempTestDir::new("sec-outside");
     let secret_path = outside.path().join("top_secret.txt");

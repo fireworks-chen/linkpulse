@@ -12,12 +12,12 @@ on:
         required: false
         default: "v0.1.0-mac-engine"
       allow_missing_engine:
-        description: "Allow controller-only smoke packaging if engine release is not yet published (dev-only)"
+        description: "Dev-only controller smoke artifact build without engine (HARD-DISABLES GitHub Release publishing)"
         required: false
         type: boolean
         default: false
       allow_unverified_engine_sha:
-        description: "Dev-only switch: allow continuing if external engine .sha256 checksum file is missing (mismatch ALWAYS fails)"
+        description: "Dev-only artifact build when engine .sha256 is missing (mismatch ALWAYS fails; HARD-DISABLES GitHub Release publishing)"
         required: false
         type: boolean
         default: false
@@ -26,22 +26,35 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos-allinone:
     name: Build macOS 25+ / Apple Silicon (M1+, arm64) All-in-One (.dmg)
     # GitHub Actions runner image tag (keep valid runner label; product host baseline is macOS 25+ / Apple Silicon M1+)
     runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      is_formal_release: ${{ steps.release_gate.outputs.is_formal_release }}
+      allow_release_publish: ${{ steps.release_gate.outputs.allow_release_publish }}
+      release_tag: ${{ steps.release_gate.outputs.release_tag }}
+      engine_sha256_verified: ${{ steps.fetch_engine.outputs.engine_sha256_verified }}
+      provenance_verified: ${{ steps.provenance.outputs.provenance_verified }}
+      sign_status: ${{ steps.package_dmg.outputs.sign_status }}
+      notarization_status: ${{ steps.package_dmg.outputs.notarization_status }}
+      sign_mode_label: ${{ steps.package_dmg.outputs.sign_mode_label }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Enforce formal release security and compliance gates
+        id: release_gate
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
           REF_FULL: ${{ github.ref }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
@@ -63,21 +76,41 @@ jobs:
 
           if [[ "$IS_FORMAL_RELEASE" == "1" ]]; then
             if is_truthy "$ALLOW_MISSING_ENGINE"; then
-              echo "ERROR: RELEASE GATE BLOCKED — allow_missing_engine is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)!" >&2
+              echo "ERROR: RELEASE GATE BLOCKED — allow_missing_engine is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs; GitHub Release publishing is ALWAYS disabled when enabled)!" >&2
               exit 1
             fi
             if is_truthy "$ALLOW_UNVERIFIED_ENGINE_SHA"; then
-              echo "ERROR: RELEASE GATE BLOCKED — allow_unverified_engine_sha is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)!" >&2
+              echo "ERROR: RELEASE GATE BLOCKED — allow_unverified_engine_sha is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs; GitHub Release publishing is ALWAYS disabled when enabled)!" >&2
               exit 1
             fi
           fi
 
-          for compliance_file in LICENSE THIRD_PARTY_NOTICES.md; do
+          for compliance_file in LICENSE THIRD_PARTY_NOTICES.md docs/compliance/corresponding_source_manifest.json; do
             if [[ ! -s "$compliance_file" ]]; then
               echo "ERROR: COMPLIANCE GATE BLOCKED — required GPLv3 file '$compliance_file' is missing or empty!" >&2
               exit 1
             fi
           done
+
+          python3 - <<'PY'
+          import json, subprocess, sys
+          with open("docs/compliance/corresponding_source_manifest.json", "r", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          assert manifest.get("schema_version", 0) >= 1, "Invalid schema_version"
+          comps = {c["id"]: c for c in manifest.get("components", [])}
+          assert "moonlight-common-c" in comps, "Missing moonlight-common-c entry"
+          assert "linkpulse-engine-mac" in comps, "Missing linkpulse-engine-mac entry"
+          actual_tree = subprocess.check_output(
+              ["git", "rev-parse", "HEAD:third_party/moonlight-common-c"], text=True
+          ).strip()
+          expected_tree = comps["moonlight-common-c"]["pinned_git_tree_sha"]
+          if actual_tree != expected_tree:
+              sys.exit(f"COMPLIANCE GATE BLOCKED: moonlight-common-c tree SHA mismatch ({actual_tree} != {expected_tree})")
+          with open("THIRD_PARTY_NOTICES.md", "r", encoding="utf-8") as nf:
+              notices = nf.read()
+          if "docs/compliance/corresponding_source_manifest.json" not in notices:
+              sys.exit("COMPLIANCE GATE BLOCKED: THIRD_PARTY_NOTICES.md must reference docs/compliance/corresponding_source_manifest.json")
+          PY
 
           INFO_PLIST_SRC="apps/desktop/src-tauri/Info.plist"
           if [[ ! -s "$INFO_PLIST_SRC" ]]; then
@@ -95,11 +128,35 @@ jobs:
             exit 1
           fi
 
+          RESOLVED_TAG="$INPUT_RELEASE_TAG"
+          if [[ -z "$RESOLVED_TAG" ]]; then
+            if [[ "$REF_TYPE" == "tag" ]]; then
+              RESOLVED_TAG="$REF_NAME"
+            else
+              RESOLVED_TAG="mac-allinone-latest"
+            fi
+          fi
+
+          ALLOW_RELEASE_PUBLISH="true"
+          if is_truthy "$ALLOW_MISSING_ENGINE" || is_truthy "$ALLOW_UNVERIFIED_ENGINE_SHA"; then
+            ALLOW_RELEASE_PUBLISH="false"
+          fi
+          FORMAL_BOOL="false"
+          if [[ "$IS_FORMAL_RELEASE" == "1" ]]; then
+            FORMAL_BOOL="true"
+          fi
+
           {
             echo "IS_FORMAL_RELEASE=${IS_FORMAL_RELEASE}"
             echo "FORMAL_RELEASE=${IS_FORMAL_RELEASE}"
+            echo "ALLOW_RELEASE_PUBLISH=${ALLOW_RELEASE_PUBLISH}"
           } >> "$GITHUB_ENV"
-          echo "Release & compliance gate verified: event=${EVENT_NAME} ref_type=${REF_TYPE} ref=${REF_FULL} is_formal_release=${IS_FORMAL_RELEASE}"
+          {
+            echo "is_formal_release=${FORMAL_BOOL}"
+            echo "allow_release_publish=${ALLOW_RELEASE_PUBLISH}"
+            echo "release_tag=${RESOLVED_TAG}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release & compliance gate verified: event=${EVENT_NAME} ref_type=${REF_TYPE} ref=${REF_FULL} is_formal_release=${IS_FORMAL_RELEASE} allow_release_publish=${ALLOW_RELEASE_PUBLISH} release_tag=${RESOLVED_TAG}"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -164,6 +221,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_FULL: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           ALLOW_MISSING: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
           ALLOW_UNVERIFIED_SHA: ${{ inputs.allow_unverified_engine_sha == true && '1' || '0' }}
@@ -185,7 +244,14 @@ jobs:
           fi
 
           ENGINE_STAGE="$PWD/dist/mac-engine"
+          STAMP_PATH="$PWD/dist/engine-sha256-verified.stamp.json"
+          rm -rf "$ENGINE_STAGE" "$STAMP_PATH"
           mkdir -p "$ENGINE_STAGE"
+
+          VERIFIED_SHA=0
+          CHECKSUM_SOURCE=""
+          ARCHIVE_SHA256=""
+          BINARY_SHA256=""
 
           if gh release download "$ENGINE_TAG" \
             --repo "fireworks-chen/linkpulse-engine-mac" \
@@ -203,37 +269,244 @@ jobs:
 
             if [[ -f "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz.sha256" ]]; then
               (cd "$ENGINE_STAGE" && shasum -a 256 -c linkpulse-mac-engine-arm64.tar.gz.sha256)
+              VERIFIED_SHA=1
+              CHECKSUM_SOURCE="linkpulse-mac-engine-arm64.tar.gz.sha256"
               echo "Verified SHA-256 via linkpulse-mac-engine-arm64.tar.gz.sha256"
             elif [[ -f "$ENGINE_STAGE/SHA256SUMS.txt" ]] && grep -q "linkpulse-mac-engine-arm64.tar.gz" "$ENGINE_STAGE/SHA256SUMS.txt"; then
               (cd "$ENGINE_STAGE" && grep "linkpulse-mac-engine-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -)
+              VERIFIED_SHA=1
+              CHECKSUM_SOURCE="SHA256SUMS.txt"
               echo "Verified SHA-256 via SHA256SUMS.txt"
             else
               if [[ "$IS_FORMAL_RELEASE" != "1" && "$EVENT_NAME" == "workflow_dispatch" && "$ALLOW_UNVERIFIED_SHA" == "1" ]]; then
-                echo "::warning::External macOS engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because non-tag workflow_dispatch debug switch allow_unverified_engine_sha=true was explicitly passed."
+                echo "::warning::External macOS engine .sha256 / SHA256SUMS.txt missing; continuing dev-only artifact build ONLY because allow_unverified_engine_sha=true was passed (GitHub Release publishing is HARD-DISABLED)."
               else
                 echo "ERROR: Missing linkpulse-mac-engine-arm64.tar.gz.sha256 (or SHA256SUMS.txt) checksum file! Formal tag/release builds ALWAYS require strict SHA-256 verification." >&2
                 exit 1
               fi
             fi
 
+            ARCHIVE_SHA256="$(shasum -a 256 "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz" | awk '{print tolower($1)}')"
             tar -xzf "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz" -C "$ENGINE_STAGE"
+
+            # Reject any bundled virtual audio / gamepad / kernel driver artifacts inside extracted engine payload.
+            if find "$ENGINE_STAGE" \( -iname "*.kext" -o -iname "*.driver" -o -iname "*.sys" -o -iname "*.inf" -o -iname "*.cat" \) | grep -q .; then
+              echo "ERROR: COMPLIANCE GATE BLOCKED — Prohibited driver artifact found inside macOS engine archive!" >&2
+              exit 1
+            fi
+
             FOUND_BIN="$(find "$ENGINE_STAGE" -type f -name "linkpulse-mac-engine" | head -n 1)"
             if [[ -z "$FOUND_BIN" ]]; then
               echo "ERROR: Extracted archive does not contain linkpulse-mac-engine" >&2
               exit 1
             fi
             chmod 755 "$FOUND_BIN"
+            BINARY_SHA256="$(shasum -a 256 "$FOUND_BIN" | awk '{print tolower($1)}')"
             echo "engine_bin=$FOUND_BIN" >> "$GITHUB_OUTPUT"
             echo "Downloaded and verified linkpulse-mac-engine ($ENGINE_TAG): $FOUND_BIN"
+
+            if [[ "$VERIFIED_SHA" == "1" && "$ALLOW_MISSING" != "1" && "$ALLOW_UNVERIFIED_SHA" != "1" ]]; then
+              STAMP_PATH="$STAMP_PATH" \
+              ENGINE_TAG="$ENGINE_TAG" \
+              ARCHIVE_SHA256="$ARCHIVE_SHA256" \
+              BINARY_SHA256="$BINARY_SHA256" \
+              CHECKSUM_SOURCE="$CHECKSUM_SOURCE" \
+              GITHUB_SHA="$GITHUB_SHA" \
+              GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+              python3 - <<'PY'
+          import datetime, json, os
+          stamp = {
+              "schema_version": 1,
+              "verified": True,
+              "platform": "macos-arm64",
+              "engine_repo": "fireworks-chen/linkpulse-engine-mac",
+              "engine_release_tag": os.environ["ENGINE_TAG"],
+              "archive_file": "linkpulse-mac-engine-arm64.tar.gz",
+              "archive_sha256": os.environ["ARCHIVE_SHA256"],
+              "checksum_source": os.environ["CHECKSUM_SOURCE"],
+              "binary_path": "Contents/MacOS/linkpulse-mac-engine",
+              "binary_sha256": os.environ["BINARY_SHA256"],
+              "allow_missing_engine": False,
+              "allow_unverified_engine_sha": False,
+              "github_sha": os.environ["GITHUB_SHA"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "verified_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open(os.environ["STAMP_PATH"], "w", encoding="utf-8") as fh:
+              json.dump(stamp, fh, indent=2)
+              fh.write("\n")
+          PY
+              echo "engine_sha256_verified=true" >> "$GITHUB_OUTPUT"
+              echo "Produced engine SHA-256 verification stamp: $STAMP_PATH"
+            else
+              echo "engine_sha256_verified=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             if [[ "$IS_FORMAL_RELEASE" != "1" && "$EVENT_NAME" == "workflow_dispatch" && "$ALLOW_MISSING" == "1" ]]; then
-              echo "::warning::Could not download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG; continuing ONLY because non-tag workflow_dispatch debug switch allow_missing_engine=true was explicitly passed."
+              echo "::warning::Could not download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG; continuing dev-only artifact build ONLY because allow_missing_engine=true was passed (GitHub Release publishing is HARD-DISABLED)."
               echo "engine_bin=" >> "$GITHUB_OUTPUT"
+              echo "engine_sha256_verified=false" >> "$GITHUB_OUTPUT"
             else
               echo "ERROR: Failed to download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG. Formal tag/release builds require a verified engine archive (allow_missing_engine is strictly limited to non-tag workflow_dispatch debug runs)." >&2
               exit 1
             fi
           fi
+
+      - name: Validate corresponding-source manifest and generate macOS release provenance artifact
+        id: provenance
+        env:
+          GH_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+          ENGINE_TAG: ${{ inputs.engine_release_tag || 'v0.1.0-mac-engine' }}
+          RELEASE_TAG: ${{ steps.release_gate.outputs.release_tag }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          ALLOW_MISSING: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
+          ALLOW_UNVERIFIED_SHA: ${{ inputs.allow_unverified_engine_sha == true && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          PROV_PATH="$PWD/dist/corresponding-source-provenance-macos.json"
+          rm -f "$PROV_PATH"
+
+          if [[ "$ALLOW_MISSING" == "1" || "$ALLOW_UNVERIFIED_SHA" == "1" ]]; then
+            if [[ "${IS_FORMAL_RELEASE:-0}" == "1" ]]; then
+              echo "ERROR: RELEASE GATE BLOCKED — Dev bypass flags are forbidden on formal releases!" >&2
+              exit 1
+            fi
+            echo "::warning::Dev exception switch active; skipping macOS release provenance generation and keeping GitHub Release publishing HARD-DISABLED."
+            echo "provenance_verified=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          STAMP_PATH="$PWD/dist/engine-sha256-verified.stamp.json"
+          if [[ ! -s "$STAMP_PATH" ]]; then
+            echo "ERROR: RELEASE GATE BLOCKED — Missing genuine engine SHA-256 verification stamp ($STAMP_PATH)!" >&2
+            exit 1
+          fi
+
+          PROV_PATH="$PROV_PATH" STAMP_PATH="$STAMP_PATH" python3 - <<'PY'
+          import datetime, glob, json, os, re, subprocess, sys, urllib.request
+
+          with open("docs/compliance/corresponding_source_manifest.json", "r", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          with open(os.environ["STAMP_PATH"], "r", encoding="utf-8") as sf:
+              stamp = json.load(sf)
+
+          if not stamp.get("verified") or not re.fullmatch(r"[0-9a-f]{64}", stamp.get("archive_sha256", "")) or not re.fullmatch(r"[0-9a-f]{64}", stamp.get("binary_sha256", "")):
+              sys.exit("RELEASE GATE BLOCKED: Invalid engine SHA-256 verification stamp!")
+
+          placeholders = manifest["release_gate_requirements"]["reject_placeholder_patterns"]
+          def assert_non_placeholder(name: str, value: str) -> None:
+              if not value or not value.strip():
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Required field '{name}' is empty!")
+              for pat in placeholders:
+                  if re.search(rf"(?i)(^|[^a-z0-9]){re.escape(pat)}([^a-z0-9]|$)", value):
+                      sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' contains forbidden placeholder '{pat}': {value}")
+
+          comps = {c["id"]: c for c in manifest["components"]}
+          moonlight_tree = subprocess.check_output(
+              ["git", "rev-parse", "HEAD:third_party/moonlight-common-c"], text=True
+          ).strip()
+          if moonlight_tree != comps["moonlight-common-c"]["pinned_git_tree_sha"]:
+              sys.exit(f"PROVENANCE GATE BLOCKED: moonlight-common-c tree SHA mismatch ({moonlight_tree})")
+
+          engine_repo = "fireworks-chen/linkpulse-engine-mac"
+          engine_tag = os.environ["ENGINE_TAG"]
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "LinkPulse-Release-Provenance-Gate",
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def api_get_json(url: str):
+              req = urllib.request.Request(url, headers=headers, method="GET")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          commit_info = api_get_json(f"https://api.github.com/repos/{engine_repo}/commits/{engine_tag}")
+          engine_commit_sha = str(commit_info.get("sha", "")).strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{40}", engine_commit_sha):
+              sys.exit(f"PROVENANCE GATE BLOCKED: Could not resolve 40-hex commit SHA for {engine_repo}@{engine_tag}")
+
+          engine_source_repo = f"https://github.com/{engine_repo}"
+          engine_source_archive = f"https://github.com/{engine_repo}/archive/refs/tags/{engine_tag}.tar.gz"
+          head_req = urllib.request.Request(engine_source_archive, headers=headers, method="HEAD")
+          with urllib.request.urlopen(head_req, timeout=30) as head_resp:
+              if head_resp.status < 200 or head_resp.status >= 400:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Source archive inaccessible ({engine_source_archive}, status={head_resp.status})")
+
+          patch_set_ref = f"{engine_source_repo}/tree/{engine_commit_sha}"
+          build_recipe = ""
+          for cand in glob.glob("dist/mac-engine/**/SOURCE_PROVENANCE.json", recursive=True) + glob.glob("dist/mac-engine/**/corresponding-source.json", recursive=True):
+              with open(cand, "r", encoding="utf-8") as ef:
+                  emb = json.load(ef)
+              if emb.get("patch_set_reference"):
+                  patch_set_ref = str(emb["patch_set_reference"])
+              if emb.get("build_recipe"):
+                  build_recipe = str(emb["build_recipe"])
+              break
+
+          if not build_recipe:
+              root_entries = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents?ref={engine_commit_sha}")
+              for entry in root_entries:
+                  if entry.get("name") in ("CMakeLists.txt", ".github", "Makefile", "scripts", "Package.swift"):
+                      build_recipe = f"{engine_source_repo}/tree/{engine_commit_sha}/{entry['name']}"
+                      break
+          if not build_recipe:
+              sys.exit(f"PROVENANCE GATE BLOCKED: No build recipe (CMakeLists.txt/.github/Makefile/scripts) found in {engine_repo}@{engine_commit_sha}")
+
+          for fname, fval in [
+              ("external_engine.source_repository", engine_source_repo),
+              ("external_engine.release_tag", engine_tag),
+              ("external_engine.commit_sha", engine_commit_sha),
+              ("external_engine.source_archive_url", engine_source_archive),
+              ("external_engine.patch_set_reference", patch_set_ref),
+              ("external_engine.build_recipe", build_recipe),
+          ]:
+              assert_non_placeholder(fname, fval)
+
+          provenance = {
+              "schema_version": 1,
+              "platform": "macos-arm64",
+              "release_tag": os.environ["RELEASE_TAG"],
+              "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "contract_manifest": "docs/compliance/corresponding_source_manifest.json",
+              "notice_document": "THIRD_PARTY_NOTICES.md",
+              "linkpulse": {
+                  "source_repository": "https://github.com/fireworks-chen/linkpulse",
+                  "commit_sha": os.environ["GITHUB_SHA"],
+                  "ref_name": os.environ["GITHUB_REF_NAME"],
+                  "license": "GPL-3.0-or-later",
+              },
+              "moonlight_common_c": {
+                  "source_repository": "https://github.com/moonlight-stream/moonlight-common-c",
+                  "in_repo_path": "third_party/moonlight-common-c",
+                  "pinned_git_tree_sha": moonlight_tree,
+                  "custom_patches": 0,
+                  "license": "GPL-3.0-or-later",
+              },
+              "external_engine": {
+                  "id": "linkpulse-engine-mac",
+                  "license": "GPL-3.0-only",
+                  "source_repository": engine_source_repo,
+                  "release_tag": engine_tag,
+                  "commit_sha": engine_commit_sha,
+                  "source_archive_url": engine_source_archive,
+                  "patch_set_reference": patch_set_ref,
+                  "build_recipe": build_recipe,
+                  "archive_sha256": stamp["archive_sha256"],
+                  "binary_sha256": stamp["binary_sha256"],
+                  "checksum_source": stamp["checksum_source"],
+              },
+          }
+          with open(os.environ["PROV_PATH"], "w", encoding="utf-8") as out:
+              json.dump(provenance, out, indent=2)
+              out.write("\n")
+          print(f"Validated macOS corresponding-source provenance artifact: {os.environ['PROV_PATH']} (engine commit={engine_commit_sha})")
+          PY
+
+          echo "provenance_verified=true" >> "$GITHUB_OUTPUT"
 
       - name: Import Apple Developer ID certificate (if configured)
         id: import_cert
@@ -266,7 +539,7 @@ jobs:
           fi
           echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Package, sign inside-out, create DMG, and notarize
+      - name: Stage compliance manifest inside .app Resources, sign inside-out, create DMG, and notarize
         id: package_dmg
         env:
           ENGINE_BIN: ${{ steps.fetch_engine.outputs.engine_bin }}
@@ -283,6 +556,22 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
+          for candidate in \
+            "$PWD/target/aarch64-apple-darwin/release/bundle/macos/"*.app \
+            "$PWD/target/release/bundle/macos/"*.app \
+            "$PWD/apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/"*.app \
+            "$PWD/apps/desktop/src-tauri/target/release/bundle/macos/"*.app
+          do
+            if [[ -d "$candidate" ]]; then
+              mkdir -p "$candidate/Contents/Resources"
+              cp -f "$PWD/docs/compliance/corresponding_source_manifest.json" "$candidate/Contents/Resources/corresponding_source_manifest.json"
+              if [[ -f "$PWD/dist/corresponding-source-provenance-macos.json" ]]; then
+                cp -f "$PWD/dist/corresponding-source-provenance-macos.json" "$candidate/Contents/Resources/CORRESPONDING-SOURCE-PROVENANCE.json"
+              fi
+              break
+            fi
+          done
           chmod +x scripts/macos/package_and_notarize.sh
           bash scripts/macos/package_and_notarize.sh
 
@@ -292,25 +581,148 @@ jobs:
           security delete-keychain "${{ steps.import_cert.outputs.keychain_path }}" || true
           rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8"
 
-      - name: Upload macOS all-in-one DMG artifact
+      - name: Upload macOS all-in-one DMG workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: LinkPulse-macOS-arm64
-          path: dist/LinkPulse-macOS-arm64.dmg
+          path: |
+            dist/LinkPulse-macOS-arm64.dmg
+            dist/LinkPulse-macOS-arm64.dmg.sha256
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Upload verified release bundle for publish job
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          github.event.inputs.allow_missing_engine != 'true' &&
+          github.event.inputs.allow_unverified_engine_sha != 'true' &&
+          steps.release_gate.outputs.allow_release_publish == 'true' &&
+          steps.fetch_engine.outputs.engine_sha256_verified == 'true' &&
+          steps.provenance.outputs.provenance_verified == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkPulse-macOS-arm64-release-bundle
+          path: |
+            dist/LinkPulse-macOS-arm64.dmg
+            dist/LinkPulse-macOS-arm64.dmg.sha256
+            dist/engine-sha256-verified.stamp.json
+            dist/corresponding-source-provenance-macos.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Verified macOS All-in-One GitHub Release
+    needs: build-macos-allinone
+    runs-on: macos-15
+    permissions:
+      contents: write
+    if: >-
+      success() &&
+      inputs.allow_missing_engine != true &&
+      inputs.allow_unverified_engine_sha != true &&
+      github.event.inputs.allow_missing_engine != 'true' &&
+      github.event.inputs.allow_unverified_engine_sha != 'true' &&
+      needs.build-macos-allinone.outputs.allow_release_publish == 'true' &&
+      needs.build-macos-allinone.outputs.engine_sha256_verified == 'true' &&
+      needs.build-macos-allinone.outputs.provenance_verified == 'true'
+
+    steps:
+      - name: Checkout repository
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          needs.build-macos-allinone.outputs.engine_sha256_verified == 'true' &&
+          needs.build-macos-allinone.outputs.provenance_verified == 'true'
+        uses: actions/checkout@v4
+
+      - name: Download verified release bundle
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          needs.build-macos-allinone.outputs.engine_sha256_verified == 'true' &&
+          needs.build-macos-allinone.outputs.provenance_verified == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: LinkPulse-macOS-arm64-release-bundle
+          path: dist
+
+      - name: Verify engine SHA-256 stamp, provenance artifact, and Publish GitHub Release
+        if: >-
+          inputs.allow_missing_engine != true &&
+          inputs.allow_unverified_engine_sha != true &&
+          github.event.inputs.allow_missing_engine != 'true' &&
+          github.event.inputs.allow_unverified_engine_sha != 'true' &&
+          needs.build-macos-allinone.outputs.allow_release_publish == 'true' &&
+          needs.build-macos-allinone.outputs.engine_sha256_verified == 'true' &&
+          needs.build-macos-allinone.outputs.provenance_verified == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.release_tag }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          ENGINE_BIN: ${{ steps.fetch_engine.outputs.engine_bin }}
-          SIGN_STATUS: ${{ steps.package_dmg.outputs.sign_status }}
-          NOTARIZATION_STATUS: ${{ steps.package_dmg.outputs.notarization_status }}
-          SIGN_MODE_LABEL: ${{ steps.package_dmg.outputs.sign_mode_label }}
+          GITHUB_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ needs.build-macos-allinone.outputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && '1' || '0' }}
+          SIGN_STATUS: ${{ needs.build-macos-allinone.outputs.sign_status }}
+          NOTARIZATION_STATUS: ${{ needs.build-macos-allinone.outputs.notarization_status }}
+          SIGN_MODE_LABEL: ${{ needs.build-macos-allinone.outputs.sign_mode_label }}
         run: |
           set -euo pipefail
+
+          # Defense-in-depth shell guard: NEVER publish when either dev exception switch is enabled.
+          if [[ "$ALLOW_MISSING_ENGINE" == "1" || "$ALLOW_UNVERIFIED_ENGINE_SHA" == "1" ]]; then
+            echo "ERROR: RELEASE PUBLISH BLOCKED — GitHub Release publication is HARD-DISABLED whenever allow_missing_engine or allow_unverified_engine_sha is enabled!" >&2
+            exit 1
+          fi
+
+          DMG_PATH="dist/LinkPulse-macOS-arm64.dmg"
+          DMG_SHA_PATH="dist/LinkPulse-macOS-arm64.dmg.sha256"
+          STAMP_PATH="dist/engine-sha256-verified.stamp.json"
+          PROV_PATH="dist/corresponding-source-provenance-macos.json"
+
+          for req in "$DMG_PATH" "$DMG_SHA_PATH" "$STAMP_PATH" "$PROV_PATH" "docs/compliance/corresponding_source_manifest.json"; do
+            if [[ ! -s "$req" ]]; then
+              echo "ERROR: RELEASE PUBLISH BLOCKED — Required verified release artifact missing or empty: $req" >&2
+              exit 1
+            fi
+          done
+
+          (cd dist && shasum -a 256 -c LinkPulse-macOS-arm64.dmg.sha256)
+
+          ENGINE_COMMIT_SHA="$(STAMP_PATH="$STAMP_PATH" PROV_PATH="$PROV_PATH" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
+          import json, os, re, sys
+          with open("docs/compliance/corresponding_source_manifest.json", "r", encoding="utf-8") as mf:
+              manifest = json.load(mf)
+          with open(os.environ["STAMP_PATH"], "r", encoding="utf-8") as sf:
+              stamp = json.load(sf)
+          with open(os.environ["PROV_PATH"], "r", encoding="utf-8") as pf:
+              prov = json.load(pf)
+
+          if (
+              stamp.get("verified") is not True
+              or stamp.get("allow_missing_engine") is not False
+              or stamp.get("allow_unverified_engine_sha") is not False
+              or stamp.get("github_sha") != os.environ["GITHUB_SHA"]
+              or not re.fullmatch(r"[0-9a-f]{64}", stamp.get("archive_sha256", ""))
+              or not re.fullmatch(r"[0-9a-f]{64}", stamp.get("binary_sha256", ""))
+          ):
+              sys.exit("RELEASE PUBLISH BLOCKED: Engine SHA-256 verification stamp failed validation!")
+
+          placeholders = manifest["release_gate_requirements"]["reject_placeholder_patterns"]
+          ext = prov.get("external_engine", {})
+          for k in ("source_repository", "release_tag", "commit_sha", "source_archive_url", "patch_set_reference", "build_recipe"):
+              val = str(ext.get(k, "")).strip()
+              if not val:
+                  sys.exit(f"RELEASE PUBLISH BLOCKED: Provenance external_engine.{k} is empty!")
+              for pat in placeholders:
+                  if re.search(rf"(?i)(^|[^a-z0-9]){re.escape(pat)}([^a-z0-9]|$)", val):
+                      sys.exit(f"RELEASE PUBLISH BLOCKED: Provenance external_engine.{k} contains forbidden placeholder '{pat}'!")
+          if not re.fullmatch(r"[0-9a-f]{40}", ext.get("commit_sha", "")):
+              sys.exit("RELEASE PUBLISH BLOCKED: Invalid external_engine.commit_sha!")
+          if ext.get("archive_sha256") != stamp.get("archive_sha256"):
+              sys.exit("RELEASE PUBLISH BLOCKED: Provenance archive_sha256 mismatch with stamp!")
+          print(ext["commit_sha"])
+          PY
+          )"
+
           # Strictly derive Release Notes sign/notarization text from the actual packaging script outputs;
           # NEVER report "Notarized" when notarization/stapling was skipped.
           if [[ "$SIGN_STATUS" == "developer-id" && "$NOTARIZATION_STATUS" == "notarized-and-stapled" ]]; then
@@ -320,21 +732,13 @@ jobs:
           else
             SIGN_MODE="Ad-hoc (Development — Unnotarized)"
           fi
-          TAG="$INPUT_TAG"
-          if [[ -z "$TAG" ]]; then
-            if [[ "$REF_TYPE" == "tag" ]]; then
-              TAG="$REF_NAME"
-            else
-              TAG="mac-allinone-latest"
-            fi
-          fi
 
-          if [[ ("${IS_FORMAL_RELEASE:-0}" == "1" || "$TAG" =~ ^v[0-9]) && -z "$ENGINE_BIN" ]]; then
-            echo "ERROR: RELEASE GATE BLOCKED — Refusing to publish formal release '$TAG' without a SHA-256 verified bundled linkpulse-mac-engine!" >&2
+          TAG="$RELEASE_TAG"
+          if [[ -z "$TAG" ]]; then
+            echo "ERROR: RELEASE PUBLISH BLOCKED — Empty release tag!" >&2
             exit 1
           fi
 
-          DMG_PATH="dist/LinkPulse-macOS-arm64.dmg"
           SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
           SIZE_BYTES="$(stat -f%z "$DMG_PATH")"
           SIZE_MB="$(awk -v b="$SIZE_BYTES" 'BEGIN { printf "%.1f", b / 1048576 }')"
@@ -344,22 +748,24 @@ jobs:
 
           单 \`.app\` 开箱即用（${SIZE_MB} MB，SHA-256: \`${SHA256}\`，签名与公证状态：${SIGN_MODE}）：
           1. **Apple Silicon (M1+) 原生主控**：纯原生 Metal + VideoToolbox（H.264 / HEVC 8-bit & 10-bit P010 / AV1）+ AudioToolbox Opus 极速渲染窗口，支持耳机热切自动重建与防卡键保护；
-          2. **macOS 25+ / Apple Silicon (M1+) 一体化被控**：内置 \`Contents/MacOS/linkpulse-mac-engine\`（ScreenCaptureKit + VideoToolbox + Core Audio Process Tap 免虚拟声卡、零麦克风权限申请），低于基线的旧 Mac 自动优雅降级为「仅主控模式」；
+          2. **macOS 25+ / Apple Silicon (M1+) 一体化被控**：内置经 SHA-256 严格校验的 \`Contents/MacOS/linkpulse-mac-engine\`（ScreenCaptureKit + VideoToolbox + Core Audio Process Tap 免虚拟声卡、零麦克风权限申请，引擎源码 Commit: \`${ENGINE_COMMIT_SHA}\`），低于基线的旧 Mac 自动优雅降级为「仅主控模式」；
           3. **P2/P1/P0 分层权限**：缺辅助功能时画面秒开（仅观看），授权后不断流热升级完整键鼠控制；系统音频失败自动静音保活不黑屏；
-          4. **隐私与 GPLv3 合规声明**：仅申请屏幕录制 / 系统音频录制 / 本地网络（Bonjour \`_linkpulse._udp\`），零 Sunshine 界面或品牌暴露，安装包内附 \`LICENSE\` 与 \`THIRD_PARTY_NOTICES.md\`。
+          4. **隐私与 GPLv3 合规声明**：仅申请屏幕录制 / 系统音频录制 / 本地网络（Bonjour \`_linkpulse._udp\`），零 Sunshine 界面或品牌暴露，安装包内附 \`LICENSE\`、\`THIRD_PARTY_NOTICES.md\` 与 \`corresponding_source_manifest.json\`。
 
           - Commit: ${{ github.sha }}
-          - License: GPL-3.0 (see bundled \`LICENSE\` & \`THIRD_PARTY_NOTICES.md\`)
+          - Engine Provenance: \`fireworks-chen/linkpulse-engine-mac\` (\`${ENGINE_COMMIT_SHA}\`)
+          - Corresponding Source & Verification Artifacts: attached \`corresponding-source-provenance-macos.json\` & \`engine-sha256-verified.stamp.json\`
+          - License: GPL-3.0 (see bundled \`LICENSE\`, \`THIRD_PARTY_NOTICES.md\` & \`corresponding_source_manifest.json\`)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG_PATH" --clobber
+            gh release upload "$TAG" "$DMG_PATH" "$DMG_SHA_PATH" "$PROV_PATH" "$STAMP_PATH" --clobber
             gh release edit "$TAG" \
               --title "LinkPulse macOS arm64 All-in-One ($TAG)" \
               --notes-file "dist/release-notes-mac.md" \
               --prerelease
           else
-            gh release create "$TAG" "$DMG_PATH" \
+            gh release create "$TAG" "$DMG_PATH" "$DMG_SHA_PATH" "$PROV_PATH" "$STAMP_PATH" \
               --title "LinkPulse macOS arm64 All-in-One ($TAG)" \
               --notes-file "dist/release-notes-mac.md" \
               --prerelease \

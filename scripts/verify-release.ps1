@@ -4,16 +4,22 @@
 
 .DESCRIPTION
     Windows PowerShell 5.1 strictly compatible, repeatable release gate verifier.
-    Checks all LinkPulse GPLv3 compliance, driver manifest hygiene, privacy red lines,
-    mock-data removal, moonlight-common-c patch hygiene, and GitHub Actions release
-    security gates. Outputs per-item PASS/FAIL results and exits 0 only if all pass.
+    Checks all LinkPulse GPLv3 compliance, driver manifest hygiene (including staged
+    payload binary/INF/SYS/DLL/CAT inspection), privacy red lines, mock-data removal,
+    pinned upstream moonlight-common-c tree provenance, corresponding-source manifest
+    contract alignment, and GitHub Actions release security gates.
+    Outputs per-item PASS/FAIL results and exits 0 only if all checks pass.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -StagingDir dist/win-allinone-stage
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -StagingDir dist/win-allinone-stage -StagingOnly
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = ""
+    [string]$RepoRoot = "",
+    [string]$StagingDir = "",
+    [switch]$StagingOnly
 )
 
 Set-StrictMode -Version Latest
@@ -32,6 +38,8 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
+$script:ApprovedMoonlightTreeSha = "5836567e1c5e3412bf6ded4ddd67658767b16172"
+$script:PinnedFfmpegSha256 = "9f28727e8b472a04c1d2e520aaa425dca82721b995139b35710091130ea6e699"
 $script:CheckResults = New-Object System.Collections.ArrayList
 
 function Add-CheckResult {
@@ -70,6 +78,19 @@ function Read-Utf8Text {
         [Parameter(Mandatory = $true)][string]$FullPath
     )
     return [System.IO.File]::ReadAllText($FullPath, [System.Text.Encoding]::UTF8)
+}
+
+function Get-JsonProp {
+    param(
+        [Parameter(Mandatory = $false)]$Object,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if ($null -eq $Object) { return $null }
+    $props = $Object.PSObject.Properties.Match($Name)
+    if ($props.Count -gt 0) {
+        return $props[0].Value
+    }
+    return $null
 }
 
 function Invoke-GitCapture {
@@ -158,11 +179,177 @@ function Get-ScopedFiles {
     return $results
 }
 
+function Test-StagingDirForProhibitedDrivers {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir
+    )
+
+    $hits = New-Object System.Collections.ArrayList
+    $scannedCount = 0
+
+    if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
+        [void]$hits.Add("StagingDir does not exist or is not a directory: $TargetDir")
+        return New-Object PSObject -Property @{
+            Hits         = $hits
+            ScannedCount = 0
+        }
+    }
+
+    $resolvedStage = (Resolve-Path -LiteralPath $TargetDir).Path
+    $prefix = $resolvedStage.TrimEnd("\") + "\"
+
+    $prohibitedNamePattern = "(?i)(ViGEmBus|ViGEmClient|ViGEm|VB-Cable|VBCable|VBCABLE_Setup|vbaudio|SteamStreamingSpeakers|SteamStreamingMicrophone|Steam_Streaming|VirtualAudioCable|BlackHole|Soundflower)"
+    $prohibitedContentPattern = "(?i)(ViGEmBus|ViGEmClient|VB-Cable|VBCable|VBCABLE_Setup|VBAudioVACWDM|ROOT\\ViGEmBus|SteamStreamingSpeakers|SteamStreamingMicrophone|Steam\s+Streaming\s+(Speakers|Microphone))"
+    $allowedDriverInfCatNames = @("sudovda.inf", "sudovda.cat")
+    $noticeDocSkipNames = @(
+        "license",
+        "third_party_notices.md",
+        "corresponding_source_manifest.json",
+        "corresponding-source-provenance.json",
+        "ffmpeg-license.txt",
+        "ffmpeg-readme.txt"
+    )
+    $rawContentScanExts = @(
+        ".inf", ".sys", ".cat", ".dll", ".msi", ".cab",
+        ".ps1", ".psm1", ".bat", ".cmd", ".sh", ".nsi", ".nsh",
+        ".xml", ".ini", ".cfg", ".conf", ".json", ".txt"
+    )
+    $peMetaExts = @(".exe", ".dll", ".sys")
+
+    $allFiles = @(Get-ChildItem -LiteralPath $resolvedStage -Recurse -File -ErrorAction Stop)
+    $scannedCount = $allFiles.Count
+
+    foreach ($f in $allFiles) {
+        $rel = $f.FullName
+        if ($rel.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $rel = $rel.Substring($prefix.Length)
+        }
+        $relNorm = $rel -replace "\\", "/"
+        $ext = $f.Extension.ToLowerInvariant()
+        $nameLower = $f.Name.ToLowerInvariant()
+
+        # 1. Filename & relative path check across all files
+        if ($relNorm -match $prohibitedNamePattern) {
+            [void]$hits.Add(("staging path '{0}' matched prohibited driver name '{1}'" -f $relNorm, $Matches[0]))
+            continue
+        }
+
+        # 2. Strict kernel driver (.sys) ban anywhere in staged payload
+        if ($ext -eq ".sys") {
+            [void]$hits.Add(("staging path '{0}' is a prohibited kernel driver (.sys)" -f $relNorm))
+            continue
+        }
+
+        # 3. Strict .inf / .cat allowlist (ONLY approved SudoVDA.inf & sudovda.cat permitted)
+        if (($ext -eq ".inf" -or $ext -eq ".cat") -and (-not ($allowedDriverInfCatNames -contains $nameLower))) {
+            [void]$hits.Add(("staging path '{0}' is an unapproved driver manifest/catalog (only SudoVDA.inf/sudovda.cat allowed)" -f $relNorm))
+        }
+
+        # 4. Strict drivers/ directory executable check (only nefconc.exe permitted inside drivers/)
+        $inDriversSubtree = ($relNorm -match "(?i)(^|/)drivers/")
+        if ($inDriversSubtree -and $ext -eq ".exe" -and $nameLower -ne "nefconc.exe") {
+            [void]$hits.Add(("staging path '{0}' is an unapproved executable inside drivers/ (only nefconc.exe allowed)" -f $relNorm))
+        }
+
+        # 5. PE FileVersionInfo check on every .exe, .dll, .sys (catches renamed driver/setup binaries)
+        if ($peMetaExts -contains $ext) {
+            try {
+                $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($f.FullName)
+                $metaFields = @(
+                    $vi.OriginalFilename,
+                    $vi.ProductName,
+                    $vi.FileDescription,
+                    $vi.InternalName,
+                    $vi.CompanyName
+                )
+                $metaCombined = ($metaFields | Where-Object { -not [string]::IsNullOrEmpty($_) }) -join " | "
+                if ($metaCombined -match $prohibitedContentPattern) {
+                    [void]$hits.Add(("staging binary '{0}' PE metadata matched prohibited driver '{1}'" -f $relNorm, $Matches[0]))
+                }
+            } catch {
+                # Non-PE or unreadable version resource; raw scan below handles driver artifacts.
+            }
+        }
+
+        # 6. Raw binary/text content scan (ASCII + UTF-16LE) on INF/SYS/DLL/CAT/scripts/configs and any exe inside drivers/
+        $shouldScanRaw = (($rawContentScanExts -contains $ext) -and (-not ($noticeDocSkipNames -contains $nameLower))) -or ($inDriversSubtree -and $ext -eq ".exe")
+        if ($shouldScanRaw) {
+            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+            if ($bytes.Length -gt 0) {
+                $asciiText = [System.Text.Encoding]::ASCII.GetString($bytes)
+                if ($asciiText -match $prohibitedContentPattern) {
+                    [void]$hits.Add(("staging file '{0}' ASCII content matched prohibited driver '{1}'" -f $relNorm, $Matches[0]))
+                    continue
+                }
+                $utf16Text = [System.Text.Encoding]::Unicode.GetString($bytes)
+                if ($utf16Text -match $prohibitedContentPattern) {
+                    [void]$hits.Add(("staging file '{0}' UTF-16LE content matched prohibited driver '{1}'" -f $relNorm, $Matches[0]))
+                }
+            }
+        }
+    }
+
+    return New-Object PSObject -Property @{
+        Hits         = $hits
+        ScannedCount = $scannedCount
+    }
+}
+
+function Test-ObjectContainsPlaceholder {
+    param(
+        [Parameter(Mandatory = $false)]$Node,
+        [Parameter(Mandatory = $true)][string]$PathLabel,
+        [Parameter(Mandatory = $true)][string[]]$Patterns,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.ArrayList]$OutHits
+    )
+    if ($null -eq $Node) { return }
+    if ($Node -is [string]) {
+        foreach ($pat in $Patterns) {
+            if ($Node -match ("(?i)(^|[^a-z0-9])" + [regex]::Escape($pat) + "([^a-z0-9]|$)")) {
+                [void]$OutHits.Add(("{0} matched placeholder '{1}'" -f $PathLabel, $pat))
+            }
+        }
+        return
+    }
+    if ($Node -is [System.Collections.IEnumerable] -and -not ($Node -is [string])) {
+        $idx = 0
+        foreach ($item in $Node) {
+            Test-ObjectContainsPlaceholder -Node $item -PathLabel ("{0}[{1}]" -f $PathLabel, $idx) -Patterns $Patterns -OutHits $OutHits
+            $idx++
+        }
+        return
+    }
+    if ($Node -is [PSCustomObject]) {
+        foreach ($prop in $Node.PSObject.Properties) {
+            Test-ObjectContainsPlaceholder -Node $prop.Value -PathLabel ("{0}.{1}" -f $PathLabel, $prop.Name) -Patterns $Patterns -OutHits $OutHits
+        }
+    }
+}
+
 Write-Host "========================================================================" -ForegroundColor Cyan
 Write-Host "  LinkPulse Release Verification Suite (PowerShell $($PSVersionTable.PSVersion))" -ForegroundColor Cyan
 Write-Host "  Repository Root: $RepoRoot" -ForegroundColor Cyan
+if (-not [string]::IsNullOrWhiteSpace($StagingDir)) {
+    Write-Host "  Staging Dir    : $StagingDir" -ForegroundColor Cyan
+}
 Write-Host "========================================================================" -ForegroundColor Cyan
 Write-Host ""
+
+# Fast compile-time staging-only mode (invoked by scripts/windows/installer.nsi !system gate)
+if ($StagingOnly) {
+    if ([string]::IsNullOrWhiteSpace($StagingDir)) {
+        Add-CheckResult -Id "RL-04" -Name "Staged payload prohibited driver scan" -Passed $false -Detail "-StagingOnly requires -StagingDir <path>"
+        exit 1
+    }
+    $stageScan = Test-StagingDirForProhibitedDrivers -TargetDir $StagingDir
+    if ($stageScan.Hits.Count -eq 0) {
+        Add-CheckResult -Id "RL-04" -Name "Staged payload prohibited driver scan" -Passed $true -Detail ("Scanned {0} staged files (names, PE metadata, INF/SYS/DLL/CAT content); 0 prohibited drivers found" -f $stageScan.ScannedCount)
+        exit 0
+    } else {
+        Add-CheckResult -Id "RL-04" -Name "Staged payload prohibited driver scan" -Passed $false -Detail ("Prohibited driver artifacts found in StagingDir: " + ($stageScan.Hits -join "; "))
+        exit 1
+    }
+}
 
 # ----------------------------------------------------------------------------
 # Check 1: Required compliance, security, and frozen C-ABI files exist & non-empty
@@ -170,6 +357,7 @@ Write-Host ""
 $requiredFiles = @(
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
+    "docs/compliance/corresponding_source_manifest.json",
     "docs/security/engine_gate_verification.md",
     "docs/compliance/ios_gplv3_review.md",
     "crates/linkpulse-ffi/include/linkpulse_ffi.h"
@@ -197,13 +385,13 @@ foreach ($rel in $requiredFiles) {
 }
 
 if ($missingOrEmpty.Count -eq 0) {
-    Add-CheckResult -Id "RL-01" -Name "Required compliance, security & FFI contract files" -Passed $true -Detail ("All 5 files present & non-empty (" + ($fileSizes -join ", ") + ")")
+    Add-CheckResult -Id "RL-01" -Name "Required compliance, security & FFI contract files" -Passed $true -Detail ("All {0} files present & non-empty ({1})" -f $requiredFiles.Count, ($fileSizes -join ", "))
 } else {
     Add-CheckResult -Id "RL-01" -Name "Required compliance, security & FFI contract files" -Passed $false -Detail ("Missing or empty: " + ($missingOrEmpty -join "; "))
 }
 
 # ----------------------------------------------------------------------------
-# Check 2: THIRD_PARTY_NOTICES.md Wave 0-2 dependencies, SudoVDA, prohibited drivers & review ref
+# Check 2: THIRD_PARTY_NOTICES.md Wave 0-2 dependencies, SudoVDA, prohibited drivers & manifest ref
 # ----------------------------------------------------------------------------
 $noticesPath = Resolve-RepoPath "THIRD_PARTY_NOTICES.md"
 if (Test-Path -LiteralPath $noticesPath -PathType Leaf) {
@@ -227,7 +415,11 @@ if (Test-Path -LiteralPath $noticesPath -PathType Leaf) {
         "FFmpeg 7.1.1",
         "linkpulse-engine-win",
         "linkpulse-engine-mac",
-        "docs/compliance/ios_gplv3_review.md"
+        "docs/compliance/ios_gplv3_review.md",
+        "docs/compliance/corresponding_source_manifest.json",
+        $script:ApprovedMoonlightTreeSha,
+        "in-repo verified sources",
+        "CI-bundled"
     )
     foreach ($tok in $requiredTokens) {
         if ($noticesText.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
@@ -240,7 +432,7 @@ if (Test-Path -LiteralPath $noticesPath -PathType Leaf) {
         [void]$noticesMissing.Add("false SudoVDA WHQL signature claim still present")
     }
     if ($noticesMissing.Count -eq 0) {
-        Add-CheckResult -Id "RL-02" -Name "THIRD_PARTY_NOTICES.md audit coverage" -Passed $true -Detail "Wave 0-2 deps, SudoVDA self-sign disclosure, prohibited driver policy, GPL source offers & ios_gplv3_review.md ref verified"
+        Add-CheckResult -Id "RL-02" -Name "THIRD_PARTY_NOTICES.md audit coverage" -Passed $true -Detail "Wave 0-2 deps, SudoVDA self-sign disclosure, prohibited driver policy, corresponding_source_manifest.json & pinned Moonlight provenance verified"
     } else {
         Add-CheckResult -Id "RL-02" -Name "THIRD_PARTY_NOTICES.md audit coverage" -Passed $false -Detail ("Gaps in THIRD_PARTY_NOTICES.md: " + ($noticesMissing -join ", "))
     }
@@ -292,7 +484,8 @@ if (Test-Path -LiteralPath $nsiPath -PathType Leaf) {
 }
 
 # ----------------------------------------------------------------------------
-# Check 4: Zero ViGEmBus / VB-Cable / Steam proprietary audio driver packaging logic
+# Check 4: Zero ViGEmBus / VB-Cable / Steam proprietary audio drivers
+#          (source/packaging static scan + NSIS refusal gate + optional -StagingDir binary/INF/SYS/DLL/CAT scan)
 # ----------------------------------------------------------------------------
 $driverScanExts = @(
     ".nsi", ".nsh", ".ps1", ".psm1", ".sh", ".bat", ".cmd",
@@ -315,10 +508,32 @@ foreach ($f in $driverScanFiles) {
     }
 }
 
-if ($driverHits.Count -eq 0) {
-    Add-CheckResult -Id "RL-04" -Name "Prohibited drivers absent (ViGEmBus / VB-Cable / Steam audio)" -Passed $true -Detail ("Scanned {0} packaging/code/workflow files; 0 references found" -f $driverScanFiles.Count)
+# Verify NSIS installer.nsi enforces compile-time prohibited driver refusal & kernel .sys exclusion
+if (Test-Path -LiteralPath $nsiPath -PathType Leaf) {
+    $nsiCheckText = Read-Utf8Text $nsiPath
+    if ($nsiCheckText -notmatch '(?i)!system\s+.*verify-release\.ps1.*-StagingDir.*-StagingOnly.*=\s*0') {
+        [void]$driverHits.Add("scripts/windows/installer.nsi missing compile-time '!system ... verify-release.ps1 -StagingDir ... -StagingOnly = 0' driver gate")
+    }
+    if ($nsiCheckText -notmatch '(?i)File\s+(/nonfatal\s+)?/r\s+/x\s+"\*\.sys"\s+"\$\{STAGE_DIR\}\\core\\\*\.?\*?"') {
+        [void]$driverHits.Add("scripts/windows/installer.nsi missing '/x `"*.sys`"' kernel driver exclusion on recursive core packaging")
+    }
 } else {
-    Add-CheckResult -Id "RL-04" -Name "Prohibited drivers absent (ViGEmBus / VB-Cable / Steam audio)" -Passed $false -Detail ("Prohibited driver references found: " + ($driverHits -join "; "))
+    [void]$driverHits.Add("scripts/windows/installer.nsi missing")
+}
+
+$stagingDetail = "no -StagingDir passed"
+if (-not [string]::IsNullOrWhiteSpace($StagingDir)) {
+    $stageScan = Test-StagingDirForProhibitedDrivers -TargetDir $StagingDir
+    foreach ($sh in $stageScan.Hits) {
+        [void]$driverHits.Add($sh)
+    }
+    $stagingDetail = ("StagingDir deep-scanned {0} files (names, PE metadata, INF/SYS/DLL/CAT content)" -f $stageScan.ScannedCount)
+}
+
+if ($driverHits.Count -eq 0) {
+    Add-CheckResult -Id "RL-04" -Name "Prohibited drivers absent (ViGEmBus / VB-Cable / Steam audio)" -Passed $true -Detail ("Scanned {0} repo files + verified NSIS compile-time refusal gate + {1}; 0 violations" -f $driverScanFiles.Count, $stagingDetail)
+} else {
+    Add-CheckResult -Id "RL-04" -Name "Prohibited drivers absent (ViGEmBus / VB-Cable / Steam audio)" -Passed $false -Detail ("Violations found: " + ($driverHits -join "; "))
 }
 
 # ----------------------------------------------------------------------------
@@ -396,14 +611,25 @@ if ($mockIssues.Count -eq 0) {
 }
 
 # ----------------------------------------------------------------------------
-# Check 7: third_party/moonlight-common-c has 0 network-layer C patches (git diff HEAD clean)
+# Check 7: third_party/moonlight-common-c pinned upstream git tree SHA provenance & 0 C patches
 # ----------------------------------------------------------------------------
 $moonlightDir = Resolve-RepoPath "third_party/moonlight-common-c"
 $moonlightIssues = New-Object System.Collections.ArrayList
+$actualMoonlightTreeSha = ""
 
 if (-not (Test-Path -LiteralPath $moonlightDir -PathType Container)) {
     [void]$moonlightIssues.Add("third_party/moonlight-common-c directory missing")
 } else {
+    $treeRes = Invoke-GitCapture -Arguments @("rev-parse", "HEAD:third_party/moonlight-common-c")
+    if ($treeRes.ExitCode -ne 0) {
+        [void]$moonlightIssues.Add("git rev-parse HEAD:third_party/moonlight-common-c failed: $($treeRes.StdErr)")
+    } else {
+        $actualMoonlightTreeSha = $treeRes.StdOut.Trim().ToLowerInvariant()
+        if ($actualMoonlightTreeSha -ne $script:ApprovedMoonlightTreeSha) {
+            [void]$moonlightIssues.Add("pinned upstream tree SHA mismatch: expected=$($script:ApprovedMoonlightTreeSha) actual=$actualMoonlightTreeSha")
+        }
+    }
+
     $diffRes = Invoke-GitCapture -Arguments @("diff", "--name-only", "HEAD", "--", "third_party/moonlight-common-c")
     if ($diffRes.ExitCode -ne 0) {
         [void]$moonlightIssues.Add("git diff HEAD failed: $($diffRes.StdErr)")
@@ -440,13 +666,13 @@ if (-not (Test-Path -LiteralPath $moonlightDir -PathType Container)) {
 }
 
 if ($moonlightIssues.Count -eq 0) {
-    Add-CheckResult -Id "RL-07" -Name "third_party/moonlight-common-c 0 C patches (git diff HEAD clean)" -Passed $true -Detail "git diff HEAD clean, working tree clean, 0 LinkPulse C patches in moonlight-common-c"
+    Add-CheckResult -Id "RL-07" -Name "third_party/moonlight-common-c upstream provenance & 0 C patches" -Passed $true -Detail ("Pinned tree SHA verified ($actualMoonlightTreeSha), git status/diff clean, 0 LinkPulse C patches")
 } else {
-    Add-CheckResult -Id "RL-07" -Name "third_party/moonlight-common-c 0 C patches (git diff HEAD clean)" -Passed $false -Detail ($moonlightIssues -join "; ")
+    Add-CheckResult -Id "RL-07" -Name "third_party/moonlight-common-c upstream provenance & 0 C patches" -Passed $false -Detail ($moonlightIssues -join "; ")
 }
 
 # ----------------------------------------------------------------------------
-# Check 8: .github/workflows/*.yml formal tag release gates & compliance checks
+# Check 8: .github/workflows/*.yml formal release security, C21 publish disable & I24 provenance gates
 # ----------------------------------------------------------------------------
 $workflowsDir = Resolve-RepoPath ".github/workflows"
 $wfIssues = New-Object System.Collections.ArrayList
@@ -475,16 +701,17 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
             }
         }
 
-        # Every release workflow must enforce LICENSE + THIRD_PARTY_NOTICES.md
-        if ($wfText.IndexOf("LICENSE", [System.StringComparison]::Ordinal) -lt 0 -or
-            $wfText.IndexOf("THIRD_PARTY_NOTICES.md", [System.StringComparison]::Ordinal) -lt 0) {
-            [void]$wfIssues.Add("${wfName}: missing mandatory LICENSE and/or THIRD_PARTY_NOTICES.md check")
+        # Every release workflow must enforce LICENSE, THIRD_PARTY_NOTICES.md & corresponding_source_manifest.json
+        foreach ($reqFile in @("LICENSE", "THIRD_PARTY_NOTICES.md", "corresponding_source_manifest.json")) {
+            if ($wfText.IndexOf($reqFile, [System.StringComparison]::Ordinal) -lt 0) {
+                [void]$wfIssues.Add("${wfName}: missing mandatory '$reqFile' check")
+            }
         }
 
-        # Workflows exposing allow_missing_engine / allow_unverified_engine_sha must hard-block them on formal tags/releases
+        # Workflows exposing allow_missing_engine / allow_unverified_engine_sha must hard-block on formal tags
+        # AND hard-disable GitHub Release publishing (job-level if, step-level if, shell guard, stamp file)
         $hasBypassSwitch = ($wfText -match "allow_missing_engine") -or ($wfText -match "allow_unverified_engine_sha")
         if ($hasBypassSwitch) {
-            # Verify inputs default to false (never default: true)
             if ($wfText -match "(?s)allow_missing_engine:\s*(?:[^\r\n]*\r?\n){1,6}\s*default:\s*true\b") {
                 [void]$wfIssues.Add("${wfName}: allow_missing_engine defaults to true (must be false)")
             }
@@ -492,13 +719,11 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
                 [void]$wfIssues.Add("${wfName}: allow_unverified_engine_sha defaults to true (must be false)")
             }
 
-            # Verify formal tag / release detection exists (refs/tags/* + github.ref_type + workflow_dispatch)
             $hasTagDetection = ($wfText -match "refs/tags/\*") -and ($wfText -match "github\.ref_type") -and ($wfText -match "workflow_dispatch")
             if (-not $hasTagDetection) {
                 [void]$wfIssues.Add("${wfName}: missing formal tag/workflow_dispatch detection gate")
             }
 
-            # Verify explicit hard-blocking logic for BOTH allow_missing_engine and allow_unverified_engine_sha
             $blocksMissingOnFormal = ($wfText -match "RELEASE GATE BLOCKED.*allow_missing_engine") -and ($wfText -match "IS_FORMAL_RELEASE")
             $blocksShaOnFormal = ($wfText -match "RELEASE GATE BLOCKED.*allow_unverified_engine_sha") -and ($wfText -match "IS_FORMAL_RELEASE")
             if (-not $blocksMissingOnFormal) {
@@ -507,9 +732,42 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
             if (-not $blocksShaOnFormal) {
                 [void]$wfIssues.Add("${wfName}: does not explicitly hard-block allow_unverified_engine_sha on formal tag/release builds")
             }
+
+            # C21: Dedicated publish-release job with explicit job-level + step-level if: + shell guard + stamp file
+            if ($wfText -notmatch "(?m)^  publish-release:") {
+                [void]$wfIssues.Add("${wfName}: missing dedicated gated 'publish-release' job")
+            } else {
+                $parts = $wfText -split "(?m)^  publish-release:"
+                $buildPart = $parts[0]
+                $publishPart = $parts[1]
+                if ($buildPart -match "\bgh\s+release\s+(create|upload|edit)\b") {
+                    [void]$wfIssues.Add("${wfName}: build job must not invoke 'gh release create/upload/edit' directly")
+                }
+                $missingCondCount = ([regex]::Matches($publishPart, "inputs\.allow_missing_engine\s*!=\s*true")).Count
+                $shaCondCount = ([regex]::Matches($publishPart, "inputs\.allow_unverified_engine_sha\s*!=\s*true")).Count
+                if ($missingCondCount -lt 2 -or $shaCondCount -lt 2) {
+                    [void]$wfIssues.Add("${wfName}: publish-release must enforce both job-level and step-level if: guards for allow_missing_engine and allow_unverified_engine_sha")
+                }
+                if ($publishPart -notmatch "RELEASE PUBLISH BLOCKED") {
+                    [void]$wfIssues.Add("${wfName}: publish-release missing defense-in-depth shell guard ('RELEASE PUBLISH BLOCKED')")
+                }
+                if ($publishPart -notmatch "engine-sha256-verified\.stamp\.json") {
+                    [void]$wfIssues.Add("${wfName}: publish-release does not verify engine-sha256-verified.stamp.json before publishing")
+                }
+                if ($publishPart -notmatch "corresponding-source-provenance-") {
+                    [void]$wfIssues.Add("${wfName}: publish-release does not verify/attach corresponding-source-provenance artifact")
+                }
+            }
         }
 
-        # macOS workflow must enforce NSMicrophoneUsageDescription ban
+        # Windows workflows must run verify-release.ps1 -StagingDir on staged payloads
+        if ($wfName -match "(?i)windows") {
+            if ($wfText -notmatch "verify-release\.ps1\s+-StagingDir") {
+                [void]$wfIssues.Add("${wfName}: missing 'verify-release.ps1 -StagingDir' staged payload compliance check")
+            }
+        }
+
+        # macOS workflow must enforce NSMicrophoneUsageDescription ban and propagate FORMAL_RELEASE
         if ($wfName -match "(?i)macos") {
             if ($wfText.IndexOf("NSMicrophoneUsageDescription", [System.StringComparison]::Ordinal) -lt 0) {
                 [void]$wfIssues.Add("${wfName}: missing NSMicrophoneUsageDescription rejection gate")
@@ -522,9 +780,166 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
 }
 
 if ($wfIssues.Count -eq 0) {
-    Add-CheckResult -Id "RL-08" -Name "GitHub Actions release security & compliance gates" -Passed $true -Detail ("Verified workflows (" + ($checkedWorkflows -join ", ") + "): formal tag hard-blocks bypass switches, enforces LICENSE/notices & macOS mic ban")
+    Add-CheckResult -Id "RL-08" -Name "GitHub Actions release security & compliance gates" -Passed $true -Detail ("Verified workflows (" + ($checkedWorkflows -join ", ") + "): C21 publish hard-disable + stamp verification + I24 provenance gates + macOS mic ban")
 } else {
     Add-CheckResult -Id "RL-08" -Name "GitHub Actions release security & compliance gates" -Passed $false -Detail ($wfIssues -join "; ")
+}
+
+# ----------------------------------------------------------------------------
+# Check 9: docs/compliance/corresponding_source_manifest.json validity & cross-file alignment (I23 / I24)
+# ----------------------------------------------------------------------------
+$manifestPath = Resolve-RepoPath "docs/compliance/corresponding_source_manifest.json"
+$manifestIssues = New-Object System.Collections.ArrayList
+
+if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    [void]$manifestIssues.Add("docs/compliance/corresponding_source_manifest.json not found")
+} else {
+    $manifestObj = $null
+    try {
+        $manifestRaw = Read-Utf8Text $manifestPath
+        $manifestObj = $manifestRaw | ConvertFrom-Json
+    } catch {
+        [void]$manifestIssues.Add("invalid JSON: $($_.Exception.Message)")
+    }
+
+    if ($null -ne $manifestObj) {
+        $schemaVer = Get-JsonProp $manifestObj "schema_version"
+        if ($null -eq $schemaVer -or [int]$schemaVer -lt 1) {
+            [void]$manifestIssues.Add("schema_version must be >= 1")
+        }
+        if ((Get-JsonProp $manifestObj "notice_document") -ne "THIRD_PARTY_NOTICES.md") {
+            [void]$manifestIssues.Add("notice_document must equal 'THIRD_PARTY_NOTICES.md'")
+        }
+        if ((Get-JsonProp $manifestObj "combined_distribution_license") -ne "GPL-3.0") {
+            [void]$manifestIssues.Add("combined_distribution_license must equal 'GPL-3.0'")
+        }
+        $offerYears = Get-JsonProp $manifestObj "written_offer_years"
+        if ($null -eq $offerYears -or [int]$offerYears -lt 3) {
+            [void]$manifestIssues.Add("written_offer_years must be >= 3")
+        }
+
+        $gateReqs = Get-JsonProp $manifestObj "release_gate_requirements"
+        if ($null -eq $gateReqs) {
+            [void]$manifestIssues.Add("missing release_gate_requirements section")
+        } else {
+            foreach ($flag in @(
+                "require_valid_manifest_in_ci",
+                "require_verified_engine_sha256_stamp_before_publish",
+                "forbid_publish_when_allow_missing_engine",
+                "forbid_publish_when_allow_unverified_engine_sha",
+                "require_release_provenance_artifact"
+            )) {
+                if ((Get-JsonProp $gateReqs $flag) -ne $true) {
+                    [void]$manifestIssues.Add("release_gate_requirements.$flag must be true")
+                }
+            }
+        }
+
+        $components = @(Get-JsonProp $manifestObj "components")
+        $compById = @{}
+        foreach ($c in $components) {
+            $cid = Get-JsonProp $c "id"
+            if (-not [string]::IsNullOrWhiteSpace($cid)) {
+                $compById[$cid] = $c
+            }
+        }
+
+        foreach ($reqId in @("linkpulse", "moonlight-common-c", "linkpulse-engine-win", "linkpulse-engine-mac", "ffmpeg-windows-shared")) {
+            if (-not $compById.ContainsKey($reqId)) {
+                [void]$manifestIssues.Add("missing required component '$reqId'")
+            }
+        }
+
+        # Verify in-repo vs CI-bundled provenance scope separation
+        if ($compById.ContainsKey("linkpulse")) {
+            if ((Get-JsonProp $compById["linkpulse"] "provenance_scope") -ne "in_repo_verified") {
+                [void]$manifestIssues.Add("linkpulse provenance_scope must be 'in_repo_verified'")
+            }
+        }
+        if ($compById.ContainsKey("moonlight-common-c")) {
+            $ml = $compById["moonlight-common-c"]
+            if ((Get-JsonProp $ml "provenance_scope") -ne "in_repo_verified") {
+                [void]$manifestIssues.Add("moonlight-common-c provenance_scope must be 'in_repo_verified'")
+            }
+            $mlPin = ("" + (Get-JsonProp $ml "pinned_git_tree_sha")).ToLowerInvariant()
+            if ($mlPin -ne $script:ApprovedMoonlightTreeSha) {
+                [void]$manifestIssues.Add("moonlight-common-c pinned_git_tree_sha mismatch ($mlPin != $($script:ApprovedMoonlightTreeSha))")
+            }
+            if (-not [string]::IsNullOrWhiteSpace($actualMoonlightTreeSha) -and $mlPin -ne $actualMoonlightTreeSha) {
+                [void]$manifestIssues.Add("moonlight-common-c manifest hash differs from git HEAD tree ($mlPin != $actualMoonlightTreeSha)")
+            }
+        }
+        foreach ($extId in @("linkpulse-engine-win", "linkpulse-engine-mac")) {
+            if ($compById.ContainsKey($extId)) {
+                $ext = $compById[$extId]
+                if ((Get-JsonProp $ext "provenance_scope") -ne "ci_bundled_external") {
+                    [void]$manifestIssues.Add("$extId provenance_scope must be 'ci_bundled_external'")
+                }
+                $csReq = Get-JsonProp $ext "corresponding_source_requirements"
+                if ($null -eq $csReq -or (Get-JsonProp $csReq "require_sha256_verification_stamp") -ne $true -or (Get-JsonProp $csReq "require_provenance_artifact_attachment") -ne $true) {
+                    [void]$manifestIssues.Add("$extId corresponding_source_requirements must enforce SHA-256 stamp and provenance artifact attachment")
+                }
+            }
+        }
+        if ($compById.ContainsKey("ffmpeg-windows-shared")) {
+            $ff = $compById["ffmpeg-windows-shared"]
+            if ((Get-JsonProp $ff "provenance_scope") -ne "ci_bundled_external") {
+                [void]$manifestIssues.Add("ffmpeg-windows-shared provenance_scope must be 'ci_bundled_external'")
+            }
+            $binDist = Get-JsonProp $ff "binary_distribution"
+            $ffSha = ("" + (Get-JsonProp $binDist "pinned_archive_sha256")).ToLowerInvariant()
+            if ($ffSha -ne $script:PinnedFfmpegSha256) {
+                [void]$manifestIssues.Add("ffmpeg-windows-shared pinned_archive_sha256 mismatch ($ffSha != $($script:PinnedFfmpegSha256))")
+            }
+            $ffCs = Get-JsonProp $ff "corresponding_source_requirements"
+            $reqFlags = @(Get-JsonProp $ffCs "required_configure_flags")
+            if (-not ($reqFlags -contains "--enable-gpl") -or -not ($reqFlags -contains "--enable-version3")) {
+                [void]$manifestIssues.Add("ffmpeg-windows-shared required_configure_flags must include --enable-gpl and --enable-version3")
+            }
+        }
+
+        # Reject placeholder values anywhere inside components
+        $placeholderPatterns = @(Get-JsonProp $gateReqs "reject_placeholder_patterns")
+        if ($placeholderPatterns.Count -eq 0) {
+            $placeholderPatterns = @("TBD", "TODO", "PLACEHOLDER", "CHANGEME", "UNKNOWN", "N/A", "example.com")
+        }
+        $phHits = New-Object System.Collections.ArrayList
+        Test-ObjectContainsPlaceholder -Node $components -PathLabel "components" -Patterns $placeholderPatterns -OutHits $phHits
+        foreach ($ph in $phHits) {
+            [void]$manifestIssues.Add($ph)
+        }
+
+        # Cross-check THIRD_PARTY_NOTICES.md and CI workflows reference this manifest & FFmpeg hash
+        if (Test-Path -LiteralPath $noticesPath -PathType Leaf) {
+            $nt = Read-Utf8Text $noticesPath
+            if ($nt.IndexOf("docs/compliance/corresponding_source_manifest.json", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                [void]$manifestIssues.Add("THIRD_PARTY_NOTICES.md does not reference docs/compliance/corresponding_source_manifest.json")
+            }
+            if ($nt.IndexOf($script:PinnedFfmpegSha256, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                [void]$manifestIssues.Add("THIRD_PARTY_NOTICES.md missing pinned FFmpeg SHA-256")
+            }
+        }
+        foreach ($ciRel in @(".github/workflows/build-windows-allinone.yml", ".github/workflows/build-macos-allinone.yml")) {
+            $ciFull = Resolve-RepoPath $ciRel
+            if (-not (Test-Path -LiteralPath $ciFull -PathType Leaf)) {
+                [void]$manifestIssues.Add("missing CI workflow $ciRel")
+            } else {
+                $ciText = Read-Utf8Text $ciFull
+                if ($ciText.IndexOf("docs/compliance/corresponding_source_manifest.json", [System.StringComparison]::Ordinal) -lt 0) {
+                    [void]$manifestIssues.Add("$ciRel does not validate docs/compliance/corresponding_source_manifest.json")
+                }
+                if ($ciText.IndexOf("corresponding-source-provenance-", [System.StringComparison]::Ordinal) -lt 0) {
+                    [void]$manifestIssues.Add("$ciRel does not generate/attach corresponding-source-provenance artifact")
+                }
+            }
+        }
+    }
+}
+
+if ($manifestIssues.Count -eq 0) {
+    Add-CheckResult -Id "RL-09" -Name "Corresponding-source manifest contract & CI/notices alignment" -Passed $true -Detail "docs/compliance/corresponding_source_manifest.json valid JSON, 0 placeholders, matches THIRD_PARTY_NOTICES.md, pinned Moonlight/FFmpeg hashes & CI provenance gates"
+} else {
+    Add-CheckResult -Id "RL-09" -Name "Corresponding-source manifest contract & CI/notices alignment" -Passed $false -Detail ($manifestIssues -join "; ")
 }
 
 # ----------------------------------------------------------------------------

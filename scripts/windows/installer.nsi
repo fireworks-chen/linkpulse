@@ -161,6 +161,14 @@ FunctionEnd
 !macroend
 
 ; ============================================================================
+; Compile-Time Prohibited Driver & Staging Compliance Gate (RL-04)
+; Refuses to compile the NSIS installer if STAGE_DIR contains any prohibited
+; third-party/proprietary driver artifacts (kernel .sys drivers, unexpected
+; .inf/.cat files, or banned audio/gamepad driver binaries).
+; ============================================================================
+!system 'powershell -NoProfile -ExecutionPolicy Bypass -File "${__FILEDIR__}\..\verify-release.ps1" -StagingDir "${STAGE_DIR}" -StagingOnly' = 0
+
+; ============================================================================
 ; Section 1: Core Desktop App + LinkPulseService + De-shelled Engine (Required)
 ; ============================================================================
 Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_CORE
@@ -173,6 +181,8 @@ Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_
   File "${STAGE_DIR}\linkpulse-service.exe"
   File "${STAGE_DIR}\LICENSE"
   File "${STAGE_DIR}\THIRD_PARTY_NOTICES.md"
+  File "${STAGE_DIR}\corresponding_source_manifest.json"
+  File /nonfatal "${STAGE_DIR}\CORRESPONDING-SOURCE-PROVENANCE.json"
   File /nonfatal "${STAGE_DIR}\FFMPEG-LICENSE.txt"
   File /nonfatal "${STAGE_DIR}\FFMPEG-README.txt"
 
@@ -188,11 +198,12 @@ Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_
   File /nonfatal "${STAGE_DIR}\swscale*.dll"
 
   ; Bundled de-shelled headless streaming engine + DirectX shaders + byte-for-byte intact SudoVDA files
+  ; Defense-in-depth: strictly exclude any kernel driver (.sys) in addition to the compile-time RL-04 gate above.
   SetOutPath "$INSTDIR\core"
   !ifdef HAS_CORE_ENGINE
-    File /r "${STAGE_DIR}\core\*.*"
+    File /r /x "*.sys" "${STAGE_DIR}\core\*.*"
   !else
-    File /nonfatal /r "${STAGE_DIR}\core\*.*"
+    File /nonfatal /r /x "*.sys" "${STAGE_DIR}\core\*.*"
   !endif
 
   ; Companion CLI utilities
@@ -409,6 +420,8 @@ Section "Uninstall"
   Delete "$INSTDIR\linkpulse-service.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  Delete "$INSTDIR\corresponding_source_manifest.json"
+  Delete "$INSTDIR\CORRESPONDING-SOURCE-PROVENANCE.json"
   Delete "$INSTDIR\FFMPEG-LICENSE.txt"
   Delete "$INSTDIR\FFMPEG-README.txt"
   Delete "$INSTDIR\vcruntime140.dll"
