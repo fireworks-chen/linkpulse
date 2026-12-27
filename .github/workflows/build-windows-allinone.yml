@@ -41,6 +41,51 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Enforce formal release security and compliance gates
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_FULL: ${{ github.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Test-Truthy([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+            return @("true", "1", "yes", "on") -contains $Value.Trim().ToLowerInvariant()
+          }
+
+          $isTagRef = ($env:REF_TYPE -eq "tag") -or ($env:REF_FULL -like "refs/tags/*")
+          $isReleaseEvent = ($env:EVENT_NAME -eq "release")
+          $isNonDispatch = ($env:EVENT_NAME -ne "workflow_dispatch")
+          $isFormalTagInput = (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) -and ($env:INPUT_RELEASE_TAG.Trim() -match "^v[0-9]")
+          $isFormalRelease = $isTagRef -or $isReleaseEvent -or $isNonDispatch -or $isFormalTagInput
+
+          $allowMissing = Test-Truthy $env:ALLOW_MISSING_ENGINE
+          $allowUnverifiedSha = Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA
+
+          if ($isFormalRelease) {
+            if ($allowMissing) {
+              throw "RELEASE GATE BLOCKED: allow_missing_engine is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)."
+            }
+            if ($allowUnverifiedSha) {
+              throw "RELEASE GATE BLOCKED: allow_unverified_engine_sha is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)."
+            }
+          }
+
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            if (-not (Test-Path $complianceFile) -or (Get-Item $complianceFile).Length -le 0) {
+              throw "COMPLIANCE GATE BLOCKED: Required GPLv3 file '$complianceFile' is missing or empty!"
+            }
+          }
+
+          $formalValue = if ($isFormalRelease) { "true" } else { "false" }
+          "IS_FORMAL_RELEASE=$formalValue" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Release gate verified: event=$($env:EVENT_NAME) ref_type=$($env:REF_TYPE) ref=$($env:REF_FULL) is_formal_release=$formalValue"
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
@@ -119,13 +164,41 @@ jobs:
       - name: Stage all-in-one payload, de-shelled engine, FFmpeg DLLs, and App-Local CRT
         shell: pwsh
         env:
-          ENGINE_REPO: ${{ github.event.inputs.engine_repo || 'fireworks-chen/linkpulse-engine-win' }}
-          ENGINE_RELEASE_TAG: ${{ github.event.inputs.engine_release_tag || 'v0.1.0-win-engine' }}
-          ALLOW_MISSING_ENGINE: ${{ github.event.inputs.allow_missing_engine || 'false' }}
-          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ github.event.inputs.allow_unverified_engine_sha || 'false' }}
+          ENGINE_REPO: ${{ inputs.engine_repo || 'fireworks-chen/linkpulse-engine-win' }}
+          ENGINE_RELEASE_TAG: ${{ inputs.engine_release_tag || 'v0.1.0-win-engine' }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_FULL: ${{ github.ref }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && 'true' || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && 'true' || 'false' }}
           ENGINE_REPO_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
+
+          function Test-Truthy([string]$Value) {
+            if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+            return @("true", "1", "yes", "on") -contains $Value.Trim().ToLowerInvariant()
+          }
+
+          $isTagRef = ($env:REF_TYPE -eq "tag") -or ($env:REF_FULL -like "refs/tags/*")
+          $isReleaseEvent = ($env:EVENT_NAME -eq "release")
+          $isNonDispatch = ($env:EVENT_NAME -ne "workflow_dispatch")
+          $isFormalTagInput = (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) -and ($env:INPUT_RELEASE_TAG.Trim() -match "^v[0-9]")
+          $isFormalRelease = $isTagRef -or $isReleaseEvent -or $isNonDispatch -or $isFormalTagInput -or ($env:IS_FORMAL_RELEASE -eq "true")
+
+          $allowMissing = Test-Truthy $env:ALLOW_MISSING_ENGINE
+          $allowUnverifiedSha = Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA
+
+          if ($isFormalRelease) {
+            if ($allowMissing) {
+              throw "RELEASE GATE BLOCKED: Formal tag/release builds MUST NOT enable allow_missing_engine!"
+            }
+            if ($allowUnverifiedSha) {
+              throw "RELEASE GATE BLOCKED: Formal tag/release builds MUST NOT enable allow_unverified_engine_sha!"
+            }
+          }
+
           $stage = "dist/win-allinone-stage"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path "$stage/core", "$stage/tools" | Out-Null
@@ -144,11 +217,15 @@ jobs:
           Copy-Item "target/release/linkpulse-service.exe" "$stage/linkpulse-service.exe"
           Copy-Item "target/release/linkpulse-host.exe" "$stage/tools/linkpulse-host.exe"
           Copy-Item "target/release/linkpulse-server.exe" "$stage/tools/linkpulse-server.exe"
-          Copy-Item "LICENSE" "$stage/LICENSE"
-          if (-not (Test-Path "THIRD_PARTY_NOTICES.md")) {
-            throw "Required GPLv3 compliance file THIRD_PARTY_NOTICES.md is missing from repository root!"
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            if (-not (Test-Path $complianceFile) -or (Get-Item $complianceFile).Length -le 0) {
+              throw "Required GPLv3 compliance file '$complianceFile' is missing or empty from repository root!"
+            }
+            Copy-Item $complianceFile "$stage/$complianceFile"
+            if (-not (Test-Path "$stage/$complianceFile") -or (Get-Item "$stage/$complianceFile").Length -le 0) {
+              throw "Failed to stage required GPLv3 compliance file '$complianceFile'!"
+            }
           }
-          Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
 
           # Bundle app-local MSVC runtime DLLs so end-users NEVER need VC++ Redistributable installed.
           $crtNames = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
@@ -268,10 +345,10 @@ jobs:
               }
             }
             if (-not $verifiedSha) {
-              if ($env:ALLOW_UNVERIFIED_ENGINE_SHA -eq "true") {
-                Write-Host "::warning::External engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because dev switch allow_unverified_engine_sha=true was explicitly passed."
+              if ((-not $isFormalRelease) -and ($env:EVENT_NAME -eq "workflow_dispatch") -and $allowUnverifiedSha) {
+                Write-Host "::warning::External engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because non-tag workflow_dispatch debug switch allow_unverified_engine_sha=true was explicitly passed."
               } else {
-                throw "Missing or unverifiable SHA-256 checksum file (.sha256 / SHA256SUMS.txt) for linkpulse-engine-win-x64.zip! Formal builds MUST verify engine SHA-256 (or pass dev switch allow_unverified_engine_sha=true)."
+                throw "Missing or unverifiable SHA-256 checksum file (.sha256 / SHA256SUMS.txt) for linkpulse-engine-win-x64.zip! Formal tag/release builds ALWAYS require verified SHA-256 (never silently skipped)."
               }
             }
 
@@ -302,16 +379,20 @@ jobs:
             }
             $hasCoreEngine = $true
           } catch {
-            if ($_.Exception.Message -match "SHA-256 mismatch" -or $_.Exception.Message -match "Missing or unverifiable SHA-256") {
+            if ($_.Exception.Message -match "SHA-256 mismatch" -or $_.Exception.Message -match "Missing or unverifiable SHA-256" -or $_.Exception.Message -match "RELEASE GATE BLOCKED" -or $_.Exception.Message -match "does not contain linkpulse-engine\.exe") {
               throw
             }
-            if ($env:ALLOW_MISSING_ENGINE -eq "true") {
-              Write-Host "::warning::External engine release $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) unavailable ($($_.Exception.Message)). Continuing because allow_missing_engine=true."
+            if ((-not $isFormalRelease) -and ($env:EVENT_NAME -eq "workflow_dispatch") -and $allowMissing) {
+              Write-Host "::warning::External engine release $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) unavailable ($($_.Exception.Message)). Continuing ONLY because non-tag workflow_dispatch debug switch allow_missing_engine=true was explicitly passed."
               "Engine archive $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) was not available during this build.`nReason: $($_.Exception.Message)" |
                 Out-File -FilePath "$stage/core/ENGINE_NOT_BUNDLED.txt" -Encoding utf8
             } else {
-              throw "Failed to fetch required de-shelled engine ($engineZipUrl): $($_.Exception.Message). If $($env:ENGINE_REPO) is private, configure secrets.ENGINE_REPO_TOKEN (contents:read); otherwise publish tag $($env:ENGINE_RELEASE_TAG) first or pass allow_missing_engine=true for a dev verification build."
+              throw "Failed to fetch required de-shelled engine ($engineZipUrl): $($_.Exception.Message). Formal tag/release builds require a verified engine archive (allow_missing_engine is strictly limited to non-tag workflow_dispatch debug runs)."
             }
+          }
+
+          if ($isFormalRelease -and (-not $hasCoreEngine)) {
+            throw "RELEASE GATE BLOCKED: Formal tag/release build MUST bundle a SHA-256 verified linkpulse-engine.exe!"
           }
 
           "HAS_CORE_ENGINE=$hasCoreEngine" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -359,7 +440,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.event.inputs.release_tag }}"
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ inputs.release_tag }}"
           if (-not $tag) {
             if ("${{ github.ref_type }}" -eq "tag") {
               $tag = "${{ github.ref_name }}"
@@ -368,10 +450,14 @@ jobs:
             }
           }
 
+          if (($env:IS_FORMAL_RELEASE -eq "true" -or $tag -match "^v[0-9]") -and ($env:HAS_CORE_ENGINE -ne "True")) {
+            throw "RELEASE GATE BLOCKED: Refusing to publish formal release '$tag' without a SHA-256 verified bundled linkpulse-engine.exe!"
+          }
+
           $sha256 = (Get-FileHash "dist/LinkPulse-Setup-x64.exe" -Algorithm SHA256).Hash
           $sizeMb = [Math]::Round((Get-Item "dist/LinkPulse-Setup-x64.exe").Length / 1MB, 1)
           $engineNote = if ($env:HAS_CORE_ENGINE -eq "True") {
-            '已内置去壳无头串流引擎 (`linkpulse-engine.exe` + DirectX 着色器 + 原样签名 SudoVDA 驱动)'
+            '已内置去壳无头串流引擎 (`linkpulse-engine.exe` + DirectX 着色器 + 可选自签开源 SudoVDA 驱动 `CN=sudovda@su.mk`，默认不勾选)'
           } else {
             '当前为桌面端与系统服务验证构建（未附带外部引擎包）'
           }
@@ -383,7 +469,7 @@ jobs:
             '1. 内置 **瞬连 LinkPulse 一体化桌面端**（主控 + 被控融合、局域网零账号自动发现与系统托盘常驻）；',
             '2. 内置 **LinkPulseService.exe** Windows Session 0 系统服务（支持锁屏画面、UAC 授权、`Ctrl+Alt+Del` 注入与严格 DACL Named Pipe IPC，与已有同类服务和平共存）；',
             "3. ${engineNote}；",
-            '4. 先于服务启动前完成受保护 `C:\ProgramData\LinkPulse` 目录、`SoftwareSASGeneration = 1` 与校验后的 SudoVDA 驱动注册；',
+            '4. 先于服务启动前完成受保护 `C:\ProgramData\LinkPulse` 目录、`SoftwareSASGeneration = 1` 与可选（默认不勾选）校验后的 SudoVDA 自签驱动注册；',
             '5. 默认仅放行「专用/域网络」防火墙端口（`profile=private,domain`：TCP `48184,48189,48191,48210`；UDP `48192,48198-48200,48210,5353`；公用局域网选项默认关闭），内置 SHA-256 锁定校验的 FFmpeg 7.1.1 GPLv3 解码 DLL、`THIRD_PARTY_NOTICES.md`、`FFMPEG-LICENSE.txt` 与 App-Local MSVC 运行库。',
             '',
             "- Commit: ${{ github.sha }}",
