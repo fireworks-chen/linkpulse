@@ -48,8 +48,8 @@ use linkpulse_core::foundation::{
 };
 use linkpulse_core::transport::PreparedRoute;
 use linkpulse_core::{
-    CoreError, EngineEvent, LinkPulseEngine, MergedDeviceView, TrustOrigin, TrustStore,
-    TrustedHostRecord,
+    CoreError, EngineEvent, HostControlContract, LinkPulseEngine, MergedDeviceView, TrustOrigin,
+    TrustStore, TrustedHostRecord,
 };
 use linkpulse_proto::bus::validate_forward_target_port;
 use linkpulse_proto::{
@@ -64,7 +64,7 @@ use linkpulse_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Semaphore};
 use uuid::Uuid;
 
 use crate::prefs::{write_json_atomic, ClientLockStore, DesktopPrefs, DesktopPrefsStore};
@@ -540,11 +540,26 @@ struct ActiveWindowDropContext {
     file_upload_granted: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+struct PreservedTransferBus {
+    bus: Arc<AuthorizedBusHandle>,
+    transport_session_id: Uuid,
+    effective_permissions: SessionPermission,
+}
+
+#[derive(Clone)]
 struct QueuedTransferRecord {
     target_device_id: String,
-    /// Bound bus/media session ID for targeted session-only cancellation (I16).
-    session_id: Option<Uuid>,
+    /// Originating assist/media/clipboard session ID that initiated this transfer (I16).
+    /// NEVER overwritten when the background worker acquires a `:48191` bus transport session!
+    originating_session_id: Option<Uuid>,
+    /// Active `:48191` bus transport session ID assigned when the worker authorizes the bus (I16 + I10).
+    transport_session_id: Option<Uuid>,
+    /// Preserved live `:48191` `AuthorizedBusHandle` retained while paused so `transfer_resume`
+    /// opens a fresh `Transfer` stream on the EXACT SAME authenticated `transport_session_id` (I10).
+    paused_bus_handle: Option<PreservedTransferBus>,
+    /// Per-transfer execution serializer preventing pause/resume re-entry races (I10).
+    worker_lock: Arc<AsyncMutex<()>>,
     item: TransferItem,
     /// Separated parent remote dir (for core `TransferManager::upload_file`/`download_file`).
     remote_dir: String,
@@ -613,11 +628,28 @@ impl TransferCoordinatorInner {
         fresh
     }
 
-    fn set_record_session_id(&self, transfer_id: Uuid, session_id: Uuid) {
+    /// Binds ONLY `transport_session_id` during `:48191` bus dispatch while preserving
+    /// `originating_session_id` intact (I16).
+    fn set_record_transport_session_id(&self, transfer_id: Uuid, bus_session_id: Uuid) {
         let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = guard.iter_mut().find(|r| r.item.transfer_id == transfer_id) {
-            rec.session_id = Some(session_id);
+            rec.transport_session_id = Some(bus_session_id);
         }
+    }
+
+    fn set_paused_bus_handle(
+        &self,
+        transfer_id: Uuid,
+        preserved: Option<PreservedTransferBus>,
+    ) {
+        let displaced = {
+            let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter_mut()
+                .find(|r| r.item.transfer_id == transfer_id)
+                .and_then(|rec| std::mem::replace(&mut rec.paused_bus_handle, preserved))
+        };
+        drop(displaced);
     }
 
     fn set_record_resume_flag(&self, transfer_id: Uuid, resume_on_next_run: bool) {
@@ -810,10 +842,62 @@ impl DesktopTransferCoordinator {
         self.inner.resolve_receive_root()
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn shared_core_manager(&self) -> Result<Arc<TransferManager>, String> {
         let root = self.inner.resolve_receive_root()?;
         Ok(self.inner.core_manager_for_root(&root))
+    }
+
+    /// Returns the ONE shared core [`TransferManager`] currently mounted on this coordinator (C11).
+    pub(crate) fn current_core_manager(&self) -> Arc<TransferManager> {
+        match self.inner.resolve_receive_root() {
+            Ok(root) => self.inner.core_manager_for_root(&root),
+            Err(_) => self
+                .inner
+                .core_manager
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    /// Host-side inbound [`TransferSink`] backed directly by the ONE shared core [`TransferManager`]
+    /// so inbound `:48191` `ClipboardModule` / `FileTransferModule` handoffs execute cleanly
+    /// WITHOUT requiring any outbound active GPU window context (C11).
+    pub(crate) fn host_inbound_transfer_sink(&self) -> Arc<dyn TransferSink> {
+        Arc::new(HostInboundTransferSink {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_session_bindings(
+        &self,
+        transfer_id: Uuid,
+    ) -> Option<(Option<Uuid>, Option<Uuid>, bool)> {
+        let guard = self
+            .inner
+            .records
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.iter().find(|r| r.item.transfer_id == transfer_id).map(|r| {
+            (
+                r.originating_session_id,
+                r.transport_session_id,
+                r.paused_bus_handle.is_some(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_transport_session_id(&self, transfer_id: Uuid, bus_session_id: Uuid) {
+        self.inner
+            .set_record_transport_session_id(transfer_id, bus_session_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_paused_bus_handle(&self, transfer_id: Uuid) {
+        self.inner.set_paused_bus_handle(transfer_id, None);
     }
 
     fn build_validated_record(
@@ -877,7 +961,10 @@ impl DesktopTransferCoordinator {
 
                 Ok(QueuedTransferRecord {
                     target_device_id: target,
-                    session_id,
+                    originating_session_id: session_id,
+                    transport_session_id: None,
+                    paused_bus_handle: None,
+                    worker_lock: Arc::new(AsyncMutex::new(())),
                     item: TransferItem {
                         transfer_id: req.transfer_id,
                         direction: req.direction,
@@ -939,7 +1026,10 @@ impl DesktopTransferCoordinator {
 
                 Ok(QueuedTransferRecord {
                     target_device_id: target,
-                    session_id,
+                    originating_session_id: session_id,
+                    transport_session_id: None,
+                    paused_bus_handle: None,
+                    worker_lock: Arc::new(AsyncMutex::new(())),
                     item: TransferItem {
                         transfer_id: req.transfer_id,
                         direction: req.direction,
@@ -1229,7 +1319,7 @@ impl DesktopTransferCoordinator {
         transfer_id: Uuid,
         reason: Option<String>,
     ) -> Result<TransferItem, String> {
-        let item = {
+        let (item, displaced_bus) = {
             let mut guard = self
                 .inner
                 .records
@@ -1244,6 +1334,7 @@ impl DesktopTransferCoordinator {
             }
             rec.item.state = TransferState::Cancelled;
             rec.resume_on_next_run = false;
+            let displaced = rec.paused_bus_handle.take();
             rec.item.error = Some(
                 reason
                     .as_deref()
@@ -1253,25 +1344,19 @@ impl DesktopTransferCoordinator {
                     .to_string(),
             );
             let _ = rec.cancel_tx.send(true);
-            rec.item.clone()
+            (rec.item.clone(), displaced)
         };
-        let core = match self.inner.resolve_receive_root() {
-            Ok(root) => self.inner.core_manager_for_root(&root),
-            Err(_) => self
-                .inner
-                .core_manager
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-        };
+        drop(displaced_bus);
+        let core = self.current_core_manager();
         let _ = core.cancel(transfer_id, item.error.clone());
         self.inner
             .emit_event("cancelled", &item, format!("已取消传输：{}", item.file_name));
         Ok(item)
     }
 
-    /// Targeted session-scoped cancellation (I16): cancels ONLY transfers bound to `session_id`,
-    /// NEVER touching independent transfers belonging to other persistent sessions to the same target.
+    /// Targeted session-scoped cancellation (I16): cancels ONLY transfers bound to `session_id`
+    /// via EITHER `originating_session_id` (assist/media session) OR `transport_session_id`
+    /// (`:48191` bus session), NEVER touching independent transfers belonging to other sessions!
     pub(crate) fn cancel_for_session(&self, session_id: Uuid, reason: &str) -> usize {
         if session_id.is_nil() {
             return 0;
@@ -1285,7 +1370,8 @@ impl DesktopTransferCoordinator {
             guard
                 .iter()
                 .filter(|r| {
-                    r.session_id == Some(session_id)
+                    (r.originating_session_id == Some(session_id)
+                        || r.transport_session_id == Some(session_id))
                         && matches!(
                             r.item.state,
                             TransferState::Pending | TransferState::Active | TransferState::Paused
@@ -1350,8 +1436,41 @@ impl DesktopTransferCoordinator {
     }
 }
 
-/// Fail-closed [`TransferSink`] implementation (C11): NEVER enqueues with `target_device_id = None`!
-/// Requires an active connected peer context (and `file_upload_granted == true` for uploads).
+/// Host-side inbound [`TransferSink`] adapter delegating directly to the ONE shared core
+/// [`TransferManager`] without requiring any outbound active GPU window context (C11).
+struct HostInboundTransferSink {
+    inner: Arc<TransferCoordinatorInner>,
+}
+
+impl TransferSink for HostInboundTransferSink {
+    fn enqueue<'life0, 'async_trait>(
+        &'life0 self,
+        req: TransferRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<TransferItem, FoundationError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let manager = match self.inner.resolve_receive_root() {
+                Ok(root) => self.inner.core_manager_for_root(&root),
+                Err(_) => self
+                    .inner
+                    .core_manager
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            };
+            manager.enqueue(req).await
+        })
+    }
+}
+
+/// Fail-closed [`TransferSink`] implementation on [`DesktopTransferCoordinator`] (C11):
+/// - Outbound GPU window drops (`WindowDrop` / `active_file_drop_sink`) and untargeted uploads
+///   ALWAYS require an active connected peer context (`active_drop`) and `file_upload_granted == true`!
+/// - Host-side inbound `ClipboardFile` downloads (`TransferDirection::Download`) dispatch directly
+///   through the ONE shared core [`TransferManager`] without requiring an outbound active GPU window!
 impl TransferSink for DesktopTransferCoordinator {
     fn enqueue<'life0, 'async_trait>(
         &'life0 self,
@@ -1368,25 +1487,36 @@ impl TransferSink for DesktopTransferCoordinator {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let Some(ctx) = active_ctx else {
-                return Err(FoundationError::Unauthorized(
-                    "当前无活跃已连接的远程会话，拒绝无目标入队文件传输".to_string(),
-                ));
-            };
-            if req.direction == TransferDirection::Upload && !ctx.file_upload_granted {
-                return Err(FoundationError::Unauthorized(
-                    "当前远程会话未授予文件上传权限 (file_upload)，拒绝拖拽上传".to_string(),
-                ));
+            match active_ctx {
+                Some(ctx) => {
+                    if req.direction == TransferDirection::Upload && !ctx.file_upload_granted {
+                        return Err(FoundationError::Unauthorized(
+                            "当前远程会话未授予文件上传权限 (file_upload)，拒绝拖拽上传"
+                                .to_string(),
+                        ));
+                    }
+                    self.enqueue_for_peer_with_session(
+                        ctx.target_device_id,
+                        Some(ctx.session_id),
+                        req,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                None => {
+                    if req.source_kind == TransferSourceKind::ClipboardFile
+                        && req.direction == TransferDirection::Download
+                    {
+                        let manager = self.current_core_manager();
+                        return manager.enqueue(req).await;
+                    }
+                    Err(FoundationError::Unauthorized(
+                        "当前无活跃已连接的远程会话，拒绝无目标入队文件传输".to_string(),
+                    ))
+                }
             }
-            self.enqueue_for_peer_with_session(
-                ctx.target_device_id,
-                Some(ctx.session_id),
-                req,
-                None,
-                None,
-                None,
-            )
-            .await
         })
     }
 }
@@ -1636,6 +1766,13 @@ async fn run_transfer_worker_loop(
         let mut job_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let Some((initial_record, _, _)) = inner_job.snapshot_job(job.transfer_id) else {
+                return;
+            };
+            // I10: Serialize execution per transfer_id so rapid pause -> resume waits cleanly
+            // for the pausing worker to finish dropping its old Transfer stream before resuming.
+            let _exec_guard = initial_record.worker_lock.lock().await;
+
             let Some((record, mut item_cancel_rx, mut item_pause_rx)) =
                 inner_job.snapshot_job(job.transfer_id)
             else {
@@ -1681,41 +1818,106 @@ async fn run_transfer_worker_loop(
                 }),
             };
 
-            let connect_res = tokio::select! {
-                biased;
-                _ = wait_watch_true(&mut job_shutdown) => return,
-                _ = wait_watch_true(&mut item_cancel_rx) => return,
-                _ = wait_watch_true(&mut item_pause_rx) => return,
-                res = connect_authorized_remote_bus_with_handles(
-                    &record.target_device_id,
-                    BusStreamKind::Transfer,
-                    req_perm,
-                    &engine,
-                    &streaming,
-                    &trust_store,
-                    &assist,
-                    &prefs,
-                ) => res,
-            };
-
-            // I14: Keep `_bus_handle` (and its `PreparedRoute`/`RouteLease`) alive for the entire transfer!
-            let (_bus_handle, mut stream, bus_session_id, effective_perms) = match connect_res {
-                Ok(conn) => conn,
-                Err(err) => {
+            // I10: When resuming a paused transfer that already held an authenticated `:48191`
+            // `AuthorizedBusHandle`, open a fresh `Transfer` stream on THAT EXACT preserved handle
+            // (preserving the exact original `transport_session_id` so the host accepts resume!).
+            let (bus_handle, mut stream, bus_session_id, effective_perms) =
+                if let Some(preserved) = record.paused_bus_handle.clone() {
+                    let reopen_res = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut job_shutdown) => return,
+                        _ = wait_watch_true(&mut item_cancel_rx) => return,
+                        _ = wait_watch_true(&mut item_pause_rx) => return,
+                        res = preserved.bus.client.open_stream(BusStreamKind::Transfer) => res,
+                    };
+                    match reopen_res {
+                        Ok(reopened_stream) => (
+                            preserved.bus,
+                            reopened_stream,
+                            preserved.transport_session_id,
+                            preserved.effective_permissions,
+                        ),
+                        Err(err) => {
+                            // Fail closed cleanly when the preserved bus connection died while
+                            // paused rather than silently connecting under a different session_id!
+                            inner_job.set_paused_bus_handle(job.transfer_id, None);
+                            let msg = format!(
+                                "原已认证传输会话连接已断开，无法在未重新授权会话绑定的情况下恢复断点续传: {err}"
+                            );
+                            if let Some(updated) =
+                                inner_job.update_record_state(job.transfer_id, |it| {
+                                    if it.state == TransferState::Pending
+                                        || it.state == TransferState::Active
+                                    {
+                                        it.state = TransferState::Failed;
+                                        it.error = Some(msg.clone());
+                                    }
+                                })
+                            {
+                                inner_job.emit_event("error", &updated, &msg);
+                            }
+                            return;
+                        }
+                    }
+                } else if record.resume_on_next_run && record.transport_session_id.is_some() {
+                    // Previously dispatched on a concrete transport_session_id whose preserved
+                    // bus handle is no longer alive -> fail closed cleanly (I10 + C10).
+                    let msg =
+                        "原已认证传输会话句柄已失效，无法在未重新授权会话绑定的情况下恢复断点续传"
+                            .to_string();
                     if let Some(updated) = inner_job.update_record_state(job.transfer_id, |it| {
                         if it.state == TransferState::Pending || it.state == TransferState::Active {
                             it.state = TransferState::Failed;
-                            it.error = Some(err.clone());
+                            it.error = Some(msg.clone());
                         }
                     }) {
-                        inner_job.emit_event("error", &updated, format!("建立文件传输总线失败：{err}"));
+                        inner_job.emit_event("error", &updated, &msg);
                     }
                     return;
-                }
-            };
+                } else {
+                    let connect_res = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut job_shutdown) => return,
+                        _ = wait_watch_true(&mut item_cancel_rx) => return,
+                        _ = wait_watch_true(&mut item_pause_rx) => return,
+                        res = connect_authorized_remote_bus_with_handles(
+                            &record.target_device_id,
+                            BusStreamKind::Transfer,
+                            req_perm,
+                            &engine,
+                            &streaming,
+                            &trust_store,
+                            &assist,
+                            &prefs,
+                        ) => res,
+                    };
 
-            // I16: Bind the transfer record to its authorized `bus_session_id` for targeted revocation.
-            inner_job.set_record_session_id(job.transfer_id, bus_session_id);
+                    match connect_res {
+                        Ok(conn) => conn,
+                        Err(err) => {
+                            if let Some(updated) =
+                                inner_job.update_record_state(job.transfer_id, |it| {
+                                    if it.state == TransferState::Pending
+                                        || it.state == TransferState::Active
+                                    {
+                                        it.state = TransferState::Failed;
+                                        it.error = Some(err.clone());
+                                    }
+                                })
+                            {
+                                inner_job.emit_event(
+                                    "error",
+                                    &updated,
+                                    format!("建立文件传输总线失败：{err}"),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                };
+
+            // I16: Record ONLY `transport_session_id` while NEVER overwriting `originating_session_id`!
+            inner_job.set_record_transport_session_id(job.transfer_id, bus_session_id);
 
             // Enforce directional tool permission from authoritative AuthorizeResult.
             let dir_ok = match record.item.direction {
@@ -1723,6 +1925,7 @@ async fn run_transfer_worker_loop(
                 TransferDirection::Download => effective_perms.tools.file_download,
             };
             if !dir_ok {
+                inner_job.set_paused_bus_handle(job.transfer_id, None);
                 let msg = match record.item.direction {
                     TransferDirection::Upload => "对端会话未授予文件上传权限 (file_upload)",
                     TransferDirection::Download => "对端会话未授予文件下载权限 (file_download)",
@@ -1737,7 +1940,19 @@ async fn run_transfer_worker_loop(
                 return;
             }
 
+            // I10 + I14: Preserve the live `AuthorizedBusHandle` BEFORE starting transfer execution
+            // so even an immediate pause retains the exact `transport_session_id` & `RouteLease`.
+            inner_job.set_paused_bus_handle(
+                job.transfer_id,
+                Some(PreservedTransferBus {
+                    bus: Arc::clone(&bus_handle),
+                    transport_session_id: bus_session_id,
+                    effective_permissions: effective_perms,
+                }),
+            );
+
             if *item_pause_rx.borrow() {
+                drop(stream);
                 return;
             }
 
@@ -1753,7 +1968,7 @@ async fn run_transfer_worker_loop(
                 }
             });
 
-            let _ = execute_record_with_core_manager(
+            let exec_res = execute_record_with_core_manager(
                 &inner_job,
                 &mut stream,
                 &record,
@@ -1762,7 +1977,25 @@ async fn run_transfer_worker_loop(
             )
             .await;
 
+            // Drop the completed/paused logical `Transfer` stream while retaining `bus_handle` ONLY
+            // if the transfer is currently `Paused`! Terminal states release the bus handle cleanly.
+            drop(stream);
             cancel_bridge.abort();
+
+            let keep_preserved = match exec_res {
+                Ok(ref it) if it.state == TransferState::Paused => true,
+                _ => inner_job
+                    .records
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|r| r.item.transfer_id == job.transfer_id)
+                    .is_some_and(|r| r.item.state == TransferState::Paused),
+            };
+            if !keep_preserved {
+                inner_job.set_paused_bus_handle(job.transfer_id, None);
+            }
+            drop(bus_handle);
         });
     }
 }
@@ -2863,6 +3096,8 @@ struct PeerClipboardState {
     last_origin_device_id: Option<String>,
     /// Files offered BY THE REMOTE PEER via inbound `FileOffer` (pullable by `clipboard_request_files`).
     remote_offered_files: Vec<ClipboardFileDescriptor>,
+    /// Maps each remote offered file descriptor ID -> the inbound `FileOffer.seq` that announced it (N08).
+    remote_offer_seqs: HashMap<String, u64>,
     /// Files offered BY THIS LOCAL DEVICE via outbound `clipboard_offer_files` (NEVER returned as remote offers).
     local_offered_files: Vec<ClipboardFileDescriptor>,
 }
@@ -2879,11 +3114,55 @@ struct ClipboardAckReply {
     reason: Option<String>,
 }
 
+/// Correlated pending waiter for an in-flight `ClipboardMessage::FileRequest` (N08).
+struct PendingFileRequestWaiter {
+    expected_seq: Option<u64>,
+    tx: oneshot::Sender<ClipboardAckReply>,
+}
+
+/// RAII guard removing the exact `request_id` waiter from the map on timeout, cancellation, or error (N08).
+struct FileRequestWaiterGuard {
+    waiters: Arc<Mutex<HashMap<Uuid, PendingFileRequestWaiter>>>,
+    request_id: Uuid,
+}
+
+impl Drop for FileRequestWaiterGuard {
+    fn drop(&mut self) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
+/// RAII guard removing the exact `seq` waiter on timeout, cancellation, or error (N08).
+struct TextAckWaiterGuard {
+    waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<ClipboardAckReply>>>>,
+    seq: u64,
+}
+
+impl Drop for TextAckWaiterGuard {
+    fn drop(&mut self) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.seq);
+    }
+}
+
+const MAX_RECENT_OUTBOUND_CLIPBOARD_SEQS: usize = 256;
+
 struct ActiveClipboardSubscription {
     bus_session_id: Option<Uuid>,
     tx: mpsc::Sender<BusFrame>,
     pending_acks: Arc<Mutex<HashMap<u64, oneshot::Sender<ClipboardAckReply>>>>,
-    pending_file_request_acks: Arc<Mutex<VecDeque<oneshot::Sender<ClipboardAckReply>>>>,
+    /// Bounded history of outbound `TextUpdate`/`FileOffer` sequence numbers so late/stale ACKs
+    /// from timed-out text/offer messages can NEVER satisfy an in-flight `FileRequest` waiter (N08).
+    recent_outbound_seqs: Arc<Mutex<VecDeque<u64>>>,
+    /// Pending correlated `FileRequest` ACK waiters keyed by unique `request_id` (N08).
+    pending_file_request_acks: Arc<Mutex<HashMap<Uuid, PendingFileRequestWaiter>>>,
+    /// Serializes in-flight `FileRequest`s per peer so concurrent requests never cross-correlate (N08).
+    file_request_lock: Arc<AsyncMutex<()>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -2923,6 +3202,7 @@ impl DesktopClipboardManager {
         if let Ok(mut guard) = peers.write() {
             if let Some(entry) = guard.get_mut(target) {
                 entry.remote_offered_files.clear();
+                entry.remote_offer_seqs.clear();
                 entry.enabled = false;
             }
         }
@@ -3106,8 +3386,11 @@ impl DesktopClipboardManager {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let pending_acks: Arc<Mutex<HashMap<u64, oneshot::Sender<ClipboardAckReply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_file_request_acks: Arc<Mutex<VecDeque<oneshot::Sender<ClipboardAckReply>>>> =
+        let recent_outbound_seqs: Arc<Mutex<VecDeque<u64>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let pending_file_request_acks: Arc<Mutex<HashMap<Uuid, PendingFileRequestWaiter>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let file_request_lock = Arc::new(AsyncMutex::new(()));
 
         let prev = {
             let mut guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
@@ -3117,7 +3400,9 @@ impl DesktopClipboardManager {
                     bus_session_id,
                     tx: tx.clone(),
                     pending_acks: Arc::clone(&pending_acks),
+                    recent_outbound_seqs: Arc::clone(&recent_outbound_seqs),
                     pending_file_request_acks: Arc::clone(&pending_file_request_acks),
+                    file_request_lock,
                     shutdown_tx: shutdown_tx.clone(),
                 },
             )
@@ -3130,6 +3415,7 @@ impl DesktopClipboardManager {
         let peers_ref = Arc::clone(&self.peers);
         let subs_ref = Arc::clone(&self.subscriptions);
         let acks_ref = Arc::clone(&pending_acks);
+        let outbound_seqs_ref = Arc::clone(&recent_outbound_seqs);
         let file_req_acks_ref = Arc::clone(&pending_file_request_acks);
         let backend_ref = Arc::clone(&self.backend);
         let tx_reply = tx;
@@ -3269,6 +3555,10 @@ impl DesktopClipboardManager {
                                         entry.last_seq = entry.last_seq.max(seq);
                                         entry.last_origin_device_id = Some(origin_device_id.clone());
                                         entry.remote_offered_files = files.clone();
+                                        entry.remote_offer_seqs.clear();
+                                        for f in &files {
+                                            entry.remote_offer_seqs.insert(f.id.clone(), seq);
+                                        }
                                     }
                                     if let Some(ref app) = app_handle {
                                         let _ = app.emit(
@@ -3295,18 +3585,47 @@ impl DesktopClipboardManager {
                                 accepted,
                                 reason,
                             } => {
+                                // 1. Correlate exact seq against in-flight outbound TextUpdate / FileOffer.
                                 let waiter = acks_ref
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&seq);
                                 if let Some(tx_ack) = waiter {
                                     let _ = tx_ack.send(ClipboardAckReply { accepted, reason });
-                                } else if let Some(tx_file_ack) = file_req_acks_ref
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .pop_front()
-                                {
-                                    let _ = tx_file_ack.send(ClipboardAckReply { accepted, reason });
+                                } else {
+                                    // 2. N08: NEVER allow a late/unrelated TextUpdate or FileOffer ACK
+                                    //    (any seq previously sent outbound) to satisfy a FileRequest!
+                                    let is_prior_outbound_seq = seq > 0
+                                        && outbound_seqs_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .contains(&seq);
+                                    if !is_prior_outbound_seq {
+                                        // 3. Correlate strictly against the pending FileRequest waiter
+                                        //    by (request_id, expected_seq):
+                                        //    - Non-zero `seq` MUST match `waiter.expected_seq == Some(seq)`.
+                                        //    - Zero `seq` matches the serialized active FileRequest waiter
+                                        //      (standard `ClipboardModule` reply for `local_file_offers` / errors).
+                                        let matched = {
+                                            let mut guard = file_req_acks_ref
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            let matched_id = if seq == 0 {
+                                                guard.keys().next().copied()
+                                            } else {
+                                                guard
+                                                    .iter()
+                                                    .find(|(_, w)| w.expected_seq == Some(seq))
+                                                    .map(|(req_id, _)| *req_id)
+                                            };
+                                            matched_id.and_then(|id| guard.remove(&id))
+                                        };
+                                        if let Some(file_waiter) = matched {
+                                            let _ = file_waiter
+                                                .tx
+                                                .send(ClipboardAckReply { accepted, reason });
+                                        }
+                                    }
                                 }
                             }
                             ClipboardMessage::FileRequest { .. } => {}
@@ -3362,32 +3681,35 @@ impl DesktopClipboardManager {
         seq: u64,
         msg: ClipboardMessage,
     ) -> Result<(), String> {
-        let (tx, ack_rx) = {
+        let (tx, pending_acks_ref, ack_rx) = {
             let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
             let sub = guard
                 .get(target_device_id.trim())
                 .filter(|s| !s.tx.is_closed())
                 .ok_or_else(|| "当前没有活跃的对端剪贴板订阅流".to_string())?;
+            if seq > 0 {
+                let mut recent = sub
+                    .recent_outbound_seqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if recent.len() >= MAX_RECENT_OUTBOUND_CLIPBOARD_SEQS {
+                    recent.pop_front();
+                }
+                recent.push_back(seq);
+            }
             let (ack_tx, ack_rx) = oneshot::channel();
             sub.pending_acks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(seq, ack_tx);
-            (sub.tx.clone(), ack_rx)
+            (sub.tx.clone(), Arc::clone(&sub.pending_acks), ack_rx)
+        };
+        let _waiter_guard = TextAckWaiterGuard {
+            waiters: pending_acks_ref,
+            seq,
         };
 
         if let Err(err) = tx.send(BusFrame::Clipboard(msg)).await {
-            if let Some(sub) = self
-                .subscriptions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(target_device_id.trim())
-            {
-                sub.pending_acks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&seq);
-            }
             return Err(format!("发送剪贴板帧失败: {err}"));
         }
 
@@ -3398,67 +3720,128 @@ impl DesktopClipboardManager {
                 reason,
             })) => Err(reason.unwrap_or_else(|| "对端拒绝剪贴板同步请求".to_string())),
             Ok(Err(_)) => Err("对端剪贴板通道在确认前已关闭".to_string()),
-            Err(_) => {
-                if let Some(sub) = self
-                    .subscriptions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(target_device_id.trim())
-                {
-                    sub.pending_acks
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&seq);
-                }
-                Err("等待对端剪贴板同步确认超时".to_string())
-            }
+            Err(_) => Err("等待对端剪贴板同步确认超时".to_string()),
         }
     }
 
+    fn expected_offer_seq_for_descriptors(
+        &self,
+        target_device_id: &str,
+        descriptor_ids: &[String],
+    ) -> Option<u64> {
+        let guard = self.peers.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(target_device_id.trim())?;
+        let mut common: Option<u64> = None;
+        for id in descriptor_ids {
+            let seq = *entry.remote_offer_seqs.get(id.trim())?;
+            match common {
+                None => common = Some(seq),
+                Some(prev) if prev == seq => {}
+                Some(_) => return None,
+            }
+        }
+        common
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_file_request_waiter_count(&self, target_device_id: &str) -> usize {
+        let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(target_device_id.trim())
+            .map(|sub| {
+                sub.pending_file_request_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
     /// Sends `ClipboardMessage::FileRequest` on the live peer subscription and STRICTLY awaits
-    /// remote `ClipboardMessage::Ack { accepted: true }` before any download may start (I09).
+    /// remote `ClipboardMessage::Ack { accepted: true }` correlated to this exact request (I09 + N08).
     pub(crate) async fn send_file_request_and_await_ack(
         &self,
         target_device_id: &str,
         transfer_id: Uuid,
         descriptor_ids: Vec<String>,
     ) -> Result<(), String> {
-        let (tx, ack_rx) = {
+        self.send_file_request_and_await_ack_with_timeout(
+            target_device_id,
+            transfer_id,
+            descriptor_ids,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    pub(crate) async fn send_file_request_and_await_ack_with_timeout(
+        &self,
+        target_device_id: &str,
+        transfer_id: Uuid,
+        descriptor_ids: Vec<String>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let target = target_device_id.trim();
+        let peer_lock = {
             let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
             let sub = guard
-                .get(target_device_id.trim())
+                .get(target)
                 .filter(|s| !s.tx.is_closed())
-                .ok_or_else(|| "当前没有活跃的对端剪贴板订阅流，无法请求远端剪贴板文件".to_string())?;
+                .ok_or_else(|| {
+                    "当前没有活跃的对端剪贴板订阅流，无法请求远端剪贴板文件".to_string()
+                })?;
+            Arc::clone(&sub.file_request_lock)
+        };
+
+        // N08: Serialize in-flight FileRequests per peer! Declaring `_peer_guard` BEFORE
+        // `_waiter_guard` guarantees LIFO drop removes the waiter BEFORE unlocking the next request.
+        let _peer_guard = peer_lock.lock().await;
+
+        let expected_seq = self.expected_offer_seq_for_descriptors(target, &descriptor_ids);
+        let request_id = Uuid::new_v4();
+
+        let (tx, waiters_ref, ack_rx) = {
+            let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+            let sub = guard
+                .get(target)
+                .filter(|s| !s.tx.is_closed())
+                .ok_or_else(|| {
+                    "当前没有活跃的对端剪贴板订阅流，无法请求远端剪贴板文件".to_string()
+                })?;
             let (ack_tx, ack_rx) = oneshot::channel();
             sub.pending_file_request_acks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_back(ack_tx);
-            (sub.tx.clone(), ack_rx)
+                .insert(
+                    request_id,
+                    PendingFileRequestWaiter {
+                        expected_seq,
+                        tx: ack_tx,
+                    },
+                );
+            (
+                sub.tx.clone(),
+                Arc::clone(&sub.pending_file_request_acks),
+                ack_rx,
+            )
+        };
+        // N08: RAII guard guarantees immediate removal of `request_id` on timeout, cancel, or error!
+        let _waiter_guard = FileRequestWaiterGuard {
+            waiters: waiters_ref,
+            request_id,
         };
 
-        let send_res = tx
+        if let Err(err) = tx
             .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
                 transfer_id,
                 descriptor_ids,
             }))
-            .await;
-        if let Err(err) = send_res {
-            if let Some(sub) = self
-                .subscriptions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(target_device_id.trim())
-            {
-                sub.pending_file_request_acks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pop_back();
-            }
+            .await
+        {
             return Err(format!("发送剪贴板文件拉取请求失败: {err}"));
         }
 
-        match tokio::time::timeout(Duration::from_secs(5), ack_rx).await {
+        match tokio::time::timeout(timeout, ack_rx).await {
             Ok(Ok(ClipboardAckReply { accepted: true, .. })) => Ok(()),
             Ok(Ok(ClipboardAckReply {
                 accepted: false,
@@ -3604,14 +3987,26 @@ struct LocalAssistTicketEntry {
     redeemed_by_spki: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostedSendFloatSessionSource {
+    /// Server-pushed `EngineEvent::AssistSessionActivated` carrying Control-Server-verified
+    /// `(assist_id, session_id, controller_device_id, controller_spki_sha256, allowed_permissions)`.
+    AssistSessionActivated,
+    /// Live `:48191` bus / local session requiring a persisted `TrustStore` controller SPKI mapping
+    /// (NEVER permits a candidate-ID fallback when trust mapping is missing).
+    LiveAuthorizedBus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActiveHostedAssistSession {
     pub(crate) assist_id: Uuid,
     pub(crate) session_id: Uuid,
+    pub(crate) target_device_id: String,
     pub(crate) controller_device_id: String,
     pub(crate) controller_spki_sha256: String,
     pub(crate) allowed_permissions: SessionPermission,
     pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) source: HostedSendFloatSessionSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3619,7 +4014,10 @@ pub(crate) struct ExpiredAssistSession {
     pub(crate) assist_id: Uuid,
     pub(crate) session_id: Option<Uuid>,
     pub(crate) target_device_id: Option<String>,
+    pub(crate) controller_device_id: Option<String>,
     pub(crate) controller_spki_sha256: Option<String>,
+    pub(crate) media_allowed: bool,
+    pub(crate) is_hosted_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3627,9 +4025,22 @@ pub(crate) struct RevokedAssistTicketInfo {
     pub(crate) assist_id: Uuid,
     pub(crate) issued_remotely: bool,
     pub(crate) session_id: Option<Uuid>,
+    pub(crate) cached_bus_session_id: Option<Uuid>,
     pub(crate) target_device_id: Option<String>,
+    pub(crate) controller_device_id: Option<String>,
     pub(crate) controller_spki_sha256: Option<String>,
     pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) media_allowed: bool,
+    pub(crate) is_hosted_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemovedSessionTeardownInfo {
+    controller_device_id: Option<String>,
+    controller_spki_sha256: Option<String>,
+    cached_bus_session_id: Option<Uuid>,
+    media_allowed: bool,
+    is_hosted_session: bool,
 }
 
 /// Retains remote assist tickets whose Control Server revocation failed so the background reaper
@@ -3644,21 +4055,48 @@ pub(crate) struct PendingRemoteRevokeEntry {
     pub(crate) queued_at: DateTime<Utc>,
 }
 
+/// Account-bound controller-side redeemed remote assist grant entry (N06).
+#[derive(Debug, Clone)]
+struct RedeemedAssistEntry {
+    account_id: Option<String>,
+    response: AssistRedeemResponse,
+}
+
 struct CachedAssistBusSession {
+    /// Owning account identity (`None` for offline local assist) enforced on every reuse (N06).
+    account_id: Option<String>,
+    /// Actual `:48191` bus `session_id` (equals assist `session_id` in bus-first mode, or the
+    /// fresh scoped tool-only grant `session_id` in media-first mode) (C12).
+    bus_session_id: Uuid,
     target_device_id: String,
     effective_permissions: SessionPermission,
     expires_at: DateTime<Utc>,
     bus: Arc<AuthorizedBusHandle>,
 }
 
+fn normalize_assist_account_id(account_id: Option<&str>) -> Option<String> {
+    account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 #[derive(Default)]
 struct AssistInner {
+    /// Tracks last observed account identity so logout/login/switch immediately evicts prior
+    /// account caches (N06).
+    last_account_id: Option<String>,
+    account_tracking_initialized: bool,
     tickets: HashMap<Uuid, LocalAssistTicketEntry>,
-    /// Controller-side active redeemed assist responses keyed by `target_device_id` (C02/C03/C12).
-    redeemed_grants_by_target: HashMap<String, AssistRedeemResponse>,
+    /// Verified live hosted assist sessions populated strictly from confirmed redemptions
+    /// (`EngineEvent::AssistSessionActivated` or confirmed `redeem_local`), keyed by `session_id`.
+    /// NEVER populated from unredeemed local assist tickets (C13 + I18).
+    live_hosted_sessions: HashMap<Uuid, ActiveHostedAssistSession>,
+    /// Account-bound controller-side active redeemed assist responses keyed by `target_device_id` (C02/C03/C12/N06).
+    redeemed_grants_by_target: HashMap<String, RedeemedAssistEntry>,
     /// Remote-issued tickets awaiting Control Server revocation retry (N02 + C13).
     pending_remote_revocations: HashMap<Uuid, PendingRemoteRevokeEntry>,
-    /// Reusable live authorized `:48191` bus handle per assist `session_id` (C12 single consume).
+    /// Account-bound reusable live authorized `:48191` bus handle keyed by assist `session_id` (C12 + N06).
     assist_bus_handles: HashMap<Uuid, CachedAssistBusSession>,
     failed_attempts: HashMap<String, (u32, Option<Instant>)>,
     global_failed_attempts: u32,
@@ -3733,34 +4171,118 @@ impl DesktopAssistManager {
         }
     }
 
-    /// Stores a controller-side redeemed `AssistRedeemResponse` for `:48191` SPKI pinning (C02),
-    /// bus grant forwarding (C03), and expiry reaping (C13).
-    pub(crate) fn store_redeemed_grant(&self, resp: AssistRedeemResponse) {
+    /// Detects account identity transitions (logout, login, switch) and IMMEDIATELY drains & drops
+    /// ALL cached `AuthorizedBusHandle`s and account-bound redeemed assist entries belonging to any
+    /// prior account (N06). Returns all evicted session IDs so active tool streams are closed too.
+    pub(crate) fn sync_account_identity(&self, current_account_id: Option<&str>) -> Vec<Uuid> {
+        let current = normalize_assist_account_id(current_account_id);
+        let (evicted_handles, evicted_sids) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let transitioned =
+                guard.account_tracking_initialized && guard.last_account_id != current;
+            guard.last_account_id = current.clone();
+            guard.account_tracking_initialized = true;
+
+            let mut dropped = Vec::new();
+            let mut sids = Vec::new();
+
+            let stale_keys: Vec<Uuid> = guard
+                .assist_bus_handles
+                .iter()
+                .filter(|(_, v)| transitioned || v.account_id != current)
+                .map(|(k, _)| *k)
+                .collect();
+            for key in stale_keys {
+                if let Some(entry) = guard.assist_bus_handles.remove(&key) {
+                    sids.push(key);
+                    if entry.bus_session_id != key {
+                        sids.push(entry.bus_session_id);
+                    }
+                    dropped.push(entry);
+                }
+            }
+
+            guard.redeemed_grants_by_target.retain(|_, entry| {
+                let keep = !transitioned && entry.account_id == current;
+                if !keep {
+                    sids.push(entry.response.grant.session_id);
+                }
+                keep
+            });
+
+            (dropped, sids)
+        };
+        // Drop evicted AuthorizedBusHandles OUTSIDE the mutex so HTTP/2 clients & RouteLeases close immediately!
+        drop(evicted_handles);
+        evicted_sids
+    }
+
+    /// Stores an account-bound controller-side redeemed `AssistRedeemResponse` for `:48191` SPKI
+    /// pinning (C02), bus grant forwarding (C03), expiry reaping (C13), and N06 isolation.
+    pub(crate) fn store_redeemed_grant_for_account(
+        &self,
+        account_id: Option<&str>,
+        resp: AssistRedeemResponse,
+    ) {
         let target = resp.target_device_id.trim().to_string();
         if target.is_empty() {
             return;
         }
+        let scope = normalize_assist_account_id(account_id);
+        let _ = self.sync_account_identity(scope.as_deref());
         let now = Utc::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .redeemed_grants_by_target
-            .retain(|_, r| !r.grant.revoked && r.grant.expires_at > now);
-        guard.redeemed_grants_by_target.insert(target, resp);
+        guard.redeemed_grants_by_target.retain(|_, entry| {
+            entry.account_id == scope
+                && !entry.response.grant.revoked
+                && entry.response.grant.expires_at > now
+        });
+        guard.redeemed_grants_by_target.insert(
+            target,
+            RedeemedAssistEntry {
+                account_id: scope,
+                response: resp,
+            },
+        );
     }
 
-    /// Returns an active, unexpired, non-revoked redeemed assist response for `target_device_id`.
-    pub(crate) fn active_redeemed_grant(
+    /// Backward-compatible wrapper storing an offline/unscoped redeemed assist grant.
+    #[allow(dead_code)]
+    pub(crate) fn store_redeemed_grant(&self, resp: AssistRedeemResponse) {
+        self.store_redeemed_grant_for_account(None, resp);
+    }
+
+    /// Returns an active, unexpired, non-revoked redeemed assist response strictly bound to
+    /// `current_account_id` (N06).
+    pub(crate) fn active_redeemed_grant_for_account(
         &self,
+        current_account_id: Option<&str>,
         target_device_id: &str,
         now: DateTime<Utc>,
     ) -> Option<AssistRedeemResponse> {
+        let scope = normalize_assist_account_id(current_account_id);
+        let _ = self.sync_account_identity(scope.as_deref());
         let target = target_device_id.trim();
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .redeemed_grants_by_target
             .get(target)
-            .filter(|r| !r.grant.revoked && r.grant.expires_at > now)
-            .cloned()
+            .filter(|entry| {
+                entry.account_id == scope
+                    && !entry.response.grant.revoked
+                    && entry.response.grant.expires_at > now
+            })
+            .map(|entry| entry.response.clone())
+    }
+
+    /// Backward-compatible lookup for offline/unscoped callers.
+    #[allow(dead_code)]
+    pub(crate) fn active_redeemed_grant(
+        &self,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<AssistRedeemResponse> {
+        self.active_redeemed_grant_for_account(None, target_device_id, now)
     }
 
     /// Records a ticket issued via Control Server so expiry reaper & revoke track it cleanly.
@@ -3784,54 +4306,184 @@ impl DesktopAssistManager {
         );
     }
 
-    /// Stores a live authorized `:48191` bus handle for an assist `session_id` so subsequent
-    /// tools on the same assist session reuse the already-authorized HTTP/2 connection instead of
-    /// re-consuming the single-use `SessionGrant` (C12).
+    /// Populates a verified live hosted assist session from Control-Server-pushed
+    /// `EngineEvent::AssistSessionActivated` (C13 + I18).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_activated_hosted_session(
+        &self,
+        assist_id: Uuid,
+        session_id: Uuid,
+        target_device_id: String,
+        controller_device_id: String,
+        controller_spki_sha256: String,
+        allowed_permissions: SessionPermission,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<ActiveHostedAssistSession> {
+        if assist_id.is_nil() || session_id.is_nil() || expires_at <= now {
+            return None;
+        }
+        let ctrl_dev = controller_device_id.trim().to_string();
+        if ctrl_dev.is_empty() {
+            return None;
+        }
+        let norm_spki = normalize_spki_sha256(&controller_spki_sha256).ok()?;
+        let target_dev = target_device_id.trim().to_string();
+
+        let record = ActiveHostedAssistSession {
+            assist_id,
+            session_id,
+            target_device_id: target_dev,
+            controller_device_id: ctrl_dev.clone(),
+            controller_spki_sha256: norm_spki.clone(),
+            allowed_permissions,
+            expires_at,
+            source: HostedSendFloatSessionSource::AssistSessionActivated,
+        };
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.live_hosted_sessions.retain(|_, s| s.expires_at > now);
+        if let Some(entry) = guard.tickets.get_mut(&assist_id) {
+            entry.redeemed = true;
+            entry.redeemed_session_id = Some(session_id);
+            entry.redeemed_by_device_id = Some(ctrl_dev);
+            entry.redeemed_by_spki = Some(norm_spki);
+            entry.ticket.allowed_permissions = allowed_permissions;
+            entry.ticket.expires_at = expires_at;
+        }
+        guard.live_hosted_sessions.insert(session_id, record.clone());
+        Some(record)
+    }
+
+    /// Stores an account-bound live authorized `:48191` bus handle for an assist `session_id`
+    /// so subsequent tools on the same assist session reuse the already-authorized HTTP/2
+    /// connection instead of re-consuming the single-use `SessionGrant` (C12 + N06).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cache_assist_bus_handle(
         &self,
-        session_id: Uuid,
+        account_id: Option<&str>,
+        assist_session_id: Uuid,
+        bus_session_id: Uuid,
         target_device_id: String,
         effective_permissions: SessionPermission,
         expires_at: DateTime<Utc>,
         bus: Arc<AuthorizedBusHandle>,
     ) {
+        let scope = normalize_assist_account_id(account_id);
+        let _ = self.sync_account_identity(scope.as_deref());
         let now = Utc::now();
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.assist_bus_handles.retain(|_, v| v.expires_at > now);
-        if expires_at > now {
-            guard.assist_bus_handles.insert(
-                session_id,
-                CachedAssistBusSession {
-                    target_device_id,
-                    effective_permissions,
-                    expires_at,
-                    bus,
-                },
-            );
-        }
+        let displaced = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut expired_or_stale = Vec::new();
+            let stale_keys: Vec<Uuid> = guard
+                .assist_bus_handles
+                .iter()
+                .filter(|(_, v)| v.expires_at <= now || v.account_id != scope)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in stale_keys {
+                if let Some(removed) = guard.assist_bus_handles.remove(&k) {
+                    expired_or_stale.push(removed);
+                }
+            }
+            if expires_at > now {
+                if let Some(prev) = guard.assist_bus_handles.insert(
+                    assist_session_id,
+                    CachedAssistBusSession {
+                        account_id: scope,
+                        bus_session_id,
+                        target_device_id,
+                        effective_permissions,
+                        expires_at,
+                        bus,
+                    },
+                ) {
+                    expired_or_stale.push(prev);
+                }
+            }
+            expired_or_stale
+        };
+        drop(displaced);
     }
 
+    /// Looks up a cached live `:48191` assist bus handle strictly verifying
+    /// `entry.account_id == current_account_id`, target match, and expiry (C12 + N06).
     pub(crate) fn get_cached_assist_bus_handle(
         &self,
-        session_id: Uuid,
+        current_account_id: Option<&str>,
+        assist_session_id: Uuid,
         target_device_id: &str,
         now: DateTime<Utc>,
-    ) -> Option<(Arc<AuthorizedBusHandle>, SessionPermission)> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.assist_bus_handles.retain(|_, v| v.expires_at > now);
-        guard
-            .assist_bus_handles
-            .get(&session_id)
-            .filter(|v| v.target_device_id == target_device_id && v.expires_at > now)
-            .map(|v| (Arc::clone(&v.bus), v.effective_permissions))
+    ) -> Option<(Arc<AuthorizedBusHandle>, Uuid, SessionPermission)> {
+        let scope = normalize_assist_account_id(current_account_id);
+        let _ = self.sync_account_identity(scope.as_deref());
+        let (result, displaced) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut removed = Vec::new();
+            let stale_keys: Vec<Uuid> = guard
+                .assist_bus_handles
+                .iter()
+                .filter(|(_, v)| v.expires_at <= now || v.account_id != scope)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in stale_keys {
+                if let Some(entry) = guard.assist_bus_handles.remove(&k) {
+                    removed.push(entry);
+                }
+            }
+            let found = guard
+                .assist_bus_handles
+                .get(&assist_session_id)
+                .filter(|v| {
+                    v.account_id == scope
+                        && v.target_device_id == target_device_id
+                        && v.expires_at > now
+                })
+                .map(|v| (Arc::clone(&v.bus), v.bus_session_id, v.effective_permissions));
+            (found, removed)
+        };
+        drop(displaced);
+        result
     }
 
+    /// Removes and drops any cached assist bus handle associated with `session_id` (matching
+    /// either the assist `session_id` key or `bus_session_id`), returning any secondary
+    /// `bus_session_id` that must also be torn down (C12 + N06).
+    pub(crate) fn remove_cached_assist_bus_handle_with_secondary(
+        &self,
+        session_id: Uuid,
+    ) -> Option<Uuid> {
+        let (removed, extra_sid) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.assist_bus_handles.remove(&session_id) {
+                let extra = (entry.bus_session_id != session_id).then_some(entry.bus_session_id);
+                (Some(entry), extra)
+            } else {
+                let key = guard
+                    .assist_bus_handles
+                    .iter()
+                    .find(|(_, v)| v.bus_session_id == session_id)
+                    .map(|(k, _)| *k);
+                let entry = key.and_then(|k| guard.assist_bus_handles.remove(&k));
+                (entry, key.filter(|k| *k != session_id))
+            }
+        };
+        drop(removed);
+        extra_sid
+    }
+
+    /// Backward-compatible wrapper removing any cached assist bus handle for `session_id`.
     pub(crate) fn remove_cached_assist_bus_handle(&self, session_id: Uuid) {
+        let _ = self.remove_cached_assist_bus_handle_with_secondary(session_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_assist_bus_handle_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .assist_bus_handles
-            .remove(&session_id);
+            .len()
     }
 
     /// Marks a remote-issued assist ticket as `pending_remote_revoke` after Control Server
@@ -3891,61 +4543,97 @@ impl DesktopAssistManager {
         guard.pending_remote_revocations.values().cloned().collect()
     }
 
-    /// Returns currently active redeemed host-side assist sessions (for I18 directional send-float gate).
+    /// Returns verified currently active hosted assist sessions (strictly from `live_hosted_sessions`,
+    /// NEVER reading unredeemed local assist tickets!) (C13 + I18).
     pub(crate) fn active_hosted_sessions(&self, now: DateTime<Utc>) -> Vec<ActiveHostedAssistSession> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
-            .tickets
+            .live_hosted_sessions
             .values()
-            .filter_map(|entry| {
-                if entry.revoked || !entry.redeemed || entry.ticket.expires_at <= now {
-                    return None;
-                }
-                Some(ActiveHostedAssistSession {
-                    assist_id: entry.ticket.assist_id,
-                    session_id: entry.redeemed_session_id?,
-                    controller_device_id: entry.redeemed_by_device_id.clone()?,
-                    controller_spki_sha256: entry.redeemed_by_spki.clone()?,
-                    allowed_permissions: entry.ticket.allowed_permissions,
-                    expires_at: entry.ticket.expires_at,
-                })
-            })
+            .filter(|s| !s.session_id.is_nil() && s.expires_at > now)
+            .cloned()
             .collect()
     }
 
-    /// Reaps BOTH expired host-issued tickets AND expired controller-side redeemed assist grants (C13).
+    /// Reaps expired verified hosted sessions, host-issued tickets, controller-side redeemed grants,
+    /// and expired cached bus handles (C13 + N07).
     pub(crate) fn reap_expired(&self, now: DateTime<Utc>) -> Vec<ExpiredAssistSession> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut expired = Vec::new();
-        guard.tickets.retain(|_, entry| {
-            if entry.revoked {
-                return false;
-            }
-            if entry.ticket.expires_at <= now {
-                expired.push(ExpiredAssistSession {
-                    assist_id: entry.ticket.assist_id,
-                    session_id: entry.redeemed_session_id,
-                    target_device_id: Some(entry.ticket.device_id.clone()),
-                    controller_spki_sha256: entry.redeemed_by_spki.clone(),
-                });
-                return false;
-            }
-            true
-        });
-        guard.redeemed_grants_by_target.retain(|_, resp| {
-            if resp.grant.revoked || resp.grant.expires_at <= now {
-                if !expired.iter().any(|e| e.assist_id == resp.assist_id) {
+        let (expired, displaced_handles) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut expired = Vec::new();
+            let mut displaced = Vec::new();
+
+            guard.live_hosted_sessions.retain(|_, sess| {
+                if sess.expires_at <= now {
                     expired.push(ExpiredAssistSession {
-                        assist_id: resp.assist_id,
-                        session_id: Some(resp.grant.session_id),
-                        target_device_id: Some(resp.target_device_id.clone()),
-                        controller_spki_sha256: resp.grant.controller_spki_sha256.clone(),
+                        assist_id: sess.assist_id,
+                        session_id: Some(sess.session_id),
+                        target_device_id: Some(sess.target_device_id.clone()),
+                        controller_device_id: Some(sess.controller_device_id.clone()),
+                        controller_spki_sha256: Some(sess.controller_spki_sha256.clone()),
+                        media_allowed: sess.allowed_permissions.view,
+                        is_hosted_session: true,
                     });
+                    return false;
                 }
-                return false;
+                true
+            });
+
+            guard.tickets.retain(|_, entry| {
+                if entry.revoked {
+                    return false;
+                }
+                if entry.ticket.expires_at <= now {
+                    if !expired.iter().any(|e| e.assist_id == entry.ticket.assist_id) {
+                        expired.push(ExpiredAssistSession {
+                            assist_id: entry.ticket.assist_id,
+                            session_id: entry.redeemed_session_id,
+                            target_device_id: Some(entry.ticket.device_id.clone()),
+                            controller_device_id: entry.redeemed_by_device_id.clone(),
+                            controller_spki_sha256: entry.redeemed_by_spki.clone(),
+                            media_allowed: entry.redeemed && entry.ticket.allowed_permissions.view,
+                            is_hosted_session: entry.redeemed,
+                        });
+                    }
+                    return false;
+                }
+                true
+            });
+
+            guard.redeemed_grants_by_target.retain(|_, entry| {
+                let resp = &entry.response;
+                if resp.grant.revoked || resp.grant.expires_at <= now {
+                    if !expired.iter().any(|e| e.assist_id == resp.assist_id) {
+                        expired.push(ExpiredAssistSession {
+                            assist_id: resp.assist_id,
+                            session_id: Some(resp.grant.session_id),
+                            target_device_id: Some(resp.target_device_id.clone()),
+                            controller_device_id: None,
+                            controller_spki_sha256: resp.grant.controller_spki_sha256.clone(),
+                            media_allowed: resp.grant.allowed_permissions.view,
+                            is_hosted_session: false,
+                        });
+                    }
+                    return false;
+                }
+                true
+            });
+
+            let expired_bus_keys: Vec<Uuid> = guard
+                .assist_bus_handles
+                .iter()
+                .filter(|(_, v)| v.expires_at <= now)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in expired_bus_keys {
+                if let Some(h) = guard.assist_bus_handles.remove(&k) {
+                    displaced.push(h);
+                }
             }
-            true
-        });
+
+            (expired, displaced)
+        };
+        drop(displaced_handles);
         expired
     }
 
@@ -4143,10 +4831,28 @@ impl DesktopAssistManager {
             revoked: false,
         };
 
+        let ctrl_dev = request.controller_device_id.trim().to_string();
+        let effective_perms = entry.ticket.allowed_permissions;
+        let ticket_expires_at = entry.ticket.expires_at;
         entry.redeemed = true;
         entry.redeemed_session_id = Some(session_id);
-        entry.redeemed_by_device_id = Some(request.controller_device_id.trim().to_string());
+        entry.redeemed_by_device_id = Some(ctrl_dev.clone());
         entry.redeemed_by_spki = Some(norm_controller_spki.clone());
+        guard.live_hosted_sessions.insert(
+            session_id,
+            ActiveHostedAssistSession {
+                assist_id,
+                session_id,
+                target_device_id: local_device_id.to_string(),
+                controller_device_id: ctrl_dev,
+                controller_spki_sha256: norm_controller_spki.clone(),
+                allowed_permissions: effective_perms,
+                expires_at: ticket_expires_at,
+                // Offline local redemption still requires a verified TrustStore mapping for
+                // send-float authorization (I18: zero unverified candidate-ID fallback).
+                source: HostedSendFloatSessionSource::LiveAuthorizedBus,
+            },
+        );
         guard.failed_attempts.remove(&norm_controller_spki);
 
         Ok(AssistRedeemResponse {
@@ -4157,132 +4863,350 @@ impl DesktopAssistManager {
         })
     }
 
-    /// Revokes ONLY the specified assist ticket / redeemed grant and returns its targeted session info (I16).
+    /// Revokes ONLY the specified assist ticket / redeemed grant / hosted session and returns its
+    /// targeted session info (I16 + C13 + N07).
     pub(crate) fn revoke_ticket(&self, assist_id: Uuid) -> Result<RevokedAssistTicketInfo, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let local_removed = guard.tickets.remove(&assist_id);
-        let redeemed_key = guard
-            .redeemed_grants_by_target
-            .iter()
-            .find(|(_, resp)| resp.assist_id == assist_id)
-            .map(|(k, _)| k.clone());
-        let redeemed_removed = redeemed_key
-            .and_then(|k| guard.redeemed_grants_by_target.remove(&k));
+        let (result, displaced_handle) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let local_removed = guard.tickets.remove(&assist_id);
+            let hosted_key = guard
+                .live_hosted_sessions
+                .iter()
+                .find(|(_, s)| s.assist_id == assist_id)
+                .map(|(k, _)| *k);
+            let hosted_removed = hosted_key.and_then(|k| guard.live_hosted_sessions.remove(&k));
+            let redeemed_key = guard
+                .redeemed_grants_by_target
+                .iter()
+                .find(|(_, entry)| entry.response.assist_id == assist_id)
+                .map(|(k, _)| k.clone());
+            let redeemed_removed = redeemed_key
+                .and_then(|k| guard.redeemed_grants_by_target.remove(&k))
+                .map(|entry| entry.response);
 
-        match (local_removed, redeemed_removed) {
-            (Some(mut entry), redeemed_opt) => {
-                entry.revoked = true;
-                let session_id = entry
-                    .redeemed_session_id
-                    .or_else(|| redeemed_opt.as_ref().map(|r| r.grant.session_id));
-                if let Some(sid) = session_id {
-                    guard.assist_bus_handles.remove(&sid);
-                }
-                let target_device_id = redeemed_opt
-                    .as_ref()
-                    .map(|r| r.target_device_id.clone())
-                    .or_else(|| Some(entry.ticket.device_id));
-                let controller_spki_sha256 = entry.redeemed_by_spki.or_else(|| {
-                    redeemed_opt
+            match (local_removed, hosted_removed, redeemed_removed) {
+                (Some(mut entry), hosted_opt, redeemed_opt) => {
+                    entry.revoked = true;
+                    let session_id = hosted_opt
                         .as_ref()
-                        .and_then(|r| r.grant.controller_spki_sha256.clone())
-                });
-                let expires_at = Some(
-                    redeemed_opt
+                        .map(|h| h.session_id)
+                        .or(entry.redeemed_session_id)
+                        .or_else(|| redeemed_opt.as_ref().map(|r| r.grant.session_id));
+                    let removed_bus = session_id.and_then(|sid| guard.assist_bus_handles.remove(&sid));
+                    let cached_bus_session_id = removed_bus
                         .as_ref()
-                        .map(|r| r.grant.expires_at)
-                        .unwrap_or(entry.ticket.expires_at),
-                );
-                Ok(RevokedAssistTicketInfo {
-                    assist_id,
-                    issued_remotely: entry.issued_remotely,
-                    session_id,
-                    target_device_id,
-                    controller_spki_sha256,
-                    expires_at,
-                })
-            }
-            (None, Some(resp)) => {
-                guard.assist_bus_handles.remove(&resp.grant.session_id);
-                Ok(RevokedAssistTicketInfo {
-                    assist_id,
-                    issued_remotely: true,
-                    session_id: Some(resp.grant.session_id),
-                    target_device_id: Some(resp.target_device_id),
-                    controller_spki_sha256: resp.grant.controller_spki_sha256,
-                    expires_at: Some(resp.grant.expires_at),
-                })
-            }
-            (None, None) => {
-                if let Some(pending) = guard.pending_remote_revocations.get(&assist_id).cloned() {
-                    Ok(RevokedAssistTicketInfo {
-                        assist_id,
-                        issued_remotely: true,
-                        session_id: None,
-                        target_device_id: None,
-                        controller_spki_sha256: None,
-                        expires_at: pending.expires_at,
-                    })
-                } else {
-                    Err(format!(
-                        "未找到远程协助票据 {assist_id}（可能已过期或已撤销）"
-                    ))
+                        .map(|h| h.bus_session_id)
+                        .filter(|bsid| Some(*bsid) != session_id);
+                    let target_device_id = redeemed_opt
+                        .as_ref()
+                        .map(|r| r.target_device_id.clone())
+                        .or_else(|| hosted_opt.as_ref().map(|h| h.target_device_id.clone()))
+                        .or_else(|| Some(entry.ticket.device_id));
+                    let controller_device_id = hosted_opt
+                        .as_ref()
+                        .map(|h| h.controller_device_id.clone())
+                        .or(entry.redeemed_by_device_id);
+                    let controller_spki_sha256 = hosted_opt
+                        .as_ref()
+                        .map(|h| h.controller_spki_sha256.clone())
+                        .or(entry.redeemed_by_spki)
+                        .or_else(|| {
+                            redeemed_opt
+                                .as_ref()
+                                .and_then(|r| r.grant.controller_spki_sha256.clone())
+                        });
+                    let is_hosted_session = hosted_opt.is_some() || entry.redeemed;
+                    let media_allowed = hosted_opt
+                        .as_ref()
+                        .map(|h| h.allowed_permissions.view)
+                        .unwrap_or(entry.redeemed && entry.ticket.allowed_permissions.view);
+                    let expires_at = Some(
+                        hosted_opt
+                            .as_ref()
+                            .map(|h| h.expires_at)
+                            .or_else(|| redeemed_opt.as_ref().map(|r| r.grant.expires_at))
+                            .unwrap_or(entry.ticket.expires_at),
+                    );
+                    (
+                        Ok(RevokedAssistTicketInfo {
+                            assist_id,
+                            issued_remotely: entry.issued_remotely,
+                            session_id,
+                            cached_bus_session_id,
+                            target_device_id,
+                            controller_device_id,
+                            controller_spki_sha256,
+                            expires_at,
+                            media_allowed,
+                            is_hosted_session,
+                        }),
+                        removed_bus,
+                    )
+                }
+                (None, Some(hosted), redeemed_opt) => {
+                    let removed_bus = guard.assist_bus_handles.remove(&hosted.session_id);
+                    let cached_bus_session_id = removed_bus
+                        .as_ref()
+                        .map(|h| h.bus_session_id)
+                        .filter(|bsid| *bsid != hosted.session_id);
+                    let target_device_id = redeemed_opt
+                        .as_ref()
+                        .map(|r| r.target_device_id.clone())
+                        .or_else(|| Some(hosted.target_device_id));
+                    (
+                        Ok(RevokedAssistTicketInfo {
+                            assist_id,
+                            issued_remotely: true,
+                            session_id: Some(hosted.session_id),
+                            cached_bus_session_id,
+                            target_device_id,
+                            controller_device_id: Some(hosted.controller_device_id),
+                            controller_spki_sha256: Some(hosted.controller_spki_sha256),
+                            expires_at: Some(hosted.expires_at),
+                            media_allowed: hosted.allowed_permissions.view,
+                            is_hosted_session: true,
+                        }),
+                        removed_bus,
+                    )
+                }
+                (None, None, Some(resp)) => {
+                    let removed_bus = guard.assist_bus_handles.remove(&resp.grant.session_id);
+                    let cached_bus_session_id = removed_bus
+                        .as_ref()
+                        .map(|h| h.bus_session_id)
+                        .filter(|bsid| *bsid != resp.grant.session_id);
+                    (
+                        Ok(RevokedAssistTicketInfo {
+                            assist_id,
+                            issued_remotely: true,
+                            session_id: Some(resp.grant.session_id),
+                            cached_bus_session_id,
+                            target_device_id: Some(resp.target_device_id),
+                            controller_device_id: None,
+                            controller_spki_sha256: resp.grant.controller_spki_sha256,
+                            expires_at: Some(resp.grant.expires_at),
+                            media_allowed: resp.grant.allowed_permissions.view,
+                            is_hosted_session: false,
+                        }),
+                        removed_bus,
+                    )
+                }
+                (None, None, None) => {
+                    if let Some(pending) = guard.pending_remote_revocations.get(&assist_id).cloned()
+                    {
+                        (
+                            Ok(RevokedAssistTicketInfo {
+                                assist_id,
+                                issued_remotely: true,
+                                session_id: None,
+                                cached_bus_session_id: None,
+                                target_device_id: None,
+                                controller_device_id: None,
+                                controller_spki_sha256: None,
+                                expires_at: pending.expires_at,
+                                media_allowed: false,
+                                is_hosted_session: false,
+                            }),
+                            None,
+                        )
+                    } else {
+                        (
+                            Err(format!(
+                                "未找到远程协助票据 {assist_id}（可能已过期或已撤销）"
+                            )),
+                            None,
+                        )
+                    }
                 }
             }
-        }
+        };
+        drop(displaced_handle);
+        result
     }
 
-    /// Removes any ticket or redeemed grant associated with a server-pushed `session_id` or `assist_id`.
+    /// Backward-compatible wrapper removing any ticket, hosted session, or redeemed grant
+    /// associated with `session_id` or `assist_id`, returning its controller SPKI if known.
+    #[allow(dead_code)]
     pub(crate) fn remove_by_session_or_assist(
         &self,
         session_id: Uuid,
         assist_id: Option<Uuid>,
     ) -> Option<String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.assist_bus_handles.remove(&session_id);
-        if let Some(aid) = assist_id {
-            guard.pending_remote_revocations.remove(&aid);
-        }
-        let mut found_spki = None;
-        guard.tickets.retain(|aid, entry| {
-            let matches = entry.redeemed_session_id == Some(session_id)
-                || assist_id.is_some_and(|wanted| *aid == wanted);
-            if matches && found_spki.is_none() {
-                found_spki = entry.redeemed_by_spki.clone();
-            }
-            !matches
-        });
-        guard.redeemed_grants_by_target.retain(|_, resp| {
-            let matches = resp.grant.session_id == session_id
-                || assist_id.is_some_and(|wanted| resp.assist_id == wanted);
-            if matches && found_spki.is_none() {
-                found_spki = resp.grant.controller_spki_sha256.clone();
-            }
-            !matches
-        });
-        found_spki
+        self.remove_by_session_or_assist_detailed(session_id, assist_id)
+            .controller_spki_sha256
     }
 
-    /// Revokes all active assist tickets (e.g., when user disables `allow_assist`), returning
-    /// targeted per-session records so callers NEVER wipe persistent controller trust (I16).
-    pub(crate) fn revoke_all(&self) -> Vec<RevokedAssistTicketInfo> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let drained: Vec<LocalAssistTicketEntry> =
-            guard.tickets.drain().map(|(_, entry)| entry).collect();
-        let mut out = Vec::with_capacity(drained.len());
-        for entry in drained {
-            if let Some(sid) = entry.redeemed_session_id {
-                guard.assist_bus_handles.remove(&sid);
+    /// Removes any ticket, hosted session, or redeemed grant associated with a server-pushed
+    /// `session_id` or `assist_id`, returning targeted teardown metadata (C13 + N07).
+    fn remove_by_session_or_assist_detailed(
+        &self,
+        session_id: Uuid,
+        assist_id: Option<Uuid>,
+    ) -> RemovedSessionTeardownInfo {
+        let (info, displaced_handles) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut displaced = Vec::new();
+            let mut cached_bus_session_id = None;
+            if let Some(h) = guard.assist_bus_handles.remove(&session_id) {
+                if h.bus_session_id != session_id {
+                    cached_bus_session_id = Some(h.bus_session_id);
+                }
+                displaced.push(h);
+            } else {
+                let matching_key = guard
+                    .assist_bus_handles
+                    .iter()
+                    .find(|(_, v)| v.bus_session_id == session_id)
+                    .map(|(k, _)| *k);
+                if let Some(k) = matching_key {
+                    if let Some(h) = guard.assist_bus_handles.remove(&k) {
+                        if k != session_id {
+                            cached_bus_session_id = Some(k);
+                        }
+                        displaced.push(h);
+                    }
+                }
             }
-            out.push(RevokedAssistTicketInfo {
-                assist_id: entry.ticket.assist_id,
-                issued_remotely: entry.issued_remotely,
-                session_id: entry.redeemed_session_id,
-                target_device_id: Some(entry.ticket.device_id),
-                controller_spki_sha256: entry.redeemed_by_spki,
-                expires_at: Some(entry.ticket.expires_at),
+            if let Some(aid) = assist_id {
+                guard.pending_remote_revocations.remove(&aid);
+            }
+
+            let mut controller_device_id = None;
+            let mut controller_spki_sha256 = None;
+            let mut media_allowed = false;
+            let mut is_hosted_session = false;
+
+            guard.live_hosted_sessions.retain(|sid, sess| {
+                let matches = *sid == session_id
+                    || assist_id.is_some_and(|wanted| sess.assist_id == wanted);
+                if matches {
+                    is_hosted_session = true;
+                    media_allowed |= sess.allowed_permissions.view;
+                    if controller_device_id.is_none() {
+                        controller_device_id = Some(sess.controller_device_id.clone());
+                    }
+                    if controller_spki_sha256.is_none() {
+                        controller_spki_sha256 = Some(sess.controller_spki_sha256.clone());
+                    }
+                }
+                !matches
             });
-        }
+
+            guard.tickets.retain(|aid, entry| {
+                let matches = entry.redeemed_session_id == Some(session_id)
+                    || assist_id.is_some_and(|wanted| *aid == wanted);
+                if matches {
+                    if entry.redeemed {
+                        is_hosted_session = true;
+                        media_allowed |= entry.ticket.allowed_permissions.view;
+                    }
+                    if controller_device_id.is_none() {
+                        controller_device_id = entry.redeemed_by_device_id.clone();
+                    }
+                    if controller_spki_sha256.is_none() {
+                        controller_spki_sha256 = entry.redeemed_by_spki.clone();
+                    }
+                }
+                !matches
+            });
+
+            guard.redeemed_grants_by_target.retain(|_, entry| {
+                let resp = &entry.response;
+                let matches = resp.grant.session_id == session_id
+                    || assist_id.is_some_and(|wanted| resp.assist_id == wanted);
+                if matches && controller_spki_sha256.is_none() {
+                    controller_spki_sha256 = resp.grant.controller_spki_sha256.clone();
+                }
+                !matches
+            });
+
+            (
+                RemovedSessionTeardownInfo {
+                    controller_device_id,
+                    controller_spki_sha256,
+                    cached_bus_session_id,
+                    media_allowed,
+                    is_hosted_session,
+                },
+                displaced,
+            )
+        };
+        drop(displaced_handles);
+        info
+    }
+
+    /// Revokes all active assist tickets & hosted sessions (e.g., when user disables `allow_assist`),
+    /// returning targeted per-session records so callers NEVER wipe persistent controller trust (I16).
+    pub(crate) fn revoke_all(&self) -> Vec<RevokedAssistTicketInfo> {
+        let (out, displaced) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut displaced = Vec::new();
+            let drained_hosted: Vec<ActiveHostedAssistSession> =
+                guard.live_hosted_sessions.drain().map(|(_, s)| s).collect();
+            let drained_tickets: Vec<LocalAssistTicketEntry> =
+                guard.tickets.drain().map(|(_, entry)| entry).collect();
+            let mut out = Vec::with_capacity(drained_tickets.len() + drained_hosted.len());
+            let mut seen_assist_ids = HashSet::new();
+
+            for hosted in drained_hosted {
+                seen_assist_ids.insert(hosted.assist_id);
+                let removed_bus = guard.assist_bus_handles.remove(&hosted.session_id);
+                let cached_bus_session_id = removed_bus
+                    .as_ref()
+                    .map(|h| h.bus_session_id)
+                    .filter(|bsid| *bsid != hosted.session_id);
+                if let Some(h) = removed_bus {
+                    displaced.push(h);
+                }
+                let issued_remotely = drained_tickets
+                    .iter()
+                    .find(|t| t.ticket.assist_id == hosted.assist_id)
+                    .map(|t| t.issued_remotely)
+                    .unwrap_or(true);
+                out.push(RevokedAssistTicketInfo {
+                    assist_id: hosted.assist_id,
+                    issued_remotely,
+                    session_id: Some(hosted.session_id),
+                    cached_bus_session_id,
+                    target_device_id: Some(hosted.target_device_id),
+                    controller_device_id: Some(hosted.controller_device_id),
+                    controller_spki_sha256: Some(hosted.controller_spki_sha256),
+                    expires_at: Some(hosted.expires_at),
+                    media_allowed: hosted.allowed_permissions.view,
+                    is_hosted_session: true,
+                });
+            }
+
+            for entry in drained_tickets {
+                if !seen_assist_ids.insert(entry.ticket.assist_id) {
+                    continue;
+                }
+                let removed_bus = entry
+                    .redeemed_session_id
+                    .and_then(|sid| guard.assist_bus_handles.remove(&sid));
+                let cached_bus_session_id = removed_bus
+                    .as_ref()
+                    .map(|h| h.bus_session_id)
+                    .filter(|bsid| Some(*bsid) != entry.redeemed_session_id);
+                if let Some(h) = removed_bus {
+                    displaced.push(h);
+                }
+                out.push(RevokedAssistTicketInfo {
+                    assist_id: entry.ticket.assist_id,
+                    issued_remotely: entry.issued_remotely,
+                    session_id: entry.redeemed_session_id,
+                    cached_bus_session_id,
+                    target_device_id: Some(entry.ticket.device_id),
+                    controller_device_id: entry.redeemed_by_device_id,
+                    controller_spki_sha256: entry.redeemed_by_spki,
+                    expires_at: Some(entry.ticket.expires_at),
+                    media_allowed: entry.redeemed && entry.ticket.allowed_permissions.view,
+                    is_hosted_session: entry.redeemed,
+                });
+            }
+            (out, displaced)
+        };
+        drop(displaced);
         out
     }
 }
@@ -4558,6 +5482,8 @@ impl DesktopPartnerStore {
 struct AssistReaperBindings {
     authority: Arc<dyn SessionAuthority>,
     engine: Option<Weak<LinkPulseEngine>>,
+    host_control: Option<Arc<dyn HostControlContract>>,
+    trust_store: Option<Arc<TrustStore>>,
     streaming: Weak<LiveStreamingController>,
     app_handle: Option<AppHandle>,
 }
@@ -4573,12 +5499,226 @@ struct AssistReaperShared {
     engine_event_subscribed: Mutex<bool>,
 }
 
-/// Applies targeted revocation for a single expired or revoked assist session (C13 + I16):
+/// Immediately clears account-bound cached assist bus handles & redeemed grants on BOTH
+/// `DesktopAssistManager` and `LiveStreamingController` whenever the active account changes or
+/// logs out, closing any open tool streams bound to evicted assist bus sessions (N06).
+async fn sync_account_identity_across_runtime(
+    shared: &AssistReaperShared,
+    current_account_id: Option<&str>,
+) -> usize {
+    let streaming_opt = shared
+        .bindings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|b| b.streaming.upgrade());
+    if let Some(streaming) = streaming_opt {
+        streaming.sync_account_identity(current_account_id);
+    }
+    let evicted_sids = shared.assist.sync_account_identity(current_account_id);
+    let mut seen = HashSet::new();
+    for sid in &evicted_sids {
+        if !sid.is_nil() && seen.insert(*sid) {
+            shared.terminals.close_sessions_for_bus_session(*sid).await;
+            shared.port_forwards.shutdown_for_bus_session(*sid).await;
+            shared.clipboard.close_for_bus_session(*sid);
+            shared
+                .transfers
+                .clear_active_window_drop_context_if_session(*sid);
+            shared
+                .transfers
+                .cancel_for_session(*sid, "账号已退出或切换，已切断原账号远程协助会话");
+        }
+    }
+    seen.len()
+}
+
+async fn resolve_hosted_disconnect_peer_uuid(
+    controller_spki: Option<&str>,
+    controller_device_id: Option<&str>,
+    trust_store: Option<&TrustStore>,
+    host_control: &dyn HostControlContract,
+) -> Option<String> {
+    if let Some(spki) = controller_spki
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ts) = trust_store {
+            if let Some(uuid) = ts
+                .get_controller_by_spki(spki)
+                .and_then(|rec| rec.engine_client_uuid)
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+            {
+                return Some(uuid);
+            }
+        }
+        if let Ok(clients) = host_control.list_clients().await {
+            if let Some(matched) = clients.iter().find(|c| {
+                c.spki_sha256
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
+            }) {
+                return Some(matched.uuid.clone());
+            }
+        }
+    }
+
+    if let Some(ctrl_dev) = controller_device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ts) = trust_store {
+            if let Some(uuid) = ts
+                .list_controllers()
+                .into_iter()
+                .find(|rec| rec.client_device_id == ctrl_dev)
+                .and_then(|rec| rec.engine_client_uuid)
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+            {
+                return Some(uuid);
+            }
+        }
+        if let Ok(clients) = host_control.list_clients().await {
+            if let Some(matched) = clients.iter().find(|c| c.uuid == ctrl_dev) {
+                return Some(matched.uuid.clone());
+            }
+        }
+        return Some(ctrl_dev.to_string());
+    }
+
+    None
+}
+
+/// Applies targeted revocation for a single expired or revoked assist session (C13 + I16 + N07):
 /// - Calls `SessionAuthority::revoke_session(session_id, spki, reason)` (NEVER broad `authority.revoke`
 ///   which would wipe persistent paired trust!).
-/// - Calls targeted `streaming.disconnect_if_session_or_peer(...)` (NEVER untargeted disconnect!).
-/// - Tears down only bus tool sessions associated with `session_id`.
-/// - Updates `send_float` only if the expired session matched the active hosted peer.
+/// - For hosted media sessions (`is_hosted_session && media_allowed`, per N07), issues targeted
+///   `host_control.disconnect_session(Some(peer_uuid))` (NEVER untargeted `None`, and NEVER for
+///   tool-only sessions with `view == false`!).
+/// - Calls `send_float.on_session_grant_revoked(...)` for exact session-bound overlay teardown.
+/// - Calls targeted `streaming.disconnect_if_session_or_peer(...)` and tears down ONLY bus tool
+///   sessions & transfers bound to `session_id` (and any secondary cached `bus_session_id`).
+#[allow(clippy::too_many_arguments)]
+async fn apply_targeted_assist_session_teardown_full(
+    shared: &AssistReaperShared,
+    assist_id: Uuid,
+    session_id: Option<Uuid>,
+    extra_bus_session_id: Option<Uuid>,
+    target_device_id: Option<&str>,
+    controller_device_id: Option<&str>,
+    controller_spki: Option<&str>,
+    media_allowed: bool,
+    is_hosted_session: bool,
+    reason: &str,
+) {
+    let (authority_opt, engine_opt, host_control_opt, trust_store_opt, streaming_opt, app_opt) = {
+        let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(b) => (
+                Some(Arc::clone(&b.authority)),
+                b.engine.as_ref().and_then(Weak::upgrade),
+                b.host_control.clone(),
+                b.trust_store.clone(),
+                b.streaming.upgrade(),
+                b.app_handle.clone(),
+            ),
+            None => (None, None, None, None, None, None),
+        }
+    };
+
+    let local_device_id = engine_opt
+        .as_ref()
+        .map(|e| e.local_host_state().device_id)
+        .filter(|s| !s.trim().is_empty());
+
+    // 1. Targeted SessionAuthority revocation (never broad persistent trust wipe).
+    if let (Some(authority), Some(sid)) = (authority_opt, session_id) {
+        if !sid.is_nil() {
+            let spki = controller_spki.unwrap_or("");
+            let _ = authority.revoke_session(sid, spki, reason).await;
+        }
+    }
+
+    // 2. C13 + N07: Hosted media session disconnect ONLY when `allowed_permissions.view == true`!
+    //    Tool-only sessions (`view == false`) MUST NOT disconnect an independent media stream!
+    if is_hosted_session && media_allowed {
+        if let Some(host_control) = host_control_opt {
+            if let Some(peer_uuid) = resolve_hosted_disconnect_peer_uuid(
+                controller_spki,
+                controller_device_id,
+                trust_store_opt.as_deref(),
+                host_control.as_ref(),
+            )
+            .await
+            {
+                let _ = host_control.disconnect_session(Some(&peer_uuid)).await;
+            }
+        }
+    }
+
+    // 3. Targeted outbound controller streaming teardown.
+    if let Some(streaming) = streaming_opt {
+        streaming.remove_redeemed_assist_grant(assist_id, session_id);
+        let _ = streaming
+            .disconnect_if_session_or_peer(session_id, target_device_id, controller_spki, reason)
+            .await;
+    }
+
+    // 4. Targeted bus tool & transfer teardown for `session_id` AND any secondary `bus_session_id`.
+    let mut bus_sids_to_close = Vec::new();
+    if let Some(sid) = session_id {
+        if let Some(secondary) = shared
+            .assist
+            .remove_cached_assist_bus_handle_with_secondary(sid)
+        {
+            bus_sids_to_close.push(secondary);
+        }
+        bus_sids_to_close.push(sid);
+    }
+    if let Some(extra) = extra_bus_session_id {
+        if !bus_sids_to_close.contains(&extra) {
+            bus_sids_to_close.push(extra);
+        }
+    }
+    for sid in bus_sids_to_close {
+        if sid.is_nil() {
+            continue;
+        }
+        shared.terminals.close_sessions_for_bus_session(sid).await;
+        shared.port_forwards.shutdown_for_bus_session(sid).await;
+        shared.clipboard.close_for_bus_session(sid);
+        shared
+            .transfers
+            .clear_active_window_drop_context_if_session(sid);
+        // I16: Cancel ONLY transfers bound to the revoked `sid` via originating OR transport session!
+        shared.transfers.cancel_for_session(sid, reason);
+    }
+
+    // 5. Targeted send-float teardown via `send_float.on_session_grant_revoked(...)` (C13 + I18).
+    if let Some(sid) = session_id.filter(|s| !s.is_nil()) {
+        let _ = shared.send_float.on_session_grant_revoked(
+            sid,
+            target_device_id,
+            local_device_id.as_deref(),
+            app_opt.as_ref(),
+        );
+    } else {
+        let gate = shared.send_float.gate_state();
+        let float_matches = gate.active_peer_id.as_deref().is_some_and(|peer| {
+            controller_spki.is_some_and(|s| peer.eq_ignore_ascii_case(s))
+                || controller_device_id.is_some_and(|c| peer == c)
+                || target_device_id.is_some_and(|t| peer == t)
+        });
+        if float_matches {
+            shared
+                .send_float
+                .on_session_ended_or_revoked(true, app_opt.as_ref());
+        }
+    }
+}
+
 async fn apply_targeted_assist_session_teardown(
     shared: &AssistReaperShared,
     assist_id: Uuid,
@@ -4587,60 +5727,19 @@ async fn apply_targeted_assist_session_teardown(
     controller_spki: Option<&str>,
     reason: &str,
 ) {
-    let (authority_opt, streaming_opt, app_opt) = {
-        let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(b) => (
-                Some(Arc::clone(&b.authority)),
-                b.streaming.upgrade(),
-                b.app_handle.clone(),
-            ),
-            None => (None, None, None),
-        }
-    };
-
-    if let (Some(authority), Some(sid)) = (authority_opt, session_id) {
-        let spki = controller_spki.unwrap_or("");
-        if !spki.is_empty() {
-            let _ = authority.revoke_session(sid, spki, reason).await;
-        }
-    }
-
-    if let Some(streaming) = streaming_opt {
-        streaming.remove_redeemed_assist_grant(assist_id, session_id);
-        let _ = streaming
-            .disconnect_if_session_or_peer(session_id, target_device_id, controller_spki, reason)
-            .await;
-    }
-
-    if let Some(sid) = session_id {
-        shared.assist.remove_cached_assist_bus_handle(sid);
-        shared.terminals.close_sessions_for_bus_session(sid).await;
-        shared.port_forwards.shutdown_for_bus_session(sid).await;
-        shared.clipboard.close_for_bus_session(sid);
-        shared
-            .transfers
-            .clear_active_window_drop_context_if_session(sid);
-        // I16: Cancel ONLY transfers bound to the revoked `session_id`!
-        // NEVER cancel independent transfers belonging to other persistent sessions to the same peer!
-        shared.transfers.cancel_for_session(sid, reason);
-    }
-
-    // Tear down send-float ONLY if it belonged to this expired/revoked assist session.
-    let gate = shared.send_float.gate_state();
-    let float_matches = match (gate.session_id, session_id) {
-        (Some(active_sid), Some(revoked_sid)) => active_sid == revoked_sid,
-        _ => gate.active_peer_id.as_deref().is_some_and(|peer| {
-            controller_spki.is_some_and(|s| peer.eq_ignore_ascii_case(s))
-                || target_device_id.is_some_and(|t| peer == t)
-                || session_id.is_some_and(|sid| peer == sid.to_string())
-        }),
-    };
-    if float_matches {
-        shared
-            .send_float
-            .on_session_ended_or_revoked(true, app_opt.as_ref());
-    }
+    apply_targeted_assist_session_teardown_full(
+        shared,
+        assist_id,
+        session_id,
+        None,
+        target_device_id,
+        None,
+        controller_spki,
+        false,
+        false,
+        reason,
+    )
+    .await;
 }
 
 /// Revokes a single assist ticket with fail-honest remote synchronization (N02 + C13 + I16):
@@ -4662,12 +5761,16 @@ where
     let info = shared.assist.revoke_ticket(assist_id)?;
 
     // Always cut local bus/media/session immediately regardless of remote network reachability!
-    apply_targeted_assist_session_teardown(
+    apply_targeted_assist_session_teardown_full(
         shared,
         assist_id,
         info.session_id,
+        info.cached_bus_session_id,
         info.target_device_id.as_deref(),
+        info.controller_device_id.as_deref(),
         info.controller_spki_sha256.as_deref(),
+        info.media_allowed,
+        info.is_hosted_session,
         reason,
     )
     .await;
@@ -4742,7 +5845,23 @@ async fn retry_pending_remote_revocations_once(shared: &AssistReaperShared, now:
     }
 }
 
-async fn run_assist_reaper_sweep_once(shared: &AssistReaperShared, now: DateTime<Utc>) -> usize {
+/// Expiry reaper sweep routing expired hosted assist sessions directly through
+/// `host_control.disconnect_session(...)` (only when `allowed_permissions.view == true`, per N07),
+/// `authority.revoke_session(...)`, and `send_float.on_session_grant_revoked(...)`, while also
+/// detecting account transitions (N06) and retrying pending remote revocations (N02).
+async fn reap_expired_assist_sessions(shared: &AssistReaperShared, now: DateTime<Utc>) -> usize {
+    // N06: Detect logout/account transitions on every reaper tick!
+    let engine_opt = shared
+        .bindings
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|b| b.engine.as_ref().and_then(Weak::upgrade));
+    if let Some(ref engine) = engine_opt {
+        let acct = current_authenticated_account_id(engine);
+        let _ = sync_account_identity_across_runtime(shared, acct.as_deref()).await;
+    }
+
     let mut expired = shared.assist.reap_expired(now);
 
     let streaming_opt = shared
@@ -4758,7 +5877,10 @@ async fn run_assist_reaper_sweep_once(shared: &AssistReaperShared, now: DateTime
                     assist_id: resp.assist_id,
                     session_id: Some(resp.grant.session_id),
                     target_device_id: Some(resp.target_device_id),
+                    controller_device_id: None,
                     controller_spki_sha256: resp.grant.controller_spki_sha256,
+                    media_allowed: resp.grant.allowed_permissions.view,
+                    is_hosted_session: false,
                 });
             }
         }
@@ -4766,12 +5888,16 @@ async fn run_assist_reaper_sweep_once(shared: &AssistReaperShared, now: DateTime
 
     let count = expired.len();
     for exp in expired {
-        apply_targeted_assist_session_teardown(
+        apply_targeted_assist_session_teardown_full(
             shared,
             exp.assist_id,
             exp.session_id,
+            None,
             exp.target_device_id.as_deref(),
+            exp.controller_device_id.as_deref(),
             exp.controller_spki_sha256.as_deref(),
+            exp.media_allowed,
+            exp.is_hosted_session,
             "远程协助会话已自动过期",
         )
         .await;
@@ -4781,6 +5907,10 @@ async fn run_assist_reaper_sweep_once(shared: &AssistReaperShared, now: DateTime
     retry_pending_remote_revocations_once(shared, now).await;
 
     count
+}
+
+async fn run_assist_reaper_sweep_once(shared: &AssistReaperShared, now: DateTime<Utc>) -> usize {
+    reap_expired_assist_sessions(shared, now).await
 }
 
 async fn run_assist_reaper_loop(
@@ -4912,8 +6042,123 @@ impl BusinessRuntime {
         (Arc::clone(&self.transfer_sink), active_drop)
     }
 
-    /// Binds live desktop engine/streaming/authority handles to the background reaper & transfer worker
-    /// and subscribes once to `EngineEvent::SessionGrantRevoked` for immediate server-push teardown (C13).
+    /// Exposes the ONE shared core [`TransferManager`] backing desktop transfers (C11).
+    #[allow(dead_code)]
+    pub(crate) fn shared_transfer_manager(&self) -> Arc<TransferManager> {
+        self.transfers.current_core_manager()
+    }
+
+    /// Exposes a host-side inbound [`TransferSink`] delegating directly to the ONE shared
+    /// [`TransferManager`] without requiring an outbound active GPU window context (C11).
+    #[allow(dead_code)]
+    pub(crate) fn host_inbound_transfer_sink(&self) -> Arc<dyn TransferSink> {
+        self.transfers.host_inbound_transfer_sink()
+    }
+
+    /// Handles a single [`EngineEvent`] for the business runtime background listener:
+    /// - `AssistSessionActivated`: immediately populates live hosted session records & send-float gate (C13 + I18).
+    /// - `SessionGrantRevoked`: immediately severs targeted bus/media/host/send-float sessions (C13 + N07).
+    /// - Account transitions on any event: immediately evicts prior account assist caches & handles (N06).
+    async fn handle_engine_event_for_runtime(
+        shared: &AssistReaperShared,
+        engine: &LinkPulseEngine,
+        event: EngineEvent,
+    ) {
+        let current_acct = current_authenticated_account_id(engine);
+        let _ = sync_account_identity_across_runtime(shared, current_acct.as_deref()).await;
+
+        match event {
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id,
+                target_device_id,
+                controller_device_id,
+                controller_spki_sha256,
+                allowed_permissions,
+                expires_at,
+            } => {
+                let local_state = engine.local_host_state();
+                if !local_state.device_id.trim().is_empty()
+                    && !target_device_id.trim().is_empty()
+                    && local_state.device_id.trim() != target_device_id.trim()
+                {
+                    return;
+                }
+                if let Some(activated) = shared.assist.record_activated_hosted_session(
+                    assist_id,
+                    session_id,
+                    target_device_id,
+                    controller_device_id,
+                    controller_spki_sha256,
+                    allowed_permissions,
+                    expires_at,
+                    Utc::now(),
+                ) {
+                    if local_state.allow_remote && activated.allowed_permissions.tools.file_upload {
+                        let (trust_store_opt, app_opt) = {
+                            let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
+                            match guard.as_ref() {
+                                Some(b) => (b.trust_store.clone(), b.app_handle.clone()),
+                                None => (None, None),
+                            }
+                        };
+                        let trust_cap_allows = trust_store_opt
+                            .as_deref()
+                            .and_then(|ts| {
+                                ts.controller_session_permission_cap(
+                                    &activated.controller_spki_sha256,
+                                )
+                            })
+                            .map(|cap| cap.tools.file_upload)
+                            .unwrap_or(true);
+                        if trust_cap_allows {
+                            shared.send_float.sync_hosted_session(
+                                true,
+                                Some(activated.session_id),
+                                Some(activated.controller_device_id),
+                                true,
+                                false,
+                                app_opt.as_ref(),
+                            );
+                        }
+                    }
+                }
+            }
+            EngineEvent::SessionGrantRevoked {
+                session_id,
+                target_device_id,
+                assist_id,
+                reason,
+            } => {
+                let removed = shared
+                    .assist
+                    .remove_by_session_or_assist_detailed(session_id, assist_id);
+                let msg = reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("会话授权已被服务端撤销");
+                apply_targeted_assist_session_teardown_full(
+                    shared,
+                    assist_id.unwrap_or_else(Uuid::nil),
+                    Some(session_id),
+                    removed.cached_bus_session_id,
+                    Some(target_device_id.as_str()),
+                    removed.controller_device_id.as_deref(),
+                    removed.controller_spki_sha256.as_deref(),
+                    removed.media_allowed,
+                    removed.is_hosted_session,
+                    msg,
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Binds live desktop engine/streaming/authority/host_control handles to the background reaper
+    /// & transfer worker and subscribes once to `EngineEvent`s (`AssistSessionActivated`,
+    /// `SessionGrantRevoked`, and account identity transitions) (C13 + I18 + N06).
     pub(crate) fn bind_runtime_handles(&self, state: &DesktopState, app_handle: Option<AppHandle>) {
         self.transfers.bind_runtime(state, app_handle.clone());
         let authority: Arc<dyn SessionAuthority> = state.engine.session_authority();
@@ -4927,6 +6172,8 @@ impl BusinessRuntime {
             *guard = Some(AssistReaperBindings {
                 authority,
                 engine: Some(Arc::downgrade(&state.engine)),
+                host_control: Some(Arc::clone(&state.host_control)),
+                trust_store: Some(Arc::clone(&state.trust_store)),
                 streaming: Arc::downgrade(&state.streaming),
                 app_handle: app_handle.or(prev_app),
             });
@@ -4947,6 +6194,7 @@ impl BusinessRuntime {
         };
         if should_subscribe {
             let mut events_rx = state.engine.subscribe();
+            let engine_weak = Arc::downgrade(&state.engine);
             let shared = Arc::clone(&self.reaper_shared);
             let mut shutdown_rx = self.reaper_shutdown_tx.subscribe();
             let handle = BackgroundTaskHandle::spawn(async move {
@@ -4956,32 +6204,25 @@ impl BusinessRuntime {
                         _ = wait_watch_true(&mut shutdown_rx) => break,
                         ev = events_rx.recv() => {
                             match ev {
-                                Ok(EngineEvent::SessionGrantRevoked {
-                                    session_id,
-                                    target_device_id,
-                                    assist_id,
-                                    reason,
-                                }) => {
-                                    let spki = shared
-                                        .assist
-                                        .remove_by_session_or_assist(session_id, assist_id);
-                                    let msg = reason
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or("会话授权已被服务端撤销");
-                                    apply_targeted_assist_session_teardown(
-                                        &shared,
-                                        assist_id.unwrap_or_else(Uuid::nil),
-                                        Some(session_id),
-                                        Some(target_device_id.as_str()),
-                                        spki.as_deref(),
-                                        msg,
-                                    )
-                                    .await;
+                                Ok(event) => {
+                                    if let Some(engine) = engine_weak.upgrade() {
+                                        Self::handle_engine_event_for_runtime(&shared, &engine, event)
+                                            .await;
+                                    } else {
+                                        break;
+                                    }
                                 }
-                                Ok(_) => {}
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    if let Some(engine) = engine_weak.upgrade() {
+                                        let acct = current_authenticated_account_id(&engine);
+                                        let _ = sync_account_identity_across_runtime(
+                                            &shared,
+                                            acct.as_deref(),
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
                         }
@@ -5009,6 +6250,8 @@ impl BusinessRuntime {
         *guard = Some(AssistReaperBindings {
             authority,
             engine: None,
+            host_control: None,
+            trust_store: None,
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
@@ -5029,6 +6272,31 @@ impl BusinessRuntime {
         *guard = Some(AssistReaperBindings {
             authority,
             engine: Some(Arc::downgrade(engine)),
+            host_control: Some(engine.host_control()),
+            trust_store: Some(engine.trust_store()),
+            streaming: Arc::downgrade(streaming),
+            app_handle: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_test_reaper_with_host_control(
+        &self,
+        authority: Arc<dyn SessionAuthority>,
+        host_control: Arc<dyn HostControlContract>,
+        trust_store: Option<Arc<TrustStore>>,
+        streaming: &Arc<LiveStreamingController>,
+    ) {
+        let mut guard = self
+            .reaper_shared
+            .bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(AssistReaperBindings {
+            authority,
+            engine: None,
+            host_control: Some(host_control),
+            trust_store,
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
@@ -5148,9 +6416,16 @@ pub(crate) fn resolve_verified_target_spki(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BusAuthorizationPlan {
     pub(crate) session_id: Uuid,
+    /// Originating assist session ID when this plan was derived from a redeemed assist grant (C12).
+    pub(crate) assist_session_id: Option<Uuid>,
     pub(crate) grant_token: Option<String>,
     pub(crate) effective_requested_permissions: SessionPermission,
     pub(crate) used_assist_grant: bool,
+    /// True when the single-use assist token had ALREADY been consumed by media-first (`streaming.rs`)
+    /// so `:48191` authorization requested a fresh scoped tool-only `SessionGrant` bounded by the
+    /// assist grant's tools and expiry (ZERO double-consume!) (C12).
+    pub(crate) consumed_fresh_tool_grant: bool,
+    pub(crate) effective_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Host-side explicit tool consent provisioning helper (C03).
@@ -5255,12 +6530,19 @@ fn is_network_unreachable_core_error(err: &CoreError) -> bool {
 }
 
 /// Resolves the `:48191` bus authorization credentials (`session_id`, `grant_token`, scoped
-/// `requested_permissions`) strictly closing C03:
-/// 1. Active redeemed assist grant -> forward real `grant.session_id` & `Some(grant.token)` + intersect permissions.
+/// `requested_permissions`) strictly closing C03 and C12:
+/// 1. Active redeemed assist grant:
+///    - If `consumed_assist` indicates media-first ALREADY consumed the single-use assist token
+///      (`consumed_by_media == true`), NEVER resend the spent single-use token to `:48191`!
+///      Request a fresh scoped tool-only `SessionGrant` intersected with the assist grant's tools
+///      and bounded by `assist_grant.expires_at`!
+///    - Otherwise (bus-first), forward real `grant.session_id` & `Some(grant.token)` + intersect permissions.
 /// 2. Authenticated Control Server without cached grant -> request real scoped `SessionGrant` with
 ///    `requested_permissions`, validate & intersect, forward `grant.session_id` & `Some(grant.token)`.
 /// 3. Pure offline LAN-paired trust -> require `policy != SameAccountRequired` AND persisted
 ///    `TrustStore` host trust AND intersect with local policy!
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_bus_authorization_plan<F, Fut>(
     target_device_id: &str,
     stream_kind: BusStreamKind,
@@ -5270,6 +6552,42 @@ pub(crate) async fn resolve_bus_authorization_plan<F, Fut>(
     authenticated: bool,
     trust_store: &TrustStore,
     active_assist_grant: Option<&AssistRedeemResponse>,
+    prefs: &DesktopPrefs,
+    now: DateTime<Utc>,
+    request_scoped_grant: F,
+) -> Result<BusAuthorizationPlan, String>
+where
+    F: FnOnce(SessionPermission) -> Fut,
+    Fut: Future<Output = Result<SessionGrant, CoreError>>,
+{
+    resolve_bus_authorization_plan_with_consumed(
+        target_device_id,
+        stream_kind,
+        requested_permissions,
+        local_spki,
+        auth_policy,
+        authenticated,
+        trust_store,
+        active_assist_grant,
+        None,
+        prefs,
+        now,
+        request_scoped_grant,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_bus_authorization_plan_with_consumed<F, Fut>(
+    target_device_id: &str,
+    stream_kind: BusStreamKind,
+    requested_permissions: SessionPermission,
+    local_spki: &str,
+    auth_policy: RemoteAuthPolicy,
+    authenticated: bool,
+    trust_store: &TrustStore,
+    active_assist_grant: Option<&AssistRedeemResponse>,
+    consumed_assist: Option<&VerifiedConsumedGrant>,
     prefs: &DesktopPrefs,
     now: DateTime<Utc>,
     request_scoped_grant: F,
@@ -5294,21 +6612,93 @@ where
                 return Err("远程协助授权绑定的主控 SPKI 与本机证书不一致".to_string());
             }
         }
-        if grant.token.trim().is_empty() {
-            return Err("远程协助授权令牌为空，拒绝打开工具流".to_string());
+
+        let matching_consumed = consumed_assist.filter(|c| {
+            c.session_id == grant.session_id
+                && c.target_device_id == target
+                && verify_spki_sha256_constant_time(&c.controller_spki_sha256, local_spki)
+        });
+
+        let assist_effective_perms = match matching_consumed {
+            Some(c) => grant.allowed_permissions.intersect(&c.allowed_permissions),
+            None => grant.allowed_permissions,
+        };
+        let assist_expires_at = match matching_consumed {
+            Some(c) => grant.expires_at.min(c.expires_at),
+            None => grant.expires_at,
+        };
+        if now >= assist_expires_at {
+            return Err("远程协助授权已过期，请重新获取协助码".to_string());
         }
-        let scoped = requested_permissions.intersect(&grant.allowed_permissions);
+
+        let scoped = requested_permissions.intersect(&assist_effective_perms);
         if !scoped.tools.allows_stream(stream_kind) {
             return Err(format!(
                 "当前远程协助授权未授予 {:?} 工具权限，已按最小权限原则拒绝",
                 stream_kind
             ));
         }
+
+        // C12 media-first -> tool-open: if the single-use assist `grant.token` was ALREADY
+        // consumed by `streaming.rs` (`consumed_by_media == true`), DO NOT resend that spent token
+        // to `:48191` `AuthorizeSession` (which would fail on second `/consume`)! Request a fresh
+        // scoped tool-only `SessionGrant` intersected with the assist grant's tools and bounded by
+        // `assist_expires_at`!
+        let already_consumed_by_media = matching_consumed.is_some_and(|c| c.consumed_by_media);
+        if already_consumed_by_media && authenticated {
+            let scoped_tool_only = SessionPermission::tools_only(scoped.tools);
+            let fresh_grant = request_scoped_grant(scoped_tool_only).await.map_err(|err| {
+                format!(
+                    "媒体会话已核销一次性协助令牌，申请新的受限工具会话授权失败（禁止重复核销已消耗令牌）: {err}"
+                )
+            })?;
+            if fresh_grant.revoked || now >= fresh_grant.expires_at {
+                return Err("控制服务器签发的工具会话授权已过期或已撤销".to_string());
+            }
+            if fresh_grant.target_device_id != target {
+                return Err("控制服务器签发的工具授权目标设备不匹配".to_string());
+            }
+            if fresh_grant.token.trim().is_empty() {
+                return Err("控制服务器返回空工具会话令牌，已按 Fail-Closed 拒绝".to_string());
+            }
+            if let Some(ref bound_spki) = fresh_grant.controller_spki_sha256 {
+                if !verify_spki_sha256_constant_time(bound_spki, local_spki) {
+                    return Err("工具会话授权绑定的主控 SPKI 与本机证书不匹配".to_string());
+                }
+            }
+            let bounded_expires_at = fresh_grant.expires_at.min(assist_expires_at);
+            if now >= bounded_expires_at {
+                return Err("受协助有效期约束的工具会话授权已过期".to_string());
+            }
+            let fresh_scoped = scoped_tool_only.intersect(&fresh_grant.allowed_permissions);
+            if !fresh_scoped.tools.allows_stream(stream_kind) {
+                return Err(format!(
+                    "控制服务器签发的工具会话授权未授予 {:?} 工具权限，已按最小权限原则拒绝",
+                    stream_kind
+                ));
+            }
+            return Ok(BusAuthorizationPlan {
+                session_id: fresh_grant.session_id,
+                assist_session_id: Some(grant.session_id),
+                grant_token: Some(fresh_grant.token),
+                effective_requested_permissions: fresh_scoped,
+                used_assist_grant: true,
+                consumed_fresh_tool_grant: true,
+                effective_expires_at: Some(bounded_expires_at),
+            });
+        }
+
+        if grant.token.trim().is_empty() {
+            return Err("远程协助授权令牌为空，拒绝打开工具流".to_string());
+        }
         return Ok(BusAuthorizationPlan {
             session_id: grant.session_id,
+            assist_session_id: Some(grant.session_id),
             grant_token: Some(grant.token.clone()),
             effective_requested_permissions: scoped,
             used_assist_grant: true,
+            consumed_fresh_tool_grant: false,
+            effective_expires_at: Some(assist_expires_at),
         });
     }
 
@@ -5339,9 +6729,12 @@ where
                 }
                 return Ok(BusAuthorizationPlan {
                     session_id: grant.session_id,
+                    assist_session_id: None,
                     grant_token: Some(grant.token),
                     effective_requested_permissions: scoped,
                     used_assist_grant: false,
+                    consumed_fresh_tool_grant: false,
+                    effective_expires_at: Some(grant.expires_at),
                 });
             }
             Err(err) => {
@@ -5388,9 +6781,12 @@ where
 
     Ok(BusAuthorizationPlan {
         session_id: Uuid::new_v4(),
+        assist_session_id: None,
         grant_token: None,
         effective_requested_permissions: scoped,
         used_assist_grant: false,
+        consumed_fresh_tool_grant: false,
+        effective_expires_at: None,
     })
 }
 
@@ -5411,8 +6807,14 @@ async fn connect_authorized_remote_bus_with_handles(
     }
 
     let now = Utc::now();
-    let active_assist = assist.active_redeemed_grant(target, now);
     let auth_state = engine.auth_state();
+    let current_account_id = current_authenticated_account_id(engine);
+    // N06: Detect logout / account transitions synchronously before any cache lookup!
+    let _ = assist.sync_account_identity(current_account_id.as_deref());
+    streaming.sync_account_identity(current_account_id.as_deref());
+
+    let active_assist =
+        assist.active_redeemed_grant_for_account(current_account_id.as_deref(), target, now);
     let device_views = engine.device_views();
 
     // C02: Strictly verified SPKI anchor only (NO unverified LAN discovery fallback!).
@@ -5440,7 +6842,47 @@ async fn connect_authorized_remote_bus_with_handles(
         key_pem: Some(client_id.key_pem().to_string()),
     };
 
-    // C03 + N01 + I14: Resolve/acquire the real scoped `SessionGrant` FIRST (with honest
+    // C12 + N06 fast path: FIRST check if an account-bound live cached `AuthorizedBusHandle`
+    // already exists for `(current_account_id, target, assist_session_id)` -> reuse directly
+    // (0 extra `/consume`, 0 extra Control Server grant requests)!
+    if let Some(ref assist_resp) = active_assist {
+        let assist_sid = assist_resp.grant.session_id;
+        if let Some((cached_bus, cached_bus_sid, cached_perms)) = assist
+            .get_cached_assist_bus_handle(
+                current_account_id.as_deref(),
+                assist_sid,
+                target,
+                now,
+            )
+        {
+            let requested_allowed = requested_permissions.intersect(&cached_perms);
+            if requested_allowed.tools.allows_stream(stream_kind) {
+                if let Ok(logical_stream) = cached_bus.client.open_stream(stream_kind).await {
+                    return Ok((
+                        cached_bus,
+                        logical_stream,
+                        cached_bus_sid,
+                        cached_perms,
+                    ));
+                }
+                assist.remove_cached_assist_bus_handle(assist_sid);
+            }
+        }
+    }
+
+    // Check if the redeemed single-use assist token was ALREADY consumed by media-first (C12).
+    let consumed_assist = active_assist.as_ref().and_then(|assist_resp| {
+        let sid = assist_resp.grant.session_id;
+        streaming
+            .consumed_assist_grant_for_account(current_account_id.as_deref(), sid, now)
+            .or_else(|| {
+                streaming
+                    .consumed_assist_grant_for_target(current_account_id.as_deref(), target, now)
+                    .filter(|c| c.session_id == sid)
+            })
+    });
+
+    // C03 + C12 + N01 + I14: Resolve/acquire the real scoped `SessionGrant` FIRST (with honest
     // `view_only = requested.view && !requested.input`) BEFORE calling `engine.prepare_route`!
     let prefs_snapshot = prefs.get();
     let target_owned = target.to_string();
@@ -5448,7 +6890,7 @@ async fn connect_authorized_remote_bus_with_handles(
     let unique_id = client_id.unique_id().to_string();
     let local_name = local_host.device_name.clone();
     let local_spki_for_req = local_spki.clone();
-    let auth_plan = resolve_bus_authorization_plan(
+    let auth_plan = resolve_bus_authorization_plan_with_consumed(
         target,
         stream_kind,
         requested_permissions,
@@ -5457,6 +6899,7 @@ async fn connect_authorized_remote_bus_with_handles(
         auth_state.authenticated,
         trust_store,
         active_assist.as_ref(),
+        consumed_assist.as_ref(),
         &prefs_snapshot,
         now,
         move |req_perm| async move {
@@ -5473,27 +6916,6 @@ async fn connect_authorized_remote_bus_with_handles(
         },
     )
     .await?;
-
-    // C12 single-consume reuse: if this assist `session_id` already has a live authorized `:48191`
-    // HTTP/2 `AuthorizedBusHandle`, open a multiplexed stream on it without re-consuming the
-    // single-use `SessionGrant`!
-    if auth_plan.used_assist_grant {
-        if let Some((cached_bus, cached_perms)) =
-            assist.get_cached_assist_bus_handle(auth_plan.session_id, target, now)
-        {
-            if cached_perms.tools.allows_stream(stream_kind) {
-                if let Ok(logical_stream) = cached_bus.client.open_stream(stream_kind).await {
-                    return Ok((
-                        cached_bus,
-                        logical_stream,
-                        auth_plan.session_id,
-                        cached_perms,
-                    ));
-                }
-                assist.remove_cached_assist_bus_handle(auth_plan.session_id);
-            }
-        }
-    }
 
     // I14: Register `(session_id, controller_spki)` with the relay ticket provider BEFORE calling
     // `engine.prepare_route(target)` so relay ticket issuance binds to the exact authorized session!
@@ -5567,31 +6989,40 @@ async fn connect_authorized_remote_bus_with_handles(
         _prepared_route: prepared,
     });
 
-    // C12: Record single consumption of the redeemed assist grant on BOTH `assist` (reusable bus)
-    // and `streaming` (single-consume cache so `start_session` never double-consumes!).
+    // C12 + N06: Cache the account-bound live bus handle under `assist_session_id` (and in
+    // bus-first mode, record single consumption into `streaming` with `consumed_by_media: false`
+    // so subsequent media startup reuses it with ZERO second `/consume`!).
     if auth_plan.used_assist_grant {
         if let Some(ref assist_resp) = active_assist {
+            let assist_sid = auth_plan
+                .assist_session_id
+                .unwrap_or(assist_resp.grant.session_id);
+            let cache_expires_at = auth_plan
+                .effective_expires_at
+                .unwrap_or(assist_resp.grant.expires_at)
+                .min(assist_resp.grant.expires_at);
             assist.cache_assist_bus_handle(
+                current_account_id.as_deref(),
+                assist_sid,
                 auth_plan.session_id,
                 target.to_string(),
                 effective_permissions,
-                assist_resp.grant.expires_at,
+                cache_expires_at,
                 Arc::clone(&bus_handle),
             );
-            let account_id = auth_state
-                .user
-                .as_ref()
-                .map(|u| u.user_id.clone())
-                .unwrap_or_default();
-            streaming.record_consumed_assist_grant(VerifiedConsumedGrant {
-                session_id: auth_plan.session_id,
-                account_id,
-                target_device_id: target.to_string(),
-                controller_spki_sha256: local_spki.clone(),
-                expires_at: assist_resp.grant.expires_at,
-                proof_signature: format!("consumed:{}:{local_spki}", auth_plan.session_id),
-                allowed_permissions: assist_resp.grant.allowed_permissions,
-            });
+            if !auth_plan.consumed_fresh_tool_grant {
+                let account_id = current_account_id.clone().unwrap_or_default();
+                streaming.record_consumed_assist_grant(VerifiedConsumedGrant {
+                    session_id: assist_sid,
+                    account_id,
+                    target_device_id: target.to_string(),
+                    controller_spki_sha256: local_spki.clone(),
+                    expires_at: cache_expires_at,
+                    proof_signature: format!("consumed:{assist_sid}:{local_spki}"),
+                    allowed_permissions: assist_resp.grant.allowed_permissions,
+                    consumed_by_media: false,
+                });
+            }
         }
     }
 
@@ -5629,10 +7060,12 @@ pub(crate) struct HostedSendFloatSession {
     pub(crate) peer_device_id: String,
     pub(crate) peer_spki_sha256: String,
     pub(crate) effective_permissions: SessionPermission,
+    pub(crate) verified_source: HostedSendFloatSessionSource,
 }
 
 /// Evaluated host send-float gate result carrying an authoritative non-nil `session_id` and
-/// verified `peer_device_id` (NEVER an Apollo engine client UUID or trust-cap fallback) (I18).
+/// verified `peer_device_id` (NEVER an Apollo engine client UUID, local unredeemed assist ticket,
+/// or candidate-ID fallback) (I18).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostedSendFloatGateDecision {
     pub(crate) session_id: Option<Uuid>,
@@ -5640,14 +7073,16 @@ pub(crate) struct HostedSendFloatGateDecision {
     pub(crate) file_upload_granted: bool,
 }
 
-/// Strictly evaluates whether a live authorized hosted session holds directional `file_upload`
-/// permission for showing the host-side send-float overlay (I18).
+/// Strictly evaluates whether a VERIFIED live authorized hosted session holds directional
+/// `file_upload` permission for showing the host-side send-float overlay (I18).
 ///
 /// Security invariants:
-/// - ZERO trust-cap fallback: without an active live authorized session carrying a real non-nil
-///   `session_id`, ALWAYS returns `file_upload_granted: false`!
-/// - NEVER passes Apollo/Sunshine engine `client.uuid` as `peer_device_id`! Requires verified
-///   `peer_device_id` mapped from the live authorized session / `TrustStore::get_controller_by_spki`.
+/// - ZERO unredeemed local assist ticket fallback & ZERO trust-cap fallback!
+/// - ZERO candidate-ID fallback when `TrustStore` mapping is missing for `LiveAuthorizedBus`
+///   sessions! Only server-authenticated `AssistSessionActivated` sessions (which intentionally
+///   do NOT persist temporary peers into `TrustStore`) may supply their server-verified
+///   `controller_device_id` after verifying SPKI match against the live connected client.
+/// - NEVER passes Apollo/Sunshine engine `client.uuid` as `peer_device_id`!
 /// - NEVER grants visibility based on `file_download` alone or legacy `client.permission.file_transfer`.
 /// - Intersects live `effective_permissions.tools.file_upload` with any persisted `TrustStore` cap.
 pub(crate) fn evaluate_hosted_send_float_file_upload_grant(
@@ -5672,38 +7107,46 @@ pub(crate) fn evaluate_hosted_send_float_file_upload_grant(
         else {
             continue;
         };
+        let Ok(norm_client_spki) = normalize_spki_sha256(spki) else {
+            continue;
+        };
 
         let Some(live) = live_authorized_sessions.iter().find(|sess| {
             !sess.session_id.is_nil()
                 && !sess.peer_device_id.trim().is_empty()
-                && (verify_spki_sha256_constant_time(&sess.peer_spki_sha256, spki)
-                    || sess.peer_spki_sha256.eq_ignore_ascii_case(spki))
+                && normalize_spki_sha256(&sess.peer_spki_sha256)
+                    .is_ok_and(|s| verify_spki_sha256_constant_time(&s, &norm_client_spki))
         }) else {
             continue;
         };
 
-        // Resolve verified peer_device_id (NEVER returning Apollo engine `client.uuid`!).
-        let verified_peer_id = match trust_store.get_controller_by_spki(spki) {
+        // I18: Resolve verified peer_device_id strictly without candidate-ID fallback on missing
+        // trust mappings (and NEVER returning Apollo engine `client.uuid`!).
+        let verified_peer_id = match trust_store.get_controller_by_spki(&norm_client_spki) {
             Some(ctrl) if !ctrl.client_device_id.trim().is_empty() => {
-                if !live.peer_device_id.trim().is_empty()
-                    && live.peer_device_id.trim() != ctrl.client_device_id.trim()
-                {
+                if live.peer_device_id.trim() != ctrl.client_device_id.trim() {
                     continue;
                 }
                 ctrl.client_device_id
             }
-            _ => {
-                let candidate = live.peer_device_id.trim();
-                if candidate.is_empty() || candidate == client.uuid.trim() {
+            _ => match live.verified_source {
+                HostedSendFloatSessionSource::AssistSessionActivated => {
+                    let verified_ctrl_id = live.peer_device_id.trim();
+                    if verified_ctrl_id.is_empty() || verified_ctrl_id == client.uuid.trim() {
+                        continue;
+                    }
+                    verified_ctrl_id.to_string()
+                }
+                HostedSendFloatSessionSource::LiveAuthorizedBus => {
+                    // Missing trust mapping MUST fail closed (ZERO candidate-ID fallback!).
                     continue;
                 }
-                candidate.to_string()
-            }
+            },
         };
 
         // Intersect live session's directional `file_upload` with persisted TrustStore cap if present.
         let trust_cap_allows = trust_store
-            .controller_session_permission_cap(spki)
+            .controller_session_permission_cap(&norm_client_spki)
             .map(|cap| cap.tools.file_upload)
             .unwrap_or(true);
         let directional_file_upload =
@@ -5737,7 +7180,7 @@ async fn refresh_live_send_float_gate(state: &DesktopState, app_handle: &AppHand
         .sync_drag_drop_enabled(prefs.drag_drop_float_enabled, Some(app_handle));
 
     // Opportunistic sweep alongside the always-on periodic reaper.
-    let _ = run_assist_reaper_sweep_once(&state.business.reaper_shared, Utc::now()).await;
+    let _ = reap_expired_assist_sessions(&state.business.reaper_shared, Utc::now()).await;
 
     let allow_remote = state.engine.local_host_state().allow_remote;
     if !allow_remote {
@@ -5765,6 +7208,8 @@ async fn refresh_live_send_float_gate(state: &DesktopState, app_handle: &AppHand
     }
 
     let clients = state.host_control.list_clients().await.unwrap_or_default();
+    // I18: Read strictly from verified live hosted sessions (populated by Control-Server-pushed
+    // `EngineEvent::AssistSessionActivated` or confirmed redemption), NEVER unredeemed local tickets!
     let live_sessions: Vec<HostedSendFloatSession> = state
         .business
         .assist
@@ -5775,6 +7220,7 @@ async fn refresh_live_send_float_gate(state: &DesktopState, app_handle: &AppHand
             peer_device_id: a.controller_device_id,
             peer_spki_sha256: a.controller_spki_sha256,
             effective_permissions: a.allowed_permissions,
+            verified_source: a.source,
         })
         .collect();
     let decision =
@@ -5953,6 +7399,12 @@ async fn assist_redeem_remote_http(
     Ok(parsed)
 }
 
+#[derive(Debug, Deserialize)]
+struct RemoteRevokeAssistAck {
+    assist_id: Uuid,
+    revoked: bool,
+}
+
 async fn assist_revoke_remote_http(
     server_base: &str,
     access_token: &str,
@@ -5977,16 +7429,30 @@ async fn assist_revoke_remote_http(
         .send()
         .await
         .map_err(|err| format!("通知控制服务器撤销远程协助票据失败: {err}"))?;
-    if !resp.status().is_success() && resp.status().as_u16() != 404 {
+
+    // N02: NEVER accept HTTP 404 (or any non-2xx) as acknowledged revocation!
+    // The server also returns 404 for another account's ticket or mismatched account state.
+    if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         return Err(format!(
-            "控制服务器撤销协助票据失败（HTTP {status}）{}",
+            "控制服务器未确认撤销协助票据（HTTP {status}）{}",
             if body.trim().is_empty() {
                 String::new()
             } else {
                 format!(": {}", body.trim())
             }
+        ));
+    }
+
+    // Require an explicit matching `{ assist_id, revoked: true }` JSON acknowledgment body!
+    let ack: RemoteRevokeAssistAck = resp.json().await.map_err(|err| {
+        format!("解析控制服务器协助票据撤销确认响应失败（拒绝无有效 JSON 确认）: {err}")
+    })?;
+    if ack.assist_id != assist_id || !ack.revoked {
+        return Err(format!(
+            "控制服务器返回的撤销确认与目标 assist_id 不匹配或 revoked != true（expected={assist_id}, got={}, revoked={}）",
+            ack.assist_id, ack.revoked
         ));
     }
     Ok(())
@@ -6184,6 +7650,19 @@ pub(crate) async fn clipboard_get_state(
     serde_json::to_value(snapshot).map_err(|err| format!("序列化剪贴板状态失败: {err}"))
 }
 
+/// Builds the scoped `:48191` clipboard subscription permission request (I09):
+/// ALWAYS includes `file_download: true` alongside `clipboard_read`/`clipboard_write` so remote
+/// `ClipboardModule` accepts `FileRequest` pulls on the live subscription stream!
+pub(crate) fn clipboard_subscription_permissions(include_file_upload: bool) -> SessionPermission {
+    SessionPermission::tools_only(ToolPermission {
+        clipboard_read: true,
+        clipboard_write: true,
+        file_download: true,
+        file_upload: include_file_upload,
+        ..ToolPermission::none()
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn clipboard_sync_text(
     target_device_id: String,
@@ -6214,11 +7693,7 @@ pub(crate) async fn clipboard_sync_text(
     }
 
     if !state.business.clipboard.has_live_subscription(&target_device_id) {
-        let req_perm = SessionPermission::tools_only(ToolPermission {
-            clipboard_read: true,
-            clipboard_write: true,
-            ..ToolPermission::none()
-        });
+        let req_perm = clipboard_subscription_permissions(false);
         let (bus_handle, stream, bus_session_id, effective_perms) = connect_authorized_remote_bus(
             &target_device_id,
             BusStreamKind::Clipboard,
@@ -6289,12 +7764,7 @@ pub(crate) async fn clipboard_offer_files(
 
     let local_id = state.engine.local_host_state().device_id;
     if !state.business.clipboard.has_live_subscription(&target_device_id) {
-        let req_perm = SessionPermission::tools_only(ToolPermission {
-            clipboard_read: true,
-            clipboard_write: true,
-            file_upload: true,
-            ..ToolPermission::none()
-        });
+        let req_perm = clipboard_subscription_permissions(true);
         let (bus_handle, stream, bus_session_id, effective_perms) = connect_authorized_remote_bus(
             &target_device_id,
             BusStreamKind::Clipboard,
@@ -6450,15 +7920,17 @@ pub(crate) async fn file_transfer_start(
     }
 
     // Verify target device has a verified trust anchor (C02) or active session before enqueueing.
+    let current_account_id = current_authenticated_account_id(&state.engine);
     if !is_local_device_target(target, &state) {
         let active_matches = state
             .streaming
             .active_descriptor()
             .is_some_and(|d| d.target_device_id == target);
-        let active_assist = state
-            .business
-            .assist
-            .active_redeemed_grant(target, Utc::now());
+        let active_assist = state.business.assist.active_redeemed_grant_for_account(
+            current_account_id.as_deref(),
+            target,
+            Utc::now(),
+        );
         let auth = state.engine.auth_state();
         let views = state.engine.device_views();
         let has_verified_anchor = resolve_verified_target_spki(
@@ -6485,7 +7957,11 @@ pub(crate) async fn file_transfer_start(
             state
                 .business
                 .assist
-                .active_redeemed_grant(target, Utc::now())
+                .active_redeemed_grant_for_account(
+                    current_account_id.as_deref(),
+                    target,
+                    Utc::now(),
+                )
                 .map(|g| g.grant.session_id)
         });
 
@@ -6683,12 +8159,16 @@ pub(crate) async fn assist_set_config(
     if !allow_assist {
         let revoked_entries = state.business.assist.revoke_all();
         for info in revoked_entries {
-            apply_targeted_assist_session_teardown(
+            apply_targeted_assist_session_teardown_full(
                 &state.business.reaper_shared,
                 info.assist_id,
                 info.session_id,
+                info.cached_bus_session_id,
                 info.target_device_id.as_deref(),
+                info.controller_device_id.as_deref(),
                 info.controller_spki_sha256.as_deref(),
+                info.media_allowed,
+                info.is_hosted_session,
                 "本机已关闭远程协助开关",
             )
             .await;
@@ -6857,8 +8337,13 @@ pub(crate) async fn assist_redeem(
             .engine
             .session_authority()
             .register_grant(resp.grant.clone());
-        state.business.assist.store_redeemed_grant(resp.clone());
-        state.streaming.store_redeemed_assist_grant(resp.clone());
+        state
+            .business
+            .assist
+            .store_redeemed_grant_for_account(None, resp.clone());
+        state
+            .streaming
+            .store_redeemed_assist_grant_for_account(None, resp.clone());
         return Ok(resp);
     }
 
@@ -6870,13 +8355,19 @@ pub(crate) async fn assist_redeem(
         .streaming
         .load_access_token()?
         .ok_or_else(|| "账号登录凭据缺失，无法向控制服务器发起已认证协助兑换".to_string())?;
+    let current_account_id = current_authenticated_account_id(&state.engine);
 
     let parsed = assist_redeem_remote_http(&auth_state.server_url, &token, &request).await?;
 
-    // Store in BOTH DesktopAssistManager (for :48191 C02/C03 bus & C13 reaper) AND
-    // LiveStreamingController (for C12 direct streaming SessionGrant consumption!).
-    state.business.assist.store_redeemed_grant(parsed.clone());
-    state.streaming.store_redeemed_assist_grant(parsed.clone());
+    // Store account-bound redeemed grant in BOTH DesktopAssistManager (for :48191 C02/C03/N06 bus
+    // & C13 reaper) AND LiveStreamingController (for C12 direct streaming SessionGrant consumption!).
+    state
+        .business
+        .assist
+        .store_redeemed_grant_for_account(current_account_id.as_deref(), parsed.clone());
+    state
+        .streaming
+        .store_redeemed_assist_grant_for_account(current_account_id.as_deref(), parsed.clone());
     Ok(parsed)
 }
 
@@ -8723,6 +10214,7 @@ mod tests {
                 file_upload: true,
                 ..ToolPermission::none()
             }),
+            verified_source: HostedSendFloatSessionSource::LiveAuthorizedBus,
         };
         let d_nil = evaluate_hosted_send_float_file_upload_grant(
             std::slice::from_ref(&connected_client),
@@ -8742,6 +10234,7 @@ mod tests {
                 file_upload: false,
                 ..ToolPermission::none()
             }),
+            verified_source: HostedSendFloatSessionSource::LiveAuthorizedBus,
         };
         let d_dl_only = evaluate_hosted_send_float_file_upload_grant(
             std::slice::from_ref(&connected_client),
@@ -8765,6 +10258,7 @@ mod tests {
                     ..ToolPermission::none()
                 },
             },
+            verified_source: HostedSendFloatSessionSource::LiveAuthorizedBus,
         };
         let d_ok = evaluate_hosted_send_float_file_upload_grant(
             std::slice::from_ref(&connected_client),
@@ -9464,11 +10958,20 @@ mod tests {
                 if first_line.starts_with("POST /api/v1/assist/tickets/")
                     && first_line.contains("/revoke ")
                 {
+                    let req_aid = first_line
+                        .strip_prefix("POST /api/v1/assist/tickets/")
+                        .and_then(|rest| rest.split("/revoke").next())
+                        .unwrap_or("");
                     let prev = attempts_srv.fetch_add(1, Ordering::SeqCst);
                     let resp = if prev == 0 {
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 18\r\nConnection: close\r\n\r\nserver unavailable"
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 18\r\nConnection: close\r\n\r\nserver unavailable".to_string()
                     } else {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        let ack_body = format!(r#"{{"assist_id":"{req_aid}","revoked":true}}"#);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ack_body.len(),
+                            ack_body
+                        )
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 } else {
@@ -10297,6 +11800,1688 @@ mod tests {
             TransferState::Pending,
             "I16 violation: independent transfer under persistent session_id_b to SAME target MUST be preserved!"
         );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n06_logout_and_account_switch_immediately_evict_and_close_cached_assist_bus_handles() {
+        #[derive(Debug)]
+        struct TrackingLease(Arc<AtomicBool>);
+        impl RouteLease for TrackingLease {
+            fn label(&self) -> &'static str {
+                "n06-tracking-lease"
+            }
+        }
+        impl Drop for TrackingLease {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = temp_dir("n06-account-cache");
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let server_id =
+            generate_self_signed_identity("n06-host", &["127.0.0.1", "localhost"]).unwrap();
+        let client_id =
+            generate_self_signed_identity("n06-ctrl", &["127.0.0.1", "localhost"]).unwrap();
+        let authority = Arc::new(RecordingAuthority::new());
+        let server = BusServer::new(
+            BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: BusTlsServerConfig {
+                    identity: server_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(BusinessRegistry::new()),
+        )
+        .with_authority(authority.clone())
+        .start()
+        .await
+        .expect("start bus server");
+
+        let make_bus_handle = |lease_flag: Arc<AtomicBool>| {
+            let addr = server.local_addr();
+            let cid = client_id.clone();
+            let sid = server_id.spki_sha256.clone();
+            async move {
+                let client = BusClient::connect_addr(
+                    addr,
+                    &linkpulse_core::foundation::BusTlsClientConfig {
+                        identity: cid,
+                        expected_server_spki_sha256: Some(sid),
+                    },
+                )
+                .await
+                .unwrap();
+                let control = client.open_stream(BusStreamKind::Control).await.unwrap();
+                let prepared = PreparedRoute {
+                    dial_host: "127.0.0.1".to_string(),
+                    stream_http_port: 48189,
+                    stream_https_port: 48184,
+                    lan_ctrl_port: addr.port(),
+                    kind: RouteKind::Relay,
+                    is_remote: true,
+                    mtu_packet_size: 1024,
+                    candidate: ConnectionCandidate {
+                        candidate_type: CandidateType::Relay,
+                        addr: addr.to_string(),
+                        priority: 10,
+                    },
+                    transport_name: "n06-relay",
+                    lease: Box::new(TrackingLease(lease_flag)),
+                };
+                Arc::new(AuthorizedBusHandle {
+                    client,
+                    _control: control,
+                    _prepared_route: prepared,
+                })
+            }
+        };
+
+        let now = Utc::now();
+        let sid_a = Uuid::new_v4();
+        let lease_dropped_1 = Arc::new(AtomicBool::new(false));
+        let handle_a = make_bus_handle(Arc::clone(&lease_dropped_1)).await;
+        let perms = SessionPermission::tools_only(ToolPermission {
+            terminal: true,
+            ..ToolPermission::none()
+        });
+
+        // 1. Account A stores redeemed assist grant AND caches AuthorizedBusHandle.
+        runtime.assist.store_redeemed_grant_for_account(
+            Some("account-alice"),
+            AssistRedeemResponse {
+                assist_id: Uuid::new_v4(),
+                target_device_id: "n06-host".to_string(),
+                target_spki_sha256: Some(server_id.spki_sha256.clone()),
+                grant: SessionGrant {
+                    session_id: sid_a,
+                    target_device_id: "n06-host".to_string(),
+                    token: "lpa_alice_secret".to_string(),
+                    expires_at: now + ChronoDuration::minutes(10),
+                    candidates: vec![],
+                    controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+                    allowed_permissions: perms,
+                    revoked: false,
+                },
+            },
+        );
+        runtime.assist.cache_assist_bus_handle(
+            Some("account-alice"),
+            sid_a,
+            sid_a,
+            "n06-host".to_string(),
+            perms,
+            now + ChronoDuration::minutes(10),
+            handle_a,
+        );
+        assert_eq!(runtime.assist.cached_assist_bus_handle_count(), 1);
+        assert!(runtime
+            .assist
+            .get_cached_assist_bus_handle(Some("account-alice"), sid_a, "n06-host", now)
+            .is_some());
+        assert!(!lease_dropped_1.load(Ordering::SeqCst));
+
+        // 2. Account B tries to reuse Account A's cached handle / redeemed grant ->
+        //    MUST be rejected AND immediately evict & close Account A's handle!
+        assert!(
+            runtime
+                .assist
+                .get_cached_assist_bus_handle(Some("account-bob"), sid_a, "n06-host", now)
+                .is_none(),
+            "N06 violation: Account B MUST NEVER reuse Account A's cached AuthorizedBusHandle!"
+        );
+        assert!(
+            runtime
+                .assist
+                .active_redeemed_grant_for_account(Some("account-bob"), "n06-host", now)
+                .is_none(),
+            "N06 violation: Account B MUST NEVER see Account A's redeemed assist grant!"
+        );
+        assert_eq!(runtime.assist.cached_assist_bus_handle_count(), 0);
+        assert!(
+            lease_dropped_1.load(Ordering::SeqCst),
+            "N06 violation: account switch MUST immediately close/drop Account A's AuthorizedBusHandle!"
+        );
+
+        // 3. Logout via engine (`Some("account-alice") -> None`) + engine event / reaper tick
+        //    MUST IMMEDIATELY close/drop cached AuthorizedBusHandles and clear streaming caches!
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        cred_store
+            .save(&PersistedState {
+                server_url: "http://127.0.0.1:1".to_string(),
+                access_token: Some("jwt-alice".to_string()),
+                user: Some(UserProfile {
+                    user_id: "account-alice".to_string(),
+                    account: "alice@example.com".to_string(),
+                    display_name: "Alice".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "n06-ctrl".to_string(),
+                device_name: Some("Alice PC".to_string()),
+            })
+            .unwrap();
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store.clone())
+            .await
+            .unwrap();
+
+        let ctrl_id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let streaming = Arc::new(LiveStreamingController::new(ctrl_id, cred_store, None));
+        runtime.bind_test_reaper_with_engine(authority, &engine, &streaming);
+
+        let sid_logout = Uuid::new_v4();
+        let lease_dropped_2 = Arc::new(AtomicBool::new(false));
+        let handle_logout = make_bus_handle(Arc::clone(&lease_dropped_2)).await;
+        runtime.assist.cache_assist_bus_handle(
+            Some("account-alice"),
+            sid_logout,
+            sid_logout,
+            "n06-host".to_string(),
+            perms,
+            now + ChronoDuration::minutes(10),
+            handle_logout,
+        );
+        streaming.record_consumed_assist_grant(VerifiedConsumedGrant {
+            session_id: sid_logout,
+            account_id: "account-alice".to_string(),
+            target_device_id: "n06-host".to_string(),
+            controller_spki_sha256: client_id.spki_sha256.clone(),
+            expires_at: now + ChronoDuration::minutes(10),
+            proof_signature: format!("consumed:{sid_logout}:{}", client_id.spki_sha256),
+            allowed_permissions: perms,
+            consumed_by_media: true,
+        });
+        assert_eq!(runtime.assist.cached_assist_bus_handle_count(), 1);
+
+        // Logout transitions engine auth state from Some("account-alice") -> None.
+        engine.logout().await.unwrap();
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::ConnectionStateChanged(linkpulse_proto::ConnectionState::Disconnected),
+        )
+        .await;
+
+        assert_eq!(
+            runtime.assist.cached_assist_bus_handle_count(),
+            0,
+            "N06 violation: logout MUST immediately evict all cached AuthorizedBusHandles"
+        );
+        assert!(
+            lease_dropped_2.load(Ordering::SeqCst),
+            "N06 violation: logout MUST immediately drop/close Account A's AuthorizedBusHandle"
+        );
+        assert!(
+            streaming
+                .consumed_assist_grant_for_account(Some("account-alice"), sid_logout, now)
+                .is_none(),
+            "N06 violation: logout MUST also clear Account A's consumed assist grant cache"
+        );
+
+        engine.shutdown().await;
+        drop(runtime);
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c12_bidirectional_single_consume_media_first_and_bus_first_zero_double_consume() {
+        // Proves BOTH directions on a redeemed single-use assist grant succeed with ZERO double-consume:
+        // 1. Media-first -> Tool-open: media consumes the single-use assist token once (`consumed_by_media = true`);
+        //    subsequent `:48191` tool open NEVER re-sends the spent assist token — instead requests a fresh
+        //    scoped tool-only grant bounded by the assist grant's tools & expiry, then caches & reuses the bus handle!
+        // 2. Bus-first -> Media-start: `:48191` consumes the assist grant once and records `consumed_by_media = false`;
+        //    subsequent media lookup finds the verified consumed grant without any second `/consume`!
+        struct SingleUseGrantAuthority {
+            spent_tokens: Mutex<HashSet<String>>,
+            authorize_tokens_seen: Mutex<Vec<(Uuid, Option<String>)>>,
+        }
+        #[async_trait]
+        impl SessionAuthority for SingleUseGrantAuthority {
+            async fn authorize(
+                &self,
+                req: SessionAuthRequest,
+            ) -> Result<SessionAuthDecision, FoundationError> {
+                let mut seen = self.authorize_tokens_seen.lock().unwrap();
+                seen.push((req.session_id, req.grant_token.clone()));
+                if let Some(ref tok) = req.grant_token {
+                    let mut spent = self.spent_tokens.lock().unwrap();
+                    if !spent.insert(tok.clone()) {
+                        return Err(FoundationError::Unauthorized(format!(
+                            "DOUBLE CONSUME DETECTED for single-use token {tok}"
+                        )));
+                    }
+                }
+                Ok(SessionAuthDecision {
+                    allowed: true,
+                    effective_permissions: req.requested_permissions,
+                    reason: "ok".to_string(),
+                })
+            }
+            async fn revoke(&self, _: &str, _: &str) -> Result<(), FoundationError> {
+                Ok(())
+            }
+            async fn revoke_session(
+                &self,
+                _: Uuid,
+                _: &str,
+                _: &str,
+            ) -> Result<(), FoundationError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("c12-bidir");
+        let server_id =
+            generate_self_signed_identity("c12-host", &["127.0.0.1", "localhost"]).unwrap();
+        let ctrl_id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let ctrl_spki = ctrl_id.spki_sha256().unwrap();
+
+        let single_use_auth = Arc::new(SingleUseGrantAuthority {
+            spent_tokens: Mutex::new(HashSet::new()),
+            authorize_tokens_seen: Mutex::new(Vec::new()),
+        });
+        let mut registry = BusinessRegistry::new();
+        registry.register(Arc::new(TerminalModule::default()));
+        let bus_server = BusServer::new(
+            BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: BusTlsServerConfig {
+                    identity: server_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(registry),
+        )
+        .with_authority(single_use_auth.clone())
+        .start()
+        .await
+        .expect("start bus server");
+
+        // Mock Control Server issuing fresh scoped tool-only grants when requested.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let fresh_grant_count = Arc::new(AtomicUsize::new(0));
+        let fresh_grant_count_srv = Arc::clone(&fresh_grant_count);
+        let spki_srv = ctrl_spki.clone();
+        let bus_port = bus_server.local_addr().port();
+        let (srv_stop_tx, mut srv_stop_rx) = watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut srv_stop_rx) => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accepted else { break };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            for line in String::from_utf8_lossy(&raw[..pos]).lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                            if content_len.unwrap_or(0) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len) {
+                        if raw.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let Some(he) = header_end else { continue };
+                let head_line = String::from_utf8_lossy(&raw[..he])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if head_line.starts_with("POST /api/v1/sessions ") {
+                    let req: SessionRequest = serde_json::from_slice(&raw[he..]).unwrap();
+                    let resolved = SessionPermission::resolve_requested(
+                        req.view_only,
+                        req.requested_permissions,
+                    )
+                    .unwrap();
+                    assert!(
+                        !resolved.view && !resolved.input,
+                        "C12 media-first tool grant MUST be tools_only (view=false, input=false)"
+                    );
+                    let idx = fresh_grant_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let grant = SessionGrant {
+                        session_id: Uuid::new_v4(),
+                        target_device_id: req.target_device_id,
+                        token: format!("lpg_fresh_tool_{idx}"),
+                        expires_at: Utc::now() + ChronoDuration::minutes(30),
+                        candidates: vec![ConnectionCandidate {
+                            candidate_type: CandidateType::LanIpv4,
+                            addr: format!("127.0.0.1:{bus_port}"),
+                            priority: 100,
+                        }],
+                        controller_spki_sha256: Some(spki_srv.clone()),
+                        allowed_permissions: resolved,
+                        revoked: false,
+                    };
+                    let body = serde_json::to_string(&grant).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        cred_store
+            .save(&PersistedState {
+                server_url: format!("http://{server_addr}"),
+                access_token: Some("jwt-c12-user".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-c12".to_string(),
+                    account: "c12@example.com".to_string(),
+                    display_name: "C12 User".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "ctrl-c12".to_string(),
+                device_name: Some("C12 Ctrl".to_string()),
+            })
+            .unwrap();
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store.clone())
+            .await
+            .unwrap();
+        engine
+            .trust_store()
+            .upsert_host(TrustedHostRecord {
+                device_id: "c12-host".to_string(),
+                name: "C12 Host".to_string(),
+                os: DeviceOs::Windows,
+                spki_sha256: server_id.spki_sha256.clone(),
+                origin: TrustOrigin::LanOtpQr,
+                last_known_addr: Some("127.0.0.1".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(bus_port),
+                mac_address: None,
+                account_id: Some("user-c12".to_string()),
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            })
+            .unwrap();
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let streaming = Arc::new(LiveStreamingController::new(
+            Arc::clone(&ctrl_id),
+            cred_store.clone(),
+            None,
+        ));
+        let now = Utc::now();
+        let assist_perms = SessionPermission {
+            view: true,
+            input: true,
+            tools: ToolPermission {
+                terminal: true,
+                clipboard_read: true,
+                clipboard_write: true,
+                ..ToolPermission::none()
+            },
+        };
+
+        // --- Direction 1: Media-first -> Tool-open ---
+        let media_first_sid = Uuid::new_v4();
+        let spent_media_token = "lpa_spent_by_media_first".to_string();
+        // Mark token as ALREADY spent by media-first on host authority & streaming cache!
+        single_use_auth
+            .spent_tokens
+            .lock()
+            .unwrap()
+            .insert(spent_media_token.clone());
+        runtime.assist.store_redeemed_grant_for_account(
+            Some("user-c12"),
+            AssistRedeemResponse {
+                assist_id: Uuid::new_v4(),
+                target_device_id: "c12-host".to_string(),
+                target_spki_sha256: Some(server_id.spki_sha256.clone()),
+                grant: SessionGrant {
+                    session_id: media_first_sid,
+                    target_device_id: "c12-host".to_string(),
+                    token: spent_media_token.clone(),
+                    expires_at: now + ChronoDuration::minutes(5),
+                    candidates: vec![],
+                    controller_spki_sha256: Some(ctrl_spki.clone()),
+                    allowed_permissions: assist_perms,
+                    revoked: false,
+                },
+            },
+        );
+        streaming.record_consumed_assist_grant(VerifiedConsumedGrant {
+            session_id: media_first_sid,
+            account_id: "user-c12".to_string(),
+            target_device_id: "c12-host".to_string(),
+            controller_spki_sha256: ctrl_spki.clone(),
+            expires_at: now + ChronoDuration::minutes(5),
+            proof_signature: format!("consumed:{media_first_sid}:{ctrl_spki}"),
+            allowed_permissions: assist_perms,
+            consumed_by_media: true,
+        });
+
+        let term_req = SessionPermission::tools_only(ToolPermission {
+            terminal: true,
+            ..ToolPermission::none()
+        });
+        let (bus_h1, _stream1, bus_sid_1, eff1) = connect_authorized_remote_bus_with_handles(
+            "c12-host",
+            BusStreamKind::Terminal,
+            term_req,
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            &runtime.assist,
+            &runtime.prefs,
+        )
+        .await
+        .expect("C12 media-first -> tool-open MUST succeed via fresh scoped tool-only grant!");
+        assert!(eff1.tools.terminal);
+        assert_ne!(
+            bus_sid_1, media_first_sid,
+            "media-first tool open must use fresh scoped tool grant session_id, not spent assist token"
+        );
+        assert_eq!(fresh_grant_count.load(Ordering::SeqCst), 1);
+
+        // Second tool open on same assist session reuses cached AuthorizedBusHandle (0 extra grants/consumes)!
+        let (bus_h2, _stream2, bus_sid_2, _) = connect_authorized_remote_bus_with_handles(
+            "c12-host",
+            BusStreamKind::Terminal,
+            term_req,
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            &runtime.assist,
+            &runtime.prefs,
+        )
+        .await
+        .expect("second tool open must reuse cached AuthorizedBusHandle");
+        assert!(Arc::ptr_eq(&bus_h1, &bus_h2));
+        assert_eq!(bus_sid_2, bus_sid_1);
+        assert_eq!(fresh_grant_count.load(Ordering::SeqCst), 1);
+        drop(_stream1);
+        drop(_stream2);
+        drop(bus_h1);
+        drop(bus_h2);
+
+        // --- Direction 2: Bus-first -> Media-start ---
+        runtime.assist.remove_cached_assist_bus_handle(media_first_sid);
+        let bus_first_sid = Uuid::new_v4();
+        let bus_first_token = "lpa_fresh_bus_first_token".to_string();
+        runtime.assist.store_redeemed_grant_for_account(
+            Some("user-c12"),
+            AssistRedeemResponse {
+                assist_id: Uuid::new_v4(),
+                target_device_id: "c12-host".to_string(),
+                target_spki_sha256: Some(server_id.spki_sha256.clone()),
+                grant: SessionGrant {
+                    session_id: bus_first_sid,
+                    target_device_id: "c12-host".to_string(),
+                    token: bus_first_token.clone(),
+                    expires_at: now + ChronoDuration::minutes(5),
+                    candidates: vec![],
+                    controller_spki_sha256: Some(ctrl_spki.clone()),
+                    allowed_permissions: assist_perms,
+                    revoked: false,
+                },
+            },
+        );
+
+        let (bf_handle, _bf_stream, bf_sid, bf_perms) = connect_authorized_remote_bus_with_handles(
+            "c12-host",
+            BusStreamKind::Terminal,
+            term_req,
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            &runtime.assist,
+            &runtime.prefs,
+        )
+        .await
+        .expect("C12 bus-first must consume assist grant once and succeed");
+        assert_eq!(bf_sid, bus_first_sid);
+        assert!(bf_perms.tools.terminal);
+        // No fresh Control Server grant requested in bus-first mode (still 1 from media-first)!
+        assert_eq!(fresh_grant_count.load(Ordering::SeqCst), 1);
+        // Streaming single-consume cache MUST now hold `bus_first_sid` with `consumed_by_media == false`
+        // so media-start reuses it with ZERO second `/consume`!
+        let cached_for_media = streaming
+            .consumed_assist_grant_for_account(Some("user-c12"), bus_first_sid, Utc::now())
+            .expect("bus-first must record VerifiedConsumedGrant for media reuse");
+        assert!(!cached_for_media.consumed_by_media);
+        assert_eq!(cached_for_media.session_id, bus_first_sid);
+        assert!(cached_for_media.allowed_permissions.view);
+
+        drop(_bf_stream);
+        drop(bf_handle);
+        let _ = srv_stop_tx.send(true);
+        srv.await.unwrap();
+        engine.shutdown().await;
+        drop(runtime);
+        drop(bus_server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c13_and_i18_remote_assist_activation_syncs_hosted_sessions_expiry_disconnects_media_only_and_no_candidate_fallback() {
+        struct RecordingHostControl {
+            clients: Mutex<Vec<PairedEngineClient>>,
+            disconnect_calls: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait]
+        impl HostControlContract for RecordingHostControl {
+            async fn status(&self) -> Result<linkpulse_proto::HostRuntimeStatus, linkpulse_core::HostControlError> {
+                Ok(linkpulse_proto::HostRuntimeStatus::unsupported("mock"))
+            }
+            async fn probe(&self, _: bool) -> Result<linkpulse_proto::HostRuntimeStatus, linkpulse_core::HostControlError> {
+                Ok(linkpulse_proto::HostRuntimeStatus::unsupported("mock"))
+            }
+            async fn set_allow_remote(&self, _: bool) -> Result<linkpulse_proto::HostRuntimeStatus, linkpulse_core::HostControlError> {
+                Ok(linkpulse_proto::HostRuntimeStatus::unsupported("mock"))
+            }
+            async fn issue_engine_otp(&self, _: &str) -> Result<linkpulse_proto::EngineOtpTicket, linkpulse_core::HostControlError> {
+                Err(linkpulse_core::HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(&self, _: &str, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, linkpulse_core::HostControlError> {
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(
+                &self,
+                _: &str,
+                _: linkpulse_proto::LinkPulsePermission,
+                _: bool,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, uuid: Option<&str>) -> Result<(), linkpulse_core::HostControlError> {
+                self.disconnect_calls
+                    .lock()
+                    .unwrap()
+                    .push(uuid.map(ToOwned::to_owned));
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _: linkpulse_proto::PermissionKind,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("c13-i18-remote-activation");
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let authority = Arc::new(RecordingAuthority::new());
+        let trust_store = Arc::new(TrustStore::open(&dir).unwrap());
+        let ctrl_spki =
+            "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let host_control = Arc::new(RecordingHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-remote-helper".to_string(),
+                name: "Remote Helper".to_string(),
+                permission: SessionPermission::control_only().to_media_permission(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: Some(ctrl_spki.to_string()),
+                paired_at: None,
+            }]),
+            disconnect_calls: Mutex::new(Vec::new()),
+        });
+        let id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let streaming = Arc::new(LiveStreamingController::from_identity(id));
+        runtime.bind_test_reaper_with_host_control(
+            authority.clone(),
+            host_control.clone(),
+            Some(Arc::clone(&trust_store)),
+            &streaming,
+        );
+
+        let now = Utc::now();
+
+        // I18 Check 1: Unredeemed local assist ticket with `file_upload: true` MUST NEVER populate
+        // `active_hosted_sessions`!
+        let _unredeemed = runtime
+            .assist
+            .create_ticket(
+                "local-host",
+                Some(ctrl_spki),
+                true,
+                true,
+                AssistCodeMode::Temporary,
+                SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                300,
+                now,
+            )
+            .unwrap();
+        assert!(
+            runtime.assist.active_hosted_sessions(now).is_empty(),
+            "I18 violation: unredeemed local assist ticket must NEVER populate active_hosted_sessions"
+        );
+
+        // I18 Check 2: Missing TrustStore mapping for `LiveAuthorizedBus` MUST fail closed with
+        // ZERO candidate-ID fallback!
+        let clients = host_control.list_clients().await.unwrap();
+        let unverified_bus_sess = HostedSendFloatSession {
+            session_id: Uuid::new_v4(),
+            peer_device_id: "unverified-candidate-id".to_string(),
+            peer_spki_sha256: ctrl_spki.to_string(),
+            effective_permissions: SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            },
+            verified_source: HostedSendFloatSessionSource::LiveAuthorizedBus,
+        };
+        let d_no_trust = evaluate_hosted_send_float_file_upload_grant(
+            &clients,
+            &trust_store,
+            std::slice::from_ref(&unverified_bus_sess),
+        );
+        assert!(
+            !d_no_trust.file_upload_granted && d_no_trust.peer_device_id.is_none(),
+            "I18 violation: missing trust mapping MUST NOT permit candidate-ID fallback!"
+        );
+
+        // C13 + I18 Check 3: Server-pushed `AssistSessionActivated` (with `view: true, file_upload: true`)
+        // IMMEDIATELY populates verified live hosted sessions & unlocks send-float, and expiry routes
+        // through `host_control.disconnect_session` + `authority.revoke_session` + `send_float.on_session_grant_revoked`!
+        let media_assist_id = Uuid::new_v4();
+        let media_sid = Uuid::new_v4();
+        let activated = runtime
+            .assist
+            .record_activated_hosted_session(
+                media_assist_id,
+                media_sid,
+                "local-host".to_string(),
+                "remote-helper-dev".to_string(),
+                ctrl_spki.to_string(),
+                SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                now + ChronoDuration::seconds(60),
+                now,
+            )
+            .expect("AssistSessionActivated must populate live hosted session");
+        assert_eq!(activated.session_id, media_sid);
+
+        let live_for_gate: Vec<HostedSendFloatSession> = runtime
+            .assist
+            .active_hosted_sessions(now)
+            .into_iter()
+            .map(|a| HostedSendFloatSession {
+                session_id: a.session_id,
+                peer_device_id: a.controller_device_id,
+                peer_spki_sha256: a.controller_spki_sha256,
+                effective_permissions: a.allowed_permissions,
+                verified_source: a.source,
+            })
+            .collect();
+        let d_assist =
+            evaluate_hosted_send_float_file_upload_grant(&clients, &trust_store, &live_for_gate);
+        assert!(d_assist.file_upload_granted);
+        assert_eq!(d_assist.session_id, Some(media_sid));
+        assert_eq!(d_assist.peer_device_id.as_deref(), Some("remote-helper-dev"));
+
+        runtime.send_float.sync_hosted_session(
+            true,
+            d_assist.session_id,
+            d_assist.peer_device_id.clone(),
+            d_assist.file_upload_granted,
+            false,
+            None,
+        );
+        assert!(runtime.send_float.gate_state().active_hosted_session);
+
+        // Expire the hosted media session -> MUST call host_control.disconnect_session(Some("eng-remote-helper")),
+        // authority.revoke_session(media_sid), AND send_float.on_session_grant_revoked!
+        let reaped =
+            reap_expired_assist_sessions(&runtime.reaper_shared, now + ChronoDuration::seconds(61))
+                .await;
+        assert!(reaped >= 1);
+        assert_eq!(
+            host_control.disconnect_calls.lock().unwrap().as_slice(),
+            &[Some("eng-remote-helper".to_string())],
+            "C13 violation: expiring hosted media assist session MUST invoke targeted host_control.disconnect_session"
+        );
+        assert!(authority
+            .revoke_session_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sid, _, _)| *sid == media_sid));
+        assert!(!runtime.send_float.gate_state().active_hosted_session);
+        assert!(runtime.send_float.gate_state().revoked);
+
+        // N07 Check 4: Expiring a TOOL-ONLY hosted session (`view: false`) MUST revoke authority &
+        // send-float, and MUST NOT call `host_control.disconnect_session`!
+        host_control.disconnect_calls.lock().unwrap().clear();
+        let tool_only_sid = Uuid::new_v4();
+        runtime
+            .assist
+            .record_activated_hosted_session(
+                Uuid::new_v4(),
+                tool_only_sid,
+                "local-host".to_string(),
+                "remote-helper-dev".to_string(),
+                ctrl_spki.to_string(),
+                SessionPermission::tools_only(ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                }),
+                now + ChronoDuration::seconds(120),
+                now + ChronoDuration::seconds(62),
+            )
+            .expect("record tool-only hosted session");
+        let _ = reap_expired_assist_sessions(
+            &runtime.reaper_shared,
+            now + ChronoDuration::seconds(121),
+        )
+        .await;
+        assert!(
+            host_control.disconnect_calls.lock().unwrap().is_empty(),
+            "N07 violation: expiring tool-only session (view=false) MUST NOT disconnect media via host_control"
+        );
+        assert!(authority
+            .revoke_session_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sid, _, _)| *sid == tool_only_sid));
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n02_http_404_and_unmatched_json_on_remote_revoke_return_err_and_retain_pending() {
+        let dir = temp_dir("n02-reject-404");
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let authority = Arc::new(RecordingAuthority::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let assist_id = Uuid::new_v4();
+        let wrong_id = Uuid::new_v4();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+        let (srv_stop_tx, mut srv_stop_rx) = watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut srv_stop_rx) => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accepted else { break };
+                let mut buf = [0u8; 4096];
+                let n = match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => continue,
+                    Ok(n) => n,
+                };
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if first_line.starts_with("POST /api/v1/assist/tickets/")
+                    && first_line.contains("/revoke ")
+                {
+                    let idx = step_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = match idx {
+                        // 0: HTTP 404 Not Found (e.g., wrong account's ticket) -> MUST fail!
+                        0 => "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":\"ticket not found\"}".to_string(),
+                        // 1: HTTP 200 with empty JSON {} -> MUST fail!
+                        1 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+                        // 2: HTTP 200 with wrong assist_id -> MUST fail!
+                        2 => {
+                            let b = format!(r#"{{"assist_id":"{wrong_id}","revoked":true}}"#);
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b)
+                        }
+                        // 3: HTTP 200 with revoked: false -> MUST fail!
+                        3 => {
+                            let b = format!(r#"{{"assist_id":"{assist_id}","revoked":false}}"#);
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b)
+                        }
+                        // 4: HTTP 200 with exact matching { assist_id, revoked: true } -> ACKED!
+                        _ => {
+                            let b = format!(r#"{{"assist_id":"{assist_id}","revoked":true}}"#);
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b)
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        cred_store
+            .save(&PersistedState {
+                server_url: format!("http://{addr}"),
+                access_token: Some("jwt-n02-404".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-n02-404".to_string(),
+                    account: "n02-404@example.com".to_string(),
+                    display_name: "N02 404".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "host-n02-404".to_string(),
+                device_name: Some("Host N02 404".to_string()),
+            })
+            .unwrap();
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store.clone())
+            .await
+            .unwrap();
+        let id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let streaming = Arc::new(LiveStreamingController::new(id, cred_store, None));
+        runtime.bind_test_reaper_with_engine(authority, &engine, &streaming);
+
+        runtime.assist.record_remote_issued_ticket(&AssistCodeTicket {
+            assist_id,
+            device_id: "host-n02-404".to_string(),
+            nine_digit_code: "123456789".to_string(),
+            temp_code: "ABCDEF".to_string(),
+            expires_at: Utc::now() + ChronoDuration::minutes(10),
+            allowed_permissions: SessionPermission::view_only(),
+            max_duration_secs: 600,
+        });
+
+        let server_url = format!("http://{addr}");
+        // Step 0: HTTP 404 MUST return Err and retain PendingRemoteRevokeEntry!
+        let err_404 = revoke_assist_ticket_with_remote_sync(
+            &runtime.reaper_shared,
+            assist_id,
+            "revoke test",
+            |aid, reason| async move {
+                assist_revoke_remote_http(&server_url, "jwt-n02-404", aid, &reason).await
+            },
+        )
+        .await
+        .expect_err("N02 violation: HTTP 404 on remote revoke MUST return Err!");
+        assert!(err_404.contains("404"), "unexpected error: {err_404}");
+        assert!(
+            runtime.assist.is_pending_remote_revoke(assist_id),
+            "N02 violation: HTTP 404 MUST retain PendingRemoteRevokeEntry!"
+        );
+
+        // Steps 1, 2, 3: malformed / mismatched / revoked:false 200 responses MUST retain pending!
+        for attempt in 1..=3 {
+            let _ = reap_expired_assist_sessions(&runtime.reaper_shared, Utc::now()).await;
+            assert!(
+                runtime.assist.is_pending_remote_revoke(assist_id),
+                "N02 violation: unacknowledged 200 response (step {attempt}) MUST retain pending entry"
+            );
+        }
+
+        // Step 4: HTTP 200 with exact matching `{ assist_id, revoked: true }` clears pending!
+        let _ = reap_expired_assist_sessions(&runtime.reaper_shared, Utc::now()).await;
+        assert!(
+            !runtime.assist.is_pending_remote_revoke(assist_id),
+            "N02: exact matching {{assist_id, revoked: true}} must clear pending entry"
+        );
+        assert_eq!(step.load(Ordering::SeqCst), 5);
+
+        let _ = srv_stop_tx.send(true);
+        srv.await.unwrap();
+        engine.shutdown().await;
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn i09_and_n08_clipboard_requests_file_download_and_correlates_file_acks_without_timeout_corruption() {
+        // I09: Verify BOTH clipboard subscription permission builders request `file_download: true`!
+        let text_sub_perm = clipboard_subscription_permissions(false);
+        assert!(text_sub_perm.tools.clipboard_read);
+        assert!(text_sub_perm.tools.clipboard_write);
+        assert!(
+            text_sub_perm.tools.file_download,
+            "I09 violation: clipboard text subscription MUST request file_download: true"
+        );
+        let offer_sub_perm = clipboard_subscription_permissions(true);
+        assert!(offer_sub_perm.tools.clipboard_read);
+        assert!(offer_sub_perm.tools.clipboard_write);
+        assert!(offer_sub_perm.tools.file_upload);
+        assert!(
+            offer_sub_perm.tools.file_download,
+            "I09 violation: clipboard file-offer subscription MUST request file_download: true"
+        );
+
+        // N08: Reproduce timeout + subsequent unrelated TextUpdate/wrong-seq ACK + concurrent
+        // second FileRequest -> ZERO cross-request ACK corruption and ZERO leftover waiters!
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let clip = Arc::new(DesktopClipboardManager::with_backend(
+            Arc::clone(&backend) as Arc<dyn ClipboardBackend>,
+        ));
+        let (mut peer_stream, local_stream) = BusStream::pair(BusStreamKind::Clipboard, 32);
+        clip.attach_subscription_stream(
+            "peer-n08".to_string(),
+            "local-n08".to_string(),
+            local_stream,
+            None,
+            Some(Uuid::new_v4()),
+            None,
+        );
+
+        // Peer sends FileOffer { seq: 10, files: [file-a] }.
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+                origin_device_id: "peer-n08".to_string(),
+                seq: 10,
+                files: vec![ClipboardFileDescriptor {
+                    id: "file-a".to_string(),
+                    name: "report.pdf".to_string(),
+                    size_bytes: 1024,
+                    is_dir: false,
+                    sha256: None,
+                }],
+            }))
+            .await
+            .unwrap();
+        let offer_ack = peer_stream.recv().await.unwrap();
+        assert!(matches!(
+            offer_ack,
+            BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 10,
+                accepted: true,
+                ..
+            })
+        ));
+
+        // Send a TextUpdate { seq: 11 } that will be acknowledged late AFTER FileRequest #1 times out!
+        let clip_text = Arc::clone(&clip);
+        let text_fut = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(60),
+                clip_text.send_and_await_ack(
+                    "peer-n08",
+                    11,
+                    ClipboardMessage::TextUpdate {
+                        origin_device_id: "local-n08".to_string(),
+                        seq: 11,
+                        sha256: sha256_hex(b"hello"),
+                        text: "hello".to_string(),
+                    },
+                ),
+            )
+            .await;
+        });
+        let text_frame = peer_stream.recv().await.unwrap();
+        assert!(matches!(
+            text_frame,
+            BusFrame::Clipboard(ClipboardMessage::TextUpdate { seq: 11, .. })
+        ));
+        text_fut.await.unwrap();
+
+        // Request 1 times out (peer never replies in 80ms) -> RAII guard MUST immediately remove waiter!
+        let req1_err = clip
+            .send_file_request_and_await_ack_with_timeout(
+                "peer-n08",
+                Uuid::new_v4(),
+                vec!["file-a".to_string()],
+                Duration::from_millis(80),
+            )
+            .await
+            .expect_err("request 1 must time out");
+        assert!(req1_err.contains("超时"));
+        let f1 = peer_stream.recv().await.unwrap();
+        assert!(matches!(
+            f1,
+            BusFrame::Clipboard(ClipboardMessage::FileRequest { .. })
+        ));
+        assert_eq!(
+            clip.pending_file_request_waiter_count("peer-n08"),
+            0,
+            "N08 violation: timed-out FileRequest waiter MUST be removed immediately by RAII WaiterGuard!"
+        );
+
+        // Now start Request 2 AND concurrent Request 3 (serialized per peer by AsyncMutex!).
+        let clip_r2 = Arc::clone(&clip);
+        let clip_r3 = Arc::clone(&clip);
+        let r2_tid = Uuid::new_v4();
+        let r3_tid = Uuid::new_v4();
+        let req2_task = tokio::spawn(async move {
+            clip_r2
+                .send_file_request_and_await_ack_with_timeout(
+                    "peer-n08",
+                    r2_tid,
+                    vec!["file-a".to_string()],
+                    Duration::from_secs(3),
+                )
+                .await
+        });
+        let req3_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            clip_r3
+                .send_file_request_and_await_ack_with_timeout(
+                    "peer-n08",
+                    r3_tid,
+                    vec!["file-a".to_string()],
+                    Duration::from_secs(3),
+                )
+                .await
+        });
+
+        // Receive ONLY Request 2 first (Request 3 must still be blocked on per-peer mutex!).
+        let f2 = peer_stream.recv().await.unwrap();
+        assert!(matches!(
+            f2,
+            BusFrame::Clipboard(ClipboardMessage::FileRequest { transfer_id, .. }) if transfer_id == r2_tid
+        ));
+
+        // Peer injects TWO unrelated/corrupting ACKs while Request 2 is waiting:
+        // (a) Late TextUpdate Ack { seq: 11, accepted: false } -> MUST BE IGNORED!
+        // (b) Out-of-order unrelated offer Ack { seq: 99, accepted: false } -> MUST BE IGNORED!
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 11,
+                accepted: false,
+                reason: Some("stale text ack must not corrupt FileRequest".to_string()),
+            }))
+            .await
+            .unwrap();
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 99,
+                accepted: false,
+                reason: Some("unrelated seq ack must not corrupt FileRequest".to_string()),
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !req2_task.is_finished(),
+            "N08 violation: unrelated TextUpdate/wrong-seq ACKs corrupted in-flight FileRequest!"
+        );
+
+        // Now send the REAL correlated ACK matching `offer_seq == 10` -> satisfies Request 2!
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 10,
+                accepted: true,
+                reason: None,
+            }))
+            .await
+            .unwrap();
+        req2_task
+            .await
+            .unwrap()
+            .expect("Request 2 must succeed on correlated offer_seq ACK");
+
+        // Now Request 3 is released and transmitted cleanly -> reply with `seq: 0, accepted: true`.
+        let f3 = peer_stream.recv().await.unwrap();
+        assert!(matches!(
+            f3,
+            BusFrame::Clipboard(ClipboardMessage::FileRequest { transfer_id, .. }) if transfer_id == r3_tid
+        ));
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 0,
+                accepted: true,
+                reason: None,
+            }))
+            .await
+            .unwrap();
+        req3_task
+            .await
+            .unwrap()
+            .expect("Request 3 must succeed cleanly after serialization");
+        assert_eq!(clip.pending_file_request_waiter_count("peer-n08"), 0);
+    }
+
+    #[tokio::test]
+    async fn i10_and_i16_pause_resume_reuses_exact_bus_handle_and_originating_session_revokes_transfer() {
+        // Part A (I10): Real end-to-end background worker pause + resume over live TLS 1.3 `:48191`
+        // BusServer proves `transfer_resume` opens a fresh `Transfer` stream on the EXACT preserved
+        // `AuthorizedBusHandle` & `transport_session_id` (ZERO second `AuthorizeSession`!) and
+        // completes with exact SHA-256 fidelity!
+        struct CountingAuthority {
+            authorize_calls: Mutex<Vec<Uuid>>,
+        }
+        #[async_trait]
+        impl SessionAuthority for CountingAuthority {
+            async fn authorize(
+                &self,
+                req: SessionAuthRequest,
+            ) -> Result<SessionAuthDecision, FoundationError> {
+                self.authorize_calls.lock().unwrap().push(req.session_id);
+                Ok(SessionAuthDecision {
+                    allowed: true,
+                    effective_permissions: req.requested_permissions,
+                    reason: "ok".to_string(),
+                })
+            }
+            async fn revoke(&self, _: &str, _: &str) -> Result<(), FoundationError> {
+                Ok(())
+            }
+            async fn revoke_session(
+                &self,
+                _: Uuid,
+                _: &str,
+                _: &str,
+            ) -> Result<(), FoundationError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("i10-i16-preserved-bus");
+        let host_root = dir.join("host_root");
+        let recv_root = dir.join("recv_root");
+        let ctrl_dir = dir.join("ctrl_dir");
+        fs::create_dir_all(&host_root).unwrap();
+        fs::create_dir_all(&recv_root).unwrap();
+        fs::create_dir_all(&ctrl_dir).unwrap();
+
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 29) % 251) as u8).collect();
+        let expected_sha = sha256_hex(&payload);
+        fs::write(host_root.join("big.bin"), &payload).unwrap();
+
+        let server_id =
+            generate_self_signed_identity("i10-host", &["127.0.0.1", "localhost"]).unwrap();
+        let ctrl_identity = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+
+        let host_tm = Arc::new(TransferManager::new(
+            TransferConfig::with_root(&host_root)
+                .with_chunk_size(32 * 1024)
+                .with_rate_limit(128 * 1024, 32 * 1024),
+        ));
+        let mut registry = BusinessRegistry::new();
+        registry.register(Arc::new(FileTransferModule::new(host_tm)));
+
+        let auth = Arc::new(CountingAuthority {
+            authorize_calls: Mutex::new(Vec::new()),
+        });
+        let server = BusServer::new(
+            BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: BusTlsServerConfig {
+                    identity: server_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(registry),
+        )
+        .with_authority(auth.clone())
+        .start()
+        .await
+        .expect("start bus server");
+
+        let mut cfg = linkpulse_core::EngineConfig::new(ctrl_dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(MemoryCredentialStore::default()),
+        )
+        .await
+        .unwrap();
+        engine
+            .trust_store()
+            .upsert_host(TrustedHostRecord {
+                device_id: "i10-host".to_string(),
+                name: "I10 Host".to_string(),
+                os: DeviceOs::Windows,
+                spki_sha256: server_id.spki_sha256.clone(),
+                origin: TrustOrigin::LanOtpQr,
+                last_known_addr: Some("127.0.0.1".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(server.local_addr().port()),
+                mac_address: None,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            })
+            .unwrap();
+        engine
+            .trust_store()
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "i10-host".to_string(),
+                client_name: "I10 Host".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: server_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: SessionPermission::control_only().to_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .unwrap();
+        sync_controller_tool_consent(
+            &engine.trust_store(),
+            &server_id.spki_sha256,
+            ToolPermission {
+                file_download: true,
+                file_upload: true,
+                ..ToolPermission::none()
+            },
+        )
+        .unwrap();
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(ctrl_dir.clone(), Duration::from_secs(60));
+        runtime
+            .prefs
+            .update_patch(&json!({ "file_receive_dir": recv_root.to_string_lossy() }))
+            .unwrap();
+        let streaming = Arc::new(LiveStreamingController::new(
+            Arc::clone(&ctrl_identity),
+            Arc::new(MemoryCredentialStore::default()),
+            None,
+        ));
+        runtime.transfers.bind_test_runtime(
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            Arc::clone(&runtime.assist),
+            Arc::clone(&runtime.prefs),
+        );
+
+        let origin_sid = Uuid::new_v4();
+        let tid = Uuid::new_v4();
+        let dest = recv_root.join("big.bin");
+        runtime
+            .transfers
+            .enqueue_for_peer_with_session(
+                "i10-host".to_string(),
+                Some(origin_sid),
+                TransferRequest {
+                    transfer_id: tid,
+                    direction: TransferDirection::Download,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: dest.to_string_lossy().to_string(),
+                    remote_dir: String::new(),
+                    conflict_policy: ConflictPolicy::Overwrite,
+                },
+                Some("big.bin".to_string()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Wait until transfer has received at least 1 chunk, then pause!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if let Some(it) = runtime
+                .transfers
+                .list_queue(Some("i10-host"))
+                .into_iter()
+                .find(|i| i.transfer_id == tid)
+            {
+                if it.transferred_bytes > 0 && it.state == TransferState::Active {
+                    runtime.transfers.pause(tid).expect("pause in-flight transfer");
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Wait until worker settles in Paused state.
+        let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < pause_deadline {
+            let item = runtime
+                .transfers
+                .list_queue(Some("i10-host"))
+                .into_iter()
+                .find(|i| i.transfer_id == tid)
+                .unwrap();
+            if item.state == TransferState::Paused {
+                // Give worker a tiny moment to exit execute_record_with_core_manager cleanly.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (orig_b, transport_b, has_preserved_bus) = runtime
+            .transfers
+            .record_session_bindings(tid)
+            .expect("bindings");
+        assert_eq!(
+            orig_b,
+            Some(origin_sid),
+            "I16 violation: bus dispatch MUST NOT overwrite originating_session_id!"
+        );
+        let transport_sid = transport_b.expect("transport_session_id must be recorded");
+        assert_ne!(transport_sid, origin_sid);
+        assert!(
+            has_preserved_bus,
+            "I10 violation: paused transfer MUST preserve live AuthorizedBusHandle!"
+        );
+        assert_eq!(auth.authorize_calls.lock().unwrap().as_slice(), &[transport_sid]);
+
+        // Resume via coordinator -> MUST reuse EXACT preserved AuthorizedBusHandle & transport_sid!
+        runtime.transfers.resume(tid).expect("resume paused transfer");
+        let done_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut final_state = TransferState::Pending;
+        while tokio::time::Instant::now() < done_deadline {
+            if let Some(it) = runtime
+                .transfers
+                .list_queue(Some("i10-host"))
+                .into_iter()
+                .find(|i| i.transfer_id == tid)
+            {
+                final_state = it.state;
+                if matches!(
+                    final_state,
+                    TransferState::Completed | TransferState::Failed | TransferState::Cancelled
+                ) {
+                    assert_eq!(
+                        final_state,
+                        TransferState::Completed,
+                        "I10 resume failed: {:?}",
+                        it.error
+                    );
+                    assert_eq!(it.sha256.as_deref(), Some(expected_sha.as_str()));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(final_state, TransferState::Completed);
+        assert_eq!(
+            auth.authorize_calls.lock().unwrap().as_slice(),
+            &[transport_sid],
+            "I10 violation: pause+resume MUST reuse the exact preserved AuthorizedBusHandle with ZERO second AuthorizeSession!"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        // Part B (I10 fail-closed when preserved bus handle died):
+        let dead_tid = Uuid::new_v4();
+        let src_dead = dir.join("dead.txt");
+        fs::write(&src_dead, b"dead-bus-test").unwrap();
+        let dead_origin = Uuid::new_v4();
+        let dead_transport = Uuid::new_v4();
+        runtime
+            .transfers
+            .enqueue_for_peer_with_session(
+                "i10-host".to_string(),
+                Some(dead_origin),
+                TransferRequest {
+                    transfer_id: dead_tid,
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: src_dead.to_string_lossy().to_string(),
+                    remote_dir: "uploads".to_string(),
+                    conflict_policy: ConflictPolicy::Overwrite,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        // Simulate paused transfer whose preserved handle died (transport_session_id set, handle cleared).
+        let _ = runtime.transfers.pause(dead_tid);
+        runtime
+            .transfers
+            .set_test_transport_session_id(dead_tid, dead_transport);
+        runtime.transfers.clear_test_paused_bus_handle(dead_tid);
+        runtime.transfers.resume(dead_tid).unwrap();
+        let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut dead_state = TransferState::Pending;
+        while tokio::time::Instant::now() < fail_deadline {
+            if let Some(it) = runtime
+                .transfers
+                .list_queue(Some("i10-host"))
+                .into_iter()
+                .find(|i| i.transfer_id == dead_tid)
+            {
+                dead_state = it.state;
+                if dead_state == TransferState::Failed {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            dead_state,
+            TransferState::Failed,
+            "I10: resume with dead/missing preserved handle MUST fail closed cleanly"
+        );
+
+        // Part C (I16): Revoking `originating_session_id` cancels transfer even when
+        // `transport_session_id` differs, while leaving unrelated sessions intact!
+        let rt_i16 = BusinessRuntime::new_with_reaper_interval(dir.join("i16"), Duration::from_secs(60));
+        let src_a = dir.join("i16_a.txt");
+        let src_b = dir.join("i16_b.txt");
+        fs::write(&src_a, b"aaa").unwrap();
+        fs::write(&src_b, b"bbb").unwrap();
+
+        let orig_a = Uuid::new_v4();
+        let trans_a = Uuid::new_v4();
+        let orig_b = Uuid::new_v4();
+        let trans_b = Uuid::new_v4();
+        let tid_a = Uuid::new_v4();
+        let tid_b = Uuid::new_v4();
+
+        rt_i16
+            .transfers
+            .enqueue_for_peer_with_session(
+                "same-host".to_string(),
+                Some(orig_a),
+                TransferRequest {
+                    transfer_id: tid_a,
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: src_a.to_string_lossy().to_string(),
+                    remote_dir: "uploads".to_string(),
+                    conflict_policy: ConflictPolicy::Rename,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        rt_i16.transfers.set_test_transport_session_id(tid_a, trans_a);
+
+        rt_i16
+            .transfers
+            .enqueue_for_peer_with_session(
+                "same-host".to_string(),
+                Some(orig_b),
+                TransferRequest {
+                    transfer_id: tid_b,
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: src_b.to_string_lossy().to_string(),
+                    remote_dir: "uploads".to_string(),
+                    conflict_policy: ConflictPolicy::Rename,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        rt_i16.transfers.set_test_transport_session_id(tid_b, trans_b);
+
+        // Revoking `orig_a` cancels transfer A even though `trans_a != orig_a`, preserving transfer B!
+        assert_eq!(rt_i16.transfers.cancel_for_session(orig_a, "assist revoked"), 1);
+        let q = rt_i16.transfers.list_queue(Some("same-host"));
+        assert_eq!(
+            q.iter().find(|i| i.transfer_id == tid_a).unwrap().state,
+            TransferState::Cancelled
+        );
+        assert_eq!(
+            q.iter().find(|i| i.transfer_id == tid_b).unwrap().state,
+            TransferState::Pending
+        );
+        // Revoking `trans_b` cancels transfer B via transport_session_id!
+        assert_eq!(rt_i16.transfers.cancel_for_session(trans_b, "bus revoked"), 1);
+        let q2 = rt_i16.transfers.list_queue(Some("same-host"));
+        assert_eq!(
+            q2.iter().find(|i| i.transfer_id == tid_b).unwrap().state,
+            TransferState::Cancelled
+        );
+
+        drop(rt_i16);
+        engine.shutdown().await;
+        drop(runtime);
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c11_host_inbound_transfer_sink_dispatches_via_shared_manager_without_active_window() {
+        let dir = temp_dir("c11-host-inbound-sink");
+        let recv_root = dir.join("recv_root");
+        fs::create_dir_all(&recv_root).unwrap();
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        runtime
+            .prefs
+            .update_patch(&json!({ "file_receive_dir": recv_root.to_string_lossy() }))
+            .unwrap();
+
+        let shared_tm = runtime.shared_transfer_manager();
+        assert!(Arc::ptr_eq(
+            &shared_tm,
+            &runtime.transfers.shared_core_manager().unwrap()
+        ));
+
+        let sample = dir.join("inbound_clip.txt");
+        fs::write(&sample, b"host inbound clipboard file").unwrap();
+
+        // 1. WITHOUT any active outbound GPU window context, `host_inbound_transfer_sink()`
+        //    cleanly dispatches inbound requests into the ONE shared core `TransferManager`!
+        let inbound_tid = Uuid::new_v4();
+        let inbound_item = runtime
+            .host_inbound_transfer_sink()
+            .enqueue(TransferRequest {
+                transfer_id: inbound_tid,
+                direction: TransferDirection::Download,
+                source_kind: TransferSourceKind::ClipboardFile,
+                local_path: sample.to_string_lossy().to_string(),
+                remote_dir: "clipboard".to_string(),
+                conflict_policy: ConflictPolicy::Rename,
+            })
+            .await
+            .expect("C11: host inbound TransferSink must succeed without active outbound window");
+        assert_eq!(inbound_item.transfer_id, inbound_tid);
+        assert!(
+            shared_tm.get_item(inbound_tid).is_some(),
+            "C11: inbound sink item MUST reside in the ONE shared TransferManager!"
+        );
+
+        // 2. Direct `DesktopTransferCoordinator::enqueue` for host inbound ClipboardFile Download
+        //    also routes through the shared manager without requiring an outbound active window!
+        let clip_dl_tid = Uuid::new_v4();
+        let clip_dl_item = runtime
+            .transfers
+            .enqueue(TransferRequest {
+                transfer_id: clip_dl_tid,
+                direction: TransferDirection::Download,
+                source_kind: TransferSourceKind::ClipboardFile,
+                local_path: sample.to_string_lossy().to_string(),
+                remote_dir: "clipboard".to_string(),
+                conflict_policy: ConflictPolicy::Rename,
+            })
+            .await
+            .expect("C11: inbound ClipboardFile Download must work without active outbound window");
+        assert_eq!(clip_dl_item.transfer_id, clip_dl_tid);
+        assert!(shared_tm.get_item(clip_dl_tid).is_some());
+
+        // 3. Outbound GPU window drop (`active_file_drop_sink`, `WindowDrop` Upload) MUST STILL
+        //    fail closed `Unauthorized` when no active connected peer session exists!
+        let (_, active_drop) = runtime.transfer_wiring();
+        let drop_err = active_drop
+            .unwrap()
+            .enqueue(TransferRequest {
+                transfer_id: Uuid::new_v4(),
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::WindowDrop,
+                local_path: sample.to_string_lossy().to_string(),
+                remote_dir: "Downloads".to_string(),
+                conflict_policy: ConflictPolicy::Rename,
+            })
+            .await
+            .expect_err("C11: outbound WindowDrop MUST fail closed without active peer session");
+        assert!(matches!(drop_err, FoundationError::Unauthorized(_)));
 
         drop(runtime);
         let _ = fs::remove_dir_all(&dir);

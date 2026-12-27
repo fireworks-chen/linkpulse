@@ -729,6 +729,19 @@ impl ViewOnlyToggleCoordinator {
     }
 }
 
+#[derive(Debug, Clone)]
+struct AccountBoundRedeemedAssist {
+    account_id: Option<String>,
+    response: AssistRedeemResponse,
+}
+
+fn normalize_account_scope(account_id: Option<&str>) -> Option<String> {
+    account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 pub struct LiveStreamingController {
     identity: Arc<ClientIdentity>,
     credential_store: Arc<dyn CredentialStore>,
@@ -736,10 +749,12 @@ pub struct LiveStreamingController {
     route_selector: Arc<UnifiedRouteSelector>,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
     pending_attempt: Arc<Mutex<Option<Arc<AttemptCancelToken>>>>,
-    /// Redeemed remote-assist grants keyed by `target_device_id`, consumed directly by
+    /// Last observed authenticated account identity for N06 cache eviction.
+    last_account_id: Mutex<Option<Option<String>>>,
+    /// Account-bound redeemed remote-assist grants keyed by `target_device_id`, consumed directly by
     /// `start_session` so assist streams use the exact redeemed grant without requesting a second one.
-    redeemed_assist_grants: Arc<Mutex<HashMap<String, AssistRedeemResponse>>>,
-    /// Single-consumption cache of verified remote-assist grants keyed by `session_id` (C12).
+    redeemed_assist_grants: Arc<Mutex<HashMap<String, AccountBoundRedeemedAssist>>>,
+    /// Single-consumption cache of verified remote-assist grants keyed by `session_id` (C12 + N06).
     /// Ensures a redeemed assist `SessionGrant` is consumed ONCE across streaming and `:48191`
     /// business bus authorization rather than failing on duplicate `/consume` calls.
     consumed_assist_grants: Arc<Mutex<HashMap<Uuid, VerifiedConsumedGrant>>>,
@@ -761,6 +776,7 @@ impl LiveStreamingController {
             route_selector: Arc::new(UnifiedRouteSelector::new()),
             active: Arc::new(Mutex::new(None)),
             pending_attempt: Arc::new(Mutex::new(None)),
+            last_account_id: Mutex::new(None),
             redeemed_assist_grants: Arc::new(Mutex::new(HashMap::new())),
             consumed_assist_grants: Arc::new(Mutex::new(HashMap::new())),
             last_launched_virtual_display: Arc::new(Mutex::new(HashMap::new())),
@@ -779,18 +795,63 @@ impl LiveStreamingController {
             .filter(|t| !t.is_empty()))
     }
 
-    /// Stores a newly redeemed remote-assist response so `start_session` consumes its exact
-    /// `SessionGrant` and verified `target_spki_sha256` directly (C12).
-    pub(crate) fn store_redeemed_assist_grant(&self, response: AssistRedeemResponse) {
+    /// Detects account identity transitions (logout, login, switch) and immediately clears all
+    /// cached redeemed and consumed remote-assist grants belonging to any prior account (N06).
+    pub(crate) fn sync_account_identity(&self, current_account_id: Option<&str>) -> bool {
+        let normalized = normalize_account_scope(current_account_id);
+        let transitioned = {
+            let mut slot = self
+                .last_account_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let changed = slot.as_ref().is_some_and(|prev| prev != &normalized);
+            *slot = Some(normalized.clone());
+            changed
+        };
+        let expected_str = normalized.as_deref().unwrap_or("");
+        if let Ok(mut guard) = self.redeemed_assist_grants.lock() {
+            guard.retain(|_, entry| entry.account_id == normalized);
+        }
+        if let Ok(mut guard) = self.consumed_assist_grants.lock() {
+            guard.retain(|_, entry| entry.account_id.trim() == expected_str);
+        }
+        transitioned
+    }
+
+    /// Stores a newly redeemed remote-assist response bound to `account_id` so `start_session`
+    /// consumes its exact `SessionGrant` and verified `target_spki_sha256` directly (C12 + N06).
+    pub(crate) fn store_redeemed_assist_grant_for_account(
+        &self,
+        account_id: Option<&str>,
+        response: AssistRedeemResponse,
+    ) {
         let target = response.target_device_id.trim().to_string();
         if target.is_empty() {
             return;
         }
+        let scope = normalize_account_scope(account_id);
+        self.sync_account_identity(scope.as_deref());
         let now = Utc::now();
         if let Ok(mut guard) = self.redeemed_assist_grants.lock() {
-            guard.retain(|_, entry| !entry.grant.revoked && entry.grant.expires_at > now);
-            guard.insert(target, response);
+            guard.retain(|_, entry| {
+                entry.account_id == scope
+                    && !entry.response.grant.revoked
+                    && entry.response.grant.expires_at > now
+            });
+            guard.insert(
+                target,
+                AccountBoundRedeemedAssist {
+                    account_id: scope,
+                    response,
+                },
+            );
         }
+    }
+
+    /// Backward-compatible wrapper storing an offline/unscoped redeemed assist grant.
+    #[allow(dead_code)]
+    pub(crate) fn store_redeemed_assist_grant(&self, response: AssistRedeemResponse) {
+        self.store_redeemed_assist_grant_for_account(None, response);
     }
 
     /// Peeks a non-expired, non-revoked redeemed assist response for `target_device_id`.
@@ -804,28 +865,51 @@ impl LiveStreamingController {
         let guard = self.redeemed_assist_grants.lock().ok()?;
         guard
             .get(target)
-            .filter(|entry| !entry.grant.revoked && entry.grant.expires_at > now)
-            .cloned()
+            .filter(|entry| !entry.response.grant.revoked && entry.response.grant.expires_at > now)
+            .map(|entry| entry.response.clone())
     }
 
-    /// Consumes (pops) a matching un-expired, non-revoked redeemed assist response for
-    /// `target_device_id` so `start_session` uses that exact grant directly without requesting a
-    /// second unrelated grant from Control Server.
+    /// Consumes (pops) a matching account-bound un-expired, non-revoked redeemed assist response
+    /// for `target_device_id` so `start_session` uses that exact grant directly without requesting
+    /// a second unrelated grant from Control Server (C12 + N06).
+    pub(crate) fn take_redeemed_assist_grant_for_account(
+        &self,
+        account_id: Option<&str>,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<AssistRedeemResponse> {
+        let scope = normalize_account_scope(account_id);
+        self.sync_account_identity(scope.as_deref());
+        let target = target_device_id.trim();
+        let mut guard = self.redeemed_assist_grants.lock().ok()?;
+        guard.retain(|_, entry| {
+            entry.account_id == scope
+                && !entry.response.grant.revoked
+                && entry.response.grant.expires_at > now
+        });
+        guard
+            .remove(target)
+            .filter(|entry| entry.account_id == scope)
+            .map(|entry| entry.response)
+    }
+
+    /// Backward-compatible wrapper taking an offline/unscoped redeemed assist grant.
+    #[allow(dead_code)]
     pub(crate) fn take_redeemed_assist_grant(
         &self,
         target_device_id: &str,
         now: DateTime<Utc>,
     ) -> Option<AssistRedeemResponse> {
-        let target = target_device_id.trim();
-        let mut guard = self.redeemed_assist_grants.lock().ok()?;
-        guard.retain(|_, entry| !entry.grant.revoked && entry.grant.expires_at > now);
-        guard.remove(target)
+        self.take_redeemed_assist_grant_for_account(None, target_device_id, now)
     }
 
     /// Records a verified single-consumed remote-assist grant so neither `streaming.rs` nor
     /// `business_commands.rs` attempts to re-consume an already-consumed single-use grant (C12).
     pub(crate) fn record_consumed_assist_grant(&self, mut verified: VerifiedConsumedGrant) {
         let now = Utc::now();
+        let scope = normalize_account_scope(Some(verified.account_id.as_str()));
+        verified.account_id = scope.clone().unwrap_or_default();
+        self.sync_account_identity(scope.as_deref());
         let canonical_prefix = format!("consumed:{}:", verified.session_id);
         if !verified.proof_signature.starts_with(&canonical_prefix) {
             verified.proof_signature = format!(
@@ -834,15 +918,59 @@ impl LiveStreamingController {
             );
         }
         if let Ok(mut guard) = self.consumed_assist_grants.lock() {
-            guard.retain(|_, entry| entry.expires_at > now);
+            guard.retain(|_, entry| {
+                entry.expires_at > now && entry.account_id == verified.account_id
+            });
             if verified.expires_at > now {
                 guard.insert(verified.session_id, verified);
             }
         }
     }
 
-    /// Returns a verified, unexpired consumed remote-assist grant for `session_id`, if already
-    /// consumed through the single authoritative path (C12).
+    /// Returns a verified, unexpired consumed remote-assist grant for `(account_id, session_id)`,
+    /// if already consumed through the single authoritative path (C12 + N06).
+    pub(crate) fn consumed_assist_grant_for_account(
+        &self,
+        account_id: Option<&str>,
+        session_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Option<VerifiedConsumedGrant> {
+        let scope = normalize_account_scope(account_id);
+        self.sync_account_identity(scope.as_deref());
+        let expected_account = scope.unwrap_or_default();
+        let mut guard = self.consumed_assist_grants.lock().ok()?;
+        guard.retain(|_, entry| entry.expires_at > now && entry.account_id == expected_account);
+        guard
+            .get(&session_id)
+            .filter(|entry| entry.account_id == expected_account)
+            .cloned()
+    }
+
+    /// Returns a verified, unexpired consumed remote-assist grant for `(account_id, target_device_id)`,
+    /// allowing `business_commands.rs` to detect media-first consumption (C12 + N06).
+    pub(crate) fn consumed_assist_grant_for_target(
+        &self,
+        account_id: Option<&str>,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<VerifiedConsumedGrant> {
+        let scope = normalize_account_scope(account_id);
+        self.sync_account_identity(scope.as_deref());
+        let expected_account = scope.unwrap_or_default();
+        let target = target_device_id.trim();
+        let mut guard = self.consumed_assist_grants.lock().ok()?;
+        guard.retain(|_, entry| entry.expires_at > now && entry.account_id == expected_account);
+        guard
+            .values()
+            .filter(|entry| {
+                entry.target_device_id == target && entry.account_id == expected_account
+            })
+            .max_by_key(|entry| entry.expires_at)
+            .cloned()
+    }
+
+    /// Backward-compatible lookup without explicit account check (returns only matching current scope).
+    #[allow(dead_code)]
     pub(crate) fn consumed_assist_grant(
         &self,
         session_id: Uuid,
@@ -871,10 +999,10 @@ impl LiveStreamingController {
         }
         if let Ok(mut guard) = self.redeemed_assist_grants.lock() {
             guard.retain(|_, entry| {
-                let id_match = entry.assist_id == assist_id;
-                let sid_match = session_id.is_some_and(|sid| entry.grant.session_id == sid);
+                let id_match = entry.response.assist_id == assist_id;
+                let sid_match = session_id.is_some_and(|sid| entry.response.grant.session_id == sid);
                 if id_match || sid_match {
-                    removed_sids.push(entry.grant.session_id);
+                    removed_sids.push(entry.response.grant.session_id);
                     false
                 } else {
                     true
@@ -901,8 +1029,8 @@ impl LiveStreamingController {
         };
         let mut expired = Vec::new();
         guard.retain(|_, entry| {
-            if entry.grant.revoked || entry.grant.expires_at <= now {
-                expired.push(entry.clone());
+            if entry.response.grant.revoked || entry.response.grant.expires_at <= now {
+                expired.push(entry.response.clone());
                 false
             } else {
                 true
@@ -1303,12 +1431,24 @@ impl LiveStreamingController {
             .filter(|&p| p > 0)
             .or_else(|| trusted_host.as_ref().and_then(|h| h.lan_ctrl_port))
             .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
-        // Security invariant (P1 first-trust poisoning guard + C12 redeemed assist grant):
+        // Security invariant (P1 first-trust poisoning guard + C12 redeemed assist grant + N06 account isolation):
         // Trust SPKI fingerprints ONLY from persisted local `TrustStore` or an actively redeemed
-        // authenticated `AssistRedeemResponse` (`target_spki_sha256`). NEVER treat unauthenticated
-        // LAN discovery or plaintext HTTP `:48191` banner SPKIs as verified trust.
-        let redeemed_assist =
-            self.take_redeemed_assist_grant(&request.target_device_id, Utc::now());
+        // authenticated `AssistRedeemResponse` (`target_spki_sha256`) belonging to the CURRENT account.
+        // NEVER treat unauthenticated LAN discovery or plaintext HTTP `:48191` banner SPKIs as verified trust.
+        let auth_snapshot = engine.auth_state();
+        let current_account_id = if auth_snapshot.authenticated {
+            auth_snapshot
+                .user
+                .map(|u| u.user_id)
+                .filter(|id| !id.trim().is_empty())
+        } else {
+            None
+        };
+        let redeemed_assist = self.take_redeemed_assist_grant_for_account(
+            current_account_id.as_deref(),
+            &request.target_device_id,
+            Utc::now(),
+        );
         let stored_trusted_spki = trusted_host
             .as_ref()
             .map(|h| h.spki_sha256.clone())
@@ -2808,6 +2948,10 @@ pub(crate) struct VerifiedConsumedGrant {
     pub(crate) expires_at: DateTime<Utc>,
     pub(crate) proof_signature: String,
     pub(crate) allowed_permissions: SessionPermission,
+    /// True when this single-use grant token was consumed by media startup (`streaming.rs`),
+    /// signaling `:48191` tool authorization to request a fresh scoped tool-only grant instead of
+    /// attempting to double-consume the spent single-use assist token (C12).
+    pub(crate) consumed_by_media: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3417,6 +3561,7 @@ async fn consume_redeemed_assist_grant_once(
     validate_session_grant_locally(grant, target_device_id, client_spki, now)?;
 
     // Check single-consumption cache first so an already-consumed assist grant is NEVER re-consumed.
+    let expected_account = normalize_account_scope(local_account_id).unwrap_or_default();
     if let Some(cache) = consumed_assist_cache {
         let cached_opt = {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -3424,6 +3569,12 @@ async fn consume_redeemed_assist_grant_once(
             guard.get(&grant.session_id).cloned()
         };
         if let Some(cached) = cached_opt {
+            if cached.account_id.trim() != expected_account {
+                return Err(
+                    "已核销远程协助缓存所属账号与当前登录账号不匹配，已按 Fail-Closed 拒绝"
+                        .to_string(),
+                );
+            }
             if cached.target_device_id != target_device_id
                 || !cached
                     .controller_spki_sha256
@@ -3507,12 +3658,13 @@ async fn consume_redeemed_assist_grant_once(
         (
             VerifiedConsumedGrant {
                 session_id: grant.session_id,
-                account_id: local_account_id.unwrap_or_default().to_string(),
+                account_id: expected_account.clone(),
                 target_device_id: grant.target_device_id.clone(),
                 controller_spki_sha256: client_spki.to_string(),
                 expires_at: effective_expires_at,
                 proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
                 allowed_permissions: grant_allowed,
+                consumed_by_media: true,
             },
             true,
         )
@@ -3524,12 +3676,13 @@ async fn consume_redeemed_assist_grant_once(
         (
             VerifiedConsumedGrant {
                 session_id: grant.session_id,
-                account_id: local_account_id.unwrap_or_default().to_string(),
+                account_id: expected_account.clone(),
                 target_device_id: grant.target_device_id.clone(),
                 controller_spki_sha256: client_spki.to_string(),
                 expires_at: grant.expires_at,
                 proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
                 allowed_permissions: grant.allowed_permissions,
+                consumed_by_media: true,
             },
             false,
         )
@@ -3659,6 +3812,7 @@ async fn prepare_session_route(
                             expires_at: effective_expires_at,
                             proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
                             allowed_permissions: grant_allowed,
+                            consumed_by_media: true,
                         });
                     }
                     Err(consume_err) => {
@@ -5154,6 +5308,7 @@ mod tests {
             expires_at: now + chrono::Duration::minutes(5),
             proof_signature: format!("consumed:{}:{spki}", valid_grant.session_id),
             allowed_permissions: SessionPermission::control_only(),
+            consumed_by_media: true,
         };
         assert_eq!(
             evaluate_session_with_auth_gate(
@@ -6311,6 +6466,7 @@ mod tests {
             expires_at: now + chrono::Duration::minutes(5),
             proof_signature: format!("consumed:{bus_sid}:{spki}"),
             allowed_permissions: bus_perms,
+            consumed_by_media: false,
         });
         let bus_grant = SessionGrant {
             session_id: bus_sid,
@@ -6461,5 +6617,159 @@ mod tests {
                 .await
         );
         assert!(ctrl.is_test_pending_attempt_cancelled());
+    }
+
+    #[tokio::test]
+    async fn c12_and_n06_media_first_tags_consumed_by_media_and_account_switch_evicts_caches() {
+        use linkpulse_core::storage::PersistedState;
+        use linkpulse_core::{DeviceRole, EngineConfig};
+        use linkpulse_proto::{AssistRedeemResponse, QualityPreset, ToolPermission, UserProfile};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("lp-w6-c12-n06-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let spki = id.spki_sha256().unwrap();
+        let target_spki =
+            "spki-5555555555555555555555555555555555555555555555555555555555555555";
+        let now = Utc::now();
+        let assist_id = Uuid::new_v4();
+        let assist_sid = Uuid::new_v4();
+        let assist_perms = SessionPermission {
+            view: true,
+            input: true,
+            tools: ToolPermission {
+                terminal: true,
+                clipboard_read: true,
+                clipboard_write: true,
+                ..ToolPermission::none()
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let consume_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let consume_hits_srv = Arc::clone(&consume_hits);
+        let spki_srv = spki.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            consume_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let body = serde_json::to_string(&ConsumeSessionResponse {
+                valid: true,
+                session_id: assist_sid,
+                target_device_id: "assist-host-mf".to_string(),
+                controller_spki_sha256: Some(spki_srv),
+                allowed_permissions: assist_perms,
+                expires_at: Some(now + chrono::Duration::minutes(5)),
+            })
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mem_store = Arc::new(MemoryCredentialStore::default());
+        mem_store
+            .save(&PersistedState {
+                server_url: format!("http://{addr}"),
+                access_token: Some("jwt-account-alice".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-alice".to_string(),
+                    account: "alice@example.com".to_string(),
+                    display_name: "Alice".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "ctrl-alice".to_string(),
+                device_name: Some("Alice Laptop".to_string()),
+            })
+            .unwrap();
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.role = DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, mem_store.clone())
+            .await
+            .unwrap();
+
+        let ctrl = LiveStreamingController::new(Arc::clone(&id), mem_store.clone(), None);
+        let grant = SessionGrant {
+            session_id: assist_sid,
+            target_device_id: "assist-host-mf".to_string(),
+            token: "lpa_single_use_media_first".to_string(),
+            expires_at: now + chrono::Duration::minutes(5),
+            candidates: vec![ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: "192.168.1.99:48189".to_string(),
+                priority: 100,
+            }],
+            controller_spki_sha256: Some(spki.clone()),
+            allowed_permissions: assist_perms,
+            revoked: false,
+        };
+        ctrl.store_redeemed_assist_grant_for_account(
+            Some("user-alice"),
+            AssistRedeemResponse {
+                assist_id,
+                target_device_id: "assist-host-mf".to_string(),
+                target_spki_sha256: Some(target_spki.to_string()),
+                grant: grant.clone(),
+            },
+        );
+
+        let (verified, has_sig) = consume_redeemed_assist_grant_once(
+            &grant,
+            "assist-host-mf",
+            &spki,
+            true,
+            &format!("http://{addr}"),
+            Some("user-alice"),
+            mem_store.as_ref(),
+            Some(&ctrl.consumed_assist_grants),
+        )
+        .await
+        .expect("media-first consume must succeed once");
+        srv.await.unwrap();
+
+        assert!(has_sig);
+        assert_eq!(consume_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            verified.consumed_by_media,
+            "C12: media-first consumption MUST tag consumed_by_media = true"
+        );
+        let cached = ctrl
+            .consumed_assist_grant_for_target(Some("user-alice"), "assist-host-mf", now)
+            .expect("consumed grant must be visible for Account Alice");
+        assert!(cached.consumed_by_media);
+        assert_eq!(cached.session_id, assist_sid);
+
+        // N06: Account switch to Bob MUST immediately evict Alice's redeemed & consumed caches!
+        assert!(
+            ctrl.consumed_assist_grant_for_account(Some("user-bob"), assist_sid, now)
+                .is_none(),
+            "N06 violation: Account Bob must never see Account Alice's consumed assist grant"
+        );
+        assert!(
+            ctrl.take_redeemed_assist_grant_for_account(Some("user-bob"), "assist-host-mf", now)
+                .is_none(),
+            "N06 violation: Account Bob must never take Account Alice's redeemed assist grant"
+        );
+        // Switching back to Alice confirms prior caches were evicted cleanly, not merely hidden.
+        assert!(ctrl
+            .consumed_assist_grant_for_account(Some("user-alice"), assist_sid, now)
+            .is_none());
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
