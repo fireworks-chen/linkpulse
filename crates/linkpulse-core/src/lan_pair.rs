@@ -828,6 +828,8 @@ struct LanPairState {
     host_control: Arc<dyn HostControlContract>,
     cipher: Arc<dyn OtpEnvelopeCipher>,
     incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+    /// Immutable SPKI SHA-256 of the TLS 1.3 server certificate when started via `start_tls`/`bind_tls`.
+    tls_cert_spki: Option<String>,
 }
 
 /// Embedded lightweight HTTP LAN pairing control server (default `0.0.0.0:48191`).
@@ -988,7 +990,7 @@ impl LanPairingServer {
                 "配对元数据 host_spki_sha256 与 TLS 服务端证书指纹不一致".to_string(),
             ));
         }
-        meta.host_spki_sha256 = cert_spki;
+        meta.host_spki_sha256 = cert_spki.clone();
 
         let rustls_cfg = tls
             .build_server_config()
@@ -1021,6 +1023,7 @@ impl LanPairingServer {
             host_control,
             cipher,
             incoming_tx,
+            tls_cert_spki: Some(cert_spki),
         });
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1110,6 +1113,7 @@ impl LanPairingServer {
             host_control,
             cipher,
             incoming_tx,
+            tls_cert_spki: None,
         });
 
         let router = build_lan_pair_router(Arc::clone(&state));
@@ -1144,6 +1148,14 @@ impl LanPairingServer {
 
     pub fn port(&self) -> u16 {
         self.local_addr.port()
+    }
+
+    pub fn is_tls_enabled(&self) -> bool {
+        self.state.tls_cert_spki.is_some()
+    }
+
+    pub fn tls_spki_sha256(&self) -> Option<&str> {
+        self.state.tls_cert_spki.as_deref()
     }
 
     pub fn set_allow_remote(&self, allow: bool) {
@@ -1193,8 +1205,12 @@ impl LanPairingServer {
             .inner
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(spki) = spki_sha256.filter(|s| !s.trim().is_empty()) {
-            guard.meta.host_spki_sha256 = spki;
+        // When running over TLS 1.3, the socket's actual TLS certificate SPKI is immutable and
+        // authoritative so SPKI-pinned clients never observe banner/redeem fingerprint drift.
+        if self.state.tls_cert_spki.is_none() {
+            if let Some(spki) = spki_sha256.filter(|s| !s.trim().is_empty()) {
+                guard.meta.host_spki_sha256 = spki;
+            }
         }
         if let Some(mut caps) = capabilities {
             caps.lan_ctrl_port = self.local_addr.port();
@@ -1639,11 +1655,13 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
     };
 
     if let Ok(runtime_status) = state.host_control.status().await {
-        if let Some(spki) = runtime_status
-            .host_spki_sha256
-            .filter(|s| !s.trim().is_empty())
-        {
-            meta.host_spki_sha256 = spki;
+        if state.tls_cert_spki.is_none() {
+            if let Some(spki) = runtime_status
+                .host_spki_sha256
+                .filter(|s| !s.trim().is_empty())
+            {
+                meta.host_spki_sha256 = spki;
+            }
         }
         if runtime_status.engine_installed || runtime_status.engine_running {
             let mut caps = runtime_status.capabilities;
@@ -1749,10 +1767,15 @@ async fn handle_pair_request(
         ));
     }
 
-    let mut host_spki_sha256 = meta.host_spki_sha256.clone();
-    if let Ok(st) = state.host_control.status().await {
-        if let Some(spki) = st.host_spki_sha256.filter(|s| !s.trim().is_empty()) {
-            host_spki_sha256 = spki;
+    let mut host_spki_sha256 = state
+        .tls_cert_spki
+        .clone()
+        .unwrap_or_else(|| meta.host_spki_sha256.clone());
+    if state.tls_cert_spki.is_none() {
+        if let Ok(st) = state.host_control.status().await {
+            if let Some(spki) = st.host_spki_sha256.filter(|s| !s.trim().is_empty()) {
+                host_spki_sha256 = spki;
+            }
         }
     }
     if host_spki_sha256.trim().is_empty() {
@@ -2089,12 +2112,17 @@ async fn handle_pair_redeem(
         }
     };
 
-    let mut host_spki_sha256 = meta.host_spki_sha256.clone();
+    let mut host_spki_sha256 = state
+        .tls_cert_spki
+        .clone()
+        .unwrap_or_else(|| meta.host_spki_sha256.clone());
     let mut stream_http_port = meta.stream_http_port;
     let mut stream_https_port = meta.stream_https_port;
     if let Ok(st) = state.host_control.status().await {
-        if let Some(spki) = st.host_spki_sha256.filter(|s| !s.trim().is_empty()) {
-            host_spki_sha256 = spki;
+        if state.tls_cert_spki.is_none() {
+            if let Some(spki) = st.host_spki_sha256.filter(|s| !s.trim().is_empty()) {
+                host_spki_sha256 = spki;
+            }
         }
         if st.engine_installed || st.engine_running {
             stream_http_port = st.capabilities.stream_http_port;
@@ -2305,14 +2333,24 @@ pub async fn poll_lan_pair_status(
     decode_lan_response(resp).await
 }
 
-/// Redeems a host-issued 6-digit trust code / QR URI via legacy plaintext `POST /lp/v1/pair/redeem` (`.no_proxy()`).
+/// Redeems a host-issued 6-digit trust code via strict **TLS 1.3 + ALPN `h2` + full SPKI pinning**.
 ///
-/// **Security warning**: This legacy compatibility function does NOT verify the server's TLS SPKI
-/// fingerprint prior to transmitting `req.code`. Whenever a host SPKI fingerprint is known (e.g.
-/// from QR `fp=` or TrustStore), callers MUST use [`redeem_lan_trust_code_pinned`] so that the
-/// server's TLS 1.3 certificate SPKI is verified in constant time BEFORE any trust code bytes leave
-/// the controller.
+/// Always delegates to [`redeem_lan_trust_code_pinned`] so that the server's complete 64-hex SPKI
+/// SHA-256 fingerprint is verified in constant time during the TLS 1.3 handshake **BEFORE** any
+/// trust-code bytes are transmitted. Plaintext HTTP redemption is disabled in production builds.
 pub async fn redeem_lan_trust_code(
+    host: &str,
+    lan_ctrl_port: u16,
+    expected_host_spki_sha256: &str,
+    req: &LanRedeemRequest,
+) -> Result<LanRedeemResponse, LanPairError> {
+    redeem_lan_trust_code_pinned(host, lan_ctrl_port, expected_host_spki_sha256, req).await
+}
+
+/// Test-only plaintext HTTP redemption helper explicitly scoped to `#[cfg(test)]` for legacy
+/// unit tests exercising [`LanPairingServer::bind`] rate-limiting / PEM-validation handlers.
+#[cfg(test)]
+async fn redeem_lan_trust_code_plaintext_for_test(
     host: &str,
     lan_ctrl_port: u16,
     req: &LanRedeemRequest,
@@ -3443,7 +3481,7 @@ mod tests {
                 account_assertion: None,
             };
             assert!(matches!(
-                redeem_lan_trust_code("127.0.0.1", port, &bad_redeem).await,
+                redeem_lan_trust_code_plaintext_for_test("127.0.0.1", port, &bad_redeem).await,
                 Err(LanPairError::Remote { status: 400, .. })
             ));
         }
@@ -3724,20 +3762,20 @@ mod tests {
         };
 
         assert!(matches!(
-            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(wrong_code)).await,
+            redeem_lan_trust_code_plaintext_for_test("127.0.0.1", port, &make_redeem(wrong_code)).await,
             Err(LanPairError::InvalidTrustCode)
         ));
         assert!(matches!(
-            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(wrong_code)).await,
+            redeem_lan_trust_code_plaintext_for_test("127.0.0.1", port, &make_redeem(wrong_code)).await,
             Err(LanPairError::InvalidTrustCode)
         ));
         assert!(matches!(
-            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(wrong_code)).await,
+            redeem_lan_trust_code_plaintext_for_test("127.0.0.1", port, &make_redeem(wrong_code)).await,
             Err(LanPairError::RateLimited)
         ));
         // Even the previously valid code is now rejected during cooldown!
         assert!(matches!(
-            redeem_lan_trust_code("127.0.0.1", port, &make_redeem(&ticket.code)).await,
+            redeem_lan_trust_code_plaintext_for_test("127.0.0.1", port, &make_redeem(&ticket.code)).await,
             Err(LanPairError::RateLimited)
         ));
 
@@ -4031,7 +4069,7 @@ mod tests {
             client_cert_pem: client_id.cert_pem.clone().unwrap(),
             account_assertion: None,
         };
-        let mitm_err = redeem_lan_trust_code_pinned(
+        let mitm_err = redeem_lan_trust_code(
             "127.0.0.1",
             mitm_port,
             &parsed_qr.host_spki_sha256,
@@ -4042,7 +4080,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), mitm_task).await;
         assert_eq!(mitm_bytes.load(Ordering::SeqCst), 0);
 
-        // Legitimate TLS 1.3 pinned banner + redeem succeeds.
+        // Legitimate TLS 1.3 pinned banner + default redeem_lan_trust_code (pinned) succeeds.
         let banner = fetch_lan_host_banner_pinned(
             "127.0.0.1",
             server.port(),
@@ -4052,7 +4090,7 @@ mod tests {
         .expect("fetch pinned banner");
         assert_eq!(banner.host_spki_sha256, legit_host.spki_sha256);
 
-        let redeemed = redeem_lan_trust_code_pinned(
+        let redeemed = redeem_lan_trust_code(
             "127.0.0.1",
             server.port(),
             &parsed_qr.host_spki_sha256,

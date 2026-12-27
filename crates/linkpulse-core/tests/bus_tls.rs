@@ -370,6 +370,9 @@ async fn tls13_alpn_h2_connect_and_control_hello_ping_pong() {
         },
     };
     let handle = BusServer::new(server_cfg, registry)
+        .with_authority(Arc::new(StaticAuthority::new(
+            SessionPermission::control_only(),
+        )))
         .start()
         .await
         .expect("start bus server");
@@ -865,7 +868,7 @@ async fn revoke_broadcasts_cancel_and_terminates_all_session_streams() {
         },
         Arc::new(reg),
     )
-    .with_default_permission_cap(full_perm)
+    .with_authority(Arc::new(StaticAuthority::new(full_perm)))
     .start()
     .await
     .expect("start revoke server");
@@ -1000,7 +1003,8 @@ async fn revoke_broadcasts_cancel_and_terminates_all_session_streams() {
 
     let revoked_count = handle
         .revoke_spki(&client_b.spki_sha256, "host-admin-revoke")
-        .await;
+        .await
+        .expect("host-side revoke_spki should succeed");
     assert_eq!(revoked_count, 1);
     tokio::time::timeout(Duration::from_secs(2), async {
         while !*term_cancelled_rx.borrow() {
@@ -1058,7 +1062,7 @@ async fn transfer_token_bucket_and_concurrency_cap_protect_high_priority_streams
         },
         Arc::new(reg),
     )
-    .with_default_permission_cap(full_perm)
+    .with_authority(Arc::new(StaticAuthority::new(full_perm)))
     .with_scheduler_config(sched_cfg)
     .start()
     .await
@@ -1311,5 +1315,896 @@ async fn first_pair_verifies_tls_spki_before_sending_trust_code_and_blocks_mitm(
     assert_eq!(otp.passphrase, "tls-pinned-otp-passphrase");
 
     legit_server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bus_server_without_authority_fails_closed_for_authorize_and_business_streams() {
+    let host_id =
+        generate_self_signed_identity("host-no-auth", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-no-auth", &["localhost", "127.0.0.1"]).unwrap();
+
+    let term_invocations = Arc::new(AtomicUsize::new(0));
+    let mut reg = BusinessRegistry::new();
+    reg.register(Arc::new(EchoTerminalModule {
+        invocations: Arc::clone(&term_invocations),
+        cancelled_tx: watch::channel(false).0,
+    }));
+
+    let full_perm = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(reg),
+    )
+    // Even if default_permission_cap was set, missing SessionAuthority MUST fail closed!
+    .with_default_permission_cap(full_perm)
+    .start()
+    .await
+    .expect("start bus server without authority");
+
+    let client = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .expect("connect");
+
+    let mut control = client.open_stream(BusStreamKind::Control).await.unwrap();
+    let auth_res = client
+        .authorize_session(&mut control, Uuid::new_v4(), None, full_perm)
+        .await
+        .expect("receive AuthorizeResult");
+    match auth_res {
+        ControlMessage::AuthorizeResult {
+            allowed,
+            effective_permissions,
+            ..
+        } => {
+            assert!(
+                !allowed,
+                "BusServer without SessionAuthority MUST fail closed and deny AuthorizeSession"
+            );
+            assert_eq!(effective_permissions, SessionPermission::deny_all());
+        }
+        other => panic!("expected AuthorizeResult, got {other:?}"),
+    }
+
+    for kind in [BusStreamKind::Events, BusStreamKind::Terminal] {
+        let res = client.open_stream(kind).await;
+        assert!(
+            matches!(res, Err(FoundationError::Unauthorized(_))),
+            "expected Unauthorized for {kind:?} without SessionAuthority, got {res:?}"
+        );
+    }
+    assert_eq!(term_invocations.load(Ordering::SeqCst), 0);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn authorize_session_rejects_unverified_grant_token_even_for_trusted_controller() {
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::{TrustOrigin, TrustedControllerRecord};
+
+    let dir = std::env::temp_dir().join(format!("lp-bus-grant-reject-{}", Uuid::new_v4()));
+    let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+    let host_id =
+        generate_self_signed_identity("host-grant", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-grant", &["localhost", "127.0.0.1"]).unwrap();
+
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_id.device_id.clone(),
+                client_name: "Trusted Ctrl".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed trusted controller");
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(BusinessRegistry::new()),
+    )
+    .with_authority(authority)
+    .start()
+    .await
+    .expect("start bus server");
+
+    let client = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .expect("connect");
+
+    let mut control = client.open_stream(BusStreamKind::Control).await.unwrap();
+    let res = client
+        .authorize_session(
+            &mut control,
+            Uuid::new_v4(),
+            Some("forged-invalid-grant-token".to_string()),
+            SessionPermission::control_only(),
+        )
+        .await
+        .expect("receive AuthorizeResult");
+    match res {
+        ControlMessage::AuthorizeResult {
+            allowed,
+            effective_permissions,
+            ..
+        } => {
+            assert!(
+                !allowed,
+                "forged/unverified grant_token MUST NOT be ignored or downgraded to local trust"
+            );
+            assert_eq!(effective_permissions, SessionPermission::deny_all());
+        }
+        other => panic!("expected AuthorizeResult, got {other:?}"),
+    }
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn control_revoke_denies_cross_device_and_unauthenticated_and_allows_self_only() {
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::{TrustOrigin, TrustedControllerRecord};
+
+    let dir = std::env::temp_dir().join(format!("lp-bus-cross-revoke-{}", Uuid::new_v4()));
+    let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+    let host_id =
+        generate_self_signed_identity("host-xrev", &["localhost", "127.0.0.1"]).unwrap();
+    let client_a =
+        generate_self_signed_identity("ctrl-a", &["localhost", "127.0.0.1"]).unwrap();
+    let client_b =
+        generate_self_signed_identity("ctrl-b", &["localhost", "127.0.0.1"]).unwrap();
+
+    for c in [&client_a, &client_b] {
+        trust_store
+            .upsert_controller_with_tools(
+                TrustedControllerRecord {
+                    client_device_id: c.device_id.clone(),
+                    client_name: c.device_id.clone(),
+                    client_os: DeviceOs::Macos,
+                    client_spki_sha256: c.spki_sha256.clone(),
+                    engine_client_uuid: None,
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    origin: TrustOrigin::LanInteractive,
+                    account_id: None,
+                    trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                    last_seen_at: None,
+                },
+                ToolPermission::all_enabled(),
+            )
+            .expect("seed controller");
+    }
+
+    let mut reg = BusinessRegistry::new();
+    reg.register(Arc::new(EchoTerminalModule {
+        invocations: Arc::new(AtomicUsize::new(0)),
+        cancelled_tx: watch::channel(false).0,
+    }));
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(reg),
+    )
+    .with_authority(authority)
+    .start()
+    .await
+    .expect("start bus server");
+
+    let full_perm = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+
+    // Connect & authorize victim client_b with an active Terminal stream.
+    let conn_b = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_b,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_b = conn_b.open_stream(BusStreamKind::Control).await.unwrap();
+    conn_b
+        .authorize_session(&mut ctrl_b, Uuid::new_v4(), None, full_perm)
+        .await
+        .unwrap();
+    let mut term_b = conn_b.open_stream(BusStreamKind::Terminal).await.unwrap();
+    let term_b_id = Uuid::new_v4();
+    term_b
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id: term_b_id,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), term_b.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    // 1. Unauthenticated connection attempts to revoke client_b (and itself) -> MUST be rejected.
+    let conn_a = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_a,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_a = conn_a.open_stream(BusStreamKind::Control).await.unwrap();
+    conn_a
+        .revoke(&mut ctrl_a, client_b.spki_sha256.clone(), Some("unauth".to_string()))
+        .await
+        .unwrap();
+    let unauth_reply = tokio::time::timeout(Duration::from_secs(2), ctrl_a.recv())
+        .await
+        .expect("unauth revoke reply timeout")
+        .expect("unauth revoke reply frame");
+    assert!(
+        matches!(unauth_reply, BusFrame::Control(ControlMessage::Error { .. })),
+        "unauthenticated Revoke must return Error, got {unauth_reply:?}"
+    );
+    assert!(trust_store.get_controller_by_spki(&client_b.spki_sha256).is_some());
+    assert!(!handle.is_spki_revoked(&client_b.spki_sha256));
+
+    // 2. Authenticated client_a attempts cross-device revoke targeting client_b -> MUST be rejected with Unauthorized!
+    conn_a
+        .authorize_session(&mut ctrl_a, Uuid::new_v4(), None, full_perm)
+        .await
+        .unwrap();
+    let cross_res = conn_a
+        .revoke_and_wait(
+            &mut ctrl_a,
+            client_b.spki_sha256.clone(),
+            Some("malicious cross revoke".to_string()),
+        )
+        .await;
+    assert!(
+        matches!(cross_res, Err(FoundationError::Unauthorized(_))),
+        "cross-device Revoke must be rejected with FoundationError::Unauthorized, got {cross_res:?}"
+    );
+
+    // Victim client_b MUST remain trusted in TrustStore, not revoked, and its Terminal still works!
+    assert!(
+        trust_store
+            .get_controller_by_spki(&client_b.spki_sha256)
+            .is_some(),
+        "victim client_b must NOT be purged from TrustStore by another peer"
+    );
+    assert!(!handle.is_spki_revoked(&client_b.spki_sha256));
+    term_b
+        .send(BusFrame::Terminal(TerminalMessage::Input {
+            terminal_id: term_b_id,
+            data_b64: "cGluZw==".to_string(),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term_b.recv())
+            .await
+            .unwrap()
+            .is_some(),
+        "victim client_b terminal stream must remain alive after rejected cross-device revoke"
+    );
+
+    // 3. Authenticated client_a self-revoke succeeds and removes ONLY client_a!
+    conn_a
+        .revoke(&mut ctrl_a, client_a.spki_sha256.clone(), Some("self-exit".to_string()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(handle.is_spki_revoked(&client_a.spki_sha256));
+    assert!(trust_store.get_controller_by_spki(&client_a.spki_sha256).is_none());
+    assert!(trust_store.get_controller_by_spki(&client_b.spki_sha256).is_some());
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn authority_revoke_broadcast_terminates_active_bus_sessions_even_on_persist_error() {
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::{TrustOrigin, TrustedControllerRecord};
+
+    let dir = std::env::temp_dir().join(format!("lp-bus-auth-bcast-rev-{}", Uuid::new_v4()));
+    let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+    let host_id =
+        generate_self_signed_identity("host-bcast", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-bcast", &["localhost", "127.0.0.1"]).unwrap();
+
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_id.device_id.clone(),
+                client_name: "Bcast Ctrl".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed controller");
+
+    let (term_cancelled_tx, mut term_cancelled_rx) = watch::channel(false);
+    let mut reg = BusinessRegistry::new();
+    reg.register(Arc::new(EchoTerminalModule {
+        invocations: Arc::new(AtomicUsize::new(0)),
+        cancelled_tx: term_cancelled_tx,
+    }));
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(reg),
+    )
+    .with_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start bus server");
+
+    let full_perm = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+    let conn = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl = conn.open_stream(BusStreamKind::Control).await.unwrap();
+    conn.authorize_session(&mut ctrl, Uuid::new_v4(), None, full_perm)
+        .await
+        .unwrap();
+    let mut term = conn.open_stream(BusStreamKind::Terminal).await.unwrap();
+    term.send(BusFrame::Terminal(TerminalMessage::Open {
+        terminal_id: Uuid::new_v4(),
+        cols: 80,
+        rows: 24,
+        shell: None,
+        cwd: None,
+    }))
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), term.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    // Force deterministic TrustStore persistence failure before host-local admin revoke!
+    std::fs::remove_file(trust_store.path()).unwrap();
+    std::fs::create_dir(trust_store.path()).unwrap();
+
+    let revoke_err = authority
+        .revoke(&client_id.spki_sha256, "host-local-admin-revoke")
+        .await;
+    assert!(
+        matches!(revoke_err, Err(FoundationError::Io(_))),
+        "TrustStore persistence failure must return Err(Io), got {revoke_err:?}"
+    );
+
+    // BusServer subscribed to DefaultSessionAuthority MUST terminate the active Terminal stream immediately!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !*term_cancelled_rx.borrow() {
+            term_cancelled_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("BusServer must receive DefaultSessionAuthority revocation broadcast and cancel Terminal");
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term.recv())
+            .await
+            .expect("term close timeout")
+            .is_none(),
+        "client terminal stream must close after authority revocation broadcast"
+    );
+    assert!(handle.is_spki_revoked(&client_id.spki_sha256));
+    assert!(matches!(
+        conn.open_stream(BusStreamKind::Terminal).await,
+        Err(FoundationError::Revoked(_))
+    ));
+
+    // Also verify BusServerHandle::revoke_spki never swallows TrustStore persistence errors
+    // while still cancelling active sessions FIRST.
+    let client_b =
+        generate_self_signed_identity("ctrl-bcast-2", &["localhost", "127.0.0.1"]).unwrap();
+    // Temporarily restore trust store file to seed client_b, then break persistence again.
+    std::fs::remove_dir(trust_store.path()).unwrap();
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_b.device_id.clone(),
+                client_name: "Bcast Ctrl 2".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_b.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed client_b");
+
+    let conn_b = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_b,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_b = conn_b.open_stream(BusStreamKind::Control).await.unwrap();
+    conn_b
+        .authorize_session(&mut ctrl_b, Uuid::new_v4(), None, full_perm)
+        .await
+        .unwrap();
+    let mut term_b = conn_b.open_stream(BusStreamKind::Terminal).await.unwrap();
+    term_b
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id: Uuid::new_v4(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), term_b.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    // Break TrustStore persistence again and call handle.revoke_spki -> must cancel stream AND return Err(Io)!
+    std::fs::remove_file(trust_store.path()).unwrap();
+    std::fs::create_dir(trust_store.path()).unwrap();
+    let bus_revoke_err = handle
+        .revoke_spki(&client_b.spki_sha256, "host-bus-revoke-persist-fail")
+        .await;
+    assert!(
+        matches!(bus_revoke_err, Err(FoundationError::Io(_))),
+        "BusServerHandle::revoke_spki MUST NOT swallow TrustStore persistence errors, got {bus_revoke_err:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term_b.recv())
+            .await
+            .expect("term_b close timeout")
+            .is_none(),
+        "active stream must still be terminated even when revoke_spki persistence fails"
+    );
+    assert!(handle.is_spki_revoked(&client_b.spki_sha256));
+
+    // Also verify remote Control self-revoke surfaces TrustStore persistence error while still
+    // immediately cancelling active logical streams.
+    let client_c =
+        generate_self_signed_identity("ctrl-bcast-3", &["localhost", "127.0.0.1"]).unwrap();
+    std::fs::remove_dir(trust_store.path()).unwrap();
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_c.device_id.clone(),
+                client_name: "Bcast Ctrl 3".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_c.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed client_c");
+
+    let conn_c = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_c,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_c = conn_c.open_stream(BusStreamKind::Control).await.unwrap();
+    conn_c
+        .authorize_session(&mut ctrl_c, Uuid::new_v4(), None, full_perm)
+        .await
+        .unwrap();
+    let mut term_c = conn_c.open_stream(BusStreamKind::Terminal).await.unwrap();
+    term_c
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id: Uuid::new_v4(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), term_c.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    std::fs::remove_file(trust_store.path()).unwrap();
+    std::fs::create_dir(trust_store.path()).unwrap();
+    let self_rev_res = conn_c
+        .revoke_and_wait(
+            &mut ctrl_c,
+            client_c.spki_sha256.clone(),
+            Some("self-revoke-persist-fail".to_string()),
+        )
+        .await;
+    assert!(
+        matches!(self_rev_res, Err(FoundationError::Io(_))),
+        "self-revoke must surface TrustStore persistence error, got {self_rev_res:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term_c.recv())
+            .await
+            .expect("term_c close timeout")
+            .is_none(),
+        "active stream must still close when self-revoke persistence fails"
+    );
+    assert!(handle.is_spki_revoked(&client_c.spki_sha256));
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn authorize_session_verifies_grant_token_spki_intersection_and_single_use() {
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::foundation::bus::BusAuthCredential;
+    use linkpulse_core::{
+        AccountDirectoryProvider, AuthGateError, CoreError, TrustOrigin, TrustedControllerRecord,
+    };
+    use linkpulse_proto::{AccountTrustAssertion, DeviceInfo, RemoteAuthPolicy, SessionGrant};
+
+    struct TestAcctProvider {
+        local_account: String,
+    }
+    #[async_trait]
+    impl AccountDirectoryProvider for TestAcctProvider {
+        async fn current_account_id(&self) -> Option<String> {
+            Some(self.local_account.clone())
+        }
+        async fn verify_assertion(
+            &self,
+            assertion: &AccountTrustAssertion,
+            expected_client_spki: &str,
+        ) -> Result<String, AuthGateError> {
+            if assertion.client_spki_sha256 != expected_client_spki {
+                return Err(AuthGateError::AccountAssertionInvalid("spki".to_string()));
+            }
+            if assertion.signature != "valid-bus-sig" {
+                return Err(AuthGateError::AccountAssertionInvalid("sig".to_string()));
+            }
+            Ok(assertion.account_id.clone())
+        }
+        async fn list_account_devices(&self) -> Result<Vec<DeviceInfo>, CoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("lp-bus-grant-intersect-{}", Uuid::new_v4()));
+    let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+    let host_id =
+        generate_self_signed_identity("host-grant-2", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-grant-2", &["localhost", "127.0.0.1"]).unwrap();
+    let other_client =
+        generate_self_signed_identity("ctrl-other-2", &["localhost", "127.0.0.1"]).unwrap();
+
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_id.device_id.clone(),
+                client_name: "Grant Ctrl".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed controller");
+
+    let mut reg = BusinessRegistry::new();
+    reg.register(Arc::new(EchoTerminalModule {
+        invocations: Arc::new(AtomicUsize::new(0)),
+        cancelled_tx: watch::channel(false).0,
+    }));
+    reg.register(Arc::new(EchoClipboardModule));
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(reg),
+    )
+    .with_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start bus server");
+
+    let conn = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl = conn.open_stream(BusStreamKind::Control).await.unwrap();
+
+    let full_req = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+
+    // 1. Whitespace-only grant_token is rejected (never downgraded to None).
+    let empty_res = conn
+        .authorize_session(&mut ctrl, Uuid::new_v4(), Some("   ".to_string()), full_req)
+        .await
+        .unwrap();
+    assert!(matches!(
+        empty_res,
+        ControlMessage::AuthorizeResult { allowed: false, .. }
+    ));
+
+    // 2. Grant bound to another controller SPKI is rejected even with valid token.
+    let wrong_spki_sid = Uuid::new_v4();
+    authority.register_grant(SessionGrant {
+        session_id: wrong_spki_sid,
+        target_device_id: host_id.device_id.clone(),
+        token: "tok-wrong-spki".to_string(),
+        expires_at: Utc::now() + ChronoDuration::minutes(5),
+        candidates: Vec::new(),
+        controller_spki_sha256: Some(other_client.spki_sha256.clone()),
+        allowed_permissions: full_req,
+        revoked: false,
+    });
+    let wrong_spki_res = conn
+        .authorize_session(
+            &mut ctrl,
+            wrong_spki_sid,
+            Some("tok-wrong-spki".to_string()),
+            full_req,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        wrong_spki_res,
+        ControlMessage::AuthorizeResult { allowed: false, .. }
+    ));
+
+    // 3. Valid grant restricts permissions down to clipboard_read ONLY (no terminal, no input).
+    let valid_sid = Uuid::new_v4();
+    let grant_scope = SessionPermission {
+        view: true,
+        input: false,
+        tools: ToolPermission {
+            clipboard_read: true,
+            clipboard_write: false,
+            file_upload: false,
+            file_download: false,
+            terminal: false,
+            port_mapping: false,
+        },
+    };
+    authority.register_grant(SessionGrant {
+        session_id: valid_sid,
+        target_device_id: host_id.device_id.clone(),
+        token: "tok-valid-once".to_string(),
+        expires_at: Utc::now() + ChronoDuration::minutes(5),
+        candidates: Vec::new(),
+        controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+        allowed_permissions: grant_scope,
+        revoked: false,
+    });
+
+    let ok_res = conn
+        .authorize_session(
+            &mut ctrl,
+            valid_sid,
+            Some("tok-valid-once".to_string()),
+            full_req,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_res,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions: grant_scope,
+            reason: None,
+        }
+    );
+
+    // Terminal is denied by grant intersection; Clipboard succeeds!
+    assert!(matches!(
+        conn.open_stream(BusStreamKind::Terminal).await,
+        Err(FoundationError::Unauthorized(_))
+    ));
+    let mut cb = conn
+        .open_stream(BusStreamKind::Clipboard)
+        .await
+        .expect("clipboard allowed by grant");
+    cb.send(BusFrame::Clipboard(ClipboardMessage::TextUpdate {
+        origin_device_id: client_id.device_id.clone(),
+        seq: 1,
+        sha256: "h".to_string(),
+        text: "ok".to_string(),
+    }))
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), cb.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    // 4. Replaying the one-time grant_token MUST fail!
+    let replay_res = conn
+        .authorize_session(
+            &mut ctrl,
+            valid_sid,
+            Some("tok-valid-once".to_string()),
+            full_req,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay_res,
+        ControlMessage::AuthorizeResult { allowed: false, .. }
+    ));
+
+    // 5. Under SameAccountRequired, BusAuthCredential forwards both grant_token & account_assertion.
+    trust_store
+        .set_auth_policy(RemoteAuthPolicy::SameAccountRequired)
+        .expect("strict policy");
+    authority.set_account_context(
+        Some("user-alice".to_string()),
+        Some(Arc::new(TestAcctProvider {
+            local_account: "user-alice".to_string(),
+        })),
+    );
+    let strict_sid = Uuid::new_v4();
+    authority.register_grant(SessionGrant {
+        session_id: strict_sid,
+        target_device_id: host_id.device_id.clone(),
+        token: "tok-strict".to_string(),
+        expires_at: Utc::now() + ChronoDuration::minutes(5),
+        candidates: Vec::new(),
+        controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+        allowed_permissions: SessionPermission::view_only(),
+        revoked: false,
+    });
+    let now = Utc::now();
+    let cred = BusAuthCredential {
+        grant_token: Some("tok-strict".to_string()),
+        account_assertion: Some(AccountTrustAssertion {
+            issuer: "http://127.0.0.1:8787".to_string(),
+            account_id: "user-alice".to_string(),
+            account_hash: "h".to_string(),
+            client_device_id: client_id.device_id.clone(),
+            client_spki_sha256: client_id.spki_sha256.clone(),
+            target_device_id: Some(host_id.device_id.clone()),
+            issued_at: now - ChronoDuration::seconds(5),
+            expires_at: now + ChronoDuration::minutes(5),
+            signature: "valid-bus-sig".to_string(),
+        }),
+    };
+    let strict_res = conn
+        .authorize_session(
+            &mut ctrl,
+            strict_sid,
+            Some(cred.encode_token().unwrap()),
+            full_req,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        strict_res,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions: SessionPermission::view_only(),
+            reason: None,
+        }
+    );
+
+    handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

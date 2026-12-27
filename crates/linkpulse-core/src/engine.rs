@@ -31,7 +31,12 @@ use crate::{
         DeviceRole, DiscoveredPeer, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
         DEFAULT_UDP_DISCOVERY_PORT,
     },
-    foundation::{auth::DefaultSessionAuthority, transport::UnifiedRouteSelector},
+    foundation::{
+        auth::{ControlServerGrantVerifier, DefaultSessionAuthority, SessionGrantVerifier},
+        tls::{generate_self_signed_identity, BusTlsServerConfig},
+        transport::UnifiedRouteSelector,
+        DeviceIdentityRef,
+    },
     host_control::{HostControlContract, HostControlError, NoopHostControl},
     lan_pair::{
         compute_account_hash, LanPairError, LanPairHostMetadata, LanPairIncomingEvent,
@@ -63,6 +68,10 @@ pub struct EngineConfig {
     pub host_control: Arc<dyn HostControlContract>,
     /// Optional explicit host SPKI fingerprint override (`"spki-<64hex>"`).
     pub host_spki_sha256: Option<String>,
+    /// Optional explicit TLS 1.3 server identity for the `:48191` LAN pairing server.
+    /// When `None`, `LinkPulseEngine` automatically generates a self-signed TLS 1.3 identity
+    /// so `:48191` never falls back to plaintext HTTP.
+    pub lan_pair_tls_identity: Option<DeviceIdentityRef>,
     /// Enables lightweight UDP broadcast discovery fallback (`48192`).
     pub enable_udp_discovery: bool,
     /// UDP broadcast discovery fallback port (default `48192`).
@@ -95,6 +104,7 @@ impl fmt::Debug for EngineConfig {
             .field("lan_ctrl_port", &self.lan_ctrl_port)
             .field("auth_policy", &self.auth_policy)
             .field("host_spki_sha256", &self.host_spki_sha256)
+            .field("has_lan_pair_tls_identity", &self.lan_pair_tls_identity.is_some())
             .field("enable_udp_discovery", &self.enable_udp_discovery)
             .field("udp_discovery_port", &self.udp_discovery_port)
             .field("enable_lan_pair_server", &self.enable_lan_pair_server)
@@ -121,6 +131,7 @@ impl EngineConfig {
             auth_policy: RemoteAuthPolicy::LanLocalTrust,
             host_control: Arc::new(NoopHostControl::default()),
             host_spki_sha256: None,
+            lan_pair_tls_identity: None,
             enable_udp_discovery: true,
             udp_discovery_port: DEFAULT_UDP_DISCOVERY_PORT,
             enable_lan_pair_server: true,
@@ -393,7 +404,7 @@ impl LinkPulseEngine {
         let initial_host_status = config.host_control.status().await.ok();
         // Security invariant (P0-6): never fabricate a fake `spki-<64hex>` when the streaming engine
         // is not ready yet; remain `None` until an explicit config override or real engine SPKI exists.
-        let host_spki_sha256 = config
+        let mut host_spki_sha256 = config
             .host_spki_sha256
             .clone()
             .filter(|s| !s.trim().is_empty())
@@ -414,49 +425,98 @@ impl LinkPulseEngine {
 
         let mut bound_lan_ctrl_port = config.lan_ctrl_port;
         let lan_pair_server = if config.role.can_host() && config.enable_lan_pair_server {
-            let mut meta = LanPairHostMetadata::new(
-                profile.device_id.clone(),
-                profile.device_name.clone(),
-                profile.os,
-                profile.local_ip.clone(),
-                host_spki_sha256.clone().unwrap_or_default(),
-            );
-            meta.allow_remote = persisted.allow_remote;
-            meta.stream_http_port = profile.host_port;
-            meta.stream_https_port = profile.host_port.saturating_sub(5);
-            meta.lan_ctrl_port = config.lan_ctrl_port;
-            meta.auth_policy = effective_policy;
-            meta.auto_approve_lan_pair = effective_auto_approve;
-            meta.account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
-            meta.account_hash = persisted
-                .user
-                .as_ref()
-                .map(|u| compute_account_hash(&u.user_id));
-            if let Some(ref st) = initial_host_status {
-                if st.engine_installed || st.engine_running {
-                    meta.capabilities = st.capabilities.clone();
+            let explicit_tls_identity = config.lan_pair_tls_identity.clone();
+            let tls_identity = match explicit_tls_identity.as_ref() {
+                Some(identity) => Some(identity.clone()),
+                None => {
+                    let mut sans: Vec<&str> = vec!["localhost", "127.0.0.1", "::1"];
+                    let local_ip = profile.local_ip.trim();
+                    if !local_ip.is_empty() && !sans.contains(&local_ip) {
+                        sans.push(local_ip);
+                    }
+                    match generate_self_signed_identity(&profile.device_id, &sans) {
+                        Ok(identity) => Some(identity),
+                        Err(err) => {
+                            tracing::error!(
+                                error = %err,
+                                "Failed to generate TLS 1.3 identity for :48191 pairing server; refusing insecure plaintext HTTP fallback"
+                            );
+                            None
+                        }
+                    }
                 }
-            }
+            };
 
-            match LanPairingServer::start(
-                config.lan_ctrl_port,
-                meta,
-                Arc::clone(&trust_store),
-                Arc::clone(&config.host_control),
-                config.otp_cipher.clone(),
-                effective_account_provider.clone(),
-                Some(pair_incoming_tx),
-            )
-            .await
-            {
-                Ok(server) => {
-                    bound_lan_ctrl_port = server.port();
-                    Some(server)
+            if let Some(tls_identity) = tls_identity {
+                // If an explicit TLS identity was supplied together with an explicit host SPKI,
+                // keep `meta.host_spki_sha256` so `start_tls` enforces strict consistency.
+                // If we auto-generated the TLS identity for `:48191`, bind metadata directly to
+                // the real TLS certificate SPKI so QR `fp=` and TLS handshake always match.
+                let pair_meta_spki = if explicit_tls_identity.is_some() {
+                    host_spki_sha256
+                        .clone()
+                        .unwrap_or_else(|| tls_identity.spki_sha256.clone())
+                } else {
+                    tls_identity.spki_sha256.clone()
+                };
+
+                let mut meta = LanPairHostMetadata::new(
+                    profile.device_id.clone(),
+                    profile.device_name.clone(),
+                    profile.os,
+                    profile.local_ip.clone(),
+                    pair_meta_spki,
+                );
+                meta.allow_remote = persisted.allow_remote;
+                meta.stream_http_port = profile.host_port;
+                meta.stream_https_port = profile.host_port.saturating_sub(5);
+                meta.lan_ctrl_port = config.lan_ctrl_port;
+                meta.auth_policy = effective_policy;
+                meta.auto_approve_lan_pair = effective_auto_approve;
+                meta.account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
+                meta.account_hash = persisted
+                    .user
+                    .as_ref()
+                    .map(|u| compute_account_hash(&u.user_id));
+                if let Some(ref st) = initial_host_status {
+                    if st.engine_installed || st.engine_running {
+                        meta.capabilities = st.capabilities.clone();
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to start LAN pairing control server");
-                    None
+
+                let tls_cfg = BusTlsServerConfig {
+                    identity: tls_identity,
+                    require_client_auth: false,
+                };
+                match LanPairingServer::start_tls(
+                    config.lan_ctrl_port,
+                    tls_cfg,
+                    meta,
+                    Arc::clone(&trust_store),
+                    Arc::clone(&config.host_control),
+                    config.otp_cipher.clone(),
+                    effective_account_provider.clone(),
+                    Some(pair_incoming_tx),
+                )
+                .await
+                {
+                    Ok(server) => {
+                        bound_lan_ctrl_port = server.port();
+                        if host_spki_sha256.is_none() {
+                            host_spki_sha256 = server.tls_spki_sha256().map(ToOwned::to_owned);
+                        }
+                        Some(server)
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "Failed to start TLS 1.3 LAN pairing control server; refusing plaintext HTTP fallback"
+                        );
+                        None
+                    }
                 }
+            } else {
+                None
             }
         } else {
             None
@@ -556,10 +616,15 @@ impl LinkPulseEngine {
             }
         }
 
+        let grant_verifier: Option<Arc<dyn SessionGrantVerifier>> = default_account_directory
+            .as_ref()
+            .map(|dir| Arc::new(ControlServerGrantVerifier::new(Arc::clone(dir))) as Arc<dyn SessionGrantVerifier>);
+
         let session_authority = Arc::new(
             DefaultSessionAuthority::new(local_device_id, Arc::clone(&trust_store))
                 .with_local_account(initial_account_id)
-                .with_account_provider(effective_account_provider.clone()),
+                .with_account_provider(effective_account_provider.clone())
+                .with_grant_verifier(grant_verifier),
         );
         let route_selector = Arc::new(UnifiedRouteSelector::new());
 
@@ -644,6 +709,19 @@ impl LinkPulseEngine {
 
     pub fn lan_ctrl_port(&self) -> Option<u16> {
         self.lan_pair_server.as_ref().map(|s| s.port())
+    }
+
+    pub fn is_lan_pair_tls_enabled(&self) -> bool {
+        self.lan_pair_server
+            .as_ref()
+            .is_some_and(|s| s.is_tls_enabled())
+    }
+
+    pub fn lan_pair_tls_spki(&self) -> Option<String> {
+        self.lan_pair_server
+            .as_ref()
+            .and_then(|s| s.tls_spki_sha256())
+            .map(ToOwned::to_owned)
     }
 
     pub fn auth_policy(&self) -> RemoteAuthPolicy {

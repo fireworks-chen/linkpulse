@@ -66,7 +66,7 @@ impl ControlClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
-            .map_err(|err| CoreError::Network(err.to_string()))?;
+            .map_err(|err| CoreError::InvalidConfig(format!("初始化控制服务器 HTTP 客户端失败: {err}")))?;
         Ok(Self { base_url, http })
     }
 
@@ -95,7 +95,7 @@ impl ControlClient {
             .get(format!("{}/health", self.base_url))
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         if resp.status().is_success() {
             Ok(())
         } else {
@@ -113,7 +113,7 @@ impl ControlClient {
             .json(req)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -124,7 +124,7 @@ impl ControlClient {
             .json(req)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -135,7 +135,7 @@ impl ControlClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -152,7 +152,7 @@ impl ControlClient {
             .post(format!("{}/api/v1/auth/qr", self.base_url))
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         let poll_token = resp
             .headers()
             .get(QR_POLL_TOKEN_HEADER)
@@ -182,7 +182,7 @@ impl ControlClient {
         let resp = req
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -197,7 +197,7 @@ impl ControlClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -208,7 +208,7 @@ impl ControlClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -224,7 +224,7 @@ impl ControlClient {
             .json(req)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -244,7 +244,7 @@ impl ControlClient {
             .json(req)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -258,7 +258,7 @@ impl ControlClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         let status = resp.status();
         if status.is_success() {
             Ok(())
@@ -293,7 +293,7 @@ impl ControlClient {
             .json(req)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -312,7 +312,7 @@ impl ControlClient {
             .json(req)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 
@@ -327,7 +327,7 @@ impl ControlClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
+            .map_err(map_reqwest_send_error)?;
         decode_response(resp).await
     }
 }
@@ -343,13 +343,30 @@ pub fn normalize_base_url(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_string())
 }
 
+fn map_reqwest_send_error(err: reqwest::Error) -> CoreError {
+    if err.is_builder() {
+        return CoreError::InvalidConfig(format!("控制服务器请求构造失败: {err}"));
+    }
+    if err.is_decode() || err.is_redirect() {
+        return CoreError::Server {
+            status: err.status().map(|s| s.as_u16()).unwrap_or(502),
+            message: format!("控制服务器协议响应异常: {err}"),
+        };
+    }
+    CoreError::Network(format!("无法连接控制服务器: {err}"))
+}
+
 async fn decode_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, CoreError> {
     let status = resp.status();
     if status.is_success() {
-        return resp
-            .json::<T>()
-            .await
-            .map_err(|err| CoreError::Network(format!("解析服务器响应失败: {err}")));
+        let body = resp.bytes().await.map_err(|err| CoreError::Server {
+            status: status.as_u16(),
+            message: format!("读取控制服务器响应体失败（协议错误）: {err}"),
+        })?;
+        return serde_json::from_slice::<T>(&body).map_err(|err| CoreError::Server {
+            status: status.as_u16(),
+            message: format!("解析控制服务器响应失败（协议错误）: {err}"),
+        });
     }
 
     let fallback = match status {
@@ -528,4 +545,92 @@ pub async fn run_signaling_loop<F>(
     }
 
     try_send_state(&state_tx, ConnectionState::Disconnected);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkpulse_proto::{ConsumeSessionRequest, QualityPreset, SessionRequest};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_raw_http_server(status_line: &'static str, body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn decode_response_malformed_or_tampered_json_returns_server_error_not_network() {
+        // 1. HTTP 200 with malformed non-JSON payload (e.g. captive portal / proxy tampering).
+        let bad_url = spawn_raw_http_server("200 OK", "<html>tampered</html>").await;
+        let client = ControlClient::new(&bad_url).expect("client");
+        let session_req = SessionRequest {
+            target_device_id: "host-1".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: None,
+            requested_permissions: None,
+        };
+        let err = client
+            .create_session("tok", &session_req)
+            .await
+            .expect_err("malformed JSON must fail");
+        assert!(
+            matches!(err, CoreError::Server { status: 200, .. }),
+            "malformed JSON must NOT be classified as CoreError::Network, got {err:?}"
+        );
+
+        // 2. HTTP 200 with structurally invalid/incomplete JSON missing required fields.
+        let incomplete_url = spawn_raw_http_server("200 OK", r#"{"valid":true}"#).await;
+        let client2 = ControlClient::new(&incomplete_url).expect("client2");
+        let consume_req = ConsumeSessionRequest {
+            token: "tok".to_string(),
+            controller_spki_sha256: None,
+        };
+        let err2 = client2
+            .consume_session("jwt", Uuid::new_v4(), &consume_req)
+            .await
+            .expect_err("incomplete JSON must fail");
+        assert!(
+            matches!(err2, CoreError::Server { status: 200, .. }),
+            "tampered/incomplete JSON must NOT be classified as CoreError::Network, got {err2:?}"
+        );
+
+        // 3. Genuine connection refusal MUST still classify as CoreError::Network.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("local_addr");
+        drop(closed_listener);
+        let offline_client = ControlClient::new(format!("http://{closed_addr}")).expect("offline");
+        let net_err = offline_client
+            .create_session("tok", &session_req)
+            .await
+            .expect_err("closed port must fail");
+        assert!(
+            matches!(net_err, CoreError::Network(_)),
+            "unreachable server must return CoreError::Network, got {net_err:?}"
+        );
+    }
 }

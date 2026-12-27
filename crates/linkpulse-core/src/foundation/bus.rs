@@ -9,16 +9,18 @@ use bytes::Bytes;
 use chrono::Utc;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use linkpulse_proto::{
-    BusEnvelope, BusEventMessage, BusFrame, BusStreamKind, ControlMessage, HostCapabilities,
-    SessionPermission, ToolCapabilities, BUS_ALPN_H2, BUS_PROTOCOL_VERSION,
+    AccountTrustAssertion, BusEnvelope, BusEventMessage, BusFrame, BusStreamKind, ControlMessage,
+    HostCapabilities, SessionPermission, ToolCapabilities, BUS_ALPN_H2, BUS_PROTOCOL_VERSION,
 };
 use rustls::ProtocolVersion;
+use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
+use crate::foundation::auth::SessionRevocationEvent;
 use crate::foundation::messaging::{
     encode_bus_frame, FrameDecoder, StreamPermit, StreamScheduler, StreamSchedulerConfig,
 };
@@ -42,6 +44,63 @@ const HEADER_REVOKED: &str = "x-linkpulse-revoked";
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 const EVENT_BROADCAST_CAPACITY: usize = 128;
 
+/// Optional structured credential envelope serialized into `ControlMessage::AuthorizeSession::grant_token`
+/// when a controller needs to carry an [`AccountTrustAssertion`] alongside an optional `grant_token`
+/// over the frozen `:48191` Control wire schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusAuthCredential {
+    #[serde(default)]
+    pub grant_token: Option<String>,
+    #[serde(default)]
+    pub account_assertion: Option<AccountTrustAssertion>,
+}
+
+impl BusAuthCredential {
+    pub fn encode_token(&self) -> Result<String, FoundationError> {
+        serde_json::to_string(self)
+            .map_err(|err| FoundationError::InvalidInput(format!("序列化总线授权凭据失败: {err}")))
+    }
+}
+
+fn parse_wire_grant_token(
+    raw: Option<String>,
+) -> Result<(Option<String>, Option<AccountTrustAssertion>), FoundationError> {
+    let Some(raw_token) = raw else {
+        return Ok((None, None));
+    };
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() {
+        return Err(FoundationError::Unauthorized(
+            "会话授权 grant_token 不能为空".to_string(),
+        ));
+    }
+    if trimmed.starts_with('{') {
+        let cred: BusAuthCredential = serde_json::from_str(trimmed).map_err(|err| {
+            FoundationError::Unauthorized(format!("会话授权 grant_token 载荷格式无效: {err}"))
+        })?;
+        let token = match cred.grant_token {
+            Some(t) => {
+                let inner = t.trim();
+                if inner.is_empty() {
+                    return Err(FoundationError::Unauthorized(
+                        "会话授权凭据中的 grant_token 不能为空".to_string(),
+                    ));
+                }
+                Some(inner.to_string())
+            }
+            None => None,
+        };
+        if token.is_none() && cred.account_assertion.is_none() {
+            return Err(FoundationError::Unauthorized(
+                "会话授权凭据未包含有效 grant_token 或账号断言".to_string(),
+            ));
+        }
+        return Ok((token, cred.account_assertion));
+    }
+    Ok((Some(trimmed.to_string()), None))
+}
+
 /// Server configuration for the unified `:48191` TLS 1.3 + HTTP/2 host bus.
 #[derive(Debug, Clone)]
 pub struct BusServerConfig {
@@ -54,6 +113,7 @@ pub struct BusServer {
     pub config: BusServerConfig,
     pub registry: Arc<BusinessRegistry>,
     authority: Option<Arc<dyn SessionAuthority>>,
+    revocation_rx: Option<broadcast::Receiver<SessionRevocationEvent>>,
     default_permission_cap: SessionPermission,
     host_capabilities: HostCapabilities,
     transfer_sink: Arc<dyn TransferSink>,
@@ -72,7 +132,8 @@ impl BusServer {
             config,
             registry,
             authority: None,
-            default_permission_cap: SessionPermission::control_only(),
+            revocation_rx: None,
+            default_permission_cap: SessionPermission::deny_all(),
             host_capabilities,
             transfer_sink: Arc::new(NoopTransferSink),
             scheduler_config: StreamSchedulerConfig::default(),
@@ -85,6 +146,18 @@ impl BusServer {
         self
     }
 
+    /// Attaches an additional revocation broadcast receiver (note: [`DefaultSessionAuthority`]
+    /// passed via [`Self::with_authority`] is subscribed automatically).
+    pub fn with_revocation_rx(
+        mut self,
+        rx: broadcast::Receiver<SessionRevocationEvent>,
+    ) -> Self {
+        self.revocation_rx = Some(rx);
+        self
+    }
+
+    /// Retains compatibility with builder chains, but **never** authorizes sessions when
+    /// [`Self::with_authority`] has not been configured (fail-closed).
     pub fn with_default_permission_cap(mut self, cap: SessionPermission) -> Self {
         self.default_permission_cap = cap;
         self
@@ -133,13 +206,25 @@ impl BusServer {
         let scheduler = Arc::new(StreamScheduler::new(self.scheduler_config));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        let mut revocation_receivers = Vec::new();
+        if let Some(rx) = self
+            .authority
+            .as_ref()
+            .and_then(|auth| auth.subscribe_revocation_events())
+        {
+            revocation_receivers.push(rx);
+        }
+        if let Some(extra_rx) = self.revocation_rx {
+            revocation_receivers.push(extra_rx);
+        }
+
         let shared = Arc::new(BusServerState {
             server_device_id: self.config.tls.identity.device_id.clone(),
             server_spki_sha256: server_spki_sha256.clone(),
             require_client_auth: self.config.tls.require_client_auth,
             registry: self.registry,
             authority: self.authority,
-            default_permission_cap: self.default_permission_cap,
+            _default_permission_cap: self.default_permission_cap,
             host_capabilities,
             transfer_sink: self.transfer_sink,
             scheduler: Arc::clone(&scheduler),
@@ -147,6 +232,41 @@ impl BusServer {
             revoked_spkis: RwLock::new(HashSet::new()),
             shutdown_rx: shutdown_tx.subscribe(),
         });
+
+        let mut revocation_tasks = Vec::with_capacity(revocation_receivers.len());
+        for mut rev_rx in revocation_receivers {
+            let rev_state = Arc::clone(&shared);
+            let mut rev_shutdown_rx = shutdown_tx.subscribe();
+            revocation_tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut rev_shutdown_rx) => break,
+                        recv_res = rev_rx.recv() => {
+                            match recv_res {
+                                Ok(ev) => {
+                                    // Out-of-band authority revocation: block new streams and cancel
+                                    // all live streams for this SPKI immediately without recursing.
+                                    let _ = rev_state
+                                        .revoke_spki_internal(&ev.spki_sha256, &ev.reason, false)
+                                        .await;
+                                }
+                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                    tracing::warn!(
+                                        skipped,
+                                        "BusServer revocation subscriber lagged; failing closed by cancelling active sessions"
+                                    );
+                                    rev_state.cancel_all_sessions(
+                                        "撤权广播队列溢出，已按 Fail-Closed 策略断开活动会话",
+                                    );
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            }));
+        }
 
         let tls_acceptor = TlsAcceptor::from(rustls_cfg);
         let shared_loop = Arc::clone(&shared);
@@ -186,6 +306,7 @@ impl BusServer {
             state: shared,
             shutdown_tx,
             accept_task: Mutex::new(Some(accept_task)),
+            revocation_tasks: Mutex::new(revocation_tasks),
         })
     }
 }
@@ -197,6 +318,7 @@ pub struct BusServerHandle {
     state: Arc<BusServerState>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
+    revocation_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl BusServerHandle {
@@ -224,9 +346,14 @@ impl BusServerHandle {
         self.state.is_spki_revoked(spki_sha256)
     }
 
-    /// Revokes a controller SPKI, records it in the revoked set, and broadcasts `cancel_tx`
-    /// to immediately terminate every logical stream belonging to that controller.
-    pub async fn revoke_spki(&self, target_spki_sha256: &str, reason: impl Into<String>) -> usize {
+    /// Host-local administrative revocation: immediately blocks new openings & broadcasts
+    /// `cancel_tx` to terminate every logical stream belonging to `target_spki_sha256`, then
+    /// persists the revocation via [`SessionAuthority::revoke`] and propagates any error.
+    pub async fn revoke_spki(
+        &self,
+        target_spki_sha256: &str,
+        reason: impl Into<String>,
+    ) -> Result<usize, FoundationError> {
         let reason_str = reason.into();
         self.state
             .revoke_spki_internal(target_spki_sha256, &reason_str, true)
@@ -292,6 +419,11 @@ impl BusServerHandle {
                 task.abort();
             }
         }
+        if let Ok(mut guard) = self.revocation_tasks.lock() {
+            for task in guard.drain(..) {
+                task.abort();
+            }
+        }
     }
 }
 
@@ -307,7 +439,7 @@ struct BusServerState {
     require_client_auth: bool,
     registry: Arc<BusinessRegistry>,
     authority: Option<Arc<dyn SessionAuthority>>,
-    default_permission_cap: SessionPermission,
+    _default_permission_cap: SessionPermission,
     host_capabilities: HostCapabilities,
     transfer_sink: Arc<dyn TransferSink>,
     scheduler: Arc<StreamScheduler>,
@@ -327,22 +459,20 @@ impl BusServerState {
             .any(|entry| verify_spki_sha256_constant_time(entry, &norm))
     }
 
-    async fn revoke_spki_internal(
-        &self,
-        target_spki_sha256: &str,
-        reason: &str,
-        notify_authority: bool,
-    ) -> usize {
-        let normalized = normalize_spki_sha256(target_spki_sha256)
-            .unwrap_or_else(|_| target_spki_sha256.trim().to_ascii_lowercase());
+    fn cancel_all_sessions(&self, reason: &str) {
+        let all: Vec<Arc<ConnectionSession>> = {
+            let guard = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        };
+        for session in all {
+            session.mark_revoked_and_cancel(reason);
+        }
+    }
+
+    fn block_and_cancel_spki_sessions(&self, normalized: &str, reason: &str) -> usize {
         {
             let mut guard = self.revoked_spkis.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(normalized.clone());
-        }
-        if notify_authority {
-            if let Some(ref auth) = self.authority {
-                let _ = auth.revoke(&normalized, reason).await;
-            }
+            guard.insert(normalized.to_string());
         }
 
         let matched: Vec<Arc<ConnectionSession>> = {
@@ -351,7 +481,7 @@ impl BusServerState {
                 .values()
                 .filter(|s| {
                     let spki = s.peer_spki_sha256.read().unwrap_or_else(|e| e.into_inner());
-                    !spki.is_empty() && verify_spki_sha256_constant_time(&spki, &normalized)
+                    !spki.is_empty() && verify_spki_sha256_constant_time(&spki, normalized)
                 })
                 .cloned()
                 .collect()
@@ -362,6 +492,54 @@ impl BusServerState {
             session.mark_revoked_and_cancel(reason);
         }
         count
+    }
+
+    async fn revoke_spki_internal(
+        &self,
+        target_spki_sha256: &str,
+        reason: &str,
+        notify_authority: bool,
+    ) -> Result<usize, FoundationError> {
+        let normalized = normalize_spki_sha256(target_spki_sha256)
+            .unwrap_or_else(|_| target_spki_sha256.trim().to_ascii_lowercase());
+
+        // Step 1 & 2: Block new streams & terminate active sessions FIRST (never delayed or skipped
+        // by persistence I/O failures).
+        let count = self.block_and_cancel_spki_sessions(&normalized, reason);
+
+        // Step 3: Persist via SessionAuthority and strictly propagate any failure.
+        if notify_authority {
+            if let Some(ref auth) = self.authority {
+                auth.revoke(&normalized, reason).await?;
+            }
+        }
+        Ok(count)
+    }
+
+    async fn revoke_self_from_peer(
+        &self,
+        caller_spki_sha256: &str,
+        target_spki_sha256: &str,
+        reason: &str,
+    ) -> Result<usize, FoundationError> {
+        let caller_norm = normalize_spki_sha256(caller_spki_sha256)?;
+        let target_norm = normalize_spki_sha256(target_spki_sha256)?;
+        if !verify_spki_sha256_constant_time(&caller_norm, &target_norm) {
+            return Err(FoundationError::Unauthorized(
+                "跨设备撤权被拒绝：总线仅允许已认证会话自撤（跨设备撤权仅限本机管理接口）"
+                    .to_string(),
+            ));
+        }
+
+        // Step 1 & 2: Block new streams & cancel active streams for self immediately.
+        let count = self.block_and_cancel_spki_sessions(&target_norm, reason);
+
+        // Step 3: Persist self-revocation through SessionAuthority::revoke_from_peer and propagate errors.
+        if let Some(ref auth) = self.authority {
+            auth.revoke_from_peer(&caller_norm, &target_norm, reason)
+                .await?;
+        }
+        Ok(count)
     }
 }
 
@@ -636,6 +814,17 @@ async fn handle_incoming_h2_stream(
         };
         let recv_stream = req.into_body();
         run_control_stream(state, session, recv_stream, send_stream, permit).await;
+        return;
+    }
+
+    // Fail-closed: business streams are NEVER allowed when SessionAuthority is unconfigured.
+    if state.authority.is_none() {
+        respond_error_status(
+            respond,
+            StatusCode::UNAUTHORIZED,
+            "未配置 SessionAuthority，已按 Fail-Closed 策略拒绝业务流",
+            false,
+        );
         return;
     }
 
@@ -934,10 +1123,13 @@ async fn run_control_stream(
                 }
                 ControlMessage::AuthorizeSession {
                     session_id,
-                    grant_token: _,
+                    grant_token,
                     requested_permissions,
                 } => {
-                    let peer_spki = session.current_spki();
+                    let peer_spki = session
+                        .tls_verified_spki
+                        .clone()
+                        .unwrap_or_else(|| session.current_spki());
                     if session.is_revoked()
                         || (!peer_spki.is_empty() && state.is_spki_revoked(&peer_spki))
                     {
@@ -953,37 +1145,72 @@ async fn run_control_stream(
                         continue;
                     }
 
-                    let (allowed, effective_permissions, reason) = if let Some(ref auth) =
-                        state.authority
+                    let (allowed, effective_permissions, reason) = if state.require_client_auth
+                        && session.tls_verified_spki.is_none()
                     {
-                        let req = SessionAuthRequest {
-                            session_id,
-                            controller_device_id: session
-                                .peer_device_id
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone(),
-                            controller_spki_sha256: peer_spki.clone(),
-                            target_device_id: state.server_device_id.clone(),
-                            requested_permissions,
-                            grant: None,
-                            account_assertion: None,
-                            now: Utc::now(),
-                        };
-                        match auth.authorize(req).await {
-                            Ok(decision) => (
-                                decision.allowed,
-                                if decision.allowed {
-                                    decision.effective_permissions
-                                } else {
-                                    SessionPermission::deny_all()
-                                },
-                                if decision.allowed {
-                                    None
-                                } else {
-                                    Some(decision.reason)
-                                },
-                            ),
+                        (
+                            false,
+                            SessionPermission::deny_all(),
+                            Some("mTLS 模式下缺少已验证的客户端证书 SPKI".to_string()),
+                        )
+                    } else if peer_spki.trim().is_empty() {
+                        (
+                            false,
+                            SessionPermission::deny_all(),
+                            Some("缺少主控端 SPKI 公钥指纹，拒绝授权".to_string()),
+                        )
+                    } else if let Some(ref auth) = state.authority {
+                        match parse_wire_grant_token(grant_token) {
+                            Ok((parsed_grant_token, account_assertion)) => {
+                                let req = SessionAuthRequest {
+                                    session_id,
+                                    controller_device_id: session
+                                        .peer_device_id
+                                        .read()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone(),
+                                    controller_spki_sha256: peer_spki.clone(),
+                                    target_device_id: state.server_device_id.clone(),
+                                    requested_permissions,
+                                    grant: None,
+                                    grant_token: parsed_grant_token,
+                                    account_assertion,
+                                    now: Utc::now(),
+                                };
+                                match auth.authorize(req).await {
+                                    Ok(decision) => {
+                                        let effective = if decision.allowed {
+                                            decision
+                                                .effective_permissions
+                                                .intersect(&requested_permissions)
+                                        } else {
+                                            SessionPermission::deny_all()
+                                        };
+                                        let granted = decision.allowed
+                                            && (effective.view
+                                                || effective.input
+                                                || effective.tools.has_any());
+                                        (
+                                            granted,
+                                            if granted {
+                                                effective
+                                            } else {
+                                                SessionPermission::deny_all()
+                                            },
+                                            if granted {
+                                                None
+                                            } else {
+                                                Some(decision.reason)
+                                            },
+                                        )
+                                    }
+                                    Err(err) => (
+                                        false,
+                                        SessionPermission::deny_all(),
+                                        Some(err.to_string()),
+                                    ),
+                                }
+                            }
                             Err(err) => (
                                 false,
                                 SessionPermission::deny_all(),
@@ -991,21 +1218,11 @@ async fn run_control_stream(
                             ),
                         }
                     } else {
-                        let effective =
-                            requested_permissions.intersect(&state.default_permission_cap);
-                        let ok = effective.view;
+                        // Fail-closed: NEVER authorize business streams without a configured SessionAuthority.
                         (
-                            ok,
-                            if ok {
-                                effective
-                            } else {
-                                SessionPermission::deny_all()
-                            },
-                            if ok {
-                                None
-                            } else {
-                                Some("请求权限未包含基本观看权限".to_string())
-                            },
+                            false,
+                            SessionPermission::deny_all(),
+                            Some("未配置 SessionAuthority，已按 Fail-Closed 策略拒绝业务流授权".to_string()),
                         )
                     };
 
@@ -1065,56 +1282,89 @@ async fn run_control_stream(
                     target_spki_sha256,
                     reason,
                 } => {
-                    let caller_spki = session.current_spki();
+                    // Only authenticated, non-revoked sessions may invoke self-revocation over Control.
+                    if !session.authorized.load(Ordering::Acquire) || session.is_revoked() {
+                        let _ = send_control_reply(
+                            &mut send_stream,
+                            ControlMessage::Error {
+                                code: "unauthorized".to_string(),
+                                message: "未认证会话禁止执行撤权指令".to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    let caller_spki = session
+                        .tls_verified_spki
+                        .clone()
+                        .unwrap_or_else(|| session.current_spki());
+                    if caller_spki.trim().is_empty() {
+                        let _ = send_control_reply(
+                            &mut send_stream,
+                            ControlMessage::Error {
+                                code: "unauthorized".to_string(),
+                                message: "缺少已验证的主控端 SPKI，拒绝撤权".to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+
                     let target = if target_spki_sha256.trim().is_empty() {
                         caller_spki.clone()
                     } else {
-                        target_spki_sha256
+                        target_spki_sha256.trim().to_string()
                     };
                     let reason_str = reason
                         .clone()
-                        .unwrap_or_else(|| "会话已收到 Revoke 指令".to_string());
+                        .unwrap_or_else(|| "会话已收到自撤 Revoke 指令".to_string());
 
-                    let is_self_target = !caller_spki.is_empty()
-                        && verify_spki_sha256_constant_time(&target, &caller_spki);
+                    // Strictly deny cross-device revocation on the bus (host-local admin API only).
+                    let is_self_target = verify_spki_sha256_constant_time(&target, &caller_spki);
                     if !is_self_target {
-                        if let Some(ref auth) = state.authority {
-                            if let Err(err) = auth.revoke(&target, &reason_str).await {
-                                let _ = send_control_reply(
-                                    &mut send_stream,
-                                    ControlMessage::Error {
-                                        code: "unauthorized_revoke".to_string(),
-                                        message: err.to_string(),
-                                    },
-                                )
-                                .await;
-                                continue;
-                            }
-                        } else {
+                        let _ = send_control_reply(
+                            &mut send_stream,
+                            ControlMessage::Error {
+                                code: "unauthorized".to_string(),
+                                message: "跨设备撤权被拒绝：总线仅允许已认证会话自撤（跨设备撤权仅限本机管理接口）"
+                                    .to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    match state
+                        .revoke_self_from_peer(&caller_spki, &target, &reason_str)
+                        .await
+                    {
+                        Ok(_) => {
                             let _ = send_control_reply(
                                 &mut send_stream,
-                                ControlMessage::Error {
-                                    code: "unauthorized_revoke".to_string(),
-                                    message: "无权撤销其他设备的会话".to_string(),
+                                ControlMessage::Revoke {
+                                    target_spki_sha256: target,
+                                    reason: Some(reason_str),
                                 },
                             )
                             .await;
-                            continue;
+                        }
+                        Err(err) => {
+                            let code = match err {
+                                FoundationError::Unauthorized(_) => "unauthorized",
+                                _ => "revoke_persist_failed",
+                            };
+                            let _ = send_control_reply(
+                                &mut send_stream,
+                                ControlMessage::Error {
+                                    code: code.to_string(),
+                                    message: err.to_string(),
+                                },
+                            )
+                            .await;
                         }
                     }
-
-                    let _ = state
-                        .revoke_spki_internal(&target, &reason_str, is_self_target)
-                        .await;
-                    let _ = send_control_reply(
-                        &mut send_stream,
-                        ControlMessage::Revoke {
-                            target_spki_sha256: target,
-                            reason: Some(reason_str),
-                        },
-                    )
-                    .await;
-                    send_stream.send_reset(h2::Reason::CANCEL);
+                    let _ = send_stream.send_data(Bytes::new(), true);
                     return;
                 }
                 ControlMessage::Disconnect { .. } => {
@@ -1620,6 +1870,18 @@ impl BusClient {
             .await
     }
 
+    /// Sends `ControlMessage::Revoke` on the `Control` stream and awaits the server's reply,
+    /// mapping unauthorized cross-device revocation errors to [`FoundationError::Unauthorized`].
+    pub async fn revoke_and_wait(
+        &self,
+        control: &mut BusStream,
+        target_spki_sha256: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<ControlMessage, FoundationError> {
+        self.revoke(control, target_spki_sha256, reason).await?;
+        expect_control_reply(control).await
+    }
+
     /// Gracefully disconnects the active session on the `Control` stream.
     pub async fn disconnect(
         &self,
@@ -1645,9 +1907,14 @@ fn ensure_control_stream(stream: &BusStream) -> Result<(), FoundationError> {
 
 async fn expect_control_reply(control: &mut BusStream) -> Result<ControlMessage, FoundationError> {
     match control.recv().await {
-        Some(BusFrame::Control(ControlMessage::Error { code, message })) => Err(
-            FoundationError::Protocol(format!("Control 错误 ({code}): {message}")),
-        ),
+        Some(BusFrame::Control(ControlMessage::Error { code, message })) => match code.as_str() {
+            "unauthorized" | "unauthorized_revoke" => Err(FoundationError::Unauthorized(message)),
+            "revoked" => Err(FoundationError::Revoked(message)),
+            "revoke_persist_failed" => Err(FoundationError::Io(message)),
+            _ => Err(FoundationError::Protocol(format!(
+                "Control 错误 ({code}): {message}"
+            ))),
+        },
         Some(BusFrame::Control(msg)) => Ok(msg),
         Some(other) => Err(FoundationError::Protocol(format!(
             "Control 流收到非预期帧: {:?}",

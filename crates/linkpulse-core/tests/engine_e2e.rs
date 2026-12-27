@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use linkpulse_core::{
     compute_account_hash, compute_sas_code, compute_spki_sha256_id_from_cert_pem,
-    fetch_lan_host_banner, poll_lan_pair_status, redeem_envelope_context, redeem_lan_trust_code,
-    request_lan_pair, rtt::RttResponder, sas_envelope_context, storage::MemoryCredentialStore,
+    fetch_lan_host_banner, redeem_envelope_context, redeem_lan_trust_code, rtt::RttResponder,
+    sas_envelope_context, storage::MemoryCredentialStore,
     AccountDirectoryProvider, AuthGateError, CoreError, DeviceRole, DiscoveredPeer, EngineConfig,
     EngineEvent, HostControlContract, HostControlError, InMemoryDiscoveryBackend, LanPairError,
     LinkPulseEngine, OtpEnvelopeCipher, RouteKind, Sha256StreamOtpCipher, TrustOrigin,
@@ -301,6 +301,7 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         }
     }
 
+    let (e2e_client_cert_pem, _e2e_client_spki) = make_e2e_client_cert_pem(70);
     let req = SessionRequest {
         target_device_id: dev2_id.clone(),
         quality: QualityPreset::Original,
@@ -309,9 +310,7 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         client_width: 2560,
         client_height: 1440,
         client_fps: 120,
-        client_cert_pem: Some(
-            "-----BEGIN CERTIFICATE-----\nE2E\n-----END CERTIFICATE-----".to_string(),
-        ),
+        client_cert_pem: Some(e2e_client_cert_pem),
         client_unique_id: Some("0123456789abcdef".to_string()),
         client_name: Some("主控 MacBook".to_string()),
         controller_spki_sha256: None,
@@ -758,29 +757,38 @@ fn make_e2e_client_cert_pem(seed: u8) -> (String, String) {
 
 #[tokio::test]
 async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
+    use linkpulse_core::foundation::tls::generate_self_signed_identity;
+    use linkpulse_core::lan_pair::{
+        fetch_lan_host_banner_pinned, poll_lan_pair_status_pinned, request_lan_pair_pinned,
+    };
+
     let dir = std::env::temp_dir().join(format!("lp-sas-e2e-{}", Uuid::new_v4()));
-    let host_spki = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let host_tls_id =
+        generate_self_signed_identity("host-sas-e2e", &["localhost", "127.0.0.1"]).unwrap();
+    let host_spki = host_tls_id.spki_sha256.clone();
     let (client_cert_pem, client_spki) = make_e2e_client_cert_pem(71);
-    let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
+    let mock_host = Arc::new(MockApolloHostControl::new(&host_spki));
 
     let mut cfg = EngineConfig::new(dir.clone());
     cfg.enable_mdns = false;
     cfg.enable_udp_discovery = false;
     cfg.lan_ctrl_port = 0;
     cfg.host_control = mock_host.clone();
-    cfg.host_spki_sha256 = Some(host_spki.to_string());
+    cfg.host_spki_sha256 = Some(host_spki.clone());
+    cfg.lan_pair_tls_identity = Some(host_tls_id);
 
     let host_engine =
         LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
             .await
             .expect("start host engine");
+    assert!(host_engine.is_lan_pair_tls_enabled());
     let ctrl_port = host_engine.lan_ctrl_port().expect("lan pair server active");
     let mut host_events = host_engine.subscribe();
 
-    // 1. Controller queries GET /lp/v1/info (.no_proxy())
-    let banner = fetch_lan_host_banner("127.0.0.1", ctrl_port)
+    // 1. Controller queries GET /lp/v1/info over TLS 1.3 + SPKI pinning.
+    let banner = fetch_lan_host_banner_pinned("127.0.0.1", ctrl_port, &host_spki)
         .await
-        .expect("fetch host banner");
+        .expect("fetch host banner over TLS 1.3");
     assert_eq!(banner.host_spki_sha256, host_spki);
     assert_eq!(banner.auth_policy, RemoteAuthPolicy::LanLocalTrust);
     assert_eq!(banner.stream_http_port, DEFAULT_LINKPULSE_HTTP_PORT);
@@ -798,16 +806,16 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
         requested_permission: PermissionPreset::FullControl,
         account_assertion: None,
     };
-    let req_resp = request_lan_pair("127.0.0.1", ctrl_port, &req)
+    let req_resp = request_lan_pair_pinned("127.0.0.1", ctrl_port, &host_spki, &req)
         .await
-        .expect("request lan pair");
+        .expect("request lan pair over TLS 1.3");
     assert_eq!(req_resp.status, LanPairStatus::Pending);
     assert_ne!(req_resp.request_id, client_req_id);
     let server_req_id = req_resp.request_id;
 
     let expected_sas = compute_sas_code(
         &client_spki,
-        host_spki,
+        &host_spki,
         &req.client_nonce,
         &req_resp.host_nonce,
     );
@@ -838,9 +846,9 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
         .await
         .expect("approve lan pair");
 
-    let polled = poll_lan_pair_status("127.0.0.1", ctrl_port, server_req_id)
+    let polled = poll_lan_pair_status_pinned("127.0.0.1", ctrl_port, &host_spki, server_req_id)
         .await
-        .expect("poll status");
+        .expect("poll status over TLS 1.3");
     assert_eq!(polled.status, LanPairStatus::Approved);
     assert_eq!(
         polled.granted_permission,
@@ -851,7 +859,7 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
         server_req_id,
         &req.client_nonce,
         &req_resp.host_nonce,
-        host_spki,
+        &host_spki,
     );
     let otp = Sha256StreamOtpCipher::new()
         .open(&envelope, &client_spki, &ctx)
@@ -887,29 +895,35 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
 
 #[tokio::test]
 async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
+    use linkpulse_core::lan_pair::parse_pair_qr_uri;
+
     let dir = std::env::temp_dir().join(format!("lp-qr-e2e-{}", Uuid::new_v4()));
-    let host_spki = "spki-9999999999999999999999999999999999999999999999999999999999999999";
     let (client_cert_pem, client_spki) = make_e2e_client_cert_pem(72);
-    let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
+    let mock_host = Arc::new(MockApolloHostControl::new(
+        "spki-9999999999999999999999999999999999999999999999999999999999999999",
+    ));
 
     let mut cfg = EngineConfig::new(dir.clone());
     cfg.enable_mdns = false;
     cfg.enable_udp_discovery = false;
     cfg.lan_ctrl_port = 0;
     cfg.host_control = mock_host;
-    cfg.host_spki_sha256 = Some(host_spki.to_string());
 
     let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
         .await
         .expect("start engine");
+    assert!(engine.is_lan_pair_tls_enabled());
     let ctrl_port = engine.lan_ctrl_port().expect("lan ctrl port");
+    let tls_host_spki = engine.lan_pair_tls_spki().expect("auto-generated TLS SPKI");
 
-    // 1. Issue 6-digit code & trigger 3-strike lockout with wrong codes
+    // 1. Issue 6-digit code & trigger 3-strike lockout with wrong codes (all over TLS 1.3 + SPKI pinning)
     let ticket = engine
         .create_lan_trust_code(PermissionPreset::ViewOnly)
         .expect("create trust code");
     assert_eq!(ticket.code.len(), 6);
     assert!(ticket.qr_uri.starts_with("linkpulse://pair?"));
+    let parsed_qr = parse_pair_qr_uri(&ticket.qr_uri).expect("parse QR URI");
+    assert_eq!(parsed_qr.host_spki_sha256, tls_host_spki);
 
     let wrong = if ticket.code == "111111" {
         "222222"
@@ -927,33 +941,33 @@ async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
     };
 
     assert!(matches!(
-        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(wrong.to_string())).await,
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &tls_host_spki, &make_req(wrong.to_string())).await,
         Err(LanPairError::InvalidTrustCode)
     ));
     assert!(matches!(
-        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(wrong.to_string())).await,
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &tls_host_spki, &make_req(wrong.to_string())).await,
         Err(LanPairError::InvalidTrustCode)
     ));
     assert!(matches!(
-        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(wrong.to_string())).await,
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &tls_host_spki, &make_req(wrong.to_string())).await,
         Err(LanPairError::RateLimited)
     ));
     assert!(matches!(
-        redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(ticket.code.clone())).await,
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &tls_host_spki, &make_req(ticket.code.clone())).await,
         Err(LanPairError::RateLimited)
     ));
 
-    // 2. Host explicitly issues a fresh trust code -> valid formatted redeem succeeds!
+    // 2. Host explicitly issues a fresh trust code -> valid formatted redeem succeeds over TLS 1.3!
     let fresh = engine
         .create_lan_trust_code(PermissionPreset::ViewOnly)
         .expect("reissue fresh trust code");
     let dashed = format!("{}-{}", &fresh.code[..3], &fresh.code[3..]);
-    let redeemed = redeem_lan_trust_code("127.0.0.1", ctrl_port, &make_req(dashed))
+    let redeemed = redeem_lan_trust_code("127.0.0.1", ctrl_port, &tls_host_spki, &make_req(dashed))
         .await
         .expect("redeem fresh code");
     assert_eq!(redeemed.granted_permission, LinkPulsePermission::view_only());
 
-    let ctx = redeem_envelope_context(&fresh.code, host_spki);
+    let ctx = redeem_envelope_context(&fresh.code, &tls_host_spki);
     let otp = Sha256StreamOtpCipher::new()
         .open(&redeemed.otp_envelope, &client_spki, &ctx)
         .expect("decrypt redeem otp");
@@ -965,10 +979,15 @@ async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
 
 #[tokio::test]
 async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
+    use linkpulse_core::foundation::tls::generate_self_signed_identity;
+    use linkpulse_core::lan_pair::request_lan_pair_pinned;
+
     let dir = std::env::temp_dir().join(format!("lp-same-acct-e2e-{}", Uuid::new_v4()));
-    let host_spki = "spki-0101010101010101010101010101010101010101010101010101010101010101";
+    let host_tls_id =
+        generate_self_signed_identity("host-strict-e2e", &["localhost", "127.0.0.1"]).unwrap();
+    let host_spki = host_tls_id.spki_sha256.clone();
     let (client_cert_pem, client_spki) = make_e2e_client_cert_pem(73);
-    let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
+    let mock_host = Arc::new(MockApolloHostControl::new(&host_spki));
     let provider = Arc::new(MockAccountProvider {
         local_account_id: "user-alice".to_string(),
         expected_signature: "sig-ok".to_string(),
@@ -980,13 +999,15 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
     cfg.lan_ctrl_port = 0;
     cfg.auth_policy = RemoteAuthPolicy::SameAccountRequired;
     cfg.host_control = mock_host;
-    cfg.host_spki_sha256 = Some(host_spki.to_string());
+    cfg.host_spki_sha256 = Some(host_spki.clone());
+    cfg.lan_pair_tls_identity = Some(host_tls_id);
     cfg.account_provider = Some(provider);
 
     let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
         .await
         .expect("start strict host engine");
     assert_eq!(engine.auth_policy(), RemoteAuthPolicy::SameAccountRequired);
+    assert!(engine.is_lan_pair_tls_enabled());
     let ctrl_port = engine.lan_ctrl_port().expect("lan ctrl port");
 
     let ticket = engine
@@ -1006,7 +1027,7 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
         account_assertion: None,
     };
     assert!(matches!(
-        request_lan_pair("127.0.0.1", ctrl_port, &base_req).await,
+        request_lan_pair_pinned("127.0.0.1", ctrl_port, &host_spki, &base_req).await,
         Err(LanPairError::Remote { status: 403, .. })
     ));
 
@@ -1021,7 +1042,7 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
         account_assertion: None,
     };
     assert!(matches!(
-        redeem_lan_trust_code("127.0.0.1", ctrl_port, &unauth_redeem).await,
+        redeem_lan_trust_code("127.0.0.1", ctrl_port, &host_spki, &unauth_redeem).await,
         Err(LanPairError::Remote { status: 403, .. })
     ));
 
@@ -1043,7 +1064,7 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
         ..base_req.clone()
     };
     assert!(matches!(
-        request_lan_pair("127.0.0.1", ctrl_port, &bob_req).await,
+        request_lan_pair_pinned("127.0.0.1", ctrl_port, &host_spki, &bob_req).await,
         Err(LanPairError::Remote { status: 403, .. })
     ));
 
@@ -1063,7 +1084,7 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
         }),
         ..base_req
     };
-    let approved = request_lan_pair("127.0.0.1", ctrl_port, &alice_req)
+    let approved = request_lan_pair_pinned("127.0.0.1", ctrl_port, &host_spki, &alice_req)
         .await
         .expect("same-account assertion should be approved");
     assert_eq!(approved.status, LanPairStatus::Approved);
@@ -1351,6 +1372,7 @@ async fn engine_secret_vault_jwt_and_unified_virtual_mesh_route_e2e() {
                 tools: linkpulse_proto::ToolPermission::all_enabled(),
             },
             grant: Some(grant.clone()),
+            grant_token: None,
             account_assertion: None,
             now: Utc::now(),
         })
@@ -1377,6 +1399,7 @@ async fn engine_secret_vault_jwt_and_unified_virtual_mesh_route_e2e() {
                 target_device_id: host_id,
                 requested_permissions: linkpulse_proto::SessionPermission::control_only(),
                 grant: Some(grant),
+                grant_token: None,
                 account_assertion: None,
                 now: Utc::now(),
             })
@@ -1389,4 +1412,285 @@ async fn engine_secret_vault_jwt_and_unified_virtual_mesh_route_e2e() {
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&host_dir);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn engine_default_lan_pair_server_enforces_tls13_and_rejects_plaintext_http() {
+    use linkpulse_core::lan_pair::{parse_pair_qr_uri, redeem_lan_trust_code_pinned};
+
+    let dir = std::env::temp_dir().join(format!("lp-engine-tls-default-{}", Uuid::new_v4()));
+    let (client_cert_pem, client_spki) = make_e2e_client_cert_pem(77);
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.lan_ctrl_port = 0;
+    // Note: no explicit TLS identity configured — LinkPulseEngine MUST still start :48191 with TLS 1.3!
+    cfg.host_control = Arc::new(MockApolloHostControl::new(
+        "spki-5555555555555555555555555555555555555555555555555555555555555555",
+    ));
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start engine");
+    assert!(engine.is_lan_pair_tls_enabled());
+    let ctrl_port = engine.lan_ctrl_port().expect("lan ctrl port");
+
+    // 1. Plaintext HTTP MUST fail against LinkPulseEngine's :48191 pairing server.
+    assert!(
+        fetch_lan_host_banner("127.0.0.1", ctrl_port).await.is_err(),
+        "LinkPulseEngine :48191 pairing server MUST NOT serve plaintext HTTP by default"
+    );
+
+    // 2. Wrong SPKI MUST fail with SpkiMismatch via default redeem_lan_trust_code before sending code.
+    let ticket = engine
+        .create_lan_trust_code(PermissionPreset::ViewOnly)
+        .expect("create trust code");
+    let parsed_qr = parse_pair_qr_uri(&ticket.qr_uri).expect("parse QR URI");
+
+    let req = LanRedeemRequest {
+        code: parsed_qr.code.clone(),
+        client_device_id: "tls-e2e-ctrl".to_string(),
+        client_name: "TLS E2E Controller".to_string(),
+        client_os: DeviceOs::Macos,
+        client_spki_sha256: client_spki.clone(),
+        client_cert_pem,
+        account_assertion: None,
+    };
+    assert!(matches!(
+        redeem_lan_trust_code(
+            "127.0.0.1",
+            ctrl_port,
+            "spki-0000000000000000000000000000000000000000000000000000000000000000",
+            &req,
+        )
+        .await,
+        Err(LanPairError::SpkiMismatch(_))
+    ));
+
+    // 3. TLS 1.3 + SPKI-pinned redemption via default redeem_lan_trust_code MUST succeed.
+    let redeemed = redeem_lan_trust_code(
+        "127.0.0.1",
+        ctrl_port,
+        &parsed_qr.host_spki_sha256,
+        &req,
+    )
+    .await
+    .expect("TLS 1.3 pinned redeem against default LinkPulseEngine must succeed");
+    assert_eq!(redeemed.host_spki_sha256, parsed_qr.host_spki_sha256);
+    assert_eq!(redeemed.granted_permission, LinkPulsePermission::view_only());
+
+    let _ = redeem_lan_trust_code_pinned;
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bus_server_verifies_real_control_server_grant_token_via_engine_session_authority_e2e() {
+    use linkpulse_core::foundation::bus::{BusClient, BusServer, BusServerConfig};
+    use linkpulse_core::foundation::context::BusinessRegistry;
+    use linkpulse_core::foundation::tls::{
+        generate_self_signed_identity, BusTlsServerConfig,
+    };
+    use linkpulse_core::foundation::SessionAuthority;
+    use linkpulse_core::{NoopRouteLease, PreparedRoute, TrustedControllerRecord};
+    use linkpulse_proto::{
+        BusStreamKind, ControlMessage, SessionPermission, ToolPermission,
+    };
+
+    let server_url = spawn_control_server().await;
+    let ctrl_dir = std::env::temp_dir().join(format!("lp-bus-srv-ctrl-{}", Uuid::new_v4()));
+    let host_dir = std::env::temp_dir().join(format!("lp-bus-srv-host-{}", Uuid::new_v4()));
+
+    let mut ctrl_cfg = EngineConfig::new(ctrl_dir.clone());
+    ctrl_cfg.server_url_override = Some(server_url.clone());
+    ctrl_cfg.enable_mdns = false;
+    ctrl_cfg.enable_udp_discovery = false;
+    ctrl_cfg.enable_lan_pair_server = false;
+
+    let mut host_cfg = EngineConfig::new(host_dir.clone());
+    host_cfg.server_url_override = Some(server_url);
+    host_cfg.enable_mdns = false;
+    host_cfg.enable_udp_discovery = false;
+    host_cfg.enable_lan_pair_server = false;
+
+    let ctrl_engine =
+        LinkPulseEngine::start_with_store(ctrl_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start ctrl engine");
+    let host_engine =
+        LinkPulseEngine::start_with_store(host_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start host engine");
+
+    ctrl_engine
+        .register(
+            "bus-grant@linkpulse.dev".to_string(),
+            "supersecret".to_string(),
+            Some("Bus Grant User".to_string()),
+        )
+        .await
+        .expect("register ctrl");
+    host_engine
+        .login(
+            "bus-grant@linkpulse.dev".to_string(),
+            "supersecret".to_string(),
+        )
+        .await
+        .expect("login host");
+
+    let host_device_id = host_engine.local_host_state().device_id;
+    wait_for_condition(
+        || {
+            ctrl_engine
+                .devices()
+                .iter()
+                .any(|d| d.device_id == host_device_id && d.status == DeviceStatus::Online)
+        },
+        Duration::from_secs(6),
+    )
+    .await;
+
+    let host_tls_id =
+        generate_self_signed_identity(&host_device_id, &["localhost", "127.0.0.1"]).unwrap();
+    let ctrl_tls_id = generate_self_signed_identity(
+        &ctrl_engine.local_host_state().device_id,
+        &["localhost", "127.0.0.1"],
+    )
+    .unwrap();
+
+    // Seed trusted controller with full tool permissions on host TrustStore.
+    host_engine
+        .trust_store()
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: ctrl_tls_id.device_id.clone(),
+                client_name: "Grant Bus Ctrl".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: ctrl_tls_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(5),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed trusted controller");
+
+    // Request a real Control Server SessionGrant scoped to view + input + clipboard_read ONLY (no terminal).
+    let grant_scope = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission {
+            clipboard_read: true,
+            clipboard_write: false,
+            file_upload: false,
+            file_download: false,
+            terminal: false,
+            port_mapping: false,
+        },
+    };
+    let (grant, _) = ctrl_engine
+        .request_session_grant_prepared(&SessionRequest {
+            target_device_id: host_device_id.clone(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: Some("Grant Bus Ctrl".to_string()),
+            controller_spki_sha256: Some(ctrl_tls_id.spki_sha256.clone()),
+            requested_permissions: Some(grant_scope),
+        })
+        .await
+        .expect("issue real session grant");
+
+    // Start BusServer wired directly to host_engine.session_authority() (backed by ControlServerGrantVerifier).
+    let bus_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_tls_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(BusinessRegistry::new()),
+    )
+    .with_authority(host_engine.session_authority() as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start host bus server");
+
+    let addr = bus_handle.local_addr();
+    let route = PreparedRoute {
+        dial_host: addr.ip().to_string(),
+        stream_http_port: DEFAULT_LINKPULSE_HTTP_PORT,
+        stream_https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+        lan_ctrl_port: addr.port(),
+        kind: RouteKind::LanDirect,
+        is_remote: false,
+        mtu_packet_size: 1392,
+        candidate: ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: addr.to_string(),
+            priority: 100,
+        },
+        transport_name: "lan-direct-test",
+        lease: Box::new(NoopRouteLease),
+    };
+
+    let bus_client = BusClient::connect_pinned(&route, &ctrl_tls_id, &host_tls_id.spki_sha256)
+        .await
+        .expect("connect bus client");
+    let mut control = bus_client
+        .open_stream(BusStreamKind::Control)
+        .await
+        .expect("open control");
+
+    // Controller requests all_enabled, but real Control Server grant_token restricts to grant_scope!
+    let full_req = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+    let auth_res = bus_client
+        .authorize_session(
+            &mut control,
+            grant.session_id,
+            Some(grant.token.clone()),
+            full_req,
+        )
+        .await
+        .expect("authorize with real grant token");
+    assert_eq!(
+        auth_res,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions: grant_scope,
+            reason: None,
+        }
+    );
+
+    // Replaying the same consumed Control Server grant_token MUST fail!
+    let replay_res = bus_client
+        .authorize_session(&mut control, grant.session_id, Some(grant.token), full_req)
+        .await
+        .expect("replay result");
+    assert!(matches!(
+        replay_res,
+        ControlMessage::AuthorizeResult { allowed: false, .. }
+    ));
+
+    bus_handle.shutdown();
+    host_engine.shutdown().await;
+    ctrl_engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&host_dir);
+    let _ = std::fs::remove_dir_all(&ctrl_dir);
 }
