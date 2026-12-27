@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use linkpulse_core::business::file_transfer::{
-    compute_file_sha256, part_path_for, resolve_safe_path, FileTransferModule, TransferConfig,
-    TransferManager, DEFAULT_CHUNK_SIZE_BYTES,
+    compute_file_sha256, default_transfer_root_dir, resolve_safe_path, staging_meta_path_for,
+    staging_part_path_for, FileTransferModule, TransferConfig, TransferManager, TransferOwner,
+    DEFAULT_CHUNK_SIZE_BYTES, DEFAULT_TRANSFER_SUBDIR_NAME,
 };
 use linkpulse_core::foundation::bus::{BusClient, BusServer, BusServerConfig};
 use linkpulse_core::foundation::context::{
@@ -72,17 +73,20 @@ fn make_deterministic_payload(len: usize, seed: u8) -> Vec<u8> {
     out
 }
 
-fn build_test_context(
+fn build_test_context_with_identity(
     manager: Arc<TransferManager>,
+    peer_device_id: &str,
+    peer_spki_sha256: &str,
+    session_id: Uuid,
     tools: ToolPermission,
 ) -> (Arc<BusinessContext>, watch::Sender<bool>) {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (event_tx, _event_rx) = mpsc::channel(32);
     let ctx = Arc::new(BusinessContext {
-        session_id: Uuid::new_v4(),
+        session_id,
         attempt_id: Some(Uuid::new_v4()),
-        peer_device_id: "ctrl-test".to_string(),
-        peer_spki_sha256: "a".repeat(64),
+        peer_device_id: peer_device_id.to_string(),
+        peer_spki_sha256: peer_spki_sha256.to_string(),
         effective_permissions: SessionPermission {
             view: true,
             input: true,
@@ -94,6 +98,19 @@ fn build_test_context(
         transfer_sink: manager,
     });
     (ctx, cancel_tx)
+}
+
+fn build_test_context(
+    manager: Arc<TransferManager>,
+    tools: ToolPermission,
+) -> (Arc<BusinessContext>, watch::Sender<bool>) {
+    build_test_context_with_identity(
+        manager,
+        "ctrl-test",
+        &"a".repeat(64),
+        Uuid::new_v4(),
+        tools,
+    )
 }
 
 fn prepared_loopback_route(addr: SocketAddr) -> PreparedRoute {
@@ -175,12 +192,20 @@ fn has_any_part_files(dir: &Path) -> bool {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            if has_any_part_files(&path) {
-                return true;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                continue;
             }
-        } else if entry.file_name().to_string_lossy().ends_with(".part") {
-            return true;
+            if meta.is_dir() {
+                if has_any_part_files(&path) {
+                    return true;
+                }
+            } else {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".part") || name.ends_with(".lp.part.meta") || name.ends_with(".lp.upload.meta") {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -671,6 +696,13 @@ async fn conflict_policies_rename_overwrite_and_skip() {
         other => panic!("expected accepted Accept for Rename, got {other:?}"),
     }
     client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: rename_id,
+            expected_sha256: sha256_hex(rename_body),
+        }))
+        .await
+        .unwrap();
+    client_stream
         .send(BusFrame::Transfer(TransferMessage::Chunk {
             transfer_id: rename_id,
             offset: 0,
@@ -731,6 +763,13 @@ async fn conflict_policies_rename_overwrite_and_skip() {
         other => panic!("expected accepted Accept for Overwrite, got {other:?}"),
     }
     client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: overwrite_id,
+            expected_sha256: sha256_hex(overwrite_body),
+        }))
+        .await
+        .unwrap();
+    client_stream
         .send(BusFrame::Transfer(TransferMessage::Chunk {
             transfer_id: overwrite_id,
             offset: 0,
@@ -771,8 +810,13 @@ async fn pause_resume_and_part_offset_validation_for_upload_and_download() {
     let split2 = DEFAULT_CHUNK_SIZE_BYTES * 2;
 
     let module = Arc::new(FileTransferModule::with_root(host_root.path()));
-    let (ctx1, _cancel1) = build_test_context(
+    let shared_spki = "a".repeat(64);
+    let shared_session_id = Uuid::new_v4();
+    let (ctx1, _cancel1) = build_test_context_with_identity(
         Arc::clone(&module.manager),
+        "ctrl-resume",
+        &shared_spki,
+        shared_session_id,
         ToolPermission {
             file_upload: true,
             file_download: true,
@@ -831,11 +875,11 @@ async fn pause_resume_and_part_offset_validation_for_upload_and_download() {
     ));
 
     let final_dest = host_root.path().join("resumable.bin");
-    let part_file = part_path_for(&final_dest);
+    let part_file = staging_part_path_for(&final_dest, id1);
     assert!(!final_dest.exists(), "final file must not exist before EOF");
     assert_eq!(std::fs::metadata(&part_file).unwrap().len(), split1 as u64);
 
-    // Mismatched Resume offset MUST be rejected without corrupting `.part`!
+    // Mismatched Resume offset MUST be rejected without corrupting `.lp.part`!
     client_stream
         .send(BusFrame::Transfer(TransferMessage::Resume {
             transfer_id: id1,
@@ -848,7 +892,7 @@ async fn pause_resume_and_part_offset_validation_for_upload_and_download() {
         TransferMessage::Error { transfer_id, .. } if transfer_id == id1
     ));
 
-    // Valid Resume at exact `.part` length
+    // Valid Resume at exact `.lp.part` length
     client_stream
         .send(BusFrame::Transfer(TransferMessage::Resume {
             transfer_id: id1,
@@ -892,9 +936,12 @@ async fn pause_resume_and_part_offset_validation_for_upload_and_download() {
     server_task1.await.unwrap().expect("clean stream1 close");
     assert_eq!(std::fs::metadata(&part_file).unwrap().len(), split2 as u64);
 
-    // --- Part B: Cross-stream `Start.resume_offset` validation & completion ---
-    let (ctx2, _cancel2) = build_test_context(
+    // --- Part B: Cross-stream `Start.resume_offset` validation & completion (SAME authenticated session!) ---
+    let (ctx2, _cancel2) = build_test_context_with_identity(
         Arc::clone(&module.manager),
+        "ctrl-resume",
+        &shared_spki,
+        shared_session_id,
         ToolPermission {
             file_upload: true,
             file_download: true,
@@ -905,7 +952,7 @@ async fn pause_resume_and_part_offset_validation_for_upload_and_download() {
     let mod_c2 = Arc::clone(&module);
     let server_task2 = tokio::spawn(async move { mod_c2.handle(ctx2, server_stream2).await });
 
-    // Wrong `Start.resume_offset` MUST be rejected and report actual `.part` length.
+    // Wrong `Start.resume_offset` MUST be rejected and report actual `.lp.part` length.
     client_stream2
         .send(BusFrame::Transfer(TransferMessage::Start {
             transfer_id: id1,
@@ -931,7 +978,7 @@ async fn pause_resume_and_part_offset_validation_for_upload_and_download() {
         other => panic!("expected rejected Accept with actual offset, got {other:?}"),
     }
 
-    // Matching `Start.resume_offset` succeeds and completes full-file SHA-256!
+    // Matching `Start.resume_offset` succeeds and completes full-file SHA-256 with VerifyUpload!
     client_stream2
         .send(BusFrame::Transfer(TransferMessage::Start {
             transfer_id: id1,
@@ -951,6 +998,13 @@ async fn pause_resume_and_part_offset_validation_for_upload_and_download() {
             if resume_offset == split2 as u64
     ));
 
+    client_stream2
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: id1,
+            expected_sha256: expected_sha.clone(),
+        }))
+        .await
+        .unwrap();
     client_stream2
         .send(BusFrame::Transfer(TransferMessage::Chunk {
             transfer_id: id1,
@@ -1090,8 +1144,8 @@ async fn cancel_upload_and_download_cleans_up_part_files_without_residue() {
     ));
 
     let target_file = host_root.path().join("aborted.bin");
-    let part_file = part_path_for(&target_file);
-    assert!(part_file.exists(), ".part should exist before cancel");
+    let part_file = staging_part_path_for(&target_file, up_id);
+    assert!(part_file.exists(), ".lp.part should exist before cancel");
 
     client_stream
         .send(BusFrame::Transfer(TransferMessage::Cancel {
@@ -1156,7 +1210,7 @@ async fn cancel_upload_and_download_cleans_up_part_files_without_residue() {
         recv_transfer_msg(&mut client_stream).await,
         TransferMessage::Progress { state: TransferState::Paused, .. }
     ));
-    assert!(part_path_for(&host_root.path().join("paused_abort.bin")).exists());
+    assert!(staging_part_path_for(&host_root.path().join("paused_abort.bin"), paused_id).exists());
 
     client_stream
         .send(BusFrame::Transfer(TransferMessage::Cancel {
@@ -1362,7 +1416,28 @@ async fn separate_file_upload_and_file_download_permissions_strictly_enforced() 
             other => panic!("expected rejected Accept, got {other:?}"),
         }
 
-        // Upload MUST succeed on the same upload-only session.
+        // Upload-only session MUST ALSO reject ListDir (C07)!
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::ListDir {
+                path: String::new(),
+            }))
+            .await
+            .unwrap();
+        match recv_transfer_msg(&mut client_stream).await {
+            TransferMessage::Error {
+                transfer_id,
+                message,
+            } => {
+                assert!(transfer_id.is_nil());
+                assert!(
+                    message.contains("file_download"),
+                    "upload-only ListDir rejection must cite file_download, got: {message}"
+                );
+            }
+            other => panic!("upload-only ListDir MUST return Error, got {other:?}"),
+        }
+
+        // Upload MUST succeed on the same upload-only session (with mandatory VerifyUpload).
         let up_id = Uuid::new_v4();
         let body = b"UPLOAD_ONLY_OK";
         client_stream
@@ -1382,6 +1457,13 @@ async fn separate_file_upload_and_file_download_permissions_strictly_enforced() 
             recv_transfer_msg(&mut client_stream).await,
             TransferMessage::Accept { accepted: true, .. }
         ));
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+                transfer_id: up_id,
+                expected_sha256: sha256_hex(body),
+            }))
+            .await
+            .unwrap();
         client_stream
             .send(BusFrame::Transfer(TransferMessage::Chunk {
                 transfer_id: up_id,
@@ -1655,8 +1737,8 @@ async fn revocation_cancel_rx_immediately_aborts_transfer_and_cleans_up_part() {
         recv_transfer_msg(&mut client_stream).await,
         TransferMessage::Progress { state: TransferState::Active, .. }
     ));
-    let up_part = part_path_for(&host_root.path().join("revoked_upload.bin"));
-    assert!(up_part.exists(), ".part should exist prior to revocation");
+    let up_part = staging_part_path_for(&host_root.path().join("revoked_upload.bin"), up_id);
+    assert!(up_part.exists(), ".lp.part should exist prior to revocation");
 
     let dl_id = Uuid::new_v4();
     client_stream
@@ -2086,7 +2168,7 @@ async fn bus_server_revoke_spki_terminates_live_transfer_and_cleans_part() {
         recv_transfer_msg(&mut transfer).await,
         TransferMessage::Progress { state: TransferState::Active, .. }
     ));
-    let up_part = part_path_for(&host_root.path().join("in_flight.bin"));
+    let up_part = staging_part_path_for(&host_root.path().join("in_flight.bin"), up_id);
     assert!(up_part.exists());
 
     // Revoke the controller SPKI at BusServer level!
@@ -2123,4 +2205,1003 @@ async fn bus_server_revoke_spki_terminates_live_transfer_and_cleans_part() {
     );
 
     server_handle.shutdown();
+}
+
+// ============================================================================
+// Wave 4 Remediation Regression Tests: C07, C08, C09, C10, I10, I11, I12
+// ============================================================================
+
+#[tokio::test]
+async fn c07_default_root_is_dedicated_subfolder_and_upload_only_cannot_list_dir() {
+    let default_root = default_transfer_root_dir();
+    assert_eq!(
+        default_root.file_name().and_then(|n| n.to_str()),
+        Some(DEFAULT_TRANSFER_SUBDIR_NAME)
+    );
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        assert_ne!(
+            default_root,
+            PathBuf::from(home.trim()),
+            "default_transfer_root_dir must NEVER be bare user home directory"
+        );
+    }
+
+    let host_root = TempTestDir::new("c07-upload-only-listdir");
+    std::fs::create_dir_all(host_root.path().join("private_docs")).unwrap();
+    std::fs::write(host_root.path().join("private_docs").join("secret.txt"), b"secret").unwrap();
+
+    let module = Arc::new(FileTransferModule::with_root(host_root.path()));
+    let (ctx, _cancel) = build_test_context(
+        Arc::clone(&module.manager),
+        ToolPermission {
+            file_upload: true,
+            file_download: false,
+            ..ToolPermission::none()
+        },
+    );
+    let (mut client_stream, server_stream) = BusStream::pair(BusStreamKind::Transfer, 16);
+    let mod_c = Arc::clone(&module);
+    let server_task = tokio::spawn(async move { mod_c.handle(ctx, server_stream).await });
+
+    for query in ["", "private_docs"] {
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::ListDir {
+                path: query.to_string(),
+            }))
+            .await
+            .unwrap();
+        match recv_transfer_msg(&mut client_stream).await {
+            TransferMessage::Error { transfer_id, message } => {
+                assert!(transfer_id.is_nil());
+                assert!(
+                    message.contains("file_download"),
+                    "expected file_download denial for ListDir({query:?}), got: {message}"
+                );
+            }
+            other => panic!("ListDir({query:?}) must fail when file_download=false, got {other:?}"),
+        }
+    }
+
+    drop(client_stream);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn c08_over_capacity_and_duplicate_rejections_never_truncate_existing_part_files() {
+    let host_root = TempTestDir::new("c08-capacity-part");
+    let cfg = TransferConfig::with_root(host_root.path()).with_max_concurrent_transfers(1);
+    let module = Arc::new(FileTransferModule::with_config(cfg));
+
+    let spki_a = "1".repeat(64);
+    let sid_a = Uuid::new_v4();
+    let (ctx_a, _cancel_a) = build_test_context_with_identity(
+        Arc::clone(&module.manager),
+        "peer-a",
+        &spki_a,
+        sid_a,
+        ToolPermission {
+            file_upload: true,
+            file_download: true,
+            ..ToolPermission::none()
+        },
+    );
+    let (mut stream_a, server_a) = BusStream::pair(BusStreamKind::Transfer, 32);
+    let task_a = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx_a, server_a).await }
+    });
+
+    // Seed a pre-existing legacy `.part` file AND start a real active transfer occupying capacity (max = 1).
+    let legacy_part = host_root.path().join("target.bin.part");
+    std::fs::write(&legacy_part, b"EXISTING_LEGACY_PART_DO_NOT_TRUNCATE").unwrap();
+
+    let id_a = Uuid::new_v4();
+    let payload_a = make_deterministic_payload(32 * 1024, 5);
+    stream_a
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id_a,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "target.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 64 * 1024,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    stream_a
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: id_a,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&payload_a),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a).await,
+        TransferMessage::Progress { state: TransferState::Active, .. }
+    ));
+
+    let part_a = staging_part_path_for(&host_root.path().join("target.bin"), id_a);
+    assert_eq!(std::fs::read(&part_a).unwrap(), payload_a);
+
+    // 1. Over-capacity upload targeting the SAME filename with Overwrite MUST be rejected BEFORE
+    //    creating/opening/truncating ANY `.part` file!
+    let id_over = Uuid::new_v4();
+    stream_a
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id_over,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "target.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 1024,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == id_over
+    ));
+
+    // Zero existing files truncated and ZERO staging file created for `id_over`!
+    assert_eq!(
+        std::fs::read(&legacy_part).unwrap(),
+        b"EXISTING_LEGACY_PART_DO_NOT_TRUNCATE"
+    );
+    assert_eq!(std::fs::read(&part_a).unwrap(), payload_a);
+    assert!(!staging_part_path_for(&host_root.path().join("target.bin"), id_over).exists());
+
+    // 2. Duplicate transfer_id rejected without touching `part_a`.
+    stream_a
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id_a,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "target.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 1024,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == id_a
+    ));
+    assert_eq!(std::fs::read(&part_a).unwrap(), payload_a);
+
+    // 3. Even if an attacker pre-plants a file at the exact transfer-scoped staging path before
+    //    a fresh start, `create_new(true)` refuses to truncate or overwrite it!
+    stream_a
+        .send(BusFrame::Transfer(TransferMessage::Cancel {
+            transfer_id: id_a,
+            reason: None,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut stream_a).await;
+
+    let id_preplanted = Uuid::new_v4();
+    let preplanted_part =
+        staging_part_path_for(&host_root.path().join("preplanted.bin"), id_preplanted);
+    std::fs::write(&preplanted_part, b"PREPLANTED_MUST_NOT_TRUNCATE").unwrap();
+    stream_a
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id_preplanted,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "preplanted.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 16,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == id_preplanted
+    ));
+    assert_eq!(
+        std::fs::read(&preplanted_part).unwrap(),
+        b"PREPLANTED_MUST_NOT_TRUNCATE"
+    );
+
+    drop(stream_a);
+    task_a.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn c10_cross_peer_and_cross_session_resume_pause_cancel_rejected() {
+    let host_root = TempTestDir::new("c10-owner-isolation");
+    let full_payload = make_deterministic_payload(128 * 1024 + 9, 43);
+    let expected_sha = sha256_hex(&full_payload);
+    let half = 64 * 1024;
+
+    let module = Arc::new(FileTransferModule::with_root(host_root.path()));
+    let all_xfer = ToolPermission {
+        file_upload: true,
+        file_download: true,
+        ..ToolPermission::none()
+    };
+
+    let spki_a = "a".repeat(64);
+    let spki_b = "b".repeat(64);
+    let sid_a1 = Uuid::new_v4();
+    let sid_a2 = Uuid::new_v4();
+    let sid_b = Uuid::new_v4();
+
+    let (ctx_a1, _c_a1) =
+        build_test_context_with_identity(Arc::clone(&module.manager), "peer-a", &spki_a, sid_a1, all_xfer);
+    let (ctx_a2, _c_a2) =
+        build_test_context_with_identity(Arc::clone(&module.manager), "peer-a", &spki_a, sid_a2, all_xfer);
+    let (ctx_b, _c_b) =
+        build_test_context_with_identity(Arc::clone(&module.manager), "peer-b", &spki_b, sid_b, all_xfer);
+
+    let (mut stream_a1, server_a1) = BusStream::pair(BusStreamKind::Transfer, 32);
+    let (mut stream_a2, server_a2) = BusStream::pair(BusStreamKind::Transfer, 32);
+    let (mut stream_b, server_b) = BusStream::pair(BusStreamKind::Transfer, 32);
+
+    let task_a1 = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx_a1, server_a1).await }
+    });
+    let task_a2 = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx_a2, server_a2).await }
+    });
+    let task_b = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx_b, server_b).await }
+    });
+
+    // Peer A (session A1) starts an upload, writes first 64 KiB, and pauses.
+    let tid_a = Uuid::new_v4();
+    stream_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_a,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "peer_a_file.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a1).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    stream_a1
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: tid_a,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[..half]),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut stream_a1).await; // Progress
+
+    // Owner-scoped inspection API isolates records per `(owner_spki, session_id)`.
+    let owner_a1 = TransferOwner::new(&spki_a, sid_a1);
+    let owner_b = TransferOwner::new(&spki_b, sid_b);
+    assert!(module.manager.get_item_for_owner(&owner_a1, tid_a).is_some());
+    assert!(module.manager.get_item_for_owner(&owner_b, tid_a).is_none());
+    assert!(module.manager.list_items_for_owner(&owner_b).is_empty());
+
+    // 1. Peer B CANNOT pause, resume, cancel, or verify Peer A's active transfer UUID!
+    for msg in [
+        TransferMessage::Pause { transfer_id: tid_a },
+        TransferMessage::Resume {
+            transfer_id: tid_a,
+            offset: half as u64,
+        },
+        TransferMessage::Cancel {
+            transfer_id: tid_a,
+            reason: Some("hijack attempt".to_string()),
+        },
+        TransferMessage::VerifyUpload {
+            transfer_id: tid_a,
+            expected_sha256: expected_sha.clone(),
+        },
+    ] {
+        stream_b.send(BusFrame::Transfer(msg)).await.unwrap();
+        assert!(
+            matches!(
+                recv_transfer_msg(&mut stream_b).await,
+                TransferMessage::Error { transfer_id, .. } if transfer_id == tid_a
+            ),
+            "Peer B MUST be denied operating on Peer A's transfer_id"
+        );
+    }
+
+    // 2. Different session (sid_a2) of the SAME peer SPKI ALSO CANNOT pause or cancel sid_a1's transfer!
+    for msg in [
+        TransferMessage::Pause { transfer_id: tid_a },
+        TransferMessage::Cancel {
+            transfer_id: tid_a,
+            reason: Some("cross-session hijack".to_string()),
+        },
+    ] {
+        stream_a2.send(BusFrame::Transfer(msg)).await.unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut stream_a2).await,
+            TransferMessage::Error { transfer_id, .. } if transfer_id == tid_a
+        ));
+    }
+
+    // Peer A1 pauses and closes stream A1 so transfer is paused in manager.
+    stream_a1
+        .send(BusFrame::Transfer(TransferMessage::Pause { transfer_id: tid_a }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a1).await,
+        TransferMessage::Progress { state: TransferState::Paused, .. }
+    ));
+    drop(stream_a1);
+    task_a1.await.unwrap().unwrap();
+
+    let part_a = staging_part_path_for(
+        &host_root.path().join("vault").join("peer_a_file.bin"),
+        tid_a,
+    );
+    assert_eq!(std::fs::metadata(&part_a).unwrap().len(), half as u64);
+
+    // 3. Peer B CANNOT resume Peer A's paused transfer UUID (and receives resume_offset: 0 — no length leak!).
+    stream_b
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_a,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "peer_a_file.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_b).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            resume_offset: 0,
+            ..
+        } if transfer_id == tid_a
+    ));
+
+    // 4. Different session (sid_a2) CANNOT resume sid_a1's paused in-memory transfer either!
+    stream_a2
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_a,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "peer_a_file.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a2).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            resume_offset: 0,
+            ..
+        } if transfer_id == tid_a
+    ));
+
+    // 5. Same owner (spki_a, sid_a1) trying to resume with mismatched filename or size MUST be rejected!
+    let (ctx_a1_resume, _c_a1r) = build_test_context_with_identity(
+        Arc::clone(&module.manager),
+        "peer-a",
+        &spki_a,
+        sid_a1,
+        all_xfer,
+    );
+    let (mut stream_a1_resume, server_a1_resume) = BusStream::pair(BusStreamKind::Transfer, 32);
+    let task_a1_resume = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx_a1_resume, server_a1_resume).await }
+    });
+
+    stream_a1_resume
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_a,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "different_name.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a1_resume).await,
+        TransferMessage::Accept { accepted: false, .. }
+    ));
+
+    // 6. Legitimate owner (spki_a, sid_a1) with matching metadata + VerifyUpload succeeds!
+    stream_a1_resume
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_a,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "peer_a_file.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a1_resume).await,
+        TransferMessage::Accept {
+            accepted: true,
+            resume_offset,
+            ..
+        } if resume_offset == half as u64
+    ));
+    stream_a1_resume
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: tid_a,
+            expected_sha256: expected_sha.clone(),
+        }))
+        .await
+        .unwrap();
+    stream_a1_resume
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: tid_a,
+            offset: half as u64,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[half..]),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut stream_a1_resume).await; // Progress
+    assert!(matches!(
+        recv_transfer_msg(&mut stream_a1_resume).await,
+        TransferMessage::Complete { transfer_id, ref sha256, .. }
+            if transfer_id == tid_a && sha256 == &expected_sha
+    ));
+    assert_eq!(
+        std::fs::read(host_root.path().join("vault").join("peer_a_file.bin")).unwrap(),
+        full_payload
+    );
+    assert!(!has_any_part_files(host_root.path()));
+
+    drop(stream_a1_resume);
+    drop(stream_a2);
+    drop(stream_b);
+    task_a1_resume.await.unwrap().unwrap();
+    task_a2.await.unwrap().unwrap();
+    task_b.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn i11_upload_requires_verify_upload_before_commit_and_cleans_on_mismatch() {
+    let host_root = TempTestDir::new("i11-verify-upload");
+    let existing = host_root.path().join("guarded.bin");
+    std::fs::write(&existing, b"SAFE_BASELINE_CONTENT").unwrap();
+
+    let module = Arc::new(FileTransferModule::with_root(host_root.path()));
+    let (ctx, _cancel) = build_test_context(
+        Arc::clone(&module.manager),
+        ToolPermission {
+            file_upload: true,
+            ..ToolPermission::none()
+        },
+    );
+    let (mut client_stream, server_stream) = BusStream::pair(BusStreamKind::Transfer, 32);
+    let server_task = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx, server_stream).await }
+    });
+
+    // Case 1: Post-EOF VerifyUpload with WRONG SHA-256 -> rejected BEFORE commit, existing preserved!
+    let bad_id = Uuid::new_v4();
+    let bad_payload = b"CORRUPTED_POST_EOF_BYTES";
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: bad_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "guarded.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: bad_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: bad_id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(bad_payload),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Progress { state: TransferState::Active, .. }
+    ));
+    // Must NOT have committed yet before VerifyUpload!
+    assert_eq!(std::fs::read(&existing).unwrap(), b"SAFE_BASELINE_CONTENT");
+
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: bad_id,
+            expected_sha256: "f".repeat(64),
+        }))
+        .await
+        .unwrap();
+    match recv_transfer_msg(&mut client_stream).await {
+        TransferMessage::Error { transfer_id, message } => {
+            assert_eq!(transfer_id, bad_id);
+            assert!(message.contains("SHA-256"));
+        }
+        other => panic!("expected SHA-256 mismatch Error, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&existing).unwrap(), b"SAFE_BASELINE_CONTENT");
+    assert!(!has_any_part_files(host_root.path()));
+
+    // Case 2: Post-EOF VerifyUpload with VALID SHA-256 -> commits atomically & emits Complete!
+    let ok_id = Uuid::new_v4();
+    let ok_payload = b"VERIFIED_POST_EOF_COMMIT";
+    let ok_sha = sha256_hex(ok_payload);
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: ok_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "verified_post_eof.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: ok_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: ok_id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(ok_payload),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+    assert!(!host_root.path().join("verified_post_eof.bin").exists());
+
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: ok_id,
+            expected_sha256: ok_sha.clone(),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Complete { transfer_id, ref sha256, .. }
+            if transfer_id == ok_id && sha256 == &ok_sha
+    ));
+    assert_eq!(
+        std::fs::read(host_root.path().join("verified_post_eof.bin")).unwrap(),
+        ok_payload
+    );
+
+    // Case 3: Stream closes after `Chunk { eof: true }` WITHOUT ever sending `VerifyUpload` ->
+    // NEVER commits final file and removes staging `.lp.part` cleanly!
+    let unverified_id = Uuid::new_v4();
+    let unverified_payload = b"UNVERIFIED_MUST_NOT_COMMIT";
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: unverified_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "never_committed.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: unverified_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: unverified_id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(unverified_payload),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+
+    drop(client_stream);
+    server_task.await.unwrap().unwrap();
+    assert!(!host_root.path().join("never_committed.bin").exists());
+    assert!(!has_any_part_files(host_root.path()));
+    assert_eq!(
+        module.manager.get_item(unverified_id).unwrap().state,
+        TransferState::Failed
+    );
+}
+
+#[tokio::test]
+async fn i10_controller_helpers_resume_upload_and_download_with_nonzero_offset_e2e() {
+    let host_root = TempTestDir::new("i10-host");
+    let ctrl_root = TempTestDir::new("i10-ctrl");
+
+    // 192 KiB upload & download payloads with 16 KiB chunks + moderate rate limit so mid-flight
+    // controller pause deterministically leaves non-zero partial bytes on disk.
+    let up_payload = make_deterministic_payload(192 * 1024 + 31, 71);
+    let up_expected_sha = sha256_hex(&up_payload);
+    let up_src = ctrl_root.path().join("resume_up_src.bin");
+    std::fs::write(&up_src, &up_payload).unwrap();
+
+    let dl_payload = make_deterministic_payload(192 * 1024 + 59, 89);
+    let dl_expected_sha = sha256_hex(&dl_payload);
+    std::fs::write(host_root.path().join("resume_dl_src.bin"), &dl_payload).unwrap();
+
+    let host_id =
+        generate_self_signed_identity("host-i10", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-i10", &["localhost", "127.0.0.1"]).unwrap();
+
+    let host_cfg = TransferConfig::with_root(host_root.path())
+        .with_rate_limit(128 * 1024, 16 * 1024)
+        .with_chunk_size(16 * 1024)
+        .with_max_concurrent_transfers(4);
+    let host_module = Arc::new(FileTransferModule::with_config(host_cfg));
+    let mut registry = BusinessRegistry::new();
+    registry.register(Arc::clone(&host_module) as Arc<dyn BusinessModule>);
+
+    let perm = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission {
+            file_upload: true,
+            file_download: true,
+            ..ToolPermission::none()
+        },
+    };
+    let server_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(registry),
+    )
+    .with_authority(Arc::new(StaticAuthority::new(perm)))
+    .start()
+    .await
+    .expect("start bus server");
+
+    let client = BusClient::connect_pinned(
+        &prepared_loopback_route(server_handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .expect("connect pinned");
+    let mut control = client.open_stream(BusStreamKind::Control).await.unwrap();
+    client
+        .authorize_session(&mut control, Uuid::new_v4(), None, perm)
+        .await
+        .unwrap();
+
+    let ctrl_manager = Arc::new(TransferManager::new(
+        TransferConfig::with_root(ctrl_root.path())
+            .with_rate_limit(128 * 1024, 16 * 1024)
+            .with_chunk_size(16 * 1024)
+            .with_max_concurrent_transfers(4),
+    ));
+
+    // --- Part A: Controller Upload Pause -> Non-zero `resume_upload` E2E ---
+    let up_id = Uuid::new_v4();
+    let up_req = TransferRequest {
+        transfer_id: up_id,
+        direction: TransferDirection::Upload,
+        source_kind: TransferSourceKind::FileManager,
+        local_path: up_src.to_string_lossy().into_owned(),
+        remote_dir: "resumed_ups".to_string(),
+        conflict_policy: ConflictPolicy::Overwrite,
+    };
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut up_stream1 = client.open_stream(BusStreamKind::Transfer).await.unwrap();
+    let up_mgr = Arc::clone(&ctrl_manager);
+    let up_req_clone = up_req.clone();
+    let mut up_crx = cancel_rx.clone();
+    let up_task1 = tokio::spawn(async move {
+        up_mgr.upload_file(&mut up_stream1, up_req_clone, &mut up_crx).await
+    });
+
+    // Wait until controller has uploaded at least 2 chunks (> 0 bytes) then pause!
+    let wait_up = Instant::now();
+    while ctrl_manager
+        .get_item(up_id)
+        .map(|i| i.transferred_bytes)
+        .unwrap_or(0)
+        < 32 * 1024
+    {
+        assert!(wait_up.elapsed() < Duration::from_secs(5), "upload did not progress");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ctrl_manager.pause(up_id).expect("pause controller upload");
+    let paused_up = up_task1.await.unwrap().expect("upload_file returns Paused item");
+    assert_eq!(paused_up.state, TransferState::Paused);
+    assert!(
+        paused_up.transferred_bytes > 0 && paused_up.transferred_bytes < up_payload.len() as u64,
+        "paused upload offset must be strictly non-zero partial: {}",
+        paused_up.transferred_bytes
+    );
+
+    // Wait briefly for host stream1 cleanup to release path claim on pause/close.
+    for _ in 0..40 {
+        if host_module.manager.active_transfer_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let host_up_part = staging_part_path_for(
+        &host_root.path().join("resumed_ups").join("resume_up_src.bin"),
+        up_id,
+    );
+    let host_part_len = std::fs::metadata(&host_up_part).unwrap().len();
+    assert!(host_part_len > 0 && host_part_len < up_payload.len() as u64);
+
+    // Resume on a fresh Transfer stream of the SAME authorized session using `resume_upload`!
+    let mut up_stream2 = client.open_stream(BusStreamKind::Transfer).await.unwrap();
+    let mut up_crx2 = cancel_rx.clone();
+    let completed_up = ctrl_manager
+        .resume_upload(&mut up_stream2, up_req, &mut up_crx2)
+        .await
+        .expect("controller resume_upload must succeed with non-zero offset");
+    assert_eq!(completed_up.state, TransferState::Completed);
+    assert_eq!(completed_up.sha256.as_deref(), Some(up_expected_sha.as_str()));
+    let host_up_final = host_root.path().join("resumed_ups").join("resume_up_src.bin");
+    assert_eq!(std::fs::read(&host_up_final).unwrap(), up_payload);
+    assert!(!has_any_part_files(host_root.path()));
+
+    // --- Part B: Controller Download Pause -> Non-zero `resume_download` (NO truncation!) E2E ---
+    let dl_id = Uuid::new_v4();
+    let dl_req = TransferRequest {
+        transfer_id: dl_id,
+        direction: TransferDirection::Download,
+        source_kind: TransferSourceKind::FileManager,
+        local_path: "resumed_dls/from_host.bin".to_string(),
+        remote_dir: String::new(),
+        conflict_policy: ConflictPolicy::Overwrite,
+    };
+
+    let mut dl_stream1 = client.open_stream(BusStreamKind::Transfer).await.unwrap();
+    let dl_mgr = Arc::clone(&ctrl_manager);
+    let dl_req_clone = dl_req.clone();
+    let mut dl_crx = cancel_rx.clone();
+    let dl_task1 = tokio::spawn(async move {
+        dl_mgr
+            .download_file(&mut dl_stream1, dl_req_clone, "resume_dl_src.bin", &mut dl_crx)
+            .await
+    });
+
+    // Wait until controller received at least 2 chunks (> 0 bytes) then pause!
+    let wait_dl = Instant::now();
+    while ctrl_manager
+        .get_item(dl_id)
+        .map(|i| i.transferred_bytes)
+        .unwrap_or(0)
+        < 32 * 1024
+    {
+        assert!(wait_dl.elapsed() < Duration::from_secs(5), "download did not progress");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ctrl_manager.pause(dl_id).expect("pause controller download");
+    let paused_dl = dl_task1.await.unwrap().expect("download_file returns Paused item");
+    assert_eq!(paused_dl.state, TransferState::Paused);
+    assert!(
+        paused_dl.transferred_bytes > 0 && paused_dl.transferred_bytes < dl_payload.len() as u64,
+        "paused download offset must be strictly non-zero partial: {}",
+        paused_dl.transferred_bytes
+    );
+
+    let ctrl_dl_final = ctrl_root.path().join("resumed_dls").join("from_host.bin");
+    let ctrl_dl_part = staging_part_path_for(&ctrl_dl_final, dl_id);
+    let ctrl_dl_meta = staging_meta_path_for(&ctrl_dl_part);
+    assert!(ctrl_dl_part.exists(), "paused download .lp.part must be preserved");
+    assert!(ctrl_dl_meta.exists(), "paused download .lp.part.meta must be persisted");
+    let partial_len = std::fs::metadata(&ctrl_dl_part).unwrap().len();
+    assert_eq!(partial_len, paused_dl.transferred_bytes);
+    assert_eq!(
+        std::fs::read(&ctrl_dl_part).unwrap(),
+        dl_payload[..partial_len as usize]
+    );
+
+    // Wait for host download task to release permit cleanly.
+    for _ in 0..40 {
+        if host_module.manager.active_transfer_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Resume using a BRAND-NEW controller `TransferManager` reading persisted `.lp.part` + `.meta`
+    // to prove on-disk resumable metadata works even across controller restarts without truncation!
+    let ctrl_manager_restarted = TransferManager::new(
+        TransferConfig::with_root(ctrl_root.path())
+            .with_rate_limit(128 * 1024, 16 * 1024)
+            .with_chunk_size(16 * 1024)
+            .with_max_concurrent_transfers(4),
+    );
+    let mut dl_stream2 = client.open_stream(BusStreamKind::Transfer).await.unwrap();
+    let mut dl_crx2 = cancel_rx.clone();
+    let completed_dl = ctrl_manager_restarted
+        .resume_download(&mut dl_stream2, dl_req, "resume_dl_src.bin", &mut dl_crx2)
+        .await
+        .expect("restarted controller resume_download must succeed from non-zero offset");
+    assert_eq!(completed_dl.state, TransferState::Completed);
+    assert_eq!(completed_dl.sha256.as_deref(), Some(dl_expected_sha.as_str()));
+    assert_eq!(std::fs::read(&ctrl_dl_final).unwrap(), dl_payload);
+    assert!(!ctrl_dl_part.exists());
+    assert!(!ctrl_dl_meta.exists());
+    assert!(!has_any_part_files(ctrl_root.path()));
+
+    server_handle.shutdown();
+}
+
+#[tokio::test]
+async fn c09_reparse_point_and_junction_blocked_for_upload_download_and_commit() {
+    let host_root = TempTestDir::new("c09-root");
+    let outside = TempTestDir::new("c09-outside");
+    let outside_secret = outside.path().join("outside_secret.txt");
+    std::fs::write(&outside_secret, b"OUTSIDE_SECRET_CONTENT").unwrap();
+
+    let inner_real = host_root.path().join("real_sub");
+    std::fs::create_dir_all(&inner_real).unwrap();
+    std::fs::write(inner_real.join("inside.txt"), b"INSIDE_FILE").unwrap();
+
+    // Create BOTH an escaping junction/symlink AND an internal junction/symlink.
+    let escape_link = host_root.path().join("escape_junc");
+    let inner_link = host_root.path().join("inner_junc");
+    assert!(create_dir_link_for_test(&escape_link, outside.path()));
+    assert!(create_dir_link_for_test(&inner_link, &inner_real));
+
+    // C09: Every symlink / NTFS junction / reparse point segment MUST be rejected!
+    assert!(resolve_safe_path(host_root.path(), "escape_junc").is_err());
+    assert!(resolve_safe_path(host_root.path(), "escape_junc/outside_secret.txt").is_err());
+    assert!(resolve_safe_path(host_root.path(), "inner_junc").is_err());
+    assert!(resolve_safe_path(host_root.path(), "inner_junc/inside.txt").is_err());
+
+    let module = Arc::new(FileTransferModule::with_root(host_root.path()));
+    let (ctx, _cancel) = build_test_context(
+        Arc::clone(&module.manager),
+        ToolPermission {
+            file_upload: true,
+            file_download: true,
+            ..ToolPermission::none()
+        },
+    );
+    let (mut client_stream, server_stream) = BusStream::pair(BusStreamKind::Transfer, 32);
+    let server_task = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx, server_stream).await }
+    });
+
+    // Upload & Download through BOTH escaping and internal reparse points MUST be rejected.
+    for (dir, file) in [
+        ("escape_junc", "outside_secret.txt"),
+        ("escape_junc/nested", "pwn.txt"),
+        ("inner_junc", "inside.txt"),
+    ] {
+        let up_id = Uuid::new_v4();
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: up_id,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: file.to_string(),
+                remote_dir: dir.to_string(),
+                total_bytes: 12,
+                resume_offset: 0,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut client_stream).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: false,
+                ..
+            } if transfer_id == up_id
+        ));
+
+        let dl_id = Uuid::new_v4();
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: dl_id,
+                direction: TransferDirection::Download,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: file.to_string(),
+                remote_dir: dir.to_string(),
+                total_bytes: 0,
+                resume_offset: 0,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut client_stream).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: false,
+                ..
+            } if transfer_id == dl_id
+        ));
+    }
+
+    assert_eq!(
+        std::fs::read(&outside_secret).unwrap(),
+        b"OUTSIDE_SECRET_CONTENT"
+    );
+    assert!(!outside.path().join("nested").exists());
+    assert!(!has_any_part_files(outside.path()));
+    assert!(!has_any_part_files(host_root.path()));
+
+    let _ = std::fs::remove_dir(&escape_link).or_else(|_| std::fs::remove_file(&escape_link));
+    let _ = std::fs::remove_dir(&inner_link).or_else(|_| std::fs::remove_file(&inner_link));
+    drop(client_stream);
+    server_task.await.unwrap().unwrap();
 }

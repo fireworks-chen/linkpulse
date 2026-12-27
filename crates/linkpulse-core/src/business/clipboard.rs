@@ -429,8 +429,33 @@ impl AntiLoopGuard {
     }
 }
 
+/// Authenticated session scope isolating clipboard anti-loop state and file offers
+/// strictly per `(peer_spki_sha256, session_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClipboardSessionKey {
+    pub peer_spki_sha256: String,
+    pub session_id: Uuid,
+}
+
+impl ClipboardSessionKey {
+    pub fn new(peer_spki_sha256: impl Into<String>, session_id: Uuid) -> Self {
+        Self {
+            peer_spki_sha256: peer_spki_sha256.into(),
+            session_id,
+        }
+    }
+
+    pub fn from_context(ctx: &BusinessContext) -> Self {
+        Self {
+            peer_spki_sha256: ctx.peer_spki_sha256.clone(),
+            session_id: ctx.session_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RemoteFileOfferEntry {
+    owner: ClipboardSessionKey,
     #[allow(dead_code)]
     origin_device_id: String,
     offer_seq: u64,
@@ -439,12 +464,13 @@ struct RemoteFileOfferEntry {
 
 #[derive(Debug, Clone)]
 struct LocalFileOfferEntry {
+    owner: ClipboardSessionKey,
     descriptor: ClipboardFileDescriptor,
     local_path: String,
 }
 
 #[derive(Debug)]
-struct ClipboardRuntimeState {
+struct SessionClipboardState {
     outbound_seq: u64,
     last_seq: u64,
     guard: AntiLoopGuard,
@@ -453,7 +479,7 @@ struct ClipboardRuntimeState {
     local_file_offers: HashMap<String, LocalFileOfferEntry>,
 }
 
-impl ClipboardRuntimeState {
+impl SessionClipboardState {
     fn new(local_device_id: String) -> Self {
         Self {
             outbound_seq: 0,
@@ -469,6 +495,39 @@ impl ClipboardRuntimeState {
         self.outbound_seq = self.outbound_seq.saturating_add(1);
         self.last_seq = self.last_seq.max(self.outbound_seq);
         self.outbound_seq
+    }
+}
+
+#[derive(Debug)]
+struct ClipboardRuntimeState {
+    local_device_id: String,
+    sessions: HashMap<ClipboardSessionKey, SessionClipboardState>,
+}
+
+impl ClipboardRuntimeState {
+    fn new(local_device_id: String) -> Self {
+        Self {
+            local_device_id,
+            sessions: HashMap::new(),
+        }
+    }
+
+    fn session_mut(&mut self, key: &ClipboardSessionKey) -> &mut SessionClipboardState {
+        let local_id = self.local_device_id.clone();
+        self.sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionClipboardState::new(local_id))
+    }
+
+    fn purge_session(&mut self, key: &ClipboardSessionKey) -> bool {
+        self.sessions.remove(key).is_some()
+    }
+
+    fn purge_peer(&mut self, peer_spki_sha256: &str) -> usize {
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|key, _| key.peer_spki_sha256 != peer_spki_sha256);
+        before.saturating_sub(self.sessions.len())
     }
 }
 
@@ -570,45 +629,172 @@ impl ClipboardModule {
         Arc::clone(&self.enabled)
     }
 
-    /// Returns a point-in-time snapshot of clipboard sync state and pending remote file offers.
-    pub fn snapshot(&self) -> ClipboardStateSnapshot {
+    /// Returns how many authenticated sessions currently have live clipboard state.
+    pub fn active_session_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .len()
+    }
+
+    /// Immediately purges all session-scoped file offers and anti-loop state for `(peer_spki_sha256, session_id)`.
+    pub fn purge_session(&self, peer_spki_sha256: &str, session_id: Uuid) -> bool {
+        let key = ClipboardSessionKey::new(peer_spki_sha256, session_id);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_session(&key)
+    }
+
+    /// Immediately purges all clipboard sessions owned by a revoked `peer_spki_sha256`.
+    pub fn purge_peer(&self, peer_spki_sha256: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_peer(peer_spki_sha256)
+    }
+
+    /// Returns a point-in-time snapshot scoped strictly to `(peer_spki_sha256, session_id)`.
+    pub fn snapshot_for_session(
+        &self,
+        peer_spki_sha256: &str,
+        session_id: Uuid,
+    ) -> ClipboardStateSnapshot {
+        let key = ClipboardSessionKey::new(peer_spki_sha256, session_id);
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        ClipboardStateSnapshot {
-            enabled: self.is_enabled(),
-            last_seq: guard.last_seq,
-            last_text_sha256: guard.guard.last_synced_hash().map(ToOwned::to_owned),
-            pending_files: guard.pending_remote_files.clone(),
+        if let Some(session) = guard.sessions.get(&key) {
+            ClipboardStateSnapshot {
+                enabled: self.is_enabled(),
+                last_seq: session.last_seq,
+                last_text_sha256: session.guard.last_synced_hash().map(ToOwned::to_owned),
+                pending_files: session.pending_remote_files.clone(),
+            }
+        } else {
+            ClipboardStateSnapshot {
+                enabled: self.is_enabled(),
+                last_seq: 0,
+                last_text_sha256: None,
+                pending_files: Vec::new(),
+            }
         }
     }
 
-    /// Returns the list of remote file descriptors most recently recorded via `FileOffer`.
-    pub fn pending_remote_files(&self) -> Vec<ClipboardFileDescriptor> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_remote_files
-            .clone()
-    }
-
-    /// Returns the list of locally registered file descriptors offered to remote peers.
-    pub fn local_offered_files(&self) -> Vec<ClipboardFileDescriptor> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .local_file_offers
+    /// Returns a point-in-time snapshot of clipboard sync state. When a single authenticated
+    /// session is active, reflects that session's state; when multiple or zero sessions are
+    /// active, avoids mixing cross-peer descriptors and callers should use [`Self::snapshot_for_session`].
+    pub fn snapshot(&self) -> ClipboardStateSnapshot {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.sessions.len() == 1 {
+            let session = guard.sessions.values().next().expect("len == 1");
+            return ClipboardStateSnapshot {
+                enabled: self.is_enabled(),
+                last_seq: session.last_seq,
+                last_text_sha256: session.guard.last_synced_hash().map(ToOwned::to_owned),
+                pending_files: session.pending_remote_files.clone(),
+            };
+        }
+        let max_seq = guard
+            .sessions
             .values()
-            .map(|entry| entry.descriptor.clone())
-            .collect()
+            .map(|s| s.last_seq)
+            .max()
+            .unwrap_or(0);
+        ClipboardStateSnapshot {
+            enabled: self.is_enabled(),
+            last_seq: max_seq,
+            last_text_sha256: None,
+            pending_files: Vec::new(),
+        }
     }
 
-    /// Registers a locally available file descriptor (and its local host path) so an incoming
-    /// `FileRequest` from a peer with `file_download` permission can hand it off to `TransferSink`.
+    /// Returns the list of remote file descriptors recorded via `FileOffer` for a specific session.
+    pub fn pending_remote_files_for_session(
+        &self,
+        peer_spki_sha256: &str,
+        session_id: Uuid,
+    ) -> Vec<ClipboardFileDescriptor> {
+        let key = ClipboardSessionKey::new(peer_spki_sha256, session_id);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get(&key)
+            .map(|s| s.pending_remote_files.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the list of remote file descriptors when a single authenticated session is active.
+    pub fn pending_remote_files(&self) -> Vec<ClipboardFileDescriptor> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.sessions.len() == 1 {
+            guard
+                .sessions
+                .values()
+                .next()
+                .map(|s| s.pending_remote_files.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Returns the list of locally registered file descriptors offered to a specific session.
+    pub fn local_offered_files_for_session(
+        &self,
+        peer_spki_sha256: &str,
+        session_id: Uuid,
+    ) -> Vec<ClipboardFileDescriptor> {
+        let key = ClipboardSessionKey::new(peer_spki_sha256, session_id);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get(&key)
+            .map(|s| {
+                s.local_file_offers
+                    .values()
+                    .map(|entry| entry.descriptor.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the list of locally registered file descriptors when a single session is active.
+    pub fn local_offered_files(&self) -> Vec<ClipboardFileDescriptor> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.sessions.len() == 1 {
+            guard
+                .sessions
+                .values()
+                .next()
+                .map(|s| {
+                    s.local_file_offers
+                        .values()
+                        .map(|entry| entry.descriptor.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Registers a locally available file descriptor (and its local host path) scoped strictly
+    /// to `owner` `(peer_spki_sha256, session_id)` so ONLY that authenticated session with
+    /// `file_download` permission can request it via `FileRequest`.
     pub fn register_local_file_offer(
         &self,
+        owner: &ClipboardSessionKey,
         descriptor: ClipboardFileDescriptor,
         local_path: impl Into<String>,
     ) -> Result<(), FoundationError> {
         validate_file_descriptor(&descriptor).map_err(FoundationError::InvalidInput)?;
+        if owner.peer_spki_sha256.trim().is_empty() {
+            return Err(FoundationError::InvalidInput(
+                "本地剪贴板文件通告缺少归属 peer_spki_sha256".to_string(),
+            ));
+        }
         let local_path = local_path.into();
         if local_path.trim().is_empty() {
             return Err(FoundationError::InvalidInput(
@@ -616,9 +802,11 @@ impl ClipboardModule {
             ));
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.local_file_offers.insert(
+        let session = state.session_mut(owner);
+        session.local_file_offers.insert(
             descriptor.id.clone(),
             LocalFileOfferEntry {
+                owner: owner.clone(),
                 descriptor,
                 local_path,
             },
@@ -626,11 +814,18 @@ impl ClipboardModule {
         Ok(())
     }
 
-    /// Replaces the local offered file set and returns a `ClipboardMessage::FileOffer` ready to send.
+    /// Replaces the local offered file set strictly for `owner` `(peer_spki_sha256, session_id)`
+    /// and returns a `ClipboardMessage::FileOffer` ready to send on that session's stream.
     pub fn build_local_file_offer(
         &self,
+        owner: &ClipboardSessionKey,
         files: Vec<(ClipboardFileDescriptor, String)>,
     ) -> Result<ClipboardMessage, FoundationError> {
+        if owner.peer_spki_sha256.trim().is_empty() {
+            return Err(FoundationError::InvalidInput(
+                "本地剪贴板文件通告缺少归属 peer_spki_sha256".to_string(),
+            ));
+        }
         if files.len() > self.config.max_file_descriptors {
             return Err(FoundationError::InvalidInput(format!(
                 "文件剪贴板描述符数量超出上限 ({} > {})",
@@ -658,17 +853,19 @@ impl ClipboardModule {
         }
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.local_file_offers.clear();
+        let session = state.session_mut(owner);
+        session.local_file_offers.clear();
         for (descriptor, local_path) in files {
-            state.local_file_offers.insert(
+            session.local_file_offers.insert(
                 descriptor.id.clone(),
                 LocalFileOfferEntry {
+                    owner: owner.clone(),
                     descriptor,
                     local_path,
                 },
             );
         }
-        let seq = state.next_outbound_seq();
+        let seq = session.next_outbound_seq();
         Ok(ClipboardMessage::FileOffer {
             origin_device_id: self.config.local_device_id.clone(),
             seq,
@@ -676,9 +873,9 @@ impl ClipboardModule {
         })
     }
 
-    /// Hands off previously recorded remote `FileOffer` descriptors to `ctx.transfer_sink`
-    /// on behalf of a local paste action (e.g., Tauri `clipboard_request_files`), enforcing
-    /// runtime enable state and `file_download` / `file_upload` permissions.
+    /// Hands off previously recorded remote `FileOffer` descriptors owned by `ctx`'s
+    /// `(peer_spki_sha256, session_id)` to `ctx.transfer_sink` on behalf of a local paste action,
+    /// enforcing runtime enable state, owner isolation, and `file_download` / `file_upload` permissions.
     pub async fn enqueue_remote_file_request(
         &self,
         ctx: &BusinessContext,
@@ -727,8 +924,14 @@ impl ClipboardModule {
             .unwrap_or(&self.config.clipboard_receive_dir)
             .to_string();
 
+        let session_key = ClipboardSessionKey::from_context(ctx);
         let planned_requests: Vec<TransferRequest> = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let session = state.sessions.get(&session_key).ok_or_else(|| {
+                FoundationError::Unauthorized(
+                    "当前会话不存在有效的远端剪贴板文件通告".to_string(),
+                )
+            })?;
             let mut reqs = Vec::with_capacity(descriptor_ids.len());
             let mut seen_ids = HashSet::with_capacity(descriptor_ids.len());
             for (idx, id) in descriptor_ids.iter().enumerate() {
@@ -737,9 +940,14 @@ impl ClipboardModule {
                         "文件剪贴板请求包含重复的 descriptor_id: {id}"
                     )));
                 }
-                let entry = state.remote_file_offers.get(id).ok_or_else(|| {
-                    FoundationError::InvalidInput(format!("未找到远端剪贴板文件描述符: {id}"))
+                let entry = session.remote_file_offers.get(id).ok_or_else(|| {
+                    FoundationError::InvalidInput(format!("未找到当前会话的远端剪贴板文件描述符: {id}"))
                 })?;
+                if entry.owner != session_key {
+                    return Err(FoundationError::Unauthorized(format!(
+                        "剪贴板文件描述符归属校验失败: {id}"
+                    )));
+                }
                 reqs.push(TransferRequest {
                     transfer_id: if idx == 0 { transfer_id } else { Uuid::new_v4() },
                     direction,
@@ -796,10 +1004,12 @@ impl ClipboardModule {
             return Ok(None);
         };
 
+        let session_key = ClipboardSessionKey::from_context(ctx);
         if text.len() > self.config.max_text_bytes {
             let oversized_hash = compute_text_sha256(&text);
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.guard.note_oversized_local(oversized_hash) {
+            let session = state.session_mut(&session_key);
+            if session.guard.note_oversized_local(oversized_hash) {
                 tracing::warn!(
                     bytes = text.len(),
                     limit = self.config.max_text_bytes,
@@ -812,11 +1022,12 @@ impl ClipboardModule {
         let sha256 = compute_text_sha256(&text);
         let seq = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.guard.should_push_outbound(&sha256) {
+            let session = state.session_mut(&session_key);
+            if !session.guard.should_push_outbound(&sha256) {
                 return Ok(None);
             }
-            state.guard.record_outbound(sha256.clone());
-            state.next_outbound_seq()
+            session.guard.record_outbound(sha256.clone());
+            session.next_outbound_seq()
         };
 
         Ok(Some(ClipboardMessage::TextUpdate {
@@ -827,7 +1038,8 @@ impl ClipboardModule {
         }))
     }
 
-    /// Processes an inbound `TextUpdate` frame and returns the corresponding `Ack`.
+    /// Processes an inbound `TextUpdate` frame scoped strictly to `ctx`'s session anti-loop state
+    /// and returns the corresponding `Ack`.
     async fn handle_text_update(
         &self,
         ctx: &BusinessContext,
@@ -881,15 +1093,20 @@ impl ClipboardModule {
             };
         }
 
+        let session_key = ClipboardSessionKey::from_context(ctx);
         let prev_guard_snapshot = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match state.guard.check_inbound(&origin_device_id, seq, &actual_sha256) {
+            let session = state.session_mut(&session_key);
+            match session
+                .guard
+                .check_inbound(&origin_device_id, seq, &actual_sha256)
+            {
                 LoopDecision::Allow => {
-                    let prev = state.guard.clone();
-                    state
+                    let prev = session.guard.clone();
+                    session
                         .guard
                         .record_inbound(origin_device_id, seq, actual_sha256);
-                    state.last_seq = state.last_seq.max(seq);
+                    session.last_seq = session.last_seq.max(seq);
                     prev
                 }
                 LoopDecision::RejectSelfOrigin => {
@@ -918,7 +1135,9 @@ impl ClipboardModule {
 
         if let Err(err) = self.write_backend_text(text).await {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.guard = prev_guard_snapshot;
+            if let Some(session) = state.sessions.get_mut(&session_key) {
+                session.guard = prev_guard_snapshot;
+            }
             return ClipboardMessage::Ack {
                 seq,
                 accepted: false,
@@ -933,7 +1152,8 @@ impl ClipboardModule {
         }
     }
 
-    /// Processes an inbound `FileOffer` frame and records remote pullable file descriptors.
+    /// Processes an inbound `FileOffer` frame and records remote pullable file descriptors
+    /// strictly inside `ctx`'s authenticated `(peer_spki_sha256, session_id)` scope.
     fn handle_file_offer(
         &self,
         ctx: &BusinessContext,
@@ -1005,21 +1225,24 @@ impl ClipboardModule {
             }
         }
 
+        let session_key = ClipboardSessionKey::from_context(ctx);
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.remote_file_offers.clear();
+            let session = state.session_mut(&session_key);
+            session.remote_file_offers.clear();
             for desc in &files {
-                state.remote_file_offers.insert(
+                session.remote_file_offers.insert(
                     desc.id.clone(),
                     RemoteFileOfferEntry {
+                        owner: session_key.clone(),
                         origin_device_id: origin_device_id.clone(),
                         offer_seq: seq,
                         descriptor: desc.clone(),
                     },
                 );
             }
-            state.pending_remote_files = files;
-            state.last_seq = state.last_seq.max(seq);
+            session.pending_remote_files = files;
+            session.last_seq = session.last_seq.max(seq);
         }
 
         ClipboardMessage::Ack {
@@ -1029,14 +1252,23 @@ impl ClipboardModule {
         }
     }
 
-    /// Processes an inbound `FileRequest` frame: checks permissions and hands off every requested
-    /// descriptor to `ctx.transfer_sink.enqueue(...)` with `TransferSourceKind::ClipboardFile`.
+    /// Processes an inbound `FileRequest` frame: checks session ownership and permissions,
+    /// and hands off every requested descriptor owned by `(ctx.peer_spki_sha256, ctx.session_id)`
+    /// to `ctx.transfer_sink.enqueue(...)` with `TransferSourceKind::ClipboardFile`.
     async fn handle_file_request(
         &self,
         ctx: &BusinessContext,
         transfer_id: Uuid,
         descriptor_ids: Vec<String>,
     ) -> ClipboardMessage {
+        if ctx.is_cancelled() {
+            return ClipboardMessage::Ack {
+                seq: 0,
+                accepted: false,
+                reason: Some("剪贴板同步会话已断开或撤销".to_string()),
+            };
+        }
+
         if !self.is_enabled() {
             return ClipboardMessage::Ack {
                 seq: 0,
@@ -1065,8 +1297,16 @@ impl ClipboardModule {
             };
         }
 
+        let session_key = ClipboardSessionKey::from_context(ctx);
         let (ack_seq, planned_requests) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = state.sessions.get(&session_key) else {
+                return ClipboardMessage::Ack {
+                    seq: 0,
+                    accepted: false,
+                    reason: Some("未找到当前会话对应的剪贴板文件描述符".to_string()),
+                };
+            };
             let mut reqs = Vec::with_capacity(descriptor_ids.len());
             let mut seen_ids = HashSet::with_capacity(descriptor_ids.len());
             let mut offer_seq: Option<u64> = None;
@@ -1079,7 +1319,16 @@ impl ClipboardModule {
                         reason: Some(format!("文件剪贴板请求包含重复的 descriptor_id: {id}")),
                     };
                 }
-                if let Some(local_entry) = state.local_file_offers.get(id) {
+                if let Some(local_entry) = session.local_file_offers.get(id) {
+                    if local_entry.owner != session_key {
+                        return ClipboardMessage::Ack {
+                            seq: 0,
+                            accepted: false,
+                            reason: Some(format!(
+                                "权限不足：剪贴板文件描述符 {id} 不属于当前认证会话"
+                            )),
+                        };
+                    }
                     if !ctx.effective_permissions.tools.file_download {
                         return ClipboardMessage::Ack {
                             seq: 0,
@@ -1097,7 +1346,16 @@ impl ClipboardModule {
                         remote_dir: self.config.clipboard_receive_dir.clone(),
                         conflict_policy: ConflictPolicy::Rename,
                     });
-                } else if let Some(remote_entry) = state.remote_file_offers.get(id) {
+                } else if let Some(remote_entry) = session.remote_file_offers.get(id) {
+                    if remote_entry.owner != session_key {
+                        return ClipboardMessage::Ack {
+                            seq: 0,
+                            accepted: false,
+                            reason: Some(format!(
+                                "权限不足：剪贴板文件描述符 {id} 不属于当前认证会话"
+                            )),
+                        };
+                    }
                     if !ctx.effective_permissions.tools.file_upload {
                         return ClipboardMessage::Ack {
                             seq: remote_entry.offer_seq,
@@ -1124,7 +1382,7 @@ impl ClipboardModule {
                     return ClipboardMessage::Ack {
                         seq: 0,
                         accepted: false,
-                        reason: Some(format!("未找到对应的剪贴板文件描述符: {id}")),
+                        reason: Some(format!("未找到当前会话对应的剪贴板文件描述符: {id}")),
                     };
                 }
             }
@@ -1150,6 +1408,18 @@ impl ClipboardModule {
     }
 }
 
+struct SessionPurgeGuard<'a> {
+    state: &'a Mutex<ClipboardRuntimeState>,
+    key: ClipboardSessionKey,
+}
+
+impl Drop for SessionPurgeGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.purge_session(&self.key);
+    }
+}
+
 #[async_trait]
 impl BusinessModule for ClipboardModule {
     fn stream_kind(&self) -> BusStreamKind {
@@ -1163,6 +1433,18 @@ impl BusinessModule for ClipboardModule {
     ) -> Result<(), FoundationError> {
         ctx.check_stream_allowed(BusStreamKind::Clipboard)?;
 
+        let session_key = ClipboardSessionKey::from_context(&ctx);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = state.session_mut(&session_key);
+        }
+        // Guarantees immediate purge of all session-scoped offers & anti-loop state on ANY exit
+        // (disconnect, revocation, error, or dropped future).
+        let _purge_guard = SessionPurgeGuard {
+            state: &self.state,
+            key: session_key.clone(),
+        };
+
         let allow_read = ctx.effective_permissions.tools.clipboard_read;
         let mut poll_tick = interval(self.config.poll_interval);
         poll_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1171,12 +1453,14 @@ impl BusinessModule for ClipboardModule {
             tokio::select! {
                 biased;
                 _ = ctx.cancelled() => {
+                    self.purge_session(&session_key.peer_spki_sha256, session_key.session_id);
                     return Err(FoundationError::Revoked(
                         "剪贴板同步会话已断开或撤销".to_string(),
                     ));
                 }
                 maybe_frame = stream.recv() => {
                     let Some(frame) = maybe_frame else {
+                        self.purge_session(&session_key.peer_spki_sha256, session_key.session_id);
                         if ctx.is_cancelled() {
                             return Err(FoundationError::Revoked(
                                 "剪贴板同步会话已断开或撤销".to_string(),
