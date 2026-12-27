@@ -10,10 +10,12 @@
 //!   rebuilds the `main` WebView cleanly from `tauri.conf.json` off the synchronous event handler
 //!   thread (avoiding WebView2 STA deadlocks on Windows) and re-applies Mica / Vibrancy.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::Emitter;
 use tauri::{App, AppHandle, Manager, WebviewWindow, WebviewWindowBuilder};
@@ -21,6 +23,97 @@ use tauri::{App, AppHandle, Manager, WebviewWindow, WebviewWindowBuilder};
 use crate::DesktopState;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+/// Filename in `data_dir` storing desktop preferences (including `close_to_tray`).
+pub const DESKTOP_PREFS_FILENAME: &str = "desktop_prefs.json";
+
+const CLOSE_TO_TRAY_UNSET: u8 = 0;
+const CLOSE_TO_TRAY_FALSE: u8 = 1;
+const CLOSE_TO_TRAY_TRUE: u8 = 2;
+
+/// Optional runtime override for `close_to_tray` updated live by settings commands (`prefs.rs`).
+static CLOSE_TO_TRAY_OVERRIDE: AtomicU8 = AtomicU8::new(CLOSE_TO_TRAY_UNSET);
+
+#[derive(Debug, Default, Deserialize)]
+struct DesktopPrefsTraySlice {
+    #[serde(default)]
+    close_to_tray: Option<bool>,
+}
+
+/// Updates the in-memory `close_to_tray` override (pass `None` to fall back to persisted prefs).
+#[allow(dead_code)]
+pub fn set_close_to_tray_preference(enabled: Option<bool>) {
+    let encoded = match enabled {
+        None => CLOSE_TO_TRAY_UNSET,
+        Some(false) => CLOSE_TO_TRAY_FALSE,
+        Some(true) => CLOSE_TO_TRAY_TRUE,
+    };
+    CLOSE_TO_TRAY_OVERRIDE.store(encoded, Ordering::Release);
+}
+
+/// Reads the user's persisted `close_to_tray` preference from `data_dir/desktop_prefs.json`.
+///
+/// Returns `None` when the file does not exist yet or the field is omitted so default
+/// behavior remains backward-compatible with `allow_remote`.
+pub fn read_close_to_tray_preference(data_dir: &Path) -> Option<bool> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    if !path.exists() {
+        return None;
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed to read desktop_prefs.json for close_to_tray preference"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_str::<DesktopPrefsTraySlice>(&raw) {
+        Ok(slice) => slice.close_to_tray,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed to parse desktop_prefs.json for close_to_tray preference"
+            );
+            None
+        }
+    }
+}
+
+/// Resolves the effective `close_to_tray` preference by prioritizing any live runtime override
+/// over the persisted `desktop_prefs.json` value.
+pub fn effective_close_to_tray_preference(data_dir: Option<&Path>) -> Option<bool> {
+    match CLOSE_TO_TRAY_OVERRIDE.load(Ordering::Acquire) {
+        CLOSE_TO_TRAY_TRUE => Some(true),
+        CLOSE_TO_TRAY_FALSE => Some(false),
+        _ => data_dir.and_then(read_close_to_tray_preference),
+    }
+}
+
+/// Pure decision function controlling whether closing the main WebView keeps the tray core alive.
+///
+/// Safety & UX invariants:
+/// - Always returns `true` when a native GPU streaming session is active or during `--minimized` startup.
+/// - Honors explicit user `close_to_tray` preference (`Some(true)` stays resident in tray after
+///   safely destroying the WebView; `Some(false)` allows clean process exit).
+/// - When `close_to_tray` is unset (`None`), preserves legacy behavior (`allow_remote`).
+pub(crate) fn evaluate_keep_alive_in_tray(
+    started_minimized_idle: bool,
+    close_to_tray_pref: Option<bool>,
+    allow_remote: bool,
+    has_active_stream: bool,
+) -> bool {
+    if has_active_stream || started_minimized_idle {
+        return true;
+    }
+    match close_to_tray_pref {
+        Some(enabled) => enabled,
+        None => allow_remote,
+    }
+}
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const TRAY_ID: &str = "linkpulse-tray";
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -241,17 +334,38 @@ pub fn setup_tray(_app: &App) -> tauri::Result<()> {
 }
 
 /// Handles `WindowEvent::CloseRequested`: intentionally lets the WebView close and destroy
-/// instead of calling `hide()` when `allow_remote == true`, reclaiming 180–320 MB RAM.
+/// instead of calling `hide()` when tray keep-alive is active, reclaiming 180–320 MB RAM.
 pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     if let tauri::WindowEvent::CloseRequested { .. } = event {
         if window.label() == MAIN_WINDOW_LABEL {
-            let allow_remote = window
+            let (allow_remote, has_active_stream, close_to_tray) = window
                 .try_state::<DesktopState>()
-                .map(|state| state.engine.local_host_state().allow_remote)
-                .unwrap_or(false);
-            if allow_remote {
+                .map(|state| {
+                    (
+                        state.engine.local_host_state().allow_remote,
+                        state.streaming.active_descriptor().is_some(),
+                        state.effective_close_to_tray(),
+                    )
+                })
+                .unwrap_or((false, false, None));
+            let keep_alive = evaluate_keep_alive_in_tray(
+                false,
+                close_to_tray,
+                allow_remote,
+                has_active_stream,
+            );
+            if keep_alive {
                 tracing::info!(
-                    "Main window close requested with allow_remote=true; allowing WebView destruction while keeping tray core resident"
+                    allow_remote,
+                    has_active_stream,
+                    ?close_to_tray,
+                    "Main window close requested with tray keep-alive active; allowing WebView destruction while keeping tray core resident"
+                );
+            } else {
+                tracing::info!(
+                    allow_remote,
+                    ?close_to_tray,
+                    "Main window close requested with tray keep-alive disabled; allowing WebView destruction and clean process exit"
                 );
             }
         }
@@ -291,20 +405,24 @@ pub fn handle_run_event(app_handle: &AppHandle, event: tauri::RunEvent) {
 
 /// Returns `true` when closing the last UI window should keep the background tray daemon alive.
 pub fn should_keep_alive_in_tray(app_handle: &AppHandle) -> bool {
-    if STARTED_MINIMIZED_IDLE.load(Ordering::Acquire) {
-        return true;
-    }
+    let started_minimized = STARTED_MINIMIZED_IDLE.load(Ordering::Acquire);
+    let (allow_remote, has_active_stream, close_to_tray) = app_handle
+        .try_state::<DesktopState>()
+        .map(|state| {
+            (
+                state.engine.local_host_state().allow_remote,
+                state.streaming.active_descriptor().is_some(),
+                state.effective_close_to_tray(),
+            )
+        })
+        .unwrap_or((false, false, effective_close_to_tray_preference(None)));
 
-    if let Some(state) = app_handle.try_state::<DesktopState>() {
-        if state.engine.local_host_state().allow_remote {
-            return true;
-        }
-        if state.streaming.active_descriptor().is_some() {
-            return true;
-        }
-    }
-
-    false
+    evaluate_keep_alive_in_tray(
+        started_minimized,
+        close_to_tray,
+        allow_remote,
+        has_active_stream,
+    )
 }
 
 /// Disconnects both outbound native streaming sessions and any active incoming host sessions.
@@ -390,4 +508,66 @@ fn quit_application(app: &AppHandle) {
         perform_graceful_shutdown(&app_handle).await;
         app_handle.exit(0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn evaluate_keep_alive_respects_close_to_tray_and_active_stream_invariants() {
+        // Active native GPU stream ALWAYS keeps process alive regardless of close_to_tray.
+        assert!(evaluate_keep_alive_in_tray(false, Some(false), false, true));
+        assert!(evaluate_keep_alive_in_tray(false, Some(false), true, true));
+
+        // --minimized startup idle keeps core resident even when close_to_tray=false.
+        assert!(evaluate_keep_alive_in_tray(true, Some(false), false, false));
+
+        // Explicit close_to_tray=true keeps tray alive even when allow_remote=false.
+        assert!(evaluate_keep_alive_in_tray(false, Some(true), false, false));
+        assert!(evaluate_keep_alive_in_tray(false, Some(true), true, false));
+
+        // Explicit close_to_tray=false allows clean exit when no active stream exists.
+        assert!(!evaluate_keep_alive_in_tray(false, Some(false), true, false));
+        assert!(!evaluate_keep_alive_in_tray(false, Some(false), false, false));
+
+        // Unset preference (None) preserves backward-compatible allow_remote behavior.
+        assert!(evaluate_keep_alive_in_tray(false, None, true, false));
+        assert!(!evaluate_keep_alive_in_tray(false, None, false, false));
+    }
+
+    #[test]
+    fn read_close_to_tray_preference_parses_file_and_handles_missing_or_corrupt() {
+        let dir = std::env::temp_dir().join(format!("lp-tray-prefs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Missing file -> None
+        assert_eq!(read_close_to_tray_preference(&dir), None);
+
+        let prefs_path = dir.join(DESKTOP_PREFS_FILENAME);
+        std::fs::write(&prefs_path, r#"{"close_to_tray": false, "theme": "dark"}"#)
+            .expect("write false pref");
+        assert_eq!(read_close_to_tray_preference(&dir), Some(false));
+
+        std::fs::write(&prefs_path, r#"{"close_to_tray": true}"#).expect("write true pref");
+        assert_eq!(read_close_to_tray_preference(&dir), Some(true));
+
+        // Omitted field -> None
+        std::fs::write(&prefs_path, r#"{"theme": "light"}"#).expect("write omitted pref");
+        assert_eq!(read_close_to_tray_preference(&dir), None);
+
+        // Corrupt JSON -> safe None fallback
+        std::fs::write(&prefs_path, "not-valid-json").expect("write corrupt pref");
+        assert_eq!(read_close_to_tray_preference(&dir), None);
+
+        // Live override takes precedence over persisted value and resets cleanly.
+        std::fs::write(&prefs_path, r#"{"close_to_tray": true}"#).expect("restore true pref");
+        set_close_to_tray_preference(Some(false));
+        assert_eq!(effective_close_to_tray_preference(Some(&dir)), Some(false));
+        set_close_to_tray_preference(None);
+        assert_eq!(effective_close_to_tray_preference(Some(&dir)), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
