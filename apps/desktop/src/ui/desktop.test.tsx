@@ -112,6 +112,7 @@ vi.mock("@pikoloo/darwin-ui", () => {
 import { AlertProvider, OverlayProvider, ToastProvider, TooltipProvider } from "@pikoloo/darwin-ui";
 
 import { App } from "../App";
+import { isSendFloatWindow, RootEntry } from "../main";
 import { DesktopLogin } from "../components/DesktopLogin";
 import { DiagnosticBanner } from "../components/DiagnosticBanner";
 import { LanPairAddDialog } from "../components/LanPairAddDialog";
@@ -140,6 +141,7 @@ import {
   type SessionRequest,
   type TrustedHostRecord,
 } from "../types";
+import { AppShell } from "./AppShell";
 import { DesktopScene } from "./DesktopScene";
 import {
   AUTH_POLICY_OPTIONS,
@@ -154,7 +156,11 @@ import {
   TccPermissionsCard,
   type DesktopUiContextValue,
 } from "./OsIcon";
-import SendFloatDefault, { SendFloat } from "./SendFloat";
+import SendFloatDefault, {
+  evaluateSendFloatDropGate,
+  SendFloat,
+  submitSendFloatDrop,
+} from "./SendFloat";
 import { createDesktopStore } from "./store";
 import type { AppNavActions, MockDevice } from "./types";
 import { ConnectionOverlays, StartAssistPage } from "./pages/AssistConnectPages";
@@ -1267,14 +1273,152 @@ describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts
     expect(authPageSource).toContain("pollQrLogin(");
   });
 
-  it("SendFloat.tsx exports both named & default component and renders cleanly without TS errors", () => {
+  it("SendFloat.tsx binds strictly to live hosted peer & directional file_upload grant and disables when unauthorized/revoked (I18)", async () => {
     expect(typeof SendFloat).toBe("function");
     expect(SendFloatDefault).toBe(SendFloat);
 
-    const html = renderToStaticMarkup(createElement(SendFloat, { peerName: "主力工作站" }));
-    expect(html).toContain("发送给 主力工作站");
-    expect(html).toContain("拖拽文件到此处直接发送给主控端");
-    expect(html).toContain(":48191");
-    expect(html).toContain('aria-label="关闭发送浮窗"');
+    // Authorized live hosted session with explicit peerId + directional file_upload grant.
+    const authorizedState = {
+      sessionId: "sess-host-1",
+      peerId: "peer-workstation-1",
+      peerName: "主力工作站",
+      activeHostedSession: true,
+      fileUploadGranted: true,
+      revoked: false,
+    };
+    const authorizedHtml = renderToStaticMarkup(
+      createElement(SendFloat, { peerName: "主力工作站", sessionState: authorizedState })
+    );
+    expect(authorizedHtml).toContain("发送给 主力工作站");
+    expect(authorizedHtml).toContain("拖拽文件到此处直接发送给主控端");
+    expect(authorizedHtml).toContain('data-testid="send-float-dropzone"');
+    expect(authorizedHtml).toContain(":48191");
+    expect(authorizedHtml).toContain("peer-workstation-1");
+    expect(authorizedHtml).toContain('aria-label="关闭发送浮窗"');
+
+    // Without directional upload grant (e.g. download-only or default ungranted state), drop target MUST be disabled/hidden.
+    const ungrantedHtml = renderToStaticMarkup(createElement(SendFloat, { peerName: "主力工作站" }));
+    expect(ungrantedHtml).toContain('data-testid="send-float-disabled"');
+    expect(ungrantedHtml).not.toContain('data-testid="send-float-dropzone"');
+    expect(ungrantedHtml).not.toContain("拖拽文件到此处直接发送给主控端");
+
+    const downloadOnlyGate = evaluateSendFloatDropGate(
+      { ...authorizedState, fileUploadGranted: false },
+      makeGrant({
+        allowed_permissions: {
+          view: true,
+          input: true,
+          tools: {
+            clipboard_read: false,
+            clipboard_write: false,
+            file_upload: false,
+            file_download: true,
+            terminal: false,
+            port_mapping: false,
+          },
+        },
+      })
+    );
+    expect(downloadOnlyGate.authorized).toBe(false);
+    expect(downloadOnlyGate.reason).toContain("file_upload");
+
+    // Revoked live session MUST disable dropzone and block send_float_enqueue_drop.
+    const revokedState = { ...authorizedState, revoked: true };
+    const revokedHtml = renderToStaticMarkup(
+      createElement(SendFloat, { peerName: "主力工作站", sessionState: revokedState })
+    );
+    expect(revokedHtml).toContain('data-testid="send-float-disabled"');
+    expect(revokedHtml).toContain("已被撤销");
+    expect(revokedHtml).not.toContain('data-testid="send-float-dropzone"');
+
+    const revokedGate = evaluateSendFloatDropGate(revokedState);
+    await expect(
+      submitSendFloatDrop(["C:\\report.pdf"], revokedGate, invokeMock as never)
+    ).rejects.toThrow("已被撤销");
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    // Authorized drop in Tauri runtime forwards bound peerId to send_float_enqueue_drop.
+    setTauriWindowMock(true);
+    invokeMock.mockResolvedValueOnce([]);
+    const okGate = evaluateSendFloatDropGate(authorizedState);
+    await submitSendFloatDrop(["C:\\report.pdf"], okGate, invokeMock as never);
+    expect(invokeMock).toHaveBeenCalledWith("send_float_enqueue_drop", {
+      paths: ["C:\\report.pdf"],
+      peerId: "peer-workstation-1",
+    });
+  });
+
+  it("mounts <SendFloat /> directly when URL has ?window=send-float and <App /> otherwise (I18)", () => {
+    expect(isSendFloatWindow("?window=send-float")).toBe(true);
+    expect(isSendFloatWindow("?window=send-float&peer_id=peer-1&file_upload=1")).toBe(true);
+    expect(isSendFloatWindow("")).toBe(false);
+    expect(isSendFloatWindow("?page=settings")).toBe(false);
+
+    setTauriWindowMock(true, "?window=send-float");
+    const sendFloatHtml = renderToStaticMarkup(createElement(RootEntry));
+    expect(sendFloatHtml).toContain('data-testid="send-float-root"');
+    expect(sendFloatHtml).toContain('aria-label="关闭发送浮窗"');
+    expect(sendFloatHtml).not.toContain("我的设备");
+
+    setTauriWindowMock(true, "?page=all-devices");
+    const mainAppHtml = renderToStaticMarkup(createElement(RootEntry));
+    expect(mainAppHtml).toContain("我的设备");
+    expect(mainAppHtml).not.toContain('data-testid="send-float-root"');
+  });
+
+  it("keeps AppShell fail-closed locked with warning banner when clientLock.corrupted is true and surfaces backend lock errors (C16)", () => {
+    // Even if `locked` were falsely set to false, `corrupted: true` MUST remain fail-closed locked!
+    const corruptedHtml = renderWithProviders(
+      createElement(AppShell, {
+        nav: makeNav(),
+        children: createElement("div", { "data-testid": "protected-content" }, "敏感主界面"),
+      }),
+      makeUiContext({
+        clientLockState: {
+          enabled: true,
+          locked: false,
+          corrupted: true,
+          algorithm: "argon2id",
+          updated_at: null,
+        },
+      })
+    );
+
+    expect(corruptedHtml).toContain('data-testid="client-lock-overlay"');
+    expect(corruptedHtml).toContain('data-corrupted="true"');
+    expect(corruptedHtml).toContain('data-testid="client-lock-corrupted-banner"');
+    expect(corruptedHtml).toContain("本地客户端锁定文件损坏，已按安全策略保持锁定");
+    // Background workspace MUST be marked hidden/inert and no password unlock submit bypass rendered.
+    expect(corruptedHtml).toContain('aria-hidden="true"');
+    expect(corruptedHtml).not.toContain('placeholder="锁定密码"');
+
+    // Backend Rust lock-rejection error in store also engages lockscreen and displays the error cleanly.
+    const { bridge } = createMockBridge();
+    const lockStore = createDesktopStore({ bridge });
+    lockStore.reportClientLockRejection(
+      "客户端当前已锁定，请先输入锁定密码解锁后再执行该操作"
+    );
+
+    const backendLockedHtml = renderWithProviders(
+      createElement(AppShell, {
+        nav: makeNav(),
+        store: lockStore,
+        children: createElement("div", null, "主界面"),
+      }),
+      makeUiContext({
+        clientLockState: {
+          enabled: false,
+          locked: false,
+          corrupted: false,
+          algorithm: "none",
+          updated_at: null,
+        },
+      })
+    );
+    expect(backendLockedHtml).toContain('data-testid="client-lock-overlay"');
+    expect(backendLockedHtml).toContain('data-testid="backend-lock-error"');
+    expect(backendLockedHtml).toContain("客户端当前已锁定");
+
+    lockStore.dispose();
   });
 });

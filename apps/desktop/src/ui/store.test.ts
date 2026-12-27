@@ -17,6 +17,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import {
   assistCreateTicket,
+  assistRedeem,
   clientLockVerify,
   clipboardSyncText,
   confirmQrLogin,
@@ -29,11 +30,14 @@ import {
   favoriteAdd,
   fileTransferStart,
   getActiveSession,
+  isClientLockCorruptedError,
+  isClientLockedError,
   isCommandUnavailableError,
   isTauriRuntime,
   portForwardList,
   resetBrowserPreviewState,
   sendHostSas,
+  startRemoteSession,
   subscribeEngineEvents,
   TauriBridgeError,
   terminalOpen,
@@ -48,6 +52,8 @@ import {
   SESSION_PERMISSION_VIEW_ONLY,
   TOOL_PERMISSION_ALL,
   TOOL_PERMISSION_NONE,
+  type AssistRedeemRequest,
+  type AssistRedeemResponse,
   type DeviceInfo,
   type HostCapabilities,
   type HostRuntimeStatus,
@@ -1108,5 +1114,124 @@ describe("TauriBridge 33+ commands, strict Tauri runtime semantics, and stream n
     expect(req.requested_permissions?.view).toBe(true);
     expect(req.requested_permissions?.input).toBe(false);
     expect(req.requested_permissions?.tools).toEqual(TOOL_PERMISSION_NONE);
+  });
+
+  it("retains redeemed AssistRedeemResponse and forwards session_grant/assist_id into connection state and bridge (C12)", async () => {
+    const assistGrant = makeGrant({
+      session_id: "sess-assist-9001",
+      target_device_id: "partner-host-9",
+      token: "lpg_redeemed_assist_secret_token",
+      controller_spki_sha256: "spki-controller-local",
+      allowed_permissions: {
+        view: true,
+        input: false,
+        tools: { ...TOOL_PERMISSION_NONE, file_download: true },
+      },
+    });
+    const redeemResp: AssistRedeemResponse = {
+      assist_id: "assist-ticket-777",
+      target_device_id: "partner-host-9",
+      target_spki_sha256: "spki-target-partner-9",
+      grant: assistGrant,
+    };
+    const redeemReq: AssistRedeemRequest = {
+      nine_digit_code: "641730578",
+      temp_code: "K7M9P2",
+      controller_device_id: "local-ctrl-1",
+      controller_spki_sha256: "spki-controller-local",
+      controller_name: "LinkPulse Desktop",
+    };
+
+    const startRemoteSpy = vi.fn(async (req: SessionRequest) =>
+      makeDescriptor(assistGrant.session_id, req.target_device_id)
+    );
+    const { bridge } = createMockBridge({
+      assistRedeem: vi.fn(async () => redeemResp),
+      startRemoteSession: startRemoteSpy,
+    });
+    const store = createDesktopStore({ bridge });
+
+    const { redeem, session } = await store.connectViaAssistCode(redeemReq, {
+      attemptId: "att-assist-1",
+    });
+
+    expect(redeem).toEqual(redeemResp);
+    expect(session?.session_id).toBe("sess-assist-9001");
+
+    const snap = store.getSnapshot();
+    expect(snap.redeemedAssist?.assist_id).toBe("assist-ticket-777");
+    expect(snap.redeemedAssist?.target_spki_sha256).toBe("spki-target-partner-9");
+    expect(snap.redeemedAssist?.grant.session_id).toBe("sess-assist-9001");
+    expect(snap.redeemedAssist?.grant.token).toBe("lpg_redeemed_assist_secret_token");
+    expect(snap.activeGrant).toEqual(assistGrant);
+    expect(snap.connection?.sessionId).toBe("sess-assist-9001");
+    expect(snap.connection?.viewOnly).toBe(true);
+
+    // Must forward redeemed grant & assist metadata directly to bridge.startRemoteSession!
+    expect(startRemoteSpy).toHaveBeenCalledTimes(1);
+    expect(startRemoteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_device_id: "partner-host-9",
+        view_only: true,
+      }),
+      {
+        sessionGrant: assistGrant,
+        assistId: "assist-ticket-777",
+        targetSpkiSha256: "spki-target-partner-9",
+      }
+    );
+
+    // Also verify tauriBridge.assistRedeem + startRemoteSession forwards session_grant/assist_id over IPC without altering command names.
+    setTauriWindowMock(true);
+    invokeMock
+      .mockResolvedValueOnce(redeemResp)
+      .mockResolvedValueOnce(makeDescriptor("sess-assist-9001", "partner-host-9"));
+
+    const ipcRedeem = await assistRedeem(redeemReq);
+    expect(ipcRedeem.assist_id).toBe("assist-ticket-777");
+
+    await startRemoteSession(makeRequest("partner-host-9", true), {
+      sessionGrant: ipcRedeem.grant,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(
+      2,
+      "start_remote_session",
+      expect.objectContaining({
+        request: expect.objectContaining({ target_device_id: "partner-host-9" }),
+        session_grant: assistGrant,
+        grant_session_id: "sess-assist-9001",
+        grant_token: "lpg_redeemed_assist_secret_token",
+        assist_id: "assist-ticket-777",
+        target_spki_sha256: "spki-target-partner-9",
+      })
+    );
+
+    store.dispose();
+  });
+
+  it("forces fail-closed clientLock state when backend IPC rejects with lock or corrupted-lock error (C16)", async () => {
+    const corruptedErr =
+      "客户端锁定状态文件损坏，已按安全策略保持锁定，请先修复或重置本地锁定状态";
+    expect(isClientLockedError(corruptedErr)).toBe(true);
+    expect(isClientLockCorruptedError(corruptedErr)).toBe(true);
+
+    const { bridge } = createMockBridge({
+      startRemoteSession: vi.fn(async () => {
+        throw new TauriBridgeError("start_remote_session", "client_locked", corruptedErr);
+      }),
+    });
+    const store = createDesktopStore({ bridge });
+
+    await expect(store.startConnection(makeRequest("workstation"))).rejects.toThrow(
+      "已按安全策略保持锁定"
+    );
+
+    const snap = store.getSnapshot();
+    expect(snap.clientLock?.locked).toBe(true);
+    expect(snap.clientLock?.corrupted).toBe(true);
+    expect(snap.lastError).toContain("锁定状态文件损坏");
+    expect(snap.notices[0]?.tone).toBe("error");
+
+    store.dispose();
   });
 });

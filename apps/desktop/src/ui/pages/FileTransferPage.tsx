@@ -172,12 +172,74 @@ export function computeTransferPercent(
   return Math.min(100, Math.max(0, pct));
 }
 
+export function normalizeRelativeRemoteDir(remotePath: string): string {
+  const normalized = remotePath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized || normalized === ".") return "";
+  const segments = normalized.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (segments.some((seg) => seg === "..")) {
+    throw new Error("非法远端路径片段，已拒绝路径穿越请求");
+  }
+  return segments.join("/");
+}
+
+/**
+ * Strictly extracts the relative parent directory of a remote file entry path
+ * (e.g. `"/Documents/report.pdf"` -> `"Documents"`, `"/report.pdf"` -> `""`).
+ * Returns `null` only when `entryPath` is empty/absent so callers can fall back to `remotePath`.
+ */
+export function parentDirOf(entryPath: string | null | undefined): string | null {
+  if (!entryPath) return null;
+  const trimmed = entryPath.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return null;
+  const segments = normalized.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (segments.some((seg) => seg === "..")) {
+    throw new Error("非法远端路径片段，已拒绝路径穿越请求");
+  }
+  if (segments.length <= 1) return "";
+  return segments.slice(0, -1).join("/");
+}
+
 export function parentRemotePath(remotePath: string): string {
-  const normalized = remotePath.replace(/\\/g, "/").replace(/\/+$/g, "");
-  if (!normalized || normalized === "/") return "";
+  const normalized = remotePath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return "";
   const idx = normalized.lastIndexOf("/");
   if (idx <= 0) return "";
   return normalized.slice(0, idx);
+}
+
+export function buildDownloadTransferRequest(
+  entry: RemoteDirEntry,
+  currentRemotePath: string,
+  localReceiveDir: string,
+  conflictPolicy: ConflictPolicy,
+  transferId: string = generateTransferId()
+): TransferRequest {
+  if (entry.is_dir) {
+    throw new Error("暂不支持直接下载目录，请进入目录后选择文件");
+  }
+  const cleanName = entry.name.trim();
+  if (
+    !cleanName ||
+    cleanName === "." ||
+    cleanName === ".." ||
+    cleanName.includes("/") ||
+    cleanName.includes("\\")
+  ) {
+    throw new Error("非法远端文件名，已拒绝下载请求");
+  }
+  const remoteDir =
+    parentDirOf(entry.path) ?? normalizeRelativeRemoteDir(currentRemotePath);
+  return {
+    transfer_id: transferId,
+    direction: "download",
+    source_kind: "file_manager",
+    local_path: joinLocalPath(localReceiveDir, cleanName),
+    remote_dir: remoteDir,
+    remote_name: cleanName,
+    conflict_policy: conflictPolicy,
+  };
 }
 
 export function joinRemotePath(baseDir: string, segment: string): string {
@@ -292,8 +354,23 @@ export async function startFileTransferAction(
   if (!request.local_path.trim()) {
     throw new Error("请先指定有效的本地文件路径");
   }
+  if (request.remote_dir.startsWith("/") || request.remote_dir.startsWith("\\")) {
+    throw new Error("远端目录不能以根斜杠开头，已拒绝绝对路径请求");
+  }
   if (request.remote_dir.split(/[\\/]/).some((seg) => seg === "..")) {
     throw new Error("远端目标路径包含非法相对段 (..)，已拒绝传输");
+  }
+  if (request.remote_name !== undefined && request.remote_name !== null) {
+    const cleanRemoteName = request.remote_name.trim();
+    if (
+      !cleanRemoteName ||
+      cleanRemoteName === "." ||
+      cleanRemoteName === ".." ||
+      cleanRemoteName.includes("/") ||
+      cleanRemoteName.includes("\\")
+    ) {
+      throw new Error("远端文件名包含非法路径字符，已拒绝传输");
+    }
   }
   return bridge.fileTransferStart(targetDeviceId, request);
 }
@@ -571,12 +648,21 @@ export function FileTransferPage({
 
   async function handleStartUpload(file: StagedLocalFile | null = selectedLocal) {
     if (!file) return;
+    let normalizedDir: string;
+    try {
+      normalizedDir = normalizeRelativeRemoteDir(remotePath);
+    } catch (err) {
+      const msg = formatErrorMessage(err);
+      setQueueError(msg);
+      showToast(msg, { type: "error" });
+      return;
+    }
     const req: TransferRequest = {
       transfer_id: generateTransferId(),
       direction: "upload",
       source_kind: "file_manager",
       local_path: file.localPath,
-      remote_dir: remotePath,
+      remote_dir: normalizedDir,
       conflict_policy: conflictPolicy,
     };
     try {
@@ -593,23 +679,20 @@ export function FileTransferPage({
 
   async function handleStartDownload(entry: RemoteDirEntry | null = selectedRemote) {
     if (!entry || entry.is_dir) return;
-    let resolvedRemote: string;
+    let req: TransferRequest;
     try {
-      resolvedRemote = entry.path || joinRemotePath(remotePath, entry.name);
+      req = buildDownloadTransferRequest(
+        entry,
+        remotePath,
+        localReceiveDir,
+        conflictPolicy
+      );
     } catch (err) {
       const msg = formatErrorMessage(err);
       setQueueError(msg);
       showToast(msg, { type: "error" });
       return;
     }
-    const req: TransferRequest = {
-      transfer_id: generateTransferId(),
-      direction: "download",
-      source_kind: "file_manager",
-      local_path: joinLocalPath(localReceiveDir, entry.name),
-      remote_dir: resolvedRemote,
-      conflict_policy: conflictPolicy,
-    };
     try {
       const created = await startFileTransferAction(bridge, device.id, req, gates);
       setQueue((prev) => upsertTransferItem(prev, created));
@@ -663,7 +746,9 @@ export function FileTransferPage({
 
   function navigateIntoFolder(entry: RemoteDirEntry) {
     try {
-      const next = entry.path || joinRemotePath(remotePath, entry.name);
+      const next = entry.path
+        ? normalizeRelativeRemoteDir(entry.path)
+        : joinRemotePath(remotePath, entry.name);
       setSelectedRemotePath(null);
       setRemoteFilter("");
       setRemotePath(next);

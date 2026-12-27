@@ -122,11 +122,13 @@ import {
 } from "./SessionToolsPages";
 import FileTransferPage, {
   TRANSFER_SOURCE_META,
+  buildDownloadTransferRequest,
   cancelFileTransferAction,
   computeTransferPercent,
   joinLocalPath,
   joinRemotePath,
   normalizeTransferEventPayload,
+  parentDirOf,
   parentRemotePath,
   pauseFileTransferAction,
   resolveFileTransferGates,
@@ -822,6 +824,92 @@ describe("FileTransferPage: 4 unified sources, queue state machine, SHA-256, and
     expect(joinLocalPath("C:\\Downloads", "report.pdf")).toBe("C:\\Downloads\\report.pdf");
     expect(joinLocalPath("C:\\Downloads", "../../evil.exe")).toBe("C:\\Downloads\\evil.exe");
     expect(() => joinLocalPath("C:\\Downloads", "..")).toThrow();
+  });
+
+  it("separates remote_dir and remote_name cleanly on download so filenames are never duplicated (I19)", async () => {
+    const bridge = makeMockBridge(true);
+    const gates = resolveFileTransferGates(true, makeHostCaps(), makeGrant());
+
+    expect(parentDirOf("/Documents/report.pdf")).toBe("Documents");
+    expect(parentDirOf("Documents/2026/report.pdf")).toBe("Documents/2026");
+    expect(parentDirOf("/readme.md")).toBe("");
+    expect(parentDirOf("readme.md")).toBe("");
+    expect(parentDirOf("")).toBeNull();
+    expect(() => parentDirOf("/Documents/../secret.pdf")).toThrow();
+
+    // Primary I19 regression: downloading /Documents/report.pdf MUST pass
+    // remote_dir: "Documents" and remote_name: "report.pdf" (NEVER "Documents/report.pdf").
+    const req = buildDownloadTransferRequest(
+      {
+        name: "report.pdf",
+        path: "/Documents/report.pdf",
+        is_dir: false,
+        size_bytes: 4096,
+      },
+      "",
+      "C:\\Users\\demo\\Downloads\\LinkPulse",
+      "rename",
+      "tr-i19-download"
+    );
+
+    expect(req.direction).toBe("download");
+    expect(req.remote_dir).toBe("Documents");
+    expect(req.remote_dir).not.toBe("Documents/report.pdf");
+    expect(req.remote_name).toBe("report.pdf");
+    expect(req.local_path).toBe("C:\\Users\\demo\\Downloads\\LinkPulse\\report.pdf");
+
+    await startFileTransferAction(bridge, "workstation", req, gates);
+    expect(bridge.fileTransferStart).toHaveBeenCalledWith(
+      "workstation",
+      expect.objectContaining({
+        transfer_id: "tr-i19-download",
+        direction: "download",
+        remote_dir: "Documents",
+        remote_name: "report.pdf",
+        local_path: "C:\\Users\\demo\\Downloads\\LinkPulse\\report.pdf",
+      })
+    );
+
+    // Root-level file yields empty remote_dir and clean remote_name.
+    const rootReq = buildDownloadTransferRequest(
+      { name: "readme.md", path: "/readme.md", is_dir: false, size_bytes: 128 },
+      "",
+      "/Users/demo/Downloads/LinkPulse",
+      "overwrite",
+      "tr-i19-root"
+    );
+    expect(rootReq.remote_dir).toBe("");
+    expect(rootReq.remote_name).toBe("readme.md");
+    expect(rootReq.local_path).toBe("/Users/demo/Downloads/LinkPulse/readme.md");
+
+    // Empty entry.path falls back to normalized current remotePath.
+    const fallbackReq = buildDownloadTransferRequest(
+      { name: "spec.txt", path: "", is_dir: false, size_bytes: 64 },
+      "/Projects/Docs/",
+      "/tmp/recv",
+      "skip",
+      "tr-i19-fallback"
+    );
+    expect(fallbackReq.remote_dir).toBe("Projects/Docs");
+    expect(fallbackReq.remote_name).toBe("spec.txt");
+
+    // Leading slash remote_dir or path-separator remote_name are rejected fail-closed.
+    await expect(
+      startFileTransferAction(
+        bridge,
+        "workstation",
+        {
+          transfer_id: "tr-bad-abs",
+          direction: "download",
+          source_kind: "file_manager",
+          local_path: "C:\\Downloads\\report.pdf",
+          remote_dir: "/Documents",
+          remote_name: "report.pdf",
+          conflict_policy: "rename",
+        },
+        gates
+      )
+    ).rejects.toThrow("根斜杠");
   });
 
   it("handles full transfer queue state transitions, progress clamping, and event normalization", () => {

@@ -39,6 +39,7 @@ import {
   type RemoteAuthPolicy,
   type RemoteDirEntry,
   type SessionEndedEvent,
+  type SessionGrant,
   type SessionPermission,
   type SessionRequest,
   type SessionStatusEvent,
@@ -144,6 +145,7 @@ export const ENGINE_EVENT_NAMES = [
 
 export type BridgeErrorCode =
   | "command_unavailable"
+  | "client_locked"
   | "unauthorized"
   | "revoked"
   | "not_supported_in_preview"
@@ -170,10 +172,140 @@ export class TauriBridgeError extends Error {
   get unavailable(): boolean {
     return this.code === "command_unavailable";
   }
+
+  get locked(): boolean {
+    return this.code === "client_locked";
+  }
 }
 
 export function isTauriBridgeError(err: unknown): err is TauriBridgeError {
   return err instanceof TauriBridgeError;
+}
+
+export function isClientLockCorruptedError(err: unknown): boolean {
+  const raw = formatInvokeError(err);
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes("锁定状态文件损坏") ||
+    raw.includes("锁定文件损坏") ||
+    raw.includes("已按安全策略保持锁定") ||
+    lower.includes("lock file corrupted") ||
+    lower.includes("client_lock_corrupted")
+  );
+}
+
+export function isClientLockedError(err: unknown): boolean {
+  if (err instanceof TauriBridgeError && err.code === "client_locked") {
+    return true;
+  }
+  if (isClientLockCorruptedError(err)) {
+    return true;
+  }
+  const raw = formatInvokeError(err);
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes("客户端当前已锁定") ||
+    raw.includes("请先输入锁定密码解锁") ||
+    raw.includes("客户端已锁定") ||
+    lower.includes("client is locked") ||
+    lower.includes("client_locked")
+  );
+}
+
+type ClientLockRejectionListener = (error: TauriBridgeError) => void;
+const clientLockRejectionListeners = new Set<ClientLockRejectionListener>();
+
+/** Subscribes to Rust backend lock-rejection errors returned by any Tauri IPC call. */
+export function onClientLockRejected(listener: ClientLockRejectionListener): () => void {
+  clientLockRejectionListeners.add(listener);
+  return () => {
+    clientLockRejectionListeners.delete(listener);
+  };
+}
+
+function notifyClientLockRejected(error: TauriBridgeError): void {
+  for (const listener of clientLockRejectionListeners) {
+    try {
+      listener(error);
+    } catch {
+      // Never let listener failure mask the original IPC error.
+    }
+  }
+}
+
+type ClientLockStatusListener = (status: ClientLockStatus) => void;
+const clientLockStatusListeners = new Set<ClientLockStatusListener>();
+
+/** Subscribes to authoritative `ClientLockStatus` updates returned by lock IPC commands. */
+export function onClientLockStatusUpdated(listener: ClientLockStatusListener): () => void {
+  clientLockStatusListeners.add(listener);
+  return () => {
+    clientLockStatusListeners.delete(listener);
+  };
+}
+
+function notifyClientLockStatusUpdated(status: ClientLockStatus): void {
+  for (const listener of clientLockStatusListeners) {
+    try {
+      listener(status);
+    } catch {
+      // Never break IPC callers on listener errors.
+    }
+  }
+}
+
+export interface StartRemoteSessionOptions {
+  /** Redeemed or server-issued session grant consumed directly by the backend. */
+  sessionGrant?: SessionGrant | null;
+  /** Optional assist ticket ID associated with a redeemed temporary-assist grant. */
+  assistId?: string | null;
+  /** Optional target host SPKI fingerprint bound to the redeemed assist session. */
+  targetSpkiSha256?: string | null;
+}
+
+let lastRedeemedAssistCache: AssistRedeemResponse | null = null;
+const redeemedAssistBySessionId = new Map<string, AssistRedeemResponse>();
+
+function rememberRedeemedAssist(response: AssistRedeemResponse): void {
+  lastRedeemedAssistCache = response;
+  if (response.grant?.session_id) {
+    if (redeemedAssistBySessionId.size >= 32) {
+      const oldest = redeemedAssistBySessionId.keys().next().value;
+      if (oldest !== undefined) {
+        redeemedAssistBySessionId.delete(oldest);
+      }
+    }
+    redeemedAssistBySessionId.set(response.grant.session_id, response);
+  }
+}
+
+/** Returns the most recently redeemed assist response matching a session ID or target device ID. */
+export function getLastRedeemedAssist(
+  sessionIdOrTarget?: string | null
+): AssistRedeemResponse | null {
+  const key = sessionIdOrTarget?.trim();
+  if (key) {
+    const bySession = redeemedAssistBySessionId.get(key);
+    if (bySession) return bySession;
+    if (lastRedeemedAssistCache?.target_device_id === key) {
+      return lastRedeemedAssistCache;
+    }
+    return null;
+  }
+  return lastRedeemedAssistCache;
+}
+
+/** Clears cached assist redemption metadata (used on disconnect/logout/tests). */
+export function clearLastRedeemedAssist(sessionId?: string | null): void {
+  if (sessionId) {
+    redeemedAssistBySessionId.delete(sessionId);
+    if (lastRedeemedAssistCache?.grant.session_id === sessionId) {
+      lastRedeemedAssistCache = null;
+    }
+    return;
+  }
+  lastRedeemedAssistCache = null;
+  redeemedAssistBySessionId.clear();
 }
 
 export function isCommandUnavailableError(err: unknown): boolean {
@@ -510,6 +642,7 @@ export function resetBrowserPreviewState(): void {
     updated_at: null,
   };
   browserPreviewLockToken = null;
+  clearLastRedeemedAssist();
 }
 
 export function isTauriRuntime(): boolean {
@@ -545,6 +678,11 @@ function classifyBridgeError(
       unavailableHint ?? `接口 ${command} 当前未在本地客户端启用`,
       err
     );
+  }
+  if (isClientLockedError(raw)) {
+    const lockedErr = new TauriBridgeError(command, "client_locked", raw, err);
+    notifyClientLockRejected(lockedErr);
+    return lockedErr;
   }
   if (
     lower.includes("revoked") ||
@@ -971,21 +1109,63 @@ export async function getActiveSession(): Promise<NativeSessionDescriptor | null
 }
 
 export async function startRemoteSession(
-  request: SessionRequest
+  request: SessionRequest,
+  options?: StartRemoteSessionOptions
 ): Promise<NativeSessionDescriptor> {
+  const grant = options?.sessionGrant ?? null;
+  const cachedAssist = grant
+    ? getLastRedeemedAssist(grant.session_id) ?? getLastRedeemedAssist(request.target_device_id)
+    : null;
+  const matchedCachedAssist =
+    cachedAssist &&
+    cachedAssist.target_device_id === request.target_device_id &&
+    (!grant || cachedAssist.grant.session_id === grant.session_id)
+      ? cachedAssist
+      : null;
+  const assistId = options?.assistId?.trim() || matchedCachedAssist?.assist_id || null;
+  const targetSpki =
+    options?.targetSpkiSha256?.trim() || matchedCachedAssist?.target_spki_sha256 || null;
+  const effectiveRequest: SessionRequest =
+    grant && !request.requested_permissions
+      ? {
+          ...request,
+          requested_permissions: {
+            view: grant.allowed_permissions.view,
+            input: request.view_only ? false : grant.allowed_permissions.input,
+            tools: { ...grant.allowed_permissions.tools },
+          },
+        }
+      : request;
+
   if (!isTauriRuntime()) {
     const descriptor: NativeSessionDescriptor = {
-      session_id: generateLocalId("preview-session"),
-      target_device_id: request.target_device_id,
-      quality: request.quality,
+      session_id: grant?.session_id || generateLocalId("preview-session"),
+      target_device_id: effectiveRequest.target_device_id,
+      quality: effectiveRequest.quality,
       backend: "headless_prototype",
-      view_only: request.view_only,
-      virtual_display: request.virtual_display,
+      view_only: effectiveRequest.view_only,
+      virtual_display: effectiveRequest.virtual_display,
     };
     browserActiveSession = descriptor;
     return { ...descriptor };
   }
-  return invokeTauriCommand<NativeSessionDescriptor>("start_remote_session", { request });
+
+  const payload: Record<string, unknown> = { request: effectiveRequest };
+  if (grant) {
+    payload.session_grant = grant;
+    payload.sessionGrant = grant;
+    payload.grant_session_id = grant.session_id;
+    payload.grant_token = grant.token;
+  }
+  if (assistId) {
+    payload.assist_id = assistId;
+    payload.assistId = assistId;
+  }
+  if (targetSpki) {
+    payload.target_spki_sha256 = targetSpki;
+    payload.targetSpkiSha256 = targetSpki;
+  }
+  return invokeTauriCommand<NativeSessionDescriptor>("start_remote_session", payload);
 }
 
 export async function stopRemoteSession(): Promise<void> {
@@ -1373,11 +1553,13 @@ export async function assistRedeem(
       "纯浏览器预览模式不支持兑换远程协助凭据，请在桌面客户端中运行"
     );
   }
-  return invokeTauriCommand<AssistRedeemResponse>(
+  const response = await invokeTauriCommand<AssistRedeemResponse>(
     "assist_redeem",
     { request },
     "远程协助兑换服务尚未在当前客户端启用"
   );
+  rememberRedeemedAssist(response);
+  return response;
 }
 
 export async function assistRevokeTicket(assistId: string): Promise<void> {
@@ -1516,13 +1698,17 @@ export async function desktopPrefsUpdate(
 
 export async function clientLockStatus(): Promise<ClientLockStatus> {
   if (!isTauriRuntime()) {
-    return { ...browserClientLockStatus };
+    const status = { ...browserClientLockStatus };
+    notifyClientLockStatusUpdated(status);
+    return status;
   }
-  return invokeTauriCommand<ClientLockStatus>(
+  const status = await invokeTauriCommand<ClientLockStatus>(
     "client_lock_status",
     undefined,
     "客户端锁定服务尚未在当前客户端启用"
   );
+  notifyClientLockStatusUpdated(status);
+  return status;
 }
 
 export async function clientLockSetPassword(password: string): Promise<ClientLockStatus> {
@@ -1534,13 +1720,17 @@ export async function clientLockSetPassword(password: string): Promise<ClientLoc
       algorithm: "none",
       updated_at: new Date().toISOString(),
     };
-    return { ...browserClientLockStatus };
+    const status = { ...browserClientLockStatus };
+    notifyClientLockStatusUpdated(status);
+    return status;
   }
-  return invokeTauriCommand<ClientLockStatus>(
+  const status = await invokeTauriCommand<ClientLockStatus>(
     "client_lock_set_password",
     { password },
     "客户端锁定服务尚未在当前客户端启用"
   );
+  notifyClientLockStatusUpdated(status);
+  return status;
 }
 
 export async function clientLockVerify(password: string): Promise<boolean> {
@@ -1548,6 +1738,7 @@ export async function clientLockVerify(password: string): Promise<boolean> {
     const matched = browserPreviewLockToken !== null && browserPreviewLockToken === password;
     if (matched) {
       browserClientLockStatus = { ...browserClientLockStatus, locked: false };
+      notifyClientLockStatusUpdated({ ...browserClientLockStatus });
     }
     return matched;
   }
@@ -1574,13 +1765,17 @@ export async function clientLockClear(currentPassword: string): Promise<ClientLo
       algorithm: "none",
       updated_at: new Date().toISOString(),
     };
-    return { ...browserClientLockStatus };
+    const status = { ...browserClientLockStatus };
+    notifyClientLockStatusUpdated(status);
+    return status;
   }
-  return invokeTauriCommand<ClientLockStatus>(
+  const status = await invokeTauriCommand<ClientLockStatus>(
     "client_lock_clear",
     { currentPassword },
     "客户端锁定服务尚未在当前客户端启用"
   );
+  notifyClientLockStatusUpdated(status);
+  return status;
 }
 
 export async function clientLockNow(): Promise<ClientLockStatus> {
@@ -1593,13 +1788,17 @@ export async function clientLockNow(): Promise<ClientLockStatus> {
       );
     }
     browserClientLockStatus = { ...browserClientLockStatus, locked: true };
-    return { ...browserClientLockStatus };
+    const status = { ...browserClientLockStatus };
+    notifyClientLockStatusUpdated(status);
+    return status;
   }
-  return invokeTauriCommand<ClientLockStatus>(
+  const status = await invokeTauriCommand<ClientLockStatus>(
     "client_lock_now",
     undefined,
     "客户端锁定服务尚未在当前客户端启用"
   );
+  notifyClientLockStatusUpdated(status);
+  return status;
 }
 
 // ---------------------------------------------------------------------------
