@@ -25,12 +25,15 @@ use linkpulse_core::{
         bus::{BusClient, BusServer, BusServerConfig, BusServerHandle},
         context::{BusStream, BusinessContext, BusinessModule, BusinessRegistry},
         p2p_relay::{
-            check_media_reachability, parse_lprelay_handshake, P2pRelayTransport,
-            RelayTicketProvider, LEASE_LABEL_RELAY_BUS_BRIDGE, TRANSPORT_NAME_LAN_DIRECT,
+            check_media_reachability, format_lprelay_handshake, parse_lprelay_handshake,
+            AuthenticatedRelayEndpoint, ControlClientRelayTicketProvider,
+            ControlClientRelayTicketVerifier, P2pRelayTransport, RelayTicketProvider,
+            RelayTicketVerifier, LEASE_LABEL_RELAY_BUS_BRIDGE, TRANSPORT_NAME_LAN_DIRECT,
             TRANSPORT_NAME_P2P_VIRTUAL,
         },
         tls::{generate_self_signed_identity, BusTlsClientConfig, BusTlsServerConfig},
         DeviceIdentityRef, FoundationError, SessionAuthRequest, SessionAuthority,
+        UnifiedRouteSelector,
     },
     trust_store::{TrustOrigin, TrustStore, TrustedControllerRecord},
     NoopRouteLease, PreparedRoute, RouteKind, RouteRequest, TransportError, TransportLayer,
@@ -40,10 +43,10 @@ use linkpulse_proto::{
     AssistRedeemResponse, AssistSessionState, AuthResponse, BusEventMessage, BusFrame,
     BusStreamKind, CandidateType, ConnectionCandidate, ConsumeSessionRequest, ControlMessage,
     DeviceCapabilities, DeviceOs, DeviceRegisterPayload, DeviceRemarkRequest, HostCapabilities,
-    LinkPulsePermission, MediaRouteUnreachableReason, PartnerFavorite, RegisterRequest,
-    RelayTicket, RelayTicketRequest, SessionPermission, SignalingMessage, ToolCapabilities,
-    ToolPermission, VideoCodec, BUS_ALPN_H2, BUS_PROTOCOL_VERSION,
-    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
+    LinkPulsePermission, MediaRouteUnreachableReason, PartnerFavorite, QualityPreset,
+    RegisterRequest, RelayTicket, RelayTicketRequest, SessionPermission, SessionRequest,
+    SignalingMessage, ToolCapabilities, ToolPermission, VideoCodec, BUS_ALPN_H2,
+    BUS_PROTOCOL_VERSION, DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use linkpulse_server::{
     assist::{CreateAssistTicketRequest, RevokeAssistTicketResponse},
@@ -791,9 +794,18 @@ async fn e2e_assist_server_core_redeem_consume_replay_and_manual_revoke_kicks_bu
     )
     .await;
 
+    let manual_media_revocations: Arc<Mutex<Vec<(Uuid, String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let manual_media_cb = Arc::clone(&manual_media_revocations);
     let assist_module = AssistModule::new(host_dir.path(), &host_id.device_id, &host_id.spki_sha256)
         .expect("init AssistModule")
-        .with_session_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>);
+        .with_session_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+        .with_media_revocation_callback(move |sid, spki, reason| {
+            manual_media_cb
+                .lock()
+                .unwrap()
+                .push((sid, spki.to_string(), reason.to_string()));
+        });
     let mut assist_rev_rx = assist_module.subscribe_revocations();
 
     // Register Alice's host device on linkpulse-server over WebSocket signaling.
@@ -993,7 +1005,7 @@ async fn e2e_assist_server_core_redeem_consume_replay_and_manual_revoke_kicks_bu
     // 5. Real BusClient connects to BusServer over TLS 1.3 + HTTP/2 mTLS and presents the
     //    server-issued SessionGrant token -> ControlServerGrantVerifier consumes it on linkpulse-server!
     let route = loopback_lan_route(bus_handle.local_addr());
-    let (bus_client, mut control_stream) = connect_and_verify_control_mtls(
+    let (bus_client, control_stream) = connect_and_verify_control_mtls(
         &route,
         &helper_id,
         &host_id.spki_sha256,
@@ -1168,22 +1180,49 @@ async fn e2e_assist_server_core_redeem_consume_replay_and_manual_revoke_kicks_bu
         Err(FoundationError::Unauthorized(_))
     ));
 
-    // 7. Manual revoke on host AssistModule cascades to DefaultSessionAuthority + BusServer,
-    //    IMMEDIATELY kicking the live BusClient session and blocking all reconnects!
+    // 7. Manual revoke on host AssistModule cascades via session-scoped revoke_session + media
+    //    callback to DefaultSessionAuthority + BusServer, IMMEDIATELY kicking the live temporary
+    //    assist BusClient session for `core_redeemed.grant.session_id`!
+    authority.register_grant(core_redeemed.grant.clone());
+    let (core_bus_client, mut core_control_stream) = connect_and_verify_control_mtls(
+        &route,
+        &helper_id,
+        &host_id.spki_sha256,
+        &host_id.device_id,
+        core_redeemed.grant.session_id,
+        Some(core_redeemed.grant.token.clone()),
+        SessionPermission::control_only(),
+        SessionPermission::view_only(),
+    )
+    .await;
+    let mut core_events_stream = core_bus_client
+        .open_stream(BusStreamKind::Events)
+        .await
+        .expect("open Events stream on core assist session");
+
     let host_rev_ev = assist_module
         .revoke_ticket_with_reason(core_ticket.assist_id, "host_user_manual_revoke")
         .await
         .expect("manual revoke on AssistModule");
     assert_eq!(host_rev_ev.state, AssistSessionState::Revoked);
+    assert_eq!(host_rev_ev.session_id, Some(core_redeemed.grant.session_id));
     assert_eq!(
         host_rev_ev.controller_spki_sha256.as_deref(),
         Some(helper_id.spki_sha256.as_str())
     );
     let broadcast_ev = assist_rev_rx.try_recv().expect("revocation broadcast");
     assert_eq!(broadcast_ev.assist_id, core_ticket.assist_id);
+    assert_eq!(
+        *manual_media_revocations.lock().unwrap(),
+        vec![(
+            core_redeemed.grant.session_id,
+            helper_id.spki_sha256.clone(),
+            "host_user_manual_revoke".to_string()
+        )]
+    );
 
-    // Active Events stream MUST terminate promptly once BusServer cancels the session.
-    let kicked_ev = tokio::time::timeout(StdDuration::from_secs(2), events_stream.recv())
+    // Active Events stream for the revoked temporary assist session MUST terminate promptly.
+    let kicked_ev = tokio::time::timeout(StdDuration::from_secs(2), core_events_stream.recv())
         .await
         .expect("live Events stream must close promptly on manual revoke");
     assert!(
@@ -1191,37 +1230,23 @@ async fn e2e_assist_server_core_redeem_consume_replay_and_manual_revoke_kicks_bu
         "expected Events stream EOF after revocation kick, got {kicked_ev:?}"
     );
 
-    // Active Control stream MUST fail promptly on next Ping.
-    let kicked_ping =
-        tokio::time::timeout(StdDuration::from_secs(2), bus_client.ping(&mut control_stream, 2))
-            .await
-            .expect("Control ping after revoke must not hang");
+    // Active Control stream for the revoked temporary assist session MUST fail promptly on Ping.
+    let kicked_ping = tokio::time::timeout(
+        StdDuration::from_secs(2),
+        core_bus_client.ping(&mut core_control_stream, 2),
+    )
+    .await
+    .expect("Control ping after revoke must not hang");
     assert!(
         kicked_ping.is_err(),
         "Control stream must be terminated on manual revoke"
     );
 
-    // BusServer and TrustStore now enforce permanent revocation for helper_id.
-    assert!(bus_handle.is_spki_revoked(&helper_id.spki_sha256));
-    assert!(trust_store
-        .get_controller_by_spki(&helper_id.spki_sha256)
-        .is_none());
-
-    // Brand-new BusClient connection MUST be rejected with Revoked when opening Control.
-    let reconnect_cli = BusClient::connect_pinned(&route, &helper_id, &host_id.spki_sha256)
-        .await
-        .expect("TLS transport connects before bus-level Revoked gate");
-    let reconnect_open = reconnect_cli.open_stream(BusStreamKind::Control).await;
-    assert!(
-        matches!(reconnect_open, Err(FoundationError::Revoked(_))),
-        "reconnecting revoked helper SPKI must return FoundationError::Revoked, got {reconnect_open:?}"
-    );
-
-    // Direct SessionAuthority::authorize MUST also return Revoked.
+    // Direct SessionAuthority::authorize for the revoked temporary assist session_id MUST return Revoked.
     assert!(matches!(
         authority
             .authorize(SessionAuthRequest {
-                session_id: Uuid::new_v4(),
+                session_id: core_redeemed.grant.session_id,
                 controller_device_id: helper_id.device_id.clone(),
                 controller_spki_sha256: helper_id.spki_sha256.clone(),
                 target_device_id: host_id.device_id.clone(),
@@ -1235,6 +1260,9 @@ async fn e2e_assist_server_core_redeem_consume_replay_and_manual_revoke_kicks_bu
         Err(FoundationError::Revoked(_))
     ));
 
+    drop(events_stream);
+    drop(control_stream);
+    drop(bus_client);
     bus_handle.shutdown();
 }
 
@@ -1342,11 +1370,21 @@ async fn e2e_assist_auto_expiry_reaper_revokes_authority_and_kicks_live_bus_sess
         .await
         .unwrap();
 
-    // 2. Host AssistModule + background expiry reaper wired to DefaultSessionAuthority + BusServer.
+    // 2. Host AssistModule + background expiry reaper wired to DefaultSessionAuthority + BusServer
+    //    + media-session revocation callback.
+    let expiry_media_revocations: Arc<Mutex<Vec<(Uuid, String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let expiry_media_cb = Arc::clone(&expiry_media_revocations);
     let assist_module = Arc::new(
         AssistModule::new(host_dir.path(), &host_id.device_id, &host_id.spki_sha256)
             .expect("init AssistModule")
-            .with_session_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>),
+            .with_session_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+            .with_media_revocation_callback(move |sid, spki, reason| {
+                expiry_media_cb
+                    .lock()
+                    .unwrap()
+                    .push((sid, spki.to_string(), reason.to_string()));
+            }),
     );
     let mut rev_rx = assist_module.subscribe_revocations();
     let reaper = assist_module.spawn_expiry_reaper(StdDuration::from_millis(50));
@@ -1464,7 +1502,17 @@ async fn e2e_assist_auto_expiry_reaper_revokes_authority_and_kicks_live_bus_sess
         Some(AssistSessionState::Expired)
     );
 
-    // Live BusClient Events & Control streams MUST be kicked immediately by BusServer!
+    // Live BusClient Events & Control streams MUST be kicked immediately by BusServer, and
+    // the media-session revocation callback MUST have fired for this expired assist session!
+    assert_eq!(
+        *expiry_media_revocations.lock().unwrap(),
+        vec![(
+            live_redeemed.grant.session_id,
+            helper_id.spki_sha256.clone(),
+            "assist_session_expired".to_string()
+        )]
+    );
+
     let kicked_ev = tokio::time::timeout(StdDuration::from_secs(2), events_stream.recv())
         .await
         .expect("Events stream must terminate on auto-expiry");
@@ -1476,16 +1524,49 @@ async fn e2e_assist_auto_expiry_reaper_revokes_authority_and_kicks_live_bus_sess
             .expect("Control ping after auto-expiry must not hang");
     assert!(kicked_ping.is_err());
 
-    assert!(bus_handle.is_spki_revoked(&helper_id.spki_sha256));
+    // Re-authorizing the expired temporary assist session_id MUST fail with Revoked!
+    assert!(matches!(
+        authority
+            .authorize(SessionAuthRequest {
+                session_id: live_redeemed.grant.session_id,
+                controller_device_id: helper_id.device_id.clone(),
+                controller_spki_sha256: helper_id.spki_sha256.clone(),
+                target_device_id: host_id.device_id.clone(),
+                requested_permissions: SessionPermission::view_only(),
+                grant: None,
+                grant_token: None,
+                account_assertion: None,
+                now: Utc::now(),
+            })
+            .await,
+        Err(FoundationError::Revoked(_))
+    ));
 
-    // New BusClient reconnection MUST be rejected with Revoked!
+    // Attempting to reuse the expired temporary assist session_id on a new BusClient MUST be rejected.
     let reconnect_cli = BusClient::connect_pinned(&route, &helper_id, &host_id.spki_sha256)
         .await
         .expect("reconnect TCP/TLS");
-    assert!(matches!(
-        reconnect_cli.open_stream(BusStreamKind::Control).await,
-        Err(FoundationError::Revoked(_))
-    ));
+    match reconnect_cli.open_stream(BusStreamKind::Control).await {
+        Err(FoundationError::Revoked(_)) => {}
+        Ok(mut re_ctrl) => {
+            let reauth = reconnect_cli
+                .authorize_session(
+                    &mut re_ctrl,
+                    live_redeemed.grant.session_id,
+                    None,
+                    SessionPermission::view_only(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    reauth,
+                    Err(_) | Ok(ControlMessage::AuthorizeResult { allowed: false, .. })
+                ),
+                "re-authorizing expired temporary assist session_id must be rejected, got {reauth:?}"
+            );
+        }
+        Err(other) => panic!("unexpected error reopening Control after expiry: {other:?}"),
+    }
 
     // Also verify server-side expired ticket redemption (410 Gone) and expired grant consumption (401).
     let expired_redeem = http
@@ -2008,7 +2089,30 @@ async fn e2e_relay_ticket_bus_mtls_route_switching_spki_continuity_lease_drop_an
     )
     .await;
 
-    let session_id = Uuid::new_v4();
+    // Create a real persisted SPKI-bound SessionGrant via ControlClient (`POST /api/v1/sessions`)
+    // so `/api/v1/relay/ticket` & `/api/v1/relay/ticket/verify` validate a genuine grant binding.
+    let alice_control_client = ControlClient::new(&http_base).expect("alice control client");
+    let alice_grant = alice_control_client
+        .create_session(
+            &alice.access_token,
+            &SessionRequest {
+                target_device_id: host_id.device_id.clone(),
+                quality: QualityPreset::Balanced,
+                view_only: false,
+                virtual_display: false,
+                client_width: 1920,
+                client_height: 1080,
+                client_fps: 60,
+                client_cert_pem: None,
+                client_unique_id: None,
+                client_name: Some("Alice Relay Controller".to_string()),
+                controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+                requested_permissions: Some(SessionPermission::control_only()),
+            },
+        )
+        .await
+        .expect("create persisted SPKI-bound SessionGrant for relay");
+    let session_id = alice_grant.session_id;
     let ticket_provider = Arc::new(ControlServerRelayTicketProvider::new(
         http_base.clone(),
         alice.access_token.clone(),
@@ -2467,5 +2571,212 @@ async fn e2e_relay_ticket_bus_mtls_route_switching_spki_continuity_lease_drop_an
     );
 
     drop(bob_relay_route);
+    bus_handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_i15_relay_rejects_unauthenticated_spki_mismatch_and_terminates_at_min_ticket_grant_expiry() {
+    // Spawn real linkpulse-server with long grant TTL (120s) while we also test shorter grant
+    // deadlines to verify `min(relay_expires_at, grant_expires_at)` live termination!
+    let (http_base, ws_base) = spawn_control_server(120).await;
+    let http = local_http_client();
+
+    let alice = register_user(&http, &http_base, "p4-i15-alice@example.com", "Alice I15").await;
+    let host_id =
+        generate_self_signed_identity("host-i15-e2e", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-i15-e2e", &["localhost", "127.0.0.1"]).unwrap();
+    let rogue_id =
+        generate_self_signed_identity("ctrl-i15-rogue", &["localhost", "127.0.0.1"]).unwrap();
+
+    let host_dir = TempDirGuard::new("lp-e2e-i15-host");
+    let trust_store = Arc::new(TrustStore::open(host_dir.path()).expect("open trust store"));
+    seed_trusted_controller(
+        &trust_store,
+        &client_id,
+        LinkPulsePermission::full_control(),
+        ToolPermission::none(),
+    );
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        &host_id.device_id,
+        Arc::clone(&trust_store),
+    ));
+    let bus_handle = start_real_bus_server(
+        host_id.clone(),
+        Arc::clone(&authority) as Arc<dyn SessionAuthority>,
+        Some(vec![client_id.spki_sha256.clone()]),
+        None,
+    )
+    .await;
+
+    let _ws_alice = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_host_device(
+            &host_id.device_id,
+            "Alice I15 Host",
+            bus_handle.local_addr().port(),
+        ),
+    )
+    .await;
+
+    let control_client = ControlClient::new(&http_base).expect("control client");
+    let grant = control_client
+        .create_session(
+            &alice.access_token,
+            &SessionRequest {
+                target_device_id: host_id.device_id.clone(),
+                quality: QualityPreset::Balanced,
+                view_only: false,
+                virtual_display: false,
+                client_width: 1920,
+                client_height: 1080,
+                client_fps: 60,
+                client_cert_pem: None,
+                client_unique_id: None,
+                client_name: Some("Alice I15 Ctrl".to_string()),
+                controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+                requested_permissions: Some(SessionPermission::control_only()),
+            },
+        )
+        .await
+        .expect("create real SessionGrant");
+
+    // Production AuthenticatedRelayEndpoint + ControlClientRelayTicketVerifier backed by linkpulse-server.
+    let verifier = Arc::new(
+        ControlClientRelayTicketVerifier::new(control_client.clone(), &alice.access_token, "")
+            .expect("verifier"),
+    );
+    let relay_endpoint = AuthenticatedRelayEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        bus_handle.local_addr(),
+        Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>,
+    )
+    .await
+    .expect("start AuthenticatedRelayEndpoint");
+    verifier.set_relay_url(relay_endpoint.relay_url());
+
+    // Cap grant_expires_at to +1.2s (much shorter than server's 120s RelayTicket lifetime) to
+    // prove live termination occurs strictly at `min(relay_expires_at, grant_expires_at)`!
+    let short_grant_deadline = Utc::now() + ChronoDuration::milliseconds(1200);
+    let provider = Arc::new(
+        ControlClientRelayTicketProvider::new(
+            control_client,
+            &alice.access_token,
+            &client_id.spki_sha256,
+        )
+        .expect("provider")
+        .with_session_id(grant.session_id)
+        .with_grant_expires_at(short_grant_deadline),
+    );
+    let transport = Arc::new(
+        P2pRelayTransport::default()
+            .with_ticket_provider(Arc::clone(&provider) as Arc<dyn RelayTicketProvider>)
+            .with_expected_server_spki(host_id.spki_sha256.clone())
+            .with_controller_spki(client_id.spki_sha256.clone()),
+    );
+    let selector = UnifiedRouteSelector::with_relay_transport(Arc::clone(&transport));
+
+    let mut relay_req = RouteRequest::new(&host_id.device_id, vec![]);
+    relay_req.expected_host_spki = Some(host_id.spki_sha256.clone());
+
+    let relay_route = {
+        let _env_lock = relay_url_env_lock().lock().await;
+        let _env_guard = RelayUrlEnvGuard::set(&relay_endpoint.relay_url());
+        selector
+            .prepare_route(&relay_req)
+            .await
+            .expect("UnifiedRouteSelector prepares authenticated Relay route")
+    };
+    let issued_ticket = provider.last_ticket().expect("server issued RelayTicket");
+    assert!(
+        issued_ticket.expires_at > short_grant_deadline,
+        "test setup expects ticket expiry > short_grant_deadline"
+    );
+    verifier.register_ticket_metadata(&issued_ticket, Some(short_grant_deadline));
+
+    // Part A: Unauthenticated raw TLS ClientHello, forged token, and SPKI-mismatched LP-RELAY-V1
+    //         handshakes MUST all be rejected BEFORE any byte is bridged!
+    {
+        let mut raw = TcpStream::connect(relay_endpoint.local_addr()).await.unwrap();
+        raw.write_all(b"\x16\x03\x01\x00\x08raw-tls!").await.unwrap();
+        let mut resp = String::new();
+        let _ = BufReader::new(&mut raw).read_line(&mut resp).await;
+        assert!(resp.starts_with("ERR "), "raw TLS must be rejected: {resp:?}");
+    }
+    {
+        let mut forged = issued_ticket.clone();
+        forged.token.push_str("tampered");
+        let line = format_lprelay_handshake(&forged).unwrap();
+        let mut s = TcpStream::connect(relay_endpoint.local_addr()).await.unwrap();
+        s.write_all(line.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        let _ = BufReader::new(&mut s).read_line(&mut resp).await;
+        assert!(resp.starts_with("ERR "), "forged token must be rejected: {resp:?}");
+    }
+    {
+        let mut wrong_spki = issued_ticket.clone();
+        wrong_spki.controller_spki_sha256 = rogue_id.spki_sha256.clone();
+        let line = format_lprelay_handshake(&wrong_spki).unwrap();
+        let mut s = TcpStream::connect(relay_endpoint.local_addr()).await.unwrap();
+        s.write_all(line.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        let _ = BufReader::new(&mut s).read_line(&mut resp).await;
+        assert!(resp.starts_with("ERR "), "SPKI mismatch must be rejected: {resp:?}");
+    }
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+    assert_eq!(relay_endpoint.verified_handshakes(), 0);
+    assert_eq!(relay_endpoint.rejected_handshakes(), 3);
+    assert_eq!(
+        relay_endpoint.bridged_bytes(),
+        0,
+        "unauthenticated/forged/SPKI-mismatched handshakes must bridge ZERO bytes"
+    );
+
+    // Part B: Legitimate TLS 1.3 + HTTP/2 mTLS BusClient succeeds before deadline, and the live
+    //         bridge terminates strictly at `min(ticket.expires_at, grant_expires_at)`!
+    let metrics = transport.last_relay_metrics().expect("relay metrics");
+    assert_eq!(metrics.effective_expires_at(), short_grant_deadline);
+
+    let (live_cli, mut live_ctrl) = connect_and_verify_control_mtls(
+        &relay_route,
+        &client_id,
+        &host_id.spki_sha256,
+        &host_id.device_id,
+        grant.session_id,
+        None,
+        SessionPermission::control_only(),
+        SessionPermission::control_only(),
+    )
+    .await;
+    assert_eq!(relay_endpoint.verified_handshakes(), 1);
+    assert!(relay_endpoint.bridged_bytes() > 0);
+
+    let mut terminated_on_deadline = false;
+    for _ in 0..60 {
+        if metrics.is_closed() && metrics.is_expired() {
+            terminated_on_deadline = true;
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    assert!(
+        terminated_on_deadline,
+        "RelayBusBridge must terminate automatically at min(ticket.expires_at, grant_expires_at): {:?}",
+        metrics.snapshot()
+    );
+
+    let ping_after_deadline = tokio::time::timeout(
+        StdDuration::from_secs(2),
+        live_cli.ping(&mut live_ctrl, 15_000),
+    )
+    .await
+    .expect("ping after deadline must not hang");
+    assert!(
+        ping_after_deadline.is_err(),
+        "active BusClient over RelayBusBridge must terminate immediately on min(ticket, grant) expiry"
+    );
+
+    drop(relay_route);
     bus_handle.shutdown();
 }

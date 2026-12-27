@@ -54,18 +54,24 @@ impl Drop for TempDirGuard {
 }
 
 struct RecordingAuthority {
-    revocations: Mutex<Vec<(String, String)>>,
+    spki_revocations: Mutex<Vec<(String, String)>>,
+    session_revocations: Mutex<Vec<(Uuid, String, String)>>,
 }
 
 impl RecordingAuthority {
     fn new() -> Self {
         Self {
-            revocations: Mutex::new(Vec::new()),
+            spki_revocations: Mutex::new(Vec::new()),
+            session_revocations: Mutex::new(Vec::new()),
         }
     }
 
-    fn records(&self) -> Vec<(String, String)> {
-        self.revocations.lock().unwrap().clone()
+    fn spki_records(&self) -> Vec<(String, String)> {
+        self.spki_revocations.lock().unwrap().clone()
+    }
+
+    fn session_records(&self) -> Vec<(Uuid, String, String)> {
+        self.session_revocations.lock().unwrap().clone()
     }
 }
 
@@ -83,10 +89,106 @@ impl SessionAuthority for RecordingAuthority {
     }
 
     async fn revoke(&self, spki_sha256: &str, reason: &str) -> Result<(), FoundationError> {
-        self.revocations
+        self.spki_revocations
             .lock()
             .unwrap()
             .push((spki_sha256.to_string(), reason.to_string()));
+        Ok(())
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: Uuid,
+        spki_sha256: &str,
+        reason: &str,
+    ) -> Result<(), FoundationError> {
+        self.session_revocations
+            .lock()
+            .unwrap()
+            .push((session_id, spki_sha256.to_string(), reason.to_string()));
+        Ok(())
+    }
+}
+
+/// TrustStore-backed authority modeling I16 session-scoped revocation vs permanent SPKI revocation:
+/// `revoke_session` revokes ONLY the temporary `session_id` while preserving independent
+/// persistent paired controller trust in `TrustStore`, whereas `revoke` deletes persistent trust.
+struct TrustPreservingSessionAuthority {
+    trust_store: Arc<TrustStore>,
+    spki_revocations: Mutex<Vec<(String, String)>>,
+    session_revocations: Mutex<Vec<(Uuid, String, String)>>,
+}
+
+impl TrustPreservingSessionAuthority {
+    fn new(trust_store: Arc<TrustStore>) -> Self {
+        Self {
+            trust_store,
+            spki_revocations: Mutex::new(Vec::new()),
+            session_revocations: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn spki_records(&self) -> Vec<(String, String)> {
+        self.spki_revocations.lock().unwrap().clone()
+    }
+
+    fn session_records(&self) -> Vec<(Uuid, String, String)> {
+        self.session_revocations.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl SessionAuthority for TrustPreservingSessionAuthority {
+    async fn authorize(
+        &self,
+        req: SessionAuthRequest,
+    ) -> Result<SessionAuthDecision, FoundationError> {
+        if self
+            .session_revocations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(sid, _, _)| *sid == req.session_id)
+        {
+            return Err(FoundationError::Revoked(
+                "temporary assist session revoked".to_string(),
+            ));
+        }
+        if self
+            .trust_store
+            .get_controller_by_spki(&req.controller_spki_sha256)
+            .is_none()
+        {
+            return Err(FoundationError::Unauthorized(
+                "controller not persistently trusted".to_string(),
+            ));
+        }
+        Ok(SessionAuthDecision {
+            allowed: true,
+            effective_permissions: req.requested_permissions,
+            reason: "ok".to_string(),
+        })
+    }
+
+    async fn revoke(&self, spki_sha256: &str, reason: &str) -> Result<(), FoundationError> {
+        self.spki_revocations
+            .lock()
+            .unwrap()
+            .push((spki_sha256.to_string(), reason.to_string()));
+        let _ = self.trust_store.remove_controller_by_spki(spki_sha256);
+        Ok(())
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: Uuid,
+        spki_sha256: &str,
+        reason: &str,
+    ) -> Result<(), FoundationError> {
+        self.session_revocations
+            .lock()
+            .unwrap()
+            .push((session_id, spki_sha256.to_string(), reason.to_string()));
         Ok(())
     }
 }
@@ -469,7 +571,8 @@ async fn expiry_scanner_and_background_reaper_automatically_revoke_and_kick_acti
         assert_eq!(recorded[0].assist_id, ticket.assist_id);
     }
 
-    // DefaultSessionAuthority broadcast revocation immediately and now rejects authorize() as Revoked!
+    // DefaultSessionAuthority broadcast revocation immediately and now rejects authorize() for
+    // the expired assist session_id as Revoked!
     let rev_ev = auth_rev_rx
         .try_recv()
         .expect("SessionAuthority must broadcast revocation on expiry");
@@ -477,7 +580,7 @@ async fn expiry_scanner_and_background_reaper_automatically_revoke_and_kick_acti
     assert!(matches!(
         authority
             .authorize(SessionAuthRequest {
-                session_id: Uuid::new_v4(),
+                session_id: redeemed.grant.session_id,
                 controller_device_id: "ctrl-a".to_string(),
                 controller_spki_sha256: CTRL_SPKI_A.to_string(),
                 target_device_id: "host-exp-01".to_string(),
@@ -499,7 +602,8 @@ async fn expiry_scanner_and_background_reaper_automatically_revoke_and_kick_acti
     assert!(second_reap.is_empty());
     assert_eq!(cb_events.lock().unwrap().len(), 1);
 
-    // Also verify the built-in background expiry reaper automatically kicks a 1-second live session.
+    // Also verify the built-in background expiry reaper automatically kicks a 1-second live session
+    // using session-scoped revoke_session (NOT global SPKI revoke).
     let bg_auth = Arc::new(RecordingAuthority::new());
     let bg_module = Arc::new(
         AssistModule::new(dir.path(), "host-exp-bg", HOST_SPKI)
@@ -521,8 +625,18 @@ async fn expiry_scanner_and_background_reaper_automatically_revoke_and_kick_acti
     assert_eq!(bg_ev.assist_id, short_ticket.assist_id);
     assert_eq!(bg_ev.session_id, Some(short_redeemed.grant.session_id));
     assert_eq!(bg_ev.state, AssistSessionState::Expired);
-    assert_eq!(bg_auth.records().len(), 1);
-    assert_eq!(bg_auth.records()[0].0, CTRL_SPKI_B);
+    assert!(
+        bg_auth.spki_records().is_empty(),
+        "expiring temporary assist session MUST NOT call global authority.revoke()"
+    );
+    assert_eq!(
+        bg_auth.session_records(),
+        vec![(
+            short_redeemed.grant.session_id,
+            CTRL_SPKI_B.to_string(),
+            "assist_session_expired".to_string()
+        )]
+    );
 
     reaper.stop().await;
 }
@@ -554,11 +668,11 @@ async fn manual_revoke_immediately_invalidates_pending_and_active_tickets() {
         Err(FoundationError::Revoked(_))
     ));
     assert!(
-        authority.records().is_empty(),
+        authority.spki_records().is_empty() && authority.session_records().is_empty(),
         "unredeemed pending ticket has no controller SPKI to revoke on authority"
     );
 
-    // 2. Revoking an Active session immediately kicks the bound controller SPKI.
+    // 2. Revoking an Active session immediately kicks ONLY that session via revoke_session.
     let active_ticket = module
         .create_ticket(Some(SessionPermission::control_only()), Some(600))
         .expect("active ticket");
@@ -584,20 +698,254 @@ async fn manual_revoke_immediately_invalidates_pending_and_active_tickets() {
         Some(AssistSessionState::Revoked)
     );
 
-    let auth_recs = authority.records();
+    assert!(
+        authority.spki_records().is_empty(),
+        "manual assist revoke MUST call revoke_session(), NEVER global authority.revoke()"
+    );
+    let auth_recs = authority.session_records();
     assert_eq!(auth_recs.len(), 1);
     assert_eq!(
         auth_recs[0],
-        (CTRL_SPKI_B.to_string(), "host_user_clicked_stop".to_string())
+        (
+            redeemed.grant.session_id,
+            CTRL_SPKI_B.to_string(),
+            "host_user_clicked_stop".to_string()
+        )
     );
     assert_eq!(cb_events.lock().unwrap().len(), 2);
 
-    // Re-revoking the same ticket is idempotent and does not double-fire authority.revoke.
+    // Re-revoking the same ticket is idempotent and does not double-fire authority.revoke_session.
     let _ = module
         .revoke_ticket(active_ticket.assist_id)
         .await
         .expect("idempotent revoke");
-    assert_eq!(authority.records().len(), 1);
+    assert_eq!(authority.session_records().len(), 1);
+}
+
+#[tokio::test]
+async fn temporary_assist_revocation_preserves_persistent_trust_store_pairing_and_notifies_media() {
+    let dir = TempDirGuard::new("lp-assist-i16-preserve-trust");
+    let trust_store = Arc::new(TrustStore::open(dir.path()).expect("open trust store"));
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: "ctrl-paired-a".to_string(),
+                client_name: "Persistent Paired Mac".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: CTRL_SPKI_A.to_string(),
+                engine_client_uuid: Some("eng-paired-a".to_string()),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::minutes(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed persistent paired controller");
+
+    let authority = Arc::new(TrustPreservingSessionAuthority::new(Arc::clone(&trust_store)));
+    let media_calls: Arc<Mutex<Vec<(Uuid, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let media_calls_cb = Arc::clone(&media_calls);
+
+    let module = AssistModule::new(dir.path(), "host-i16-01", HOST_SPKI)
+        .expect("module")
+        .with_session_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+        .with_media_revocation_callback(move |session_id, spki, reason| {
+            media_calls_cb
+                .lock()
+                .unwrap()
+                .push((session_id, spki.to_string(), reason.to_string()));
+        });
+
+    let ticket = module
+        .create_ticket(Some(SessionPermission::view_only()), Some(300))
+        .expect("create assist ticket");
+    let redeemed = module
+        .redeem_ticket(&ticket.nine_digit_code, &ticket.temp_code, CTRL_SPKI_A)
+        .expect("redeem assist ticket for persistently paired controller");
+
+    // Revoking the temporary assist session MUST kick ONLY that session_id and notify media.
+    module
+        .revoke_ticket_with_reason(ticket.assist_id, "host_ended_temp_assist")
+        .await
+        .expect("revoke temporary assist");
+
+    assert!(
+        authority.spki_records().is_empty(),
+        "I16 invariant: temporary assist revoke MUST NOT invoke authority.revoke()"
+    );
+    assert_eq!(
+        authority.session_records(),
+        vec![(
+            redeemed.grant.session_id,
+            CTRL_SPKI_A.to_string(),
+            "host_ended_temp_assist".to_string()
+        )]
+    );
+    assert_eq!(
+        *media_calls.lock().unwrap(),
+        vec![(
+            redeemed.grant.session_id,
+            CTRL_SPKI_A.to_string(),
+            "host_ended_temp_assist".to_string()
+        )]
+    );
+
+    // The revoked temporary assist session_id is rejected...
+    assert!(matches!(
+        authority
+            .authorize(SessionAuthRequest {
+                session_id: redeemed.grant.session_id,
+                controller_device_id: "ctrl-paired-a".to_string(),
+                controller_spki_sha256: CTRL_SPKI_A.to_string(),
+                target_device_id: "host-i16-01".to_string(),
+                requested_permissions: SessionPermission::view_only(),
+                grant: None,
+                grant_token: None,
+                account_assertion: None,
+                now: Utc::now(),
+            })
+            .await,
+        Err(FoundationError::Revoked(_))
+    ));
+
+    // ...while persistent TrustStore pairing for CTRL_SPKI_A remains completely intact!
+    let still_trusted = trust_store
+        .get_controller_by_spki(CTRL_SPKI_A)
+        .expect("persistent TrustStore pairing MUST survive temporary assist revocation");
+    assert_eq!(still_trusted.client_device_id, "ctrl-paired-a");
+    assert_eq!(still_trusted.permission, LinkPulsePermission::full_control());
+    assert_eq!(
+        trust_store.get_controller_tool_permission(CTRL_SPKI_A),
+        ToolPermission::all_enabled()
+    );
+
+    // An independent persistent session for the same paired controller continues to authorize cleanly.
+    let persistent_decision = authority
+        .authorize(SessionAuthRequest {
+            session_id: Uuid::new_v4(),
+            controller_device_id: "ctrl-paired-a".to_string(),
+            controller_spki_sha256: CTRL_SPKI_A.to_string(),
+            target_device_id: "host-i16-01".to_string(),
+            requested_permissions: SessionPermission::control_only(),
+            grant: None,
+            grant_token: None,
+            account_assertion: None,
+            now: Utc::now(),
+        })
+        .await
+        .expect("independent persistent session must remain authorized");
+    assert!(persistent_decision.allowed);
+}
+
+#[tokio::test]
+async fn lifecycle_owned_reaper_fires_expiry_and_media_callback_then_stops_cleanly_on_drop() {
+    let dir = TempDirGuard::new("lp-assist-c13-reaper-drop");
+    let trust_store = Arc::new(TrustStore::open(dir.path()).expect("open trust store"));
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: "ctrl-paired-b".to_string(),
+                client_name: "Persistent Paired Win".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: CTRL_SPKI_B.to_string(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::minutes(5),
+                last_seen_at: None,
+            },
+            ToolPermission::none(),
+        )
+        .expect("seed persistent controller");
+
+    let authority = Arc::new(TrustPreservingSessionAuthority::new(Arc::clone(&trust_store)));
+    let media_calls: Arc<Mutex<Vec<(Uuid, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let media_calls_cb = Arc::clone(&media_calls);
+
+    let module = Arc::new(
+        AssistModule::new(dir.path(), "host-c13-reaper", HOST_SPKI)
+            .expect("module")
+            .with_session_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+            .with_media_revocation_callback(move |session_id, spki, reason| {
+                media_calls_cb
+                    .lock()
+                    .unwrap()
+                    .push((session_id, spki.to_string(), reason.to_string()));
+            }),
+    );
+
+    let mut rev_rx = module.subscribe_revocations();
+    let reaper = module.spawn_expiry_reaper(StdDuration::from_millis(50));
+    assert!(reaper.is_running());
+    let mut stopped_rx = reaper.subscribe_stopped();
+    assert!(!*stopped_rx.borrow());
+
+    // 1. Live 1-second temporary assist session auto-expires via background reaper.
+    let ticket1 = module.create_ticket(None, Some(1)).expect("ticket1");
+    let redeemed1 = module
+        .redeem_ticket(&ticket1.nine_digit_code, &ticket1.temp_code, CTRL_SPKI_B)
+        .expect("redeem1");
+
+    let ev1 = tokio::time::timeout(StdDuration::from_secs(4), rev_rx.recv())
+        .await
+        .expect("reaper expiry timed out")
+        .expect("expiry broadcast");
+    assert_eq!(ev1.assist_id, ticket1.assist_id);
+    assert_eq!(ev1.session_id, Some(redeemed1.grant.session_id));
+    assert_eq!(ev1.state, AssistSessionState::Expired);
+
+    // Media callback & session-scoped revoke_session fired automatically; persistent trust intact.
+    assert!(authority.spki_records().is_empty());
+    assert_eq!(
+        authority.session_records(),
+        vec![(
+            redeemed1.grant.session_id,
+            CTRL_SPKI_B.to_string(),
+            "assist_session_expired".to_string()
+        )]
+    );
+    assert_eq!(
+        *media_calls.lock().unwrap(),
+        vec![(
+            redeemed1.grant.session_id,
+            CTRL_SPKI_B.to_string(),
+            "assist_session_expired".to_string()
+        )]
+    );
+    assert!(
+        trust_store.get_controller_by_spki(CTRL_SPKI_B).is_some(),
+        "auto-expiry of temporary assist MUST preserve persistent TrustStore pairing"
+    );
+
+    // 2. Dropping the lifecycle-owned handle MUST cleanly shut down the background reaper task.
+    drop(reaper);
+    tokio::time::timeout(StdDuration::from_secs(2), async {
+        while !*stopped_rx.borrow() {
+            if stopped_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("reaper task must stop promptly on Drop");
+    assert!(*stopped_rx.borrow());
+
+    // 3. Prove no orphan reaper keeps running after Drop: a new 1s ticket is NOT reaped in background.
+    let ticket2 = module.create_ticket(None, Some(1)).expect("ticket2");
+    let _redeemed2 = module
+        .redeem_ticket(&ticket2.nine_digit_code, &ticket2.temp_code, CTRL_SPKI_B)
+        .expect("redeem2");
+    tokio::time::sleep(StdDuration::from_millis(1200)).await;
+    assert_eq!(
+        media_calls.lock().unwrap().len(),
+        1,
+        "dropped reaper must not continue reaping in the background"
+    );
 }
 
 #[test]

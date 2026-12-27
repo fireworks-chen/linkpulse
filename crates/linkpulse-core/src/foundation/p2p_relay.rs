@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -5,10 +6,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use linkpulse_proto::{
     CandidateType, ConnectionCandidate, MediaRouteUnreachableReason, QualityPreset, RelayTicket,
+    RelayTicketRequest, SessionGrant,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -16,11 +18,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderValue};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
-use crate::foundation::tls::{normalize_spki_sha256, verify_spki_sha256_constant_time};
+use crate::client::ControlClient;
+use crate::foundation::tls::{
+    constant_time_eq, normalize_spki_sha256, verify_spki_sha256_constant_time,
+};
 use crate::network::{classify_ipv4_addr, is_proxy_tun_ipv4, EndpointKind};
 use crate::transport::{
     build_prepared_route, NoopRouteLease, PreparedRoute, ResolvedRoute, RouteKind, RouteLease,
@@ -29,7 +34,11 @@ use crate::transport::{
 
 const REMOTE_MTU_PACKET_SIZE: u16 = 1024;
 const DEFAULT_RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
-const LPRELAY_PROTOCOL_PREFIX: &str = "LPRELAY/1";
+const DEFAULT_RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Mandatory ticket-binding preamble prefix enforced on every `lprelay://` and WebSocket relay
+/// connection before a single encrypted TLS/bus byte is bridged.
+pub const LP_RELAY_HANDSHAKE_PREFIX: &str = "LP-RELAY-V1";
+const MAX_LPRELAY_HANDSHAKE_BYTES: usize = 1024;
 const MAX_LPRELAY_RESPONSE_BYTES: usize = 256;
 const WS_CHUNK_SIZE: usize = 32 * 1024;
 
@@ -37,6 +46,67 @@ pub const TRANSPORT_NAME_LAN_DIRECT: &str = "lan-direct-v1";
 pub const TRANSPORT_NAME_P2P_VIRTUAL: &str = "p2p-virtual-v1";
 pub const TRANSPORT_NAME_BUSINESS_RELAY: &str = "p4-business-relay-v1";
 pub const LEASE_LABEL_RELAY_BUS_BRIDGE: &str = "p4-relay-bus-bridge";
+
+/// Computes the authoritative hard expiration deadline for an active relay tunnel:
+/// `min(ticket_expires_at, grant_expires_at)` when an associated session grant expiry is known,
+/// or `ticket_expires_at` otherwise.
+pub fn compute_effective_relay_deadline(
+    ticket_expires_at: DateTime<Utc>,
+    grant_expires_at: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    match grant_expires_at {
+        Some(grant_exp) => ticket_expires_at.min(grant_exp),
+        None => ticket_expires_at,
+    }
+}
+
+/// Request payload for `POST /api/v1/relay/ticket/verify` on Control Server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayTicketVerifyRequest {
+    pub ticket: RelayTicket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_controller_spki_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_id: Option<Uuid>,
+}
+
+/// Response payload returned by `POST /api/v1/relay/ticket/verify` on Control Server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayTicketVerifyResponse {
+    pub valid: bool,
+    pub ticket_id: Uuid,
+    pub session_id: Uuid,
+    pub target_device_id: String,
+    pub controller_spki_sha256: String,
+    pub expires_at: DateTime<Utc>,
+    pub supports_business_bus: bool,
+    pub supports_media_direct: bool,
+}
+
+/// Verified relay authorization returned by [`RelayTicketVerifier::verify_handshake`] before any
+/// encrypted TLS/bus byte may be forwarded across a relay hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRelayTicket {
+    pub ticket_id: Uuid,
+    pub session_id: Uuid,
+    pub target_device_id: String,
+    pub controller_spki_sha256: String,
+    /// Hard expiration deadline enforced on the live relay tunnel (`min(ticket.expires_at, grant_expires_at)`).
+    pub effective_expires_at: DateTime<Utc>,
+}
+
+/// Asynchronous verifier validating every incoming `LP-RELAY-V1` ticket handshake against signed
+/// token authenticity, SPKI binding, revocation status, and live grant/ticket expiration BEFORE a
+/// single encrypted business-bus byte is bridged.
+#[async_trait]
+pub trait RelayTicketVerifier: Send + Sync + fmt::Debug {
+    async fn verify_handshake(
+        &self,
+        handshake: &ParsedLpRelayHandshake,
+    ) -> Result<VerifiedRelayTicket, TransportError>;
+}
 
 /// Asynchronous provider supplying SPKI-bound [`RelayTicket`]s when neither physical LAN nor
 /// existing virtual-mesh direct candidates are reachable.
@@ -56,29 +126,50 @@ pub trait RelayTicketProvider: Send + Sync + fmt::Debug {
     fn peek_relay_candidate(&self) -> Option<ConnectionCandidate> {
         None
     }
+
+    /// Optional expiration deadline of the associated session grant so [`RelayBusBridge`]
+    /// enforces `min(ticket.expires_at, grant_expires_at)` as a live hard deadline.
+    fn grant_expires_at(&self, _req: &RouteRequest) -> Option<DateTime<Utc>> {
+        None
+    }
 }
 
 /// In-memory [`RelayTicketProvider`] backed by a rotatable [`RelayTicket`] slot.
 #[derive(Debug, Default)]
 pub struct StaticRelayTicketProvider {
     ticket: RwLock<Option<RelayTicket>>,
+    grant_expires_at: RwLock<Option<DateTime<Utc>>>,
 }
 
 impl StaticRelayTicketProvider {
     pub fn new(ticket: RelayTicket) -> Self {
         Self {
             ticket: RwLock::new(Some(ticket)),
+            grant_expires_at: RwLock::new(None),
         }
     }
 
     pub fn empty() -> Self {
         Self {
             ticket: RwLock::new(None),
+            grant_expires_at: RwLock::new(None),
         }
+    }
+
+    pub fn with_grant_expires_at(self, expires_at: DateTime<Utc>) -> Self {
+        self.set_grant_expires_at(Some(expires_at));
+        self
     }
 
     pub fn set_ticket(&self, ticket: Option<RelayTicket>) {
         *self.ticket.write().unwrap_or_else(|e| e.into_inner()) = ticket;
+    }
+
+    pub fn set_grant_expires_at(&self, expires_at: Option<DateTime<Utc>>) {
+        *self
+            .grant_expires_at
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = expires_at;
     }
 
     pub fn current_ticket(&self) -> Option<RelayTicket> {
@@ -108,13 +199,644 @@ impl RelayTicketProvider for StaticRelayTicketProvider {
 
     fn peek_relay_candidate(&self) -> Option<ConnectionCandidate> {
         let ticket = self.current_ticket()?;
-        if !ticket.supports_business_bus || ticket.expires_at <= Utc::now() {
+        let grant_exp = *self
+            .grant_expires_at
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = compute_effective_relay_deadline(ticket.expires_at, grant_exp);
+        if !ticket.supports_business_bus || deadline <= Utc::now() {
             return None;
         }
         Some(ConnectionCandidate {
             candidate_type: CandidateType::Relay,
             addr: ticket.relay_url,
             priority: 10,
+        })
+    }
+
+    fn grant_expires_at(&self, _req: &RouteRequest) -> Option<DateTime<Utc>> {
+        *self
+            .grant_expires_at
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Production [`RelayTicketProvider`] backed by [`ControlClient`] and the authenticated
+/// Control Server relay ticket API (`POST /api/v1/relay/ticket` + `POST /api/v1/relay/ticket/verify`).
+pub struct ControlClientRelayTicketProvider {
+    control_client: ControlClient,
+    http: reqwest::Client,
+    access_token: RwLock<String>,
+    controller_spki_sha256: String,
+    session_id: RwLock<Option<Uuid>>,
+    grant_expires_at: RwLock<Option<DateTime<Utc>>>,
+    relay_hint_url: RwLock<Option<String>>,
+    verify_after_issue: bool,
+    last_ticket: RwLock<Option<RelayTicket>>,
+}
+
+impl fmt::Debug for ControlClientRelayTicketProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlClientRelayTicketProvider")
+            .field("base_url", &self.control_client.base_url())
+            .field("controller_spki_sha256", &self.controller_spki_sha256)
+            .field(
+                "has_session_id",
+                &self
+                    .session_id
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some(),
+            )
+            .field("verify_after_issue", &self.verify_after_issue)
+            .finish()
+    }
+}
+
+impl ControlClientRelayTicketProvider {
+    /// Creates a production [`ControlClientRelayTicketProvider`] bound to a canonical controller
+    /// SPKI fingerprint and Bearer access token for the given [`ControlClient`].
+    pub fn new(
+        control_client: ControlClient,
+        access_token: impl Into<String>,
+        controller_spki_sha256: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let token = access_token.into().trim().to_string();
+        if token.is_empty() {
+            return Err(TransportError::DialFailed(
+                "缺少控制服务器访问令牌，无法初始化业务中转票据提供者".to_string(),
+            ));
+        }
+        let canonical_spki = normalize_spki_sha256(&controller_spki_sha256.into()).map_err(|err| {
+            TransportError::DialFailed(format!("业务中转控制器 SPKI 指纹无效: {err}"))
+        })?;
+        let http = build_control_http_client(control_client.base_url());
+        Ok(Self {
+            control_client,
+            http,
+            access_token: RwLock::new(token),
+            controller_spki_sha256: canonical_spki,
+            session_id: RwLock::new(None),
+            grant_expires_at: RwLock::new(None),
+            relay_hint_url: RwLock::new(None),
+            verify_after_issue: true,
+            last_ticket: RwLock::new(None),
+        })
+    }
+
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    pub fn with_session_id(self, session_id: Uuid) -> Self {
+        self.set_session_id(Some(session_id));
+        self
+    }
+
+    pub fn set_session_id(&self, session_id: Option<Uuid>) {
+        *self.session_id.write().unwrap_or_else(|e| e.into_inner()) = session_id;
+    }
+
+    pub fn with_grant_expires_at(self, grant_expires_at: DateTime<Utc>) -> Self {
+        self.set_grant_expires_at(Some(grant_expires_at));
+        self
+    }
+
+    pub fn set_grant_expires_at(&self, grant_expires_at: Option<DateTime<Utc>>) {
+        *self
+            .grant_expires_at
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = grant_expires_at;
+    }
+
+    /// Binds both `session_id` and `grant_expires_at` directly from an authoritative [`SessionGrant`].
+    pub fn with_session_grant(self, grant: &SessionGrant) -> Self {
+        self.set_session_grant(Some(grant));
+        self
+    }
+
+    /// Updates or clears the bound [`SessionGrant`] metadata (`session_id` + `grant_expires_at`).
+    pub fn set_session_grant(&self, grant: Option<&SessionGrant>) {
+        match grant {
+            Some(g) => {
+                self.set_session_id(Some(g.session_id));
+                self.set_grant_expires_at(Some(g.expires_at));
+            }
+            None => {
+                self.set_session_id(None);
+                self.set_grant_expires_at(None);
+            }
+        }
+    }
+
+    pub fn set_access_token(&self, access_token: impl Into<String>) {
+        *self.access_token.write().unwrap_or_else(|e| e.into_inner()) =
+            access_token.into().trim().to_string();
+    }
+
+    pub fn with_relay_hint_url(self, relay_url: impl Into<String>) -> Self {
+        *self
+            .relay_hint_url
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(relay_url.into().trim().to_string());
+        self
+    }
+
+    pub fn with_verify_after_issue(mut self, verify: bool) -> Self {
+        self.verify_after_issue = verify;
+        self
+    }
+
+    pub fn control_client(&self) -> &ControlClient {
+        &self.control_client
+    }
+
+    pub fn controller_spki_sha256(&self) -> &str {
+        &self.controller_spki_sha256
+    }
+
+    pub fn last_ticket(&self) -> Option<RelayTicket> {
+        self.last_ticket
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Requests a fresh SPKI-bound [`RelayTicket`] from `POST /api/v1/relay/ticket`, enforcing
+    /// honest business-only bounds and optional immediate server-side verification.
+    pub async fn request_ticket(
+        &self,
+        target_device_id: &str,
+        session_id: Uuid,
+    ) -> Result<RelayTicket, TransportError> {
+        let target = target_device_id.trim();
+        if target.is_empty() {
+            return Err(TransportError::DialFailed(
+                "目标设备 ID 不能为空，拒绝申请业务中转票据".to_string(),
+            ));
+        }
+        if session_id.is_nil() {
+            return Err(TransportError::DialFailed(
+                "session_id 不能为全零 UUID，拒绝申请业务中转票据".to_string(),
+            ));
+        }
+        let token = self
+            .access_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if token.is_empty() {
+            return Err(TransportError::DialFailed(
+                "控制服务器访问令牌为空，无法申请业务中转票据".to_string(),
+            ));
+        }
+        if let Some(grant_exp) = *self
+            .grant_expires_at
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            if grant_exp <= Utc::now() {
+                return Err(TransportError::DialFailed(
+                    "关联会话授权已过期，拒绝申请业务中转票据".to_string(),
+                ));
+            }
+        }
+
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/relay/ticket", self.control_client.base_url()))
+            .bearer_auth(&token)
+            .json(&RelayTicketRequest {
+                target_device_id: target.to_string(),
+                controller_spki_sha256: self.controller_spki_sha256.clone(),
+                session_id,
+            })
+            .send()
+            .await
+            .map_err(|err| {
+                TransportError::DialFailed(format!("请求控制服务器签发中转票据失败: {err}"))
+            })?;
+
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(TransportError::DialFailed(format!(
+                "控制服务器拒绝签发中转票据 (HTTP {status}): {}",
+                detail.trim()
+            )));
+        }
+
+        let ticket: RelayTicket = resp.json().await.map_err(|err| {
+            TransportError::DialFailed(format!("解析控制服务器中转票据失败: {err}"))
+        })?;
+
+        // Fail-closed local structural, SPKI, and honest business-only checks.
+        if ticket.ticket_id.is_nil()
+            || ticket.session_id != session_id
+            || ticket.target_device_id != target
+            || ticket.token.trim().is_empty()
+            || !verify_spki_sha256_constant_time(
+                &ticket.controller_spki_sha256,
+                &self.controller_spki_sha256,
+            )
+        {
+            return Err(TransportError::DialFailed(
+                "控制服务器返回的中转票据绑定字段与请求不一致".to_string(),
+            ));
+        }
+        if !ticket.supports_business_bus || ticket.supports_media_direct {
+            return Err(TransportError::DialFailed(
+                "控制服务器返回的中转票据违反业务专用边界 (supports_business_bus=true, supports_media_direct=false)"
+                    .to_string(),
+            ));
+        }
+        if ticket.expires_at <= Utc::now() {
+            return Err(TransportError::DialFailed(
+                "控制服务器返回的中转票据已过期".to_string(),
+            ));
+        }
+
+        if self.verify_after_issue {
+            self.verify_ticket(&ticket, Some(target), Some(session_id))
+                .await?;
+        }
+
+        *self.last_ticket.write().unwrap_or_else(|e| e.into_inner()) = Some(ticket.clone());
+        Ok(ticket)
+    }
+
+    /// Verifies a [`RelayTicket`] against `POST /api/v1/relay/ticket/verify` on Control Server.
+    pub async fn verify_ticket(
+        &self,
+        ticket: &RelayTicket,
+        expected_target_device_id: Option<&str>,
+        expected_session_id: Option<Uuid>,
+    ) -> Result<RelayTicketVerifyResponse, TransportError> {
+        let token = self
+            .access_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if token.is_empty() {
+            return Err(TransportError::DialFailed(
+                "控制服务器访问令牌为空，无法验签中转票据".to_string(),
+            ));
+        }
+        verify_relay_ticket_via_http(
+            &self.http,
+            self.control_client.base_url(),
+            &token,
+            ticket,
+            Some(self.controller_spki_sha256.as_str()),
+            expected_target_device_id,
+            expected_session_id,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl RelayTicketProvider for ControlClientRelayTicketProvider {
+    async fn acquire_ticket(
+        &self,
+        req: &RouteRequest,
+    ) -> Result<Option<RelayTicket>, TransportError> {
+        let session_id = self
+            .session_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| {
+                TransportError::DialFailed(
+                    "缺少关联会话 ID（请先绑定 SessionGrant），拒绝申请业务中转票据".to_string(),
+                )
+            })?;
+        let ticket = self
+            .request_ticket(&req.target_device_id, session_id)
+            .await?;
+        Ok(Some(ticket))
+    }
+
+    fn peek_relay_candidate(&self) -> Option<ConnectionCandidate> {
+        let grant_exp = *self
+            .grant_expires_at
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ticket) = self.last_ticket() {
+            let deadline = compute_effective_relay_deadline(ticket.expires_at, grant_exp);
+            if ticket.supports_business_bus && !ticket.supports_media_direct && deadline > Utc::now() {
+                return Some(ConnectionCandidate {
+                    candidate_type: CandidateType::Relay,
+                    addr: ticket.relay_url,
+                    priority: 10,
+                });
+            }
+        }
+        if let Some(hint) = self
+            .relay_hint_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ConnectionCandidate {
+                candidate_type: CandidateType::Relay,
+                addr: hint,
+                priority: 10,
+            });
+        }
+        None
+    }
+
+    fn grant_expires_at(&self, _req: &RouteRequest) -> Option<DateTime<Utc>> {
+        *self
+            .grant_expires_at
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StaticTicketEntry {
+    ticket: RelayTicket,
+    grant_expires_at: Option<DateTime<Utc>>,
+    revoked: bool,
+}
+
+/// In-memory [`RelayTicketVerifier`] enforcing signed token match, SPKI binding, revocation, and
+/// `min(ticket.expires_at, grant_expires_at)` before bridging any bytes.
+#[derive(Debug, Default)]
+pub struct StaticRelayTicketVerifier {
+    entries: RwLock<HashMap<Uuid, StaticTicketEntry>>,
+    revoked_sessions: RwLock<HashMap<Uuid, bool>>,
+}
+
+impl StaticRelayTicketVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_ticket(
+        ticket: RelayTicket,
+        grant_expires_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        let verifier = Self::new();
+        verifier.register_ticket(ticket, grant_expires_at);
+        verifier
+    }
+
+    pub fn register_ticket(
+        &self,
+        ticket: RelayTicket,
+        grant_expires_at: Option<DateTime<Utc>>,
+    ) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                ticket.ticket_id,
+                StaticTicketEntry {
+                    ticket,
+                    grant_expires_at,
+                    revoked: false,
+                },
+            );
+    }
+
+    pub fn revoke_ticket(&self, ticket_id: Uuid) {
+        if let Some(entry) = self
+            .entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&ticket_id)
+        {
+            entry.revoked = true;
+        }
+    }
+
+    pub fn revoke_session(&self, session_id: Uuid) {
+        self.revoked_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id, true);
+    }
+}
+
+#[async_trait]
+impl RelayTicketVerifier for StaticRelayTicketVerifier {
+    async fn verify_handshake(
+        &self,
+        handshake: &ParsedLpRelayHandshake,
+    ) -> Result<VerifiedRelayTicket, TransportError> {
+        if self
+            .revoked_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handshake.session_id)
+            .copied()
+            .unwrap_or(false)
+        {
+            return Err(TransportError::DialFailed(
+                "关联会话授权已被撤销，拒绝中继握手".to_string(),
+            ));
+        }
+
+        let entry = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handshake.ticket_id)
+            .cloned()
+            .ok_or_else(|| {
+                TransportError::DialFailed("未知的业务中转票据 ID，拒绝中继握手".to_string())
+            })?;
+
+        if entry.revoked {
+            return Err(TransportError::DialFailed(
+                "业务中转票据已被撤销，拒绝中继握手".to_string(),
+            ));
+        }
+        if !entry.ticket.supports_business_bus || entry.ticket.supports_media_direct {
+            return Err(TransportError::DialFailed(
+                "业务中转票据能力标志非法，拒绝中继握手".to_string(),
+            ));
+        }
+        if entry.ticket.session_id != handshake.session_id
+            || entry.ticket.target_device_id != handshake.target_device_id
+            || !constant_time_eq(entry.ticket.token.as_bytes(), handshake.token.as_bytes())
+            || !verify_spki_sha256_constant_time(
+                &entry.ticket.controller_spki_sha256,
+                &handshake.controller_spki_sha256,
+            )
+        {
+            return Err(TransportError::DialFailed(
+                "中转票据凭据、会话或 SPKI 指纹校验失败，拒绝中继握手".to_string(),
+            ));
+        }
+
+        let effective_expires_at =
+            compute_effective_relay_deadline(entry.ticket.expires_at, entry.grant_expires_at);
+        if effective_expires_at <= Utc::now() {
+            return Err(TransportError::DialFailed(
+                "中转票据或关联会话授权已过期，拒绝中继握手".to_string(),
+            ));
+        }
+
+        Ok(VerifiedRelayTicket {
+            ticket_id: entry.ticket.ticket_id,
+            session_id: entry.ticket.session_id,
+            target_device_id: entry.ticket.target_device_id,
+            controller_spki_sha256: normalize_spki_sha256(&entry.ticket.controller_spki_sha256)
+                .map_err(|err| TransportError::DialFailed(err.to_string()))?,
+            effective_expires_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredServerTicketMeta {
+    relay_url: String,
+    ticket_expires_at: DateTime<Utc>,
+    grant_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Production [`RelayTicketVerifier`] delegating every incoming `LP-RELAY-V1` handshake to the
+/// Control Server `POST /api/v1/relay/ticket/verify` endpoint and enforcing
+/// `min(ticket.expires_at, grant_expires_at)` before bridging any bytes.
+pub struct ControlClientRelayTicketVerifier {
+    control_client: ControlClient,
+    http: reqwest::Client,
+    access_token: RwLock<String>,
+    default_relay_url: RwLock<String>,
+    known_tickets: RwLock<HashMap<Uuid, RegisteredServerTicketMeta>>,
+}
+
+impl fmt::Debug for ControlClientRelayTicketVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlClientRelayTicketVerifier")
+            .field("base_url", &self.control_client.base_url())
+            .finish()
+    }
+}
+
+impl ControlClientRelayTicketVerifier {
+    pub fn new(
+        control_client: ControlClient,
+        access_token: impl Into<String>,
+        relay_url: impl Into<String>,
+    ) -> Result<Self, TransportError> {
+        let token = access_token.into().trim().to_string();
+        if token.is_empty() {
+            return Err(TransportError::DialFailed(
+                "缺少控制服务器验签访问令牌".to_string(),
+            ));
+        }
+        let http = build_control_http_client(control_client.base_url());
+        Ok(Self {
+            control_client,
+            http,
+            access_token: RwLock::new(token),
+            default_relay_url: RwLock::new(relay_url.into().trim().to_string()),
+            known_tickets: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn set_relay_url(&self, relay_url: impl Into<String>) {
+        *self
+            .default_relay_url
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = relay_url.into().trim().to_string();
+    }
+
+    /// Registers authoritative ticket expiration metadata (and optional `grant_expires_at`) for
+    /// reconstructing the canonical `RelayTicket` verified against Control Server.
+    pub fn register_ticket_metadata(
+        &self,
+        ticket: &RelayTicket,
+        grant_expires_at: Option<DateTime<Utc>>,
+    ) {
+        self.known_tickets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                ticket.ticket_id,
+                RegisteredServerTicketMeta {
+                    relay_url: ticket.relay_url.clone(),
+                    ticket_expires_at: ticket.expires_at,
+                    grant_expires_at,
+                },
+            );
+    }
+}
+
+#[async_trait]
+impl RelayTicketVerifier for ControlClientRelayTicketVerifier {
+    async fn verify_handshake(
+        &self,
+        handshake: &ParsedLpRelayHandshake,
+    ) -> Result<VerifiedRelayTicket, TransportError> {
+        let meta = self
+            .known_tickets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handshake.ticket_id)
+            .cloned()
+            .ok_or_else(|| {
+                TransportError::DialFailed("未知的中转票据 ID，拒绝向控制服务器放行".to_string())
+            })?;
+
+        let relay_url = if meta.relay_url.trim().is_empty() {
+            self.default_relay_url
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            meta.relay_url
+        };
+
+        let candidate = RelayTicket {
+            ticket_id: handshake.ticket_id,
+            relay_url,
+            session_id: handshake.session_id,
+            target_device_id: handshake.target_device_id.clone(),
+            controller_spki_sha256: handshake.controller_spki_sha256.clone(),
+            token: handshake.token.clone(),
+            expires_at: meta.ticket_expires_at,
+            supports_business_bus: true,
+            supports_media_direct: false,
+        };
+
+        let token = self
+            .access_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let verified = verify_relay_ticket_via_http(
+            &self.http,
+            self.control_client.base_url(),
+            &token,
+            &candidate,
+            Some(&handshake.controller_spki_sha256),
+            Some(&handshake.target_device_id),
+            Some(handshake.session_id),
+        )
+        .await?;
+
+        let effective_expires_at =
+            compute_effective_relay_deadline(verified.expires_at, meta.grant_expires_at);
+        if effective_expires_at <= Utc::now() {
+            return Err(TransportError::DialFailed(
+                "中转票据或关联会话授权已过期，拒绝放行".to_string(),
+            ));
+        }
+
+        Ok(VerifiedRelayTicket {
+            ticket_id: verified.ticket_id,
+            session_id: verified.session_id,
+            target_device_id: verified.target_device_id,
+            controller_spki_sha256: verified.controller_spki_sha256,
+            effective_expires_at,
         })
     }
 }
@@ -124,6 +846,12 @@ impl RelayTicketProvider for StaticRelayTicketProvider {
 pub struct P2pRelayConfig {
     /// Optional provider supplying SPKI-bound business-bus [`RelayTicket`]s.
     pub ticket_provider: Option<Arc<dyn RelayTicketProvider>>,
+    /// Optional local/server [`RelayTicketVerifier`] invoked BEFORE bridging any bytes to reject
+    /// tampered, revoked, expired, or SPKI-mismatched relay tickets fail-closed.
+    pub ticket_verifier: Option<Arc<dyn RelayTicketVerifier>>,
+    /// Optional expiration deadline of the associated session grant; enforced as
+    /// `min(ticket.expires_at, grant_expires_at)` on the live [`RelayBusBridge`].
+    pub grant_expires_at: Option<DateTime<Utc>>,
     /// Additional allowed virtual-mesh candidates (Tailscale / WireGuard / ZeroTier / EasyTier)
     /// merged into candidate ranking. Proxy fake-IP TUN addresses (`198.18.0.0/15`) are always
     /// rejected even if passed here.
@@ -146,6 +874,8 @@ impl Default for P2pRelayConfig {
     fn default() -> Self {
         Self {
             ticket_provider: None,
+            ticket_verifier: None,
+            grant_expires_at: None,
             allowed_virtual_candidates: Vec::new(),
             virtual_mesh_allowlist: None,
             expected_server_spki: None,
@@ -159,6 +889,8 @@ impl fmt::Debug for P2pRelayConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("P2pRelayConfig")
             .field("has_ticket_provider", &self.ticket_provider.is_some())
+            .field("has_ticket_verifier", &self.ticket_verifier.is_some())
+            .field("grant_expires_at", &self.grant_expires_at)
             .field(
                 "allowed_virtual_candidates",
                 &self.allowed_virtual_candidates,
@@ -212,6 +944,19 @@ impl P2pRelayTransport {
     /// Injects a [`RelayTicketProvider`] for Tier-3 driverless business-bus relay fallback.
     pub fn with_ticket_provider(mut self, provider: Arc<dyn RelayTicketProvider>) -> Self {
         self.config.ticket_provider = Some(provider);
+        self
+    }
+
+    /// Injects a [`RelayTicketVerifier`] invoked fail-closed before bridging any bytes.
+    pub fn with_ticket_verifier(mut self, verifier: Arc<dyn RelayTicketVerifier>) -> Self {
+        self.config.ticket_verifier = Some(verifier);
+        self
+    }
+
+    /// Sets the associated session grant expiration deadline enforced as
+    /// `min(ticket.expires_at, grant_expires_at)` on active [`RelayBusBridge`] tasks.
+    pub fn with_grant_expires_at(mut self, grant_expires_at: DateTime<Utc>) -> Self {
+        self.config.grant_expires_at = Some(grant_expires_at);
         self
     }
 
@@ -432,10 +1177,21 @@ impl TransportLayer for P2pRelayTransport {
             )
         })?;
 
+        let effective_grant_expires_at = match (
+            self.config.grant_expires_at,
+            provider.grant_expires_at(req),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
         validate_relay_ticket(
             &ticket,
             req,
             self.config.controller_spki_sha256.as_deref(),
+            effective_grant_expires_at,
         )?;
 
         if ticket.supports_media_direct {
@@ -447,10 +1203,12 @@ impl TransportLayer for P2pRelayTransport {
         }
 
         let endpoint = RelayEndpoint::parse(&ticket.relay_url)?;
-        let bridge = RelayBusBridge::start(
+        let bridge = RelayBusBridge::start_with_options(
             endpoint,
             ticket.clone(),
             Some(pinned_server_spki),
+            effective_grant_expires_at,
+            self.config.ticket_verifier.clone(),
             self.config.relay_dial_timeout,
         )
         .await?;
@@ -532,23 +1290,27 @@ pub fn check_media_reachability_for_candidates(
     }
 }
 
-/// Parsed upstream relay endpoint carried in [`RelayTicket::relay_url`].
+/// Parsed authenticated upstream relay endpoint carried in [`RelayTicket::relay_url`].
+///
+/// Unauthenticated raw TCP bridging (`tcp://` or bare `host:port`) is strictly forbidden; every
+/// relay connection MUST present a signed, SPKI-bound `LP-RELAY-V1` ticket handshake or
+/// equivalent WebSocket authorization headers before any encrypted business-bus byte is bridged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayEndpoint {
-    /// Transparent raw TCP relay hop (`tcp://host:port` or `host:port`).
-    RawTcp { host: String, port: u16 },
     /// Ticket-authenticated LinkPulse TCP relay (`lprelay://host:port`).
-    /// Sends one `LPRELAY/1 ...` ticket authorization line and awaits `OK\n`, then splices raw
-    /// bytes end-to-end without terminating the inner TLS 1.3 + SPKI mTLS stream.
+    /// Sends one `LP-RELAY-V1 ...` ticket authorization preamble and awaits `OK\n`, then splices
+    /// raw bytes end-to-end without terminating the inner TLS 1.3 + SPKI mTLS stream.
     TicketTcp { host: String, port: u16 },
-    /// Binary WebSocket relay (`ws://...` or `wss://...`) carrying opaque TLS 1.3 + SPKI mTLS
-    /// bytes inside WebSocket `Binary` frames.
+    /// Binary WebSocket relay (`ws://...` or `wss://...`) carrying mandatory `LP-RELAY-V1` ticket
+    /// authentication headers and opaque TLS 1.3 + SPKI mTLS bytes inside WebSocket `Binary`
+    /// frames.
     WebSocket { url: String },
 }
 
 impl RelayEndpoint {
-    /// Parses and validates a [`RelayTicket::relay_url`], rejecting malformed endpoints and Clash
-    /// proxy fake-IP TUN addresses (`198.18.0.0/15`).
+    /// Parses and validates a [`RelayTicket::relay_url`], rejecting unauthenticated raw TCP
+    /// endpoints (`tcp://` or bare `host:port`), malformed endpoints, and Clash proxy fake-IP TUN
+    /// addresses (`198.18.0.0/15`).
     pub fn parse(raw_url: &str) -> Result<Self, TransportError> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
@@ -563,10 +1325,11 @@ impl RelayEndpoint {
             return Ok(Self::TicketTcp { host, port });
         }
 
-        if let Some(rest) = trimmed.strip_prefix("tcp://") {
-            let (host, port) = parse_host_port_authority(rest)?;
-            reject_blocked_relay_host(&host)?;
-            return Ok(Self::RawTcp { host, port });
+        if trimmed.starts_with("tcp://") {
+            return Err(TransportError::DialFailed(
+                "禁止无鉴权裸 TCP 中继转发 (tcp://)；请使用带 LP-RELAY-V1 票据握手的 lprelay:// 或 ws:// / wss:// 中继端点"
+                    .to_string(),
+            ));
         }
 
         if let Some(rest) = trimmed
@@ -587,18 +1350,26 @@ impl RelayEndpoint {
             )));
         }
 
-        let (host, port) = parse_host_port_authority(trimmed)?;
-        reject_blocked_relay_host(&host)?;
-        Ok(Self::RawTcp { host, port })
+        Err(TransportError::DialFailed(format!(
+            "禁止无协议方案的裸 TCP 中继地址 ({trimmed})；请使用 lprelay:// 或 ws:// / wss:// 鉴权中继端点"
+        )))
     }
 }
 
-/// Formats the single-line `lprelay://` ticket authentication preamble sent before switching to
-/// transparent end-to-end TLS 1.3 + SPKI mTLS byte passthrough.
+/// Formats the mandatory single-line `LP-RELAY-V1` ticket authentication preamble sent before
+/// switching to transparent end-to-end TLS 1.3 + SPKI mTLS byte passthrough.
 pub fn format_lprelay_handshake(ticket: &RelayTicket) -> Result<String, TransportError> {
+    if ticket.ticket_id.is_nil() || ticket.session_id.is_nil() {
+        return Err(TransportError::DialFailed(
+            "RelayTicket 缺少有效的 ticket_id 或 session_id".to_string(),
+        ));
+    }
+    let canonical_spki = normalize_spki_sha256(&ticket.controller_spki_sha256).map_err(|err| {
+        TransportError::DialFailed(format!("RelayTicket 控制器 SPKI 指纹无效: {err}"))
+    })?;
     let fields = [
         ticket.target_device_id.as_str(),
-        ticket.controller_spki_sha256.as_str(),
+        canonical_spki.as_str(),
         ticket.token.as_str(),
     ];
     for field in fields {
@@ -612,17 +1383,20 @@ pub fn format_lprelay_handshake(ticket: &RelayTicket) -> Result<String, Transpor
             ));
         }
     }
-    Ok(format!(
-        "{LPRELAY_PROTOCOL_PREFIX} {} {} {} {} {}\n",
-        ticket.ticket_id,
-        ticket.session_id,
-        ticket.target_device_id,
-        ticket.controller_spki_sha256,
-        ticket.token
-    ))
+    let line = format!(
+        "{LP_RELAY_HANDSHAKE_PREFIX} {} {} {} {} {}\n",
+        ticket.ticket_id, ticket.session_id, ticket.target_device_id, canonical_spki, ticket.token
+    );
+    if line.len() > MAX_LPRELAY_HANDSHAKE_BYTES {
+        return Err(TransportError::DialFailed(
+            "LP-RELAY-V1 握手头超过长度上限".to_string(),
+        ));
+    }
+    Ok(line)
 }
 
-/// Parsed fields of an incoming `LPRELAY/1` ticket authentication preamble.
+/// Parsed fields of an incoming `LP-RELAY-V1` ticket authentication preamble or WebSocket upgrade
+/// header set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLpRelayHandshake {
     pub ticket_id: Uuid,
@@ -632,28 +1406,394 @@ pub struct ParsedLpRelayHandshake {
     pub token: String,
 }
 
-/// Parses a single-line `LPRELAY/1` ticket authentication preamble received by a relay server.
+/// Parses a mandatory single-line `LP-RELAY-V1` ticket authentication preamble received by a relay
+/// server before any TLS/bus byte is bridged.
 pub fn parse_lprelay_handshake(line: &str) -> Result<ParsedLpRelayHandshake, TransportError> {
+    if line.len() > MAX_LPRELAY_HANDSHAKE_BYTES {
+        return Err(TransportError::DialFailed(
+            "LP-RELAY-V1 票据握手头超过最大长度限制".to_string(),
+        ));
+    }
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let parts: Vec<&str> = trimmed.split(' ').collect();
-    if parts.len() != 6 || parts[0] != LPRELAY_PROTOCOL_PREFIX {
+    if parts.len() != 6 || parts[0] != LP_RELAY_HANDSHAKE_PREFIX {
         return Err(TransportError::DialFailed(
-            "无效的 LPRELAY/1 票据握手头".to_string(),
+            "无效的 LP-RELAY-V1 票据握手头".to_string(),
         ));
     }
     let ticket_id = Uuid::parse_str(parts[1])
         .map_err(|err| TransportError::DialFailed(format!("无效的 ticket_id: {err}")))?;
     let session_id = Uuid::parse_str(parts[2])
         .map_err(|err| TransportError::DialFailed(format!("无效的 session_id: {err}")))?;
+    if ticket_id.is_nil() || session_id.is_nil() {
+        return Err(TransportError::DialFailed(
+            "ticket_id 和 session_id 不能为全零 UUID".to_string(),
+        ));
+    }
+    let target_device_id = parts[3];
+    let token = parts[5];
+    if target_device_id.is_empty()
+        || token.is_empty()
+        || target_device_id
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+        || token
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
+        return Err(TransportError::DialFailed(
+            "LP-RELAY-V1 目标设备或票据令牌字段无效".to_string(),
+        ));
+    }
     let controller_spki_sha256 = normalize_spki_sha256(parts[4])
         .map_err(|err| TransportError::DialFailed(format!("无效的控制器 SPKI: {err}")))?;
     Ok(ParsedLpRelayHandshake {
         ticket_id,
         session_id,
-        target_device_id: parts[3].to_string(),
+        target_device_id: target_device_id.to_string(),
         controller_spki_sha256,
-        token: parts[5].to_string(),
+        token: token.to_string(),
     })
+}
+
+/// Parses mandatory `LP-RELAY-V1` authentication headers from an incoming WebSocket relay upgrade
+/// request so WebSocket relay servers validate the exact same ticket/SPKI bindings as `lprelay://`.
+pub fn parse_ws_relay_headers(headers: &HeaderMap) -> Result<ParsedLpRelayHandshake, TransportError> {
+    let get_hdr = |name: &str| -> Result<&str, TransportError> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TransportError::DialFailed(format!("缺少必需的 WebSocket 中继鉴权头: {name}"))
+            })
+    };
+
+    let proto = get_hdr("x-linkpulse-protocol")?;
+    if proto != LP_RELAY_HANDSHAKE_PREFIX {
+        return Err(TransportError::DialFailed(format!(
+            "不支持的 WebSocket 中继握手协议: {proto}"
+        )));
+    }
+    let auth = get_hdr("authorization")?;
+    let token = auth
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TransportError::DialFailed("WebSocket 中继缺少 Bearer 票据令牌".to_string())
+        })?;
+    let ticket_id = Uuid::parse_str(get_hdr("x-linkpulse-ticket-id")?)
+        .map_err(|err| TransportError::DialFailed(format!("无效的 ticket_id 头: {err}")))?;
+    let session_id = Uuid::parse_str(get_hdr("x-linkpulse-session-id")?)
+        .map_err(|err| TransportError::DialFailed(format!("无效的 session_id 头: {err}")))?;
+    if ticket_id.is_nil() || session_id.is_nil() {
+        return Err(TransportError::DialFailed(
+            "WebSocket 中继头中的 ticket_id / session_id 不能为全零 UUID".to_string(),
+        ));
+    }
+    let target_device_id = get_hdr("x-linkpulse-target-device-id")?.to_string();
+    let controller_spki_sha256 = normalize_spki_sha256(get_hdr("x-linkpulse-controller-spki")?)
+        .map_err(|err| TransportError::DialFailed(format!("无效的控制器 SPKI 头: {err}")))?;
+
+    Ok(ParsedLpRelayHandshake {
+        ticket_id,
+        session_id,
+        target_device_id,
+        controller_spki_sha256,
+        token: token.to_string(),
+    })
+}
+
+/// Authenticated server-side `lprelay://` TCP relay endpoint enforcing mandatory `LP-RELAY-V1`
+/// ticket handshake verification via [`RelayTicketVerifier`] BEFORE connecting to the upstream
+/// host `:48191` bus or forwarding a single byte, and enforcing `min(ticket.expires_at, grant_expires_at)`
+/// as a live hard deadline on every active bridged connection.
+pub struct AuthenticatedRelayEndpoint {
+    addr: SocketAddr,
+    verified_handshakes: Arc<AtomicUsize>,
+    rejected_handshakes: Arc<AtomicUsize>,
+    bridged_bytes: Arc<AtomicU64>,
+    active_connections: Arc<AtomicUsize>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for AuthenticatedRelayEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticatedRelayEndpoint")
+            .field("addr", &self.addr)
+            .field("verified_handshakes", &self.verified_handshakes())
+            .field("rejected_handshakes", &self.rejected_handshakes())
+            .field("bridged_bytes", &self.bridged_bytes())
+            .field("active_connections", &self.active_connections())
+            .finish()
+    }
+}
+
+impl AuthenticatedRelayEndpoint {
+    /// Starts an authenticated `lprelay://` TCP endpoint bound to `bind_addr` forwarding verified
+    /// opaque TLS 1.3 + HTTP/2 mTLS business-bus streams to `target_bus_addr`.
+    pub async fn start(
+        bind_addr: SocketAddr,
+        target_bus_addr: SocketAddr,
+        verifier: Arc<dyn RelayTicketVerifier>,
+    ) -> Result<Self, TransportError> {
+        let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
+            TransportError::DialFailed(format!("绑定鉴权中继端点失败 ({bind_addr}): {err}"))
+        })?;
+        let addr = listener
+            .local_addr()
+            .map_err(|err| TransportError::DialFailed(format!("读取鉴权中继监听地址失败: {err}")))?;
+
+        let verified_handshakes = Arc::new(AtomicUsize::new(0));
+        let rejected_handshakes = Arc::new(AtomicUsize::new(0));
+        let bridged_bytes = Arc::new(AtomicU64::new(0));
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let verified_loop = Arc::clone(&verified_handshakes);
+        let rejected_loop = Arc::clone(&rejected_handshakes);
+        let bridged_loop = Arc::clone(&bridged_bytes);
+        let active_loop = Arc::clone(&active_connections);
+        let shutdown_tx_loop = shutdown_tx.clone();
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut shutdown_rx) => {
+                        drop(listener);
+                        break;
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((downstream, _)) = accepted else {
+                            continue;
+                        };
+                        let _ = downstream.set_nodelay(true);
+                        let verifier_conn = Arc::clone(&verifier);
+                        let verified_conn = Arc::clone(&verified_loop);
+                        let rejected_conn = Arc::clone(&rejected_loop);
+                        let bridged_conn = Arc::clone(&bridged_loop);
+                        let active_conn = Arc::clone(&active_loop);
+                        let conn_shutdown = shutdown_tx_loop.subscribe();
+
+                        tokio::spawn(async move {
+                            handle_authenticated_relay_client(
+                                downstream,
+                                target_bus_addr,
+                                verifier_conn,
+                                verified_conn,
+                                rejected_conn,
+                                bridged_conn,
+                                active_conn,
+                                conn_shutdown,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            verified_handshakes,
+            rejected_handshakes,
+            bridged_bytes,
+            active_connections,
+            shutdown_tx,
+            accept_task: Mutex::new(Some(accept_task)),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn relay_url(&self) -> String {
+        format!("lprelay://{}", self.addr)
+    }
+
+    pub fn verified_handshakes(&self) -> usize {
+        self.verified_handshakes.load(Ordering::Acquire)
+    }
+
+    pub fn rejected_handshakes(&self) -> usize {
+        self.rejected_handshakes.load(Ordering::Acquire)
+    }
+
+    pub fn bridged_bytes(&self) -> u64 {
+        self.bridged_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.active_connections.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.accept_task.lock() {
+            if let Some(task) = guard.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl Drop for AuthenticatedRelayEndpoint {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn handle_authenticated_relay_client(
+    mut downstream: TcpStream,
+    target_bus_addr: SocketAddr,
+    verifier: Arc<dyn RelayTicketVerifier>,
+    verified_handshakes: Arc<AtomicUsize>,
+    rejected_handshakes: Arc<AtomicUsize>,
+    bridged_bytes: Arc<AtomicU64>,
+    active_connections: Arc<AtomicUsize>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    // Read the mandatory `LP-RELAY-V1 ...` preamble line with fail-fast prefix validation so raw
+    // unauthenticated TCP / TLS ClientHello bytes are rejected on the first read without ever
+    // dialing upstream or bridging a single byte.
+    let expected_prefix = format!("{LP_RELAY_HANDSHAKE_PREFIX} ");
+    let prefix_bytes = expected_prefix.as_bytes();
+    let mut raw = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    let preamble_result = tokio::select! {
+        biased;
+        _ = wait_watch_true(&mut shutdown_rx) => return,
+        res = tokio::time::timeout(DEFAULT_RELAY_HANDSHAKE_TIMEOUT, async {
+            loop {
+                let n = downstream.read(&mut chunk).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "empty_handshake",
+                    ));
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                let check_len = raw.len().min(prefix_bytes.len());
+                if raw[..check_len] != prefix_bytes[..check_len] {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unauthenticated_preamble",
+                    ));
+                }
+                if let Some(nl_pos) = raw.iter().position(|&b| b == b'\n') {
+                    let line_bytes = raw[..=nl_pos].to_vec();
+                    let leftover = raw[nl_pos + 1..].to_vec();
+                    return Ok((line_bytes, leftover));
+                }
+                if raw.len() > MAX_LPRELAY_HANDSHAKE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "handshake_too_large",
+                    ));
+                }
+            }
+        }) => res,
+    };
+
+    let (line_bytes, leftover) = match preamble_result {
+        Ok(Ok(pair)) => pair,
+        _ => {
+            rejected_handshakes.fetch_add(1, Ordering::AcqRel);
+            let _ = downstream.write_all(b"ERR unauthenticated_preamble\n").await;
+            let _ = downstream.shutdown().await;
+            return;
+        }
+    };
+
+    let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
+        rejected_handshakes.fetch_add(1, Ordering::AcqRel);
+        let _ = downstream.write_all(b"ERR invalid_utf8_handshake\n").await;
+        let _ = downstream.shutdown().await;
+        return;
+    };
+
+    let Ok(parsed) = parse_lprelay_handshake(line_str) else {
+        rejected_handshakes.fetch_add(1, Ordering::AcqRel);
+        let _ = downstream.write_all(b"ERR invalid_handshake\n").await;
+        let _ = downstream.shutdown().await;
+        return;
+    };
+
+    let verified = match verifier.verify_handshake(&parsed).await {
+        Ok(v) => v,
+        Err(_) => {
+            rejected_handshakes.fetch_add(1, Ordering::AcqRel);
+            let _ = downstream.write_all(b"ERR unauthorized_ticket\n").await;
+            let _ = downstream.shutdown().await;
+            return;
+        }
+    };
+
+    let Ok(remaining) = deadline_remaining(verified.effective_expires_at) else {
+        rejected_handshakes.fetch_add(1, Ordering::AcqRel);
+        let _ = downstream.write_all(b"ERR ticket_or_grant_expired\n").await;
+        let _ = downstream.shutdown().await;
+        return;
+    };
+
+    let mut upstream = match tokio::time::timeout(
+        DEFAULT_RELAY_DIAL_TIMEOUT.min(remaining),
+        TcpStream::connect(target_bus_addr),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            let _ = downstream.write_all(b"ERR upstream_unreachable\n").await;
+            let _ = downstream.shutdown().await;
+            return;
+        }
+    };
+    let _ = upstream.set_nodelay(true);
+
+    if downstream.write_all(b"OK\n").await.is_err() || downstream.flush().await.is_err() {
+        return;
+    }
+
+    verified_handshakes.fetch_add(1, Ordering::AcqRel);
+    active_connections.fetch_add(1, Ordering::AcqRel);
+    struct EndpointActiveGuard(Arc<AtomicUsize>);
+    impl Drop for EndpointActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let _active_guard = EndpointActiveGuard(active_connections);
+
+    if !leftover.is_empty() {
+        if upstream.write_all(&leftover).await.is_err() {
+            return;
+        }
+        bridged_bytes.fetch_add(leftover.len() as u64, Ordering::Relaxed);
+    }
+
+    let Ok(remaining_after_ok) = deadline_remaining(verified.effective_expires_at) else {
+        let _ = downstream.shutdown().await;
+        let _ = upstream.shutdown().await;
+        return;
+    };
+
+    let (down_r, down_w) = downstream.split();
+    let (up_r, up_w) = upstream.split();
+    let c2u = copy_half_with_counter(down_r, up_w, &bridged_bytes);
+    let u2c = copy_half_with_counter(up_r, down_w, &bridged_bytes);
+
+    tokio::select! {
+        biased;
+        _ = wait_watch_true(&mut shutdown_rx) => {}
+        _ = tokio::time::sleep(remaining_after_ok) => {}
+        _ = async { tokio::try_join!(c2u, u2c) } => {}
+    }
 }
 
 /// Snapshot of runtime statistics for a [`RelayBusBridge`].
@@ -661,6 +1801,8 @@ pub fn parse_lprelay_handshake(line: &str) -> Result<ParsedLpRelayHandshake, Tra
 pub struct RelayBridgeStats {
     pub local_addr: SocketAddr,
     pub closed: bool,
+    pub expired: bool,
+    pub effective_expires_at: DateTime<Utc>,
     pub total_connections: u64,
     pub active_connections: usize,
     pub bytes_client_to_upstream: u64,
@@ -672,6 +1814,7 @@ pub struct RelayBridgeStats {
 #[derive(Clone)]
 pub struct RelayBridgeMetrics {
     local_addr: SocketAddr,
+    effective_expires_at: DateTime<Utc>,
     inner: Arc<RelayBridgeInner>,
 }
 
@@ -680,6 +1823,8 @@ impl fmt::Debug for RelayBridgeMetrics {
         f.debug_struct("RelayBridgeMetrics")
             .field("local_addr", &self.local_addr)
             .field("closed", &self.is_closed())
+            .field("expired", &self.is_expired())
+            .field("effective_expires_at", &self.effective_expires_at)
             .field("active_connections", &self.active_connections())
             .field("total_connections", &self.total_connections())
             .field("bytes_client_to_upstream", &self.bytes_client_to_upstream())
@@ -695,6 +1840,14 @@ impl RelayBridgeMetrics {
 
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.inner.expired.load(Ordering::Acquire)
+    }
+
+    pub fn effective_expires_at(&self) -> DateTime<Utc> {
+        self.effective_expires_at
     }
 
     pub fn active_connections(&self) -> usize {
@@ -717,6 +1870,8 @@ impl RelayBridgeMetrics {
         RelayBridgeStats {
             local_addr: self.local_addr,
             closed: self.is_closed(),
+            expired: self.is_expired(),
+            effective_expires_at: self.effective_expires_at,
             total_connections: self.total_connections(),
             active_connections: self.active_connections(),
             bytes_client_to_upstream: self.bytes_client_to_upstream(),
@@ -727,6 +1882,7 @@ impl RelayBridgeMetrics {
 
 struct RelayBridgeInner {
     closed: AtomicBool,
+    expired: AtomicBool,
     total_connections: AtomicU64,
     active_connections: AtomicUsize,
     bytes_client_to_upstream: AtomicU64,
@@ -745,6 +1901,17 @@ impl RelayBridgeInner {
                 task.abort();
             }
         }
+        if let Ok(mut guard) = self.forward_tasks.lock() {
+            for task in guard.drain(..) {
+                task.abort();
+            }
+        }
+    }
+
+    fn mark_expired_and_shutdown(&self) {
+        self.expired.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         if let Ok(mut guard) = self.forward_tasks.lock() {
             for task in guard.drain(..) {
                 task.abort();
@@ -789,6 +1956,7 @@ pub struct RelayRouteLease {
     ticket_id: Uuid,
     target_device_id: String,
     expected_server_spki: Option<String>,
+    effective_expires_at: DateTime<Utc>,
     inner: Arc<RelayBridgeInner>,
 }
 
@@ -809,13 +1977,22 @@ impl RelayRouteLease {
         self.expected_server_spki.as_deref()
     }
 
+    pub fn effective_expires_at(&self) -> DateTime<Utc> {
+        self.effective_expires_at
+    }
+
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.inner.expired.load(Ordering::Acquire)
     }
 
     pub fn metrics(&self) -> RelayBridgeMetrics {
         RelayBridgeMetrics {
             local_addr: self.bridge_addr,
+            effective_expires_at: self.effective_expires_at,
             inner: Arc::clone(&self.inner),
         }
     }
@@ -832,7 +2009,9 @@ impl fmt::Debug for RelayRouteLease {
             .field("ticket_id", &self.ticket_id)
             .field("target_device_id", &self.target_device_id)
             .field("expected_server_spki", &self.expected_server_spki)
+            .field("effective_expires_at", &self.effective_expires_at)
             .field("closed", &self.is_closed())
+            .field("expired", &self.is_expired())
             .finish()
     }
 }
@@ -850,12 +2029,13 @@ impl Drop for RelayRouteLease {
 }
 
 /// Lightweight local driverless bridge carrying the unified `:48191` TLS 1.3 + HTTP/2 business
-/// bus across an authenticated relay tunnel.
+/// bus across an authenticated relay tunnel (`lprelay://` with `LP-RELAY-V1` preamble or
+/// authenticated `ws://` / `wss://`).
 ///
 /// The bridge **never** terminates TLS or strips client/server certificates; it forwards raw
 /// encrypted TLS 1.3 + ALPN `h2` + SPKI mTLS octets end-to-end between [`crate::foundation::BusClient`]
-/// and [`crate::foundation::BusServer`]. Only a single loopback TCP port is bound (zero media
-/// ports, zero TUN drivers).
+/// and [`crate::foundation::BusServer`], and enforces `min(ticket.expires_at, grant_expires_at)`
+/// as a live hard deadline on both the accept loop and every active forwarding task.
 pub struct RelayBusBridge {
     lease: Option<RelayRouteLease>,
     ticket: RelayTicket,
@@ -871,14 +2051,48 @@ impl fmt::Debug for RelayBusBridge {
 }
 
 impl RelayBusBridge {
-    /// Starts a local loopback `:48191` business-bus bridge bound to `127.0.0.1:0` and returns
-    /// an RAII handle that can be converted into a [`RelayRouteLease`] via [`Self::into_lease`].
+    /// Starts a local loopback `:48191` business-bus bridge bound to `127.0.0.1:0` enforcing the
+    /// ticket's `expires_at` deadline and mandatory `LP-RELAY-V1` authentication.
     pub async fn start(
         endpoint: RelayEndpoint,
         ticket: RelayTicket,
         expected_server_spki: Option<String>,
         dial_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::start_with_options(
+            endpoint,
+            ticket,
+            expected_server_spki,
+            None,
+            None,
+            dial_timeout,
+        )
+        .await
+    }
+
+    /// Starts a local loopback `:48191` business-bus bridge with an optional associated session
+    /// grant deadline (`min(ticket.expires_at, grant_expires_at)`) and optional
+    /// [`RelayTicketVerifier`] invoked fail-closed before binding or bridging a single byte.
+    pub async fn start_with_options(
+        endpoint: RelayEndpoint,
+        ticket: RelayTicket,
+        expected_server_spki: Option<String>,
+        grant_expires_at: Option<DateTime<Utc>>,
+        ticket_verifier: Option<Arc<dyn RelayTicketVerifier>>,
+        dial_timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        // Validate handshake syntax and ticket/grant deadline fail-closed BEFORE binding.
+        let handshake_line = format_lprelay_handshake(&ticket)?;
+        let parsed_handshake = parse_lprelay_handshake(&handshake_line)?;
+
+        let mut effective_expires_at =
+            compute_effective_relay_deadline(ticket.expires_at, grant_expires_at);
+        if let Some(ref verifier) = ticket_verifier {
+            let verified = verifier.verify_handshake(&parsed_handshake).await?;
+            effective_expires_at = effective_expires_at.min(verified.effective_expires_at);
+        }
+        let initial_remaining = deadline_remaining(effective_expires_at)?;
+
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|err| TransportError::DialFailed(format!("绑定本地中继桥端口失败: {err}")))?;
@@ -889,6 +2103,7 @@ impl RelayBusBridge {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let inner = Arc::new(RelayBridgeInner {
             closed: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
             total_connections: AtomicU64::new(0),
             active_connections: AtomicUsize::new(0),
             bytes_client_to_upstream: AtomicU64::new(0),
@@ -901,6 +2116,7 @@ impl RelayBusBridge {
         let inner_loop = Arc::clone(&inner);
         let ticket_loop = ticket.clone();
         let endpoint_loop = endpoint.clone();
+        let verifier_loop = ticket_verifier.clone();
         let timeout = if dial_timeout.is_zero() {
             DEFAULT_RELAY_DIAL_TIMEOUT
         } else {
@@ -908,10 +2124,17 @@ impl RelayBusBridge {
         };
 
         let accept_task = tokio::spawn(async move {
+            let deadline_sleep = tokio::time::sleep(initial_remaining);
+            tokio::pin!(deadline_sleep);
             loop {
                 tokio::select! {
                     biased;
                     _ = wait_watch_true(&mut shutdown_rx) => {
+                        drop(listener);
+                        break;
+                    }
+                    _ = &mut deadline_sleep => {
+                        inner_loop.mark_expired_and_shutdown();
                         drop(listener);
                         break;
                     }
@@ -926,14 +2149,19 @@ impl RelayBusBridge {
                                 continue;
                             }
                         };
-                        if inner_loop.closed.load(Ordering::Acquire) {
+                        if inner_loop.closed.load(Ordering::Acquire)
+                            || Utc::now() >= effective_expires_at
+                        {
                             drop(local_stream);
+                            inner_loop.mark_expired_and_shutdown();
+                            drop(listener);
                             break;
                         }
                         let _ = local_stream.set_nodelay(true);
                         let inner_conn = Arc::clone(&inner_loop);
                         let endpoint_conn = endpoint_loop.clone();
                         let ticket_conn = ticket_loop.clone();
+                        let verifier_conn = verifier_loop.clone();
                         let conn_shutdown = inner_loop.shutdown_tx.subscribe();
                         let task = tokio::spawn(async move {
                             let _guard = ActiveConnectionGuard::new(Arc::clone(&inner_conn));
@@ -941,6 +2169,8 @@ impl RelayBusBridge {
                                 local_stream,
                                 endpoint_conn,
                                 ticket_conn,
+                                effective_expires_at,
+                                verifier_conn,
                                 timeout,
                                 Arc::clone(&inner_conn),
                                 conn_shutdown,
@@ -969,6 +2199,7 @@ impl RelayBusBridge {
             ticket_id: ticket.ticket_id,
             target_device_id: ticket.target_device_id.clone(),
             expected_server_spki,
+            effective_expires_at,
             inner,
         };
 
@@ -987,6 +2218,13 @@ impl RelayBusBridge {
 
     pub fn ticket(&self) -> &RelayTicket {
         &self.ticket
+    }
+
+    pub fn effective_expires_at(&self) -> DateTime<Utc> {
+        self.lease
+            .as_ref()
+            .expect("RelayBusBridge lease present")
+            .effective_expires_at()
     }
 
     pub fn metrics(&self) -> RelayBridgeMetrics {
@@ -1021,30 +2259,35 @@ async fn relay_connection(
     mut local: TcpStream,
     endpoint: RelayEndpoint,
     ticket: RelayTicket,
+    mut effective_expires_at: DateTime<Utc>,
+    ticket_verifier: Option<Arc<dyn RelayTicketVerifier>>,
     dial_timeout: Duration,
     inner: Arc<RelayBridgeInner>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), TransportError> {
-    if ticket.expires_at <= Utc::now() {
-        return Err(TransportError::DialFailed(
-            "中转票据已过期，拒绝建立转发连接".to_string(),
-        ));
+    let handshake = format_lprelay_handshake(&ticket)?;
+    if let Some(ref verifier) = ticket_verifier {
+        let parsed = parse_lprelay_handshake(&handshake)?;
+        let verified = verifier.verify_handshake(&parsed).await?;
+        effective_expires_at = effective_expires_at.min(verified.effective_expires_at);
     }
 
+    let remaining_before_dial = deadline_remaining(effective_expires_at)?;
+    let effective_dial_timeout = dial_timeout.min(remaining_before_dial);
+
     match endpoint {
-        RelayEndpoint::RawTcp { host, port } => {
-            let mut upstream = connect_tcp_cancellable(&host, port, dial_timeout, &mut shutdown_rx).await?;
-            pump_tcp_bidirectional(&mut local, &mut upstream, &inner, &mut shutdown_rx).await
-        }
         RelayEndpoint::TicketTcp { host, port } => {
-            let mut upstream = connect_tcp_cancellable(&host, port, dial_timeout, &mut shutdown_rx).await?;
-            let handshake = format_lprelay_handshake(&ticket)?;
+            let mut upstream =
+                connect_tcp_cancellable(&host, port, effective_dial_timeout, &mut shutdown_rx)
+                    .await?;
+            let remaining_for_hs = deadline_remaining(effective_expires_at)?;
+            let hs_timeout = dial_timeout.min(remaining_for_hs);
             tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut shutdown_rx) => {
                     return Ok(());
                 }
-                res = tokio::time::timeout(dial_timeout, async {
+                res = tokio::time::timeout(hs_timeout, async {
                     upstream.write_all(handshake.as_bytes()).await?;
                     upstream.flush().await?;
                     let mut reader = BufReader::new(&mut upstream);
@@ -1082,41 +2325,55 @@ async fn relay_connection(
                         }
                         Ok(Err(err)) => {
                             return Err(TransportError::DialFailed(format!(
-                                "LPRELAY/1 票据握手失败: {err}"
+                                "LP-RELAY-V1 票据握手失败: {err}"
                             )));
                         }
                         Err(_) => {
                             return Err(TransportError::DialFailed(
-                                "LPRELAY/1 票据握手超时".to_string(),
+                                "LP-RELAY-V1 票据握手超时".to_string(),
                             ));
                         }
                     }
                 }
             }
-            pump_tcp_bidirectional(&mut local, &mut upstream, &inner, &mut shutdown_rx).await
+            pump_tcp_bidirectional(
+                &mut local,
+                &mut upstream,
+                &inner,
+                effective_expires_at,
+                &mut shutdown_rx,
+            )
+            .await
         }
         RelayEndpoint::WebSocket { url } => {
             let mut ws_req = url
                 .into_client_request()
                 .map_err(|err| TransportError::DialFailed(format!("构造 WS 中继请求失败: {err}")))?;
             let headers = ws_req.headers_mut();
+            let proto_val = HeaderValue::from_static(LP_RELAY_HANDSHAKE_PREFIX);
             let auth_val = HeaderValue::from_str(&format!("Bearer {}", ticket.token))
                 .map_err(|err| TransportError::DialFailed(format!("构造中继令牌头失败: {err}")))?;
             let ticket_val = HeaderValue::from_str(&ticket.ticket_id.to_string())
                 .map_err(|err| TransportError::DialFailed(format!("构造票据 ID 头失败: {err}")))?;
             let session_val = HeaderValue::from_str(&ticket.session_id.to_string())
                 .map_err(|err| TransportError::DialFailed(format!("构造会话 ID 头失败: {err}")))?;
-            let spki_val = HeaderValue::from_str(&ticket.controller_spki_sha256)
+            let target_val = HeaderValue::from_str(&ticket.target_device_id)
+                .map_err(|err| TransportError::DialFailed(format!("构造目标设备头失败: {err}")))?;
+            let canonical_spki = normalize_spki_sha256(&ticket.controller_spki_sha256)
                 .map_err(|err| TransportError::DialFailed(format!("构造控制器 SPKI 头失败: {err}")))?;
+            let spki_val = HeaderValue::from_str(&canonical_spki)
+                .map_err(|err| TransportError::DialFailed(format!("构造控制器 SPKI 头失败: {err}")))?;
+            headers.insert("x-linkpulse-protocol", proto_val);
             headers.insert("authorization", auth_val);
             headers.insert("x-linkpulse-ticket-id", ticket_val);
             headers.insert("x-linkpulse-session-id", session_val);
+            headers.insert("x-linkpulse-target-device-id", target_val);
             headers.insert("x-linkpulse-controller-spki", spki_val);
 
             let ws_stream = tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut shutdown_rx) => return Ok(()),
-                res = tokio::time::timeout(dial_timeout, tokio_tungstenite::connect_async(ws_req)) => {
+                res = tokio::time::timeout(effective_dial_timeout, tokio_tungstenite::connect_async(ws_req)) => {
                     match res {
                         Ok(Ok((stream, _))) => stream,
                         Ok(Err(err)) => {
@@ -1133,6 +2390,10 @@ async fn relay_connection(
                 }
             };
 
+            let remaining = deadline_remaining(effective_expires_at)?;
+            let deadline_sleep = tokio::time::sleep(remaining);
+            tokio::pin!(deadline_sleep);
+
             let (mut ws_sink, mut ws_source) = ws_stream.split();
             let (mut tcp_read, mut tcp_write) = local.split();
             let mut buf = vec![0u8; WS_CHUNK_SIZE];
@@ -1141,6 +2402,11 @@ async fn relay_connection(
                 tokio::select! {
                     biased;
                     _ = wait_watch_true(&mut shutdown_rx) => {
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                    _ = &mut deadline_sleep => {
+                        inner.mark_expired_and_shutdown();
                         let _ = ws_sink.send(WsMessage::Close(None)).await;
                         break;
                     }
@@ -1232,8 +2498,10 @@ async fn pump_tcp_bidirectional(
     local: &mut TcpStream,
     upstream: &mut TcpStream,
     inner: &RelayBridgeInner,
+    effective_expires_at: DateTime<Utc>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), TransportError> {
+    let remaining = deadline_remaining(effective_expires_at)?;
     let (local_r, local_w) = local.split();
     let (up_r, up_w) = upstream.split();
     let c2u = copy_half_with_counter(local_r, up_w, &inner.bytes_client_to_upstream);
@@ -1241,10 +2509,117 @@ async fn pump_tcp_bidirectional(
     tokio::select! {
         biased;
         _ = wait_watch_true(shutdown_rx) => Ok(()),
+        _ = tokio::time::sleep(remaining) => {
+            inner.mark_expired_and_shutdown();
+            Ok(())
+        }
         res = async { tokio::try_join!(c2u, u2c) } => {
             res.map(|_| ()).map_err(|err| TransportError::DialFailed(format!("中继转发中断: {err}")))
         }
     }
+}
+
+fn deadline_remaining(effective_expires_at: DateTime<Utc>) -> Result<Duration, TransportError> {
+    let delta = effective_expires_at - Utc::now();
+    match delta.to_std() {
+        Ok(dur) if !dur.is_zero() => Ok(dur),
+        _ => Err(TransportError::DialFailed(
+            "中转票据或关联会话授权已到期，拒绝继续转发".to_string(),
+        )),
+    }
+}
+
+fn build_control_http_client(base_url: &str) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+    if is_loopback_http_url(base_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn is_loopback_http_url(base_url: &str) -> bool {
+    let rest = base_url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| base_url.trim().strip_prefix("https://"))
+        .unwrap_or(base_url.trim());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Ok(host) = extract_authority_host(authority) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn verify_relay_ticket_via_http(
+    http: &reqwest::Client,
+    base_url: &str,
+    access_token: &str,
+    ticket: &RelayTicket,
+    expected_controller_spki_sha256: Option<&str>,
+    expected_target_device_id: Option<&str>,
+    expected_session_id: Option<Uuid>,
+) -> Result<RelayTicketVerifyResponse, TransportError> {
+    let expected_spki = match expected_controller_spki_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_spki_sha256(raw).map_err(|err| {
+            TransportError::DialFailed(format!("预期控制器 SPKI 指纹无效: {err}"))
+        })?),
+        None => None,
+    };
+
+    let resp = http
+        .post(format!("{base_url}/api/v1/relay/ticket/verify"))
+        .bearer_auth(access_token)
+        .json(&RelayTicketVerifyRequest {
+            ticket: ticket.clone(),
+            expected_controller_spki_sha256: expected_spki.clone(),
+            expected_target_device_id: expected_target_device_id.map(ToOwned::to_owned),
+            expected_session_id,
+        })
+        .send()
+        .await
+        .map_err(|err| {
+            TransportError::DialFailed(format!("向控制服务器验签中转票据失败: {err}"))
+        })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let detail = resp.text().await.unwrap_or_default();
+        return Err(TransportError::DialFailed(format!(
+            "控制服务器拒绝中转票据验签 (HTTP {status}): {}",
+            detail.trim()
+        )));
+    }
+
+    let verified: RelayTicketVerifyResponse = resp.json().await.map_err(|err| {
+        TransportError::DialFailed(format!("解析控制服务器中转票据验签响应失败: {err}"))
+    })?;
+
+    if !verified.valid
+        || !verified.supports_business_bus
+        || verified.supports_media_direct
+        || verified.ticket_id != ticket.ticket_id
+        || verified.session_id != ticket.session_id
+        || verified.target_device_id != ticket.target_device_id
+        || verified.expires_at <= Utc::now()
+    {
+        return Err(TransportError::DialFailed(
+            "控制服务器验签返回的中转票据无效、已过期或违反业务专用边界".to_string(),
+        ));
+    }
+    if let Some(ref exp_spki) = expected_spki {
+        if !verify_spki_sha256_constant_time(&verified.controller_spki_sha256, exp_spki) {
+            return Err(TransportError::DialFailed(
+                "控制服务器验签返回的控制器 SPKI 与预期不匹配".to_string(),
+            ));
+        }
+    }
+    Ok(verified)
 }
 
 async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
@@ -1588,6 +2963,7 @@ fn validate_relay_ticket(
     ticket: &RelayTicket,
     req: &RouteRequest,
     expected_controller_spki: Option<&str>,
+    grant_expires_at: Option<DateTime<Utc>>,
 ) -> Result<(), TransportError> {
     if ticket.target_device_id != req.target_device_id {
         return Err(TransportError::DialFailed(format!(
@@ -1595,9 +2971,10 @@ fn validate_relay_ticket(
             ticket.target_device_id, req.target_device_id
         )));
     }
-    if ticket.expires_at <= Utc::now() {
+    let effective_deadline = compute_effective_relay_deadline(ticket.expires_at, grant_expires_at);
+    if effective_deadline <= Utc::now() {
         return Err(TransportError::DialFailed(
-            "中转票据已过期，请重新申请有效票据".to_string(),
+            "中转票据或关联会话授权已过期，请重新申请有效票据".to_string(),
         ));
     }
     if ticket.token.trim().is_empty() {
@@ -1608,6 +2985,11 @@ fn validate_relay_ticket(
     if !ticket.supports_business_bus {
         return Err(TransportError::DialFailed(
             "中转票据未授权 :48191 业务总线转发".to_string(),
+        ));
+    }
+    if ticket.supports_media_direct {
+        return Err(TransportError::DialFailed(
+            "中转票据违反诚实业务专用边界 (supports_media_direct 必须为 false)".to_string(),
         ));
     }
     let normalized_ctrl = normalize_spki_sha256(&ticket.controller_spki_sha256).map_err(|err| {
@@ -1812,5 +3194,126 @@ fn format_host_port(host: &str, port: u16) -> String {
         format!("[{trimmed}]:{port}")
     } else {
         format!("{trimmed}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration as ChronoDuration;
+
+    use super::*;
+
+    const TEST_CTRL_SPKI: &str =
+        "spki-1111111111111111111111111111111111111111111111111111111111111111";
+    const OTHER_CTRL_SPKI: &str =
+        "spki-2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn sample_ticket(expires_at: DateTime<Utc>) -> RelayTicket {
+        RelayTicket {
+            ticket_id: Uuid::new_v4(),
+            relay_url: "lprelay://127.0.0.1:48191".to_string(),
+            session_id: Uuid::new_v4(),
+            target_device_id: "host-unit-1".to_string(),
+            controller_spki_sha256: TEST_CTRL_SPKI.to_string(),
+            token: "lpr1.deadbeefcafebabe".to_string(),
+            expires_at,
+            supports_business_bus: true,
+            supports_media_direct: false,
+        }
+    }
+
+    #[test]
+    fn relay_endpoint_parse_forbids_unauthenticated_raw_tcp_and_accepts_authenticated_schemes() {
+        // Unauthenticated raw TCP and bare host:port MUST fail closed (I15).
+        assert!(RelayEndpoint::parse("tcp://127.0.0.1:48191").is_err());
+        assert!(RelayEndpoint::parse("tcp://relay.example.com:443").is_err());
+        assert!(RelayEndpoint::parse("127.0.0.1:48191").is_err());
+        assert!(RelayEndpoint::parse("relay.example.com:48191").is_err());
+        // Clash proxy fake-IP TUN addresses MUST fail closed.
+        assert!(RelayEndpoint::parse("lprelay://198.18.0.1:48191").is_err());
+        assert!(RelayEndpoint::parse("ws://198.19.1.2:8080/relay").is_err());
+
+        assert_eq!(
+            RelayEndpoint::parse("lprelay://127.0.0.1:48191").expect("lprelay"),
+            RelayEndpoint::TicketTcp {
+                host: "127.0.0.1".to_string(),
+                port: 48191,
+            }
+        );
+        assert_eq!(
+            RelayEndpoint::parse("wss://relay.linkpulse.local/v1/bus").expect("wss"),
+            RelayEndpoint::WebSocket {
+                url: "wss://relay.linkpulse.local/v1/bus".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn lp_relay_v1_handshake_roundtrip_and_strict_rejection() {
+        let ticket = sample_ticket(Utc::now() + ChronoDuration::seconds(60));
+        let line = format_lprelay_handshake(&ticket).expect("format LP-RELAY-V1");
+        assert!(line.starts_with("LP-RELAY-V1 "));
+        let parsed = parse_lprelay_handshake(&line).expect("parse LP-RELAY-V1");
+        assert_eq!(parsed.ticket_id, ticket.ticket_id);
+        assert_eq!(parsed.session_id, ticket.session_id);
+        assert_eq!(parsed.target_device_id, ticket.target_device_id);
+        assert_eq!(parsed.controller_spki_sha256, TEST_CTRL_SPKI);
+        assert_eq!(parsed.token, ticket.token);
+
+        // Legacy/forged/unauthenticated prefixes and malformed lines MUST be rejected.
+        assert!(parse_lprelay_handshake("LPRELAY/1 bad line\n").is_err());
+        assert!(parse_lprelay_handshake("GET / HTTP/1.1\r\n").is_err());
+        assert!(parse_lprelay_handshake("\x16\x03\x01\x00\x05hello\n").is_err());
+        assert!(parse_lprelay_handshake(&format!(
+            "LP-RELAY-V1 {} {} host-unit-1 {TEST_CTRL_SPKI} tok\n",
+            Uuid::nil(),
+            ticket.session_id
+        ))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn static_verifier_enforces_spki_revocation_and_min_ticket_grant_deadline() {
+        let now = Utc::now();
+        let ticket_exp = now + ChronoDuration::seconds(120);
+        let grant_exp = now + ChronoDuration::seconds(20);
+        let ticket = sample_ticket(ticket_exp);
+        let verifier = StaticRelayTicketVerifier::with_ticket(ticket.clone(), Some(grant_exp));
+
+        let line = format_lprelay_handshake(&ticket).unwrap();
+        let parsed = parse_lprelay_handshake(&line).unwrap();
+
+        let verified = verifier
+            .verify_handshake(&parsed)
+            .await
+            .expect("valid ticket");
+        assert_eq!(
+            verified.effective_expires_at,
+            compute_effective_relay_deadline(ticket_exp, Some(grant_exp))
+        );
+        assert_eq!(verified.effective_expires_at, grant_exp);
+
+        // Mismatched controller SPKI MUST be rejected.
+        let mut wrong_spki = parsed.clone();
+        wrong_spki.controller_spki_sha256 = OTHER_CTRL_SPKI.to_string();
+        assert!(verifier.verify_handshake(&wrong_spki).await.is_err());
+
+        // Forged token MUST be rejected.
+        let mut bad_tok = parsed.clone();
+        bad_tok.token = "lpr1.forged".to_string();
+        assert!(verifier.verify_handshake(&bad_tok).await.is_err());
+
+        // Revoked ticket MUST be rejected.
+        verifier.revoke_ticket(ticket.ticket_id);
+        assert!(verifier.verify_handshake(&parsed).await.is_err());
+
+        // Expired grant with unexpired ticket MUST be rejected.
+        let ticket2 = sample_ticket(now + ChronoDuration::seconds(120));
+        let verifier2 = StaticRelayTicketVerifier::with_ticket(
+            ticket2.clone(),
+            Some(now - ChronoDuration::seconds(1)),
+        );
+        let parsed2 = parse_lprelay_handshake(&format_lprelay_handshake(&ticket2).unwrap()).unwrap();
+        assert!(verifier2.verify_handshake(&parsed2).await.is_err());
     }
 }
