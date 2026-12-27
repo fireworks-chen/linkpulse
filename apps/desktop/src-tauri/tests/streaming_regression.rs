@@ -1220,3 +1220,294 @@ async fn engine_offline_lan_discovery_trust_pinning_and_revocation_full_pipeline
     let _ = std::fs::remove_dir_all(&host_dir);
     let _ = std::fs::remove_dir_all(&ctrl_dir);
 }
+
+// ===========================================================================
+// Test 6: C05 reserved LinkPulse / Apollo port validation regression
+// ===========================================================================
+
+#[test]
+fn c05_validate_forward_target_port_blocks_all_reserved_ranges() {
+    use linkpulse_proto::bus::validate_forward_target_port;
+
+    assert!(validate_forward_target_port(0).is_err());
+    for p in 47984..=48010 {
+        assert!(
+            validate_forward_target_port(p).is_err(),
+            "reserved Sunshine/Apollo port {p} must be blocked"
+        );
+    }
+    for p in 48100..=48299 {
+        assert!(
+            validate_forward_target_port(p).is_err(),
+            "reserved LinkPulse bus/engine port {p} must be blocked"
+        );
+    }
+    for allowed in [80u16, 443, 3000, 5432, 8080, 47983, 48011, 48099, 48300] {
+        assert!(
+            validate_forward_target_port(allowed).is_ok(),
+            "ordinary port {allowed} should be allowed"
+        );
+    }
+}
+
+// ===========================================================================
+// Test 7: C03 + C11 + I05 real :48191 TLS 1.3 + HTTP/2 bus tool execution
+//         with scoped SessionGrant (TransferManager + PortForwardClient)
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c03_c11_i05_scoped_grant_bus_transfer_and_port_forward_end_to_end() {
+    use linkpulse_core::business::file_transfer::{FileTransferModule, TransferManager};
+    use linkpulse_core::business::port_mapping::{PortForwardClient, PortForwardPolicy, PortMappingModule};
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::foundation::tls::generate_self_signed_identity;
+    use linkpulse_core::foundation::{
+        BusClient, BusServer, BusServerConfig, BusTlsClientConfig, BusTlsServerConfig,
+        BusinessRegistry,
+    };
+    use linkpulse_proto::{
+        BusStreamKind, ConflictPolicy, ControlMessage, HostCapabilities, PortForwardRule,
+        SessionGrant, TransferDirection, TransferRequest, TransferSourceKind, TransferState,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let root_dir = temp_test_dir("w4-bus-e2e");
+    let host_xfer_root = root_dir.join("host_xfer");
+    let ctrl_recv_root = root_dir.join("ctrl_recv");
+    std::fs::create_dir_all(&host_xfer_root).unwrap();
+    std::fs::create_dir_all(&ctrl_recv_root).unwrap();
+
+    let server_id =
+        generate_self_signed_identity("w4-host", &["127.0.0.1", "localhost"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("w4-ctrl", &["127.0.0.1", "localhost"]).unwrap();
+
+    let trust_store = Arc::new(TrustStore::open(&root_dir).unwrap());
+    trust_store
+        .upsert_controller_with_tools(
+            linkpulse_core::TrustedControllerRecord {
+                client_device_id: "w4-ctrl".to_string(),
+                client_name: "W4 Ctrl".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: Some("eng-w4-ctrl".to_string()),
+                permission: SessionPermission::control_only().to_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            },
+            ToolPermission {
+                file_upload: true,
+                file_download: true,
+                port_mapping: true,
+                ..ToolPermission::none()
+            },
+        )
+        .unwrap();
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        "w4-host",
+        Arc::clone(&trust_store),
+    ));
+
+    let session_id = Uuid::new_v4();
+    let grant_token = "lpg_w4_scoped_grant_token";
+    let scoped_perms = SessionPermission {
+        view: true,
+        input: false,
+        tools: ToolPermission {
+            file_upload: true,
+            file_download: true,
+            port_mapping: true,
+            ..ToolPermission::none()
+        },
+    };
+    authority.register_grant(SessionGrant {
+        session_id,
+        target_device_id: "w4-host".to_string(),
+        token: grant_token.to_string(),
+        expires_at: Utc::now() + chrono::Duration::minutes(5),
+        candidates: vec![],
+        controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+        allowed_permissions: scoped_perms,
+        revoked: false,
+    });
+
+    let mut registry = BusinessRegistry::new();
+    let host_tm = Arc::new(TransferManager::with_root(&host_xfer_root));
+    registry.register(Arc::new(FileTransferModule::new(host_tm)));
+    registry.register(Arc::new(PortMappingModule::new(PortForwardPolicy::default())));
+
+    let server = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: server_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(registry),
+    )
+    .with_authority(authority)
+    .start()
+    .await
+    .expect("start bus server");
+
+    let bus_client = BusClient::connect_addr(
+        server.local_addr(),
+        &BusTlsClientConfig {
+            identity: client_id,
+            expected_server_spki_sha256: Some(server_id.spki_sha256.clone()),
+        },
+    )
+    .await
+    .expect("connect pinned bus client");
+
+    let mut control = bus_client.open_stream(BusStreamKind::Control).await.unwrap();
+    bus_client
+        .hello(&mut control, HostCapabilities::default())
+        .await
+        .unwrap();
+
+    // Passing the real scoped grant_token & session_id authorizes Transfer + Forward streams.
+    let auth_reply = bus_client
+        .authorize_session(
+            &mut control,
+            session_id,
+            Some(grant_token.to_string()),
+            scoped_perms,
+        )
+        .await
+        .expect("authorize with real grant token");
+    assert!(matches!(
+        auth_reply,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions,
+            ..
+        } if effective_permissions.tools.file_upload
+            && effective_permissions.tools.file_download
+            && effective_permissions.tools.port_mapping
+            && !effective_permissions.tools.terminal
+    ));
+
+    // 1. Real core TransferManager upload & download over `:48191` Transfer stream.
+    let mut xfer_stream = bus_client.open_stream(BusStreamKind::Transfer).await.unwrap();
+    let ctrl_tm = TransferManager::with_root(&ctrl_recv_root);
+    let src_file = root_dir.join("artifact.bin");
+    let data = b"wave4-verified-end-to-end-transfer-content";
+    std::fs::write(&src_file, data).unwrap();
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+    let up = ctrl_tm
+        .upload_file(
+            &mut xfer_stream,
+            TransferRequest {
+                transfer_id: Uuid::new_v4(),
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::WindowDrop,
+                local_path: src_file.to_string_lossy().to_string(),
+                remote_dir: "drops".to_string(),
+                conflict_policy: ConflictPolicy::Overwrite,
+            },
+            &mut cancel_rx,
+        )
+        .await
+        .expect("upload over authorized bus");
+    assert_eq!(up.state, TransferState::Completed);
+    assert_eq!(
+        std::fs::read(host_xfer_root.join("drops").join("artifact.bin")).unwrap(),
+        data
+    );
+
+    let down = ctrl_tm
+        .download_file(
+            &mut xfer_stream,
+            TransferRequest {
+                transfer_id: Uuid::new_v4(),
+                direction: TransferDirection::Download,
+                source_kind: TransferSourceKind::FileManager,
+                local_path: "pulled/artifact.bin".to_string(),
+                remote_dir: "drops".to_string(),
+                conflict_policy: ConflictPolicy::Overwrite,
+            },
+            "artifact.bin",
+            &mut cancel_rx,
+        )
+        .await
+        .expect("download over authorized bus");
+    assert_eq!(down.state, TransferState::Completed);
+    assert_eq!(
+        std::fs::read(ctrl_recv_root.join("pulled").join("artifact.bin")).unwrap(),
+        data
+    );
+
+    // 2. Real core PortForwardClient TCP listener over `:48191` Forward stream.
+    let echo_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_srv.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let (mut s, _) = echo_srv.accept().await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = s.read(&mut buf).await.unwrap();
+        s.write_all(&buf[..n]).await.unwrap();
+    });
+
+    let fwd_stream = bus_client.open_stream(BusStreamKind::Forward).await.unwrap();
+    let pf_client = PortForwardClient::new(fwd_stream).expect("pf client");
+    let rule = PortForwardRule {
+        id: "e2e-rule-1".to_string(),
+        name: "E2E Echo".to_string(),
+        local_bind: "127.0.0.1".to_string(),
+        local_port: 0,
+        remote_host: "127.0.0.1".to_string(),
+        remote_port: echo_port,
+        enabled: true,
+        active_connections: 0,
+        bytes_tx: 0,
+        bytes_rx: 0,
+    };
+    pf_client.upsert_rule(rule.clone()).await.unwrap();
+    let handle = pf_client.start_listener(&rule).await.unwrap();
+
+    let mut tcp = tokio::net::TcpStream::connect(handle.local_addr())
+        .await
+        .unwrap();
+    tcp.write_all(b"hello-bus-pf").await.unwrap();
+    let mut got = [0u8; 12];
+    tcp.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"hello-bus-pf");
+    drop(tcp);
+    echo_task.await.unwrap();
+
+    pf_client.shutdown().await;
+    drop(xfer_stream);
+    drop(control);
+    drop(bus_client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+// ===========================================================================
+// Test 8: C13 SignalingMessage::SessionGrantRevoked wire contract
+// ===========================================================================
+
+#[test]
+fn c13_session_grant_revoked_wire_contract_roundtrip() {
+    use linkpulse_proto::SignalingMessage;
+
+    let sid = Uuid::new_v4();
+    let aid = Uuid::new_v4();
+    let msg = SignalingMessage::SessionGrantRevoked {
+        session_id: sid,
+        target_device_id: "host-assist-9".to_string(),
+        assist_id: Some(aid),
+        reason: Some("assist ticket revoked by owner".to_string()),
+    };
+    let wire = serde_json::to_string(&msg).expect("serialize SessionGrantRevoked");
+    let decoded: SignalingMessage =
+        serde_json::from_str(&wire).expect("deserialize SessionGrantRevoked");
+    assert_eq!(decoded, msg);
+}
