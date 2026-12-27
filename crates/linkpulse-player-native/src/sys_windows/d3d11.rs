@@ -6,7 +6,7 @@ use std::any::Any;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use windows::core::{s, Interface, BOOL, PCSTR};
@@ -46,7 +46,7 @@ use windows::Win32::Graphics::Dxgi::{
 
 use crate::geometry::compute_video_viewport;
 use crate::sys_windows::hud_d2d::{HudD2d, HudRenderState};
-use crate::NativePlayerError;
+use crate::{NativePlayerError, PlayerControlEvent};
 
 const SHADER_SOURCE: &str = include_str!("../../shaders/nv12_p010.hlsl");
 /// Upstream `moonlight-qt` uses 5 swapchain buffers with Flip-Discard to avoid AMD buffer
@@ -725,16 +725,39 @@ pub(crate) struct D3d11Renderer {
     height: u32,
     dpi: f32,
     rendered_frames: Arc<AtomicU64>,
+    first_frame_presented: Arc<AtomicBool>,
+    on_control: Option<Arc<dyn Fn(PlayerControlEvent) + Send + Sync>>,
     gpu: Option<D3d11GpuState>,
 }
 
 impl D3d11Renderer {
+    #[allow(dead_code)]
     pub(crate) fn new(
         hwnd: HWND,
         width: u32,
         height: u32,
         dpi: f32,
         rendered_frames: Arc<AtomicU64>,
+    ) -> Result<Self, NativePlayerError> {
+        Self::new_with_control(
+            hwnd,
+            width,
+            height,
+            dpi,
+            rendered_frames,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_control(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        dpi: f32,
+        rendered_frames: Arc<AtomicU64>,
+        first_frame_presented: Arc<AtomicBool>,
+        on_control: Option<Arc<dyn Fn(PlayerControlEvent) + Send + Sync>>,
     ) -> Result<Self, NativePlayerError> {
         let safe_w = width.max(1);
         let safe_h = height.max(1);
@@ -747,6 +770,8 @@ impl D3d11Renderer {
             height: safe_h,
             dpi: safe_dpi,
             rendered_frames,
+            first_frame_presented,
+            on_control,
             gpu: Some(gpu),
         })
     }
@@ -841,6 +866,7 @@ impl D3d11Renderer {
             return PresentOutcome::DeviceResetNeedIdr;
         };
 
+        let mut video_drawn = false;
         unsafe {
             gpu.context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
@@ -859,7 +885,7 @@ impl D3d11Renderer {
             gpu.context.RSSetViewports(Some(&[viewport]));
 
             if let Some(video) = frame {
-                Self::draw_video_frame(gpu, width, height, video);
+                video_drawn = Self::draw_video_frame(gpu, width, height, video);
             }
 
             // Unbind RTV before Direct2D draws onto the same DXGI backbuffer surface.
@@ -884,8 +910,13 @@ impl D3d11Renderer {
             return PresentOutcome::DeviceResetNeedIdr;
         }
 
-        if hr.is_ok() && is_new_video_frame && frame.is_some() {
+        if hr.is_ok() && is_new_video_frame && video_drawn {
             self.rendered_frames.fetch_add(1, Ordering::Release);
+            if !self.first_frame_presented.swap(true, Ordering::AcqRel) {
+                if let Some(ref on_control) = self.on_control {
+                    on_control(PlayerControlEvent::FirstFramePresented);
+                }
+            }
         }
         PresentOutcome::Presented
     }
@@ -895,14 +926,14 @@ impl D3d11Renderer {
         width: u32,
         height: u32,
         frame: &DecodedVideoFrame,
-    ) {
+    ) -> bool {
         let Some(vp) = compute_video_viewport(
             width as f64,
             height as f64,
             frame.width,
             frame.height,
         ) else {
-            return;
+            return false;
         };
 
         // Resolve SRVs, shader mode (array vs 2D), slice index, and visible UV bounds.
@@ -922,7 +953,7 @@ impl D3d11Renderer {
 
         let Some((y_srv, uv_srv, use_array_ps, slice_idx, uv_scale, y_uv_max, c_uv_max)) = binding
         else {
-            return;
+            return false;
         };
 
         let uniforms = RenderUniforms {
@@ -987,6 +1018,7 @@ impl D3d11Renderer {
             gpu.context.Draw(4, 0);
             gpu.context.PSSetShaderResources(0, Some(&[None, None]));
         }
+        true
     }
 
     unsafe fn prepare_d3d11_texture_srvs(
@@ -1005,6 +1037,26 @@ impl D3d11Renderer {
     )> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
+        // Defense-in-depth strict whitelist: never bind or copy arbitrary DXGI formats as NV12.
+        let validated_format = match desc.Format {
+            DXGI_FORMAT_NV12 => FramePixelFormat::Nv12,
+            DXGI_FORMAT_P010 => FramePixelFormat::P010,
+            unsupported => {
+                tracing::warn!(
+                    dxgi_format = unsupported.0,
+                    "Refusing to bind unsupported D3D11 video texture DXGI_FORMAT"
+                );
+                return None;
+            }
+        };
+        if validated_format != frame.format {
+            tracing::warn!(
+                dxgi_format = desc.Format.0,
+                frame_format = ?frame.format,
+                "D3D11 video texture DXGI_FORMAT disagrees with DecodedVideoFrame pixel format"
+            );
+            return None;
+        }
         let tex_w = desc.Width.max(1);
         let tex_h = desc.Height.max(1);
         let (uv_scale, y_uv_max, c_uv_max) =
@@ -1107,12 +1159,7 @@ impl D3d11Renderer {
         // Older Intel/AMD iGPU fallback: decoder array texture lacks BIND_SHADER_RESOURCE.
         // Perform a VRAM-only GPU CopySubresourceRegion into a single-slice SRV-bindable texture
         // (zero CPU readback).
-        let target_format =
-            if desc.Format == DXGI_FORMAT_P010 || frame.format == FramePixelFormat::P010 {
-                DXGI_FORMAT_P010
-            } else {
-                DXGI_FORMAT_NV12
-            };
+        let target_format = validated_format.dxgi_surface_format();
         let need_recreate = match &gpu.vram_copy_cache {
             Some(c) => c.width != tex_w || c.height != tex_h || c.format != target_format,
             None => true,

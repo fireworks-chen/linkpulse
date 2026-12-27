@@ -56,6 +56,66 @@ pub const WM_APP_ESCAPE_CHORD: u32 = WM_APP + 21;
 /// `Ctrl+Alt+Shift+Z` to toggle relative Raw Input mouse lock.
 pub const WM_APP_TOGGLE_MOUSE_LOCK: u32 = WM_APP + 22;
 
+/// Canonical shortcut chord specification shared between keyboard capture (`input_raw`) and
+/// Direct2D HUD rendering (`hud_d2d`) so actual bindings and display text can never drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    pub modifiers: u8,
+    pub vks: &'static [u8],
+    pub label: &'static str,
+}
+
+impl ShortcutSpec {
+    /// Returns `true` when pressing `vk` while `current_mods` are held completes this chord.
+    #[inline]
+    pub fn matches(&self, current_mods: u8, vk: u8, pressed: bool) -> bool {
+        pressed && (current_mods & self.modifiers) == self.modifiers && self.vks.contains(&vk)
+    }
+
+    /// Formats the canonical chord label directly from `(self.modifiers, self.vks)` so unit tests
+    /// can lock `self.label` to the exact bound keycodes.
+    pub fn format_from_bindings(&self) -> String {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(4);
+        if (self.modifiers & KEY_MODIFIER_CTRL) != 0 {
+            parts.push("Ctrl");
+        }
+        if (self.modifiers & KEY_MODIFIER_ALT) != 0 {
+            parts.push("Alt");
+        }
+        if (self.modifiers & KEY_MODIFIER_SHIFT) != 0 {
+            parts.push("Shift");
+        }
+        if (self.modifiers & KEY_MODIFIER_META) != 0 {
+            parts.push("Win");
+        }
+        let keys: Vec<String> = self
+            .vks
+            .iter()
+            .map(|&vk| format!("{}", vk as char))
+            .collect();
+        let mut formatted = parts.join("+");
+        if !formatted.is_empty() {
+            formatted.push('+');
+        }
+        formatted.push_str(&keys.join("/"));
+        formatted
+    }
+}
+
+/// Canonical escape / disconnect chord (`Ctrl+Alt+Shift+Q`).
+pub const ESCAPE_SHORTCUT: ShortcutSpec = ShortcutSpec {
+    modifiers: KEY_MODIFIER_CTRL | KEY_MODIFIER_ALT | KEY_MODIFIER_SHIFT,
+    vks: &[VK_Q.0 as u8],
+    label: "Ctrl+Alt+Shift+Q",
+};
+
+/// Canonical mouse-lock toggle chord (`Ctrl+Alt+Shift+M/Z`).
+pub const MOUSE_LOCK_SHORTCUT: ShortcutSpec = ShortcutSpec {
+    modifiers: KEY_MODIFIER_CTRL | KEY_MODIFIER_ALT | KEY_MODIFIER_SHIFT,
+    vks: &[VK_M.0 as u8, VK_Z.0 as u8],
+    label: "Ctrl+Alt+Shift+M/Z",
+};
+
 /// Local chord action returned by key drains / fallback `WM_KEYDOWN` handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyChordAction {
@@ -447,27 +507,16 @@ impl KeyStateTracker {
         mods
     }
 
-    /// Returns `true` if `vk` being pressed completes the `Ctrl+Alt+Shift+Q` escape chord.
+    /// Returns `true` if `vk` being pressed completes the canonical escape/disconnect chord
+    /// (`ESCAPE_SHORTCUT`: `Ctrl+Alt+Shift+Q`).
     pub fn is_escape_chord(&self, vk: u8, pressed: bool) -> bool {
-        if !pressed || vk != VK_Q.0 as u8 {
-            return false;
-        }
-        let mods = self.current_modifiers();
-        (mods & KEY_MODIFIER_CTRL) != 0
-            && (mods & KEY_MODIFIER_ALT) != 0
-            && (mods & KEY_MODIFIER_SHIFT) != 0
+        ESCAPE_SHORTCUT.matches(self.current_modifiers(), vk, pressed)
     }
 
-    /// Returns `true` if `vk` being pressed completes the mouse-lock toggle chord
-    /// (`Ctrl+Alt+Shift+M` matching moonlight-qt, or `Ctrl+Alt+Shift+Z`).
+    /// Returns `true` if `vk` being pressed completes the canonical mouse-lock toggle chord
+    /// (`MOUSE_LOCK_SHORTCUT`: `Ctrl+Alt+Shift+M` or `Ctrl+Alt+Shift+Z`).
     pub fn is_mouse_lock_chord(&self, vk: u8, pressed: bool) -> bool {
-        if !pressed || (vk != VK_M.0 as u8 && vk != VK_Z.0 as u8) {
-            return false;
-        }
-        let mods = self.current_modifiers();
-        (mods & KEY_MODIFIER_CTRL) != 0
-            && (mods & KEY_MODIFIER_ALT) != 0
-            && (mods & KEY_MODIFIER_SHIFT) != 0
+        MOUSE_LOCK_SHORTCUT.matches(self.current_modifiers(), vk, pressed)
     }
 
     /// Releases all currently held keys (e.g. `Ctrl`, `Alt`, `Shift`) when a local chord triggers,
@@ -596,34 +645,49 @@ unsafe extern "system" fn ll_keyboard_proc(
                     }
                 }
 
-                // Fast local chord detection (Ctrl+Alt+Shift+Q escape / Ctrl+Alt+Shift+M|Z mouse
-                // lock) combining both hook-consumed modifier state and OS async key state.
-                if is_pressed && (vk_u16 == VK_Q.0 || vk_u16 == VK_M.0 || vk_u16 == VK_Z.0) {
-                    let ctrl = HOOK_KEY_FILTER.is_consumed(VK_LCONTROL.0 as u8)
+                // Fast local chord detection using canonical `ESCAPE_SHORTCUT` (`Ctrl+Alt+Shift+Q`)
+                // and `MOUSE_LOCK_SHORTCUT` (`Ctrl+Alt+Shift+M/Z`), combining hook-consumed
+                // modifier state with OS async key state.
+                if is_pressed
+                    && (ESCAPE_SHORTCUT.vks.contains(&vk_u8)
+                        || MOUSE_LOCK_SHORTCUT.vks.contains(&vk_u8))
+                {
+                    let mut mods = 0u8;
+                    if HOOK_KEY_FILTER.is_consumed(VK_LCONTROL.0 as u8)
                         || HOOK_KEY_FILTER.is_consumed(VK_RCONTROL.0 as u8)
                         || HOOK_KEY_FILTER.is_consumed(VK_CONTROL.0 as u8)
-                        || (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                    let alt = HOOK_KEY_FILTER.is_consumed(VK_LMENU.0 as u8)
+                        || (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                    {
+                        mods |= KEY_MODIFIER_CTRL;
+                    }
+                    if HOOK_KEY_FILTER.is_consumed(VK_LMENU.0 as u8)
                         || HOOK_KEY_FILTER.is_consumed(VK_RMENU.0 as u8)
                         || HOOK_KEY_FILTER.is_consumed(VK_MENU.0 as u8)
-                        || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                    let shift = HOOK_KEY_FILTER.is_consumed(VK_LSHIFT.0 as u8)
+                        || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                    {
+                        mods |= KEY_MODIFIER_ALT;
+                    }
+                    if HOOK_KEY_FILTER.is_consumed(VK_LSHIFT.0 as u8)
                         || HOOK_KEY_FILTER.is_consumed(VK_RSHIFT.0 as u8)
                         || HOOK_KEY_FILTER.is_consumed(VK_SHIFT.0 as u8)
-                        || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    if ctrl && alt && shift {
-                        if vk_u16 == VK_Q.0 {
-                            if !HOOK_Q_HELD.swap(true, Ordering::AcqRel) {
-                                HOOK_SUPPRESS_Q_UP.store(true, Ordering::Release);
-                                let _ = PostMessageW(
-                                    Some(target_hwnd),
-                                    WM_APP_ESCAPE_CHORD,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            return LRESULT(1);
-                        } else if vk_u16 == VK_M.0 {
+                        || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+                    {
+                        mods |= KEY_MODIFIER_SHIFT;
+                    }
+                    if ESCAPE_SHORTCUT.matches(mods, vk_u8, true) {
+                        if !HOOK_Q_HELD.swap(true, Ordering::AcqRel) {
+                            HOOK_SUPPRESS_Q_UP.store(true, Ordering::Release);
+                            let _ = PostMessageW(
+                                Some(target_hwnd),
+                                WM_APP_ESCAPE_CHORD,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                    if MOUSE_LOCK_SHORTCUT.matches(mods, vk_u8, true) {
+                        if vk_u16 == VK_M.0 {
                             if !HOOK_M_HELD.swap(true, Ordering::AcqRel) {
                                 HOOK_SUPPRESS_M_UP.store(true, Ordering::Release);
                                 let _ = PostMessageW(
@@ -633,19 +697,16 @@ unsafe extern "system" fn ll_keyboard_proc(
                                     LPARAM(0),
                                 );
                             }
-                            return LRESULT(1);
-                        } else {
-                            if !HOOK_Z_HELD.swap(true, Ordering::AcqRel) {
-                                HOOK_SUPPRESS_Z_UP.store(true, Ordering::Release);
-                                let _ = PostMessageW(
-                                    Some(target_hwnd),
-                                    WM_APP_TOGGLE_MOUSE_LOCK,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            return LRESULT(1);
+                        } else if !HOOK_Z_HELD.swap(true, Ordering::AcqRel) {
+                            HOOK_SUPPRESS_Z_UP.store(true, Ordering::Release);
+                            let _ = PostMessageW(
+                                Some(target_hwnd),
+                                WM_APP_TOGGLE_MOUSE_LOCK,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
+                        return LRESULT(1);
                     }
                 }
 

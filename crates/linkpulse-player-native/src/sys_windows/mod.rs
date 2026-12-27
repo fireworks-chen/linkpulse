@@ -4,17 +4,22 @@
 //! Submodules:
 //! - `window`: Dedicated Win32 UI thread with input-prioritized message loop, `RefCell` +
 //!   deferred `PostActions` WndProc safety, Per-Monitor DPI V2, Borderless Fullscreen DPI lock,
-//!   Windows 11 dark chrome & embedded icon, auto-hide remote canvas cursor, 125 Hz coalescing.
+//!   Windows 11 dark chrome & embedded icon, auto-hide remote canvas cursor, 125 Hz coalescing,
+//!   and `DragAcceptFiles` / `WM_DROPFILES` native local file-drop event source (upgradeable to
+//!   OLE `IDropTarget`).
 //! - `d3d11`: Zero-copy NV12/P010 `Texture2DArray` rendering with cached planar SRVs, 5-buffer
 //!   Flip-Discard SwapChain (`ALLOW_TEARING`, no UI-blocking latency wait), clockwise winding +
 //!   `D3D11_CULL_NONE`, half-texel shader UV clamp + 1:1 sharp / downscale RGSS, VRAM
-//!   `CopySubresourceRegion` fallback, and clean GPU TDR rebuild.
+//!   `CopySubresourceRegion` fallback, once-only real `FirstFramePresented` emission, and clean
+//!   GPU TDR rebuild.
 //! - `decoder_d3d11va`: Dynamic FFmpeg 7.1 (`avcodec-61.dll` + `avutil-59.dll`) D3D11VA zero-copy
-//!   primary path (H.264 / HEVC 8-bit & 10-bit / AV1) with `AVERROR(EAGAIN)` drain-and-resend and
-//!   IDR recovery + dedicated-COM-thread Media Foundation H.264 MFT fallback + `libopus` decoder.
+//!   primary path (H.264 / HEVC 8-bit & 10-bit / AV1) with strict `NV12`/`P010` + safe software
+//!   pixel format whitelist, `AVERROR(EAGAIN)` drain-and-resend and IDR recovery +
+//!   dedicated-COM-thread Media Foundation H.264 MFT fallback + `libopus` decoder.
 //! - `input_raw`: Absolute letterbox/DPI cursor mapping, locked Raw Input mouse, wait-free
 //!   `WH_KEYBOARD_LL` ring buffer + `HookKeyFilter` (`Alt+Tab` anti-stick), AltGr & repeat
-//!   filtering, 256-bit stuck-key release, `Ctrl+Alt+Shift+Q` escape & `M`/`Z` mouse-lock chords.
+//!   filtering, 256-bit stuck-key release, unified `Ctrl+Alt+Shift+Q` escape/disconnect &
+//!   `Ctrl+Alt+Shift+M/Z` mouse-lock chords.
 //! - `audio_wasapi`: Reference FFmpeg `libopus` / pure-Rust `mousiki` Opus decoder, crossfaded
 //!   jitter ring buffer, in-band Opus PLC, zero-drop fractional-phase `LinearStereoResampler`,
 //!   `THREAD_PRIORITY_TIME_CRITICAL`, WASAPI `IAudioClient3` / 10ms OS-SRC fallback, and
@@ -206,19 +211,30 @@ mod tests {
     use std::ffi::c_void;
     #[cfg(target_pointer_width = "64")]
     use std::mem::{offset_of, size_of};
+    use std::path::PathBuf;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
+    use std::time::Duration;
 
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HINSTANCE, RECT, REGDB_E_CLASSNOTREG, S_FALSE, S_OK};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, RECT, REGDB_E_CLASSNOTREG, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_420_OPAQUE, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_Y410, DXGI_FORMAT_YUY2, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::CreateEventW;
+    use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, WINDOW_EX_STYLE,
-        WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongW, RegisterClassExW,
+        GWL_EXSTYLE, WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
     };
 
     use super::audio_wasapi::{
@@ -227,8 +243,9 @@ mod tests {
     };
     use super::d3d11::{
         compute_uv_bounds, create_d3d11_device, probe_d3d11_pipeline,
-        probe_shader_clamping_and_1to1_sharpness, D3d11Renderer, PresentOutcome, SendD3d11Device,
-        SWAP_CHAIN_BUFFER_COUNT,
+        probe_shader_clamping_and_1to1_sharpness, ColorMatrix, ColorRange, D3d11Renderer,
+        DecodedFrameSource, DecodedVideoFrame, FramePixelFormat, PresentOutcome, SendD3d11Device,
+        SendD3d11Texture, SWAP_CHAIN_BUFFER_COUNT,
     };
     #[cfg(target_pointer_width = "64")]
     use super::decoder_d3d11va::{
@@ -238,28 +255,32 @@ mod tests {
         AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P,
     };
     use super::decoder_d3d11va::{
-        classify_receive_frame_rc, probe_mf_h264_mft, MfH264Decoder, ReceiveFrameStatus,
-        AVERROR_EAGAIN, AVERROR_EOF, AV_CODEC_FLAG2_SHOW_ALL, AV_CODEC_FLAG_OUTPUT_CORRUPT,
-        FF_THREAD_SLICE,
+        classify_receive_frame_rc, probe_mf_h264_mft, validate_dxgi_video_format,
+        validate_ffmpeg_pixel_format, ClassifiedFfmpegPixelFormat, FfmpegPixelFormatIds,
+        MfH264Decoder, ReceiveFrameStatus, SupportedSwPixelFormat, AVERROR_EAGAIN, AVERROR_EOF,
+        AV_CODEC_FLAG2_SHOW_ALL, AV_CODEC_FLAG_OUTPUT_CORRUPT, FF_THREAD_SLICE,
     };
     use super::hud_d2d::{
-        probe_d2d_hud_resources, HudButton, HudHoverController, HudLayout, HudRenderState,
-        HUD_TRIGGER_ZONE_DIP,
+        escape_shortcut_badge, mouse_lock_shortcut_badge, probe_d2d_hud_resources, HudButton,
+        HudHoverController, HudLayout, HudRenderState, HUD_TRIGGER_ZONE_DIP,
     };
     use super::input_raw::{
         is_altgr_paired_rmenu, is_altgr_synthetic_lctrl_ll, is_wm_key_repeat, normalize_win32_vk,
         HookKeyDecision, HookKeyFilter, KeyStateTracker, LockFreeKeyRing, RawHookKeyEvent,
-        Win32InputManager,
+        Win32InputManager, ESCAPE_SHORTCUT, MOUSE_LOCK_SHORTCUT,
     };
     use super::window::{
         compute_desired_cursor, compute_initial_client_size, compute_initial_window_rect,
-        decide_dpi_change_rect, post_ui_message, should_install_keyboard_hook,
-        spawn_win32_ui_thread, AbsoluteMouseState, DesiredCursor, SharedWindowState, WM_APP_CLOSE,
+        decide_dpi_change_rect, decide_escape_chord_outcome, extract_paths_with_query,
+        parse_hdrop_double_nul_utf16_list, parse_utf16_drop_path, post_ui_message,
+        query_hdrop_paths, should_install_keyboard_hook, spawn_win32_ui_thread,
+        AbsoluteMouseState, DesiredCursor, EscapeChordOutcome, FileDropBackend,
+        SharedWindowState, WM_APP_CLOSE, WM_APP_PRESENT,
     };
     use crate::{
-        NativePlayerConfig, NativePlayerError, NativeVideoCodec, PlayerInputEvent,
-        KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED, KEY_MODIFIER_SHIFT,
-        MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT,
+        NativePlayerConfig, NativePlayerError, NativeVideoCodec, PlayerControlEvent,
+        PlayerInputEvent, KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED,
+        KEY_MODIFIER_SHIFT, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT,
     };
 
     #[test]
@@ -1123,5 +1144,619 @@ mod tests {
             .join()
             .expect("Win32 UI thread should exit cleanly on WM_APP_CLOSE");
         assert!(shared.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_decoder_pixel_format_strict_whitelist_rejects_unsupported_formats() {
+        // 1. Hardware DXGI whitelist: ONLY NV12 and P010 are allowed.
+        assert_eq!(
+            validate_dxgi_video_format(DXGI_FORMAT_NV12).expect("NV12 must be accepted"),
+            FramePixelFormat::Nv12
+        );
+        assert_eq!(
+            validate_dxgi_video_format(DXGI_FORMAT_P010).expect("P010 must be accepted"),
+            FramePixelFormat::P010
+        );
+
+        let illegal_dxgi_formats = [
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_420_OPAQUE,
+            DXGI_FORMAT_AYUV,
+            DXGI_FORMAT_Y410,
+            DXGI_FORMAT_YUY2,
+            DXGI_FORMAT_P016,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8_UNORM,
+        ];
+        for fmt in illegal_dxgi_formats {
+            let err = validate_dxgi_video_format(fmt)
+                .expect_err("non-NV12/P010 DXGI_FORMAT must NEVER be silently cast to NV12");
+            assert!(
+                matches!(err, NativePlayerError::VideoDecodeFailed(_)),
+                "expected VideoDecodeFailed for DXGI_FORMAT({}), got {err:?}",
+                fmt.0
+            );
+        }
+
+        // 2. Real D3D11 texture GetDesc validation against the whitelist.
+        let (device, _ctx, _is_warp) = create_d3d11_device().expect("create D3D11 device");
+        let bgra_desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        unsafe {
+            let mut bgra_tex: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&bgra_desc, None, Some(&mut bgra_tex))
+                .expect("CreateTexture2D(BGRA8)");
+            let mut queried = D3D11_TEXTURE2D_DESC::default();
+            bgra_tex.unwrap().GetDesc(&mut queried);
+            assert!(matches!(
+                validate_dxgi_video_format(queried.Format),
+                Err(NativePlayerError::VideoDecodeFailed(_))
+            ));
+
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
+                Format: DXGI_FORMAT_NV12,
+                ..bgra_desc
+            };
+            let mut nv12_tex: Option<ID3D11Texture2D> = None;
+            if device
+                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
+                .is_ok()
+            {
+                let mut queried_nv12 = D3D11_TEXTURE2D_DESC::default();
+                nv12_tex.unwrap().GetDesc(&mut queried_nv12);
+                assert_eq!(
+                    validate_dxgi_video_format(queried_nv12.Format).unwrap(),
+                    FramePixelFormat::Nv12
+                );
+            }
+        }
+
+        // 3. FFmpeg pixel format ID whitelist: accepts D3D11 + safe software formats only.
+        let ids = FfmpegPixelFormatIds {
+            d3d11: 171,
+            nv12: 23,
+            p010le: 161,
+            yuv420p: 0,
+            yuv420p10le: 62,
+        };
+        assert_eq!(
+            validate_ffmpeg_pixel_format(171, ids).unwrap(),
+            ClassifiedFfmpegPixelFormat::D3d11Hardware
+        );
+        assert_eq!(
+            validate_ffmpeg_pixel_format(23, ids).unwrap(),
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::Nv12)
+        );
+        assert_eq!(
+            validate_ffmpeg_pixel_format(161, ids).unwrap(),
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::P010Le)
+        );
+        assert_eq!(
+            validate_ffmpeg_pixel_format(0, ids).unwrap(),
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::Yuv420p)
+        );
+        assert_eq!(
+            validate_ffmpeg_pixel_format(62, ids).unwrap(),
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::Yuv420p10Le)
+        );
+
+        // Unsupported formats (e.g. negative, yuv444p=5, rgb24=2, yuv422p=4, bgra=28) MUST fail.
+        for bad_pix_fmt in [-1, -42, 2, 4, 5, 28, 999] {
+            let err = validate_ffmpeg_pixel_format(bad_pix_fmt, ids)
+                .expect_err("unsupported FFmpeg pixel format must be rejected");
+            assert!(
+                matches!(err, NativePlayerError::VideoDecodeFailed(_)),
+                "expected VideoDecodeFailed for pix_fmt {bad_pix_fmt}, got {err:?}"
+            );
+        }
+
+        // Unresolved (-1) entries in whitelist MUST never match pix_fmt == -1.
+        let partial_ids = FfmpegPixelFormatIds {
+            d3d11: -1,
+            nv12: 23,
+            p010le: -1,
+            yuv420p: -1,
+            yuv420p10le: -1,
+        };
+        assert!(matches!(
+            validate_ffmpeg_pixel_format(-1, partial_ids),
+            Err(NativePlayerError::VideoDecodeFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_hud_and_keyboard_shortcut_labels_match_bindings() {
+        // 1. Canonical shortcut labels MUST match their bound (modifiers, vks) verbatim.
+        assert_eq!(
+            ESCAPE_SHORTCUT.label,
+            ESCAPE_SHORTCUT.format_from_bindings(),
+            "ESCAPE_SHORTCUT display text drifted from bound keys"
+        );
+        assert_eq!(ESCAPE_SHORTCUT.label, "Ctrl+Alt+Shift+Q");
+
+        assert_eq!(
+            MOUSE_LOCK_SHORTCUT.label,
+            MOUSE_LOCK_SHORTCUT.format_from_bindings(),
+            "MOUSE_LOCK_SHORTCUT display text drifted from bound keys"
+        );
+        assert_eq!(MOUSE_LOCK_SHORTCUT.label, "Ctrl+Alt+Shift+M/Z");
+
+        // 2. Escape and mouse-lock keybindings MUST remain completely disjoint.
+        for &vk in ESCAPE_SHORTCUT.vks {
+            assert!(
+                !MOUSE_LOCK_SHORTCUT.vks.contains(&vk),
+                "VK 0x{vk:02X} must not be bound to both escape and mouse lock"
+            );
+        }
+
+        // 3. KeyStateTracker must match every bound VK exclusively to its intended action.
+        let mut tracker = KeyStateTracker::new();
+        let _ = tracker.record_key(0xA2, false, true); // LCtrl
+        let _ = tracker.record_key(0xA4, false, true); // LAlt
+        let _ = tracker.record_key(0xA0, false, true); // LShift
+
+        for &vk in ESCAPE_SHORTCUT.vks {
+            assert!(tracker.is_escape_chord(vk, true));
+            assert!(!tracker.is_escape_chord(vk, false));
+            assert!(!tracker.is_mouse_lock_chord(vk, true));
+        }
+        for &vk in MOUSE_LOCK_SHORTCUT.vks {
+            assert!(tracker.is_mouse_lock_chord(vk, true));
+            assert!(!tracker.is_mouse_lock_chord(vk, false));
+            assert!(!tracker.is_escape_chord(vk, true));
+        }
+
+        // 4. Direct2D HUD telemetry text when mouse-locked MUST advertise M/Z and NEVER Q.
+        let mut hud_state = HudRenderState::new("Workstation".to_string(), 1920, 1080, 60, false);
+        hud_state.rtt_ms = 12;
+        assert!(
+            !hud_state.telemetry_text().contains("锁定("),
+            "unlocked HUD telemetry must not show mouse-lock badge"
+        );
+
+        hud_state.mouse_locked = true;
+        let locked_text = hud_state.telemetry_text();
+        assert_eq!(mouse_lock_shortcut_badge(), "锁定(Ctrl+Alt+Shift+M/Z)");
+        assert_eq!(escape_shortcut_badge(), "逃生(Ctrl+Alt+Shift+Q)");
+        assert!(
+            locked_text.contains(MOUSE_LOCK_SHORTCUT.label),
+            "mouse-locked HUD text `{locked_text}` must display `{}`",
+            MOUSE_LOCK_SHORTCUT.label
+        );
+        assert!(
+            locked_text.contains(&mouse_lock_shortcut_badge()),
+            "mouse-locked HUD text `{locked_text}` must contain `{}`",
+            mouse_lock_shortcut_badge()
+        );
+        assert!(
+            !locked_text.contains(ESCAPE_SHORTCUT.label),
+            "mouse-locked HUD text `{locked_text}` must NOT conflict with escape chord `{}`",
+            ESCAPE_SHORTCUT.label
+        );
+
+        // Locked layout must expand telemetry rect width so the unified M/Z badge never clips.
+        let unlocked_layout = HudLayout::compute(1280.0, false);
+        let locked_layout = HudLayout::compute(1280.0, true);
+        let unlocked_tel_w = unlocked_layout.telemetry_rect.right - unlocked_layout.telemetry_rect.left;
+        let locked_tel_w = locked_layout.telemetry_rect.right - locked_layout.telemetry_rect.left;
+        assert!(
+            locked_tel_w > unlocked_tel_w + 100.0,
+            "locked telemetry width ({locked_tel_w}) should expand cleanly over unlocked ({unlocked_tel_w})"
+        );
+
+        // 5. Progressive escape-chord decision table: unlock -> exit fullscreen -> disconnect.
+        assert_eq!(
+            decide_escape_chord_outcome(true, true),
+            EscapeChordOutcome::UnlockMouse
+        );
+        assert_eq!(
+            decide_escape_chord_outcome(true, false),
+            EscapeChordOutcome::UnlockMouse
+        );
+        assert_eq!(
+            decide_escape_chord_outcome(false, true),
+            EscapeChordOutcome::ExitFullscreen
+        );
+        assert_eq!(
+            decide_escape_chord_outcome(false, false),
+            EscapeChordOutcome::Disconnect
+        );
+    }
+
+    #[test]
+    fn test_d3d11_first_frame_presented_fires_strictly_once_after_real_present() {
+        unsafe extern "system" fn test_ffp_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let make_nv12_frame = || DecodedVideoFrame {
+            width: 64,
+            height: 64,
+            format: FramePixelFormat::Nv12,
+            color_matrix: ColorMatrix::Bt709,
+            color_range: ColorRange::Limited,
+            source: DecodedFrameSource::CpuPlanes {
+                y_plane: vec![235u8; 64 * 64],
+                y_stride: 64,
+                uv_plane: vec![128u8; 64 * 32],
+                uv_stride: 64,
+            },
+        };
+
+        // Part A: Direct D3d11Renderer + SwapChain::Present verification.
+        unsafe {
+            let hmod = GetModuleHandleW(PCWSTR::null()).expect("GetModuleHandleW");
+            let hinst = HINSTANCE(hmod.0);
+            let cls_name = w!("LinkPulseD3d11FirstFrameTestWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_ffp_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                cls_name,
+                w!("LinkPulseFirstFrameTest"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                256,
+                256,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW for FirstFramePresented test");
+
+            let rendered = Arc::new(AtomicU64::new(0));
+            let first_flag = Arc::new(AtomicBool::new(false));
+            let events = Arc::new(Mutex::new(Vec::<PlayerControlEvent>::new()));
+            let events_cb = Arc::clone(&events);
+
+            let mut renderer = D3d11Renderer::new_with_control(
+                hwnd,
+                256,
+                256,
+                96.0,
+                Arc::clone(&rendered),
+                Arc::clone(&first_flag),
+                Some(Arc::new(move |ev| {
+                    events_cb.lock().unwrap().push(ev);
+                })),
+            )
+            .expect("D3d11Renderer::new_with_control should succeed");
+
+            let hud = HudRenderState::new("ffp-test".to_string(), 64, 64, 60, false);
+
+            // 1. HUD-only present without video frame must NOT emit FirstFramePresented.
+            assert_eq!(
+                renderer.render_and_present(None, &hud, false),
+                PresentOutcome::Presented
+            );
+            assert_eq!(rendered.load(Ordering::Acquire), 0);
+            assert!(!first_flag.load(Ordering::Acquire));
+            assert!(events.lock().unwrap().is_empty());
+
+            // 2. Non-new-frame repaint must NOT emit FirstFramePresented.
+            let frame1 = make_nv12_frame();
+            assert_eq!(
+                renderer.render_and_present(Some(&frame1), &hud, false),
+                PresentOutcome::Presented
+            );
+            assert_eq!(rendered.load(Ordering::Acquire), 0);
+            assert!(!first_flag.load(Ordering::Acquire));
+            assert!(events.lock().unwrap().is_empty());
+
+            // 2b. Malformed D3D11 texture with non-NV12/P010 DXGI_FORMAT must be refused by
+            // renderer defense-in-depth and must NOT falsely emit FirstFramePresented.
+            let bad_tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut bad_tex: Option<ID3D11Texture2D> = None;
+            renderer
+                .shared_device()
+                .inner()
+                .CreateTexture2D(&bad_tex_desc, None, Some(&mut bad_tex))
+                .expect("CreateTexture2D(BGRA8) on renderer device");
+            let bad_frame = DecodedVideoFrame {
+                width: 64,
+                height: 64,
+                format: FramePixelFormat::Nv12,
+                color_matrix: ColorMatrix::Bt709,
+                color_range: ColorRange::Limited,
+                source: DecodedFrameSource::D3d11Texture {
+                    texture: SendD3d11Texture::new(bad_tex.unwrap()),
+                    array_slice: 0,
+                    _keep_alive: Box::new(()),
+                },
+            };
+            assert_eq!(
+                renderer.render_and_present(Some(&bad_frame), &hud, true),
+                PresentOutcome::Presented
+            );
+            assert_eq!(rendered.load(Ordering::Acquire), 0);
+            assert!(!first_flag.load(Ordering::Acquire));
+            assert!(events.lock().unwrap().is_empty());
+
+            // 3. First real video frame Present succeeds -> emits FirstFramePresented once!
+            assert_eq!(
+                renderer.render_and_present(Some(&frame1), &hud, true),
+                PresentOutcome::Presented
+            );
+            assert_eq!(rendered.load(Ordering::Acquire), 1);
+            assert!(first_flag.load(Ordering::Acquire));
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![PlayerControlEvent::FirstFramePresented]
+            );
+
+            // 4. Subsequent video frames & post-TDR presents MUST NOT emit a second event.
+            let frame2 = make_nv12_frame();
+            assert_eq!(
+                renderer.render_and_present(Some(&frame2), &hud, true),
+                PresentOutcome::Presented
+            );
+            assert_eq!(rendered.load(Ordering::Acquire), 2);
+            assert_eq!(events.lock().unwrap().len(), 1);
+
+            let _rebuilt_dev = renderer
+                .rebuild_after_device_lost()
+                .expect("TDR rebuild should succeed");
+            let frame3 = make_nv12_frame();
+            assert_eq!(
+                renderer.render_and_present(Some(&frame3), &hud, true),
+                PresentOutcome::Presented
+            );
+            assert_eq!(rendered.load(Ordering::Acquire), 3);
+            assert_eq!(events.lock().unwrap().len(), 1);
+
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+        }
+
+        // Part B: End-to-end Win32 UI thread wiring via SharedWindowState + config.on_control.
+        let (ffp_tx, ffp_rx) = mpsc::channel::<PlayerControlEvent>();
+        let ffp_count = Arc::new(AtomicUsize::new(0));
+        let ffp_count_cb = Arc::clone(&ffp_count);
+        let cfg = NativePlayerConfig {
+            session_id: uuid::Uuid::new_v4(),
+            device_name: "ffp-ui-thread-test".to_string(),
+            width: 64,
+            height: 64,
+            fps: 60,
+            codec: NativeVideoCodec::H264,
+            view_only: true,
+            virtual_display: false,
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(move |ev| {
+                if ev == PlayerControlEvent::FirstFramePresented {
+                    ffp_count_cb.fetch_add(1, Ordering::AcqRel);
+                    let _ = ffp_tx.send(ev);
+                }
+            }),
+            on_file_drop: None,
+        };
+        let shared = Arc::new(SharedWindowState::new(cfg));
+        let (hwnd_raw, _dev, ui_thread) =
+            spawn_win32_ui_thread(Arc::clone(&shared)).expect("spawn_win32_ui_thread");
+
+        // Submit frame 1 to UI thread and wait for real FirstFramePresented after SwapChain::Present.
+        *shared.latest_frame.lock().unwrap() = Some(make_nv12_frame());
+        post_ui_message(hwnd_raw, WM_APP_PRESENT);
+        let ev = ffp_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected FirstFramePresented from Win32 UI thread after real Present");
+        assert_eq!(ev, PlayerControlEvent::FirstFramePresented);
+        assert!(shared.first_frame_presented.load(Ordering::Acquire));
+        assert!(shared.rendered_frames.load(Ordering::Acquire) >= 1);
+
+        // Submit frame 2 and confirm rendered_frames advances while FirstFramePresented stays 1.
+        *shared.latest_frame.lock().unwrap() = Some(make_nv12_frame());
+        post_ui_message(hwnd_raw, WM_APP_PRESENT);
+        for _ in 0..100 {
+            if shared.rendered_frames.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shared.rendered_frames.load(Ordering::Acquire) >= 2);
+        assert_eq!(ffp_count.load(Ordering::Acquire), 1);
+
+        post_ui_message(hwnd_raw, WM_APP_CLOSE);
+        ui_thread.join().expect("UI thread exit cleanly");
+    }
+
+    #[test]
+    fn test_wm_dropfiles_utf16_path_parsing_hdrop_finish_and_window_accept_files() {
+        // 1. Single UTF-16 path parsing (ASCII, CJK/spaces/emoji, UNC, extended-length, NULs).
+        let to_utf16_nul = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+
+        assert_eq!(
+            parse_utf16_drop_path(&to_utf16_nul(r"C:\Users\alice\report.pdf")),
+            Some(PathBuf::from(r"C:\Users\alice\report.pdf"))
+        );
+        assert_eq!(
+            parse_utf16_drop_path(&to_utf16_nul(r"D:\工作文档\季度 报告 📄.xlsx")),
+            Some(PathBuf::from(r"D:\工作文档\季度 报告 📄.xlsx"))
+        );
+        assert_eq!(
+            parse_utf16_drop_path(&to_utf16_nul(r"\\?\C:\very\long\path\archive.tar.zst")),
+            Some(PathBuf::from(r"\\?\C:\very\long\path\archive.tar.zst"))
+        );
+        assert_eq!(
+            parse_utf16_drop_path(&to_utf16_nul(r"\\fileserver\share\demo.bin")),
+            Some(PathBuf::from(r"\\fileserver\share\demo.bin"))
+        );
+        // Embedded NUL truncates cleanly; empty/leading-NUL returns None.
+        let mut embedded_nul = "C:\\first.txt".encode_utf16().collect::<Vec<u16>>();
+        embedded_nul.push(0);
+        embedded_nul.extend("IGNORED".encode_utf16());
+        assert_eq!(
+            parse_utf16_drop_path(&embedded_nul),
+            Some(PathBuf::from(r"C:\first.txt"))
+        );
+        assert_eq!(parse_utf16_drop_path(&[]), None);
+        assert_eq!(parse_utf16_drop_path(&[0, 0]), None);
+
+        // 2. Double-NUL UTF-16 list parsing (shared with future OLE CF_HDROP upgrade).
+        let mut double_nul: Vec<u16> = Vec::new();
+        double_nul.extend(r"C:\Temp\alpha.png".encode_utf16());
+        double_nul.push(0);
+        double_nul.extend(r"E:\资料\测试文件 2.zip".encode_utf16());
+        double_nul.push(0);
+        double_nul.push(0); // double-NUL terminator
+        double_nul.extend(r"C:\TrailingGarbage.txt".encode_utf16());
+        assert_eq!(
+            parse_hdrop_double_nul_utf16_list(&double_nul),
+            vec![
+                PathBuf::from(r"C:\Temp\alpha.png"),
+                PathBuf::from(r"E:\资料\测试文件 2.zip"),
+            ]
+        );
+
+        // 3. Two-phase DragQueryFileW protocol + guaranteed DragFinish execution.
+        let simulated_files = [
+            r"C:\Users\dev\notes.md",
+            "",
+            r"D:\项目\中文 路径\视频.mp4",
+        ];
+        let simulated_wide: Vec<Vec<u16>> = simulated_files
+            .iter()
+            .map(|s| s.encode_utf16().collect())
+            .collect();
+        let finish_calls = AtomicUsize::new(0);
+        let parsed = extract_paths_with_query(
+            |idx, buf| {
+                if idx == u32::MAX {
+                    return simulated_wide.len() as u32;
+                }
+                let entry = &simulated_wide[idx as usize];
+                match buf {
+                    None => entry.len() as u32,
+                    Some(dst) => {
+                        let copy_len = entry.len().min(dst.len().saturating_sub(1));
+                        dst[..copy_len].copy_from_slice(&entry[..copy_len]);
+                        if copy_len < dst.len() {
+                            dst[copy_len] = 0;
+                        }
+                        copy_len as u32
+                    }
+                }
+            },
+            || {
+                finish_calls.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+        assert_eq!(finish_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from(r"C:\Users\dev\notes.md"),
+                PathBuf::from(r"D:\项目\中文 路径\视频.mp4"),
+            ]
+        );
+
+        // Empty drop (0 files) MUST still invoke DragFinish exactly once.
+        let empty_finish = AtomicUsize::new(0);
+        let empty_parsed = extract_paths_with_query(
+            |idx, _| if idx == u32::MAX { 0 } else { 0 },
+            || {
+                empty_finish.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+        assert!(empty_parsed.is_empty());
+        assert_eq!(empty_finish.load(Ordering::Acquire), 1);
+
+        // Null HDROP must be rejected safely without panicking.
+        let null_paths = unsafe { query_hdrop_paths(HDROP(ptr::null_mut())) };
+        assert!(null_paths.is_empty());
+
+        // 4. SharedWindowState::emit_file_drop callback gating + reserved OLE backend enum.
+        assert_ne!(FileDropBackend::WmDropFiles, FileDropBackend::OleDropTarget);
+        let dropped_batches = Arc::new(Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let dropped_cb = Arc::clone(&dropped_batches);
+        let cfg = NativePlayerConfig {
+            session_id: uuid::Uuid::new_v4(),
+            device_name: "dropfiles-test".to_string(),
+            width: 640,
+            height: 360,
+            fps: 60,
+            codec: NativeVideoCodec::H264,
+            view_only: false,
+            virtual_display: false,
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(|_| {}),
+            on_file_drop: Some(Arc::new(move |paths| {
+                dropped_cb.lock().unwrap().push(paths);
+            })),
+        };
+        let shared = Arc::new(SharedWindowState::new(cfg));
+
+        shared.emit_file_drop(Vec::new());
+        assert!(dropped_batches.lock().unwrap().is_empty());
+
+        let expected_batch = vec![
+            PathBuf::from(r"C:\Users\dev\a.txt"),
+            PathBuf::from(r"D:\文档\b.pdf"),
+        ];
+        shared.emit_file_drop(expected_batch.clone());
+        assert_eq!(*dropped_batches.lock().unwrap(), vec![expected_batch]);
+
+        // 5. Real Win32 GPU player window MUST have DragAcceptFiles (WS_EX_ACCEPTFILES) enabled.
+        let (hwnd_raw, _dev, ui_thread) =
+            spawn_win32_ui_thread(Arc::clone(&shared)).expect("spawn_win32_ui_thread");
+        let ex_style =
+            unsafe { GetWindowLongW(HWND(hwnd_raw as *mut c_void), GWL_EXSTYLE) } as u32;
+        assert_ne!(
+            ex_style & WS_EX_ACCEPTFILES.0,
+            0,
+            "native GPU player window must enable DragAcceptFiles(hwnd, true) (WS_EX_ACCEPTFILES)"
+        );
+
+        post_ui_message(hwnd_raw, WM_APP_CLOSE);
+        ui_thread.join().expect("UI thread exit cleanly");
+
+        // Drops after window close must NOT invoke on_file_drop.
+        shared.emit_file_drop(vec![PathBuf::from(r"C:\ignored-after-close.txt")]);
+        assert_eq!(dropped_batches.lock().unwrap().len(), 1);
     }
 }
