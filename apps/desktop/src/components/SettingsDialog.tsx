@@ -20,6 +20,8 @@ interface SettingsDialogProps {
   open: boolean;
   hostState: LocalHostState;
   hostRuntimeStatus: HostRuntimeStatus | null;
+  effectiveAllowRemote?: boolean;
+  togglingAllowRemote?: boolean;
   trustedClients: PairedEngineClient[];
   trustedHosts: TrustedHostRecord[];
   authPolicy: RemoteAuthPolicy;
@@ -155,6 +157,8 @@ export function SettingsDialog({
   open,
   hostState,
   hostRuntimeStatus,
+  effectiveAllowRemote,
+  togglingAllowRemote = false,
   trustedClients,
   trustedHosts,
   authPolicy,
@@ -297,6 +301,7 @@ export function SettingsDialog({
   const isControllerOnly =
     hostRuntimeStatus?.support_level === "controller_only_fallback" ||
     hostRuntimeStatus?.support_level === "unsupported";
+  const allowRemoteOn = effectiveAllowRemote ?? hostState.allow_remote;
   const policyBanner = formatAuthPolicyBanner(authPolicy);
   const statusDotClass = !hostRuntimeStatus
     ? "bg-outline"
@@ -360,24 +365,37 @@ export function SettingsDialog({
         {/* Allow Remote Toggle */}
         <div className="flex items-center justify-between gap-3 px-3.5 py-3 rounded border border-outline-variant bg-background/50">
           <div className="flex flex-col gap-0.5 min-w-0">
-            <span className="font-label text-label-md text-on-surface">允许本机被远程</span>
-            <span className="font-mono text-mono-xs text-on-surface-variant tabular-nums truncate">
-              {hostState.local_ip}:{hostRuntimeStatus?.capabilities.stream_http_port ?? hostState.host_port} · 关闭后立即断开会话并停服
+            <span
+              id="settings-allow-remote-label"
+              className="font-label text-label-md text-on-surface"
+            >
+              允许本机被远程
+            </span>
+            <span
+              id="settings-allow-remote-desc"
+              className="font-mono text-mono-xs text-on-surface-variant tabular-nums truncate"
+            >
+              {isControllerOnly
+                ? "当前设备仅支持主控模式 · 不支持开启被控"
+                : `${hostState.local_ip}:${hostRuntimeStatus?.capabilities.stream_http_port ?? hostState.host_port} · 关闭后立即断开会话并停服`}
             </span>
           </div>
           <button
             type="button"
             role="switch"
-            aria-checked={hostState.allow_remote}
-            aria-label="允许本机被远程"
+            aria-checked={allowRemoteOn}
+            aria-labelledby="settings-allow-remote-label"
+            aria-describedby="settings-allow-remote-desc"
+            aria-busy={togglingAllowRemote}
+            disabled={togglingAllowRemote}
             onClick={onToggleAllowRemote}
-            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full p-0.5 transition-colors duration-spring-switch ease-spring-switch ${
-              hostState.allow_remote ? "bg-primary" : "bg-surface-container-high"
-            }`}
+            className={`relative inline-flex h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors duration-spring-switch ease-spring-switch disabled:opacity-60 ${
+              isControllerOnly ? "cursor-not-allowed" : "cursor-pointer"
+            } ${allowRemoteOn ? "bg-primary" : "bg-surface-container-high"}`}
           >
             <span
               className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-surface shadow-sm transition-transform duration-spring-switch ease-spring-switch ${
-                hostState.allow_remote ? "translate-x-4" : "translate-x-0"
+                allowRemoteOn ? "translate-x-4" : "translate-x-0"
               }`}
             />
           </button>
@@ -494,6 +512,7 @@ export function SettingsDialog({
             <button
               type="button"
               aria-expanded={trustSectionOpen}
+              aria-controls="settings-trusted-devices-panel"
               onClick={() => setTrustSectionOpen((prev) => !prev)}
               className="flex-1 flex items-center gap-2 text-left text-on-surface hover:text-primary transition-colors duration-state-change"
             >
@@ -522,6 +541,7 @@ export function SettingsDialog({
           <AnimatePresence initial={false}>
             {trustSectionOpen && (
               <motion.div
+                id="settings-trusted-devices-panel"
                 initial={{ height: 0, opacity: 0 }}
                 animate={{ height: "auto", opacity: 1 }}
                 exit={{ height: 0, opacity: 0 }}
@@ -567,6 +587,8 @@ export function SettingsDialog({
                                 <button
                                   type="button"
                                   disabled={busy}
+                                  aria-pressed={preset === "full_control"}
+                                  aria-label={`将 ${client.name} 设为完整控制`}
                                   onClick={() => void handleClientPreset(client, "full")}
                                   className={`px-2 py-1 rounded font-label text-label-sm transition-colors duration-state-change disabled:opacity-50 ${
                                     preset === "full_control"
@@ -579,6 +601,8 @@ export function SettingsDialog({
                                 <button
                                   type="button"
                                   disabled={busy}
+                                  aria-pressed={preset === "view_only"}
+                                  aria-label={`将 ${client.name} 设为仅观看`}
                                   onClick={() => void handleClientPreset(client, "view")}
                                   className={`px-2 py-1 rounded font-label text-label-sm transition-colors duration-state-change disabled:opacity-50 ${
                                     preset === "view_only"
@@ -591,6 +615,7 @@ export function SettingsDialog({
                                 <button
                                   type="button"
                                   disabled={busy}
+                                  aria-label={`解除对 ${client.name} 的信任`}
                                   onClick={() => void handleRevoke(client.uuid)}
                                   className="px-2 py-1 rounded font-label text-label-sm text-error hover:bg-error-container/70 disabled:opacity-50 transition-colors duration-state-change"
                                 >
@@ -631,6 +656,7 @@ export function SettingsDialog({
                             </div>
                             <button
                               type="button"
+                              aria-label={`移除已信任主机 ${host.name}`}
                               onClick={() => void onRemoveTrustedHost(host.device_id)}
                               className="px-2 py-1 rounded font-label text-label-sm text-error hover:bg-error-container/70 transition-colors duration-state-change shrink-0"
                             >

@@ -345,6 +345,16 @@ export interface NativeSessionDescriptor {
 
 export type AppScreen = "devices" | "login" | "session";
 
+export type NoticeTone = "info" | "warning" | "error";
+
+export interface DiagnosticNotice {
+  id: number;
+  tone: NoticeTone;
+  title: string;
+  message: string;
+  timestamp: string;
+}
+
 export const QUALITY_META: Record<
   QualityPreset,
   { index: number; label: string; resolutionTag: string; fps: number }

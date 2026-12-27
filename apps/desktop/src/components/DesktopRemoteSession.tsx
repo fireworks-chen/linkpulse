@@ -7,6 +7,7 @@ interface DesktopRemoteSessionProps {
   device: DeviceInfo;
   quality: QualityPreset;
   viewOnly: boolean;
+  virtualDisplay?: boolean;
   onChangeQuality: (quality: QualityPreset) => void;
   onDisconnect: () => void;
 }
@@ -17,11 +18,12 @@ export function DesktopRemoteSession({
   device,
   quality,
   viewOnly,
+  virtualDisplay: initialVirtualDisplay = false,
   onChangeQuality,
   onDisconnect,
 }: DesktopRemoteSessionProps) {
   const [isToolbarOpen, setIsToolbarOpen] = useState(true);
-  const [virtualDisplay, setVirtualDisplay] = useState(device.capabilities.virtual_display);
+  const [virtualDisplay, setVirtualDisplay] = useState(initialVirtualDisplay);
   const [soundOn, setSoundOn] = useState(true);
   const [keyboardCapture, setKeyboardCapture] = useState(!viewOnly);
   const [isFullscreen, setIsFullscreen] = useState(false);

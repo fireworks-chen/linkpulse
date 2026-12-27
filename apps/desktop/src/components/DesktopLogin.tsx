@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { encode as encodeQr } from "uqr";
 import {
   createQrLogin,
@@ -54,45 +62,73 @@ export function DesktopLogin({
   const [qrStatus, setQrStatus] = useState<QrSessionState>("pending");
   const [qrLoading, setQrLoading] = useState(false);
 
+  const onLoginSuccessRef = useRef(onLoginSuccess);
+  const qrLoadSeqRef = useRef(0);
+  const accountTabRef = useRef<HTMLButtonElement>(null);
+  const qrTabRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    onLoginSuccessRef.current = onLoginSuccess;
+  }, [onLoginSuccess]);
+
   useEffect(() => {
     setServerDraft(serverUrl);
   }, [serverUrl]);
 
+  useEffect(() => {
+    return () => {
+      qrLoadSeqRef.current += 1;
+    };
+  }, []);
+
   const loadQrSession = useCallback(async () => {
+    const seq = ++qrLoadSeqRef.current;
     setQrLoading(true);
     setNotice("");
     try {
       const created = await createQrLogin();
+      if (seq !== qrLoadSeqRef.current) return;
       setQrSession(created);
       setQrStatus("pending");
     } catch (err) {
+      if (seq !== qrLoadSeqRef.current) return;
       setQrSession(null);
       setNoticeTone("error");
       setNotice(
         err instanceof Error ? err.message : "无法获取扫码会话，请检查控制服务器地址"
       );
     } finally {
-      setQrLoading(false);
+      if (seq === qrLoadSeqRef.current) {
+        setQrLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (mode !== "qr") return;
+    if (mode !== "qr") {
+      qrLoadSeqRef.current += 1;
+      return;
+    }
     void loadQrSession();
   }, [mode, serverUrl, loadQrSession]);
 
+  const activeQrId = qrSession?.qr_id ?? null;
+
   useEffect(() => {
-    if (mode !== "qr" || !qrSession || qrStatus !== "pending") return;
+    if (mode !== "qr" || !activeQrId || qrStatus !== "pending") return;
 
     let cancelled = false;
+    let inFlight = false;
     const timer = window.setInterval(async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
-        const res = await pollQrLogin(qrSession.qr_id);
+        const res = await pollQrLogin(activeQrId);
         if (cancelled) return;
         setQrStatus(res.status);
         if (res.status === "confirmed" && res.auth) {
           window.clearInterval(timer);
-          onLoginSuccess(res.auth);
+          onLoginSuccessRef.current(res.auth);
         } else if (res.status === "expired") {
           window.clearInterval(timer);
           setNoticeTone("info");
@@ -100,6 +136,8 @@ export function DesktopLogin({
         }
       } catch {
         // Keep polling quietly on transient network hiccups.
+      } finally {
+        inFlight = false;
       }
     }, 2000);
 
@@ -107,7 +145,7 @@ export function DesktopLogin({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [mode, qrSession, qrStatus, onLoginSuccess]);
+  }, [mode, activeQrId, qrStatus]);
 
   const qrSvg = useMemo(() => {
     const payload = qrSession?.qr_payload ?? "linkpulse://qr-login/preview";
@@ -154,6 +192,26 @@ export function DesktopLogin({
     } catch (err) {
       setNoticeTone("error");
       setNotice(err instanceof Error ? err.message : "服务器地址无效");
+    }
+  };
+
+  const handleModeTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      const next = mode === "account" ? "qr" : "account";
+      setMode(next);
+      setNotice("");
+      (next === "account" ? accountTabRef : qrTabRef).current?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setMode("account");
+      setNotice("");
+      accountTabRef.current?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setMode("qr");
+      setNotice("");
+      qrTabRef.current?.focus();
     }
   };
 
@@ -244,6 +302,7 @@ export function DesktopLogin({
             className="relative grid grid-cols-2 p-0.5 rounded bg-surface-container-low border border-outline-variant"
             role="tablist"
             aria-label="登录方式"
+            onKeyDown={handleModeTabKeyDown}
           >
             <div
               className="seg-thumb absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-sm bg-surface shadow-sm"
@@ -251,11 +310,13 @@ export function DesktopLogin({
               aria-hidden="true"
             />
             <button
+              ref={accountTabRef}
               id="tab-account"
               type="button"
               role="tab"
               aria-selected={mode === "account"}
               aria-controls="panel-account"
+              tabIndex={mode === "account" ? 0 : -1}
               onClick={() => {
                 setMode("account");
                 setNotice("");
@@ -267,11 +328,13 @@ export function DesktopLogin({
               账号登录
             </button>
             <button
+              ref={qrTabRef}
               id="tab-qr"
               type="button"
               role="tab"
               aria-selected={mode === "qr"}
               aria-controls="panel-qr"
+              tabIndex={mode === "qr" ? 0 : -1}
               onClick={() => {
                 setMode("qr");
                 setNotice("");
