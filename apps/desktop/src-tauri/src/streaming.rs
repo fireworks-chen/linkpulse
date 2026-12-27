@@ -739,6 +739,10 @@ pub struct LiveStreamingController {
     /// Redeemed remote-assist grants keyed by `target_device_id`, consumed directly by
     /// `start_session` so assist streams use the exact redeemed grant without requesting a second one.
     redeemed_assist_grants: Arc<Mutex<HashMap<String, AssistRedeemResponse>>>,
+    /// Single-consumption cache of verified remote-assist grants keyed by `session_id` (C12).
+    /// Ensures a redeemed assist `SessionGrant` is consumed ONCE across streaming and `:48191`
+    /// business bus authorization rather than failing on duplicate `/consume` calls.
+    consumed_assist_grants: Arc<Mutex<HashMap<Uuid, VerifiedConsumedGrant>>>,
     /// Tracks the virtual display mode of the last launched session per `target_device_id`,
     /// so reconnects only `/cancel` when virtual-display topology actually changes.
     last_launched_virtual_display: Arc<Mutex<HashMap<String, bool>>>,
@@ -758,6 +762,7 @@ impl LiveStreamingController {
             active: Arc::new(Mutex::new(None)),
             pending_attempt: Arc::new(Mutex::new(None)),
             redeemed_assist_grants: Arc::new(Mutex::new(HashMap::new())),
+            consumed_assist_grants: Arc::new(Mutex::new(HashMap::new())),
             last_launched_virtual_display: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -817,18 +822,69 @@ impl LiveStreamingController {
         guard.remove(target)
     }
 
+    /// Records a verified single-consumed remote-assist grant so neither `streaming.rs` nor
+    /// `business_commands.rs` attempts to re-consume an already-consumed single-use grant (C12).
+    pub(crate) fn record_consumed_assist_grant(&self, mut verified: VerifiedConsumedGrant) {
+        let now = Utc::now();
+        let canonical_prefix = format!("consumed:{}:", verified.session_id);
+        if !verified.proof_signature.starts_with(&canonical_prefix) {
+            verified.proof_signature = format!(
+                "consumed:{}:{}",
+                verified.session_id, verified.controller_spki_sha256
+            );
+        }
+        if let Ok(mut guard) = self.consumed_assist_grants.lock() {
+            guard.retain(|_, entry| entry.expires_at > now);
+            if verified.expires_at > now {
+                guard.insert(verified.session_id, verified);
+            }
+        }
+    }
+
+    /// Returns a verified, unexpired consumed remote-assist grant for `session_id`, if already
+    /// consumed through the single authoritative path (C12).
+    pub(crate) fn consumed_assist_grant(
+        &self,
+        session_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Option<VerifiedConsumedGrant> {
+        let mut guard = self.consumed_assist_grants.lock().ok()?;
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard.get(&session_id).cloned()
+    }
+
+    /// Returns `true` if `session_id` already has a verified, unexpired single-consumed assist grant.
+    #[allow(dead_code)]
+    pub(crate) fn is_assist_grant_consumed(&self, session_id: Uuid, now: DateTime<Utc>) -> bool {
+        self.consumed_assist_grant(session_id, now).is_some()
+    }
+
     /// Removes any cached redeemed assist grant matching `assist_id` or `session_id` on revoke/expiry.
     pub(crate) fn remove_redeemed_assist_grant(
         &self,
         assist_id: Uuid,
         session_id: Option<Uuid>,
     ) {
+        let mut removed_sids = Vec::new();
+        if let Some(sid) = session_id {
+            removed_sids.push(sid);
+        }
         if let Ok(mut guard) = self.redeemed_assist_grants.lock() {
             guard.retain(|_, entry| {
                 let id_match = entry.assist_id == assist_id;
                 let sid_match = session_id.is_some_and(|sid| entry.grant.session_id == sid);
-                !(id_match || sid_match)
+                if id_match || sid_match {
+                    removed_sids.push(entry.grant.session_id);
+                    false
+                } else {
+                    true
+                }
             });
+        }
+        if let Ok(mut guard) = self.consumed_assist_grants.lock() {
+            for sid in removed_sids {
+                guard.remove(&sid);
+            }
         }
     }
 
@@ -837,6 +893,9 @@ impl LiveStreamingController {
         &self,
         now: DateTime<Utc>,
     ) -> Vec<AssistRedeemResponse> {
+        if let Ok(mut consumed_guard) = self.consumed_assist_grants.lock() {
+            consumed_guard.retain(|_, entry| entry.expires_at > now);
+        }
         let Ok(mut guard) = self.redeemed_assist_grants.lock() else {
             return Vec::new();
         };
@@ -1323,6 +1382,7 @@ impl LiveStreamingController {
                 lan_ctrl_port,
                 trusted_spki.clone(),
                 pre_redeemed_grant,
+                Some(&self.consumed_assist_grants),
             ),
         )
         .await
@@ -2740,14 +2800,14 @@ impl LiveStreamingController {
 }
 
 #[derive(Debug, Clone)]
-struct VerifiedConsumedGrant {
-    session_id: Uuid,
-    account_id: String,
-    target_device_id: String,
-    controller_spki_sha256: String,
-    expires_at: DateTime<Utc>,
-    proof_signature: String,
-    allowed_permissions: SessionPermission,
+pub(crate) struct VerifiedConsumedGrant {
+    pub(crate) session_id: Uuid,
+    pub(crate) account_id: String,
+    pub(crate) target_device_id: String,
+    pub(crate) controller_spki_sha256: String,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) proof_signature: String,
+    pub(crate) allowed_permissions: SessionPermission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3334,6 +3394,156 @@ fn build_window_drop_transfer_requests(paths: Vec<PathBuf>) -> Vec<TransferReque
         .collect()
 }
 
+/// Authoritative single-consumption helper for redeemed remote-assist `SessionGrant`s (C12).
+///
+/// - If `grant.session_id` was ALREADY verified & consumed through either `streaming.rs` or the
+///   `:48191` business bus (`consumed_assist_cache`), reuses that verified unexpired result WITHOUT
+///   issuing a duplicate doomed `POST /api/v1/sessions/{id}/consume` request.
+/// - Otherwise consumes the grant ONCE with the authenticated redeemer's Bearer credentials
+///   (aligned with `linkpulse-server`'s `redeemer_user_id` authorization), enforces the server's
+///   authoritative `expires_at`, and records the verified result in `consumed_assist_cache`.
+#[allow(clippy::too_many_arguments)]
+async fn consume_redeemed_assist_grant_once(
+    grant: &SessionGrant,
+    target_device_id: &str,
+    client_spki: &str,
+    authenticated: bool,
+    server_url: &str,
+    local_account_id: Option<&str>,
+    credential_store: &dyn CredentialStore,
+    consumed_assist_cache: Option<&Arc<Mutex<HashMap<Uuid, VerifiedConsumedGrant>>>>,
+) -> Result<(VerifiedConsumedGrant, bool), String> {
+    let now = Utc::now();
+    validate_session_grant_locally(grant, target_device_id, client_spki, now)?;
+
+    // Check single-consumption cache first so an already-consumed assist grant is NEVER re-consumed.
+    if let Some(cache) = consumed_assist_cache {
+        let cached_opt = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, entry| entry.expires_at > now);
+            guard.get(&grant.session_id).cloned()
+        };
+        if let Some(cached) = cached_opt {
+            if cached.target_device_id != target_device_id
+                || !cached
+                    .controller_spki_sha256
+                    .trim()
+                    .eq_ignore_ascii_case(client_spki)
+            {
+                return Err(
+                    "已核销远程协助缓存的目标设备或主控证书指纹不匹配，已按 Fail-Closed 拒绝"
+                        .to_string(),
+                );
+            }
+            if now >= cached.expires_at {
+                return Err("已核销的远程协助会话授权已过期".to_string());
+            }
+            let effective_allowed = grant
+                .allowed_permissions
+                .intersect(&cached.allowed_permissions);
+            if !effective_allowed.view {
+                return Err("远程协助授权未包含观看权限，已拒绝连接".to_string());
+            }
+            return Ok((
+                VerifiedConsumedGrant {
+                    expires_at: cached.expires_at.min(grant.expires_at),
+                    allowed_permissions: effective_allowed,
+                    ..cached
+                },
+                authenticated,
+            ));
+        }
+    }
+
+    let (verified, has_signaling) = if authenticated {
+        let access_token = credential_store
+            .load()
+            .map_err(|err| format!("读取账号登录凭据失败: {err}"))?
+            .access_token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "账号登录凭据缺失，无法核销远程协助会话令牌".to_string())?;
+
+        let consumed = consume_session_grant_http(
+            server_url,
+            &access_token,
+            grant.session_id,
+            &grant.token,
+            client_spki,
+        )
+        .await
+        .map_err(|err| match classify_session_grant_failure(&err, RemoteAuthPolicy::SameAccountRequired) {
+            GrantFallbackDecision::Reject(msg) => msg,
+            GrantFallbackDecision::AllowLanFallback => format!("核销远程协助会话令牌失败: {err}"),
+        })?;
+
+        if !consumed.valid
+            || consumed.session_id != grant.session_id
+            || consumed.target_device_id != target_device_id
+        {
+            return Err("控制服务器远程协助会话令牌核销未通过或目标不匹配".to_string());
+        }
+        if let Some(ref resp_spki) = consumed.controller_spki_sha256 {
+            if !resp_spki.trim().eq_ignore_ascii_case(client_spki) {
+                return Err("远程协助核销响应绑定的主控证书指纹与本机不匹配".to_string());
+            }
+        }
+
+        // Honor authoritative server-returned `consumed.expires_at` (never extending grant expiry).
+        let effective_expires_at = match consumed.expires_at {
+            Some(server_exp) => server_exp.min(grant.expires_at),
+            None => grant.expires_at,
+        };
+        if Utc::now() >= effective_expires_at {
+            return Err("控制服务器返回的远程协助会话授权已过期".to_string());
+        }
+
+        let grant_allowed = grant
+            .allowed_permissions
+            .intersect(&consumed.allowed_permissions);
+        if !grant_allowed.view {
+            return Err("远程协助授权未包含观看权限，已拒绝连接".to_string());
+        }
+
+        (
+            VerifiedConsumedGrant {
+                session_id: grant.session_id,
+                account_id: local_account_id.unwrap_or_default().to_string(),
+                target_device_id: grant.target_device_id.clone(),
+                controller_spki_sha256: client_spki.to_string(),
+                expires_at: effective_expires_at,
+                proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
+                allowed_permissions: grant_allowed,
+            },
+            true,
+        )
+    } else {
+        // Pure offline/local assist redemption: directly honor the validated assist grant.
+        if !grant.allowed_permissions.view {
+            return Err("远程协助授权未包含观看权限，已拒绝连接".to_string());
+        }
+        (
+            VerifiedConsumedGrant {
+                session_id: grant.session_id,
+                account_id: local_account_id.unwrap_or_default().to_string(),
+                target_device_id: grant.target_device_id.clone(),
+                controller_spki_sha256: client_spki.to_string(),
+                expires_at: grant.expires_at,
+                proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
+                allowed_permissions: grant.allowed_permissions,
+            },
+            false,
+        )
+    };
+
+    if let Some(cache) = consumed_assist_cache {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard.insert(verified.session_id, verified.clone());
+    }
+
+    Ok((verified, has_signaling))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_session_route(
     request: &SessionRequest,
@@ -3351,6 +3561,7 @@ async fn prepare_session_route(
     lan_ctrl_port: u16,
     expected_host_spki: Option<String>,
     pre_redeemed_grant: Option<SessionGrant>,
+    consumed_assist_cache: Option<&Arc<Mutex<HashMap<Uuid, VerifiedConsumedGrant>>>>,
 ) -> Result<PreparedSessionRoute, String> {
     let mut candidates: Vec<ConnectionCandidate> = Vec::new();
     let mut session_id = Uuid::new_v4();
@@ -3361,84 +3572,24 @@ async fn prepare_session_route(
     let local_account_id = auth_state.user.as_ref().map(|u| u.user_id.clone());
 
     if let Some(grant) = pre_redeemed_grant {
-        // C12: Consume the exact redeemed remote-assist `SessionGrant` directly rather than
-        // requesting a second unrelated grant from `/api/v1/sessions`.
-        validate_session_grant_locally(
+        // C12: Consume the exact redeemed remote-assist `SessionGrant` through ONE authoritative
+        // single-consumption path (caching the verified result so it is never double-consumed).
+        let (verified, signaling_ok) = consume_redeemed_assist_grant_once(
             &grant,
             &request.target_device_id,
             client_spki,
-            Utc::now(),
-        )?;
+            auth_state.authenticated,
+            &engine.server_url(),
+            local_account_id.as_deref(),
+            credential_store,
+            consumed_assist_cache,
+        )
+        .await?;
 
-        if auth_state.authenticated {
-            let access_token = credential_store
-                .load()
-                .map_err(|err| format!("读取账号登录凭据失败: {err}"))?
-                .access_token
-                .filter(|t| !t.trim().is_empty())
-                .ok_or_else(|| "账号登录凭据缺失，无法核销远程协助会话令牌".to_string())?;
-
-            let consumed = consume_session_grant_http(
-                &engine.server_url(),
-                &access_token,
-                grant.session_id,
-                &grant.token,
-                client_spki,
-            )
-            .await
-            .map_err(|err| match classify_session_grant_failure(&err, RemoteAuthPolicy::SameAccountRequired) {
-                GrantFallbackDecision::Reject(msg) => msg,
-                GrantFallbackDecision::AllowLanFallback => format!("核销远程协助会话令牌失败: {err}"),
-            })?;
-
-            if !consumed.valid
-                || consumed.session_id != grant.session_id
-                || consumed.target_device_id != request.target_device_id
-            {
-                return Err("控制服务器远程协助会话令牌核销未通过或目标不匹配".to_string());
-            }
-            if let Some(ref resp_spki) = consumed.controller_spki_sha256 {
-                if !resp_spki.trim().eq_ignore_ascii_case(client_spki) {
-                    return Err("远程协助核销响应绑定的主控证书指纹与本机不匹配".to_string());
-                }
-            }
-
-            let grant_allowed = grant
-                .allowed_permissions
-                .intersect(&consumed.allowed_permissions);
-            if !grant_allowed.view {
-                return Err("远程协助授权未包含观看权限，已拒绝连接".to_string());
-            }
-
-            session_id = grant.session_id;
-            has_control_signaling = true;
-            candidates.extend(grant.candidates.clone());
-            verified_grant = Some(VerifiedConsumedGrant {
-                session_id: grant.session_id,
-                account_id: local_account_id.clone().unwrap_or_default(),
-                target_device_id: grant.target_device_id.clone(),
-                controller_spki_sha256: client_spki.to_string(),
-                expires_at: grant.expires_at,
-                proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
-                allowed_permissions: grant_allowed,
-            });
-        } else {
-            // Pure offline/local assist redemption: directly honor the validated assist grant.
-            if !grant.allowed_permissions.view {
-                return Err("远程协助授权未包含观看权限，已拒绝连接".to_string());
-            }
-            session_id = grant.session_id;
-            candidates.extend(grant.candidates.clone());
-            verified_grant = Some(VerifiedConsumedGrant {
-                session_id: grant.session_id,
-                account_id: local_account_id.clone().unwrap_or_default(),
-                target_device_id: grant.target_device_id.clone(),
-                controller_spki_sha256: client_spki.to_string(),
-                expires_at: grant.expires_at,
-                proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
-                allowed_permissions: grant.allowed_permissions,
-            });
-        }
+        session_id = verified.session_id;
+        has_control_signaling = signaling_ok;
+        candidates.extend(grant.candidates.clone());
+        verified_grant = Some(verified);
     } else if auth_state.authenticated {
         match engine.request_session_grant(request).await {
             Ok((grant, _resolved)) => {
@@ -3480,6 +3631,14 @@ async fn prepare_session_route(
                             }
                         }
 
+                        let effective_expires_at = match consumed.expires_at {
+                            Some(server_exp) => server_exp.min(grant.expires_at),
+                            None => grant.expires_at,
+                        };
+                        if Utc::now() >= effective_expires_at {
+                            return Err("控制服务器核销的会话授权已过期，已拒绝连接".to_string());
+                        }
+
                         let grant_allowed = grant
                             .allowed_permissions
                             .intersect(&consumed.allowed_permissions);
@@ -3497,7 +3656,7 @@ async fn prepare_session_route(
                             account_id: local_account_id.clone().unwrap_or_default(),
                             target_device_id: grant.target_device_id.clone(),
                             controller_spki_sha256: client_spki.to_string(),
-                            expires_at: grant.expires_at,
+                            expires_at: effective_expires_at,
                             proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
                             allowed_permissions: grant_allowed,
                         });
@@ -5944,7 +6103,8 @@ mod tests {
             DEFAULT_LINKPULSE_HTTPS_PORT,
             DEFAULT_LINKPULSE_LAN_CTRL_PORT,
             Some(target_spki.to_string()),
-            Some(consumed_from_cache.grant),
+            Some(consumed_from_cache.grant.clone()),
+            Some(&ctrl.consumed_assist_grants),
         )
         .await
         .expect("prepare_session_route must consume pre-redeemed assist grant");
@@ -5959,6 +6119,240 @@ mod tests {
             paths[0].starts_with(&format!("POST /api/v1/sessions/{assist_session_id}/consume ")),
             "expected direct consume of assist grant, saw: {paths:?}"
         );
+
+        // C12 single-consumption guarantee: re-entering prepare_session_route with the SAME
+        // already-consumed assist grant MUST reuse the cached VerifiedConsumedGrant with ZERO
+        // additional HTTP /consume calls (even after mock server stopped!).
+        let prep_reused = prepare_session_route(
+            &req,
+            &engine,
+            mem_store.as_ref(),
+            &route_selector,
+            None,
+            None,
+            "Assist Host",
+            "ctrl-helper",
+            spki,
+            RemoteAuthPolicy::SameAccountRequired,
+            DEFAULT_LINKPULSE_HTTP_PORT,
+            DEFAULT_LINKPULSE_HTTPS_PORT,
+            DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+            Some(target_spki.to_string()),
+            Some(consumed_from_cache.grant.clone()),
+            Some(&ctrl.consumed_assist_grants),
+        )
+        .await
+        .expect("single-consumption cache must satisfy subsequent prepare without re-consuming");
+        assert_eq!(prep_reused.session_id, assist_session_id);
+        assert!(prep_reused.effective_permission.tools.file_upload);
+        assert_eq!(
+            seen_paths.lock().unwrap().len(),
+            1,
+            "C12 violation: redeemed assist grant must NEVER be consumed more than once"
+        );
+
+        // Revoking removes the cached consumed grant immediately so it cannot be reused.
+        ctrl.remove_redeemed_assist_grant(assist_id, Some(assist_session_id));
+        assert!(
+            ctrl.consumed_assist_grant(assist_session_id, Utc::now()).is_none(),
+            "C12: remove_redeemed_assist_grant must purge single-consume cache"
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c12_single_consume_respects_bus_preconsumption_and_rejects_expired_server_expiry() {
+        use linkpulse_core::storage::PersistedState;
+        use linkpulse_core::{DeviceRole, EngineConfig};
+        use linkpulse_proto::{QualityPreset, ToolPermission, UserProfile};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let spki = "spki-9999999999999999999999999999999999999999999999999999999999999999";
+        let target_spki = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let now = Utc::now();
+
+        let dir = std::env::temp_dir().join(format!("lp-stream-c12-single-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Mock Control Server returning an ALREADY-EXPIRED authoritative `expires_at` for expired test.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let expired_sid = Uuid::new_v4();
+        let expired_resp = serde_json::to_string(&ConsumeSessionResponse {
+            valid: true,
+            session_id: expired_sid,
+            target_device_id: "assist-host-2".to_string(),
+            controller_spki_sha256: Some(spki.to_string()),
+            allowed_permissions: SessionPermission::view_only(),
+            expires_at: Some(now - chrono::Duration::seconds(5)),
+        })
+        .unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                text.to_ascii_lowercase()
+                    .contains("authorization: bearer jwt-redeemer-user-b"),
+                "C12: consume must authenticate with redeemer Bearer token"
+            );
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                expired_resp.len(),
+                expired_resp
+            );
+            sock.write_all(http.as_bytes()).await.unwrap();
+        });
+
+        let mem_store = Arc::new(MemoryCredentialStore::default());
+        mem_store
+            .save(&PersistedState {
+                server_url: format!("http://{addr}"),
+                access_token: Some("jwt-redeemer-user-b".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-b-redeemer".to_string(),
+                    account: "userb@example.com".to_string(),
+                    display_name: "User B".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "ctrl-user-b".to_string(),
+                device_name: Some("User B Laptop".to_string()),
+            })
+            .unwrap();
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.role = DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, mem_store.clone())
+            .await
+            .expect("start engine");
+
+        let id = Arc::new(ClientIdentity::generate_ephemeral().expect("id"));
+        let ctrl = LiveStreamingController::new(id, mem_store.clone(), None);
+        let route_selector = UnifiedRouteSelector::new();
+
+        // 1. Server-returned expired `consumed.expires_at` MUST fail closed!
+        let expired_grant = SessionGrant {
+            session_id: expired_sid,
+            target_device_id: "assist-host-2".to_string(),
+            token: "lpa_expired_srv_token".to_string(),
+            expires_at: now + chrono::Duration::minutes(10),
+            candidates: vec![ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: "192.168.1.88:48189".to_string(),
+                priority: 100,
+            }],
+            controller_spki_sha256: Some(spki.to_string()),
+            allowed_permissions: SessionPermission::view_only(),
+            revoked: false,
+        };
+        let req_expired = SessionRequest {
+            target_device_id: "assist-host-2".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: true,
+            virtual_display: false,
+            client_width: 1280,
+            client_height: 720,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: Some("User B Laptop".to_string()),
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: Some(SessionPermission::view_only()),
+        };
+        let err = prepare_session_route(
+            &req_expired,
+            &engine,
+            mem_store.as_ref(),
+            &route_selector,
+            None,
+            None,
+            "Assist Host 2",
+            "ctrl-user-b",
+            spki,
+            RemoteAuthPolicy::SameAccountRequired,
+            DEFAULT_LINKPULSE_HTTP_PORT,
+            DEFAULT_LINKPULSE_HTTPS_PORT,
+            DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+            Some(target_spki.to_string()),
+            Some(expired_grant),
+            Some(&ctrl.consumed_assist_grants),
+        )
+        .await
+        .err()
+        .expect("server-expired consumed.expires_at must fail closed");
+        assert!(err.contains("过期"), "unexpected error: {err}");
+        srv.await.unwrap();
+
+        // 2. Grant already consumed via `:48191` bus (recorded on LiveStreamingController) MUST
+        //    succeed in `prepare_session_route` WITHOUT touching the now-closed Control Server!
+        let bus_sid = Uuid::new_v4();
+        let bus_perms = SessionPermission {
+            view: true,
+            input: true,
+            tools: ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            },
+        };
+        ctrl.record_consumed_assist_grant(VerifiedConsumedGrant {
+            session_id: bus_sid,
+            account_id: "user-b-redeemer".to_string(),
+            target_device_id: "assist-host-2".to_string(),
+            controller_spki_sha256: spki.to_string(),
+            expires_at: now + chrono::Duration::minutes(5),
+            proof_signature: format!("consumed:{bus_sid}:{spki}"),
+            allowed_permissions: bus_perms,
+        });
+        let bus_grant = SessionGrant {
+            session_id: bus_sid,
+            target_device_id: "assist-host-2".to_string(),
+            token: "lpa_already_consumed_by_bus".to_string(),
+            expires_at: now + chrono::Duration::minutes(10),
+            candidates: vec![ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: "192.168.1.88:48189".to_string(),
+                priority: 100,
+            }],
+            controller_spki_sha256: Some(spki.to_string()),
+            allowed_permissions: bus_perms,
+            revoked: false,
+        };
+        let req_bus = SessionRequest {
+            requested_permissions: Some(bus_perms),
+            view_only: false,
+            ..req_expired
+        };
+        let prep_bus = prepare_session_route(
+            &req_bus,
+            &engine,
+            mem_store.as_ref(),
+            &route_selector,
+            None,
+            None,
+            "Assist Host 2",
+            "ctrl-user-b",
+            spki,
+            RemoteAuthPolicy::SameAccountRequired,
+            DEFAULT_LINKPULSE_HTTP_PORT,
+            DEFAULT_LINKPULSE_HTTPS_PORT,
+            DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+            Some(target_spki.to_string()),
+            Some(bus_grant),
+            Some(&ctrl.consumed_assist_grants),
+        )
+        .await
+        .expect("bus pre-consumed assist grant must reuse single-consume record cleanly");
+        assert_eq!(prep_bus.session_id, bus_sid);
+        assert!(prep_bus.effective_permission.tools.terminal);
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

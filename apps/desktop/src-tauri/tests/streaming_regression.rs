@@ -1515,3 +1515,92 @@ fn c13_session_grant_revoked_wire_contract_roundtrip() {
         serde_json::from_str(&wire).expect("deserialize SessionGrantRevoked");
     assert_eq!(decoded, msg);
 }
+
+// ===========================================================================
+// Test 9: Wave 5 N01 + C03 + C04 tool-only SessionPermission & ConsumeSessionResponse
+//         end-to-end contract across all four `:48191` tools
+// ===========================================================================
+
+#[test]
+fn w5_n01_c04_tool_only_session_permission_and_consume_response_contract() {
+    use linkpulse_proto::{BusStreamKind, ConsumeSessionResponse};
+
+    let tool_scopes = [
+        (
+            BusStreamKind::Terminal,
+            ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            },
+        ),
+        (
+            BusStreamKind::Forward,
+            ToolPermission {
+                port_mapping: true,
+                ..ToolPermission::none()
+            },
+        ),
+        (
+            BusStreamKind::Clipboard,
+            ToolPermission {
+                clipboard_read: true,
+                clipboard_write: true,
+                ..ToolPermission::none()
+            },
+        ),
+        (
+            BusStreamKind::Transfer,
+            ToolPermission {
+                file_upload: true,
+                file_download: true,
+                ..ToolPermission::none()
+            },
+        ),
+    ];
+
+    for (kind, tools) in tool_scopes {
+        let requested = SessionPermission::tools_only(tools);
+        // N01: `view_only = requested.view && !requested.input` is FALSE for tool-only sessions,
+        // AND even if a legacy caller passed `view_only = true`, `resolve_requested` MUST preserve
+        // `tools` cleanly while enforcing `input = false`!
+        let derived_view_only = requested.view && !requested.input;
+        assert!(!derived_view_only);
+
+        let resolved_false =
+            SessionPermission::resolve_requested(derived_view_only, Some(requested))
+                .expect("tool-only scope with view_only=false must resolve");
+        assert!(!resolved_false.view);
+        assert!(!resolved_false.input);
+        assert_eq!(resolved_false.tools, tools);
+        assert!(resolved_false.tools.allows_stream(kind));
+
+        let resolved_true = SessionPermission::resolve_requested(true, Some(requested))
+            .expect("tool-only scope even with legacy view_only=true must preserve tools");
+        assert!(!resolved_true.view);
+        assert!(!resolved_true.input);
+        assert_eq!(resolved_true.tools, tools);
+    }
+
+    // C04/C12: ConsumeSessionResponse preserves exact server-returned `expires_at`.
+    let sid = Uuid::new_v4();
+    let exp = Utc::now() + chrono::Duration::seconds(90);
+    let resp = ConsumeSessionResponse {
+        valid: true,
+        session_id: sid,
+        target_device_id: "host-w5".to_string(),
+        controller_spki_sha256: Some(
+            "spki-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ),
+        allowed_permissions: SessionPermission::tools_only(ToolPermission {
+            terminal: true,
+            ..ToolPermission::none()
+        }),
+        expires_at: Some(exp),
+    };
+    let wire = serde_json::to_string(&resp).expect("serialize ConsumeSessionResponse");
+    let decoded: ConsumeSessionResponse =
+        serde_json::from_str(&wire).expect("deserialize ConsumeSessionResponse");
+    assert_eq!(decoded.session_id, sid);
+    assert_eq!(decoded.expires_at, Some(exp));
+    assert!(decoded.allowed_permissions.tools.terminal);
+}

@@ -23,7 +23,7 @@
 //!   revocation without disturbing persistent trust or unrelated sessions.
 //! - Partner favorites and device remarks are strictly scoped per authenticated `account_id`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use linkpulse_core::business::clipboard::{ClipboardBackend, SystemClipboardBackend};
 use linkpulse_core::business::file_transfer::{TransferConfig, TransferManager};
 use linkpulse_core::business::port_mapping::{PortForwardClient, PortForwardPolicy as CorePortForwardPolicy};
 use linkpulse_core::business::{PortMappingModule, TerminalModule};
@@ -45,7 +46,11 @@ use linkpulse_core::foundation::{
     BusClient, BusStream, BusinessContext, BusinessModule, DeviceIdentityRef, FoundationError,
     NoopTransferSink, SessionAuthority, TransferSink,
 };
-use linkpulse_core::{CoreError, EngineEvent, LinkPulseEngine, MergedDeviceView, TrustOrigin, TrustStore};
+use linkpulse_core::transport::PreparedRoute;
+use linkpulse_core::{
+    CoreError, EngineEvent, LinkPulseEngine, MergedDeviceView, TrustOrigin, TrustStore,
+    TrustedHostRecord,
+};
 use linkpulse_proto::bus::validate_forward_target_port;
 use linkpulse_proto::{
     AssistCodeMode, AssistCodeTicket, AssistDeviceIdentity, AssistRedeemRequest,
@@ -68,7 +73,7 @@ use crate::send_float::{
     resolve_safe_receive_dir, validate_safe_file_name, validate_safe_relative_subpath,
     SendFloatController,
 };
-use crate::streaming::LiveStreamingController;
+use crate::streaming::{LiveStreamingController, VerifiedConsumedGrant};
 use crate::DesktopState;
 
 const PORT_FORWARDS_FILENAME: &str = "port_forwards.json";
@@ -519,6 +524,15 @@ pub(crate) fn resolve_download_remote_dir_and_name(
     Ok((parent_dir, remote_name, remote_path))
 }
 
+/// Keeps an authorized `:48191` HTTP/2 [`BusClient`], its `Control` stream, and its RAII
+/// [`PreparedRoute`] (with [`linkpulse_core::transport::RouteLease`]) alive for the entire
+/// lifetime of any active remote tool stream (terminal, port forward, clipboard, transfer) (I14).
+pub(crate) struct AuthorizedBusHandle {
+    pub(crate) client: BusClient,
+    pub(crate) _control: BusStream,
+    pub(crate) _prepared_route: PreparedRoute,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveWindowDropContext {
     session_id: Uuid,
@@ -529,6 +543,8 @@ struct ActiveWindowDropContext {
 #[derive(Debug, Clone)]
 struct QueuedTransferRecord {
     target_device_id: String,
+    /// Bound bus/media session ID for targeted session-only cancellation (I16).
+    session_id: Option<Uuid>,
     item: TransferItem,
     /// Separated parent remote dir (for core `TransferManager::upload_file`/`download_file`).
     remote_dir: String,
@@ -536,8 +552,14 @@ struct QueuedTransferRecord {
     remote_name: String,
     /// Relative destination path inside `receive_root` (for `TransferManager::download_file`).
     rel_local_dest: String,
-    /// Cancellation broadcaster bound to this transfer's active worker stream.
+    /// Genuine cancellation broadcaster (NEVER fired on pause — only on cancel/revoke/shutdown!).
     cancel_tx: watch::Sender<bool>,
+    /// Pause signal used to interrupt pre-transfer dialing and close the pause-vs-start race
+    /// without ever invoking core cancellation (I10).
+    pause_tx: watch::Sender<bool>,
+    /// True once this transfer has paused and must resume via `core_manager.resume_upload` /
+    /// `resume_download` from its persisted `.lp.part` / `.lp.upload.meta` offset (I10).
+    resume_on_next_run: bool,
 }
 
 struct TransferWorkerBindings {
@@ -579,13 +601,30 @@ impl TransferCoordinatorInner {
                 return Arc::clone(&guard);
             }
         }
+        let mut guard = self.core_manager.write().unwrap_or_else(|e| e.into_inner());
+        if guard.root_dir() == receive_root {
+            return Arc::clone(&guard);
+        }
         let fresh = Arc::new(TransferManager::new(
             TransferConfig::with_root(receive_root)
                 .with_max_concurrent_transfers(MAX_CONCURRENT_TRANSFERS),
         ));
-        let mut guard = self.core_manager.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::clone(&fresh);
         fresh
+    }
+
+    fn set_record_session_id(&self, transfer_id: Uuid, session_id: Uuid) {
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.iter_mut().find(|r| r.item.transfer_id == transfer_id) {
+            rec.session_id = Some(session_id);
+        }
+    }
+
+    fn set_record_resume_flag(&self, transfer_id: Uuid, resume_on_next_run: bool) {
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.iter_mut().find(|r| r.item.transfer_id == transfer_id) {
+            rec.resume_on_next_run = resume_on_next_run;
+        }
     }
 
     fn emit_event(&self, kind: &str, item: &TransferItem, message: impl Into<String>) {
@@ -613,10 +652,21 @@ impl TransferCoordinatorInner {
         Some(rec.item.clone())
     }
 
-    fn snapshot_job(&self, transfer_id: Uuid) -> Option<(QueuedTransferRecord, watch::Receiver<bool>)> {
+    fn snapshot_job(
+        &self,
+        transfer_id: Uuid,
+    ) -> Option<(
+        QueuedTransferRecord,
+        watch::Receiver<bool>,
+        watch::Receiver<bool>,
+    )> {
         let guard = self.records.read().unwrap_or_else(|e| e.into_inner());
         let rec = guard.iter().find(|r| r.item.transfer_id == transfer_id)?;
-        Some((rec.clone(), rec.cancel_tx.subscribe()))
+        Some((
+            rec.clone(),
+            rec.cancel_tx.subscribe(),
+            rec.pause_tx.subscribe(),
+        ))
     }
 }
 
@@ -644,6 +694,7 @@ impl Drop for DesktopTransferCoordinator {
 impl DesktopTransferCoordinator {
     pub(crate) fn new(data_dir: PathBuf, prefs: Arc<DesktopPrefsStore>) -> Self {
         let initial_root = expand_receive_dir_root(&prefs.get().file_receive_dir, &data_dir)
+            .and_then(|root| resolve_safe_receive_dir(&root, None))
             .unwrap_or_else(|_| data_dir.join("received"));
         let core_manager = Arc::new(TransferManager::new(
             TransferConfig::with_root(initial_root)
@@ -759,9 +810,16 @@ impl DesktopTransferCoordinator {
         self.inner.resolve_receive_root()
     }
 
+    #[cfg(test)]
+    pub(crate) fn shared_core_manager(&self) -> Result<Arc<TransferManager>, String> {
+        let root = self.inner.resolve_receive_root()?;
+        Ok(self.inner.core_manager_for_root(&root))
+    }
+
     fn build_validated_record(
         &self,
         target_device_id: String,
+        session_id: Option<Uuid>,
         req: TransferRequest,
         remote_name_override: Option<String>,
     ) -> Result<QueuedTransferRecord, FoundationError> {
@@ -784,6 +842,7 @@ impl DesktopTransferCoordinator {
         }
 
         let (cancel_tx, _) = watch::channel(false);
+        let (pause_tx, _) = watch::channel(false);
 
         match req.direction {
             TransferDirection::Upload => {
@@ -818,6 +877,7 @@ impl DesktopTransferCoordinator {
 
                 Ok(QueuedTransferRecord {
                     target_device_id: target,
+                    session_id,
                     item: TransferItem {
                         transfer_id: req.transfer_id,
                         direction: req.direction,
@@ -836,6 +896,8 @@ impl DesktopTransferCoordinator {
                     remote_name: file_name,
                     rel_local_dest: String::new(),
                     cancel_tx,
+                    pause_tx,
+                    resume_on_next_run: false,
                 })
             }
             TransferDirection::Download => {
@@ -877,6 +939,7 @@ impl DesktopTransferCoordinator {
 
                 Ok(QueuedTransferRecord {
                     target_device_id: target,
+                    session_id,
                     item: TransferItem {
                         transfer_id: req.transfer_id,
                         direction: req.direction,
@@ -895,6 +958,8 @@ impl DesktopTransferCoordinator {
                     remote_name,
                     rel_local_dest,
                     cancel_tx,
+                    pause_tx,
+                    resume_on_next_run: false,
                 })
             }
         }
@@ -910,10 +975,32 @@ impl DesktopTransferCoordinator {
         state: Option<&DesktopState>,
         app_handle: Option<AppHandle>,
     ) -> Result<TransferItem, FoundationError> {
+        self.enqueue_for_peer_with_session(
+            target_device_id,
+            None,
+            req,
+            remote_name_override,
+            state,
+            app_handle,
+        )
+        .await
+    }
+
+    /// Enqueues a transfer bound to both `target_device_id` and an optional `session_id` (C11 + I16).
+    pub(crate) async fn enqueue_for_peer_with_session(
+        &self,
+        target_device_id: String,
+        session_id: Option<Uuid>,
+        req: TransferRequest,
+        remote_name_override: Option<String>,
+        state: Option<&DesktopState>,
+        app_handle: Option<AppHandle>,
+    ) -> Result<TransferItem, FoundationError> {
         if let Some(st) = state {
             self.bind_runtime(st, app_handle.clone());
         }
-        let record = self.build_validated_record(target_device_id, req, remote_name_override)?;
+        let record =
+            self.build_validated_record(target_device_id, session_id, req, remote_name_override)?;
         let item = record.item.clone();
         let transfer_id = item.transfer_id;
 
@@ -974,7 +1061,7 @@ impl DesktopTransferCoordinator {
     }
 
     /// Executes a validated transfer directly over an already-authorized `:48191` `Transfer`
-    /// [`BusStream`] through the real core [`TransferManager`] (`upload_file` / `download_file`).
+    /// [`BusStream`] through the shared core [`TransferManager`] (`upload_file` / `download_file`).
     #[cfg(test)]
     pub(crate) async fn execute_transfer_on_stream(
         &self,
@@ -984,8 +1071,9 @@ impl DesktopTransferCoordinator {
         remote_name_override: Option<String>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<TransferItem, FoundationError> {
-        let record = self.build_validated_record(target_device_id, req, remote_name_override)?;
+        let record = self.build_validated_record(target_device_id, None, req, remote_name_override)?;
         let transfer_id = record.item.transfer_id;
+        let pause_rx = record.pause_tx.subscribe();
         {
             let mut guard = self
                 .inner
@@ -995,7 +1083,24 @@ impl DesktopTransferCoordinator {
             guard.retain(|r| r.item.transfer_id != transfer_id);
             guard.push(record.clone());
         }
-        execute_record_with_core_manager(&self.inner, stream, &record, cancel_rx).await
+        execute_record_with_core_manager(&self.inner, stream, &record, cancel_rx, pause_rx).await
+    }
+
+    /// Executes an already-queued or paused transfer record over an already-authorized `:48191`
+    /// `Transfer` [`BusStream`], honoring `resume_on_next_run` via the shared `TransferManager`.
+    #[cfg(test)]
+    pub(crate) async fn execute_existing_record_on_stream(
+        &self,
+        transfer_id: Uuid,
+        stream: &mut BusStream,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<TransferItem, FoundationError> {
+        let Some((record, _item_cancel_rx, pause_rx)) = self.inner.snapshot_job(transfer_id) else {
+            return Err(FoundationError::InvalidInput(format!(
+                "未找到传输任务 {transfer_id}"
+            )));
+        };
+        execute_record_with_core_manager(&self.inner, stream, &record, cancel_rx, pause_rx).await
     }
 
     pub(crate) fn list_queue(&self, target_device_id: Option<&str>) -> Vec<TransferItem> {
@@ -1029,7 +1134,10 @@ impl DesktopTransferCoordinator {
     }
 
     pub(crate) fn pause(&self, transfer_id: Uuid) -> Result<TransferItem, String> {
-        let item = {
+        // I10: Pause MUST NEVER fire `cancel_tx` (which cancels the transfer and deletes `.lp.part`)!
+        // Instead signal `pause_tx` and invoke `core_manager.pause(transfer_id)` on the ONE shared
+        // `TransferManager` so `.lp.part` staging & `TransferState::Paused` are cleanly preserved.
+        let mut item = {
             let mut guard = self
                 .inner
                 .records
@@ -1042,20 +1150,34 @@ impl DesktopTransferCoordinator {
             match rec.item.state {
                 TransferState::Pending | TransferState::Active => {
                     rec.item.state = TransferState::Paused;
-                    let _ = rec.cancel_tx.send(true);
+                    rec.resume_on_next_run = true;
+                    rec.pause_tx.send_replace(true);
                     rec.item.clone()
                 }
                 TransferState::Paused => rec.item.clone(),
                 other => return Err(format!("当前任务状态（{other:?}）无法暂停")),
             }
         };
-        let core = self
-            .inner
-            .core_manager
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let _ = core.pause(transfer_id);
+        let core = match self.inner.resolve_receive_root() {
+            Ok(root) => self.inner.core_manager_for_root(&root),
+            Err(_) => self
+                .inner
+                .core_manager
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        if let Ok(core_paused) = core.pause(transfer_id) {
+            if let Some(updated) = self.inner.update_record_state(transfer_id, |it| {
+                it.state = TransferState::Paused;
+                it.transferred_bytes = core_paused.transferred_bytes.max(it.transferred_bytes);
+                if core_paused.total_bytes > 0 {
+                    it.total_bytes = core_paused.total_bytes;
+                }
+            }) {
+                item = updated;
+            }
+        }
         self.inner
             .emit_event("paused", &item, format!("已暂停传输：{}", item.file_name));
         Ok(item)
@@ -1076,8 +1198,10 @@ impl DesktopTransferCoordinator {
                 TransferState::Paused => {
                     rec.item.state = TransferState::Pending;
                     rec.item.error = None;
-                    let (new_tx, _) = watch::channel(false);
-                    rec.cancel_tx = new_tx;
+                    rec.pause_tx.send_replace(false);
+                    // Preserve `resume_on_next_run = true` so the worker invokes
+                    // `core_manager.resume_upload` / `resume_download` from persisted offset!
+                    rec.resume_on_next_run = true;
                     (rec.item.clone(), true)
                 }
                 TransferState::Pending | TransferState::Active => (rec.item.clone(), false),
@@ -1119,6 +1243,7 @@ impl DesktopTransferCoordinator {
                 return Err("传输任务已完成，无法取消".to_string());
             }
             rec.item.state = TransferState::Cancelled;
+            rec.resume_on_next_run = false;
             rec.item.error = Some(
                 reason
                     .as_deref()
@@ -1128,28 +1253,28 @@ impl DesktopTransferCoordinator {
                     .to_string(),
             );
             let _ = rec.cancel_tx.send(true);
-            let part_path = PathBuf::from(format!("{}.part", rec.item.local_path));
-            if part_path.exists() {
-                let _ = fs::remove_file(part_path);
-            }
             rec.item.clone()
         };
-        let core = self
-            .inner
-            .core_manager
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let core = match self.inner.resolve_receive_root() {
+            Ok(root) => self.inner.core_manager_for_root(&root),
+            Err(_) => self
+                .inner
+                .core_manager
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
         let _ = core.cancel(transfer_id, item.error.clone());
         self.inner
             .emit_event("cancelled", &item, format!("已取消传输：{}", item.file_name));
         Ok(item)
     }
 
-    pub(crate) fn cancel_for_target(&self, target_device_id: &str, reason: &str) {
-        let target = target_device_id.trim();
-        if target.is_empty() {
-            return;
+    /// Targeted session-scoped cancellation (I16): cancels ONLY transfers bound to `session_id`,
+    /// NEVER touching independent transfers belonging to other persistent sessions to the same target.
+    pub(crate) fn cancel_for_session(&self, session_id: Uuid, reason: &str) -> usize {
+        if session_id.is_nil() {
+            return 0;
         }
         let ids: Vec<Uuid> = {
             let guard = self
@@ -1160,7 +1285,7 @@ impl DesktopTransferCoordinator {
             guard
                 .iter()
                 .filter(|r| {
-                    r.target_device_id == target
+                    r.session_id == Some(session_id)
                         && matches!(
                             r.item.state,
                             TransferState::Pending | TransferState::Active | TransferState::Paused
@@ -1169,9 +1294,11 @@ impl DesktopTransferCoordinator {
                 .map(|r| r.item.transfer_id)
                 .collect()
         };
+        let count = ids.len();
         for id in ids {
             let _ = self.cancel(id, Some(reason.to_string()));
         }
+        count
     }
 
     /// Safely lists an ordinary-user directory confined strictly inside `root_dir`.
@@ -1251,8 +1378,15 @@ impl TransferSink for DesktopTransferCoordinator {
                     "当前远程会话未授予文件上传权限 (file_upload)，拒绝拖拽上传".to_string(),
                 ));
             }
-            self.enqueue_for_peer_and_dispatch(ctx.target_device_id, req, None, None, None)
-                .await
+            self.enqueue_for_peer_with_session(
+                ctx.target_device_id,
+                Some(ctx.session_id),
+                req,
+                None,
+                None,
+                None,
+            )
+            .await
         })
     }
 }
@@ -1262,21 +1396,24 @@ async fn execute_record_with_core_manager(
     stream: &mut BusStream,
     record: &QueuedTransferRecord,
     cancel_rx: &mut watch::Receiver<bool>,
+    mut pause_rx: watch::Receiver<bool>,
 ) -> Result<TransferItem, FoundationError> {
     let receive_root = inner
         .resolve_receive_root()
         .map_err(FoundationError::InvalidInput)?;
-    // Use a dedicated core TransferManager instance per execution run so resumed retries with the
-    // same `transfer_id` never collide with prior entries while preserving full core `TransferManager`
-    // rate-limiting, `.part` atomic staging, and SHA-256 verification.
-    let exec_manager = Arc::new(TransferManager::new(
-        TransferConfig::with_root(&receive_root)
-            .with_max_concurrent_transfers(MAX_CONCURRENT_TRANSFERS),
-    ));
-    // Also refresh the coordinator's shared core manager root pointer.
-    let _ = inner.core_manager_for_root(&receive_root);
+    // C11 + I10: Reuse ONE single shared `Arc<TransferManager>` stored in `DesktopTransferCoordinator`
+    // across ALL transfer jobs so pause/resume, concurrency permits, path reservations, and `.lp.part`
+    // staging metadata stay authoritative and consistent.
+    let exec_manager = inner.core_manager_for_root(&receive_root);
 
     let tid = record.item.transfer_id;
+    let is_core_paused = exec_manager
+        .get_item(tid)
+        .is_some_and(|it| it.state == TransferState::Paused);
+    let use_resume = is_core_paused
+        || (record.resume_on_next_run
+            && (record.item.transferred_bytes > 0 || exec_manager.get_item(tid).is_some()));
+
     if let Some(active_item) = inner.update_record_state(tid, |it| {
         it.state = TransferState::Active;
         it.error = None;
@@ -1288,18 +1425,29 @@ async fn execute_record_with_core_manager(
         );
     }
 
-    // Live progress mirror polling `exec_manager.get_item(tid)` while core streams chunks.
+    // Live progress mirror + pause-race relay: if `pause(tid)` fired in the narrow window right
+    // before `exec_manager.reserve_transfer_slot(tid)` registered the entry, propagate `pause(tid)`
+    // cleanly to the shared `TransferManager` as soon as the slot is registered.
     let (progress_stop_tx, mut progress_stop_rx) = watch::channel(false);
     let inner_prog = Arc::clone(inner);
     let exec_prog = Arc::clone(&exec_manager);
     let progress_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(80));
+        let mut ticker = tokio::time::interval(Duration::from_millis(20));
         let mut last_bytes = 0u64;
+        let mut pause_forwarded = false;
         loop {
             tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut progress_stop_rx) => break,
+                _ = wait_watch_true(&mut pause_rx), if !pause_forwarded => {
+                    if exec_prog.pause(tid).is_ok() {
+                        pause_forwarded = true;
+                    }
+                }
                 _ = ticker.tick() => {
+                    if *pause_rx.borrow() && !pause_forwarded && exec_prog.pause(tid).is_ok() {
+                        pause_forwarded = true;
+                    }
                     if let Some(snapshot) = exec_prog.get_item(tid) {
                         if snapshot.transferred_bytes > last_bytes {
                             last_bytes = snapshot.transferred_bytes;
@@ -1308,7 +1456,9 @@ async fn execute_record_with_core_manager(
                                 if snapshot.total_bytes > 0 {
                                     it.total_bytes = snapshot.total_bytes;
                                 }
-                                it.state = snapshot.state;
+                                if it.state != TransferState::Paused {
+                                    it.state = snapshot.state;
+                                }
                             }) {
                                 inner_prog.emit_event(
                                     "progress",
@@ -1323,8 +1473,8 @@ async fn execute_record_with_core_manager(
         }
     });
 
-    let outcome = match record.item.direction {
-        TransferDirection::Upload => {
+    let outcome = match (record.item.direction, use_resume) {
+        (TransferDirection::Upload, false) => {
             let core_req = TransferRequest {
                 transfer_id: tid,
                 direction: TransferDirection::Upload,
@@ -1335,7 +1485,18 @@ async fn execute_record_with_core_manager(
             };
             exec_manager.upload_file(stream, core_req, cancel_rx).await
         }
-        TransferDirection::Download => {
+        (TransferDirection::Upload, true) => {
+            let core_req = TransferRequest {
+                transfer_id: tid,
+                direction: TransferDirection::Upload,
+                source_kind: record.item.source_kind,
+                local_path: record.item.local_path.clone(),
+                remote_dir: record.remote_dir.clone(),
+                conflict_policy: record.item.conflict_policy,
+            };
+            exec_manager.resume_upload(stream, core_req, cancel_rx).await
+        }
+        (TransferDirection::Download, false) => {
             let core_req = TransferRequest {
                 transfer_id: tid,
                 direction: TransferDirection::Download,
@@ -1348,13 +1509,46 @@ async fn execute_record_with_core_manager(
                 .download_file(stream, core_req, &record.remote_name, cancel_rx)
                 .await
         }
+        (TransferDirection::Download, true) => {
+            let core_req = TransferRequest {
+                transfer_id: tid,
+                direction: TransferDirection::Download,
+                source_kind: record.item.source_kind,
+                local_path: record.rel_local_dest.clone(),
+                remote_dir: record.remote_dir.clone(),
+                conflict_policy: record.item.conflict_policy,
+            };
+            exec_manager
+                .resume_download(stream, core_req, &record.remote_name, cancel_rx)
+                .await
+        }
     };
 
     let _ = progress_stop_tx.send(true);
     let _ = progress_task.await;
 
     match outcome {
+        Ok(result) if result.state == TransferState::Paused => {
+            inner.set_record_resume_flag(tid, true);
+            let updated = inner
+                .update_record_state(tid, |it| {
+                    it.state = TransferState::Paused;
+                    it.transferred_bytes = result.transferred_bytes.max(it.transferred_bytes);
+                    if result.total_bytes > 0 {
+                        it.total_bytes = result.total_bytes;
+                    }
+                    it.error = None;
+                })
+                .unwrap_or(result);
+            inner.emit_event(
+                "paused",
+                &updated,
+                format!("已暂停传输：{}", updated.file_name),
+            );
+            Ok(updated)
+        }
         Ok(completed) => {
+            inner.set_record_resume_flag(tid, false);
             let updated = inner
                 .update_record_state(tid, |it| {
                     it.state = TransferState::Completed;
@@ -1442,10 +1636,12 @@ async fn run_transfer_worker_loop(
         let mut job_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let Some((record, mut item_cancel_rx)) = inner_job.snapshot_job(job.transfer_id) else {
+            let Some((record, mut item_cancel_rx, mut item_pause_rx)) =
+                inner_job.snapshot_job(job.transfer_id)
+            else {
                 return;
             };
-            if record.item.state != TransferState::Pending {
+            if record.item.state != TransferState::Pending || *item_pause_rx.borrow() {
                 return;
             }
 
@@ -1475,28 +1671,21 @@ async fn run_transfer_worker_loop(
             };
 
             let req_perm = match record.item.direction {
-                TransferDirection::Upload => SessionPermission {
-                    view: false,
-                    input: false,
-                    tools: ToolPermission {
-                        file_upload: true,
-                        ..ToolPermission::none()
-                    },
-                },
-                TransferDirection::Download => SessionPermission {
-                    view: false,
-                    input: false,
-                    tools: ToolPermission {
-                        file_download: true,
-                        ..ToolPermission::none()
-                    },
-                },
+                TransferDirection::Upload => SessionPermission::tools_only(ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                }),
+                TransferDirection::Download => SessionPermission::tools_only(ToolPermission {
+                    file_download: true,
+                    ..ToolPermission::none()
+                }),
             };
 
             let connect_res = tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut job_shutdown) => return,
                 _ = wait_watch_true(&mut item_cancel_rx) => return,
+                _ = wait_watch_true(&mut item_pause_rx) => return,
                 res = connect_authorized_remote_bus_with_handles(
                     &record.target_device_id,
                     BusStreamKind::Transfer,
@@ -1509,7 +1698,8 @@ async fn run_transfer_worker_loop(
                 ) => res,
             };
 
-            let (_client, _control, mut stream, _session_id, effective_perms) = match connect_res {
+            // I14: Keep `_bus_handle` (and its `PreparedRoute`/`RouteLease`) alive for the entire transfer!
+            let (_bus_handle, mut stream, bus_session_id, effective_perms) = match connect_res {
                 Ok(conn) => conn,
                 Err(err) => {
                     if let Some(updated) = inner_job.update_record_state(job.transfer_id, |it| {
@@ -1523,6 +1713,9 @@ async fn run_transfer_worker_loop(
                     return;
                 }
             };
+
+            // I16: Bind the transfer record to its authorized `bus_session_id` for targeted revocation.
+            inner_job.set_record_session_id(job.transfer_id, bus_session_id);
 
             // Enforce directional tool permission from authoritative AuthorizeResult.
             let dir_ok = match record.item.direction {
@@ -1544,7 +1737,11 @@ async fn run_transfer_worker_loop(
                 return;
             }
 
-            // Combine global shutdown and per-item cancel into one watch receiver.
+            if *item_pause_rx.borrow() {
+                return;
+            }
+
+            // Combine global shutdown and per-item genuine cancel into one watch receiver.
             let (combined_tx, mut combined_rx) = watch::channel(false);
             let combined_tx_watch = combined_tx.clone();
             let mut global_rx = job_shutdown.clone();
@@ -1561,6 +1758,7 @@ async fn run_transfer_worker_loop(
                 &mut stream,
                 &record,
                 &mut combined_rx,
+                item_pause_rx,
             )
             .await;
 
@@ -1989,8 +2187,7 @@ impl DesktopTerminalManager {
     async fn open_remote_bus_terminal(
         &self,
         req: TerminalOpenRequestDto,
-        client: BusClient,
-        control_stream: BusStream,
+        bus_handle: Arc<AuthorizedBusHandle>,
         mut term_stream: BusStream,
         bus_session_id: Uuid,
         app_handle: AppHandle,
@@ -2042,8 +2239,8 @@ impl DesktopTerminalManager {
                 sessions: sessions_ref,
                 terminal_id,
             };
-            let _keep_client = client;
-            let _keep_control = control_stream;
+            // I14: Keep `bus_handle` (including `PreparedRoute` & `RouteLease`) alive until exit!
+            let _keep_bus = bus_handle;
             loop {
                 tokio::select! {
                     biased;
@@ -2173,11 +2370,26 @@ fn normalize_and_validate_loopback_bind(raw: &str) -> Result<String, String> {
     ))
 }
 
+fn remote_hosts_equivalent(expected: &str, actual: &str) -> bool {
+    let normalize = |raw: &str| {
+        let trimmed = raw
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if trimmed == "localhost" {
+            "127.0.0.1".to_string()
+        } else {
+            trimmed
+        }
+    };
+    normalize(expected) == normalize(actual)
+}
+
 struct ActivePeerForwardTunnel {
     bus_session_id: Option<Uuid>,
     forward_client: Arc<PortForwardClient>,
     cancel_tx: watch::Sender<bool>,
-    _keep_bus: Option<(BusClient, BusStream)>,
+    _keep_bus: Option<Arc<AuthorizedBusHandle>>,
     _local_module_cancel_tx: Option<watch::Sender<bool>>,
     _local_module_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -2349,16 +2561,34 @@ impl DesktopPortForwardManager {
                 .filter(|t| !t.forward_client.is_closed())
                 .map(|t| Arc::clone(&t.forward_client))
         };
-        if let Some(client) = active_client {
-            let live_listeners = client.listener_addrs();
-            for rule in &mut rules {
-                if let Some(stats) = client.local_stats(&rule.id) {
-                    rule.active_connections = stats.active_connections;
-                    rule.bytes_tx = stats.bytes_tx;
-                    rule.bytes_rx = stats.bytes_rx;
+        // I05: Derive `rule.enabled` strictly from LIVE active listeners!
+        // Persisted rules on cold start or without an active live `PortForwardClient` listener
+        // MUST report `enabled: false` (never stale persisted `enabled: true`).
+        match active_client {
+            Some(client) => {
+                let live_listeners = client.listener_addrs();
+                for rule in &mut rules {
+                    let is_live = live_listeners.contains_key(&rule.id);
+                    rule.enabled = is_live;
+                    if is_live {
+                        if let Some(stats) = client.local_stats(&rule.id) {
+                            rule.active_connections = stats.active_connections;
+                            rule.bytes_tx = stats.bytes_tx;
+                            rule.bytes_rx = stats.bytes_rx;
+                        }
+                    } else {
+                        rule.active_connections = 0;
+                        rule.bytes_tx = 0;
+                        rule.bytes_rx = 0;
+                    }
                 }
-                if rule.enabled && !live_listeners.contains_key(&rule.id) {
+            }
+            None => {
+                for rule in &mut rules {
                     rule.enabled = false;
+                    rule.active_connections = 0;
+                    rule.bytes_tx = 0;
+                    rule.bytes_rx = 0;
                 }
             }
         }
@@ -2366,14 +2596,15 @@ impl DesktopPortForwardManager {
     }
 
     /// Attaches a real core [`PortForwardClient`] over a `Forward` [`BusStream`], executes
-    /// remote `upsert_rule`, starts the real local loopback TCP listener (`start_listener`),
+    /// remote `upsert_rule`, verifies the returned `RulesSnapshot` confirms installation and
+    /// `enabled == true`, starts the real local loopback TCP listener (`start_listener`),
     /// and ONLY persists/returns `enabled: true` when BOTH succeed (I05).
     pub(crate) async fn activate_rule_on_stream(
         &self,
         target_device_id: &str,
         mut rule: PortForwardRule,
         stream: BusStream,
-        keep_bus: Option<(BusClient, BusStream)>,
+        keep_bus: Option<Arc<AuthorizedBusHandle>>,
         bus_session_id: Option<Uuid>,
         local_module_cancel_tx: Option<watch::Sender<bool>>,
         local_module_task: Option<tokio::task::JoinHandle<()>>,
@@ -2440,11 +2671,25 @@ impl DesktopPortForwardManager {
         rule: PortForwardRule,
         client: Arc<PortForwardClient>,
     ) -> Result<(PortForwardRule, SocketAddr), String> {
-        // 1. Remote upsert MUST succeed before we bind or persist `enabled: true`.
-        client
+        // 1. Remote upsert MUST succeed AND return a `RulesSnapshot` confirming this exact rule
+        //    is installed with `enabled == true` and matching remote target BEFORE we bind any
+        //    local listener or persist `enabled: true` (I05)!
+        let snapshot = client
             .upsert_rule(rule.clone())
             .await
             .map_err(|err| format!("远端端口映射规则下发失败（未启用规则）: {err}"))?;
+        let remotely_confirmed = snapshot.iter().any(|r| {
+            r.id == rule.id
+                && r.enabled
+                && r.remote_port == rule.remote_port
+                && remote_hosts_equivalent(&rule.remote_host, &r.remote_host)
+        });
+        if !remotely_confirmed {
+            return Err(format!(
+                "远端主机未在 RulesSnapshot 中确认安装并启用端口映射规则「{}」，已中止本地监听",
+                rule.id
+            ));
+        }
 
         // 2. Real local loopback TCP listener MUST bind cleanly before persisting `enabled: true`.
         let handle = match client.start_listener(&rule).await {
@@ -2638,12 +2883,14 @@ struct ActiveClipboardSubscription {
     bus_session_id: Option<Uuid>,
     tx: mpsc::Sender<BusFrame>,
     pending_acks: Arc<Mutex<HashMap<u64, oneshot::Sender<ClipboardAckReply>>>>,
+    pending_file_request_acks: Arc<Mutex<VecDeque<oneshot::Sender<ClipboardAckReply>>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 pub(crate) struct DesktopClipboardManager {
     peers: Arc<RwLock<HashMap<String, PeerClipboardState>>>,
     subscriptions: Arc<Mutex<HashMap<String, ActiveClipboardSubscription>>>,
+    backend: Arc<dyn ClipboardBackend>,
 }
 
 impl Drop for DesktopClipboardManager {
@@ -2658,9 +2905,26 @@ impl Drop for DesktopClipboardManager {
 
 impl DesktopClipboardManager {
     pub(crate) fn new() -> Self {
+        Self::with_backend(Arc::new(SystemClipboardBackend::new()))
+    }
+
+    pub(crate) fn with_backend(backend: Arc<dyn ClipboardBackend>) -> Self {
         Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            backend,
+        }
+    }
+
+    fn purge_peer_remote_offers(
+        peers: &RwLock<HashMap<String, PeerClipboardState>>,
+        target: &str,
+    ) {
+        if let Ok(mut guard) = peers.write() {
+            if let Some(entry) = guard.get_mut(target) {
+                entry.remote_offered_files.clear();
+                entry.enabled = false;
+            }
         }
     }
 
@@ -2825,13 +3089,15 @@ impl DesktopClipboardManager {
     }
 
     /// Attaches a real live bidirectional `:48191` `Clipboard` stream subscription for `target_device_id`
-    /// that processes inbound `TextUpdate`, `FileOffer`, and `Ack` frames continuously (I09).
+    /// that applies inbound `TextUpdate` directly to the local [`ClipboardBackend`], processes
+    /// `FileOffer` and `Ack` frames continuously, retains `keep_bus` (including `PreparedRoute` lease),
+    /// and purges peer `remote_offered_files` immediately on disconnect/replacement (I09 + I14).
     pub(crate) fn attach_subscription_stream(
         &self,
         target_device_id: String,
         local_device_id: String,
         stream: BusStream,
-        keep_bus: Option<(BusClient, BusStream)>,
+        keep_bus: Option<Arc<AuthorizedBusHandle>>,
         bus_session_id: Option<Uuid>,
         app_handle: Option<AppHandle>,
     ) {
@@ -2840,6 +3106,8 @@ impl DesktopClipboardManager {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let pending_acks: Arc<Mutex<HashMap<u64, oneshot::Sender<ClipboardAckReply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_file_request_acks: Arc<Mutex<VecDeque<oneshot::Sender<ClipboardAckReply>>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
 
         let prev = {
             let mut guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
@@ -2849,19 +3117,24 @@ impl DesktopClipboardManager {
                     bus_session_id,
                     tx: tx.clone(),
                     pending_acks: Arc::clone(&pending_acks),
+                    pending_file_request_acks: Arc::clone(&pending_file_request_acks),
                     shutdown_tx: shutdown_tx.clone(),
                 },
             )
         };
         if let Some(old) = prev {
             let _ = old.shutdown_tx.send(true);
+            Self::purge_peer_remote_offers(&self.peers, &target);
         }
 
         let peers_ref = Arc::clone(&self.peers);
         let subs_ref = Arc::clone(&self.subscriptions);
         let acks_ref = Arc::clone(&pending_acks);
+        let file_req_acks_ref = Arc::clone(&pending_file_request_acks);
+        let backend_ref = Arc::clone(&self.backend);
         let tx_reply = tx;
         tokio::spawn(async move {
+            // I14: Keep `keep_bus` (and its `PreparedRoute`/`RouteLease`) alive for subscription lifetime!
             let _keep_bus = keep_bus;
             loop {
                 tokio::select! {
@@ -2906,34 +3179,65 @@ impl DesktopClipboardManager {
                                         reason: Some("入站剪贴板 SHA-256 校验失败".to_string()),
                                     }
                                 } else {
-                                    let mut guard = peers_ref.write().unwrap_or_else(|e| e.into_inner());
-                                    let entry = guard.entry(target.clone()).or_default();
                                     let actual_hash = sha256_hex(text.as_bytes());
-                                    let is_dup = entry.last_text_sha256.as_deref() == Some(actual_hash.as_str())
-                                        && entry.last_origin_device_id.as_deref() == Some(origin_device_id.as_str());
-                                    if !is_dup {
-                                        entry.enabled = true;
-                                        entry.last_seq = entry.last_seq.max(seq);
-                                        entry.last_text_sha256 = Some(actual_hash.clone());
-                                        entry.last_origin_device_id = Some(origin_device_id.clone());
-                                    }
-                                    drop(guard);
-                                    if let Some(ref app) = app_handle {
-                                        let _ = app.emit(
-                                            CLIPBOARD_UPDATED_EVENT,
-                                            json!({
-                                                "target_device_id": target,
-                                                "origin_device_id": origin_device_id,
-                                                "seq": seq,
-                                                "kind": "text",
-                                                "sha256": actual_hash,
-                                            }),
-                                        );
-                                    }
-                                    ClipboardMessage::Ack {
-                                        seq,
-                                        accepted: true,
-                                        reason: None,
+                                    let is_dup = {
+                                        let guard = peers_ref.read().unwrap_or_else(|e| e.into_inner());
+                                        guard.get(&target).is_some_and(|entry| {
+                                            entry.last_text_sha256.as_deref() == Some(actual_hash.as_str())
+                                                && entry.last_origin_device_id.as_deref() == Some(origin_device_id.as_str())
+                                        })
+                                    };
+                                    // I09: ACTUALLY write inbound clipboard text into the local ClipboardBackend
+                                    // (guarded by anti-loop so identical echoes are skipped and writes update
+                                    // `last_text_sha256` ONLY on successful write)!
+                                    let write_result = if is_dup {
+                                        Ok(())
+                                    } else {
+                                        let backend_clone = Arc::clone(&backend_ref);
+                                        let text_clone = text.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            backend_clone.write_text(&text_clone)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => Ok(()),
+                                            Ok(Err(err)) => Err(format!("写入本机系统剪贴板失败: {err}")),
+                                            Err(err) => Err(format!("写入本机系统剪贴板任务异常: {err}")),
+                                        }
+                                    };
+                                    match write_result {
+                                        Ok(()) => {
+                                            if !is_dup {
+                                                let mut guard = peers_ref.write().unwrap_or_else(|e| e.into_inner());
+                                                let entry = guard.entry(target.clone()).or_default();
+                                                entry.enabled = true;
+                                                entry.last_seq = entry.last_seq.max(seq);
+                                                entry.last_text_sha256 = Some(actual_hash.clone());
+                                                entry.last_origin_device_id = Some(origin_device_id.clone());
+                                            }
+                                            if let Some(ref app) = app_handle {
+                                                let _ = app.emit(
+                                                    CLIPBOARD_UPDATED_EVENT,
+                                                    json!({
+                                                        "target_device_id": target,
+                                                        "origin_device_id": origin_device_id,
+                                                        "seq": seq,
+                                                        "kind": "text",
+                                                        "sha256": actual_hash,
+                                                    }),
+                                                );
+                                            }
+                                            ClipboardMessage::Ack {
+                                                seq,
+                                                accepted: true,
+                                                reason: None,
+                                            }
+                                        }
+                                        Err(reason) => ClipboardMessage::Ack {
+                                            seq,
+                                            accepted: false,
+                                            reason: Some(reason),
+                                        },
                                     }
                                 };
                                 let _ = tx_reply.send(BusFrame::Clipboard(ack)).await;
@@ -2997,6 +3301,12 @@ impl DesktopClipboardManager {
                                     .remove(&seq);
                                 if let Some(tx_ack) = waiter {
                                     let _ = tx_ack.send(ClipboardAckReply { accepted, reason });
+                                } else if let Some(tx_file_ack) = file_req_acks_ref
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pop_front()
+                                {
+                                    let _ = tx_file_ack.send(ClipboardAckReply { accepted, reason });
                                 }
                             }
                             ClipboardMessage::FileRequest { .. } => {}
@@ -3005,14 +3315,27 @@ impl DesktopClipboardManager {
                 }
             }
 
-            // Cleanup pending ack waiters & subscription slot on disconnect.
+            // I09: Cleanup pending ack waiters, subscription slot, AND immediately purge ALL
+            // `remote_offered_files` belonging to this disconnected peer so stale offers never survive!
             acks_ref.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            let mut guard = subs_ref.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .get(&target)
-                .is_some_and(|s| s.tx.same_channel(&tx_reply))
-            {
-                guard.remove(&target);
+            file_req_acks_ref
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            let removed_active = {
+                let mut guard = subs_ref.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .get(&target)
+                    .is_some_and(|s| s.tx.same_channel(&tx_reply))
+                {
+                    guard.remove(&target);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed_active {
+                Self::purge_peer_remote_offers(&peers_ref, &target);
             }
         });
     }
@@ -3022,6 +3345,14 @@ impl DesktopClipboardManager {
         guard
             .get(target_device_id.trim())
             .is_some_and(|sub| !sub.tx.is_closed())
+    }
+
+    pub(crate) fn active_bus_session_id(&self, target_device_id: &str) -> Option<Uuid> {
+        let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(target_device_id.trim())
+            .filter(|sub| !sub.tx.is_closed())
+            .and_then(|sub| sub.bus_session_id)
     }
 
     /// Sends a clipboard frame on the live peer subscription and awaits its remote `Ack`.
@@ -3084,24 +3415,58 @@ impl DesktopClipboardManager {
         }
     }
 
-    pub(crate) async fn send_fire_and_forget(
+    /// Sends `ClipboardMessage::FileRequest` on the live peer subscription and STRICTLY awaits
+    /// remote `ClipboardMessage::Ack { accepted: true }` before any download may start (I09).
+    pub(crate) async fn send_file_request_and_await_ack(
         &self,
         target_device_id: &str,
-        msg: ClipboardMessage,
+        transfer_id: Uuid,
+        descriptor_ids: Vec<String>,
     ) -> Result<(), String> {
-        let tx = {
+        let (tx, ack_rx) = {
             let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            let sub = guard
                 .get(target_device_id.trim())
                 .filter(|s| !s.tx.is_closed())
-                .map(|s| s.tx.clone())
+                .ok_or_else(|| "当前没有活跃的对端剪贴板订阅流，无法请求远端剪贴板文件".to_string())?;
+            let (ack_tx, ack_rx) = oneshot::channel();
+            sub.pending_file_request_acks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(ack_tx);
+            (sub.tx.clone(), ack_rx)
         };
-        if let Some(tx) = tx {
-            tx.send(BusFrame::Clipboard(msg))
-                .await
-                .map_err(|_| "剪贴板通道已关闭".to_string())?;
+
+        let send_res = tx
+            .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+                transfer_id,
+                descriptor_ids,
+            }))
+            .await;
+        if let Err(err) = send_res {
+            if let Some(sub) = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(target_device_id.trim())
+            {
+                sub.pending_file_request_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_back();
+            }
+            return Err(format!("发送剪贴板文件拉取请求失败: {err}"));
         }
-        Ok(())
+
+        match tokio::time::timeout(Duration::from_secs(5), ack_rx).await {
+            Ok(Ok(ClipboardAckReply { accepted: true, .. })) => Ok(()),
+            Ok(Ok(ClipboardAckReply {
+                accepted: false,
+                reason,
+            })) => Err(reason.unwrap_or_else(|| "对端拒绝了剪贴板文件拉取请求".to_string())),
+            Ok(Err(_)) => Err("对端剪贴板通道在确认文件拉取请求前已关闭".to_string()),
+            Err(_) => Err("等待对端剪贴板文件拉取确认超时".to_string()),
+        }
     }
 
     /// Sends text over a live subscription and commits the anti-loop hash ONLY if `Ack { accepted: true }` (I09).
@@ -3132,18 +3497,96 @@ impl DesktopClipboardManager {
     }
 
     pub(crate) fn close_for_bus_session(&self, bus_session_id: Uuid) {
-        let mut guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<String> = guard
-            .iter()
-            .filter(|(_, s)| s.bus_session_id == Some(bus_session_id))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in keys {
-            if let Some(sub) = guard.remove(&k) {
-                let _ = sub.shutdown_tx.send(true);
+        let keys: Vec<String> = {
+            let mut guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, s)| s.bus_session_id == Some(bus_session_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &keys {
+                if let Some(sub) = guard.remove(k) {
+                    let _ = sub.shutdown_tx.send(true);
+                }
             }
+            keys
+        };
+        // I09: Immediately purge all `remote_offered_files` belonging to the revoked peer/session!
+        for k in keys {
+            Self::purge_peer_remote_offers(&self.peers, &k);
         }
     }
+}
+
+/// Validates remote clipboard descriptors, strictly awaits remote `ClipboardMessage::Ack { accepted: true }`,
+/// and ONLY THEN enqueues the confined download transfer(s) (I09 + I16 + I19).
+#[allow(clippy::too_many_arguments)]
+async fn request_clipboard_files_and_enqueue(
+    clipboard: &DesktopClipboardManager,
+    transfers: &DesktopTransferCoordinator,
+    data_dir: &Path,
+    target_device_id: &str,
+    descriptor_ids: Vec<String>,
+    local_dir: &str,
+    session_id: Option<Uuid>,
+    state: Option<&DesktopState>,
+    app_handle: Option<AppHandle>,
+) -> Result<Vec<TransferItem>, String> {
+    // I09: Resolve strictly against remote peer's offered descriptors (NEVER local offers).
+    let descriptors = clipboard.resolve_remote_requested_descriptors(target_device_id, &descriptor_ids)?;
+
+    // I19: Validate strict containment inside receive_root BEFORE any directory creation!
+    let receive_root = transfers.resolve_receive_root()?;
+    let target_dir = if local_dir.trim().is_empty() {
+        receive_root.clone()
+    } else {
+        let (confined, _) =
+            validate_and_resolve_confined_destination(&receive_root, data_dir, local_dir)?;
+        confined
+    };
+
+    // I09: MUST await remote peer's `ClipboardMessage::Ack { accepted: true }` BEFORE enqueueing
+    // any download transfer! Rejection (`accepted == false`) or closed stream aborts cleanly.
+    let batch_transfer_id = Uuid::new_v4();
+    clipboard
+        .send_file_request_and_await_ack(
+            target_device_id,
+            batch_transfer_id,
+            descriptor_ids.clone(),
+        )
+        .await?;
+
+    let mut items = Vec::with_capacity(descriptors.len());
+    for (idx, desc) in descriptors.into_iter().enumerate() {
+        let safe_name = validate_safe_file_name(&desc.name)?;
+        let dest = target_dir.join(&safe_name);
+        let req = TransferRequest {
+            transfer_id: if idx == 0 {
+                batch_transfer_id
+            } else {
+                Uuid::new_v4()
+            },
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            local_path: dest.to_string_lossy().to_string(),
+            remote_dir: "clipboard".to_string(),
+            conflict_policy: ConflictPolicy::Rename,
+        };
+        let item = transfers
+            .enqueue_for_peer_with_session(
+                target_device_id.trim().to_string(),
+                session_id,
+                req,
+                Some(safe_name),
+                state,
+                app_handle.clone(),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        items.push(item);
+    }
+
+    Ok(items)
 }
 
 // ---------------------------------------------------------------------------
@@ -3157,6 +3600,7 @@ struct LocalAssistTicketEntry {
     redeemed: bool,
     revoked: bool,
     redeemed_session_id: Option<Uuid>,
+    redeemed_by_device_id: Option<String>,
     redeemed_by_spki: Option<String>,
 }
 
@@ -3164,6 +3608,7 @@ struct LocalAssistTicketEntry {
 pub(crate) struct ActiveHostedAssistSession {
     pub(crate) assist_id: Uuid,
     pub(crate) session_id: Uuid,
+    pub(crate) controller_device_id: String,
     pub(crate) controller_spki_sha256: String,
     pub(crate) allowed_permissions: SessionPermission,
     pub(crate) expires_at: DateTime<Utc>,
@@ -3184,13 +3629,37 @@ pub(crate) struct RevokedAssistTicketInfo {
     pub(crate) session_id: Option<Uuid>,
     pub(crate) target_device_id: Option<String>,
     pub(crate) controller_spki_sha256: Option<String>,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Default)]
+/// Retains remote assist tickets whose Control Server revocation failed so the background reaper
+/// keeps retrying until the server acknowledges revocation (N02 + C13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingRemoteRevokeEntry {
+    pub(crate) assist_id: Uuid,
+    pub(crate) reason: String,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) last_error: String,
+    pub(crate) attempts: u32,
+    pub(crate) queued_at: DateTime<Utc>,
+}
+
+struct CachedAssistBusSession {
+    target_device_id: String,
+    effective_permissions: SessionPermission,
+    expires_at: DateTime<Utc>,
+    bus: Arc<AuthorizedBusHandle>,
+}
+
+#[derive(Default)]
 struct AssistInner {
     tickets: HashMap<Uuid, LocalAssistTicketEntry>,
     /// Controller-side active redeemed assist responses keyed by `target_device_id` (C02/C03/C12).
     redeemed_grants_by_target: HashMap<String, AssistRedeemResponse>,
+    /// Remote-issued tickets awaiting Control Server revocation retry (N02 + C13).
+    pending_remote_revocations: HashMap<Uuid, PendingRemoteRevokeEntry>,
+    /// Reusable live authorized `:48191` bus handle per assist `session_id` (C12 single consume).
+    assist_bus_handles: HashMap<Uuid, CachedAssistBusSession>,
     failed_attempts: HashMap<String, (u32, Option<Instant>)>,
     global_failed_attempts: u32,
     global_lockout_until: Option<Instant>,
@@ -3309,9 +3778,117 @@ impl DesktopAssistManager {
                 redeemed: false,
                 revoked: false,
                 redeemed_session_id: None,
+                redeemed_by_device_id: None,
                 redeemed_by_spki: None,
             },
         );
+    }
+
+    /// Stores a live authorized `:48191` bus handle for an assist `session_id` so subsequent
+    /// tools on the same assist session reuse the already-authorized HTTP/2 connection instead of
+    /// re-consuming the single-use `SessionGrant` (C12).
+    pub(crate) fn cache_assist_bus_handle(
+        &self,
+        session_id: Uuid,
+        target_device_id: String,
+        effective_permissions: SessionPermission,
+        expires_at: DateTime<Utc>,
+        bus: Arc<AuthorizedBusHandle>,
+    ) {
+        let now = Utc::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.assist_bus_handles.retain(|_, v| v.expires_at > now);
+        if expires_at > now {
+            guard.assist_bus_handles.insert(
+                session_id,
+                CachedAssistBusSession {
+                    target_device_id,
+                    effective_permissions,
+                    expires_at,
+                    bus,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn get_cached_assist_bus_handle(
+        &self,
+        session_id: Uuid,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<(Arc<AuthorizedBusHandle>, SessionPermission)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.assist_bus_handles.retain(|_, v| v.expires_at > now);
+        guard
+            .assist_bus_handles
+            .get(&session_id)
+            .filter(|v| v.target_device_id == target_device_id && v.expires_at > now)
+            .map(|v| (Arc::clone(&v.bus), v.effective_permissions))
+    }
+
+    pub(crate) fn remove_cached_assist_bus_handle(&self, session_id: Uuid) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .assist_bus_handles
+            .remove(&session_id);
+    }
+
+    /// Marks a remote-issued assist ticket as `pending_remote_revoke` after Control Server
+    /// revocation failed so the background reaper keeps retrying until acknowledged (N02 + C13).
+    pub(crate) fn mark_pending_remote_revoke(
+        &self,
+        assist_id: Uuid,
+        reason: impl Into<String>,
+        expires_at: Option<DateTime<Utc>>,
+        error: impl Into<String>,
+    ) {
+        let now = Utc::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .pending_remote_revocations
+            .entry(assist_id)
+            .or_insert_with(|| PendingRemoteRevokeEntry {
+                assist_id,
+                reason: reason.into(),
+                expires_at,
+                last_error: String::new(),
+                attempts: 0,
+                queued_at: now,
+            });
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.last_error = error.into();
+        if entry.expires_at.is_none() {
+            entry.expires_at = expires_at;
+        }
+    }
+
+    pub(crate) fn clear_pending_remote_revoke(&self, assist_id: Uuid) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_remote_revocations
+            .remove(&assist_id);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_pending_remote_revoke(&self, assist_id: Uuid) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_remote_revocations
+            .contains_key(&assist_id)
+    }
+
+    pub(crate) fn pending_remote_revocations(&self, now: DateTime<Utc>) -> Vec<PendingRemoteRevokeEntry> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Retain entries until acknowledged OR safely past server ticket expiration (+5m skew buffer).
+        guard.pending_remote_revocations.retain(|_, entry| {
+            entry
+                .expires_at
+                .is_none_or(|exp| now < exp + ChronoDuration::minutes(5))
+        });
+        guard.pending_remote_revocations.values().cloned().collect()
     }
 
     /// Returns currently active redeemed host-side assist sessions (for I18 directional send-float gate).
@@ -3327,6 +3904,7 @@ impl DesktopAssistManager {
                 Some(ActiveHostedAssistSession {
                     assist_id: entry.ticket.assist_id,
                     session_id: entry.redeemed_session_id?,
+                    controller_device_id: entry.redeemed_by_device_id.clone()?,
                     controller_spki_sha256: entry.redeemed_by_spki.clone()?,
                     allowed_permissions: entry.ticket.allowed_permissions,
                     expires_at: entry.ticket.expires_at,
@@ -3463,6 +4041,7 @@ impl DesktopAssistManager {
                 redeemed: false,
                 revoked: false,
                 redeemed_session_id: None,
+                redeemed_by_device_id: None,
                 redeemed_by_spki: None,
             },
         );
@@ -3566,6 +4145,7 @@ impl DesktopAssistManager {
 
         entry.redeemed = true;
         entry.redeemed_session_id = Some(session_id);
+        entry.redeemed_by_device_id = Some(request.controller_device_id.trim().to_string());
         entry.redeemed_by_spki = Some(norm_controller_spki.clone());
         guard.failed_attempts.remove(&norm_controller_spki);
 
@@ -3595,6 +4175,9 @@ impl DesktopAssistManager {
                 let session_id = entry
                     .redeemed_session_id
                     .or_else(|| redeemed_opt.as_ref().map(|r| r.grant.session_id));
+                if let Some(sid) = session_id {
+                    guard.assist_bus_handles.remove(&sid);
+                }
                 let target_device_id = redeemed_opt
                     .as_ref()
                     .map(|r| r.target_device_id.clone())
@@ -3604,24 +4187,48 @@ impl DesktopAssistManager {
                         .as_ref()
                         .and_then(|r| r.grant.controller_spki_sha256.clone())
                 });
+                let expires_at = Some(
+                    redeemed_opt
+                        .as_ref()
+                        .map(|r| r.grant.expires_at)
+                        .unwrap_or(entry.ticket.expires_at),
+                );
                 Ok(RevokedAssistTicketInfo {
                     assist_id,
                     issued_remotely: entry.issued_remotely,
                     session_id,
                     target_device_id,
                     controller_spki_sha256,
+                    expires_at,
                 })
             }
-            (None, Some(resp)) => Ok(RevokedAssistTicketInfo {
-                assist_id,
-                issued_remotely: true,
-                session_id: Some(resp.grant.session_id),
-                target_device_id: Some(resp.target_device_id),
-                controller_spki_sha256: resp.grant.controller_spki_sha256,
-            }),
-            (None, None) => Err(format!(
-                "未找到远程协助票据 {assist_id}（可能已过期或已撤销）"
-            )),
+            (None, Some(resp)) => {
+                guard.assist_bus_handles.remove(&resp.grant.session_id);
+                Ok(RevokedAssistTicketInfo {
+                    assist_id,
+                    issued_remotely: true,
+                    session_id: Some(resp.grant.session_id),
+                    target_device_id: Some(resp.target_device_id),
+                    controller_spki_sha256: resp.grant.controller_spki_sha256,
+                    expires_at: Some(resp.grant.expires_at),
+                })
+            }
+            (None, None) => {
+                if let Some(pending) = guard.pending_remote_revocations.get(&assist_id).cloned() {
+                    Ok(RevokedAssistTicketInfo {
+                        assist_id,
+                        issued_remotely: true,
+                        session_id: None,
+                        target_device_id: None,
+                        controller_spki_sha256: None,
+                        expires_at: pending.expires_at,
+                    })
+                } else {
+                    Err(format!(
+                        "未找到远程协助票据 {assist_id}（可能已过期或已撤销）"
+                    ))
+                }
+            }
         }
     }
 
@@ -3632,6 +4239,10 @@ impl DesktopAssistManager {
         assist_id: Option<Uuid>,
     ) -> Option<String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.assist_bus_handles.remove(&session_id);
+        if let Some(aid) = assist_id {
+            guard.pending_remote_revocations.remove(&aid);
+        }
         let mut found_spki = None;
         guard.tickets.retain(|aid, entry| {
             let matches = entry.redeemed_session_id == Some(session_id)
@@ -3656,14 +4267,20 @@ impl DesktopAssistManager {
     /// targeted per-session records so callers NEVER wipe persistent controller trust (I16).
     pub(crate) fn revoke_all(&self) -> Vec<RevokedAssistTicketInfo> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        for (_, entry) in guard.tickets.drain() {
+        let drained: Vec<LocalAssistTicketEntry> =
+            guard.tickets.drain().map(|(_, entry)| entry).collect();
+        let mut out = Vec::with_capacity(drained.len());
+        for entry in drained {
+            if let Some(sid) = entry.redeemed_session_id {
+                guard.assist_bus_handles.remove(&sid);
+            }
             out.push(RevokedAssistTicketInfo {
                 assist_id: entry.ticket.assist_id,
                 issued_remotely: entry.issued_remotely,
                 session_id: entry.redeemed_session_id,
                 target_device_id: Some(entry.ticket.device_id),
                 controller_spki_sha256: entry.redeemed_by_spki,
+                expires_at: Some(entry.ticket.expires_at),
             });
         }
         out
@@ -3940,6 +4557,7 @@ impl DesktopPartnerStore {
 
 struct AssistReaperBindings {
     authority: Arc<dyn SessionAuthority>,
+    engine: Option<Weak<LinkPulseEngine>>,
     streaming: Weak<LiveStreamingController>,
     app_handle: Option<AppHandle>,
 }
@@ -3996,31 +4614,131 @@ async fn apply_targeted_assist_session_teardown(
     }
 
     if let Some(sid) = session_id {
+        shared.assist.remove_cached_assist_bus_handle(sid);
         shared.terminals.close_sessions_for_bus_session(sid).await;
         shared.port_forwards.shutdown_for_bus_session(sid).await;
         shared.clipboard.close_for_bus_session(sid);
         shared
             .transfers
             .clear_active_window_drop_context_if_session(sid);
+        // I16: Cancel ONLY transfers bound to the revoked `session_id`!
+        // NEVER cancel independent transfers belonging to other persistent sessions to the same peer!
+        shared.transfers.cancel_for_session(sid, reason);
     }
 
-    if let Some(target) = target_device_id {
-        if session_id.is_some() {
-            shared.transfers.cancel_for_target(target, reason);
-        }
-    }
-
-    // Tear down send-float ONLY if it belonged to this expired/revoked assist peer.
+    // Tear down send-float ONLY if it belonged to this expired/revoked assist session.
     let gate = shared.send_float.gate_state();
-    let float_matches = gate.active_peer_id.as_deref().is_some_and(|peer| {
-        controller_spki.is_some_and(|s| peer.eq_ignore_ascii_case(s))
-            || target_device_id.is_some_and(|t| peer == t)
-            || session_id.is_some_and(|sid| peer == sid.to_string())
-    });
+    let float_matches = match (gate.session_id, session_id) {
+        (Some(active_sid), Some(revoked_sid)) => active_sid == revoked_sid,
+        _ => gate.active_peer_id.as_deref().is_some_and(|peer| {
+            controller_spki.is_some_and(|s| peer.eq_ignore_ascii_case(s))
+                || target_device_id.is_some_and(|t| peer == t)
+                || session_id.is_some_and(|sid| peer == sid.to_string())
+        }),
+    };
     if float_matches {
         shared
             .send_float
             .on_session_ended_or_revoked(true, app_opt.as_ref());
+    }
+}
+
+/// Revokes a single assist ticket with fail-honest remote synchronization (N02 + C13 + I16):
+/// 1. Removes the ticket locally and IMMEDIATELY tears down local bus/media/transfers for its `session_id`.
+/// 2. If the ticket was issued via Control Server (`issued_remotely == true`), awaits server revocation:
+///    - On server acknowledgment (`Ok(())`), clears `pending_remote_revoke` and returns `Ok(())`.
+///    - On failure (`Err(err)`), marks `pending_remote_revoke` for periodic background reaper retry
+///      and returns an explicit `Err(...)` to the caller (NEVER silently discarding HTTP errors!).
+async fn revoke_assist_ticket_with_remote_sync<F, Fut>(
+    shared: &AssistReaperShared,
+    assist_id: Uuid,
+    reason: &str,
+    remote_revoke: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Uuid, String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let info = shared.assist.revoke_ticket(assist_id)?;
+
+    // Always cut local bus/media/session immediately regardless of remote network reachability!
+    apply_targeted_assist_session_teardown(
+        shared,
+        assist_id,
+        info.session_id,
+        info.target_device_id.as_deref(),
+        info.controller_spki_sha256.as_deref(),
+        reason,
+    )
+    .await;
+
+    if !info.issued_remotely {
+        return Ok(());
+    }
+
+    match remote_revoke(assist_id, reason.to_string()).await {
+        Ok(()) => {
+            shared.assist.clear_pending_remote_revoke(assist_id);
+            Ok(())
+        }
+        Err(err) => {
+            shared.assist.mark_pending_remote_revoke(
+                assist_id,
+                reason.to_string(),
+                info.expires_at,
+                err.clone(),
+            );
+            Err(format!(
+                "本机协助会话已立即切断，但控制服务器撤销协助票据失败（已标记 pending_remote_revoke 并加入后台重试队列）: {err}"
+            ))
+        }
+    }
+}
+
+async fn retry_pending_remote_revocations_once(shared: &AssistReaperShared, now: DateTime<Utc>) {
+    let pending = shared.assist.pending_remote_revocations(now);
+    if pending.is_empty() {
+        return;
+    }
+    let (engine_opt, streaming_opt) = {
+        let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(b) => (b.engine.as_ref().and_then(Weak::upgrade), b.streaming.upgrade()),
+            None => (None, None),
+        }
+    };
+    let (Some(engine), Some(streaming)) = (engine_opt, streaming_opt) else {
+        return;
+    };
+    let auth_state = engine.auth_state();
+    if !auth_state.authenticated || auth_state.server_url.trim().is_empty() {
+        return;
+    }
+    let Ok(Some(token)) = streaming.load_access_token() else {
+        return;
+    };
+
+    for entry in pending {
+        match assist_revoke_remote_http(
+            &auth_state.server_url,
+            &token,
+            entry.assist_id,
+            &entry.reason,
+        )
+        .await
+        {
+            Ok(()) => {
+                shared.assist.clear_pending_remote_revoke(entry.assist_id);
+            }
+            Err(err) => {
+                shared.assist.mark_pending_remote_revoke(
+                    entry.assist_id,
+                    entry.reason,
+                    entry.expires_at,
+                    err,
+                );
+            }
+        }
     }
 }
 
@@ -4058,6 +4776,10 @@ async fn run_assist_reaper_sweep_once(shared: &AssistReaperShared, now: DateTime
         )
         .await;
     }
+
+    // N02 + C13: Retry any pending remote Control Server ticket revocations until acknowledged!
+    retry_pending_remote_revocations_once(shared, now).await;
+
     count
 }
 
@@ -4204,6 +4926,7 @@ impl BusinessRuntime {
             let prev_app = guard.as_ref().and_then(|b| b.app_handle.clone());
             *guard = Some(AssistReaperBindings {
                 authority,
+                engine: Some(Arc::downgrade(&state.engine)),
                 streaming: Arc::downgrade(&state.streaming),
                 app_handle: app_handle.or(prev_app),
             });
@@ -4285,6 +5008,27 @@ impl BusinessRuntime {
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(AssistReaperBindings {
             authority,
+            engine: None,
+            streaming: Arc::downgrade(streaming),
+            app_handle: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_test_reaper_with_engine(
+        &self,
+        authority: Arc<dyn SessionAuthority>,
+        engine: &Arc<LinkPulseEngine>,
+        streaming: &Arc<LiveStreamingController>,
+    ) {
+        let mut guard = self
+            .reaper_shared
+            .bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(AssistReaperBindings {
+            authority,
+            engine: Some(Arc::downgrade(engine)),
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
@@ -4406,20 +5150,93 @@ pub(crate) struct BusAuthorizationPlan {
     pub(crate) session_id: Uuid,
     pub(crate) grant_token: Option<String>,
     pub(crate) effective_requested_permissions: SessionPermission,
+    pub(crate) used_assist_grant: bool,
+}
+
+/// Host-side explicit tool consent provisioning helper (C03).
+///
+/// Persists explicit ordinary-user [`ToolPermission`] consent into [`TrustStore`] for an already
+/// trusted controller identified by `controller_spki_sha256`. Fails closed for untrusted peers.
+pub(crate) fn sync_controller_tool_consent(
+    trust_store: &TrustStore,
+    controller_spki_sha256: &str,
+    tool_permission: ToolPermission,
+) -> Result<ToolPermission, String> {
+    let norm_spki = normalize_spki_sha256(controller_spki_sha256)
+        .map_err(|_| "主控端证书 SPKI 指纹格式无效，拒绝配置工具权限同意".to_string())?;
+    trust_store
+        .set_controller_tool_permission(&norm_spki, tool_permission)
+        .map_err(|err| format!("写入受信任主控端工具权限同意失败: {err}"))?;
+    Ok(trust_store.get_controller_tool_permission(&norm_spki))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ControllerToolConsentPatch {
+    controller_spki_sha256: String,
+    tools: ToolPermission,
+}
+
+/// Resolves persisted host-consented [`ToolPermission`] for offline LAN-paired trust (C03).
+///
+/// Checks persisted `TrustStore::controller_session_permission_cap` for the paired peer's SPKI
+/// (or symmetric local controller SPKI), defaulting strictly fail-closed to `ToolPermission::none()`
+/// whenever explicit tool consent has NOT been provisioned.
+pub(crate) fn resolve_offline_consented_tool_permission(
+    trust_store: &TrustStore,
+    host_rec: &TrustedHostRecord,
+    local_spki: &str,
+) -> ToolPermission {
+    trust_store
+        .controller_session_permission_cap(&host_rec.spki_sha256)
+        .or_else(|| trust_store.controller_session_permission_cap(local_spki))
+        .map(|cap| cap.tools)
+        .unwrap_or_else(ToolPermission::none)
 }
 
 /// Applies local offline tool policy intersection for pure LAN-paired trust (C03).
+///
+/// NEVER passes through arbitrary requested tools without explicit host-consented trust!
+/// Strictly intersects `requested.tools` with `consented_tools` persisted in [`TrustStore`].
 pub(crate) fn apply_local_offline_tool_policy(
     requested: SessionPermission,
+    consented_tools: ToolPermission,
     _prefs: &DesktopPrefs,
 ) -> SessionPermission {
-    // Under offline LAN-paired trust, enforce non-elevated least privilege:
-    // media bits stay false for pure business-bus tool streams while requested tool bits pass
-    // for host-side `TrustStore::controller_session_permission_cap` intersection.
     SessionPermission {
         view: requested.view,
         input: requested.input && requested.view,
-        tools: requested.tools,
+        tools: requested.tools.intersect(&consented_tools),
+    }
+}
+
+/// Builds a Control Server [`SessionRequest`] for scoped `:48191` tool authorization (N01).
+///
+/// Security invariant:
+/// NEVER derive `view_only = !requested.input` for tool-only sessions! Tool-only requests
+/// (`view: false, input: false, tools: ...`) MUST send `view_only: false` alongside
+/// `requested_permissions: Some(requested)` so `SessionPermission::resolve_requested` preserves
+/// all requested tool bits cleanly instead of collapsing them to zero-tool `view_only`.
+pub(crate) fn build_scoped_tool_session_request(
+    target_device_id: String,
+    requested: SessionPermission,
+    client_cert_pem: String,
+    client_unique_id: String,
+    client_name: String,
+    controller_spki_sha256: String,
+) -> SessionRequest {
+    SessionRequest {
+        target_device_id,
+        quality: QualityPreset::Balanced,
+        view_only: requested.view && !requested.input,
+        virtual_display: false,
+        client_width: 0,
+        client_height: 0,
+        client_fps: 0,
+        client_cert_pem: Some(client_cert_pem),
+        client_unique_id: Some(client_unique_id),
+        client_name: Some(client_name),
+        controller_spki_sha256: Some(controller_spki_sha256),
+        requested_permissions: Some(requested),
     }
 }
 
@@ -4491,6 +5308,7 @@ where
             session_id: grant.session_id,
             grant_token: Some(grant.token.clone()),
             effective_requested_permissions: scoped,
+            used_assist_grant: true,
         });
     }
 
@@ -4523,6 +5341,7 @@ where
                     session_id: grant.session_id,
                     grant_token: Some(grant.token),
                     effective_requested_permissions: scoped,
+                    used_assist_grant: false,
                 });
             }
             Err(err) => {
@@ -4544,23 +5363,25 @@ where
         }
     }
 
-    // Path 3: Pure offline LAN-paired trust ONLY (never under SameAccountRequired, requires TrustStore).
+    // Path 3: Pure offline LAN-paired trust ONLY (never under SameAccountRequired, requires
+    // persisted TrustStore host record AND explicit host-consented tool permissions!).
     if auth_policy == RemoteAuthPolicy::SameAccountRequired {
         return Err(
             "当前策略要求同账号强校验，禁止在未获取有效会话授权令牌的情况下打开 :48191 工具流"
                 .to_string(),
         );
     }
-    if trust_store.get_host(target).is_none() {
+    let Some(host_rec) = trust_store.get_host(target) else {
         return Err(format!(
             "离线局域网工具连接要求设备 {target} 已持久化存在于本地信任库（TrustStore），已按 Fail-Closed 拒绝"
         ));
-    }
+    };
 
-    let scoped = apply_local_offline_tool_policy(requested_permissions, prefs);
+    let consented_tools = resolve_offline_consented_tool_permission(trust_store, &host_rec, local_spki);
+    let scoped = apply_local_offline_tool_policy(requested_permissions, consented_tools, prefs);
     if !scoped.tools.allows_stream(stream_kind) {
         return Err(format!(
-            "本地离线策略未允许 {:?} 工具权限，已拒绝连接",
+            "本地离线信任库未显式授予 {:?} 工具权限同意（请先在信任配置中显式授权），已按 Fail-Closed 拒绝",
             stream_kind
         ));
     }
@@ -4569,6 +5390,7 @@ where
         session_id: Uuid::new_v4(),
         grant_token: None,
         effective_requested_permissions: scoped,
+        used_assist_grant: false,
     })
 }
 
@@ -4582,7 +5404,7 @@ async fn connect_authorized_remote_bus_with_handles(
     trust_store: &TrustStore,
     assist: &DesktopAssistManager,
     prefs: &DesktopPrefsStore,
-) -> Result<(BusClient, BusStream, BusStream, Uuid, SessionPermission), String> {
+) -> Result<(Arc<AuthorizedBusHandle>, BusStream, Uuid, SessionPermission), String> {
     let target = target_device_id.trim();
     if target.is_empty() {
         return Err("目标设备 ID 不能为空".to_string());
@@ -4602,11 +5424,6 @@ async fn connect_authorized_remote_bus_with_handles(
         &device_views,
     )?;
 
-    let prepared = engine
-        .prepare_route(target)
-        .await
-        .map_err(|err| format!("解析目标设备 {target} 路由失败（设备可能离线或未配对）: {err}"))?;
-
     let client_id = streaming.client_identity();
     let local_spki = client_id
         .spki_sha256()
@@ -4623,7 +5440,8 @@ async fn connect_authorized_remote_bus_with_handles(
         key_pem: Some(client_id.key_pem().to_string()),
     };
 
-    // C03: Resolve real scoped SessionGrant / redeemed assist grant before opening the bus stream.
+    // C03 + N01 + I14: Resolve/acquire the real scoped `SessionGrant` FIRST (with honest
+    // `view_only = requested.view && !requested.input`) BEFORE calling `engine.prepare_route`!
     let prefs_snapshot = prefs.get();
     let target_owned = target.to_string();
     let cert_pem = client_id.cert_pem().to_string();
@@ -4642,25 +5460,49 @@ async fn connect_authorized_remote_bus_with_handles(
         &prefs_snapshot,
         now,
         move |req_perm| async move {
-            let session_req = SessionRequest {
-                target_device_id: target_owned,
-                quality: QualityPreset::Balanced,
-                view_only: !req_perm.input,
-                virtual_display: false,
-                client_width: 0,
-                client_height: 0,
-                client_fps: 0,
-                client_cert_pem: Some(cert_pem),
-                client_unique_id: Some(unique_id),
-                client_name: Some(local_name),
-                controller_spki_sha256: Some(local_spki_for_req),
-                requested_permissions: Some(req_perm),
-            };
+            let session_req = build_scoped_tool_session_request(
+                target_owned,
+                req_perm,
+                cert_pem,
+                unique_id,
+                local_name,
+                local_spki_for_req,
+            );
             let (grant, _) = engine.request_session_grant(&session_req).await?;
             Ok(grant)
         },
     )
     .await?;
+
+    // C12 single-consume reuse: if this assist `session_id` already has a live authorized `:48191`
+    // HTTP/2 `AuthorizedBusHandle`, open a multiplexed stream on it without re-consuming the
+    // single-use `SessionGrant`!
+    if auth_plan.used_assist_grant {
+        if let Some((cached_bus, cached_perms)) =
+            assist.get_cached_assist_bus_handle(auth_plan.session_id, target, now)
+        {
+            if cached_perms.tools.allows_stream(stream_kind) {
+                if let Ok(logical_stream) = cached_bus.client.open_stream(stream_kind).await {
+                    return Ok((
+                        cached_bus,
+                        logical_stream,
+                        auth_plan.session_id,
+                        cached_perms,
+                    ));
+                }
+                assist.remove_cached_assist_bus_handle(auth_plan.session_id);
+            }
+        }
+    }
+
+    // I14: Register `(session_id, controller_spki)` with the relay ticket provider BEFORE calling
+    // `engine.prepare_route(target)` so relay ticket issuance binds to the exact authorized session!
+    engine.register_relay_session_context(target, auth_plan.session_id, local_spki.clone());
+
+    let prepared = engine
+        .prepare_route(target)
+        .await
+        .map_err(|err| format!("解析目标设备 {target} 路由失败（设备可能离线或未配对）: {err}"))?;
 
     let client = BusClient::connect_pinned(&prepared, &identity_ref, &expected_spki)
         .await
@@ -4717,9 +5559,44 @@ async fn connect_authorized_remote_bus_with_handles(
         .await
         .map_err(|err| format!("打开 :48191 {:?} 工具流失败: {err}", stream_kind))?;
 
-    Ok((
+    // I14: Wrap `(client, control, prepared)` together so `PreparedRoute.lease` (`RouteLease`)
+    // remains alive for the full lifetime of the active tool stream!
+    let bus_handle = Arc::new(AuthorizedBusHandle {
         client,
-        control,
+        _control: control,
+        _prepared_route: prepared,
+    });
+
+    // C12: Record single consumption of the redeemed assist grant on BOTH `assist` (reusable bus)
+    // and `streaming` (single-consume cache so `start_session` never double-consumes!).
+    if auth_plan.used_assist_grant {
+        if let Some(ref assist_resp) = active_assist {
+            assist.cache_assist_bus_handle(
+                auth_plan.session_id,
+                target.to_string(),
+                effective_permissions,
+                assist_resp.grant.expires_at,
+                Arc::clone(&bus_handle),
+            );
+            let account_id = auth_state
+                .user
+                .as_ref()
+                .map(|u| u.user_id.clone())
+                .unwrap_or_default();
+            streaming.record_consumed_assist_grant(VerifiedConsumedGrant {
+                session_id: auth_plan.session_id,
+                account_id,
+                target_device_id: target.to_string(),
+                controller_spki_sha256: local_spki.clone(),
+                expires_at: assist_resp.grant.expires_at,
+                proof_signature: format!("consumed:{}:{local_spki}", auth_plan.session_id),
+                allowed_permissions: assist_resp.grant.allowed_permissions,
+            });
+        }
+    }
+
+    Ok((
+        bus_handle,
         logical_stream,
         auth_plan.session_id,
         effective_permissions,
@@ -4731,7 +5608,7 @@ async fn connect_authorized_remote_bus(
     stream_kind: BusStreamKind,
     requested_permissions: SessionPermission,
     state: &DesktopState,
-) -> Result<(BusClient, BusStream, BusStream, Uuid, SessionPermission), String> {
+) -> Result<(Arc<AuthorizedBusHandle>, BusStream, Uuid, SessionPermission), String> {
     connect_authorized_remote_bus_with_handles(
         target_device_id,
         stream_kind,
@@ -4745,24 +5622,48 @@ async fn connect_authorized_remote_bus(
     .await
 }
 
-/// Strictly evaluates whether the live hosted session holds directional `file_upload` permission
-/// for showing the host-side send-float overlay (I18).
+/// Live authorized hosted session context required to unlock the host send-float overlay (I18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostedSendFloatSession {
+    pub(crate) session_id: Uuid,
+    pub(crate) peer_device_id: String,
+    pub(crate) peer_spki_sha256: String,
+    pub(crate) effective_permissions: SessionPermission,
+}
+
+/// Evaluated host send-float gate result carrying an authoritative non-nil `session_id` and
+/// verified `peer_device_id` (NEVER an Apollo engine client UUID or trust-cap fallback) (I18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostedSendFloatGateDecision {
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) peer_device_id: Option<String>,
+    pub(crate) file_upload_granted: bool,
+}
+
+/// Strictly evaluates whether a live authorized hosted session holds directional `file_upload`
+/// permission for showing the host-side send-float overlay (I18).
 ///
 /// Security invariants:
-/// - NEVER grants visibility based on `file_download` alone!
-/// - NEVER falls back to broad legacy `client.permission.file_transfer`!
-/// - Intersects active hosted assist grant permissions when an assist session is present.
+/// - ZERO trust-cap fallback: without an active live authorized session carrying a real non-nil
+///   `session_id`, ALWAYS returns `file_upload_granted: false`!
+/// - NEVER passes Apollo/Sunshine engine `client.uuid` as `peer_device_id`! Requires verified
+///   `peer_device_id` mapped from the live authorized session / `TrustStore::get_controller_by_spki`.
+/// - NEVER grants visibility based on `file_download` alone or legacy `client.permission.file_transfer`.
+/// - Intersects live `effective_permissions.tools.file_upload` with any persisted `TrustStore` cap.
 pub(crate) fn evaluate_hosted_send_float_file_upload_grant(
     connected_clients: &[PairedEngineClient],
     trust_store: &TrustStore,
-    active_hosted_assists: &[ActiveHostedAssistSession],
-) -> (Option<String>, bool) {
-    let mut connected_peer: Option<String> = None;
+    live_authorized_sessions: &[HostedSendFloatSession],
+) -> HostedSendFloatGateDecision {
+    if live_authorized_sessions.is_empty() {
+        return HostedSendFloatGateDecision {
+            session_id: None,
+            peer_device_id: None,
+            file_upload_granted: false,
+        };
+    }
 
     for client in connected_clients.iter().filter(|c| c.connected) {
-        if connected_peer.is_none() {
-            connected_peer = Some(client.uuid.clone());
-        }
         let Some(spki) = client
             .spki_sha256
             .as_deref()
@@ -4772,27 +5673,56 @@ pub(crate) fn evaluate_hosted_send_float_file_upload_grant(
             continue;
         };
 
-        let matching_assist = active_hosted_assists.iter().find(|a| {
-            verify_spki_sha256_constant_time(&a.controller_spki_sha256, spki)
-                || a.controller_spki_sha256.eq_ignore_ascii_case(spki)
-        });
-        let trust_cap = trust_store.controller_session_permission_cap(spki);
-
-        let directional_file_upload = match (trust_cap, matching_assist) {
-            (Some(cap), Some(assist)) => {
-                cap.tools.file_upload && assist.allowed_permissions.tools.file_upload
-            }
-            (Some(cap), None) => cap.tools.file_upload,
-            (None, Some(assist)) => assist.allowed_permissions.tools.file_upload,
-            (None, None) => false,
+        let Some(live) = live_authorized_sessions.iter().find(|sess| {
+            !sess.session_id.is_nil()
+                && !sess.peer_device_id.trim().is_empty()
+                && (verify_spki_sha256_constant_time(&sess.peer_spki_sha256, spki)
+                    || sess.peer_spki_sha256.eq_ignore_ascii_case(spki))
+        }) else {
+            continue;
         };
 
+        // Resolve verified peer_device_id (NEVER returning Apollo engine `client.uuid`!).
+        let verified_peer_id = match trust_store.get_controller_by_spki(spki) {
+            Some(ctrl) if !ctrl.client_device_id.trim().is_empty() => {
+                if !live.peer_device_id.trim().is_empty()
+                    && live.peer_device_id.trim() != ctrl.client_device_id.trim()
+                {
+                    continue;
+                }
+                ctrl.client_device_id
+            }
+            _ => {
+                let candidate = live.peer_device_id.trim();
+                if candidate.is_empty() || candidate == client.uuid.trim() {
+                    continue;
+                }
+                candidate.to_string()
+            }
+        };
+
+        // Intersect live session's directional `file_upload` with persisted TrustStore cap if present.
+        let trust_cap_allows = trust_store
+            .controller_session_permission_cap(spki)
+            .map(|cap| cap.tools.file_upload)
+            .unwrap_or(true);
+        let directional_file_upload =
+            live.effective_permissions.tools.file_upload && trust_cap_allows;
+
         if directional_file_upload {
-            return (Some(client.uuid.clone()), true);
+            return HostedSendFloatGateDecision {
+                session_id: Some(live.session_id),
+                peer_device_id: Some(verified_peer_id),
+                file_upload_granted: true,
+            };
         }
     }
 
-    (connected_peer, false)
+    HostedSendFloatGateDecision {
+        session_id: None,
+        peer_device_id: None,
+        file_upload_granted: false,
+    }
 }
 
 async fn refresh_live_send_float_gate(state: &DesktopState, app_handle: &AppHandle) {
@@ -4835,14 +5765,41 @@ async fn refresh_live_send_float_gate(state: &DesktopState, app_handle: &AppHand
     }
 
     let clients = state.host_control.list_clients().await.unwrap_or_default();
-    let active_assists = state.business.assist.active_hosted_sessions(Utc::now());
-    let (connected_peer, file_upload_granted) =
-        evaluate_hosted_send_float_file_upload_grant(&clients, &state.trust_store, &active_assists);
+    let live_sessions: Vec<HostedSendFloatSession> = state
+        .business
+        .assist
+        .active_hosted_sessions(Utc::now())
+        .into_iter()
+        .map(|a| HostedSendFloatSession {
+            session_id: a.session_id,
+            peer_device_id: a.controller_device_id,
+            peer_spki_sha256: a.controller_spki_sha256,
+            effective_permissions: a.allowed_permissions,
+        })
+        .collect();
+    let decision =
+        evaluate_hosted_send_float_file_upload_grant(&clients, &state.trust_store, &live_sessions);
 
-    state.business.send_float.sync_host_session(
-        host_status.active_sessions > 0,
-        connected_peer,
-        file_upload_granted,
+    let has_live_authorized = host_status.active_sessions > 0
+        && decision.session_id.is_some_and(|sid| !sid.is_nil())
+        && decision
+            .peer_device_id
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+
+    state.business.send_float.sync_hosted_session(
+        has_live_authorized,
+        if has_live_authorized {
+            decision.session_id
+        } else {
+            None
+        },
+        if has_live_authorized {
+            decision.peer_device_id
+        } else {
+            None
+        },
+        has_live_authorized && decision.file_upload_granted,
         false,
         Some(app_handle),
     );
@@ -5003,8 +5960,11 @@ async fn assist_revoke_remote_http(
     reason: &str,
 ) -> Result<(), String> {
     let base = server_base.trim().trim_end_matches('/');
-    if base.is_empty() || access_token.trim().is_empty() {
-        return Ok(());
+    if base.is_empty() {
+        return Err("未配置控制服务器地址，无法撤销远端协助票据".to_string());
+    }
+    if access_token.trim().is_empty() {
+        return Err("缺少账号登录凭据（Bearer Token），无法确认远端协助票据撤销".to_string());
     }
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -5058,15 +6018,11 @@ pub(crate) async fn terminal_open(
             .open_local_ordinary_shell(parsed, Some(app_handle))
             .await?
     } else {
-        let req_perm = SessionPermission {
-            view: false,
-            input: false,
-            tools: ToolPermission {
-                terminal: true,
-                ..ToolPermission::none()
-            },
-        };
-        let (client, control, stream, bus_session_id, _) = connect_authorized_remote_bus(
+        let req_perm = SessionPermission::tools_only(ToolPermission {
+            terminal: true,
+            ..ToolPermission::none()
+        });
+        let (bus_handle, stream, bus_session_id, _) = connect_authorized_remote_bus(
             &parsed.target_device_id,
             BusStreamKind::Terminal,
             req_perm,
@@ -5076,14 +6032,7 @@ pub(crate) async fn terminal_open(
         state
             .business
             .terminals
-            .open_remote_bus_terminal(
-                parsed,
-                client,
-                control,
-                stream,
-                bus_session_id,
-                app_handle,
-            )
+            .open_remote_bus_terminal(parsed, bus_handle, stream, bus_session_id, app_handle)
             .await?
     };
 
@@ -5180,15 +6129,11 @@ pub(crate) async fn port_forward_upsert(
         return Ok(saved);
     }
 
-    let req_perm = SessionPermission {
-        view: false,
-        input: false,
-        tools: ToolPermission {
-            port_mapping: true,
-            ..ToolPermission::none()
-        },
-    };
-    let (client, control, stream, bus_session_id, _) = connect_authorized_remote_bus(
+    let req_perm = SessionPermission::tools_only(ToolPermission {
+        port_mapping: true,
+        ..ToolPermission::none()
+    });
+    let (bus_handle, stream, bus_session_id, _) = connect_authorized_remote_bus(
         &target_device_id,
         BusStreamKind::Forward,
         req_perm,
@@ -5203,7 +6148,7 @@ pub(crate) async fn port_forward_upsert(
             &target_device_id,
             rule,
             stream,
-            Some((client, control)),
+            Some(bus_handle),
             Some(bus_session_id),
             None,
             None,
@@ -5269,23 +6214,18 @@ pub(crate) async fn clipboard_sync_text(
     }
 
     if !state.business.clipboard.has_live_subscription(&target_device_id) {
-        let req_perm = SessionPermission {
-            view: false,
-            input: false,
-            tools: ToolPermission {
-                clipboard_read: true,
-                clipboard_write: true,
-                ..ToolPermission::none()
-            },
-        };
-        let (client, control, stream, bus_session_id, effective_perms) =
-            connect_authorized_remote_bus(
-                &target_device_id,
-                BusStreamKind::Clipboard,
-                req_perm,
-                &state,
-            )
-            .await?;
+        let req_perm = SessionPermission::tools_only(ToolPermission {
+            clipboard_read: true,
+            clipboard_write: true,
+            ..ToolPermission::none()
+        });
+        let (bus_handle, stream, bus_session_id, effective_perms) = connect_authorized_remote_bus(
+            &target_device_id,
+            BusStreamKind::Clipboard,
+            req_perm,
+            &state,
+        )
+        .await?;
         if !effective_perms.tools.clipboard_write {
             return Err("对端会话未授予剪贴板写入权限 (clipboard_write)".to_string());
         }
@@ -5293,7 +6233,7 @@ pub(crate) async fn clipboard_sync_text(
             target_device_id.clone(),
             local_id.clone(),
             stream,
-            Some((client, control)),
+            Some(bus_handle),
             Some(bus_session_id),
             Some(app_handle),
         );
@@ -5349,24 +6289,19 @@ pub(crate) async fn clipboard_offer_files(
 
     let local_id = state.engine.local_host_state().device_id;
     if !state.business.clipboard.has_live_subscription(&target_device_id) {
-        let req_perm = SessionPermission {
-            view: false,
-            input: false,
-            tools: ToolPermission {
-                clipboard_read: true,
-                clipboard_write: true,
-                file_upload: true,
-                ..ToolPermission::none()
-            },
-        };
-        let (client, control, stream, bus_session_id, effective_perms) =
-            connect_authorized_remote_bus(
-                &target_device_id,
-                BusStreamKind::Clipboard,
-                req_perm,
-                &state,
-            )
-            .await?;
+        let req_perm = SessionPermission::tools_only(ToolPermission {
+            clipboard_read: true,
+            clipboard_write: true,
+            file_upload: true,
+            ..ToolPermission::none()
+        });
+        let (bus_handle, stream, bus_session_id, effective_perms) = connect_authorized_remote_bus(
+            &target_device_id,
+            BusStreamKind::Clipboard,
+            req_perm,
+            &state,
+        )
+        .await?;
         if !effective_perms.tools.clipboard_write {
             return Err("对端会话未授予剪贴板写入权限 (clipboard_write)".to_string());
         }
@@ -5374,7 +6309,7 @@ pub(crate) async fn clipboard_offer_files(
             target_device_id.clone(),
             local_id.clone(),
             stream,
-            Some((client, control)),
+            Some(bus_handle),
             Some(bus_session_id),
             Some(app_handle),
         );
@@ -5414,70 +6349,30 @@ pub(crate) async fn clipboard_request_files(
         .business
         .bind_runtime_handles(&state, Some(app_handle.clone()));
 
-    // I09: Resolve strictly against remote peer's offered descriptors (NEVER local offers).
-    let descriptors = state
+    let bound_session_id = state
         .business
         .clipboard
-        .resolve_remote_requested_descriptors(&target_device_id, &descriptor_ids)?;
+        .active_bus_session_id(&target_device_id)
+        .or_else(|| {
+            state
+                .streaming
+                .active_descriptor()
+                .filter(|d| d.target_device_id == target_device_id.trim())
+                .map(|d| d.session_id)
+        });
 
-    // I19: Validate strict containment inside receive_root BEFORE any directory creation!
-    let receive_root = state.business.transfers.resolve_receive_root()?;
-    let target_dir = if local_dir.trim().is_empty() {
-        receive_root.clone()
-    } else {
-        let (confined, _) = validate_and_resolve_confined_destination(
-            &receive_root,
-            &state.data_dir,
-            &local_dir,
-        )?;
-        confined
-    };
-
-    let batch_transfer_id = Uuid::new_v4();
-    let _ = state
-        .business
-        .clipboard
-        .send_fire_and_forget(
-            &target_device_id,
-            ClipboardMessage::FileRequest {
-                transfer_id: batch_transfer_id,
-                descriptor_ids: descriptor_ids.clone(),
-            },
-        )
-        .await;
-
-    let mut items = Vec::with_capacity(descriptors.len());
-    for (idx, desc) in descriptors.into_iter().enumerate() {
-        let safe_name = validate_safe_file_name(&desc.name)?;
-        let dest = target_dir.join(&safe_name);
-        let req = TransferRequest {
-            transfer_id: if idx == 0 {
-                batch_transfer_id
-            } else {
-                Uuid::new_v4()
-            },
-            direction: TransferDirection::Download,
-            source_kind: TransferSourceKind::ClipboardFile,
-            local_path: dest.to_string_lossy().to_string(),
-            remote_dir: "clipboard".to_string(),
-            conflict_policy: ConflictPolicy::Rename,
-        };
-        let item = state
-            .business
-            .transfers
-            .enqueue_for_peer_and_dispatch(
-                target_device_id.clone(),
-                req,
-                Some(safe_name),
-                Some(&state),
-                Some(app_handle.clone()),
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-        items.push(item);
-    }
-
-    Ok(items)
+    request_clipboard_files_and_enqueue(
+        &state.business.clipboard,
+        &state.business.transfers,
+        &state.data_dir,
+        &target_device_id,
+        descriptor_ids,
+        &local_dir,
+        bound_session_id,
+        Some(&state),
+        Some(app_handle),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -5497,22 +6392,18 @@ pub(crate) async fn file_transfer_list_dir(
         return DesktopTransferCoordinator::list_safe_directory(&root, &clean_sub_str);
     }
 
-    let req_perm = SessionPermission {
-        view: false,
-        input: false,
-        tools: ToolPermission {
-            file_download: true,
-            ..ToolPermission::none()
-        },
-    };
-    let (_client, _control, mut stream, _session_id, effective_perms) =
-        connect_authorized_remote_bus(
-            &target_device_id,
-            BusStreamKind::Transfer,
-            req_perm,
-            &state,
-        )
-        .await?;
+    let req_perm = SessionPermission::tools_only(ToolPermission {
+        file_download: true,
+        ..ToolPermission::none()
+    });
+    // I14: Keep `_bus_handle` (and its `PreparedRoute`/`RouteLease`) alive for the entire RPC!
+    let (_bus_handle, mut stream, _session_id, effective_perms) = connect_authorized_remote_bus(
+        &target_device_id,
+        BusStreamKind::Transfer,
+        req_perm,
+        &state,
+    )
+    .await?;
 
     if !effective_perms.tools.file_download {
         return Err("对端会话未授予文件下载权限 (file_download)，拒绝浏览远端目录".to_string());
@@ -5585,12 +6476,26 @@ pub(crate) async fn file_transfer_start(
         }
     }
 
+    let bound_session_id = state
+        .streaming
+        .active_descriptor()
+        .filter(|d| d.target_device_id == target)
+        .map(|d| d.session_id)
+        .or_else(|| {
+            state
+                .business
+                .assist
+                .active_redeemed_grant(target, Utc::now())
+                .map(|g| g.grant.session_id)
+        });
+
     let (transfer_req, remote_name) = request.into_parts();
     state
         .business
         .transfers
-        .enqueue_for_peer_and_dispatch(
+        .enqueue_for_peer_with_session(
             target.to_string(),
+            bound_session_id,
             transfer_req,
             remote_name,
             Some(&state),
@@ -5669,13 +6574,15 @@ pub(crate) async fn send_float_enqueue_drop(
         return Err(reason);
     }
 
-    let peer_id = state
-        .business
-        .send_float
-        .gate_state()
+    let float_gate = state.business.send_float.gate_state();
+    let peer_id = float_gate
         .active_peer_id
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "当前被控会话缺少有效的对端标识，已拒绝通过发送浮窗入队".to_string())?;
+    let session_id = float_gate
+        .session_id
+        .filter(|sid| !sid.is_nil())
+        .ok_or_else(|| "当前被控会话缺少有效的已认证 session_id，已拒绝通过发送浮窗入队".to_string())?;
 
     let requests = build_send_float_transfer_requests(paths, "Downloads")?;
     let mut enqueued = Vec::with_capacity(requests.len());
@@ -5684,8 +6591,9 @@ pub(crate) async fn send_float_enqueue_drop(
         let item = state
             .business
             .transfers
-            .enqueue_for_peer_and_dispatch(
+            .enqueue_for_peer_with_session(
                 peer_id.clone(),
+                Some(session_id),
                 req,
                 None,
                 Some(&state),
@@ -5775,17 +6683,6 @@ pub(crate) async fn assist_set_config(
     if !allow_assist {
         let revoked_entries = state.business.assist.revoke_all();
         for info in revoked_entries {
-            if info.issued_remotely {
-                if let Some(ref token) = maybe_token {
-                    let _ = assist_revoke_remote_http(
-                        &auth_state.server_url,
-                        token,
-                        info.assist_id,
-                        "本机已关闭远程协助开关",
-                    )
-                    .await;
-                }
-            }
             apply_targeted_assist_session_teardown(
                 &state.business.reaper_shared,
                 info.assist_id,
@@ -5795,6 +6692,28 @@ pub(crate) async fn assist_set_config(
                 "本机已关闭远程协助开关",
             )
             .await;
+            if info.issued_remotely {
+                let remote_res = match maybe_token.as_deref() {
+                    Some(token) => {
+                        assist_revoke_remote_http(
+                            &auth_state.server_url,
+                            token,
+                            info.assist_id,
+                            "本机已关闭远程协助开关",
+                        )
+                        .await
+                    }
+                    None => Err("缺少账号登录凭据，无法确认远端协助票据撤销".to_string()),
+                };
+                if let Err(err) = remote_res {
+                    state.business.assist.mark_pending_remote_revoke(
+                        info.assist_id,
+                        "本机已关闭远程协助开关",
+                        info.expires_at,
+                        err,
+                    );
+                }
+            }
         }
     }
 
@@ -5970,37 +6889,25 @@ pub(crate) async fn assist_revoke_ticket(
     state.business.bind_runtime_handles(&state, None);
 
     let aid = parse_uuid_arg(&assist_id, "assist_id")?;
-    let info = state.business.assist.revoke_ticket(aid)?;
+    let auth_state = state.engine.auth_state();
+    let token_res = state.streaming.load_access_token();
 
-    if info.issued_remotely {
-        let auth_state = state.engine.auth_state();
-        if auth_state.authenticated {
-            if let Ok(Some(token)) = state.streaming.load_access_token() {
-                let _ = assist_revoke_remote_http(
-                    &auth_state.server_url,
-                    &token,
-                    aid,
-                    "远程协助票据已被主动撤销",
-                )
-                .await;
-            }
-        }
-    }
-
-    // I16: Targeted revocation of ONLY this specific `assist_id` / `session_id`!
-    // NEVER calls broad `authority.revoke(...)` (preserves persistent paired trust) and
-    // NEVER calls untargeted `host_control.disconnect_session(None)` (preserves unrelated sessions)!
-    apply_targeted_assist_session_teardown(
+    // N02 + C13 + I16: Immediately sever local bus/media/transfers for this session AND await
+    // authoritative Control Server revocation (never discarding HTTP errors while reporting Ok!).
+    revoke_assist_ticket_with_remote_sync(
         &state.business.reaper_shared,
         aid,
-        info.session_id,
-        info.target_device_id.as_deref(),
-        info.controller_spki_sha256.as_deref(),
         "远程协助票据已被主动撤销",
+        |remote_aid, reason| async move {
+            if !auth_state.authenticated || auth_state.server_url.trim().is_empty() {
+                return Err("当前未登录控制服务器，无法确认远端协助票据撤销".to_string());
+            }
+            let token = token_res?
+                .ok_or_else(|| "缺少账号登录凭据（Bearer Token），无法确认远端协助票据撤销".to_string())?;
+            assist_revoke_remote_http(&auth_state.server_url, &token, remote_aid, &reason).await
+        },
     )
-    .await;
-
-    Ok(())
+    .await
 }
 
 #[tauri::command]
@@ -6096,6 +7003,24 @@ pub(crate) async fn desktop_prefs_update(
         .business
         .bind_runtime_handles(&state, Some(app_handle.clone()));
 
+    // C03: Optional host-side explicit tool consent provisioning via TrustStore.
+    if let Some(consent_val) = patch.get("controller_tool_consent") {
+        let entries: Vec<ControllerToolConsentPatch> = if consent_val.is_array() {
+            serde_json::from_value(consent_val.clone())
+                .map_err(|err| format!("controller_tool_consent 列表格式无效: {err}"))?
+        } else {
+            vec![serde_json::from_value(consent_val.clone())
+                .map_err(|err| format!("controller_tool_consent 格式无效: {err}"))?]
+        };
+        for entry in entries {
+            sync_controller_tool_consent(
+                &state.trust_store,
+                &entry.controller_spki_sha256,
+                entry.tools,
+            )?;
+        }
+    }
+
     let updated = state.business.prefs.update_patch(&patch)?;
     crate::tray_lifecycle::set_close_to_tray_preference(Some(updated.close_to_tray));
     state
@@ -6103,6 +7028,12 @@ pub(crate) async fn desktop_prefs_update(
         .send_float
         .sync_drag_drop_enabled(updated.drag_drop_float_enabled, Some(&app_handle));
     if !updated.allow_assist {
+        let auth_state = state.engine.auth_state();
+        let maybe_token = if auth_state.authenticated {
+            state.streaming.load_access_token().ok().flatten()
+        } else {
+            None
+        };
         let revoked_entries = state.business.assist.revoke_all();
         for info in revoked_entries {
             apply_targeted_assist_session_teardown(
@@ -6114,6 +7045,28 @@ pub(crate) async fn desktop_prefs_update(
                 "偏好设置已关闭远程协助开关",
             )
             .await;
+            if info.issued_remotely {
+                let remote_res = match maybe_token.as_deref() {
+                    Some(token) => {
+                        assist_revoke_remote_http(
+                            &auth_state.server_url,
+                            token,
+                            info.assist_id,
+                            "偏好设置已关闭远程协助开关",
+                        )
+                        .await
+                    }
+                    None => Err("缺少账号登录凭据，无法确认远端协助票据撤销".to_string()),
+                };
+                if let Err(err) = remote_res {
+                    state.business.assist.mark_pending_remote_revoke(
+                        info.assist_id,
+                        "偏好设置已关闭远程协助开关",
+                        info.expires_at,
+                        err,
+                    );
+                }
+            }
         }
     }
     Ok(updated.to_ipc_value())
@@ -6161,14 +7114,20 @@ pub(crate) async fn client_lock_now(state: State<'_, DesktopState>) -> Result<Va
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use linkpulse_core::business::clipboard::MemoryClipboardBackend;
     use linkpulse_core::business::FileTransferModule;
     use linkpulse_core::foundation::auth::{SessionAuthDecision, SessionAuthRequest};
     use linkpulse_core::foundation::tls::generate_self_signed_identity;
     use linkpulse_core::foundation::{BusServer, BusServerConfig, BusTlsServerConfig, BusinessRegistry};
-    use linkpulse_core::storage::MemoryCredentialStore;
+    use linkpulse_core::storage::{CredentialStore, MemoryCredentialStore, PersistedState};
+    use linkpulse_core::transport::{RouteKind, RouteLease};
     use linkpulse_core::{TrustedControllerRecord, TrustedHostRecord};
-    use linkpulse_proto::{DeviceCapabilities, DeviceInfo, DeviceStatus};
+    use linkpulse_proto::{
+        CandidateType, ConnectionCandidate, DeviceCapabilities, DeviceInfo, DeviceStatus,
+        ForwardMessage, TransferMessage, UserProfile,
+    };
     use linkpulse_stream::ClientIdentity;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -6564,7 +7523,7 @@ mod tests {
         .await
         .is_err());
 
-        // 5. Offline with TrustStore entry succeeds under LanLocalTrust, denied under SameAccountRequired!
+        // 5. Offline with TrustStore host entry ALONE (no explicit tool consent) MUST fail closed!
         trust_store
             .upsert_host(TrustedHostRecord {
                 device_id: "peer-1".to_string(),
@@ -6582,6 +7541,54 @@ mod tests {
                 last_connected_at: None,
             })
             .unwrap();
+        assert!(
+            resolve_bus_authorization_plan(
+                "peer-1",
+                BusStreamKind::Terminal,
+                term_perm,
+                ctrl_spki,
+                RemoteAuthPolicy::LanLocalTrust,
+                false,
+                &trust_store,
+                None,
+                &prefs,
+                now,
+                |_| async { unreachable!() },
+            )
+            .await
+            .is_err(),
+            "C03: offline LAN trust WITHOUT explicit persisted tool consent MUST fail closed"
+        );
+
+        // 6. Provision explicit host-consented tool permission (terminal ONLY!) via sync helper.
+        trust_store
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "peer-1".to_string(),
+                client_name: "Peer 1".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: host_spki.to_string(),
+                engine_client_uuid: None,
+                permission: SessionPermission::control_only().to_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: now,
+                last_seen_at: None,
+            })
+            .unwrap();
+        let consented = sync_controller_tool_consent(
+            &trust_store,
+            host_spki,
+            ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            },
+        )
+        .expect("provision explicit terminal consent");
+        assert!(consented.terminal);
+        assert!(!consented.port_mapping);
+
+        // Denied under SameAccountRequired even with local consent!
         assert!(resolve_bus_authorization_plan(
             "peer-1",
             BusStreamKind::Terminal,
@@ -6597,6 +7604,8 @@ mod tests {
         )
         .await
         .is_err());
+
+        // Allowed under LanLocalTrust for explicitly consented Terminal tool!
         let offline_plan = resolve_bus_authorization_plan(
             "peer-1",
             BusStreamKind::Terminal,
@@ -6611,9 +7620,33 @@ mod tests {
             |_| async { unreachable!() },
         )
         .await
-        .expect("offline trusted LAN plan");
+        .expect("offline trusted LAN plan with explicit consent");
         assert!(offline_plan.grant_token.is_none());
         assert!(offline_plan.effective_requested_permissions.tools.terminal);
+
+        // Unconsented tool (PortMapping) STILL fails closed under LanLocalTrust!
+        let fwd_perm = SessionPermission::tools_only(ToolPermission {
+            port_mapping: true,
+            ..ToolPermission::none()
+        });
+        assert!(
+            resolve_bus_authorization_plan(
+                "peer-1",
+                BusStreamKind::Forward,
+                fwd_perm,
+                ctrl_spki,
+                RemoteAuthPolicy::LanLocalTrust,
+                false,
+                &trust_store,
+                None,
+                &prefs,
+                now,
+                |_| async { unreachable!() },
+            )
+            .await
+            .is_err(),
+            "C03: offline LAN trust MUST intersect with persisted consent and deny unconsented tools"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7019,7 +8052,8 @@ mod tests {
 
     #[tokio::test]
     async fn i09_clipboard_commits_after_ack_and_uses_real_inbound_subscription_and_remote_offers() {
-        let clip = DesktopClipboardManager::new();
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let clip = DesktopClipboardManager::with_backend(Arc::clone(&backend) as Arc<dyn ClipboardBackend>);
         let (mut peer_stream, local_stream) = BusStream::pair(BusStreamKind::Clipboard, 16);
         let push_inbound = Arc::new(tokio::sync::Notify::new());
         let push_inbound_srv = Arc::clone(&push_inbound);
@@ -7172,11 +8206,32 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].name, "design.png");
 
-        // Inbound text recorded by live subscription suppresses outbound echo!
+        // Inbound text ACTUALLY wrote to local ClipboardBackend AND suppresses outbound echo!
+        assert_eq!(
+            backend.read_text().expect("read memory clipboard").as_deref(),
+            Some("from-remote-peer"),
+            "I09 violation: inbound TextUpdate MUST write to local ClipboardBackend"
+        );
         assert!(matches!(
             clip.plan_outbound_text("peer-a", "from-remote-peer").unwrap(),
             ClipboardOutboundPlan::SuppressedLoop { .. }
         ));
+
+        // Dropping peer stream MUST immediately purge stale remote_offered_files!
+        drop(_keep_peer);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !clip.get_state(Some("peer-a")).pending_files.is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            clip.get_state(Some("peer-a")).pending_files.is_empty(),
+            "I09 violation: disconnecting peer stream MUST purge remote_offered_files"
+        );
+        assert!(clip
+            .resolve_remote_requested_descriptors("peer-a", &["remote-file-1".to_string()])
+            .is_err());
     }
 
     #[tokio::test]
@@ -7601,7 +8656,7 @@ mod tests {
         let ctrl_spki =
             "spki-8888888888888888888888888888888888888888888888888888888888888888";
 
-        // Client with legacy `permission.file_transfer = true` but NO TrustStore `file_upload`!
+        // Client with legacy `permission.file_transfer = true` and Apollo engine UUID "eng-client-1".
         let mut legacy_perm = SessionPermission::control_only().to_media_permission();
         legacy_perm.file_transfer = true;
         let connected_client = PairedEngineClient {
@@ -7615,21 +8670,21 @@ mod tests {
         };
 
         // Case 1: Only legacy `client.permission.file_transfer = true` -> MUST BE FALSE!
-        let (_, allowed_legacy) = evaluate_hosted_send_float_file_upload_grant(
+        let d_legacy = evaluate_hosted_send_float_file_upload_grant(
             std::slice::from_ref(&connected_client),
             &trust_store,
             &[],
         );
-        assert!(
-            !allowed_legacy,
-            "I18 violation: legacy client.permission.file_transfer must NOT unlock send-float"
-        );
+        assert!(!d_legacy.file_upload_granted);
+        assert!(d_legacy.session_id.is_none());
+        assert!(d_legacy.peer_device_id.is_none());
 
-        // Case 2: TrustStore grants ONLY `file_download = true, file_upload = false` -> MUST BE FALSE!
+        // Case 2: TrustStore grants `file_upload = true` WITHOUT a live authorized session
+        // (trust-cap fallback!) -> MUST FAIL CLOSED!
         trust_store
             .upsert_controller_with_tools(
                 TrustedControllerRecord {
-                    client_device_id: "ctrl-1".to_string(),
+                    client_device_id: "ctrl-verified-1".to_string(),
                     client_name: "Ctrl".to_string(),
                     client_os: DeviceOs::Macos,
                     client_spki_sha256: ctrl_spki.to_string(),
@@ -7642,54 +8697,106 @@ mod tests {
                     last_seen_at: None,
                 },
                 ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            )
+            .unwrap();
+        let d_trust_cap_only = evaluate_hosted_send_float_file_upload_grant(
+            std::slice::from_ref(&connected_client),
+            &trust_store,
+            &[],
+        );
+        assert!(
+            !d_trust_cap_only.file_upload_granted,
+            "I18 violation: trust-cap fallback without a live authorized session MUST fail closed"
+        );
+        assert!(d_trust_cap_only.session_id.is_none());
+        assert!(d_trust_cap_only.peer_device_id.is_none());
+
+        // Case 3: Nil session UUID -> MUST FAIL CLOSED!
+        let nil_session = HostedSendFloatSession {
+            session_id: Uuid::nil(),
+            peer_device_id: "ctrl-verified-1".to_string(),
+            peer_spki_sha256: ctrl_spki.to_string(),
+            effective_permissions: SessionPermission::tools_only(ToolPermission {
+                file_upload: true,
+                ..ToolPermission::none()
+            }),
+        };
+        let d_nil = evaluate_hosted_send_float_file_upload_grant(
+            std::slice::from_ref(&connected_client),
+            &trust_store,
+            std::slice::from_ref(&nil_session),
+        );
+        assert!(!d_nil.file_upload_granted);
+
+        // Case 4: Live session with ONLY `file_download = true, file_upload = false` -> MUST FAIL CLOSED!
+        let live_sid = Uuid::new_v4();
+        let download_only_session = HostedSendFloatSession {
+            session_id: live_sid,
+            peer_device_id: "ctrl-verified-1".to_string(),
+            peer_spki_sha256: ctrl_spki.to_string(),
+            effective_permissions: SessionPermission::tools_only(ToolPermission {
+                file_download: true,
+                file_upload: false,
+                ..ToolPermission::none()
+            }),
+        };
+        let d_dl_only = evaluate_hosted_send_float_file_upload_grant(
+            std::slice::from_ref(&connected_client),
+            &trust_store,
+            std::slice::from_ref(&download_only_session),
+        );
+        assert!(!d_dl_only.file_upload_granted);
+
+        // Case 5: Live authorized session with real non-nil session_id, verified peer_device_id,
+        // matching SPKI, and directional `file_upload = true` -> ALLOWED with verified device ID
+        // (NEVER Apollo engine UUID `"eng-client-1"`!).
+        let valid_live_session = HostedSendFloatSession {
+            session_id: live_sid,
+            peer_device_id: "ctrl-verified-1".to_string(),
+            peer_spki_sha256: ctrl_spki.to_string(),
+            effective_permissions: SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            },
+        };
+        let d_ok = evaluate_hosted_send_float_file_upload_grant(
+            std::slice::from_ref(&connected_client),
+            &trust_store,
+            std::slice::from_ref(&valid_live_session),
+        );
+        assert!(d_ok.file_upload_granted);
+        assert_eq!(d_ok.session_id, Some(live_sid));
+        assert_eq!(d_ok.peer_device_id.as_deref(), Some("ctrl-verified-1"));
+        assert_ne!(
+            d_ok.peer_device_id.as_deref(),
+            Some("eng-client-1"),
+            "I18 violation: must never emit Apollo engine client UUID"
+        );
+
+        // Case 6: TrustStore revokes `file_upload` cap -> intersection denies live session!
+        trust_store
+            .set_controller_tool_permission(
+                ctrl_spki,
+                ToolPermission {
                     file_download: true,
                     file_upload: false,
                     ..ToolPermission::none()
                 },
             )
             .unwrap();
-        let (_, allowed_download_only) = evaluate_hosted_send_float_file_upload_grant(
+        let d_cap_denied = evaluate_hosted_send_float_file_upload_grant(
             std::slice::from_ref(&connected_client),
             &trust_store,
-            &[],
+            std::slice::from_ref(&valid_live_session),
         );
-        assert!(
-            !allowed_download_only,
-            "I18 violation: file_download alone must NOT unlock send-float"
-        );
-
-        // Case 3: TrustStore grants directional `file_upload = true` -> ALLOWED!
-        trust_store
-            .set_controller_tool_permission(
-                ctrl_spki,
-                ToolPermission {
-                    file_upload: true,
-                    ..ToolPermission::none()
-                },
-            )
-            .unwrap();
-        let (peer, allowed_upload) = evaluate_hosted_send_float_file_upload_grant(
-            std::slice::from_ref(&connected_client),
-            &trust_store,
-            &[],
-        );
-        assert_eq!(peer.as_deref(), Some("eng-client-1"));
-        assert!(allowed_upload);
-
-        // Case 4: Active assist session denies `file_upload` even if TrustStore allowed it -> intersection denies!
-        let assist_no_upload = ActiveHostedAssistSession {
-            assist_id: Uuid::new_v4(),
-            session_id: Uuid::new_v4(),
-            controller_spki_sha256: ctrl_spki.to_string(),
-            allowed_permissions: SessionPermission::view_only(),
-            expires_at: Utc::now() + ChronoDuration::minutes(5),
-        };
-        let (_, allowed_assist_intersect) = evaluate_hosted_send_float_file_upload_grant(
-            std::slice::from_ref(&connected_client),
-            &trust_store,
-            std::slice::from_ref(&assist_no_upload),
-        );
-        assert!(!allowed_assist_intersect);
+        assert!(!d_cap_denied.file_upload_granted);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7982,7 +9089,7 @@ mod tests {
         .await
         .expect("start ctrl engine");
 
-        // Persist verified host SPKI and bus port in TrustStore (C02 + C03 offline trusted path).
+        // Persist verified host SPKI, bus port, and explicit offline file_upload consent (C02 + C03).
         engine
             .trust_store()
             .upsert_host(TrustedHostRecord {
@@ -8001,6 +9108,31 @@ mod tests {
                 last_connected_at: None,
             })
             .unwrap();
+        engine
+            .trust_store()
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "bg-host".to_string(),
+                client_name: "BG Host".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: server_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: SessionPermission::control_only().to_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .unwrap();
+        sync_controller_tool_consent(
+            &engine.trust_store(),
+            &server_id.spki_sha256,
+            ToolPermission {
+                file_upload: true,
+                ..ToolPermission::none()
+            },
+        )
+        .expect("provision file_upload consent");
 
         let runtime = BusinessRuntime::new(ctrl_dir.clone());
         let streaming = Arc::new(LiveStreamingController::new(
@@ -8075,6 +9207,1098 @@ mod tests {
         engine.shutdown().await;
         drop(runtime);
         drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n01_and_c03_authenticated_tool_only_grants_preserve_all_four_tools_without_view_only_collapse() {
+        // Production-path test proving tool-only grant requests for ALL FOUR tools
+        // (terminal, port_mapping, clipboard, file_transfer) send `view_only: false` and preserve
+        // their exact requested tool permissions cleanly via `SessionPermission::resolve_requested`.
+        let dir = temp_dir("n01-all4-tools");
+        let ctrl_id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let ctrl_spki = ctrl_id.spki_sha256().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+        let addr = listener.local_addr().expect("addr");
+        let observed_requests = Arc::new(Mutex::new(Vec::<SessionRequest>::new()));
+        let observed_srv = Arc::clone(&observed_requests);
+        let spki_srv = ctrl_spki.clone();
+
+        let (srv_stop_tx, mut srv_stop_rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut srv_stop_rx) => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accepted else { break };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                            if content_len.unwrap_or(0) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len) {
+                        if raw.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let Some(he) = header_end else { continue };
+                let head_line = String::from_utf8_lossy(&raw[..he])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if !head_line.starts_with("POST /api/v1/sessions ") {
+                    let empty = "[]";
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        empty.len(),
+                        empty
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    continue;
+                }
+                let body_bytes = &raw[he..];
+                let req: SessionRequest =
+                    serde_json::from_slice(body_bytes).expect("parse SessionRequest JSON");
+                // N01: Tool-only requests MUST NEVER send `view_only: true`!
+                assert!(
+                    !req.view_only,
+                    "N01 violation: tool-only SessionRequest sent view_only=true: {req:?}"
+                );
+                let resolved = SessionPermission::resolve_requested(
+                    req.view_only,
+                    req.requested_permissions,
+                )
+                .expect("SessionPermission::resolve_requested must accept tool-only scope");
+                observed_srv.lock().unwrap().push(req.clone());
+
+                let grant = SessionGrant {
+                    session_id: Uuid::new_v4(),
+                    target_device_id: req.target_device_id.clone(),
+                    token: format!("lpg_tool_{}", Uuid::new_v4()),
+                    expires_at: Utc::now() + ChronoDuration::minutes(5),
+                    candidates: vec![ConnectionCandidate {
+                        candidate_type: CandidateType::LanIpv4,
+                        addr: "127.0.0.1:48189".to_string(),
+                        priority: 100,
+                    }],
+                    controller_spki_sha256: Some(spki_srv.clone()),
+                    allowed_permissions: resolved,
+                    revoked: false,
+                };
+                let body = serde_json::to_string(&grant).unwrap();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            }
+        });
+
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        cred_store
+            .save(&PersistedState {
+                server_url: format!("http://{addr}"),
+                access_token: Some("jwt-n01-auth".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-n01".to_string(),
+                    account: "n01@example.com".to_string(),
+                    display_name: "N01 Tester".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "ctrl-n01".to_string(),
+                device_name: Some("Ctrl N01".to_string()),
+            })
+            .unwrap();
+
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store)
+            .await
+            .expect("start engine");
+
+        let prefs = DesktopPrefs::default();
+        let cases = [
+            (
+                BusStreamKind::Terminal,
+                SessionPermission::tools_only(ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                }),
+            ),
+            (
+                BusStreamKind::Forward,
+                SessionPermission::tools_only(ToolPermission {
+                    port_mapping: true,
+                    ..ToolPermission::none()
+                }),
+            ),
+            (
+                BusStreamKind::Clipboard,
+                SessionPermission::tools_only(ToolPermission {
+                    clipboard_read: true,
+                    clipboard_write: true,
+                    ..ToolPermission::none()
+                }),
+            ),
+            (
+                BusStreamKind::Transfer,
+                SessionPermission::tools_only(ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                }),
+            ),
+            (
+                BusStreamKind::Transfer,
+                SessionPermission::tools_only(ToolPermission {
+                    file_download: true,
+                    ..ToolPermission::none()
+                }),
+            ),
+        ];
+
+        for (kind, req_perm) in cases {
+            let engine_ref = &engine;
+            let cert_pem = ctrl_id.cert_pem().to_string();
+            let unique_id = ctrl_id.unique_id().to_string();
+            let spki_req = ctrl_spki.clone();
+            let plan = resolve_bus_authorization_plan(
+                "host-n01",
+                kind,
+                req_perm,
+                &ctrl_spki,
+                RemoteAuthPolicy::SameAccountRequired,
+                true,
+                &engine.trust_store(),
+                None,
+                &prefs,
+                Utc::now(),
+                move |perm| async move {
+                    let session_req = build_scoped_tool_session_request(
+                        "host-n01".to_string(),
+                        perm,
+                        cert_pem,
+                        unique_id,
+                        "Ctrl N01".to_string(),
+                        spki_req,
+                    );
+                    let (grant, _) = engine_ref.request_session_grant(&session_req).await?;
+                    Ok(grant)
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("N01 tool-only grant for {kind:?} failed: {e}"));
+
+            assert!(plan.grant_token.is_some());
+            assert!(!plan.effective_requested_permissions.view);
+            assert!(!plan.effective_requested_permissions.input);
+            assert_eq!(plan.effective_requested_permissions.tools, req_perm.tools);
+            assert!(plan.effective_requested_permissions.tools.allows_stream(kind));
+        }
+
+        let _ = srv_stop_tx.send(true);
+        srv.await.unwrap();
+        assert_eq!(observed_requests.lock().unwrap().len(), 5);
+        engine.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n02_and_c13_failed_remote_revoke_cuts_local_returns_err_and_reaper_retries_until_acked() {
+        let dir = temp_dir("n02-remote-revoke");
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let authority = Arc::new(RecordingAuthority::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let (srv_stop_tx, mut srv_stop_rx) = watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut srv_stop_rx) => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accepted else { break };
+                let mut buf = [0u8; 4096];
+                let n = match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => continue,
+                    Ok(n) => n,
+                };
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /api/v1/assist/tickets/")
+                    && first_line.contains("/revoke ")
+                {
+                    let prev = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = if prev == 0 {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 18\r\nConnection: close\r\n\r\nserver unavailable"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        cred_store
+            .save(&PersistedState {
+                server_url: format!("http://{addr}"),
+                access_token: Some("jwt-n02-revoke".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-n02".to_string(),
+                    account: "n02@example.com".to_string(),
+                    display_name: "N02 Host".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "host-n02".to_string(),
+                device_name: Some("Host N02".to_string()),
+            })
+            .unwrap();
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store.clone())
+            .await
+            .expect("start engine");
+
+        let id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let streaming = Arc::new(LiveStreamingController::new(id, cred_store.clone(), None));
+        runtime.bind_test_reaper_with_engine(authority.clone(), &engine, &streaming);
+
+        // Record a remotely-issued redeemed assist grant and register a live streaming attempt.
+        let assist_id = Uuid::new_v4();
+        let assist_sid = Uuid::new_v4();
+        let ctrl_spki =
+            "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        runtime.assist.store_redeemed_grant(AssistRedeemResponse {
+            assist_id,
+            target_device_id: "host-n02".to_string(),
+            target_spki_sha256: Some(ctrl_spki.to_string()),
+            grant: SessionGrant {
+                session_id: assist_sid,
+                target_device_id: "host-n02".to_string(),
+                token: "lpa_remote_revoke_test".to_string(),
+                expires_at: Utc::now() + ChronoDuration::minutes(10),
+                candidates: vec![],
+                controller_spki_sha256: Some(ctrl_spki.to_string()),
+                allowed_permissions: SessionPermission::view_only(),
+                revoked: false,
+            },
+        });
+        streaming.register_test_pending_attempt_with_session(
+            "host-n02",
+            Some(assist_sid),
+            Some(ctrl_spki),
+        );
+
+        // 1. Remote server returns HTTP 503 -> MUST STILL sever local session immediately,
+        //    MUST return Err(...) (never silently Ok!), and MUST retain `pending_remote_revoke`!
+        let server_url = format!("http://{addr}");
+        let revoke_err = revoke_assist_ticket_with_remote_sync(
+            &runtime.reaper_shared,
+            assist_id,
+            "owner revoked",
+            |aid, reason| async move {
+                assist_revoke_remote_http(&server_url, "jwt-n02-revoke", aid, &reason).await
+            },
+        )
+        .await
+        .expect_err("N02 violation: failed remote revocation MUST return Err");
+        assert!(
+            revoke_err.contains("pending_remote_revoke") || revoke_err.contains("503"),
+            "unexpected error: {revoke_err}"
+        );
+        assert!(
+            streaming.is_test_pending_attempt_cancelled(),
+            "C13: local streaming attempt MUST still be cancelled immediately on remote failure"
+        );
+        assert!(
+            authority
+                .revoke_session_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(sid, _, _)| *sid == assist_sid),
+            "C13: local authority.revoke_session MUST still execute on remote failure"
+        );
+        assert!(
+            runtime.assist.is_pending_remote_revoke(assist_id),
+            "N02: failed remote revocation MUST retain pending_remote_revoke state for reaper retry"
+        );
+
+        // 2. Background reaper sweep retries against the now-healthy server -> clears pending state!
+        let _ = run_assist_reaper_sweep_once(&runtime.reaper_shared, Utc::now()).await;
+        let _ = srv_stop_tx.send(true);
+        srv.await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            !runtime.assist.is_pending_remote_revoke(assist_id),
+            "N02: pending_remote_revoke must clear once server acknowledges revocation"
+        );
+
+        // 3. Purely local offline ticket revocation succeeds cleanly without pending_remote_revoke.
+        let local_ticket = runtime
+            .assist
+            .create_ticket(
+                "host-n02",
+                Some(ctrl_spki),
+                true,
+                false,
+                AssistCodeMode::Temporary,
+                SessionPermission::view_only(),
+                300,
+                Utc::now(),
+            )
+            .unwrap();
+        revoke_assist_ticket_with_remote_sync(
+            &runtime.reaper_shared,
+            local_ticket.assist_id,
+            "local revoke",
+            |_, _| async { panic!("local offline ticket must not call remote revoke") },
+        )
+        .await
+        .expect("local offline revoke must succeed cleanly");
+        assert!(!runtime.assist.is_pending_remote_revoke(local_ticket.assist_id));
+
+        engine.shutdown().await;
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c11_and_i10_shared_transfer_manager_preserves_paused_part_file_and_resumes_from_offset() {
+        let dir = temp_dir("c11-i10-pause-resume");
+        let host_root = dir.join("host_root");
+        let recv_root = dir.join("recv_root");
+        fs::create_dir_all(&host_root).unwrap();
+        fs::create_dir_all(&recv_root).unwrap();
+
+        let runtime = BusinessRuntime::new(dir.clone());
+        runtime
+            .prefs
+            .update_patch(&json!({ "file_receive_dir": recv_root.to_string_lossy() }))
+            .expect("set receive root");
+
+        // C11: Verify DesktopTransferCoordinator always returns the EXACT SAME Arc<TransferManager>!
+        let shared_tm_1 = runtime.transfers.shared_core_manager().expect("tm 1");
+        let shared_tm_2 = runtime.transfers.shared_core_manager().expect("tm 2");
+        assert!(
+            Arc::ptr_eq(&shared_tm_1, &shared_tm_2),
+            "C11 violation: coordinator must reuse ONE shared Arc<TransferManager>"
+        );
+
+        // Write a multi-chunk file (~320 KiB) and configure host pacing so the host is still
+        // mid-stream when controller pauses after chunk 1 (preventing host from finishing into
+        // the channel buffer before Pause arrives).
+        let payload: Vec<u8> = (0..(320 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let expected_sha = sha256_hex(&payload);
+        fs::write(host_root.join("archive.bin"), &payload).unwrap();
+
+        let host_tm = Arc::new(TransferManager::new(
+            TransferConfig::with_root(&host_root)
+                .with_chunk_size(32 * 1024)
+                .with_rate_limit(256 * 1024, 32 * 1024),
+        ));
+        let host_mod = Arc::new(FileTransferModule::new(Arc::clone(&host_tm)));
+
+        let shared_session_id = Uuid::new_v4();
+        let tid = Uuid::new_v4();
+        let dest_path = recv_root.join("archive.bin");
+        runtime
+            .transfers
+            .enqueue_for_peer_with_session(
+                "peer-resume".to_string(),
+                Some(shared_session_id),
+                TransferRequest {
+                    transfer_id: tid,
+                    direction: TransferDirection::Download,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: dest_path.to_string_lossy().to_string(),
+                    remote_dir: String::new(),
+                    conflict_policy: ConflictPolicy::Overwrite,
+                },
+                Some("archive.bin".to_string()),
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue download");
+
+        // Phase 1: Start download on stream 1 with a deterministic proxy that pauses AFTER chunk 1!
+        let (host_s1, mut proxy_host_s1) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let (mut proxy_ctrl_s1, mut ctrl_s1) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let (host_cancel_tx1, host_cancel_rx1) = watch::channel(false);
+        let (ev_tx1, _ev_rx1) = mpsc::channel(8);
+        let ctx1 = Arc::new(BusinessContext {
+            session_id: shared_session_id,
+            attempt_id: None,
+            peer_device_id: "ctrl-resume".to_string(),
+            peer_spki_sha256: "spki-resume".to_string(),
+            effective_permissions: SessionPermission::tools_only(ToolPermission {
+                file_download: true,
+                ..ToolPermission::none()
+            }),
+            host_capabilities: HostCapabilities::default(),
+            cancel_rx: host_cancel_rx1,
+            event_tx: ev_tx1,
+            transfer_sink: Arc::new(NoopTransferSink),
+        });
+        let host_mod_1 = Arc::clone(&host_mod);
+        let host_task_1 = tokio::spawn(async move {
+            let _ = host_mod_1.handle(ctx1, host_s1).await;
+        });
+
+        let transfers_for_pause = Arc::clone(&runtime.transfers);
+        let proxy_task_1 = tokio::spawn(async move {
+            let mut forwarded_chunks = 0usize;
+            let mut pause_triggered = false;
+            loop {
+                tokio::select! {
+                    c2h = proxy_ctrl_s1.recv() => {
+                        let Some(frame) = c2h else { break };
+                        let is_pause = matches!(frame, BusFrame::Transfer(TransferMessage::Pause { .. }));
+                        if proxy_host_s1.send(frame).await.is_err() {
+                            break;
+                        }
+                        if is_pause {
+                            break;
+                        }
+                    }
+                    h2c = proxy_host_s1.recv() => {
+                        let Some(frame) = h2c else { break };
+                        let is_chunk = matches!(frame, BusFrame::Transfer(TransferMessage::Chunk { .. }));
+                        if proxy_ctrl_s1.send(frame).await.is_err() {
+                            break;
+                        }
+                        if is_chunk {
+                            forwarded_chunks += 1;
+                            if forwarded_chunks == 1 && !pause_triggered {
+                                pause_triggered = true;
+                                // Give controller a brief moment to write chunk 1, then pause!
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                let _ = transfers_for_pause.pause(tid);
+                                // Hold back remaining chunks briefly so Pause completes cleanly.
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (_cancel_tx1, mut cancel_rx1) = watch::channel(false);
+        let paused_item = runtime
+            .transfers
+            .execute_existing_record_on_stream(tid, &mut ctrl_s1, &mut cancel_rx1)
+            .await
+            .expect("pause must return Ok(Paused), never Cancel/Err");
+        // Drop stream cleanly (WITHOUT firing session-revocation `host_cancel_tx1`!) so the host
+        // processes `TransferMessage::Pause` cleanly and preserves `Paused` state for resume!
+        drop(ctrl_s1);
+        let _ = proxy_task_1.await;
+        let _ = host_task_1.await;
+        let _ = host_cancel_tx1;
+
+        assert_eq!(
+            paused_item.state,
+            TransferState::Paused,
+            "I10 violation: pause MUST preserve TransferState::Paused"
+        );
+        assert!(
+            paused_item.transferred_bytes > 0 && paused_item.transferred_bytes < payload.len() as u64,
+            "expected partial progress before pause, got {}",
+            paused_item.transferred_bytes
+        );
+
+        // Shared TransferManager MUST also hold Paused state AND `.lp.part` staging file MUST exist!
+        let core_paused = shared_tm_1
+            .get_item(tid)
+            .expect("shared core TransferManager must retain paused entry");
+        assert_eq!(core_paused.state, TransferState::Paused);
+        let part_files: Vec<PathBuf> = fs::read_dir(&recv_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(".lp.part"))
+            .collect();
+        assert_eq!(
+            part_files.len(),
+            1,
+            "I10 violation: pause MUST preserve the .lp.part staging file on disk, saw: {part_files:?}"
+        );
+        assert!(fs::metadata(&part_files[0]).unwrap().len() > 0);
+
+        // Phase 2: Resume via DesktopTransferCoordinator -> MUST invoke `core_manager.resume_download`
+        // on the EXACT SAME shared `TransferManager` and send a non-zero `resume_offset` on the wire!
+        let resumed_pending = runtime.transfers.resume(tid).expect("resume paused transfer");
+        assert_eq!(resumed_pending.state, TransferState::Pending);
+
+        let (host_s2, mut proxy_host_s2) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let (mut proxy_ctrl_s2, mut ctrl_s2) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let (host_cancel_tx2, host_cancel_rx2) = watch::channel(false);
+        let (ev_tx2, _ev_rx2) = mpsc::channel(8);
+        let ctx2 = Arc::new(BusinessContext {
+            session_id: shared_session_id,
+            attempt_id: None,
+            peer_device_id: "ctrl-resume".to_string(),
+            peer_spki_sha256: "spki-resume".to_string(),
+            effective_permissions: SessionPermission::tools_only(ToolPermission {
+                file_download: true,
+                ..ToolPermission::none()
+            }),
+            host_capabilities: HostCapabilities::default(),
+            cancel_rx: host_cancel_rx2,
+            event_tx: ev_tx2,
+            transfer_sink: Arc::new(NoopTransferSink),
+        });
+        let host_task_2 = tokio::spawn(async move {
+            let _ = host_mod.handle(ctx2, host_s2).await;
+        });
+
+        let observed_resume_offset = Arc::new(Mutex::new(None::<u64>));
+        let observed_resume_srv = Arc::clone(&observed_resume_offset);
+        let proxy_task_2 = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    c2h = proxy_ctrl_s2.recv() => {
+                        let Some(frame) = c2h else { break };
+                        if let BusFrame::Transfer(TransferMessage::Start { resume_offset, .. }) = &frame {
+                            *observed_resume_srv.lock().unwrap() = Some(*resume_offset);
+                        }
+                        if proxy_host_s2.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    h2c = proxy_host_s2.recv() => {
+                        let Some(frame) = h2c else { break };
+                        if proxy_ctrl_s2.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (_cancel_tx2, mut cancel_rx2) = watch::channel(false);
+        let completed = runtime
+            .transfers
+            .execute_existing_record_on_stream(tid, &mut ctrl_s2, &mut cancel_rx2)
+            .await
+            .expect("resume_download must complete cleanly");
+        drop(ctrl_s2);
+        let _ = host_cancel_tx2.send(true);
+        let _ = proxy_task_2.await;
+        let _ = host_task_2.await;
+
+        assert!(
+            Arc::ptr_eq(&shared_tm_1, &runtime.transfers.shared_core_manager().unwrap()),
+            "C11: same shared TransferManager instance must survive across pause & resume"
+        );
+        let wire_offset = observed_resume_offset
+            .lock()
+            .unwrap()
+            .expect("must send Start frame on resume");
+        assert!(
+            wire_offset > 0,
+            "I10 violation: resume MUST negotiate non-zero resume_offset from .lp.part, got {wire_offset}"
+        );
+        assert_eq!(completed.state, TransferState::Completed);
+        assert_eq!(completed.transferred_bytes, payload.len() as u64);
+        assert_eq!(completed.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(fs::read(&dest_path).unwrap(), payload);
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn i05_port_forward_cold_start_reports_disabled_and_rejects_unconfirmed_remote_rules_snapshot() {
+        let dir = temp_dir("i05-live-snapshot");
+        // Seed port_forwards.json with a persisted `enabled: true` rule (simulating cold start).
+        let persisted_path = dir.join(PORT_FORWARDS_FILENAME);
+        let seeded: HashMap<String, Vec<PortForwardRule>> = HashMap::from([(
+            "peer-cold".to_string(),
+            vec![PortForwardRule {
+                id: "persisted-rule".to_string(),
+                name: "Cold Rule".to_string(),
+                local_bind: "127.0.0.1".to_string(),
+                local_port: 19222,
+                remote_host: "127.0.0.1".to_string(),
+                remote_port: 8080,
+                enabled: true,
+                active_connections: 3,
+                bytes_tx: 512,
+                bytes_rx: 1024,
+            }],
+        )]);
+        write_json_atomic(&persisted_path, &seeded, false).unwrap();
+
+        // 1. Cold start without any live PortForwardClient MUST report `enabled: false`!
+        let mgr = DesktopPortForwardManager::open(&dir);
+        let cold_rules = mgr.list("peer-cold").unwrap();
+        assert_eq!(cold_rules.len(), 1);
+        assert!(
+            !cold_rules[0].enabled,
+            "I05 violation: persisted rule on cold start without live listener MUST report enabled: false"
+        );
+        assert_eq!(cold_rules[0].active_connections, 0);
+
+        // 2. Rejected remote `RulesSnapshot` (missing rule OR `enabled: false`) MUST fail activation
+        //    cleanly WITHOUT binding the local port or reporting `enabled: true`!
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let test_local_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (mut mock_host, client_stream) = BusStream::pair(BusStreamKind::Forward, 8);
+        let keep_open = Arc::new(tokio::sync::Notify::new());
+        let keep_open_srv = Arc::clone(&keep_open);
+        let mock_task = tokio::spawn(async move {
+            let frame = mock_host.recv().await.expect("receive UpsertRule");
+            assert!(matches!(
+                frame,
+                BusFrame::Forward(ForwardMessage::UpsertRule { .. })
+            ));
+            // Remote host rejects installation by returning a RulesSnapshot WITHOUT the rule!
+            mock_host
+                .send(BusFrame::Forward(ForwardMessage::RulesSnapshot {
+                    rules: vec![],
+                }))
+                .await
+                .unwrap();
+            // Keep mock stream open until caller receives RulesSnapshot and validates rejection.
+            keep_open_srv.notified().await;
+        });
+
+        let err = mgr
+            .activate_rule_on_stream(
+                "peer-reject",
+                PortForwardRule {
+                    id: "rejected-rule".to_string(),
+                    name: "Rejected".to_string(),
+                    local_bind: "127.0.0.1".to_string(),
+                    local_port: test_local_port,
+                    remote_host: "127.0.0.1".to_string(),
+                    remote_port: 8080,
+                    enabled: true,
+                    active_connections: 0,
+                    bytes_tx: 0,
+                    bytes_rx: 0,
+                },
+                client_stream,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("I05 violation: rejected remote RulesSnapshot MUST fail activation");
+        keep_open.notify_one();
+        mock_task.await.unwrap();
+        assert!(err.contains("RulesSnapshot"), "unexpected error: {err}");
+        // Verify local TCP port was NEVER bound!
+        let rebind_check = TcpListener::bind(("127.0.0.1", test_local_port)).await;
+        assert!(
+            rebind_check.is_ok(),
+            "I05 violation: local listener must NOT bind when remote RulesSnapshot rejected rule"
+        );
+        drop(rebind_check);
+        assert!(mgr.list("peer-reject").unwrap().is_empty());
+
+        // 3. When a live listener IS confirmed active, list reports `enabled: true`, and when
+        //    its bus session shuts down, list immediately reverts to `enabled: false`!
+        let (saved, _addr) = mgr
+            .activate_local_loopback_rule(
+                "local",
+                PortForwardRule {
+                    id: "live-rule".to_string(),
+                    name: "Live".to_string(),
+                    local_bind: "127.0.0.1".to_string(),
+                    local_port: test_local_port,
+                    remote_host: "127.0.0.1".to_string(),
+                    remote_port: 8080,
+                    enabled: true,
+                    active_connections: 0,
+                    bytes_tx: 0,
+                    bytes_rx: 0,
+                },
+            )
+            .await
+            .expect("activate live rule");
+        assert!(saved.enabled);
+        assert!(mgr.list("local").unwrap()[0].enabled);
+
+        // Shut down live tunnel -> list MUST immediately report `enabled: false`!
+        let sid_close = Uuid::new_v4();
+        {
+            let mut guard = mgr.tunnels.lock().unwrap();
+            guard.get_mut("local").unwrap().bus_session_id = Some(sid_close);
+        }
+        mgr.shutdown_for_bus_session(sid_close).await;
+        assert!(
+            !mgr.list("local").unwrap()[0].enabled,
+            "I05 violation: rule MUST report enabled: false after live tunnel shuts down"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn i09_clipboard_rejected_file_request_blocks_download_and_revoke_purges_offers() {
+        let dir = temp_dir("i09-file-req");
+        let recv_root = dir.join("recv");
+        fs::create_dir_all(&recv_root).unwrap();
+
+        let prefs = Arc::new(DesktopPrefsStore::open(&dir));
+        prefs
+            .update_patch(&json!({ "file_receive_dir": recv_root.to_string_lossy() }))
+            .unwrap();
+        let transfers = DesktopTransferCoordinator::new(dir.clone(), Arc::clone(&prefs));
+
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let clip =
+            DesktopClipboardManager::with_backend(Arc::clone(&backend) as Arc<dyn ClipboardBackend>);
+        let (mut peer_stream, local_stream) = BusStream::pair(BusStreamKind::Clipboard, 16);
+        let bus_sid = Uuid::new_v4();
+
+        clip.attach_subscription_stream(
+            "peer-clip".to_string(),
+            "local-dev".to_string(),
+            local_stream,
+            None,
+            Some(bus_sid),
+            None,
+        );
+
+        // Remote peer offers a file.
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+                origin_device_id: "peer-clip".to_string(),
+                seq: 1,
+                files: vec![ClipboardFileDescriptor {
+                    id: "f-1".to_string(),
+                    name: "slides.pdf".to_string(),
+                    size_bytes: 4096,
+                    is_dir: false,
+                    sha256: None,
+                }],
+            }))
+            .await
+            .unwrap();
+        let ack = peer_stream.recv().await.unwrap();
+        assert!(matches!(
+            ack,
+            BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 1,
+                accepted: true,
+                ..
+            })
+        ));
+
+        // 1. Peer REJECTS FileRequest (`Ack { accepted: false }`) -> MUST return Err and enqueue ZERO downloads!
+        let peer_responder = tokio::spawn(async move {
+            // Request 1: reject
+            let f1 = peer_stream.recv().await.unwrap();
+            assert!(matches!(
+                f1,
+                BusFrame::Clipboard(ClipboardMessage::FileRequest { .. })
+            ));
+            peer_stream
+                .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                    seq: 0,
+                    accepted: false,
+                    reason: Some("当前会话未授予 file_download 权限".to_string()),
+                }))
+                .await
+                .unwrap();
+
+            // Request 2: accept
+            let f2 = peer_stream.recv().await.unwrap();
+            assert!(matches!(
+                f2,
+                BusFrame::Clipboard(ClipboardMessage::FileRequest { .. })
+            ));
+            peer_stream
+                .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                    seq: 0,
+                    accepted: true,
+                    reason: None,
+                }))
+                .await
+                .unwrap();
+            peer_stream
+        });
+
+        let reject_err = request_clipboard_files_and_enqueue(
+            &clip,
+            &transfers,
+            &dir,
+            "peer-clip",
+            vec!["f-1".to_string()],
+            "",
+            Some(bus_sid),
+            None,
+            None,
+        )
+        .await
+        .expect_err("I09 violation: rejected FileRequest MUST fail closed without starting download");
+        assert!(reject_err.contains("file_download"));
+        assert!(
+            transfers.list_queue(None).is_empty(),
+            "I09 violation: rejected FileRequest MUST NOT enqueue any download!"
+        );
+
+        // 2. Peer ACCEPTS FileRequest (`Ack { accepted: true }`) -> enqueues download cleanly!
+        let items = request_clipboard_files_and_enqueue(
+            &clip,
+            &transfers,
+            &dir,
+            "peer-clip",
+            vec!["f-1".to_string()],
+            "",
+            Some(bus_sid),
+            None,
+            None,
+        )
+        .await
+        .expect("accepted FileRequest must enqueue download");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].file_name, "slides.pdf");
+        let _keep_peer = peer_responder.await.unwrap();
+
+        // 3. Revoking `bus_sid` MUST immediately purge all remote_offered_files!
+        clip.close_for_bus_session(bus_sid);
+        assert!(
+            clip.get_state(Some("peer-clip")).pending_files.is_empty(),
+            "I09 violation: close_for_bus_session MUST immediately purge remote_offered_files"
+        );
+        assert!(clip
+            .resolve_remote_requested_descriptors("peer-clip", &["f-1".to_string()])
+            .is_err());
+
+        drop(transfers);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn i14_and_i16_bus_handle_retains_route_lease_and_session_revoke_preserves_independent_transfers() {
+        #[derive(Debug)]
+        struct TrackingRouteLease(Arc<AtomicBool>);
+        impl RouteLease for TrackingRouteLease {
+            fn label(&self) -> &'static str {
+                "test-tracking-relay-lease"
+            }
+        }
+        impl Drop for TrackingRouteLease {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Part A (I14): AuthorizedBusHandle keeps PreparedRoute's RouteLease alive until tool closes!
+        let server_id =
+            generate_self_signed_identity("lease-host", &["127.0.0.1", "localhost"]).unwrap();
+        let client_id =
+            generate_self_signed_identity("lease-ctrl", &["127.0.0.1", "localhost"]).unwrap();
+        let authority = Arc::new(RecordingAuthority::new());
+        let server = BusServer::new(
+            BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: BusTlsServerConfig {
+                    identity: server_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(BusinessRegistry::new()),
+        )
+        .with_authority(authority)
+        .start()
+        .await
+        .expect("start bus server");
+
+        let client = BusClient::connect_addr(
+            server.local_addr(),
+            &linkpulse_core::foundation::BusTlsClientConfig {
+                identity: client_id,
+                expected_server_spki_sha256: Some(server_id.spki_sha256.clone()),
+            },
+        )
+        .await
+        .expect("connect bus client");
+        let control = client.open_stream(BusStreamKind::Control).await.unwrap();
+
+        let lease_dropped = Arc::new(AtomicBool::new(false));
+        let prepared = PreparedRoute {
+            dial_host: "127.0.0.1".to_string(),
+            stream_http_port: 48189,
+            stream_https_port: 48184,
+            lan_ctrl_port: server.local_addr().port(),
+            kind: RouteKind::Relay,
+            is_remote: true,
+            mtu_packet_size: 1024,
+            candidate: ConnectionCandidate {
+                candidate_type: CandidateType::Relay,
+                addr: server.local_addr().to_string(),
+                priority: 10,
+            },
+            transport_name: "test-relay",
+            lease: Box::new(TrackingRouteLease(Arc::clone(&lease_dropped))),
+        };
+        let bus_handle = Arc::new(AuthorizedBusHandle {
+            client,
+            _control: control,
+            _prepared_route: prepared,
+        });
+
+        let clip = DesktopClipboardManager::with_backend(Arc::new(MemoryClipboardBackend::new()));
+        let (_peer_stream, local_stream) = BusStream::pair(BusStreamKind::Clipboard, 8);
+        let bus_sid = Uuid::new_v4();
+        clip.attach_subscription_stream(
+            "lease-host".to_string(),
+            "lease-ctrl".to_string(),
+            local_stream,
+            Some(bus_handle),
+            Some(bus_sid),
+            None,
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !lease_dropped.load(Ordering::SeqCst),
+            "I14 violation: RouteLease MUST remain alive while tool handle is active"
+        );
+
+        clip.close_for_bus_session(bus_sid);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !lease_dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            lease_dropped.load(Ordering::SeqCst),
+            "I14: RouteLease should release cleanly once the active tool handle closes"
+        );
+        drop(server);
+
+        // Part B (I16): Revoking temporary assist `session_id_a` cancels ONLY transfer A and
+        // preserves independent transfer B under persistent `session_id_b` for the SAME target!
+        let dir = temp_dir("i16-session-transfers");
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let src_a = dir.join("assist_file.txt");
+        let src_b = dir.join("persistent_file.txt");
+        fs::write(&src_a, b"assist-transfer").unwrap();
+        fs::write(&src_b, b"persistent-transfer").unwrap();
+
+        let session_id_a = Uuid::new_v4();
+        let session_id_b = Uuid::new_v4();
+        let tid_a = Uuid::new_v4();
+        let tid_b = Uuid::new_v4();
+
+        runtime
+            .transfers
+            .enqueue_for_peer_with_session(
+                "shared-target-host".to_string(),
+                Some(session_id_a),
+                TransferRequest {
+                    transfer_id: tid_a,
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: src_a.to_string_lossy().to_string(),
+                    remote_dir: "uploads".to_string(),
+                    conflict_policy: ConflictPolicy::Rename,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        runtime
+            .transfers
+            .enqueue_for_peer_with_session(
+                "shared-target-host".to_string(),
+                Some(session_id_b),
+                TransferRequest {
+                    transfer_id: tid_b,
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: src_b.to_string_lossy().to_string(),
+                    remote_dir: "uploads".to_string(),
+                    conflict_policy: ConflictPolicy::Rename,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Revoke ONLY temporary assist `session_id_a`.
+        apply_targeted_assist_session_teardown(
+            &runtime.reaper_shared,
+            Uuid::new_v4(),
+            Some(session_id_a),
+            Some("shared-target-host"),
+            None,
+            "temporary assist session revoked",
+        )
+        .await;
+
+        let queue = runtime.transfers.list_queue(Some("shared-target-host"));
+        let item_a = queue.iter().find(|i| i.transfer_id == tid_a).unwrap();
+        let item_b = queue.iter().find(|i| i.transfer_id == tid_b).unwrap();
+        assert_eq!(
+            item_a.state,
+            TransferState::Cancelled,
+            "I16: transfer under revoked assist session_id_a MUST be cancelled"
+        );
+        assert_eq!(
+            item_b.state,
+            TransferState::Pending,
+            "I16 violation: independent transfer under persistent session_id_b to SAME target MUST be preserved!"
+        );
+
+        drop(runtime);
         let _ = fs::remove_dir_all(&dir);
     }
 }
