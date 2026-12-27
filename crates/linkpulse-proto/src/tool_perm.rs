@@ -128,6 +128,42 @@ impl SessionPermission {
         }
     }
 
+    /// Tool-only session scope with zero media video/input surface (`view = false, input = false`).
+    pub const fn tools_only(tools: ToolPermission) -> Self {
+        Self {
+            view: false,
+            input: false,
+            tools,
+        }
+    }
+
+    /// Resolves effective requested permissions while keeping tool-only scope independent of
+    /// media `view_only` mode:
+    /// - If `requested` is `Some(perm)`, `view_only == true` clears ONLY `perm.input` (never
+    ///   clobbering `perm.tools`), and `!perm.view` also implies `perm.input = false`.
+    /// - If `requested` is `None`, legacy `view_only == true` maps to `Self::view_only()` and
+    ///   `false` maps to `Self::control_only()`.
+    /// - Returns `None` if neither media viewing nor any tool permission is requested.
+    pub const fn resolve_requested(view_only: bool, requested: Option<Self>) -> Option<Self> {
+        match requested {
+            None => Some(if view_only {
+                Self::view_only()
+            } else {
+                Self::control_only()
+            }),
+            Some(mut perm) => {
+                if view_only || !perm.view {
+                    perm.input = false;
+                }
+                if !perm.view && !perm.tools.has_any() {
+                    None
+                } else {
+                    Some(perm)
+                }
+            }
+        }
+    }
+
     /// Computes the permission intersection (`requested ∩ trust_cap ∩ grant_scope`).
     pub const fn intersect(&self, other: &Self) -> Self {
         Self {

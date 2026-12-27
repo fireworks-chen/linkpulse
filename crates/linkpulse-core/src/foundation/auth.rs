@@ -172,6 +172,10 @@ pub trait SessionAuthority: Send + Sync {
     fn grant_expires_at(&self, _session_id: Uuid) -> Option<DateTime<Utc>> {
         None
     }
+
+    /// Notifies the authority when a bus session disconnects or tears down so cached
+    /// authorization records (including grantless local-trust records) are cleaned up cleanly.
+    fn on_session_ended(&self, _session_id: Uuid) {}
 }
 
 #[derive(Debug, Clone)]

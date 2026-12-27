@@ -5072,6 +5072,7 @@ mod tests {
             target_device_id: "win-1".to_string(),
             controller_spki_sha256: Some(spki.to_string()),
             allowed_permissions: SessionPermission::control_only(),
+            expires_at: Some(Utc::now() + chrono::Duration::minutes(5)),
         })
         .unwrap();
         let expected_path = format!("POST /api/v1/sessions/{sid}/consume ");
@@ -5816,6 +5817,7 @@ mod tests {
                     ..ToolPermission::none()
                 },
             },
+            expires_at: Some(Utc::now() + chrono::Duration::minutes(15)),
         })
         .unwrap();
 

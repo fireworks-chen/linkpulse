@@ -357,6 +357,8 @@ pub struct ConsumeSessionResponse {
     pub controller_spki_sha256: Option<String>,
     #[serde(default)]
     pub allowed_permissions: SessionPermission,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Correlation metadata attached to desktop streaming/session lifecycle events.

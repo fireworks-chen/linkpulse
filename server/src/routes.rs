@@ -699,6 +699,7 @@ pub async fn consume_session(
         target_device_id: consumed.target_device_id,
         controller_spki_sha256: consumed.controller_spki_sha256,
         allowed_permissions: consumed.allowed_permissions,
+        expires_at: None,
     }))
 }
 
