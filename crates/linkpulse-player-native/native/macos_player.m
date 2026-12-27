@@ -63,13 +63,23 @@
 #define LP_AUDIO_PCM_BYTES_PER_FRAME    4    // 16-bit stereo interleaved
 #define LP_AUDIO_BUFFER_BYTES (LP_AUDIO_MAX_PACKET_FRAMES * LP_AUDIO_PCM_BYTES_PER_FRAME)
 
-// Absolute mouse move coalescing window (8ms = max 125Hz; immediate leading edge + trailing flush).
-#define LP_ABS_MOUSE_COALESCE_INTERVAL_NS (8ULL * 1000000ULL)
-// Relative pointer capture coalescing window (4ms = max 250Hz with subpixel accumulation).
-#define LP_REL_MOUSE_COALESCE_INTERVAL_NS (4ULL * 1000000ULL)
-
 // VideoToolbox consecutive decode failure count that forces a fresh session rebuild on next IDR.
 #define LP_VT_REBUILD_FAILURE_THRESHOLD 10
+
+// Fullscreen top-edge HUD hover reveal band (pt) and auto-hide grace delay (seconds).
+#define LP_FULLSCREEN_HUD_REVEAL_EDGE_PT 4.0
+#define LP_FULLSCREEN_HUD_HIDE_BELOW_PT  72.0
+#define LP_FULLSCREEN_HUD_AUTOHIDE_SEC   2.2
+
+static NSCursor *lp_invisible_cursor(void) {
+    static NSCursor *s_invisible = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(1.0, 1.0)];
+        s_invisible = [[NSCursor alloc] initWithImage:img hotSpot:NSZeroPoint];
+    });
+    return s_invisible;
+}
 
 // Sentinel status returned from AudioConverter input proc when single packet is consumed.
 #define LP_OPUS_INPUT_DONE ((OSStatus)0x6C70646E) // 'lpdn'
@@ -1253,22 +1263,18 @@ static void lp_teardown_vt_session(
     LPControlCallback _onControl;
     LPDestroyCallback _onDestroy;
 
-    // Metal GPU pipeline & single-path serial render scheduler:
+    // Metal GPU pipeline & single-path serial render scheduler (upstream vt_metal.mm low-latency path):
     id<MTLDevice> _mtlDevice;
     id<MTLCommandQueue> _mtlCommandQueue;
     id<MTLRenderPipelineState> _mtlPipeline;
     CVMetalTextureCacheRef _textureCache;
     dispatch_queue_t _renderQueue;
-    id _metalDisplayLink;   // CAMetalDisplayLink on macOS 14+
-    id _displayLinkProxy;   // LPMetalDisplayLinkProxy on macOS 14+
     __weak CAMetalLayer *_metalLayer;
     CVPixelBufferRef _pendingPixelBuffer;
     CVPixelBufferRef _latestPixelBuffer;
     BOOL _hasPendingFrame;
     BOOL _needsRedraw;
-    BOOL _hasDisplayLink;
     BOOL _renderQueueScheduled;
-    BOOL _displayLinkRenderInFlight;
     CGFloat _drawableWidth;
     CGFloat _drawableHeight;
     uint32_t _videoWidth;
@@ -1297,17 +1303,24 @@ static void lp_teardown_vt_session(
     int16_t _lastAudioSampleR;
     uint32_t _consecutiveAudioDrops;
 
-    // Main-thread AppKit UI, cursor, mouse coalescing & keyboard state:
+    // Main-thread AppKit UI, cursor, zero-throttle mouse & keyboard state:
     NSString *_deviceName;
     NSString *_sessionId;
     uint32_t _initialFps;
     BOOL _virtualDisplay;
     atomic_bool _windowScheduled;
     NSWindow *_window;
+    NSView *_containerView;
     LPMetalStreamView *_streamView;
     LPHudOverlayView *_hudView;
+    NSArray<NSLayoutConstraint *> *_hudConstraints;
+    BOOL _isFullscreen;
+    BOOL _fullscreenHudVisible;
+    NSTimer *_fullscreenHudAutoHideTimer;
     BOOL _pointerCaptured;
-    BOOL _localCursorHidden;
+    BOOL _captureCursorHidden;
+    BOOL _absCursorHidden;
+    BOOL _mouseCoalescingDisabled;
     BOOL _pointerInsideStreamView;
     BOOL _pointerInVideoArea;
     BOOL _pointerOverHud;
@@ -1316,15 +1329,11 @@ static void lp_teardown_vt_session(
     double _relAccumY;
     double _scrollAccumX;
     double _scrollAccumY;
-    BOOL _hasPendingAbsMove;
-    LPRawInputEvent _pendingAbsMoveEvent;
     BOOL _hasLastEmittedAbsMove;
     int32_t _lastEmittedAbsVideoX;
     int32_t _lastEmittedAbsVideoY;
     uint32_t _lastEmittedAbsVideoW;
     uint32_t _lastEmittedAbsVideoH;
-    uint64_t _lastMouseMoveEmitNs;
-    NSTimer *_mouseMoveFlushTimer;
     NSUInteger _lastModifierFlags;
     uint64_t _pressedKeysBitmap[4];
     uint64_t _cmdComboPressedKeysBitmap[4];
@@ -1352,14 +1361,18 @@ static void lp_teardown_vt_session(
 - (void)enqueueDecodedPixelBuffer:(CVPixelBufferRef)pixelBuffer;
 - (uint64_t)renderedFrameCount;
 - (void)updateDrawableSize:(CGSize)drawableSize forMetalLayer:(CAMetalLayer *)layer;
-- (void)setLocalCursorHiddenOnMainThread:(BOOL)hidden;
+- (void)setCaptureCursorHiddenOnMainThread:(BOOL)hidden;
+- (void)setMouseCoalescingDisabledOnMainThread:(BOOL)disabled;
 - (void)refreshLocalCursorVisibilityOnMainThread;
 - (void)updatePointerOverHudOnMainThread:(BOOL)overHud;
 - (void)refreshCursorFromCurrentWindowMouseLocationOnMainThread;
+- (void)setFullscreenHudVisibleOnMainThread:(BOOL)visible;
+- (void)scheduleFullscreenHudAutoHideOnMainThread;
+- (void)cancelFullscreenHudAutoHideOnMainThread;
 - (void)resetPointerAccumulatorsOnMainThread;
-- (void)scheduleMouseMoveFlushAfterNs:(uint64_t)delayNs;
-- (void)flushPendingMouseMoveOnMainThread;
-- (void)flushAbsoluteMousePositionImmediateOnMainThread:(const LPRawInputEvent *)event;
+- (void)emitAbsoluteMousePositionImmediateOnMainThread:(const LPRawInputEvent *)event
+                                              mappedX:(int32_t)mappedX
+                                              mappedY:(int32_t)mappedY;
 - (void)setPointerCaptured:(BOOL)captured;
 - (void)togglePointerCapture;
 - (void)releasePointerCapture;
@@ -1370,25 +1383,6 @@ static void lp_teardown_vt_session(
 - (void)handleHudToggleViewOnly:(BOOL)viewOnly;
 - (void)handleHudSendCtrlAltDel;
 - (void)handleHudDisconnect;
-@end
-
-API_AVAILABLE(macos(14.0))
-@interface LPPlayerEngine (DisplayLink)
-- (void)handleMetalDisplayLinkUpdate:(CAMetalDisplayLinkUpdate *)update;
-@end
-
-API_AVAILABLE(macos(14.0))
-@interface LPMetalDisplayLinkProxy : NSObject <CAMetalDisplayLinkDelegate>
-@property (nonatomic, weak) LPPlayerEngine *engine;
-@end
-
-@implementation LPMetalDisplayLinkProxy
-- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
-    LPPlayerEngine *engine = _engine;
-    if (engine != nil) {
-        [engine handleMetalDisplayLinkUpdate:update];
-    }
-}
 @end
 
 // ============================================================================
@@ -1491,8 +1485,8 @@ static OSStatus lp_coreaudio_default_output_changed(
 // ============================================================================
 
 @implementation LPHudOverlayView {
-    NSVisualEffectView *_expandedPill;
-    NSVisualEffectView *_collapsedPill;
+    NSView *_expandedPill;
+    NSView *_collapsedPill;
     NSTextField *_telemetryLabel;
     NSTextField *_collapsedTelemetryLabel;
     LPHudButton *_audioButton;
@@ -1527,22 +1521,21 @@ static NSView *lp_make_dot_view(CGFloat diameter) {
     return dot;
 }
 
-static NSVisualEffectView *lp_make_pill_backdrop(CGFloat cornerRadius) {
-    NSVisualEffectView *fx = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
-    fx.translatesAutoresizingMaskIntoConstraints = NO;
-    fx.material = NSVisualEffectMaterialHUDWindow;
-    fx.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-    fx.state = NSVisualEffectStateActive;
-    fx.wantsLayer = YES;
-    fx.layer.cornerRadius = cornerRadius;
-    fx.layer.masksToBounds = YES;
-    fx.layer.backgroundColor = [NSColor colorWithSRGBRed:0x16 / 255.0
-                                                   green:0x18 / 255.0
-                                                    blue:0x1D / 255.0
-                                                   alpha:0.92].CGColor;
-    fx.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.20].CGColor;
-    fx.layer.borderWidth = 1.0;
-    return fx;
+// Solid-translucent dark pill (NO NSVisualEffectView / CABackdropLayer) so WindowServer
+// never forces full-frame Metal readback blur compositing over CAMetalLayer.
+static NSView *lp_make_pill_backdrop(CGFloat cornerRadius) {
+    NSView *pill = [[NSView alloc] initWithFrame:NSZeroRect];
+    pill.translatesAutoresizingMaskIntoConstraints = NO;
+    pill.wantsLayer = YES;
+    pill.layer.cornerRadius = cornerRadius;
+    pill.layer.masksToBounds = YES;
+    pill.layer.backgroundColor = [NSColor colorWithSRGBRed:0x16 / 255.0
+                                                     green:0x18 / 255.0
+                                                      blue:0x1D / 255.0
+                                                     alpha:0.92].CGColor;
+    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.20].CGColor;
+    pill.layer.borderWidth = 1.0;
+    return pill;
 }
 
 static NSTextField *lp_make_mono_label(CGFloat size) {
@@ -1781,21 +1774,40 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (self.hidden || self.superview == nil) {
         return NO;
     }
-    // -[NSView hitTest:] expects coordinates in the view's SUPERVIEW coordinate space.
+    // O(1) bounding-box reject before descending the HUD view hierarchy on mouseMoved:.
     NSPoint ptInSuper = [self.superview convertPoint:winPt fromView:nil];
+    if (!NSPointInRect(ptInSuper, self.frame)) {
+        return NO;
+    }
     return ([self hitTest:ptInSuper] != nil);
 }
 
+- (void)viewDidMoveToSuperview {
+    [super viewDidMoveToSuperview];
+    if (self.superview != nil) {
+        [self refreshTelemetryLabels];
+    }
+}
+
 - (void)mouseEntered:(NSEvent *)event {
-    [_engine updatePointerOverHudOnMainThread:[self isWindowPointOverInteractiveHud:event.locationInWindow]];
+    BOOL over = [self isWindowPointOverInteractiveHud:event.locationInWindow];
+    [_engine updatePointerOverHudOnMainThread:over];
+    if (over) {
+        [_engine cancelFullscreenHudAutoHideOnMainThread];
+    }
 }
 
 - (void)mouseMoved:(NSEvent *)event {
-    [_engine updatePointerOverHudOnMainThread:[self isWindowPointOverInteractiveHud:event.locationInWindow]];
+    BOOL over = [self isWindowPointOverInteractiveHud:event.locationInWindow];
+    [_engine updatePointerOverHudOnMainThread:over];
+    if (over) {
+        [_engine cancelFullscreenHudAutoHideOnMainThread];
+    }
 }
 
 - (void)mouseExited:(NSEvent *)event {
     [_engine updatePointerOverHudOnMainThread:NO];
+    [_engine scheduleFullscreenHudAutoHideOnMainThread];
 }
 
 // Swallow clicks and scrolls landing on the HUD pill chrome so they NEVER pass through
@@ -1841,7 +1853,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (height > 0) {
         _lastHeight = height;
     }
-    [self refreshTelemetryLabels];
+    // Skip AppKit label updates while detached in fullscreen so zero layout/redraw occurs.
+    if (self.superview != nil && !self.hidden) {
+        [self refreshTelemetryLabels];
+    }
 }
 
 - (void)setAudioEnabledUI:(BOOL)enabled {
@@ -2072,6 +2087,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         initWithRect:self.bounds
              options:(NSTrackingMouseMoved
                       | NSTrackingMouseEnteredAndExited
+                      | NSTrackingCursorUpdate
                       | NSTrackingActiveInKeyWindow
                       | NSTrackingInVisibleRect)
                owner:self
@@ -2079,10 +2095,15 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [self addTrackingArea:_trackingArea];
 }
 
+- (void)cursorUpdate:(NSEvent *)event {
+    (void)event;
+    [_engine refreshLocalCursorVisibilityOnMainThread];
+}
+
 - (BOOL)isWindowPointOverHud:(NSPoint)winPt {
     LPPlayerEngine *engine = _engine;
     LPHudOverlayView *hud = engine ? engine->_hudView : nil;
-    if (hud == nil) {
+    if (hud == nil || hud.superview == nil || hud.hidden) {
         return NO;
     }
     return [hud isWindowPointOverInteractiveHud:winPt];
@@ -2187,27 +2208,31 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
     if (engine->_pointerCaptured) {
         if (atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
-            [engine setLocalCursorHiddenOnMainThread:NO];
+            [engine setCaptureCursorHiddenOnMainThread:NO];
             return;
         }
+        // Upstream moonlight-qt (mouse.cpp) zero-throttle relative path:
+        // preserve fractional subpixels and forward integer deltas immediately into
+        // moonlight-common-c's built-in 1ms coalescer (InputStream.c).
         engine->_relAccumX += event.deltaX;
         engine->_relAccumY += event.deltaY;
-        if (trunc(engine->_relAccumX) == 0.0 && trunc(engine->_relAccumY) == 0.0) {
+        int16_t dx = lp_clamp_i16(trunc(engine->_relAccumX));
+        int16_t dy = lp_clamp_i16(trunc(engine->_relAccumY));
+        if (dx == 0 && dy == 0) {
             return;
         }
-        uint64_t nowNs = lp_monotonic_ns();
-        uint64_t elapsedNs = (nowNs >= engine->_lastMouseMoveEmitNs)
-            ? (nowNs - engine->_lastMouseMoveEmitNs)
-            : LP_REL_MOUSE_COALESCE_INTERVAL_NS;
-        if (elapsedNs >= LP_REL_MOUSE_COALESCE_INTERVAL_NS) {
-            [engine flushPendingMouseMoveOnMainThread];
-        } else {
-            [engine scheduleMouseMoveFlushAfterNs:(LP_REL_MOUSE_COALESCE_INTERVAL_NS - elapsedNs)];
-        }
+        engine->_relAccumX -= (double)dx;
+        engine->_relAccumY -= (double)dy;
+
+        LPRawInputEvent raw;
+        memset(&raw, 0, sizeof(raw));
+        raw.kind = LP_INPUT_MOUSE_RELATIVE;
+        raw.dx = dx;
+        raw.dy = dy;
+        [engine emitInputEvent:&raw];
         return;
     }
 
-    BOOL overHud = [self isWindowPointOverHud:event.locationInWindow];
     LPRawInputEvent raw;
     BOOL inBounds = NO;
     BOOL inVideo = NO;
@@ -2219,6 +2244,20 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                                                    outInVideo:&inVideo
                                                     outVideoX:&mappedX
                                                     outVideoY:&mappedY];
+
+    // Fullscreen Direct-to-Display HUD management: keep HUD completely detached from the
+    // view hierarchy during normal control; reveal only when cursor hits the top 4pt edge
+    // and immediately detach again once pointer returns to the video canvas.
+    if (engine->_isFullscreen && built) {
+        if (!engine->_fullscreenHudVisible && inBounds && raw.view_y <= LP_FULLSCREEN_HUD_REVEAL_EDGE_PT) {
+            [engine setFullscreenHudVisibleOnMainThread:YES];
+            [engine scheduleFullscreenHudAutoHideOnMainThread];
+        } else if (engine->_fullscreenHudVisible && raw.view_y > LP_FULLSCREEN_HUD_HIDE_BELOW_PT) {
+            [engine setFullscreenHudVisibleOnMainThread:NO];
+        }
+    }
+
+    BOOL overHud = [self isWindowPointOverHud:event.locationInWindow];
     engine->_pointerInsideStreamView = inBounds;
     engine->_pointerInVideoArea = inVideo;
     engine->_pointerOverHud = overHud;
@@ -2228,8 +2267,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
-    if (!engine->_hasPendingAbsMove &&
-        engine->_hasLastEmittedAbsMove &&
+    if (engine->_hasLastEmittedAbsMove &&
         mappedX == engine->_lastEmittedAbsVideoX &&
         mappedY == engine->_lastEmittedAbsVideoY &&
         raw.video_width == engine->_lastEmittedAbsVideoW &&
@@ -2237,19 +2275,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
-    // Coalesce high-polling-rate absolute mouse moves to 8ms (125Hz) to avoid flooding ENet.
-    engine->_pendingAbsMoveEvent = raw;
-    engine->_hasPendingAbsMove = YES;
-
-    uint64_t nowNs = lp_monotonic_ns();
-    uint64_t elapsedNs = (nowNs >= engine->_lastMouseMoveEmitNs)
-        ? (nowNs - engine->_lastMouseMoveEmitNs)
-        : LP_ABS_MOUSE_COALESCE_INTERVAL_NS;
-    if (elapsedNs >= LP_ABS_MOUSE_COALESCE_INTERVAL_NS) {
-        [engine flushPendingMouseMoveOnMainThread];
-    } else {
-        [engine scheduleMouseMoveFlushAfterNs:(LP_ABS_MOUSE_COALESCE_INTERVAL_NS - elapsedNs)];
-    }
+    // Upstream moonlight-qt (mouse.cpp) zero-throttle absolute path:
+    // forward directly into moonlight-common-c's 1ms InputStream coalescer with zero client timer lag.
+    [engine emitAbsoluteMousePositionImmediateOnMainThread:&raw mappedX:mappedX mappedY:mappedY];
 }
 
 - (void)emitMouseButton:(uint8_t)button pressed:(BOOL)pressed event:(NSEvent *)event {
@@ -2269,12 +2297,14 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             LPRawInputEvent posRaw;
             BOOL inBounds = NO;
             BOOL inVideo = NO;
+            int32_t mappedX = 0;
+            int32_t mappedY = 0;
             BOOL built = [self buildAbsoluteMouseEventFromWindowPoint:event.locationInWindow
                                                              outEvent:&posRaw
                                                           outInBounds:&inBounds
                                                            outInVideo:&inVideo
-                                                            outVideoX:NULL
-                                                            outVideoY:NULL];
+                                                            outVideoX:&mappedX
+                                                            outVideoY:&mappedY];
             engine->_pointerInsideStreamView = inBounds;
             engine->_pointerInVideoArea = inVideo;
             engine->_pointerOverHud = overHud;
@@ -2284,10 +2314,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             if (!built || !inVideo) {
                 return;
             }
-            // Immediately flush latest cursor coordinates before sending button press.
-            [engine flushAbsoluteMousePositionImmediateOnMainThread:&posRaw];
-        } else {
-            [engine flushPendingMouseMoveOnMainThread];
+            // Send exact click coordinates immediately before button press.
+            [engine emitAbsoluteMousePositionImmediateOnMainThread:&posRaw mappedX:mappedX mappedY:mappedY];
         }
         [engine recordMouseButton:button pressed:YES];
         LPRawInputEvent raw;
@@ -2304,20 +2332,17 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [engine recordMouseButton:button pressed:NO];
         if (!engine->_pointerCaptured) {
             LPRawInputEvent posRaw;
+            int32_t mappedX = 0;
+            int32_t mappedY = 0;
             if (!overHud &&
                 [self buildAbsoluteMouseEventFromWindowPoint:event.locationInWindow
                                                     outEvent:&posRaw
                                                  outInBounds:NULL
                                                   outInVideo:NULL
-                                                   outVideoX:NULL
-                                                   outVideoY:NULL]) {
-                // Immediately flush latest cursor coordinates before sending button release.
-                [engine flushAbsoluteMousePositionImmediateOnMainThread:&posRaw];
-            } else {
-                [engine flushPendingMouseMoveOnMainThread];
+                                                   outVideoX:&mappedX
+                                                   outVideoY:&mappedY]) {
+                [engine emitAbsoluteMousePositionImmediateOnMainThread:&posRaw mappedX:mappedX mappedY:mappedY];
             }
-        } else {
-            [engine flushPendingMouseMoveOnMainThread];
         }
         LPRawInputEvent raw;
         memset(&raw, 0, sizeof(raw));
@@ -2389,8 +2414,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
-    [engine flushPendingMouseMoveOnMainThread];
-
     int16_t vertical = 0;
     int16_t horizontal = 0;
     if (event.hasPreciseScrollingDeltas) {
@@ -2444,6 +2467,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [engine discardPendingCommandKeyOnMainThread];
         [engine releaseAllPressedKeysOnMainThread];
         [engine releasePointerCapture];
+        if (engine->_isFullscreen) {
+            [engine setFullscreenHudVisibleOnMainThread:YES];
+            [engine scheduleFullscreenHudAutoHideOnMainThread];
+        }
         [engine->_hudView setExpandedUI:YES animated:YES];
         engine->_escapeChordActive = YES;
         return YES;
@@ -2517,6 +2544,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             } else if (strong->_window != nil &&
                        (strong->_window.styleMask & NSWindowStyleMaskFullScreen) != 0) {
                 [strong toggleFullscreen];
+            }
+            if (strong->_isFullscreen) {
+                [strong setFullscreenHudVisibleOnMainThread:YES];
+                [strong scheduleFullscreenHudAutoHideOnMainThread];
             }
             [strong->_hudView setExpandedUI:YES animated:YES];
         }];
@@ -2603,6 +2634,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [engine releaseAllPressedKeysOnMainThread];
         if (engine->_pointerCaptured) {
             [engine releasePointerCapture];
+            if (engine->_isFullscreen) {
+                [engine setFullscreenHudVisibleOnMainThread:YES];
+                [engine scheduleFullscreenHudAutoHideOnMainThread];
+            }
             [engine->_hudView setExpandedUI:YES animated:YES];
         } else if (!atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
             [engine togglePointerCapture];
@@ -2770,9 +2805,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         atomic_init(&_vtConsecutiveFailures, 0);
         memset(_pressedKeysBitmap, 0, sizeof(_pressedKeysBitmap));
         memset(_cmdComboPressedKeysBitmap, 0, sizeof(_cmdComboPressedKeysBitmap));
-        memset(&_pendingAbsMoveEvent, 0, sizeof(_pendingAbsMoveEvent));
         _pressedMouseButtonsMask = 0;
-        _localCursorHidden = NO;
+        _captureCursorHidden = NO;
+        _absCursorHidden = NO;
+        _mouseCoalescingDisabled = NO;
+        _isFullscreen = NO;
+        _fullscreenHudVisible = NO;
         _pointerInsideStreamView = NO;
         _pointerInVideoArea = NO;
         _pointerOverHud = NO;
@@ -2924,57 +2962,39 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [containerView addSubview:hudView];
     window.contentView = containerView;
 
-    [NSLayoutConstraint activateConstraints:@[
+    NSArray<NSLayoutConstraint *> *hudConstraints = @[
         [hudView.topAnchor constraintEqualToAnchor:containerView.topAnchor constant:12.0],
         [hudView.centerXAnchor constraintEqualToAnchor:containerView.centerXAnchor],
-    ]];
+    ];
+    [NSLayoutConstraint activateConstraints:hudConstraints];
 
     _window = window;
+    _containerView = containerView;
     _streamView = streamView;
     _hudView = hudView;
+    _hudConstraints = hudConstraints;
 
     [streamView syncDrawableSize];
 
-    // Attach CAMetalDisplayLink on macOS 14+ to lock ProMotion refresh rate to stream FPS
-    // with 1-frame target latency; falls back to serial _renderQueue on macOS < 14 or if unticked.
-    if (@available(macOS 14.0, *)) {
-        CAMetalLayer *metalLayer = streamView.metalLayer;
-        if (metalLayer != nil) {
-            CAMetalDisplayLink *displayLink = [[CAMetalDisplayLink alloc] initWithMetalLayer:metalLayer];
-            if (displayLink != nil) {
-                LPMetalDisplayLinkProxy *proxy = [[LPMetalDisplayLinkProxy alloc] init];
-                proxy.engine = self;
-                float targetFps = (float)(_initialFps > 0 ? _initialFps : 60);
-                if (targetFps < 15.0f) {
-                    targetFps = 60.0f;
-                }
-                displayLink.preferredFrameRateRange = CAFrameRateRangeMake(targetFps, targetFps, targetFps);
-                displayLink.preferredFrameLatency = 1.0f;
-                displayLink.delegate = proxy;
-                displayLink.paused = NO;
-                metalLayer.displaySyncEnabled = YES;
-                [displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-
-                os_unfair_lock_lock(&_renderLock);
-                _displayLinkProxy = proxy;
-                _metalDisplayLink = displayLink;
-                _hasDisplayLink = YES;
-                os_unfair_lock_unlock(&_renderLock);
-            }
-        }
+    // Upstream moonlight-qt (vt_metal.mm) low-latency presentation path:
+    // keep displaySyncEnabled = NO and render directly on the dedicated QOS_CLASS_USER_INTERACTIVE
+    // serial _renderQueue (no CAMetalDisplayLink on mainRunLoop contending with mouse NSEvents).
+    CAMetalLayer *metalLayer = streamView.metalLayer;
+    if (metalLayer != nil) {
+        metalLayer.displaySyncEnabled = NO;
     }
 
     fprintf(
         stderr,
-        "[linkpulse-player-macos] Window ready: layer=%s drawable=%.0fx%.0f scale=%.1f displayLink=%d\n",
+        "[linkpulse-player-macos] Window ready: layer=%s drawable=%.0fx%.0f scale=%.1f mode=direct-low-latency\n",
         NSStringFromClass(streamView.layer.class).UTF8String ?: "nil",
         streamView.metalLayer.drawableSize.width,
         streamView.metalLayer.drawableSize.height,
-        streamView.metalLayer.contentsScale,
-        _hasDisplayLink ? 1 : 0
+        streamView.metalLayer.contentsScale
     );
     [window makeKeyAndOrderFront:nil];
     [window makeFirstResponder:streamView];
+    [self setMouseCoalescingDisabledOnMainThread:YES];
 }
 
 - (void)emitInputEvent:(const LPRawInputEvent *)event {
@@ -3134,32 +3154,52 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [self releaseAllPressedMouseButtonsOnMainThread];
 }
 
-- (void)setLocalCursorHiddenOnMainThread:(BOOL)hidden {
-    if (hidden == _localCursorHidden) {
+- (void)setCaptureCursorHiddenOnMainThread:(BOOL)hidden {
+    if (hidden == _captureCursorHidden) {
         return;
     }
     if (hidden) {
         [NSCursor hide];
-        _localCursorHidden = YES;
+        _captureCursorHidden = YES;
     } else {
-        _localCursorHidden = NO;
+        _captureCursorHidden = NO;
         [NSCursor unhide];
     }
 }
 
-- (void)refreshLocalCursorVisibilityOnMainThread {
-    BOOL shouldHide = NO;
-    if (!atomic_load_explicit(&_closed, memory_order_acquire) &&
-        _window != nil &&
-        _window.isKeyWindow &&
-        !atomic_load_explicit(&_viewOnly, memory_order_acquire)) {
-        if (_pointerCaptured) {
-            shouldHide = YES;
-        } else if (_pointerInsideStreamView && _pointerInVideoArea && !_pointerOverHud) {
-            shouldHide = YES;
-        }
+- (void)setMouseCoalescingDisabledOnMainThread:(BOOL)disabled {
+    if (disabled == _mouseCoalescingDisabled) {
+        return;
     }
-    [self setLocalCursorHiddenOnMainThread:shouldHide];
+    _mouseCoalescingDisabled = disabled;
+    [NSEvent setMouseCoalescingEnabled:!disabled];
+}
+
+- (void)refreshLocalCursorVisibilityOnMainThread {
+    BOOL isActiveKey = (!atomic_load_explicit(&_closed, memory_order_acquire) &&
+                        _window != nil &&
+                        _window.isKeyWindow &&
+                        !atomic_load_explicit(&_viewOnly, memory_order_acquire));
+
+    if (isActiveKey && _pointerCaptured) {
+        _absCursorHidden = NO;
+        [self setCaptureCursorHiddenOnMainThread:YES];
+        return;
+    }
+
+    [self setCaptureCursorHiddenOnMainThread:NO];
+
+    BOOL shouldUseInvisible = (isActiveKey &&
+                               _pointerInsideStreamView &&
+                               _pointerInVideoArea &&
+                               !_pointerOverHud);
+    if (shouldUseInvisible) {
+        _absCursorHidden = YES;
+        [lp_invisible_cursor() set];
+    } else if (_absCursorHidden) {
+        _absCursorHidden = NO;
+        [[NSCursor arrowCursor] set];
+    }
 }
 
 - (void)updatePointerOverHudOnMainThread:(BOOL)overHud {
@@ -3169,17 +3209,67 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (void)refreshCursorFromCurrentWindowMouseLocationOnMainThread {
     if (_window == nil || _streamView == nil) {
-        [self setLocalCursorHiddenOnMainThread:NO];
+        [self setCaptureCursorHiddenOnMainThread:NO];
+        if (_absCursorHidden) {
+            _absCursorHidden = NO;
+            [[NSCursor arrowCursor] set];
+        }
         return;
     }
     NSPoint winPt = [_window mouseLocationOutsideOfEventStream];
     [_streamView updateCursorStateFromWindowPoint:winPt];
 }
 
+- (void)cancelFullscreenHudAutoHideOnMainThread {
+    [_fullscreenHudAutoHideTimer invalidate];
+    _fullscreenHudAutoHideTimer = nil;
+}
+
+- (void)scheduleFullscreenHudAutoHideOnMainThread {
+    [self cancelFullscreenHudAutoHideOnMainThread];
+    if (!_isFullscreen || !_fullscreenHudVisible) {
+        return;
+    }
+    __weak LPPlayerEngine *weakSelf = self;
+    _fullscreenHudAutoHideTimer = [NSTimer scheduledTimerWithTimeInterval:LP_FULLSCREEN_HUD_AUTOHIDE_SEC
+                                                                  repeats:NO
+                                                                    block:^(__unused NSTimer *t) {
+        LPPlayerEngine *strong = weakSelf;
+        if (strong == nil) {
+            return;
+        }
+        strong->_fullscreenHudAutoHideTimer = nil;
+        if (strong->_isFullscreen && !strong->_pointerOverHud) {
+            [strong setFullscreenHudVisibleOnMainThread:NO];
+        }
+    }];
+}
+
+- (void)setFullscreenHudVisibleOnMainThread:(BOOL)visible {
+    if (_hudView == nil || _containerView == nil) {
+        return;
+    }
+    if (!visible) {
+        [self cancelFullscreenHudAutoHideOnMainThread];
+        _fullscreenHudVisible = NO;
+        if (_hudView.superview != nil) {
+            [_hudView removeFromSuperview];
+        }
+        _pointerOverHud = NO;
+        [self refreshLocalCursorVisibilityOnMainThread];
+    } else {
+        _fullscreenHudVisible = YES;
+        if (_hudView.superview != _containerView) {
+            [_containerView addSubview:_hudView];
+            if (_hudConstraints != nil) {
+                [NSLayoutConstraint activateConstraints:_hudConstraints];
+            }
+        }
+        _hudView.hidden = NO;
+    }
+}
+
 - (void)resetPointerAccumulatorsOnMainThread {
-    [_mouseMoveFlushTimer invalidate];
-    _mouseMoveFlushTimer = nil;
-    _hasPendingAbsMove = NO;
     _hasLastEmittedAbsMove = NO;
     _relAccumX = 0.0;
     _relAccumY = 0.0;
@@ -3187,91 +3277,20 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _scrollAccumY = 0.0;
 }
 
-- (void)scheduleMouseMoveFlushAfterNs:(uint64_t)delayNs {
-    if (_mouseMoveFlushTimer != nil) {
-        return;
-    }
-    NSTimeInterval delaySec = fmax(0.0005, (double)delayNs / 1e9);
-    __weak LPPlayerEngine *weakSelf = self;
-    NSTimer *timer = [NSTimer timerWithTimeInterval:delaySec
-                                            repeats:NO
-                                              block:^(__unused NSTimer *t) {
-        LPPlayerEngine *strong = weakSelf;
-        if (strong == nil) {
-            return;
-        }
-        strong->_mouseMoveFlushTimer = nil;
-        [strong flushPendingMouseMoveOnMainThread];
-    }];
-    _mouseMoveFlushTimer = timer;
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-}
-
-- (void)flushAbsoluteMousePositionImmediateOnMainThread:(const LPRawInputEvent *)event {
-    [_mouseMoveFlushTimer invalidate];
-    _mouseMoveFlushTimer = nil;
-    _hasPendingAbsMove = NO;
+- (void)emitAbsoluteMousePositionImmediateOnMainThread:(const LPRawInputEvent *)event
+                                              mappedX:(int32_t)mappedX
+                                              mappedY:(int32_t)mappedY {
     if (event == NULL ||
         atomic_load_explicit(&_closed, memory_order_acquire) ||
         atomic_load_explicit(&_viewOnly, memory_order_acquire)) {
         return;
     }
-    int32_t mappedX = 0;
-    int32_t mappedY = 0;
-    (void)lp_point_inside_video(
-        event->view_x,
-        event->view_y,
-        event->view_width,
-        event->view_height,
-        event->video_width,
-        event->video_height,
-        &mappedX,
-        &mappedY
-    );
     _hasLastEmittedAbsMove = YES;
     _lastEmittedAbsVideoX = mappedX;
     _lastEmittedAbsVideoY = mappedY;
     _lastEmittedAbsVideoW = event->video_width;
     _lastEmittedAbsVideoH = event->video_height;
-    _lastMouseMoveEmitNs = lp_monotonic_ns();
     [self emitInputEvent:event];
-}
-
-- (void)flushPendingMouseMoveOnMainThread {
-    [_mouseMoveFlushTimer invalidate];
-    _mouseMoveFlushTimer = nil;
-
-    if (atomic_load_explicit(&_closed, memory_order_acquire) ||
-        atomic_load_explicit(&_viewOnly, memory_order_acquire)) {
-        _hasPendingAbsMove = NO;
-        _relAccumX = 0.0;
-        _relAccumY = 0.0;
-        return;
-    }
-
-    if (_pointerCaptured) {
-        int16_t dx = lp_clamp_i16(trunc(_relAccumX));
-        int16_t dy = lp_clamp_i16(trunc(_relAccumY));
-        if (dx == 0 && dy == 0) {
-            return;
-        }
-        _relAccumX -= (double)dx;
-        _relAccumY -= (double)dy;
-        _lastMouseMoveEmitNs = lp_monotonic_ns();
-
-        LPRawInputEvent raw;
-        memset(&raw, 0, sizeof(raw));
-        raw.kind = LP_INPUT_MOUSE_RELATIVE;
-        raw.dx = dx;
-        raw.dy = dy;
-        [self emitInputEvent:&raw];
-        return;
-    }
-
-    if (_hasPendingAbsMove) {
-        LPRawInputEvent raw = _pendingAbsMoveEvent;
-        [self flushAbsoluteMousePositionImmediateOnMainThread:&raw];
-    }
 }
 
 - (uint64_t)renderedFrameCount {
@@ -3321,7 +3340,11 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         // Immediately show local cursor when escaping relative pointer capture until the user
         // actively moves back into the remote video canvas.
         _pointerInVideoArea = NO;
-        [self setLocalCursorHiddenOnMainThread:NO];
+        [self setCaptureCursorHiddenOnMainThread:NO];
+        if (_absCursorHidden) {
+            _absCursorHidden = NO;
+            [[NSCursor arrowCursor] set];
+        }
     }
 }
 
@@ -3368,7 +3391,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [self resetPointerAccumulatorsOnMainThread];
     [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
-    [self setLocalCursorHiddenOnMainThread:NO];
+    [self setCaptureCursorHiddenOnMainThread:NO];
+    [self setMouseCoalescingDisabledOnMainThread:NO];
     [self emitControlEvent:LP_CONTROL_DISCONNECT boolValue:NO];
 }
 
@@ -3377,47 +3401,68 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 // ============================================================================
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
+    [self setMouseCoalescingDisabledOnMainThread:YES];
     [self refreshCursorFromCurrentWindowMouseLocationOnMainThread];
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {
+    [self setMouseCoalescingDisabledOnMainThread:NO];
     [self resetPointerAccumulatorsOnMainThread];
     [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
     _pointerInsideStreamView = NO;
     _pointerInVideoArea = NO;
     _pointerOverHud = NO;
-    [self setLocalCursorHiddenOnMainThread:NO];
+    [self setCaptureCursorHiddenOnMainThread:NO];
+    if (_absCursorHidden) {
+        _absCursorHidden = NO;
+        [[NSCursor arrowCursor] set];
+    }
     [_escHoldTimer invalidate];
     _escHoldTimer = nil;
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    _isFullscreen = YES;
     [_hudView setFullscreenUI:YES];
+    // Detach HUD subview completely in fullscreen so CAMetalLayer is the sole layer
+    // in the window and macOS engages Apple Silicon Direct-to-Display hardware bypass.
+    [self setFullscreenHudVisibleOnMainThread:NO];
     [_streamView syncDrawableSize];
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
+    _isFullscreen = NO;
+    [self cancelFullscreenHudAutoHideOnMainThread];
     [_hudView setFullscreenUI:NO];
+    [self setFullscreenHudVisibleOnMainThread:YES];
     [_streamView syncDrawableSize];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
+    [self setMouseCoalescingDisabledOnMainThread:NO];
+    [self cancelFullscreenHudAutoHideOnMainThread];
     [self resetPointerAccumulatorsOnMainThread];
     [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
     _pointerInsideStreamView = NO;
     _pointerInVideoArea = NO;
     _pointerOverHud = NO;
-    [self setLocalCursorHiddenOnMainThread:NO];
+    [self setCaptureCursorHiddenOnMainThread:NO];
+    if (_absCursorHidden) {
+        _absCursorHidden = NO;
+        [[NSCursor arrowCursor] set];
+    }
     [_escHoldTimer invalidate];
     _escHoldTimer = nil;
     [self emitControlEvent:LP_CONTROL_WINDOW_CLOSED boolValue:NO];
 }
 
 // ============================================================================
-// Metal Zero-Copy NV12 (8-bit) & P010 (10-bit) Single-Path Serial Renderer
-// (CAMetalDisplayLink on macOS 14+ with serial _renderQueue fallback)
+// Metal Zero-Copy NV12 (8-bit) & P010 (10-bit) Direct Low-Latency Renderer
+// (Matches upstream moonlight-qt vt_metal.mm non-VSync fast path:
+//  displaySyncEnabled = NO, dedicated QOS_CLASS_USER_INTERACTIVE serial queue,
+//  latest-wins pixel buffer handoff, and waitUntilCompleted bounding GPU queue to 1 frame.)
 // ============================================================================
 
 - (void)scheduleRenderLocked {
@@ -3427,52 +3472,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (_metalLayer == nil || _drawableWidth < 1.0 || _drawableHeight < 1.0) {
         return;
     }
-    // When CAMetalDisplayLink is attached (macOS 14+), QuartzCore strictly forbids calling
-    // -[CAMetalLayer nextDrawable] (throws CAMetalLayerInvalidOperation). The active display link
-    // already owns all drawables and will pick up _hasPendingFrame/_needsRedraw on the next VSync.
-    if (_hasDisplayLink) {
-        return;
-    }
     if (_renderQueueScheduled) {
         return;
     }
     _renderQueueScheduled = YES;
     dispatch_async(_renderQueue, ^{
-        [self performSerialRenderWithProvidedDrawable:nil fromDisplayLink:NO];
+        [self performSerialRender];
     });
-}
-
-- (void)handleMetalDisplayLinkUpdate:(CAMetalDisplayLinkUpdate *)update API_AVAILABLE(macos(14.0)) {
-    if (atomic_load_explicit(&_closed, memory_order_acquire)) {
-        return;
-    }
-    os_unfair_lock_lock(&_renderLock);
-    BOOL shouldDraw = (_hasPendingFrame || _needsRedraw) &&
-                      (_pendingPixelBuffer != NULL || _latestPixelBuffer != NULL) &&
-                      !_displayLinkRenderInFlight &&
-                      _drawableWidth >= 1.0 &&
-                      _drawableHeight >= 1.0;
-    if (shouldDraw) {
-        _displayLinkRenderInFlight = YES;
-    }
-    os_unfair_lock_unlock(&_renderLock);
-
-    if (!shouldDraw) {
-        return;
-    }
-
-    id<CAMetalDrawable> drawable = update.drawable;
-    if (drawable == nil) {
-        os_unfair_lock_lock(&_renderLock);
-        _displayLinkRenderInFlight = NO;
-        os_unfair_lock_unlock(&_renderLock);
-        return;
-    }
-
-    // Encode and commit synchronously inside the CAMetalDisplayLink callback (runs serialized on
-    // the main RunLoop; GPU submission takes <0.2ms and satisfies QuartzCore's presentation deadline
-    // so full 60/120Hz cadence is preserved without dropping ticks).
-    [self performSerialRenderWithProvidedDrawable:drawable fromDisplayLink:YES];
 }
 
 - (void)enqueueDecodedPixelBuffer:(CVPixelBufferRef)pixelBuffer {
@@ -3526,15 +3532,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     os_unfair_lock_unlock(&_renderLock);
 }
 
-- (void)performSerialRenderWithProvidedDrawable:(id<CAMetalDrawable>)providedDrawable
-                                fromDisplayLink:(BOOL)fromDisplayLink {
+- (void)performSerialRender {
     if (atomic_load_explicit(&_closed, memory_order_acquire)) {
         os_unfair_lock_lock(&_renderLock);
-        if (fromDisplayLink) {
-            _displayLinkRenderInFlight = NO;
-        } else {
-            _renderQueueScheduled = NO;
-        }
+        _renderQueueScheduled = NO;
         os_unfair_lock_unlock(&_renderLock);
         return;
     }
@@ -3575,7 +3576,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         drawH >= 1.0 &&
         !atomic_load_explicit(&_closed, memory_order_acquire)) {
         [self encodeAndPresentPixelBuffer:frameToRender
-                                 drawable:providedDrawable
                                     layer:layer
                                  texCache:texCache
                             drawableWidth:drawW
@@ -3590,11 +3590,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     }
 
     os_unfair_lock_lock(&_renderLock);
-    if (fromDisplayLink) {
-        _displayLinkRenderInFlight = NO;
-    } else {
-        _renderQueueScheduled = NO;
-    }
+    _renderQueueScheduled = NO;
     if (!atomic_load_explicit(&_closed, memory_order_acquire) &&
         (_hasPendingFrame || _needsRedraw)) {
         [self scheduleRenderLocked];
@@ -3603,7 +3599,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 }
 
 - (void)encodeAndPresentPixelBuffer:(CVPixelBufferRef)pixelBuffer
-                           drawable:(id<CAMetalDrawable>)providedDrawable
                               layer:(CAMetalLayer *)layer
                            texCache:(CVMetalTextureCacheRef)texCache
                       drawableWidth:(CGFloat)drawW
@@ -3664,14 +3659,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     MTLPixelFormat uvFormat = is10Bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
 
     @autoreleasepool {
-        id<CAMetalDrawable> drawable = providedDrawable;
-        if (drawable == nil) {
-            if (_hasDisplayLink) {
-                // Never call -[CAMetalLayer nextDrawable] while CAMetalDisplayLink is attached.
-                return;
-            }
-            drawable = [layer nextDrawable];
-        }
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (drawable == nil || atomic_load_explicit(&_closed, memory_order_acquire)) {
             static atomic_uint_fast32_t s_noDrawableLogs = 0;
             uint32_t c = atomic_fetch_add_explicit(&s_noDrawableLogs, 1, memory_order_relaxed);
@@ -3829,8 +3817,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             return;
         }
 
-        // Keep CVPixelBuffer and CVMetalTexture references alive until GPU finishes sampling.
-        CVPixelBufferRef retainedBuffer = CVPixelBufferRetain(pixelBuffer);
         [encoder setRenderPipelineState:_mtlPipeline];
         [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
         [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
@@ -3839,14 +3825,16 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [encoder endEncoding];
 
-        [cmdBuf addCompletedHandler:^(__unused id<MTLCommandBuffer> buffer) {
-            CFRelease(cvTexY);
-            CFRelease(cvTexUV);
-            CVPixelBufferRelease(retainedBuffer);
-        }];
-
+        // Upstream moonlight-qt (vt_metal.mm): commit and waitUntilCompleted on the dedicated
+        // render queue so at most 1 GPU frame is ever in-flight and CVMetalTextureCache flushes
+        // reclaimed surfaces immediately without building multi-frame GPU latency.
         [cmdBuf presentDrawable:drawable];
         [cmdBuf commit];
+        [cmdBuf waitUntilCompleted];
+        CFRelease(cvTexY);
+        CFRelease(cvTexUV);
+        CVMetalTextureCacheFlush(texCache, 0);
+
         uint64_t rendered = atomic_fetch_add_explicit(&_renderedFrameCount, 1, memory_order_relaxed) + 1;
         if (rendered == 1) {
             fprintf(
@@ -3864,7 +3852,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 colorMatrix
             );
         }
-        CVMetalTextureCacheFlush(texCache, 0);
     }
 }
 
@@ -4837,7 +4824,11 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             [self resetPointerAccumulatorsOnMainThread];
             [self releaseAllPressedKeysOnMainThread];
             [self releasePointerCapture];
-            [self setLocalCursorHiddenOnMainThread:NO];
+            [self setCaptureCursorHiddenOnMainThread:NO];
+            if (self->_absCursorHidden) {
+                self->_absCursorHidden = NO;
+                [[NSCursor arrowCursor] set];
+            }
         } else {
             [self refreshCursorFromCurrentWindowMouseLocationOnMainThread];
         }
@@ -4954,28 +4945,24 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     }
     _hasPendingFrame = NO;
     _needsRedraw = NO;
-    _hasDisplayLink = NO;
     os_unfair_lock_unlock(&_renderLock);
 
-    // 4. Close NSWindow & invalidate CAMetalDisplayLink safely on main thread.
+    // 4. Close NSWindow and restore AppKit mouse coalescing / cursor state safely on main thread.
     if (atomic_load_explicit(&_windowScheduled, memory_order_acquire)) {
         lp_run_on_main(^{
-            if (@available(macOS 14.0, *)) {
-                CAMetalDisplayLink *link = (CAMetalDisplayLink *)self->_metalDisplayLink;
-                if (link != nil) {
-                    link.delegate = nil;
-                    [link invalidate];
-                    self->_metalDisplayLink = nil;
-                    self->_displayLinkProxy = nil;
-                }
-            }
+            [self setMouseCoalescingDisabledOnMainThread:NO];
+            [self cancelFullscreenHudAutoHideOnMainThread];
             [self resetPointerAccumulatorsOnMainThread];
             [self releaseAllPressedKeysOnMainThread];
             [self releasePointerCapture];
             self->_pointerInsideStreamView = NO;
             self->_pointerInVideoArea = NO;
             self->_pointerOverHud = NO;
-            [self setLocalCursorHiddenOnMainThread:NO];
+            [self setCaptureCursorHiddenOnMainThread:NO];
+            if (self->_absCursorHidden) {
+                self->_absCursorHidden = NO;
+                [[NSCursor arrowCursor] set];
+            }
             [self->_escHoldTimer invalidate];
             self->_escHoldTimer = nil;
             if (self->_window != nil) {
@@ -4984,6 +4971,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 [self->_window close];
                 self->_window = nil;
             }
+            self->_hudConstraints = nil;
+            self->_containerView = nil;
             self->_hudView = nil;
             self->_streamView = nil;
         });
@@ -4994,16 +4983,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     // Synchronously release any remaining C/CF resources without capturing `self` in async blocks.
     atomic_store_explicit(&_closed, true, memory_order_release);
     [self removeCoreAudioDeviceListener];
-
-    if (@available(macOS 14.0, *)) {
-        CAMetalDisplayLink *link = (CAMetalDisplayLink *)_metalDisplayLink;
-        if (link != nil) {
-            link.delegate = nil;
-            [link invalidate];
-            _metalDisplayLink = nil;
-            _displayLinkProxy = nil;
-        }
-    }
 
     if (_vtSession != NULL || _vtCallbackCtx != NULL) {
         VTDecompressionSessionRef sessionToFree = _vtSession;
@@ -5168,6 +5147,34 @@ bool lp_native_supports_hardware_av1(void) {
         return VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) ? true : false;
     }
     return false;
+}
+
+uint32_t lp_native_primary_display_refresh_hz(void) {
+    CGDirectDisplayID mainId = CGMainDisplayID();
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(mainId);
+    double rate = 0.0;
+    if (mode != NULL) {
+        rate = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+    }
+    if (rate >= 15.0 && rate <= 480.0) {
+        return (uint32_t)llround(rate);
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CVDisplayLinkRef link = NULL;
+    if (CVDisplayLinkCreateWithCGDisplay(mainId, &link) == kCVReturnSuccess && link != NULL) {
+        CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
+        CVDisplayLinkRelease(link);
+        if ((period.flags & kCVTimeIsIndefinite) == 0 && period.timeValue > 0 && period.timeScale > 0) {
+            double hz = (double)period.timeScale / (double)period.timeValue;
+            if (hz >= 15.0 && hz <= 480.0) {
+                return (uint32_t)llround(hz);
+            }
+        }
+    }
+#pragma clang diagnostic pop
+    return 60;
 }
 
 int32_t lp_native_probe_metal_pipeline(char *err_buf, size_t err_buf_len) {

@@ -115,6 +115,7 @@ extern "C" {
 
     fn lp_native_abi_version() -> u32;
     fn lp_native_supports_hardware_av1() -> bool;
+    fn lp_native_primary_display_refresh_hz() -> u32;
     fn lp_native_probe_metal_pipeline(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_converter(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_decode(
@@ -423,6 +424,12 @@ pub fn supports_hardware_av1() -> bool {
     unsafe { lp_native_supports_hardware_av1() }
 }
 
+/// Returns the primary macOS display refresh rate in Hz (e.g. 60 on standard Retina, 120 on ProMotion).
+pub fn primary_display_refresh_hz() -> Option<u32> {
+    let hz = unsafe { lp_native_primary_display_refresh_hz() };
+    (15..=480).contains(&hz).then_some(hz)
+}
+
 /// Headless verification that Metal device initialization, inline NV12 MSL shader
 /// compilation, and `CVMetalTextureCache` creation succeed on this Mac.
 pub fn probe_metal_pipeline() -> Result<(), NativePlayerError> {
@@ -533,6 +540,12 @@ mod tests {
         // Hardware AV1 decode depends on Apple Silicon generation (M3+ = true, M1/M2/Intel = false).
         // Verify the native VideoToolbox capability query links and executes cleanly.
         let _supported: bool = supports_hardware_av1();
+    }
+
+    #[test]
+    fn primary_display_refresh_hz_returns_sane_refresh_rate() {
+        let hz = primary_display_refresh_hz().expect("macOS display refresh rate should be available");
+        assert!((15..=480).contains(&hz), "unexpected display refresh rate: {hz}");
     }
 
     #[test]

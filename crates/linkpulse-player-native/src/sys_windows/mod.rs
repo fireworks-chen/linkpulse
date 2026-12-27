@@ -37,6 +37,7 @@ pub use audio_wasapi::probe_opus_decoder;
 pub use d3d11::probe_d3d11_pipeline;
 pub use decoder_d3d11va::{is_ffmpeg_d3d11va_available, probe_mf_h264_mft};
 pub use hud_d2d::probe_d2d_hud_resources;
+pub use window::primary_display_refresh_hz;
 
 use crate::sys_windows::audio_wasapi::WasapiAudioPlayer;
 use crate::sys_windows::decoder_d3d11va::VideoDecoder;
