@@ -4,12 +4,14 @@
 //! `DefaultSessionAuthority`, `TerminalModule`, `ClipboardModule` (`MemoryClipboardBackend`),
 //! and `FileTransferModule` to verify Wave 4 fixes (C17, C18, C19, I20, I21) end-to-end.
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
 use std::future::Future;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -280,6 +282,13 @@ unsafe extern "C" fn noop_audio_cb(
 ) {
 }
 
+/// Allocates an ephemeral unused localhost port (bound & immediately closed) so tests never
+/// collide with a real host engine running on default ports (`48184`/`48189`/`48210`).
+fn alloc_unused_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral unused port");
+    listener.local_addr().unwrap().port()
+}
+
 /// Real in-process TLS 1.3 + HTTP/2 `:48191` host bus harness backed by real
 /// `DefaultSessionAuthority`, `TerminalModule`, `ClipboardModule`, and `FileTransferModule`.
 struct TestHostBus {
@@ -292,18 +301,39 @@ struct TestHostBus {
     authority: Arc<DefaultSessionAuthority>,
     terminal_module: Arc<TerminalModule>,
     clipboard_backend: Arc<MemoryClipboardBackend>,
+    stream_http_port: u16,
+    stream_https_port: u16,
     server: BusServerHandle,
 }
 
 impl TestHostBus {
     fn start(host_device_id: &str) -> Self {
+        let host_identity =
+            generate_self_signed_identity(host_device_id, &["localhost", "127.0.0.1"])
+                .expect("generate host cert");
+        let unused_http = alloc_unused_port();
+        let unused_https = alloc_unused_port();
+        let unused_rtsp = alloc_unused_port();
+        Self::start_with_identity_and_stream_ports(
+            host_device_id,
+            host_identity,
+            unused_http,
+            unused_https,
+            unused_rtsp,
+        )
+    }
+
+    fn start_with_identity_and_stream_ports(
+        host_device_id: &str,
+        host_identity: DeviceIdentityRef,
+        stream_http_port: u16,
+        stream_https_port: u16,
+        rtsp_port: u16,
+    ) -> Self {
         let host_dir = TempDirGuard::new("bus-host");
         let transfer_root = host_dir.path.join("host_transfers");
         fs::create_dir_all(&transfer_root).expect("create host transfer root");
 
-        let host_identity =
-            generate_self_signed_identity(host_device_id, &["localhost", "127.0.0.1"])
-                .expect("generate host cert");
         let host_trust = Arc::new(TrustStore::open(&host_dir.path).expect("open host trust store"));
         let authority = Arc::new(DefaultSessionAuthority::new(
             host_device_id,
@@ -334,10 +364,16 @@ impl TestHostBus {
             },
         };
 
+        let mut host_caps = HostCapabilities::default();
+        host_caps.stream_http_port = stream_http_port;
+        host_caps.stream_https_port = stream_https_port;
+        host_caps.rtsp_port = rtsp_port;
+
         let server = rt
             .block_on(async {
                 BusServer::new(cfg, Arc::new(registry))
                     .with_authority(Arc::clone(&authority) as _)
+                    .with_host_capabilities(host_caps)
                     .start()
                     .await
             })
@@ -353,6 +389,8 @@ impl TestHostBus {
             authority,
             terminal_module,
             clipboard_backend,
+            stream_http_port,
+            stream_https_port,
             server,
         }
     }
@@ -400,8 +438,8 @@ impl TestHostBus {
             spki_sha256: self.host_identity.spki_sha256.clone(),
             origin: TrustOrigin::LanOtpQr,
             last_known_addr: Some(self.addr()),
-            stream_http_port: Some(48189),
-            stream_https_port: Some(48184),
+            stream_http_port: Some(self.stream_http_port),
+            stream_https_port: Some(self.stream_https_port),
             lan_ctrl_port: Some(self.server.local_addr().port()),
             mac_address: None,
             account_id: None,
@@ -1013,7 +1051,8 @@ fn real_bus_session_negotiates_effective_permissions_attempt_id_and_gates_media_
             LpFfiStatus::ErrNotConnected
         );
 
-        // Request ALL tools + media WITHOUT bus-only fallback -> C17 MUST fail closed!
+        // Request ALL tools + media WITHOUT bus-only fallback -> C17 MUST fail closed
+        // when real Apollo HTTPS negotiation fails against the unreachable media port!
         let caller_attempt_id = Uuid::new_v4();
         let req_media_required = make_session_request_json(
             &host_bus.host_device_id,
@@ -1030,7 +1069,7 @@ fn real_bus_session_negotiates_effective_permissions_attempt_id_and_gates_media_
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
             lp_ffi_start_session_json(handle, req_media_required.as_ptr(), &mut desc_ptr),
-            LpFfiStatus::ErrUnsupported
+            LpFfiStatus::ErrNotConnected
         );
         assert!(desc_ptr.is_null());
         let fail_events = collector.snapshot();
@@ -1240,6 +1279,11 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
             "host-win-pinned",
             Arc::clone(&host_trust),
         ));
+        let mut bus_caps = HostCapabilities::default();
+        bus_caps.stream_http_port = alloc_unused_port();
+        bus_caps.stream_https_port = alloc_unused_port();
+        bus_caps.rtsp_port = alloc_unused_port();
+
         let bus_server = BusServer::new(
             BusServerConfig {
                 bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1251,6 +1295,7 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
             Arc::new(BusinessRegistry::new()),
         )
         .with_authority(authority)
+        .with_host_capabilities(bus_caps)
         .start()
         .await
         .expect("start paired BusServer");
@@ -2479,7 +2524,7 @@ fn c17_honest_media_negotiation_tools_only_fail_closed_and_bus_only_fallback() {
         );
         assert_eq!(lp_ffi_stop_session(handle), LpFfiStatus::Ok);
 
-        // 2. Media-requested session WITHOUT a negotiated media endpoint MUST fail closed!
+        // 2. Media-requested session WITHOUT a reachable Apollo media endpoint MUST fail closed!
         collector.clear();
         let req_media_fail = make_mobile_session_request_json(
             "host-c17",
@@ -2496,7 +2541,7 @@ fn c17_honest_media_negotiation_tools_only_fail_closed_and_bus_only_fallback() {
         );
         assert_eq!(
             lp_ffi_start_session_json(handle, req_media_fail.as_ptr(), &mut desc_ptr),
-            LpFfiStatus::ErrUnsupported
+            LpFfiStatus::ErrNotConnected
         );
         assert!(desc_ptr.is_null());
         let media_fail_evs = collector.snapshot();
@@ -2587,5 +2632,624 @@ fn c17_honest_media_negotiation_tools_only_fail_closed_and_bus_only_fallback() {
         );
 
         lp_ffi_client_destroy(handle);
+    }
+}
+
+// ============================================================================
+// C17 Real Pinned mTLS HTTPS Mock Apollo Server + Local RTSP Handshake Harness
+// (Links directly against the OpenSSL libssl statically bundled via linkpulse-stream)
+// ============================================================================
+
+const SSL_FILETYPE_PEM: c_int = 1;
+const SSL_VERIFY_PEER: c_int = 0x01;
+const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: c_int = 0x02;
+
+extern "C" {
+    fn TLS_server_method() -> *const c_void;
+    fn SSL_CTX_new(meth: *const c_void) -> *mut c_void;
+    fn SSL_CTX_free(ctx: *mut c_void);
+    fn SSL_CTX_use_certificate_file(ctx: *mut c_void, file: *const c_char, typ: c_int) -> c_int;
+    fn SSL_CTX_use_PrivateKey_file(ctx: *mut c_void, file: *const c_char, typ: c_int) -> c_int;
+    fn SSL_CTX_set_verify(
+        ctx: *mut c_void,
+        mode: c_int,
+        cb: Option<unsafe extern "C" fn(c_int, *mut c_void) -> c_int>,
+    );
+    fn SSL_new(ctx: *mut c_void) -> *mut c_void;
+    fn SSL_free(ssl: *mut c_void);
+    fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
+    fn SSL_accept(ssl: *mut c_void) -> c_int;
+    fn SSL_read(ssl: *mut c_void, buf: *mut c_void, num: c_int) -> c_int;
+    fn SSL_write(ssl: *mut c_void, buf: *const c_void, num: c_int) -> c_int;
+    fn SSL_shutdown(ssl: *mut c_void) -> c_int;
+}
+
+unsafe extern "C" fn accept_any_client_mtls_cert(_preverify: c_int, _store: *mut c_void) -> c_int {
+    1
+}
+
+struct SendSslCtx(*mut c_void);
+unsafe impl Send for SendSslCtx {}
+
+struct MockApolloConfig {
+    pair_status: bool,
+    rtsp_port: u16,
+}
+
+struct MockApolloHttpsServer {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    _pem_dir: TempDirGuard,
+}
+
+impl MockApolloHttpsServer {
+    fn start(cert_pem: &str, key_pem: &str, config: MockApolloConfig) -> Self {
+        let pem_dir = TempDirGuard::new("mock-apollo-tls");
+        let cert_path = pem_dir.path.join("server_cert.pem");
+        let key_path = pem_dir.path.join("server_key.pem");
+        fs::write(&cert_path, cert_pem).expect("write mock apollo cert");
+        fs::write(&key_path, key_pem).expect("write mock apollo key");
+
+        let cert_c = CString::new(cert_path.to_string_lossy().as_ref()).unwrap();
+        let key_c = CString::new(key_path.to_string_lossy().as_ref()).unwrap();
+
+        let ctx_ptr = unsafe {
+            let ctx = SSL_CTX_new(TLS_server_method());
+            assert!(!ctx.is_null(), "SSL_CTX_new failed");
+            assert_eq!(
+                SSL_CTX_use_certificate_file(ctx, cert_c.as_ptr(), SSL_FILETYPE_PEM),
+                1,
+                "SSL_CTX_use_certificate_file failed"
+            );
+            assert_eq!(
+                SSL_CTX_use_PrivateKey_file(ctx, key_c.as_ptr(), SSL_FILETYPE_PEM),
+                1,
+                "SSL_CTX_use_PrivateKey_file failed"
+            );
+            // Enforce real mTLS client certificate presentation from MobileClient's ClientIdentity.
+            SSL_CTX_set_verify(
+                ctx,
+                SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                Some(accept_any_client_mtls_cert),
+            );
+            ctx
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock Apollo HTTPS");
+        listener
+            .set_nonblocking(true)
+            .expect("set mock Apollo listener nonblocking");
+        let port = listener.local_addr().unwrap().port();
+
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_bg = Arc::clone(&requests);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let send_ctx = SendSslCtx(ctx_ptr);
+
+        let handle = thread::spawn(move || {
+            let ctx = send_ctx;
+            while !shutdown_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+                        #[cfg(windows)]
+                        let raw_fd = {
+                            use std::os::windows::io::AsRawSocket;
+                            stream.as_raw_socket() as c_int
+                        };
+                        #[cfg(unix)]
+                        let raw_fd = {
+                            use std::os::unix::io::AsRawFd;
+                            stream.as_raw_fd()
+                        };
+
+                        unsafe {
+                            let ssl = SSL_new(ctx.0);
+                            if ssl.is_null() {
+                                continue;
+                            }
+                            if SSL_set_fd(ssl, raw_fd) == 1 && SSL_accept(ssl) == 1 {
+                                let mut raw_req = Vec::new();
+                                let mut chunk = [0u8; 4096];
+                                loop {
+                                    let n = SSL_read(
+                                        ssl,
+                                        chunk.as_mut_ptr() as *mut c_void,
+                                        chunk.len() as c_int,
+                                    );
+                                    if n <= 0 {
+                                        break;
+                                    }
+                                    raw_req.extend_from_slice(&chunk[..n as usize]);
+                                    if raw_req.windows(4).any(|w| w == b"\r\n\r\n")
+                                        || raw_req.len() > 16384
+                                    {
+                                        break;
+                                    }
+                                }
+
+                                let req_text = String::from_utf8_lossy(&raw_req);
+                                let target = req_text
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or("/")
+                                    .to_string();
+                                reqs_bg.lock().unwrap().push(target.clone());
+
+                                let body = if target.starts_with("/serverinfo") {
+                                    let paired = if config.pair_status { "1" } else { "0" };
+                                    format!(
+                                        concat!(
+                                            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                            r#"<root status_code="200">"#,
+                                            r#"<hostname>MockApolloHost</hostname>"#,
+                                            r#"<appversion>7.1.431.-1</appversion>"#,
+                                            r#"<GfeVersion>3.23.0.74</GfeVersion>"#,
+                                            r#"<uniqueid>0123456789ABCDEF</uniqueid>"#,
+                                            r#"<HttpsPort>{port}</HttpsPort>"#,
+                                            r#"<PairStatus>{paired}</PairStatus>"#,
+                                            r#"<currentgame>0</currentgame>"#,
+                                            r#"<state>SUNSHINE_SERVER_FREE</state>"#,
+                                            r#"<ServerCodecModeSupport>257</ServerCodecModeSupport>"#,
+                                            r#"<VirtualDisplayCapable>1</VirtualDisplayCapable>"#,
+                                            r#"</root>"#
+                                        ),
+                                        port = port,
+                                        paired = paired
+                                    )
+                                } else if target.starts_with("/applist") {
+                                    concat!(
+                                        r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                        r#"<root status_code="200">"#,
+                                        r#"<App><ID>101</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"#,
+                                        r#"</root>"#
+                                    )
+                                    .to_string()
+                                } else if target.starts_with("/launch") {
+                                    format!(
+                                        concat!(
+                                            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                            r#"<root status_code="200">"#,
+                                            r#"<gamesession>1</gamesession>"#,
+                                            r#"<sessionUrl0>rtsp://127.0.0.1:{rtsp}</sessionUrl0>"#,
+                                            r#"</root>"#
+                                        ),
+                                        rtsp = config.rtsp_port
+                                    )
+                                } else if target.starts_with("/resume") {
+                                    format!(
+                                        concat!(
+                                            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                            r#"<root status_code="200">"#,
+                                            r#"<resume>1</resume>"#,
+                                            r#"<sessionUrl0>rtsp://127.0.0.1:{rtsp}</sessionUrl0>"#,
+                                            r#"</root>"#
+                                        ),
+                                        rtsp = config.rtsp_port
+                                    )
+                                } else if target.starts_with("/cancel") {
+                                    concat!(
+                                        r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                        r#"<root status_code="200"><cancel>1</cancel></root>"#
+                                    )
+                                    .to_string()
+                                } else {
+                                    concat!(
+                                        r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                        r#"<root status_code="404" status_message="not found"/>"#
+                                    )
+                                    .to_string()
+                                };
+
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = SSL_write(
+                                    ssl,
+                                    resp.as_ptr() as *const c_void,
+                                    resp.len() as c_int,
+                                );
+                                let _ = SSL_shutdown(ssl);
+                            }
+                            SSL_free(ssl);
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            unsafe {
+                SSL_CTX_free(ctx.0);
+            }
+        });
+
+        Self {
+            port,
+            requests,
+            shutdown,
+            handle: Some(handle),
+            _pem_dir: pem_dir,
+        }
+    }
+
+    fn recorded_requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn clear_requests(&self) {
+        self.requests.lock().unwrap().clear();
+    }
+}
+
+impl Drop for MockApolloHttpsServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Fast deterministic local RTSP responder that accepts `MoonlightSession::start`'s real TCP
+/// RTSP connection, captures the authentic `OPTIONS` handshake payload, and immediately replies
+/// with `503 Service Unavailable` so tests complete in < 1s without hanging on a remote host.
+struct MockRtspProbeListener {
+    port: u16,
+    received_payloads: Arc<Mutex<Vec<String>>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockRtspProbeListener {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock RTSP");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received_payloads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recv_bg = Arc::clone(&received_payloads);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+
+        let handle = thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            if n > 0 {
+                                recv_bg
+                                    .lock()
+                                    .unwrap()
+                                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                            }
+                        }
+                        let _ = stream.write_all(
+                            b"RTSP/1.0 503 Service Unavailable\r\nCSeq: 1\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            received_payloads,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn payloads(&self) -> Vec<String> {
+        self.received_payloads.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockRtspProbeListener {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// C17 Real Apollo + Moonlight E2E integration test:
+/// Spins up BOTH a real TLS 1.3 `:48191` `BusServer` AND a real local mTLS HTTPS Mock Apollo
+/// server + local RTSP probe listener, verifying:
+/// 1. Wrong SPKI on Apollo HTTPS is rejected with `ErrUnauthorized` (even with bus-only fallback!).
+/// 2. Unpaired host (`PairStatus=0`) is rejected with `ErrUnauthorized` before `/applist` or `/launch`.
+/// 3. Paired host runs real `/serverinfo` -> `/applist` -> `/launch` over pinned mTLS HTTPS AND
+///    invokes real `MoonlightSession::start` which dials the returned RTSP URL (`OPTIONS rtsp://...`),
+///    cleanly runs `/cancel` and reports authentic `media_negotiation_failed` (`ErrNotConnected`)
+///    when RTSP handshake fails (and degrades honestly to `phase: "bus_only"` when opted in).
+#[test]
+fn c17_real_pinned_apollo_https_negotiation_and_moonlight_rtsp_handshake() {
+    let client_dir = TempDirGuard::new("c17-real-apollo");
+
+    // 1. Generate real host identity & an impostor MITM identity.
+    let host_id =
+        generate_self_signed_identity("host-real-apollo", &["localhost", "127.0.0.1"]).unwrap();
+    let mitm_id =
+        generate_self_signed_identity("host-mitm-apollo", &["localhost", "127.0.0.1"]).unwrap();
+    let rtsp_probe = MockRtspProbeListener::start();
+    let unused_http_port = alloc_unused_port();
+
+    // --- Sub-case A: Apollo HTTPS serves WRONG SPKI certificate (MITM) ---
+    {
+        let mitm_apollo = MockApolloHttpsServer::start(
+            mitm_id.cert_pem.as_deref().unwrap(),
+            mitm_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: true,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let host_bus = TestHostBus::start_with_identity_and_stream_ports(
+            "host-real-apollo",
+            host_id.clone(),
+            unused_http_port,
+            mitm_apollo.port,
+            rtsp_probe.port,
+        );
+        host_bus.seed_client_trust(&client_dir.path);
+
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+            let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+            host_bus.trust_controller(
+                &ctrl_dev_id,
+                &ctrl_spki,
+                LinkPulsePermission::full_control(),
+                ToolPermission::all_enabled(),
+            );
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+
+            // Even with `allow_business_bus_only_fallback: true`, SPKI pin mismatch on Apollo HTTPS
+            // MUST fail closed with `ErrUnauthorized` (never silently degrade on MITM!).
+            let req = make_mobile_session_request_json(
+                "host-real-apollo",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(handle, req.as_ptr(), &mut desc_ptr),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(desc_ptr.is_null());
+            assert!(
+                mitm_apollo.recorded_requests().is_empty(),
+                "MITM Apollo server must never receive an HTTP request after TLS SPKI pin rejection"
+            );
+            assert!(collector.snapshot().iter().any(|e| {
+                e["type"] == "session_status"
+                    && e["phase"] == "error"
+                    && e["reason"] == "media_negotiation_failed"
+            }));
+
+            lp_ffi_client_destroy(handle);
+        }
+    }
+
+    // --- Sub-case B: Valid SPKI, but Apollo reports PairStatus=0 (unpaired) ---
+    {
+        let unpaired_apollo = MockApolloHttpsServer::start(
+            host_id.cert_pem.as_deref().unwrap(),
+            host_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: false,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let host_bus = TestHostBus::start_with_identity_and_stream_ports(
+            "host-real-apollo",
+            host_id.clone(),
+            unused_http_port,
+            unpaired_apollo.port,
+            rtsp_probe.port,
+        );
+        host_bus.seed_client_trust(&client_dir.path);
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+            let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+            host_bus.trust_controller(
+                &ctrl_dev_id,
+                &ctrl_spki,
+                LinkPulsePermission::full_control(),
+                ToolPermission::all_enabled(),
+            );
+
+            let req = make_session_request_json(
+                "host-real-apollo",
+                false,
+                None,
+                None,
+                None,
+                None,
+            );
+            let mut desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(handle, req.as_ptr(), &mut desc_ptr),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(desc_ptr.is_null());
+
+            let reqs = unpaired_apollo.recorded_requests();
+            assert!(
+                reqs.iter().any(|r| r.starts_with("/serverinfo")),
+                "expected real pinned HTTPS /serverinfo request, got {reqs:?}"
+            );
+            assert!(
+                !reqs.iter().any(|r| r.starts_with("/applist") || r.starts_with("/launch")),
+                "unpaired host (PairStatus=0) must abort before /applist or /launch, got {reqs:?}"
+            );
+
+            lp_ffi_client_destroy(handle);
+        }
+    }
+
+    // --- Sub-case C: Valid SPKI + PairStatus=1 -> full /serverinfo -> /applist -> /launch ->
+    //     real MoonlightSession::start RTSP OPTIONS handshake -> /cancel cleanup ---
+    {
+        let paired_apollo = MockApolloHttpsServer::start(
+            host_id.cert_pem.as_deref().unwrap(),
+            host_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: true,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let host_bus = TestHostBus::start_with_identity_and_stream_ports(
+            "host-real-apollo",
+            host_id.clone(),
+            unused_http_port,
+            paired_apollo.port,
+            rtsp_probe.port,
+        );
+        host_bus.seed_client_trust(&client_dir.path);
+
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+            let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+            host_bus.trust_controller(
+                &ctrl_dev_id,
+                &ctrl_spki,
+                LinkPulsePermission::full_control(),
+                ToolPermission::all_enabled(),
+            );
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+
+            // Fail-closed mode (default): runs full Apollo negotiation + real Moonlight RTSP
+            // handshake; when RTSP server replies 503, cancels Apollo session & fails closed fast!
+            let started = Instant::now();
+            let req = make_session_request_json(
+                "host-real-apollo",
+                false,
+                None,
+                None,
+                None,
+                None,
+            );
+            let mut desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(handle, req.as_ptr(), &mut desc_ptr),
+                LpFfiStatus::ErrNotConnected
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "real Apollo + RTSP handshake probe must finish fast, took {:?}",
+                started.elapsed()
+            );
+            assert!(desc_ptr.is_null());
+
+            let reqs = paired_apollo.recorded_requests();
+            assert!(
+                reqs.iter().any(|r| r.starts_with("/serverinfo")),
+                "expected /serverinfo over pinned HTTPS, got {reqs:?}"
+            );
+            assert!(
+                reqs.iter().any(|r| r.starts_with("/applist")),
+                "expected /applist over pinned HTTPS, got {reqs:?}"
+            );
+            assert!(
+                reqs.iter()
+                    .any(|r| r.starts_with("/launch") && r.contains("appid=101") && r.contains("rikey=")),
+                "expected /launch with Desktop appid=101 & AES rikey, got {reqs:?}"
+            );
+            assert!(
+                reqs.iter().any(|r| r.starts_with("/cancel")),
+                "expected best-effort /cancel cleanup after MoonlightSession::start failed, got {reqs:?}"
+            );
+
+            let rtsp_packets = rtsp_probe.payloads();
+            assert!(
+                rtsp_packets.iter().any(|p| p.starts_with("OPTIONS rtsp://")),
+                "expected real moonlight-common-c RTSP OPTIONS handshake on port {}, got {rtsp_packets:?}",
+                rtsp_probe.port
+            );
+
+            let evs = collector.snapshot();
+            assert!(evs.iter().any(|e| {
+                e["type"] == "session_status"
+                    && e["phase"] == "error"
+                    && e["reason"] == "media_negotiation_failed"
+                    && e["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("Moonlight") || m.contains("RTSP"))
+            }));
+
+            // Explicit `allow_business_bus_only_fallback: true` after real Apollo+RTSP failure
+            // degrades honestly to `phase: "bus_only"` while keeping `:48191` tools live!
+            paired_apollo.clear_requests();
+            collector.clear();
+            let req_fallback = make_mobile_session_request_json(
+                "host-real-apollo",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                lp_ffi_start_session_json(handle, req_fallback.as_ptr(), &mut desc_ptr),
+                LpFfiStatus::Ok
+            );
+            let desc: MobileSessionDescriptor =
+                serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
+            assert_eq!(desc.phase, "bus_only");
+            assert!(desc.bus_connected);
+            assert!(!desc.media_connected);
+            assert!(desc.view_only);
+            assert!(!desc.effective_permissions.view);
+            assert!(!desc.effective_permissions.input);
+            assert!(
+                paired_apollo
+                    .recorded_requests()
+                    .iter()
+                    .any(|r| r.starts_with("/launch")),
+                "fallback must occur AFTER attempting real Apollo negotiation, not before"
+            );
+
+            lp_ffi_client_destroy(handle);
+        }
     }
 }
