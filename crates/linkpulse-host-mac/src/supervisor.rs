@@ -23,6 +23,7 @@
 //!   disconnects all active sessions (`/internal/session/disconnect`) BEFORE requesting
 //!   `/internal/shutdown` and terminating the child process.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -196,9 +197,7 @@ struct RawOtpResponse {
 struct RawClientRecord {
     uuid: String,
     name: String,
-    #[serde(default)]
     permission: Option<LinkPulsePermission>,
-    #[serde(default)]
     perm: Option<u32>,
     #[serde(default)]
     always_use_virtual_display: bool,
@@ -210,29 +209,110 @@ struct RawClientRecord {
     paired_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawClientsPayload {
-    Wrapped { clients: Vec<RawClientRecord> },
-    Direct(Vec<RawClientRecord>),
-}
-
 impl RawClientRecord {
-    fn into_paired_client(self) -> PairedEngineClient {
-        let permission = self
-            .permission
-            .or_else(|| self.perm.map(LinkPulsePermission::from_apollo_bits))
-            .unwrap_or_else(LinkPulsePermission::view_only);
-        PairedEngineClient {
-            uuid: self.uuid,
+    fn try_into_paired_client(self, idx: usize) -> Result<PairedEngineClient, HostControlError> {
+        const PATH: &str = "/internal/clients/list";
+        let uuid = self.uuid.trim().to_string();
+        if uuid.is_empty() {
+            return Err(HostControlError::Ipc(format!(
+                "decode {PATH} failed: client entry #{idx} has empty `uuid`"
+            )));
+        }
+
+        // Fail-closed: NEVER default missing permission fields to `view_only()`.
+        // Every paired client record MUST carry an explicit `permission` object or `perm`
+        // bitmask, and if both are present they MUST agree.
+        let permission = match (self.permission, self.perm) {
+            (Some(permission), None) => permission,
+            (None, Some(bits)) => LinkPulsePermission::from_apollo_bits(bits),
+            (Some(permission), Some(bits)) => {
+                let from_bits = LinkPulsePermission::from_apollo_bits(bits);
+                if from_bits != permission {
+                    return Err(HostControlError::Ipc(format!(
+                        "decode {PATH} failed: client `{uuid}` has conflicting `permission` and `perm` (0x{bits:08x}) fields"
+                    )));
+                }
+                permission
+            }
+            (None, None) => {
+                return Err(HostControlError::Ipc(format!(
+                    "decode {PATH} failed: client `{uuid}` missing required `permission` or `perm` field"
+                )));
+            }
+        };
+
+        Ok(PairedEngineClient {
+            uuid,
             name: self.name,
             permission,
             always_use_virtual_display: self.always_use_virtual_display,
             connected: self.connected,
             spki_sha256: self.spki_sha256,
             paired_at: self.paired_at,
-        }
+        })
     }
+}
+
+/// Strictly parses the JSON response from `GET /internal/clients/list`.
+///
+/// Fail-closed invariants:
+/// - A JSON object response MUST contain an explicit `clients` array (never treats missing
+///   or non-array `clients` as an empty list).
+/// - Every entry MUST be a JSON object with non-empty `uuid`, string `name`, and an explicit
+///   `permission` object or `perm` bitmask (never defaults missing permissions to `view_only`).
+/// - Duplicate client UUIDs are rejected as malformed.
+fn parse_clients_list_json(body: &str) -> Result<Vec<PairedEngineClient>, HostControlError> {
+    const PATH: &str = "/internal/clients/list";
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|err| HostControlError::Ipc(format!("decode {PATH} failed: {err}")))?;
+
+    let raw_items = match value {
+        serde_json::Value::Object(mut map) => {
+            let Some(clients_val) = map.remove("clients") else {
+                return Err(HostControlError::Ipc(format!(
+                    "decode {PATH} failed: missing required `clients` array"
+                )));
+            };
+            match clients_val {
+                serde_json::Value::Array(items) => items,
+                other => {
+                    return Err(HostControlError::Ipc(format!(
+                        "decode {PATH} failed: `clients` must be a JSON array, got {other}"
+                    )));
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items,
+        other => {
+            return Err(HostControlError::Ipc(format!(
+                "decode {PATH} failed: expected JSON object with `clients` array or JSON array, got {other}"
+            )));
+        }
+    };
+
+    let mut clients = Vec::with_capacity(raw_items.len());
+    let mut seen_uuids = HashSet::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.into_iter().enumerate() {
+        if !item.is_object() {
+            return Err(HostControlError::Ipc(format!(
+                "decode {PATH} failed: client entry #{idx} must be a JSON object"
+            )));
+        }
+        let record: RawClientRecord = serde_json::from_value(item).map_err(|err| {
+            HostControlError::Ipc(format!(
+                "decode {PATH} failed: invalid client entry #{idx}: {err}"
+            ))
+        })?;
+        let client = record.try_into_paired_client(idx)?;
+        if !seen_uuids.insert(client.uuid.to_ascii_lowercase()) {
+            return Err(HostControlError::Ipc(format!(
+                "decode {PATH} failed: duplicate client uuid `{}`",
+                client.uuid
+            )));
+        }
+        clients.push(client);
+    }
+    Ok(clients)
 }
 
 /// Authenticated HTTP client talking exclusively to `http://127.0.0.1:<port>/internal/*`.
@@ -389,18 +469,11 @@ impl LoopbackEngineClient {
         if !resp.status().is_success() {
             return Err(Self::map_error_response(path, resp).await);
         }
-        let payload = resp
-            .json::<RawClientsPayload>()
+        let body = resp
+            .text()
             .await
-            .map_err(|err| HostControlError::Ipc(format!("decode {path} failed: {err}")))?;
-        let records = match payload {
-            RawClientsPayload::Wrapped { clients } => clients,
-            RawClientsPayload::Direct(clients) => clients,
-        };
-        Ok(records
-            .into_iter()
-            .map(RawClientRecord::into_paired_client)
-            .collect())
+            .map_err(|err| HostControlError::Ipc(format!("read {path} body failed: {err}")))?;
+        parse_clients_list_json(&body)
     }
 
     /// `POST /internal/clients/update_permission`
@@ -1265,5 +1338,231 @@ mod tests {
             let _ = child.wait().await;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_raw_clients_list_server(
+        body: Arc<std::sync::Mutex<String>>,
+    ) -> (LoopbackEngineClient, u16) {
+        use axum::{
+            extract::State,
+            http::{header::CONTENT_TYPE, HeaderMap, HeaderValue},
+            routing::get,
+            Router,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw clients list listener");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/internal/clients/list",
+                    get(|State(raw): State<Arc<std::sync::Mutex<String>>>| async move {
+                        let payload = raw.lock().unwrap().clone();
+                        let mut headers = HeaderMap::new();
+                        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                        (headers, payload)
+                    }),
+                )
+                .with_state(body);
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = LoopbackEngineClient::new(port, "test-token".to_string(), None)
+            .expect("build loopback client");
+        (client, port)
+    }
+
+    #[tokio::test]
+    async fn list_clients_and_verify_permission_reject_missing_permission_without_view_only_default() {
+        let raw_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let (client, _port) = spawn_raw_clients_list_server(Arc::clone(&raw_body)).await;
+
+        let full_json = serde_json::to_value(LinkPulsePermission::full_control()).unwrap();
+        let vo_json = serde_json::to_value(LinkPulsePermission::view_only()).unwrap();
+        let vo_bits = LinkPulsePermission::view_only().to_apollo_bits();
+
+        let invalid_cases = [
+            // Missing both `permission` and `perm` must NEVER silently default to view_only.
+            serde_json::json!({
+                "clients": [{ "uuid": "client-1", "name": "iPad Pro" }]
+            })
+            .to_string(),
+            // Explicit null `permission` and `perm` must fail closed.
+            serde_json::json!({
+                "clients": [{ "uuid": "client-1", "name": "iPad Pro", "permission": null, "perm": null }]
+            })
+            .to_string(),
+            // Direct array entry missing permission must also fail closed.
+            serde_json::json!([
+                { "uuid": "client-1", "name": "iPad Pro" }
+            ])
+            .to_string(),
+            // Conflicting `permission` object and `perm` bitmask must fail closed.
+            serde_json::json!({
+                "clients": [{
+                    "uuid": "client-1",
+                    "name": "iPad Pro",
+                    "permission": full_json,
+                    "perm": vo_bits
+                }]
+            })
+            .to_string(),
+            // Empty/whitespace uuid must fail closed.
+            serde_json::json!({
+                "clients": [{
+                    "uuid": "   ",
+                    "name": "iPad Pro",
+                    "permission": vo_json
+                }]
+            })
+            .to_string(),
+            // Ambiguous duplicate uuid entries must fail closed.
+            serde_json::json!({
+                "clients": [
+                    { "uuid": "client-1", "name": "iPad Pro", "permission": vo_json },
+                    { "uuid": "client-1", "name": "iPad Pro", "permission": full_json }
+                ]
+            })
+            .to_string(),
+        ];
+
+        for payload in invalid_cases {
+            *raw_body.lock().unwrap() = payload.clone();
+            let list_err = client.list_clients().await.expect_err(&format!(
+                "list_clients must reject invalid payload: {payload}"
+            ));
+            assert!(
+                matches!(list_err, HostControlError::Ipc(_)),
+                "expected IPC error for payload {payload}, got: {list_err}"
+            );
+
+            let verify_err = client
+                .verify_client_permission("client-1", LinkPulsePermission::view_only())
+                .await
+                .expect_err(&format!(
+                    "verify_client_permission must reject invalid payload (no false view_only success): {payload}"
+                ));
+            assert!(
+                matches!(verify_err, HostControlError::Ipc(_)),
+                "expected IPC error on verify_client_permission for payload {payload}, got: {verify_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_clients_rejects_missing_clients_array_and_malformed_responses() {
+        let raw_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let (client, _port) = spawn_raw_clients_list_server(Arc::clone(&raw_body)).await;
+        let vo_json = serde_json::to_value(LinkPulsePermission::view_only()).unwrap();
+
+        let malformed_payloads = [
+            "{}".to_string(),
+            r#"{"ok":true}"#.to_string(),
+            r#"{"named_certs":[]}"#.to_string(),
+            r#"{"clients":null}"#.to_string(),
+            r#"{"clients":{}}"#.to_string(),
+            r#"{"clients":"[]"}"#.to_string(),
+            r#"{"clients":123}"#.to_string(),
+            r#"{"clients":[123]}"#.to_string(),
+            r#"{"clients":[null]}"#.to_string(),
+            r#"{"clients":[{}]}"#.to_string(),
+            r#"{"clients":[{"uuid":"c1","name":"iPad","permission":{"view":true}}]}"#.to_string(),
+            r#"{"clients":[{"uuid":"c1","name":"iPad","perm":"not-a-number"}]}"#.to_string(),
+            r#"{"clients":[{"uuid":"c1","name":"iPad","perm":-1}]}"#.to_string(),
+            serde_json::json!({ "clients": [{ "uuid": "c1", "permission": vo_json }] }).to_string(),
+            serde_json::json!({ "clients": [{ "name": "iPad", "permission": vo_json }] }).to_string(),
+            "null".to_string(),
+            "123".to_string(),
+            "\"bad\"".to_string(),
+            "not-json".to_string(),
+        ];
+
+        for payload in malformed_payloads {
+            *raw_body.lock().unwrap() = payload.clone();
+            let err = client.list_clients().await.expect_err(&format!(
+                "list_clients must reject malformed/missing-clients payload: {payload}"
+            ));
+            assert!(
+                matches!(err, HostControlError::Ipc(_)),
+                "expected IPC error for payload {payload}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_clients_accepts_valid_strict_wrapped_and_direct_payloads() {
+        let raw_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let (client, _port) = spawn_raw_clients_list_server(Arc::clone(&raw_body)).await;
+
+        let vo = LinkPulsePermission::view_only();
+        let full = LinkPulsePermission::full_control();
+
+        // Explicit empty clients array is valid.
+        *raw_body.lock().unwrap() = r#"{"clients":[]}"#.to_string();
+        assert!(client.list_clients().await.expect("empty clients ok").is_empty());
+
+        // Wrapped with structured `permission`.
+        *raw_body.lock().unwrap() = serde_json::json!({
+            "clients": [{
+                "uuid": "c-vo",
+                "name": "Viewer",
+                "permission": vo
+            }]
+        })
+        .to_string();
+        let list = client.list_clients().await.expect("structured permission ok");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].permission, vo);
+        assert!(client
+            .verify_client_permission("c-vo", vo)
+            .await
+            .expect("verify vo"));
+        assert!(!client
+            .verify_client_permission("c-vo", full)
+            .await
+            .expect("verify full false"));
+
+        // Wrapped with Apollo `perm` bitmask only.
+        *raw_body.lock().unwrap() = serde_json::json!({
+            "clients": [{
+                "uuid": "c-full",
+                "name": "Controller",
+                "perm": full.to_apollo_bits()
+            }]
+        })
+        .to_string();
+        assert!(client
+            .verify_client_permission("c-full", full)
+            .await
+            .expect("verify full via perm bits"));
+
+        // Wrapped with matching `permission` and `perm`.
+        *raw_body.lock().unwrap() = serde_json::json!({
+            "clients": [{
+                "uuid": "c-both",
+                "name": "Consistent",
+                "permission": vo,
+                "perm": vo.to_apollo_bits()
+            }]
+        })
+        .to_string();
+        assert!(client
+            .verify_client_permission("c-both", vo)
+            .await
+            .expect("verify consistent permission+perm"));
+
+        // Direct JSON array with explicit `perm`.
+        *raw_body.lock().unwrap() = serde_json::json!([{
+            "uuid": "c-direct",
+            "name": "Direct",
+            "perm": vo.to_apollo_bits()
+        }])
+        .to_string();
+        assert!(client
+            .verify_client_permission("c-direct", vo)
+            .await
+            .expect("verify direct array"));
     }
 }
