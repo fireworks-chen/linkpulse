@@ -40,6 +40,10 @@ $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 
 $script:ApprovedMoonlightTreeSha = "5836567e1c5e3412bf6ded4ddd67658767b16172"
 $script:PinnedFfmpegSha256 = "9f28727e8b472a04c1d2e520aaa425dca82721b995139b35710091130ea6e699"
+$script:PinnedFfmpegSourceTarballSha256 = "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
+$script:PinnedFfmpegCommitSha = "db69d06eeeab4f46da15030a80d539efb4503ca8"
+$script:PinnedFfmpegRecipeSha256 = "e7c000ab52464fe5bf1e88b07ff2118875e79c056cd85ff0b877415f7d9deb54"
+$script:EmptyPatchSeriesSha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 $script:CheckResults = New-Object System.Collections.ArrayList
 
 function Add-CheckResult {
@@ -323,6 +327,102 @@ function Test-ObjectContainsPlaceholder {
         foreach ($prop in $Node.PSObject.Properties) {
             Test-ObjectContainsPlaceholder -Node $prop.Value -PathLabel ("{0}.{1}" -f $PathLabel, $prop.Name) -Patterns $Patterns -OutHits $OutHits
         }
+    }
+}
+
+function Test-YamlPowerShellBlocksAst {
+    param(
+        [Parameter(Mandatory = $true)][string]$YamlText,
+        [Parameter(Mandatory = $true)][string]$WorkflowName
+    )
+
+    $errorsOut = New-Object System.Collections.ArrayList
+    $lines = $YamlText -split "\r?\n"
+    $currentStepName = "(unnamed)"
+    $currentShell = ""
+    $blocksChecked = 0
+    $i = 0
+
+    while ($i -lt $lines.Count) {
+        $line = $lines[$i]
+        if ($line -match '^\s*-\s+name:\s*(.+)$') {
+            $currentStepName = $Matches[1].Trim()
+            $currentShell = ""
+            $i++
+            continue
+        }
+        if ($line -match '^\s*-\s+(id|uses|run):') {
+            $currentStepName = "(unnamed)"
+            $currentShell = ""
+        }
+        if ($line -match '^\s*shell:\s*([A-Za-z0-9_\-]+)\s*$') {
+            $currentShell = $Matches[1].Trim().ToLowerInvariant()
+            $i++
+            continue
+        }
+        if ($line -match '^(\s*)run:\s*\|[\-\+]?\s*$') {
+            $runIndent = $Matches[1].Length
+            $startLine = $i + 2
+            $i++
+            $rawBlockLines = New-Object System.Collections.ArrayList
+            while ($i -lt $lines.Count) {
+                $bodyLine = $lines[$i]
+                if ([string]::IsNullOrWhiteSpace($bodyLine)) {
+                    [void]$rawBlockLines.Add("")
+                    $i++
+                    continue
+                }
+                $leadSpaces = 0
+                while ($leadSpaces -lt $bodyLine.Length -and $bodyLine[$leadSpaces] -eq ' ') {
+                    $leadSpaces++
+                }
+                if ($leadSpaces -le $runIndent) {
+                    break
+                }
+                [void]$rawBlockLines.Add($bodyLine)
+                $i++
+            }
+
+            if ($currentShell -eq "pwsh" -or $currentShell -eq "powershell") {
+                $minIndent = -1
+                foreach ($bl in $rawBlockLines) {
+                    if ([string]::IsNullOrWhiteSpace($bl)) { continue }
+                    $sp = 0
+                    while ($sp -lt $bl.Length -and $bl[$sp] -eq ' ') { $sp++ }
+                    if ($minIndent -lt 0 -or $sp -lt $minIndent) {
+                        $minIndent = $sp
+                    }
+                }
+                $dedented = New-Object System.Collections.ArrayList
+                foreach ($bl in $rawBlockLines) {
+                    if ([string]::IsNullOrWhiteSpace($bl)) {
+                        [void]$dedented.Add("")
+                    } elseif ($minIndent -gt 0 -and $bl.Length -ge $minIndent) {
+                        [void]$dedented.Add($bl.Substring($minIndent))
+                    } else {
+                        [void]$dedented.Add($bl)
+                    }
+                }
+                $scriptBody = $dedented -join "`n"
+                $tokens = $null
+                $parseErrors = $null
+                [void][System.Management.Automation.Language.Parser]::ParseInput($scriptBody, [ref]$tokens, [ref]$parseErrors)
+                $blocksChecked++
+                if ($null -ne $parseErrors -and $parseErrors.Count -gt 0) {
+                    foreach ($pe in $parseErrors) {
+                        $errLine = $startLine + $pe.Extent.StartLineNumber - 1
+                        [void]$errorsOut.Add(("{0} (step '{1}', line {2}): PS 5.1 AST parse error: {3}" -f $WorkflowName, $currentStepName, $errLine, $pe.Message))
+                    }
+                }
+            }
+            continue
+        }
+        $i++
+    }
+
+    return New-Object PSObject -Property @{
+        BlocksChecked = $blocksChecked
+        Errors        = $errorsOut
     }
 }
 
@@ -767,7 +867,91 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
             }
         }
 
-        # macOS workflow must enforce NSMicrophoneUsageDescription ban and propagate FORMAL_RELEASE
+        # I23 & I24: build-windows-allinone.yml post-build NSIS extraction/verification + exact pinned recipes + PS 5.1 AST
+        if ($wfName -ieq "build-windows-allinone.yml") {
+            $astResult = Test-YamlPowerShellBlocksAst -YamlText $wfText -WorkflowName $wfName
+            if ($astResult.BlocksChecked -eq 0) {
+                [void]$wfIssues.Add("${wfName}: no pwsh/powershell script blocks found for AST check")
+            }
+            foreach ($astErr in $astResult.Errors) {
+                [void]$wfIssues.Add($astErr)
+            }
+
+            $partsWin = $wfText -split "(?m)^  publish-release:"
+            $buildPartWin = $partsWin[0]
+            $publishPartWin = if ($partsWin.Count -gt 1) { $partsWin[1] } else { "" }
+
+            # I23: Post-build NSIS extraction with 7z x + verify-release.ps1 -StagingDir ... -StagingOnly + manifest BEFORE hashing/publishing
+            $makensisIdx = $buildPartWin.IndexOf("makensis @nsisArgs", [System.StringComparison]::Ordinal)
+            if ($makensisIdx -lt 0) {
+                [void]$wfIssues.Add("${wfName}: missing 'makensis @nsisArgs' NSIS compilation step")
+            } else {
+                $postNsis = $buildPartWin.Substring($makensisIdx)
+                $extractIdx = -1
+                if ($postNsis -match '(?m)(& \$sevenZip|7z)\s+x\s+') {
+                    $extractIdx = $postNsis.IndexOf($Matches[0], [System.StringComparison]::Ordinal)
+                } else {
+                    [void]$wfIssues.Add("${wfName}: missing post-build 7z x NSIS installer extraction right after makensis (I23)")
+                }
+
+                $verifyPostIdx = -1
+                if ($postNsis -match 'verify-release\.ps1\s+-StagingDir\s+\S+\s+-StagingOnly') {
+                    $verifyPostIdx = $postNsis.IndexOf($Matches[0], [System.StringComparison]::Ordinal)
+                } else {
+                    [void]$wfIssues.Add("${wfName}: missing post-build 'verify-release.ps1 -StagingDir <extracted_dir> -StagingOnly' check on extracted NSIS installer (I23)")
+                }
+
+                if ($extractIdx -ge 0 -and $verifyPostIdx -ge 0 -and $verifyPostIdx -lt $extractIdx) {
+                    [void]$wfIssues.Add("${wfName}: post-build verify-release.ps1 -StagingOnly must execute AFTER 7z x extraction (I23)")
+                }
+
+                if ($postNsis.IndexOf("installer-payload-manifest.json", [System.StringComparison]::Ordinal) -lt 0) {
+                    [void]$wfIssues.Add("${wfName}: missing post-build 'dist/installer-payload-manifest.json' emission (I23)")
+                }
+
+                $hashWriteMatch = [regex]::Match($postNsis, 'Out-File\s+-FilePath\s+(\$shaPath|"dist/LinkPulse-Setup-x64\.exe\.sha256")')
+                if (-not $hashWriteMatch.Success) {
+                    [void]$wfIssues.Add("${wfName}: missing post-verification LinkPulse-Setup-x64.exe.sha256 emission (I23)")
+                } elseif ($verifyPostIdx -ge 0 -and $hashWriteMatch.Index -lt $verifyPostIdx) {
+                    [void]$wfIssues.Add("${wfName}: LinkPulse-Setup-x64.exe.sha256 must be written AFTER post-build NSIS extraction & -StagingOnly verification (I23)")
+                }
+            }
+
+            if ($publishPartWin -notmatch "payload_verified\s*==\s*'true'") {
+                [void]$wfIssues.Add("${wfName}: publish-release must gate on payload_verified == 'true' (I23)")
+            }
+            if ($publishPartWin.IndexOf("installer-payload-manifest.json", [System.StringComparison]::Ordinal) -lt 0) {
+                [void]$wfIssues.Add("${wfName}: publish-release must validate and attach installer-payload-manifest.json (I23)")
+            }
+
+            # I24: Reject generic directory recipes and unpinned FFmpeg repo root pointers
+            if ($wfText.IndexOf("build_recipe_repository", [System.StringComparison]::Ordinal) -ge 0) {
+                [void]$wfIssues.Add("${wfName}: still references unpinned build_recipe_repository (I24)")
+            }
+            if ($wfText -match '/tree/\$engineCommitSha') {
+                [void]$wfIssues.Add("${wfName}: still uses generic repository directory '/tree/`$engineCommitSha' as recipe/patch ref (I24)")
+            }
+            if ($wfText -match '@\("CMakeLists\.txt",\s*"\.github"') {
+                [void]$wfIssues.Add("${wfName}: still accepts bare '.github'/'scripts' directories as build recipes (I24)")
+            }
+            foreach ($i24Tok in @(
+                "source_archive_sha256",
+                "recipe_file_sha256",
+                "patch_series_sha256",
+                "patch-series-manifest-windows.json",
+                "ffmpeg_configure_flags_file",
+                "ffmpeg-configure-flags.txt",
+                "-buildconf",
+                "/blob/main/",
+                "/blob/master/"
+            )) {
+                if ($wfText.IndexOf($i24Tok, [System.StringComparison]::Ordinal) -lt 0) {
+                    [void]$wfIssues.Add("${wfName}: missing I24 pinned provenance requirement '$i24Tok'")
+                }
+            }
+        }
+
+        # macOS workflow must enforce NSMicrophoneUsageDescription ban, FORMAL_RELEASE, and I24 exact pinned recipes/patches
         if ($wfName -match "(?i)macos") {
             if ($wfText.IndexOf("NSMicrophoneUsageDescription", [System.StringComparison]::Ordinal) -lt 0) {
                 [void]$wfIssues.Add("${wfName}: missing NSMicrophoneUsageDescription rejection gate")
@@ -775,12 +959,33 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
             if ($wfText.IndexOf("FORMAL_RELEASE", [System.StringComparison]::Ordinal) -lt 0) {
                 [void]$wfIssues.Add("${wfName}: does not propagate FORMAL_RELEASE to packaging script")
             }
+            if ($wfText.IndexOf("build_recipe_repository", [System.StringComparison]::Ordinal) -ge 0) {
+                [void]$wfIssues.Add("${wfName}: still references unpinned build_recipe_repository (I24)")
+            }
+            if ($wfText -match '/tree/\{engine_commit_sha\}') {
+                [void]$wfIssues.Add("${wfName}: still uses generic repository directory '/tree/{engine_commit_sha}' as recipe/patch ref (I24)")
+            }
+            if ($wfText -match '\("CMakeLists\.txt",\s*"\.github"') {
+                [void]$wfIssues.Add("${wfName}: still accepts bare '.github'/'scripts' directories as build recipes (I24)")
+            }
+            foreach ($i24MacTok in @(
+                "source_archive_sha256",
+                "recipe_file_sha256",
+                "patch_series_sha256",
+                "patch-series-manifest-macos.json",
+                "/blob/main/",
+                "/blob/master/"
+            )) {
+                if ($wfText.IndexOf($i24MacTok, [System.StringComparison]::Ordinal) -lt 0) {
+                    [void]$wfIssues.Add("${wfName}: missing I24 pinned provenance requirement '$i24MacTok'")
+                }
+            }
         }
     }
 }
 
 if ($wfIssues.Count -eq 0) {
-    Add-CheckResult -Id "RL-08" -Name "GitHub Actions release security & compliance gates" -Passed $true -Detail ("Verified workflows (" + ($checkedWorkflows -join ", ") + "): C21 publish hard-disable + stamp verification + I24 provenance gates + macOS mic ban")
+    Add-CheckResult -Id "RL-08" -Name "GitHub Actions release security & compliance gates" -Passed $true -Detail ("Verified workflows (" + ($checkedWorkflows -join ", ") + "): C21 publish hard-disable + I23 post-build NSIS extraction/verification + I24 pinned recipe/patch provenance + PS 5.1 AST + macOS mic ban")
 } else {
     Add-CheckResult -Id "RL-08" -Name "GitHub Actions release security & compliance gates" -Passed $false -Detail ($wfIssues -join "; ")
 }
@@ -804,8 +1009,8 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
 
     if ($null -ne $manifestObj) {
         $schemaVer = Get-JsonProp $manifestObj "schema_version"
-        if ($null -eq $schemaVer -or [int]$schemaVer -lt 1) {
-            [void]$manifestIssues.Add("schema_version must be >= 1")
+        if ($null -eq $schemaVer -or [int]$schemaVer -lt 2) {
+            [void]$manifestIssues.Add("schema_version must be >= 2 (I24 pinned recipe/patch contract)")
         }
         if ((Get-JsonProp $manifestObj "notice_document") -ne "THIRD_PARTY_NOTICES.md") {
             [void]$manifestIssues.Add("notice_document must equal 'THIRD_PARTY_NOTICES.md'")
@@ -827,7 +1032,11 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                 "require_verified_engine_sha256_stamp_before_publish",
                 "forbid_publish_when_allow_missing_engine",
                 "forbid_publish_when_allow_unverified_engine_sha",
-                "require_release_provenance_artifact"
+                "require_release_provenance_artifact",
+                "require_post_build_installer_payload_verification",
+                "require_exact_pinned_recipe_file",
+                "forbid_directory_recipe_paths",
+                "forbid_unpinned_branch_refs"
             )) {
                 if ((Get-JsonProp $gateReqs $flag) -ne $true) {
                     [void]$manifestIssues.Add("release_gate_requirements.$flag must be true")
@@ -876,8 +1085,48 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                     [void]$manifestIssues.Add("$extId provenance_scope must be 'ci_bundled_external'")
                 }
                 $csReq = Get-JsonProp $ext "corresponding_source_requirements"
-                if ($null -eq $csReq -or (Get-JsonProp $csReq "require_sha256_verification_stamp") -ne $true -or (Get-JsonProp $csReq "require_provenance_artifact_attachment") -ne $true) {
-                    [void]$manifestIssues.Add("$extId corresponding_source_requirements must enforce SHA-256 stamp and provenance artifact attachment")
+                if ($null -eq $csReq) {
+                    [void]$manifestIssues.Add("$extId missing corresponding_source_requirements")
+                } else {
+                    foreach ($csBool in @(
+                        "forbid_directory_recipes",
+                        "forbid_unpinned_branch_refs",
+                        "require_accessible_source_ref_in_ci",
+                        "require_source_archive_sha256_in_ci",
+                        "require_accessible_recipe_file_in_ci",
+                        "require_patch_series_manifest_in_ci",
+                        "require_sha256_verification_stamp",
+                        "require_provenance_artifact_attachment"
+                    )) {
+                        if ((Get-JsonProp $csReq $csBool) -ne $true) {
+                            [void]$manifestIssues.Add("$extId corresponding_source_requirements.$csBool must be true")
+                        }
+                    }
+                    $srcTpl = "" + (Get-JsonProp $csReq "source_archive_url_template")
+                    if ($srcTpl.IndexOf("{commit_sha}", [System.StringComparison]::Ordinal) -lt 0 -or $srcTpl -match "(?i)(/refs/heads/|/main|/master)") {
+                        [void]$manifestIssues.Add("$extId source_archive_url_template must pin to {commit_sha}: $srcTpl")
+                    }
+                    $recTpl = "" + (Get-JsonProp $csReq "recipe_file_url_template")
+                    if ($recTpl.IndexOf("/blob/{commit_sha}/{recipe_file_path}", [System.StringComparison]::Ordinal) -lt 0 -or $recTpl -match "(?i)/tree/") {
+                        [void]$manifestIssues.Add("$extId recipe_file_url_template must pin to /blob/{commit_sha}/{recipe_file_path}: $recTpl")
+                    }
+                    $candRecipes = @(Get-JsonProp $csReq "allowed_recipe_file_candidates")
+                    if ($candRecipes.Count -eq 0) {
+                        [void]$manifestIssues.Add("$extId allowed_recipe_file_candidates must be non-empty")
+                    } else {
+                        foreach ($cr in $candRecipes) {
+                            $crStr = ("" + $cr).Trim()
+                            if ($crStr.EndsWith("/") -or $crStr -match "(?i)^(\.github|scripts|cmake|patches)$") {
+                                [void]$manifestIssues.Add("$extId allowed_recipe_file_candidates contains forbidden bare directory '$crStr'")
+                            }
+                        }
+                    }
+                    $reqMeta = @(Get-JsonProp $csReq "required_metadata_fields")
+                    foreach ($mfName in @("source_archive_url", "source_archive_sha256", "recipe_file", "recipe_file_sha256", "patch_files", "patch_series_sha256", "patch_manifest_file")) {
+                        if (-not ($reqMeta -contains $mfName)) {
+                            [void]$manifestIssues.Add("$extId required_metadata_fields missing '$mfName'")
+                        }
+                    }
                 }
             }
         }
@@ -892,9 +1141,39 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                 [void]$manifestIssues.Add("ffmpeg-windows-shared pinned_archive_sha256 mismatch ($ffSha != $($script:PinnedFfmpegSha256))")
             }
             $ffCs = Get-JsonProp $ff "corresponding_source_requirements"
-            $reqFlags = @(Get-JsonProp $ffCs "required_configure_flags")
-            if (-not ($reqFlags -contains "--enable-gpl") -or -not ($reqFlags -contains "--enable-version3")) {
-                [void]$manifestIssues.Add("ffmpeg-windows-shared required_configure_flags must include --enable-gpl and --enable-version3")
+            if ($null -eq $ffCs) {
+                [void]$manifestIssues.Add("ffmpeg-windows-shared missing corresponding_source_requirements")
+            } else {
+                if ($null -ne (Get-JsonProp $ffCs "build_recipe_repository")) {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared must NOT contain unpinned build_recipe_repository pointer")
+                }
+                if (("" + (Get-JsonProp $ffCs "source_archive_url")) -ne "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz") {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared source_archive_url must equal exact FFmpeg 7.1.1 tarball URL")
+                }
+                if (("" + (Get-JsonProp $ffCs "source_archive_sha256")).ToLowerInvariant() -ne $script:PinnedFfmpegSourceTarballSha256) {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared source_archive_sha256 mismatch")
+                }
+                if (("" + (Get-JsonProp $ffCs "official_git_commit_sha")).ToLowerInvariant() -ne $script:PinnedFfmpegCommitSha) {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared official_git_commit_sha mismatch")
+                }
+                $ffRecUrl = "" + (Get-JsonProp $ffCs "recipe_file")
+                $expectedFfRecUrl = "https://github.com/FFmpeg/FFmpeg/blob/$($script:PinnedFfmpegCommitSha)/configure"
+                if ($ffRecUrl -ne $expectedFfRecUrl) {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared recipe_file must equal pinned file URL '$expectedFfRecUrl' (got '$ffRecUrl')")
+                }
+                if (("" + (Get-JsonProp $ffCs "recipe_file_sha256")).ToLowerInvariant() -ne $script:PinnedFfmpegRecipeSha256) {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared recipe_file_sha256 mismatch")
+                }
+                if (("" + (Get-JsonProp $ffCs "patch_series_sha256")).ToLowerInvariant() -ne $script:EmptyPatchSeriesSha256) {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared patch_series_sha256 must match verified empty patch series SHA-256")
+                }
+                if (("" + (Get-JsonProp $ffCs "ffmpeg_configure_flags_file")) -ne "dist/ffmpeg-configure-flags.txt") {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared ffmpeg_configure_flags_file must equal 'dist/ffmpeg-configure-flags.txt'")
+                }
+                $reqFlags = @(Get-JsonProp $ffCs "required_configure_flags")
+                if (-not ($reqFlags -contains "--enable-gpl") -or -not ($reqFlags -contains "--enable-version3")) {
+                    [void]$manifestIssues.Add("ffmpeg-windows-shared required_configure_flags must include --enable-gpl and --enable-version3")
+                }
             }
         }
 
@@ -909,14 +1188,25 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
             [void]$manifestIssues.Add($ph)
         }
 
-        # Cross-check THIRD_PARTY_NOTICES.md and CI workflows reference this manifest & FFmpeg hash
+        # Cross-check THIRD_PARTY_NOTICES.md and CI workflows align on pinned I23/I24 artifacts
         if (Test-Path -LiteralPath $noticesPath -PathType Leaf) {
             $nt = Read-Utf8Text $noticesPath
-            if ($nt.IndexOf("docs/compliance/corresponding_source_manifest.json", [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-                [void]$manifestIssues.Add("THIRD_PARTY_NOTICES.md does not reference docs/compliance/corresponding_source_manifest.json")
+            foreach ($ntTok in @(
+                "docs/compliance/corresponding_source_manifest.json",
+                $script:PinnedFfmpegSha256,
+                $script:PinnedFfmpegSourceTarballSha256,
+                ("https://github.com/FFmpeg/FFmpeg/blob/" + $script:PinnedFfmpegCommitSha + "/configure"),
+                $script:PinnedFfmpegRecipeSha256,
+                "patch_series_sha256",
+                "ffmpeg-configure-flags.txt",
+                "installer-payload-manifest.json"
+            )) {
+                if ($nt.IndexOf($ntTok, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                    [void]$manifestIssues.Add("THIRD_PARTY_NOTICES.md missing aligned token '$ntTok'")
+                }
             }
-            if ($nt.IndexOf($script:PinnedFfmpegSha256, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-                [void]$manifestIssues.Add("THIRD_PARTY_NOTICES.md missing pinned FFmpeg SHA-256")
+            if ($nt -match '<https://github\.com/GyanD/codexffmpeg>') {
+                [void]$manifestIssues.Add("THIRD_PARTY_NOTICES.md still cites unpinned <https://github.com/GyanD/codexffmpeg> repo root as build recipe")
             }
         }
         foreach ($ciRel in @(".github/workflows/build-windows-allinone.yml", ".github/workflows/build-macos-allinone.yml")) {
@@ -925,11 +1215,17 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                 [void]$manifestIssues.Add("missing CI workflow $ciRel")
             } else {
                 $ciText = Read-Utf8Text $ciFull
-                if ($ciText.IndexOf("docs/compliance/corresponding_source_manifest.json", [System.StringComparison]::Ordinal) -lt 0) {
-                    [void]$manifestIssues.Add("$ciRel does not validate docs/compliance/corresponding_source_manifest.json")
-                }
-                if ($ciText.IndexOf("corresponding-source-provenance-", [System.StringComparison]::Ordinal) -lt 0) {
-                    [void]$manifestIssues.Add("$ciRel does not generate/attach corresponding-source-provenance artifact")
+                foreach ($ciTok in @(
+                    "docs/compliance/corresponding_source_manifest.json",
+                    "corresponding-source-provenance-",
+                    "patch-series-manifest-",
+                    "source_archive_sha256",
+                    "recipe_file",
+                    "patch_series_sha256"
+                )) {
+                    if ($ciText.IndexOf($ciTok, [System.StringComparison]::Ordinal) -lt 0) {
+                        [void]$manifestIssues.Add("$ciRel missing required I24 provenance contract token '$ciTok'")
+                    }
                 }
             }
         }
@@ -937,7 +1233,7 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
 }
 
 if ($manifestIssues.Count -eq 0) {
-    Add-CheckResult -Id "RL-09" -Name "Corresponding-source manifest contract & CI/notices alignment" -Passed $true -Detail "docs/compliance/corresponding_source_manifest.json valid JSON, 0 placeholders, matches THIRD_PARTY_NOTICES.md, pinned Moonlight/FFmpeg hashes & CI provenance gates"
+    Add-CheckResult -Id "RL-09" -Name "Corresponding-source manifest contract & CI/notices alignment" -Passed $true -Detail "docs/compliance/corresponding_source_manifest.json schema v2 valid JSON, 0 placeholders, exact pinned recipe/patch/tarball SHA-256 contract matches THIRD_PARTY_NOTICES.md & CI workflows"
 } else {
     Add-CheckResult -Id "RL-09" -Name "Corresponding-source manifest contract & CI/notices alignment" -Passed $false -Detail ($manifestIssues -join "; ")
 }

@@ -58,15 +58,28 @@ binary corresponding-source manifests**:
 2. **CI-Bundled External Engines & FFmpeg Corresponding-Source Manifests (Verified at Release Time)**:
    - External engine archives (`fireworks-chen/linkpulse-engine-win` derived from Apollo/Sunshine,
      `fireworks-chen/linkpulse-engine-mac` derived from Sunshine) and Windows FFmpeg 7.1.1 shared
-     libraries (`GyanD/codexffmpeg`) are **not** stored as source trees inside this monorepo.
+     libraries (`GyanD/codexffmpeg` release `7.1.1`) are **not** stored as source trees inside this
+     monorepo.
    - Accordingly, this file does **not** claim static in-repo availability of those external source
      trees; instead, every official GitHub Release workflow (`build-windows-allinone.yml` and
      `build-macos-allinone.yml`) MUST validate `docs/compliance/corresponding_source_manifest.json`,
      verify the external engine archive SHA-256 stamp (`engine-sha256-verified.stamp.json`), resolve
-     and check non-placeholder corresponding-source metadata (exact repository URL, tag & 40-hex
-     commit SHA, accessible source archive URL, patch/build-recipe reference, and extracted FFmpeg
-     `--enable-gpl --enable-version3` configure flags), and attach the generated
-     `corresponding-source-provenance-*.json` artifact to the GitHub Release before publication.
+     and verify exact SHA-pinned corresponding-source artifacts — specifically `source_archive_url`
+     (HTTP 200 reachability + computed `source_archive_sha256`), an exact pinned build recipe file
+     `recipe_file` (immutable `/blob/<40-hex-commit-sha>/<file>` URL + `recipe_file_sha256`; bare
+     repository directories such as `.github`/`scripts` and unpinned `main`/`master` branch refs are
+     strictly rejected), an exact patch-series SHA-256 manifest (`patch_series_sha256` +
+     `patch-series-manifest-*.json` listing every patch file SHA-256 or an explicitly verified empty
+     patch list), and on Windows the binary-verified FFmpeg configure flags artifact
+     (`ffmpeg_configure_flags_file` = `dist/ffmpeg-configure-flags.txt`, verifying `--enable-gpl` and
+     `--enable-version3` directly from the distributed binaries and `FFMPEG-README.txt`) — and attach
+     the resulting provenance and patch/recipe manifests to the GitHub Release before publication.
+   - On Windows all-in-one builds (`build-windows-allinone.yml`), immediately after compiling the
+     final NSIS installer (`makensis`) and before hashing or publishing, CI MUST extract the compiled
+     `.exe` payload with `7z x`, run `scripts/verify-release.ps1 -StagingDir <extracted_dir> -StagingOnly`,
+     and emit and attach `installer-payload-manifest.json` proving zero prohibited drivers
+     (`ViGEmBus`, `VB-Cable`, `SteamStreaming*`, unexpected `.sys`/`.inf`/`.cat`) exist inside the
+     final packaged binary.
    - GitHub Release creation and asset publishing are **hard-disabled** whenever either dev switch
      (`allow_missing_engine` or `allow_unverified_engine_sha`) is enabled — on both tag pushes and
      manual `workflow_dispatch` runs.
@@ -116,23 +129,40 @@ D3D11VA HEVC 8/10-bit and AV1 decoding on clean Windows installations.
   bundled `FFMPEG-README.txt` and `FFMPEG-LICENSE.txt`).
 - **Binary Provenance & Pinned Integrity Checksum**:
   - Upstream build: GyanD `codexffmpeg` release `7.1.1`
-    (<https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1>)
+    (<https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1>, release tag commit
+    `6473e72373c86cbf4173cda6b2f44827ed5cce2e`)
   - Archive: `ffmpeg-7.1.1-full_build-shared.zip`
-  - Pinned SHA-256: `9F28727E8B472A04C1D2E520AAA425DCA82721B995139B35710091130EA6E699`
+  - Pinned Binary Archive SHA-256: `9F28727E8B472A04C1D2E520AAA425DCA82721B995139B35710091130EA6E699`
 - **Corresponding Source Delivery Requirements (GPL-3.0 §6)**:
-  - Official FFmpeg 7.1.1 source tarball: <https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz>
-  - Official FFmpeg Git repository (tag `n7.1.1`): <https://git.ffmpeg.org/ffmpeg.git>
-  - GyanD build configuration, patches, and third-party codec source references:
-    <https://github.com/GyanD/codexffmpeg> and the bundled `FFMPEG-README.txt` /
-    `FFMPEG-LICENSE.txt` installed in the LinkPulse application directory.
+  - Official FFmpeg 7.1.1 source tarball (`source_archive_url`):
+    <https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz>
+    - Pinned Source Archive SHA-256 (`source_archive_sha256`):
+      `733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1`
+  - Official FFmpeg Git repository (tag `n7.1.1`, commit `db69d06eeeab4f46da15030a80d539efb4503ca8`):
+    <https://git.ffmpeg.org/ffmpeg.git>
+  - Exact pinned upstream build recipe file (`recipe_file`):
+    <https://github.com/FFmpeg/FFmpeg/blob/db69d06eeeab4f46da15030a80d539efb4503ca8/configure>
+    - Pinned Recipe File SHA-256 (`recipe_file_sha256`):
+      `e7c000ab52464fe5bf1e88b07ff2118875e79c056cd85ff0b877415f7d9deb54`
+  - Verified patch series (`patch_series_sha256`): `0` custom LinkPulse patches (`patch_files: []`,
+    canonical empty `patch_series_sha256`:
+    `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`); verbatim upstream GyanD
+    `7.1.1` binaries built from commit `db69d06eeeab4f46da15030a80d539efb4503ca8`, with bundled
+    `FFMPEG-README.txt` and `FFMPEG-LICENSE.txt` installed in the LinkPulse application directory.
+  - Exact compiled-in configure flags artifact (`ffmpeg_configure_flags_file`):
+    `ffmpeg-configure-flags.txt` (generated in CI directly from the extracted `bin/ffmpeg.exe -buildconf`
+    binary output and cross-verified against `FFMPEG-README.txt` for `--enable-gpl --enable-version3`,
+    then attached to every Windows all-in-one GitHub Release).
   - CI release provenance gate (`docs/compliance/corresponding_source_manifest.json` &
-    `build-windows-allinone.yml`): every published Windows all-in-one release verifies accessibility
-    of the FFmpeg 7.1.1 source tarball, extracts the actual `--enable-gpl --enable-version3`
-    configure flags from `FFMPEG-README.txt`, and attaches the resulting provenance manifest to the
-    GitHub Release.
+    `build-windows-allinone.yml`): every published Windows all-in-one release verifies HTTP 200
+    reachability and exact SHA-256 of both `ffmpeg-7.1.1.tar.xz` and the pinned `configure` recipe
+    file at commit `db69d06eeeab4f46da15030a80d539efb4503ca8`, extracts and verifies the actual
+    `--enable-gpl --enable-version3` configure flags from the distributed binary and `FFMPEG-README.txt`,
+    and attaches `corresponding-source-provenance-windows.json`, `patch-series-manifest-windows.json`,
+    and `ffmpeg-configure-flags.txt` to the GitHub Release.
   - Because LinkPulse redistributes these `GPL-3.0` FFmpeg binaries in its Windows installer, the
     FFmpeg 7.1.1 Corresponding Source is also covered by LinkPulse's Section 2.3 three-year Written
-    Offer alongside the upstream archives above.
+    Offer alongside the pinned upstream archives above.
 - **Compliance Notice**: LinkPulse dynamically loads these FFmpeg shared libraries at runtime and
   distributes the verbatim `FFMPEG-LICENSE.txt` and `FFMPEG-README.txt` from the upstream GyanD
   archive alongside the DLLs.

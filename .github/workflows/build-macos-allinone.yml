@@ -365,7 +365,8 @@ jobs:
         run: |
           set -euo pipefail
           PROV_PATH="$PWD/dist/corresponding-source-provenance-macos.json"
-          rm -f "$PROV_PATH"
+          PATCH_MANIFEST_PATH="$PWD/dist/patch-series-manifest-macos.json"
+          rm -f "$PROV_PATH" "$PATCH_MANIFEST_PATH"
 
           if [[ "$ALLOW_MISSING" == "1" || "$ALLOW_UNVERIFIED_SHA" == "1" ]]; then
             if [[ "${IS_FORMAL_RELEASE:-0}" == "1" ]]; then
@@ -383,8 +384,8 @@ jobs:
             exit 1
           fi
 
-          PROV_PATH="$PROV_PATH" STAMP_PATH="$STAMP_PATH" python3 - <<'PY'
-          import datetime, glob, json, os, re, subprocess, sys, urllib.request
+          PROV_PATH="$PROV_PATH" PATCH_MANIFEST_PATH="$PATCH_MANIFEST_PATH" STAMP_PATH="$STAMP_PATH" python3 - <<'PY'
+          import datetime, glob, hashlib, json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
           with open("docs/compliance/corresponding_source_manifest.json", "r", encoding="utf-8") as fh:
               manifest = json.load(fh)
@@ -402,6 +403,42 @@ jobs:
                   if re.search(rf"(?i)(^|[^a-z0-9]){re.escape(pat)}([^a-z0-9]|$)", value):
                       sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' contains forbidden placeholder '{pat}': {value}")
 
+          def assert_exact_file_rel_path(name: str, rel_path: str) -> None:
+              assert_non_placeholder(name, rel_path)
+              norm = rel_path.strip().replace("\\", "/")
+              if norm.startswith("/") or norm.endswith("/") or re.search(r"(^|/)\.\.(/|$)", norm):
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' is not a valid relative file path: {rel_path}")
+              if re.fullmatch(r"(?i)(\.github|scripts|cmake|patches|src|docs|packaging|tools|tests)", norm):
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' points to a bare directory instead of an exact file: {rel_path}")
+
+          def assert_exact_pinned_file_url(name: str, url: str, expected_commit_sha: str) -> None:
+              assert_non_placeholder(name, url)
+              u = url.strip()
+              if u.endswith("/"):
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' must point to an exact file, not a directory: {u}")
+              for bad_ref in ("/tree/", "/blob/main/", "/blob/master/", "/refs/heads/", "/archive/refs/heads/"):
+                  if bad_ref in u.lower():
+                      sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' contains forbidden directory or unpinned branch ref '{bad_ref}': {u}")
+              if re.fullmatch(r"https://github\.com/[^/]+/[^/]+/?", u):
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' points to an unpinned repository root: {u}")
+              sha_lower = expected_commit_sha.strip().lower()
+              if not re.fullmatch(r"[0-9a-f]{40}", sha_lower):
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Invalid 40-hex commit SHA for '{name}': {expected_commit_sha}")
+              if not re.fullmatch(rf"https://github\.com/[^/]+/[^/]+/blob/{sha_lower}/.+[^/]", u):
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Field '{name}' must be an exact /blob/{sha_lower}/<file> URL: {u}")
+
+          class SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      old_host = urllib.parse.urlparse(req.full_url).hostname
+                      new_host = urllib.parse.urlparse(newurl).hostname
+                      if old_host != new_host:
+                          new_req.remove_header("Authorization")
+                  return new_req
+
+          opener = urllib.request.build_opener(SafeAuthRedirectHandler)
+
           comps = {c["id"]: c for c in manifest["components"]}
           moonlight_tree = subprocess.check_output(
               ["git", "rev-parse", "HEAD:third_party/moonlight-common-c"], text=True
@@ -416,13 +453,41 @@ jobs:
               "Accept": "application/vnd.github+json",
               "User-Agent": "LinkPulse-Release-Provenance-Gate",
           }
+          raw_headers = {
+              "Accept": "application/vnd.github.raw+json",
+              "User-Agent": "LinkPulse-Release-Provenance-Gate",
+          }
           if token:
               headers["Authorization"] = f"Bearer {token}"
+              raw_headers["Authorization"] = f"Bearer {token}"
 
           def api_get_json(url: str):
               req = urllib.request.Request(url, headers=headers, method="GET")
-              with urllib.request.urlopen(req, timeout=30) as resp:
+              with opener.open(req, timeout=30) as resp:
                   return json.loads(resp.read().decode("utf-8"))
+
+          def head_ok(url: str, hdrs: dict, label: str) -> None:
+              req = urllib.request.Request(url, headers=hdrs, method="HEAD")
+              with opener.open(req, timeout=30) as resp:
+                  if resp.status < 200 or resp.status >= 300:
+                      sys.exit(f"PROVENANCE GATE BLOCKED: {label} inaccessible ({url}, status={resp.status})")
+
+          def download_sha256(url: str, hdrs: dict, label: str, min_bytes: int = 1):
+              req = urllib.request.Request(url, headers=hdrs, method="GET")
+              h = hashlib.sha256()
+              total = 0
+              with opener.open(req, timeout=60) as resp:
+                  if resp.status < 200 or resp.status >= 300:
+                      sys.exit(f"PROVENANCE GATE BLOCKED: {label} returned status {resp.status}: {url}")
+                  while True:
+                      chunk = resp.read(65536)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+                      total += len(chunk)
+              if total < min_bytes:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: {label} unexpectedly small ({total} bytes): {url}")
+              return h.hexdigest(), total
 
           commit_info = api_get_json(f"https://api.github.com/repos/{engine_repo}/commits/{engine_tag}")
           engine_commit_sha = str(commit_info.get("sha", "")).strip().lower()
@@ -430,49 +495,150 @@ jobs:
               sys.exit(f"PROVENANCE GATE BLOCKED: Could not resolve 40-hex commit SHA for {engine_repo}@{engine_tag}")
 
           engine_source_repo = f"https://github.com/{engine_repo}"
-          engine_source_archive = f"https://github.com/{engine_repo}/archive/refs/tags/{engine_tag}.tar.gz"
-          head_req = urllib.request.Request(engine_source_archive, headers=headers, method="HEAD")
-          with urllib.request.urlopen(head_req, timeout=30) as head_resp:
-              if head_resp.status < 200 or head_resp.status >= 400:
-                  sys.exit(f"PROVENANCE GATE BLOCKED: Source archive inaccessible ({engine_source_archive}, status={head_resp.status})")
+          engine_source_archive = f"https://github.com/{engine_repo}/archive/{engine_commit_sha}.tar.gz"
+          engine_tag_archive = f"https://github.com/{engine_repo}/archive/refs/tags/{engine_tag}.tar.gz"
+          head_ok(engine_tag_archive, headers, "external_engine.tag_archive_url")
+          engine_source_archive_sha256, engine_archive_size = download_sha256(
+              engine_source_archive, headers, "external_engine.source_archive_url", min_bytes=10240
+          )
+          print(f"Verified macOS engine source archive ({engine_source_archive}): sha256={engine_source_archive_sha256} ({engine_archive_size} B)")
 
-          patch_set_ref = f"{engine_source_repo}/tree/{engine_commit_sha}"
-          build_recipe = ""
+          # Resolve an EXACT pinned build recipe file (NEVER bare directories like .github/scripts or unpinned branches).
+          recipe_file_path = ""
           for cand in glob.glob("dist/mac-engine/**/SOURCE_PROVENANCE.json", recursive=True) + glob.glob("dist/mac-engine/**/corresponding-source.json", recursive=True):
               with open(cand, "r", encoding="utf-8") as ef:
                   emb = json.load(ef)
-              if emb.get("patch_set_reference"):
-                  patch_set_ref = str(emb["patch_set_reference"])
-              if emb.get("build_recipe"):
-                  build_recipe = str(emb["build_recipe"])
+              if emb.get("recipe_file_path"):
+                  recipe_file_path = str(emb["recipe_file_path"]).strip().replace("\\", "/")
+              elif emb.get("recipe_file"):
+                  m = re.fullmatch(rf"https://github\.com/{re.escape(engine_repo)}/blob/{engine_commit_sha}/(.+[^/])", str(emb["recipe_file"]).strip())
+                  if not m:
+                      sys.exit(f"PROVENANCE GATE BLOCKED: Embedded recipe_file is not a pinned /blob/{engine_commit_sha}/<file> URL: {emb['recipe_file']}")
+                  recipe_file_path = m.group(1)
               break
 
-          if not build_recipe:
-              root_entries = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents?ref={engine_commit_sha}")
-              for entry in root_entries:
-                  if entry.get("name") in ("CMakeLists.txt", ".github", "Makefile", "scripts", "Package.swift"):
-                      build_recipe = f"{engine_source_repo}/tree/{engine_commit_sha}/{entry['name']}"
-                      break
-          if not build_recipe:
-              sys.exit(f"PROVENANCE GATE BLOCKED: No build recipe (CMakeLists.txt/.github/Makefile/scripts) found in {engine_repo}@{engine_commit_sha}")
+          if not recipe_file_path:
+              candidate_paths = [".github/workflows/build-engine-mac.yml"]
+              try:
+                  wf_entries = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents/.github/workflows?ref={engine_commit_sha}")
+                  if isinstance(wf_entries, list):
+                      for wf_item in sorted(wf_entries, key=lambda x: x.get("name", "")):
+                          if wf_item.get("type") == "file" and re.search(r"\.ya?ml$", wf_item.get("name", "")):
+                              p = str(wf_item["path"]).strip()
+                              if p not in candidate_paths:
+                                  candidate_paths.append(p)
+              except urllib.error.HTTPError:
+                  pass
+              candidate_paths.extend(["CMakeLists.txt", "Makefile"])
+
+              for cand_path in candidate_paths:
+                  try:
+                      meta = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents/{cand_path}?ref={engine_commit_sha}")
+                      if isinstance(meta, dict) and meta.get("type") == "file" and int(meta.get("size", 0)) > 0:
+                          recipe_file_path = str(meta["path"]).strip()
+                          break
+                  except urllib.error.HTTPError:
+                      continue
+          else:
+              assert_exact_file_rel_path("external_engine.recipe_file_path", recipe_file_path)
+              meta = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents/{recipe_file_path}?ref={engine_commit_sha}")
+              if not isinstance(meta, dict) or meta.get("type") != "file" or int(meta.get("size", 0)) <= 0:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Embedded recipe_file_path '{recipe_file_path}' is not a non-empty file at {engine_commit_sha}")
+
+          if not recipe_file_path:
+              sys.exit(f"PROVENANCE GATE BLOCKED: No exact pinned build recipe file (.github/workflows/*.yml, CMakeLists.txt, or Makefile) found in {engine_repo}@{engine_commit_sha}")
+
+          assert_exact_file_rel_path("external_engine.recipe_file_path", recipe_file_path)
+          recipe_file = f"{engine_source_repo}/blob/{engine_commit_sha}/{recipe_file_path}"
+          assert_exact_pinned_file_url("external_engine.recipe_file", recipe_file, engine_commit_sha)
+          head_ok(recipe_file, headers, "external_engine.recipe_file")
+          recipe_file_sha256, _ = download_sha256(
+              f"https://api.github.com/repos/{engine_repo}/contents/{recipe_file_path}?ref={engine_commit_sha}",
+              raw_headers,
+              "external_engine.recipe_file",
+              min_bytes=1,
+          )
+          print(f"Verified pinned macOS engine recipe_file ({recipe_file}): sha256={recipe_file_sha256}")
+
+          # Enumerate and SHA-256 hash every patch file at commit SHA (or record explicitly verified empty list).
+          tree_resp = api_get_json(f"https://api.github.com/repos/{engine_repo}/git/trees/{engine_commit_sha}?recursive=1")
+          if tree_resp.get("truncated") is True:
+              sys.exit(f"PROVENANCE GATE BLOCKED: Git tree response truncated for {engine_repo}@{engine_commit_sha}")
+          matched_patch_paths = sorted(
+              str(entry["path"])
+              for entry in tree_resp.get("tree", [])
+              if entry.get("type") == "blob" and re.fullmatch(r"(patches/.+|[^/]+)\.(patch|diff)", str(entry.get("path", "")))
+          )
+
+          patch_files = []
+          canonical_lines = []
+          for p_path in matched_patch_paths:
+              assert_exact_file_rel_path("external_engine.patch_files", p_path)
+              p_url = f"{engine_source_repo}/blob/{engine_commit_sha}/{p_path}"
+              assert_exact_pinned_file_url("external_engine.patch_files.pinned_url", p_url, engine_commit_sha)
+              p_sha, p_size = download_sha256(
+                  f"https://api.github.com/repos/{engine_repo}/contents/{p_path}?ref={engine_commit_sha}",
+                  raw_headers,
+                  f"external_engine.patch({p_path})",
+                  min_bytes=1,
+              )
+              patch_files.append({
+                  "path": p_path,
+                  "pinned_url": p_url,
+                  "sha256": p_sha,
+                  "size_bytes": p_size,
+              })
+              canonical_lines.append(f"{p_sha}  {p_path}\n")
+
+          patch_series_sha256 = hashlib.sha256("".join(canonical_lines).encode("utf-8")).hexdigest()
+          print(f"Verified macOS engine patch series: count={len(patch_files)} patch_series_sha256={patch_series_sha256}")
 
           for fname, fval in [
               ("external_engine.source_repository", engine_source_repo),
               ("external_engine.release_tag", engine_tag),
               ("external_engine.commit_sha", engine_commit_sha),
               ("external_engine.source_archive_url", engine_source_archive),
-              ("external_engine.patch_set_reference", patch_set_ref),
-              ("external_engine.build_recipe", build_recipe),
+              ("external_engine.source_archive_sha256", engine_source_archive_sha256),
+              ("external_engine.recipe_file", recipe_file),
+              ("external_engine.recipe_file_sha256", recipe_file_sha256),
+              ("external_engine.patch_series_sha256", patch_series_sha256),
           ]:
               assert_non_placeholder(fname, fval)
 
-          provenance = {
-              "schema_version": 1,
+          now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          patch_manifest = {
+              "schema_version": 2,
               "platform": "macos-arm64",
               "release_tag": os.environ["RELEASE_TAG"],
-              "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "generated_at_utc": now_utc,
+              "github_sha": os.environ["GITHUB_SHA"],
+              "external_engine": {
+                  "id": "linkpulse-engine-mac",
+                  "source_repository": engine_source_repo,
+                  "release_tag": engine_tag,
+                  "commit_sha": engine_commit_sha,
+                  "source_archive_url": engine_source_archive,
+                  "source_archive_sha256": engine_source_archive_sha256,
+                  "recipe_file": recipe_file,
+                  "recipe_file_path": recipe_file_path,
+                  "recipe_file_sha256": recipe_file_sha256,
+                  "patch_count": len(patch_files),
+                  "patch_files": patch_files,
+                  "patch_series_sha256": patch_series_sha256,
+              },
+          }
+          with open(os.environ["PATCH_MANIFEST_PATH"], "w", encoding="utf-8") as pmf:
+              json.dump(patch_manifest, pmf, indent=2)
+              pmf.write("\n")
+
+          provenance = {
+              "schema_version": 2,
+              "platform": "macos-arm64",
+              "release_tag": os.environ["RELEASE_TAG"],
+              "generated_at_utc": now_utc,
               "contract_manifest": "docs/compliance/corresponding_source_manifest.json",
               "notice_document": "THIRD_PARTY_NOTICES.md",
+              "patch_manifest_file": "patch-series-manifest-macos.json",
               "linkpulse": {
                   "source_repository": "https://github.com/fireworks-chen/linkpulse",
                   "commit_sha": os.environ["GITHUB_SHA"],
@@ -493,8 +659,14 @@ jobs:
                   "release_tag": engine_tag,
                   "commit_sha": engine_commit_sha,
                   "source_archive_url": engine_source_archive,
-                  "patch_set_reference": patch_set_ref,
-                  "build_recipe": build_recipe,
+                  "source_archive_sha256": engine_source_archive_sha256,
+                  "recipe_file": recipe_file,
+                  "recipe_file_path": recipe_file_path,
+                  "recipe_file_sha256": recipe_file_sha256,
+                  "patch_count": len(patch_files),
+                  "patch_files": patch_files,
+                  "patch_series_sha256": patch_series_sha256,
+                  "patch_manifest_file": "patch-series-manifest-macos.json",
                   "archive_sha256": stamp["archive_sha256"],
                   "binary_sha256": stamp["binary_sha256"],
                   "checksum_source": stamp["checksum_source"],
@@ -503,7 +675,7 @@ jobs:
           with open(os.environ["PROV_PATH"], "w", encoding="utf-8") as out:
               json.dump(provenance, out, indent=2)
               out.write("\n")
-          print(f"Validated macOS corresponding-source provenance artifact: {os.environ['PROV_PATH']} (engine commit={engine_commit_sha})")
+          print(f"Validated macOS corresponding-source provenance & patch/recipe manifests: {os.environ['PROV_PATH']}, {os.environ['PATCH_MANIFEST_PATH']} (engine commit={engine_commit_sha})")
           PY
 
           echo "provenance_verified=true" >> "$GITHUB_OUTPUT"
@@ -569,6 +741,9 @@ jobs:
               if [[ -f "$PWD/dist/corresponding-source-provenance-macos.json" ]]; then
                 cp -f "$PWD/dist/corresponding-source-provenance-macos.json" "$candidate/Contents/Resources/CORRESPONDING-SOURCE-PROVENANCE.json"
               fi
+              if [[ -f "$PWD/dist/patch-series-manifest-macos.json" ]]; then
+                cp -f "$PWD/dist/patch-series-manifest-macos.json" "$candidate/Contents/Resources/PATCH-SERIES-MANIFEST.json"
+              fi
               break
             fi
           done
@@ -607,6 +782,7 @@ jobs:
             dist/LinkPulse-macOS-arm64.dmg.sha256
             dist/engine-sha256-verified.stamp.json
             dist/corresponding-source-provenance-macos.json
+            dist/patch-series-manifest-macos.json
           retention-days: 7
           if-no-files-found: error
 
@@ -677,8 +853,9 @@ jobs:
           DMG_SHA_PATH="dist/LinkPulse-macOS-arm64.dmg.sha256"
           STAMP_PATH="dist/engine-sha256-verified.stamp.json"
           PROV_PATH="dist/corresponding-source-provenance-macos.json"
+          PATCH_MANIFEST_PATH="dist/patch-series-manifest-macos.json"
 
-          for req in "$DMG_PATH" "$DMG_SHA_PATH" "$STAMP_PATH" "$PROV_PATH" "docs/compliance/corresponding_source_manifest.json"; do
+          for req in "$DMG_PATH" "$DMG_SHA_PATH" "$STAMP_PATH" "$PROV_PATH" "$PATCH_MANIFEST_PATH" "docs/compliance/corresponding_source_manifest.json"; do
             if [[ ! -s "$req" ]]; then
               echo "ERROR: RELEASE PUBLISH BLOCKED — Required verified release artifact missing or empty: $req" >&2
               exit 1
@@ -687,7 +864,7 @@ jobs:
 
           (cd dist && shasum -a 256 -c LinkPulse-macOS-arm64.dmg.sha256)
 
-          ENGINE_COMMIT_SHA="$(STAMP_PATH="$STAMP_PATH" PROV_PATH="$PROV_PATH" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
+          ENGINE_COMMIT_SHA="$(STAMP_PATH="$STAMP_PATH" PROV_PATH="$PROV_PATH" PATCH_MANIFEST_PATH="$PATCH_MANIFEST_PATH" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
           import json, os, re, sys
           with open("docs/compliance/corresponding_source_manifest.json", "r", encoding="utf-8") as mf:
               manifest = json.load(mf)
@@ -695,6 +872,8 @@ jobs:
               stamp = json.load(sf)
           with open(os.environ["PROV_PATH"], "r", encoding="utf-8") as pf:
               prov = json.load(pf)
+          with open(os.environ["PATCH_MANIFEST_PATH"], "r", encoding="utf-8") as pmf:
+              patch_manifest = json.load(pmf)
 
           if (
               stamp.get("verified") is not True
@@ -708,18 +887,37 @@ jobs:
 
           placeholders = manifest["release_gate_requirements"]["reject_placeholder_patterns"]
           ext = prov.get("external_engine", {})
-          for k in ("source_repository", "release_tag", "commit_sha", "source_archive_url", "patch_set_reference", "build_recipe"):
+          for k in ("source_repository", "release_tag", "commit_sha", "source_archive_url", "source_archive_sha256", "recipe_file", "recipe_file_sha256", "patch_series_sha256"):
               val = str(ext.get(k, "")).strip()
               if not val:
                   sys.exit(f"RELEASE PUBLISH BLOCKED: Provenance external_engine.{k} is empty!")
               for pat in placeholders:
                   if re.search(rf"(?i)(^|[^a-z0-9]){re.escape(pat)}([^a-z0-9]|$)", val):
                       sys.exit(f"RELEASE PUBLISH BLOCKED: Provenance external_engine.{k} contains forbidden placeholder '{pat}'!")
-          if not re.fullmatch(r"[0-9a-f]{40}", ext.get("commit_sha", "")):
+          commit_sha = str(ext.get("commit_sha", "")).strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
               sys.exit("RELEASE PUBLISH BLOCKED: Invalid external_engine.commit_sha!")
+          for sha_key in ("source_archive_sha256", "recipe_file_sha256", "patch_series_sha256"):
+              if not re.fullmatch(r"[0-9a-f]{64}", str(ext.get(sha_key, "")).strip().lower()):
+                  sys.exit(f"RELEASE PUBLISH BLOCKED: Invalid 64-hex external_engine.{sha_key}!")
+          recipe_url = str(ext.get("recipe_file", "")).strip()
+          for bad_ref in ("/tree/", "/blob/main/", "/blob/master/", "/refs/heads/"):
+              if bad_ref in recipe_url.lower():
+                  sys.exit(f"RELEASE PUBLISH BLOCKED: external_engine.recipe_file contains forbidden ref '{bad_ref}': {recipe_url}")
+          if recipe_url.endswith("/") or not re.fullmatch(rf"https://github\.com/[^/]+/[^/]+/blob/{commit_sha}/.+[^/]", recipe_url):
+              sys.exit(f"RELEASE PUBLISH BLOCKED: external_engine.recipe_file is not a pinned /blob/{commit_sha}/<file> URL: {recipe_url}")
+          if not isinstance(ext.get("patch_files"), list):
+              sys.exit("RELEASE PUBLISH BLOCKED: external_engine.patch_files must be a list!")
+          for pf_entry in ext.get("patch_files", []):
+              p_url = str(pf_entry.get("pinned_url", "")).strip()
+              p_sha = str(pf_entry.get("sha256", "")).strip().lower()
+              if not re.fullmatch(rf"https://github\.com/[^/]+/[^/]+/blob/{commit_sha}/.+[^/]", p_url) or not re.fullmatch(r"[0-9a-f]{64}", p_sha):
+                  sys.exit(f"RELEASE PUBLISH BLOCKED: Invalid patch entry in external_engine.patch_files: {pf_entry}")
+          if patch_manifest.get("external_engine", {}).get("patch_series_sha256") != ext.get("patch_series_sha256"):
+              sys.exit("RELEASE PUBLISH BLOCKED: patch-series-manifest-macos.json patch_series_sha256 mismatch with provenance!")
           if ext.get("archive_sha256") != stamp.get("archive_sha256"):
               sys.exit("RELEASE PUBLISH BLOCKED: Provenance archive_sha256 mismatch with stamp!")
-          print(ext["commit_sha"])
+          print(commit_sha)
           PY
           )"
 
@@ -754,18 +952,18 @@ jobs:
 
           - Commit: ${{ github.sha }}
           - Engine Provenance: \`fireworks-chen/linkpulse-engine-mac\` (\`${ENGINE_COMMIT_SHA}\`)
-          - Corresponding Source & Verification Artifacts: attached \`corresponding-source-provenance-macos.json\` & \`engine-sha256-verified.stamp.json\`
+          - Corresponding Source & Verification Artifacts: attached \`corresponding-source-provenance-macos.json\`, \`patch-series-manifest-macos.json\` & \`engine-sha256-verified.stamp.json\`
           - License: GPL-3.0 (see bundled \`LICENSE\`, \`THIRD_PARTY_NOTICES.md\` & \`corresponding_source_manifest.json\`)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG_PATH" "$DMG_SHA_PATH" "$PROV_PATH" "$STAMP_PATH" --clobber
+            gh release upload "$TAG" "$DMG_PATH" "$DMG_SHA_PATH" "$PROV_PATH" "$PATCH_MANIFEST_PATH" "$STAMP_PATH" --clobber
             gh release edit "$TAG" \
               --title "LinkPulse macOS arm64 All-in-One ($TAG)" \
               --notes-file "dist/release-notes-mac.md" \
               --prerelease
           else
-            gh release create "$TAG" "$DMG_PATH" "$DMG_SHA_PATH" "$PROV_PATH" "$STAMP_PATH" \
+            gh release create "$TAG" "$DMG_PATH" "$DMG_SHA_PATH" "$PROV_PATH" "$PATCH_MANIFEST_PATH" "$STAMP_PATH" \
               --title "LinkPulse macOS arm64 All-in-One ($TAG)" \
               --notes-file "dist/release-notes-mac.md" \
               --prerelease \
