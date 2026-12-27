@@ -130,6 +130,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/register", post(routes::register))
         .route("/api/v1/auth/login", post(routes::login))
         .route("/api/v1/auth/me", get(routes::me))
+        .route(
+            "/api/v1/auth/trust-assertion",
+            post(routes::issue_trust_assertion),
+        )
+        .route(
+            "/api/v1/auth/trust-assertion/verify",
+            post(routes::verify_trust_assertion),
+        )
         .route("/api/v1/auth/qr", post(routes::create_qr_session))
         .route("/api/v1/auth/qr/{qr_id}", get(routes::poll_qr_session))
         .route(
@@ -142,6 +150,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/sessions/{session_id}/consume",
             post(routes::consume_session),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/revoke",
+            post(routes::revoke_session),
         )
         .route("/ws/v1/signal", get(ws::ws_signal_handler))
         .layer(cors)

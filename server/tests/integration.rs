@@ -1,12 +1,13 @@
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::join_all, SinkExt, StreamExt};
 use linkpulse_proto::{
-    AuthResponse, CandidateType, ConnectionCandidate, ConsumeSessionRequest,
-    ConsumeSessionResponse, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceRegisterPayload,
-    DeviceStatus, LoginRequest, QrSessionConfirmResponse, QrSessionCreateResponse, QrSessionState,
-    QrSessionStatusResponse, QualityPreset, RegisterRequest, SessionGrant, SessionRequest,
-    SignalingMessage, VideoCodec, WakeDeviceResponse, DEFAULT_LINKPULSE_HTTPS_PORT,
+    AccountTrustAssertion, AuthResponse, CandidateType, ConnectionCandidate,
+    ConsumeSessionRequest, ConsumeSessionResponse, DeviceCapabilities, DeviceInfo, DeviceOs,
+    DeviceRegisterPayload, DeviceStatus, LoginRequest, QrSessionConfirmResponse,
+    QrSessionCreateResponse, QrSessionState, QrSessionStatusResponse, QualityPreset,
+    RegisterRequest, SessionGrant, SessionPermission, SessionRequest, SignalingMessage,
+    ToolPermission, VideoCodec, WakeDeviceResponse, DEFAULT_LINKPULSE_HTTPS_PORT,
     DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use linkpulse_server::{build_router, db::Database, routes::QR_POLL_TOKEN_HEADER, AppState};
@@ -15,10 +16,16 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
+use uuid::Uuid;
 
 async fn spawn_test_server() -> (String, String) {
+    spawn_test_server_with_grant_ttl(300).await
+}
+
+async fn spawn_test_server_with_grant_ttl(grant_ttl_secs: i64) -> (String, String) {
     let db = Database::open_in_memory().expect("in-memory sqlite");
-    let state = AppState::new(db, "test-jwt-secret-key-for-linkpulse-phase1".to_string());
+    let mut state = AppState::new(db, "test-jwt-secret-key-for-linkpulse-phase1".to_string());
+    state.grant_ttl_secs = grant_ttl_secs;
     let app = build_router(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -635,4 +642,1188 @@ async fn ws_device_ownership_first_frame_auth_cors_and_login_rate_limit() {
         }
     }
     assert!(saw_429, "login endpoint must trigger 429 Too Many Requests under brute force");
+}
+
+async fn assert_no_signal<S>(ws: &mut S, wait: Duration)
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let result = tokio::time::timeout(wait, async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Message::Text(text) = frame {
+                if let Ok(msg) = serde_json::from_str::<SignalingMessage>(&text) {
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    })
+    .await;
+
+    if let Ok(Some(unexpected)) = result {
+        panic!("expected no signaling message, but received {unexpected:?}");
+    }
+}
+
+async fn connect_ws_bearer(
+    ws_base: &str,
+    access_token: &str,
+) -> tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+> {
+    let mut req = format!("{ws_base}/ws/v1/signal")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {access_token}")).unwrap(),
+    );
+    let (mut ws, _) = connect_async(req).await.expect("ws bearer connect");
+    let snap = recv_signal(&mut ws).await;
+    assert!(matches!(snap, SignalingMessage::Snapshot { .. }));
+    ws
+}
+
+async fn register_ws_device(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    device_id: &str,
+    name: &str,
+    mac: Option<&str>,
+) {
+    ws.send(Message::Text(
+        serde_json::to_string(&SignalingMessage::RegisterDevice {
+            device: sample_device(device_id, name, mac),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    // Drain self DeviceStateUpdated + refreshed Snapshot.
+    let _ = recv_signal(ws).await;
+    let _ = recv_signal(ws).await;
+}
+
+fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = value.len();
+    if len < 128 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+fn base64_encode_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn make_test_x509_cert_pem(seed: u8) -> String {
+    let spki_alg = der_tlv(
+        0x30,
+        &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+    );
+    let mut key_bits = vec![0x00u8];
+    key_bits.extend((0u8..140u8).map(|i| i.wrapping_mul(17).wrapping_add(seed)));
+    let spki_bits = der_tlv(0x03, &key_bits);
+    let mut spki_inner = Vec::new();
+    spki_inner.extend_from_slice(&spki_alg);
+    spki_inner.extend_from_slice(&spki_bits);
+    let spki_der = der_tlv(0x30, &spki_inner);
+
+    let v3_int = der_tlv(0x02, &[0x02]);
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&der_tlv(0xA0, &v3_int));
+    tbs_body.extend_from_slice(&der_tlv(0x02, &[0x01, seed.max(1)]));
+    let sig_alg = der_tlv(
+        0x30,
+        &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00,
+        ],
+    );
+    tbs_body.extend_from_slice(&sig_alg);
+    let cn_name = der_tlv(
+        0x30,
+        &der_tlv(
+            0x31,
+            &der_tlv(
+                0x30,
+                &[0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x03, b'T', b'S', b'T'],
+            ),
+        ),
+    );
+    tbs_body.extend_from_slice(&cn_name);
+    let validity = der_tlv(
+        0x30,
+        &[
+            0x17, 0x0D, b'2', b'6', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0',
+            b'Z', 0x17, 0x0D, b'3', b'6', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
+            b'0', b'Z',
+        ],
+    );
+    tbs_body.extend_from_slice(&validity);
+    tbs_body.extend_from_slice(&cn_name);
+    tbs_body.extend_from_slice(&spki_der);
+
+    let tbs_seq = der_tlv(0x30, &tbs_body);
+    let sig_bits = der_tlv(0x03, &[0x00, 0xAA, 0xBB, 0xCC, seed]);
+    let mut cert_body = Vec::new();
+    cert_body.extend_from_slice(&tbs_seq);
+    cert_body.extend_from_slice(&sig_alg);
+    cert_body.extend_from_slice(&sig_bits);
+    let cert_der = der_tlv(0x30, &cert_body);
+
+    let b64 = base64_encode_test(&cert_der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+#[tokio::test]
+async fn session_grant_spki_binding_least_privilege_replay_and_revoke() {
+    let (http_base, ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-p0@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice P0".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let bob: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "bob-p0@example.com".to_string(),
+            password: "password456".to_string(),
+            display_name: Some("Bob P0".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws_host = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(&mut ws_host, "dev-host-p0", "Host P0", Some("AA:BB:CC:DD:00:01")).await;
+
+    let spki_a = "spki-1111111111111111111111111111111111111111111111111111111111111111";
+    let spki_evil = "spki-9999999999999999999999999999999999999999999999999999999999999999";
+
+    // 1. Blank SPKI rejected on POST /api/v1/sessions.
+    let blank_spki_resp = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-host-p0".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some("   ".to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blank_spki_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Real X.509 cert paired with mismatched controller_spki_sha256 rejected BEFORE SilentPairCertificate.
+    let mismatch_cert_resp = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-host-p0".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(make_test_x509_cert_pem(42)),
+            client_unique_id: Some("uid-42".to_string()),
+            client_name: Some("Mismatch Ctrl".to_string()),
+            controller_spki_sha256: Some(spki_evil.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch_cert_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 3. Default least-privilege scopes: no requested_permissions -> control_only (tools all false) or view_only.
+    let ctrl_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-host-p0".to_string(),
+            quality: QualityPreset::Original,
+            view_only: false,
+            virtual_display: true,
+            client_width: 2560,
+            client_height: 1440,
+            client_fps: 120,
+            client_cert_pem: None,
+            client_unique_id: Some("uid-ctrl-a".to_string()),
+            client_name: Some("MacBook".to_string()),
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ctrl_grant.controller_spki_sha256.as_deref(), Some(spki_a));
+    assert_eq!(ctrl_grant.allowed_permissions, SessionPermission::control_only());
+    assert!(!ctrl_grant.allowed_permissions.tools.has_any());
+    assert!(!ctrl_grant.revoked);
+
+    // view_only=true must clamp both input and tools to view_only even if requested_permissions asked for more.
+    let vo_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-host-p0".to_string(),
+            quality: QualityPreset::Smooth,
+            view_only: true,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: Some(SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission::all_enabled(),
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vo_grant.allowed_permissions, SessionPermission::view_only());
+    assert!(!vo_grant.allowed_permissions.input);
+    assert!(!vo_grant.allowed_permissions.tools.has_any());
+
+    // Explicit tool scope persists and is returned verbatim on consume.
+    let explicit_perm = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission {
+            terminal: true,
+            clipboard_read: true,
+            ..ToolPermission::none()
+        },
+    };
+    let tool_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-host-p0".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: Some(explicit_perm),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tool_grant.allowed_permissions, explicit_perm);
+
+    // 4. Consume SPKI-bound grant: missing SPKI, blank SPKI, mismatched SPKI, and cross-account MUST all fail.
+    let missing_spki = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            tool_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: tool_grant.token.clone(),
+            controller_spki_sha256: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        missing_spki.status() == reqwest::StatusCode::FORBIDDEN
+            || missing_spki.status() == reqwest::StatusCode::UNAUTHORIZED,
+        "missing SPKI must be rejected with 401/403, got {}",
+        missing_spki.status()
+    );
+
+    let blank_consume_spki = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            tool_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: tool_grant.token.clone(),
+            controller_spki_sha256: Some("  ".to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        blank_consume_spki.status() == reqwest::StatusCode::FORBIDDEN
+            || blank_consume_spki.status() == reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    let wrong_spki = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            tool_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: tool_grant.token.clone(),
+            controller_spki_sha256: Some(spki_evil.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        wrong_spki.status() == reqwest::StatusCode::FORBIDDEN
+            || wrong_spki.status() == reqwest::StatusCode::UNAUTHORIZED,
+        "mismatched SPKI must be rejected with 401/403, got {}",
+        wrong_spki.status()
+    );
+
+    let cross_acct_consume = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            tool_grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: tool_grant.token.clone(),
+            controller_spki_sha256: Some(spki_a.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_acct_consume.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Matching SPKI succeeds and returns authoritative bound SPKI + allowed_permissions.
+    let consumed: ConsumeSessionResponse = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            tool_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: tool_grant.token.clone(),
+            controller_spki_sha256: Some(spki_a.to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(consumed.valid);
+    assert_eq!(consumed.session_id, tool_grant.session_id);
+    assert_eq!(consumed.target_device_id, "dev-host-p0");
+    assert_eq!(consumed.controller_spki_sha256.as_deref(), Some(spki_a));
+    assert_eq!(consumed.allowed_permissions, explicit_perm);
+
+    // Immediate replay MUST fail (401).
+    let replay = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            tool_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: tool_grant.token.clone(),
+            controller_spki_sha256: Some(spki_a.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. Concurrent atomic consume anti-replay: exactly 1 of 8 parallel consumers may win.
+    let race_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-host-p0".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let futs = (0..8).map(|_| {
+        let c = client.clone();
+        let url = format!("{http_base}/api/v1/sessions/{}/consume", race_grant.session_id);
+        let jwt = alice.access_token.clone();
+        let tok = race_grant.token.clone();
+        async move {
+            c.post(url)
+                .bearer_auth(jwt)
+                .json(&ConsumeSessionRequest {
+                    token: tok,
+                    controller_spki_sha256: Some(spki_a.to_string()),
+                })
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+    let statuses = join_all(futs).await;
+    let ok_count = statuses
+        .iter()
+        .filter(|&&s| s == reqwest::StatusCode::OK)
+        .count();
+    let reject_count = statuses
+        .iter()
+        .filter(|&&s| s == reqwest::StatusCode::UNAUTHORIZED)
+        .count();
+    assert_eq!(ok_count, 1, "exactly one concurrent consume must succeed");
+    assert_eq!(reject_count, 7, "all concurrent replays must be rejected");
+
+    // 6. Grant revoke endpoint: cross-account cannot revoke, owner revoke blocks consume with 403.
+    let cross_revoke = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/revoke",
+            ctrl_grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_revoke.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let owner_revoke = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/revoke",
+            ctrl_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_revoke.status(), reqwest::StatusCode::OK);
+    let revoke_body: serde_json::Value = owner_revoke.json().await.unwrap();
+    assert_eq!(revoke_body["revoked"], serde_json::json!(true));
+    assert_eq!(
+        revoke_body["session_id"],
+        serde_json::json!(ctrl_grant.session_id.to_string())
+    );
+
+    // Consuming a revoked grant with valid token + matching SPKI MUST fail with 403 Forbidden.
+    let revoked_consume = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            ctrl_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: ctrl_grant.token.clone(),
+            controller_spki_sha256: Some(spki_a.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_consume.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 7. Turning off allow_remote after grant issuance must block consumption (403 Forbidden).
+    ws_host
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::UpdateHostState {
+                device_id: "dev-host-p0".to_string(),
+                allow_remote: false,
+                candidates: vec![],
+                mac_address: None,
+                probe_port: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_signal(&mut ws_host).await;
+
+    let disabled_consume = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            vo_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: vo_grant.token.clone(),
+            controller_spki_sha256: Some(spki_a.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_consume.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn account_trust_assertion_issue_and_verify_flow() {
+    let (http_base, _ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-assert@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice Assert".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let bob: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "bob-assert@example.com".to_string(),
+            password: "password456".to_string(),
+            display_name: Some("Bob Assert".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let spki_a = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let spki_b = "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Unauthenticated request -> 401.
+    let unauth = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion"))
+        .json(&serde_json::json!({
+            "client_device_id": "mac-alice-1",
+            "client_spki_sha256": spki_a,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Missing/blank SPKI -> 400.
+    let bad_req = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "client_device_id": "mac-alice-1",
+            "client_spki_sha256": "   ",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_req.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Authenticated issuance returns valid signed AccountTrustAssertion.
+    let assertion: AccountTrustAssertion = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "client_device_id": "mac-alice-1",
+            "client_spki_sha256": spki_a,
+            "target_device_id": "win-alice-2",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(assertion.account_id, alice.user.user_id);
+    assert_eq!(assertion.account_hash.len(), 16);
+    assert_eq!(assertion.client_device_id, "mac-alice-1");
+    assert_eq!(assertion.client_spki_sha256, spki_a);
+    assert_eq!(assertion.target_device_id.as_deref(), Some("win-alice-2"));
+    assert!(assertion.expires_at > assertion.issued_at);
+    assert!(!assertion.signature.is_empty());
+
+    // Verification succeeds for authentic assertion with matching SPKI.
+    let verify_ok = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": assertion,
+            "expected_client_spki_sha256": spki_a,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_ok.status(), reqwest::StatusCode::OK);
+    let verified: serde_json::Value = verify_ok.json().await.unwrap();
+    assert_eq!(verified["valid"], serde_json::json!(true));
+    assert_eq!(verified["account_id"], serde_json::json!(alice.user.user_id));
+
+    // Verification rejects mismatched expected SPKI (403).
+    let verify_wrong_spki = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": assertion,
+            "expected_client_spki_sha256": spki_b,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_wrong_spki.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Verification rejects mismatched expected target_device_id (403).
+    let verify_wrong_target = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": assertion,
+            "expected_client_spki_sha256": spki_a,
+            "expected_target_device_id": "win-alice-other",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_wrong_target.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Tampered account_id -> 401.
+    let mut tampered_acct = assertion.clone();
+    tampered_acct.account_id = bob.user.user_id.clone();
+    let res_acct = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&bob.access_token)
+        .json(&serde_json::json!({
+            "assertion": tampered_acct,
+            "expected_client_spki_sha256": spki_a,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_acct.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Tampered SPKI -> 401.
+    let mut tampered_spki = assertion.clone();
+    tampered_spki.client_spki_sha256 = spki_b.to_string();
+    let res_spki = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": tampered_spki,
+            "expected_client_spki_sha256": spki_b,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_spki.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Tampered expires_at -> 401.
+    let mut tampered_exp = assertion.clone();
+    tampered_exp.expires_at += chrono::Duration::hours(1);
+    let res_exp = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": tampered_exp,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_exp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Tampered signature -> 401.
+    let mut tampered_sig = assertion.clone();
+    tampered_sig.signature = "hmac-sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
+    let res_sig = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": tampered_sig,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_sig.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
+    let (http_base, ws_base) = spawn_test_server_with_grant_ttl(2).await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-sp@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice SP".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let bob: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "bob-sp@example.com".to_string(),
+            password: "password456".to_string(),
+            display_name: Some("Bob SP".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Connect Alice devices: host-1, host-2, ctrl-1, plus an UNBOUND WS connection.
+    let mut ws_a_host1 = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(&mut ws_a_host1, "alice-host-1", "Alice Host 1", Some("AA:BB:CC:01:00:01")).await;
+
+    let mut ws_a_host2 = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(&mut ws_a_host2, "alice-host-2", "Alice Host 2", Some("AA:BB:CC:01:00:02")).await;
+    let _ = recv_signal(&mut ws_a_host1).await; // host2 online broadcast
+
+    let mut ws_a_ctrl = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(&mut ws_a_ctrl, "alice-ctrl-1", "Alice Ctrl", Some("AA:BB:CC:01:00:03")).await;
+    let _ = recv_signal(&mut ws_a_host1).await;
+    let _ = recv_signal(&mut ws_a_host2).await;
+
+    let mut ws_a_unbound = connect_ws_bearer(&ws_base, &alice.access_token).await;
+
+    // Connect Bob devices: bob-ctrl, bob-host.
+    let mut ws_b_host = connect_ws_bearer(&ws_base, &bob.access_token).await;
+    register_ws_device(&mut ws_b_host, "bob-host-1", "Bob Host", Some("AA:BB:CC:02:00:01")).await;
+
+    let mut ws_b_ctrl = connect_ws_bearer(&ws_base, &bob.access_token).await;
+    register_ws_device(&mut ws_b_ctrl, "bob-ctrl-1", "Bob Ctrl", Some("AA:BB:CC:02:00:02")).await;
+    let _ = recv_signal(&mut ws_b_host).await;
+
+    // 1. Forged/non-existent session_id MUST be rejected even on same-account bound WS.
+    ws_a_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: Uuid::new_v4(),
+                target_device_id: "alice-host-1".to_string(),
+                pin: "1234".to_string(),
+                client_name: "Alice Ctrl".to_string(),
+                client_unique_id: "uid-alice-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_a_ctrl).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult for forged session_id, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
+
+    // 2. Client-sent SilentPairCertificate over WS MUST be rejected and never relayed.
+    ws_a_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairCertificate {
+                session_id: Uuid::new_v4(),
+                client_cert_pem: "-----BEGIN CERTIFICATE-----\nSPOOF\n-----END CERTIFICATE-----"
+                    .to_string(),
+                client_unique_id: Some("uid-spoof".to_string()),
+                client_name: Some("Spoof".to_string()),
+                expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_signal(&mut ws_a_ctrl).await,
+        SignalingMessage::Error { .. }
+    ));
+    assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
+
+    // Create a valid SessionGrant for Alice -> alice-host-1 (ttl = 2s on this test server).
+    let spki_a = "spki-2222222222222222222222222222222222222222222222222222222222222222";
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "alice-host-1".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: Some("uid-alice-ctrl".to_string()),
+            client_name: Some("Alice Ctrl".to_string()),
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 3. Unbound same-account WS connection MUST be rejected even with a valid session_id.
+    ws_a_unbound
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-host-1".to_string(),
+                pin: "1234".to_string(),
+                client_name: "Unbound".to_string(),
+                client_unique_id: "uid-alice-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_a_unbound).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult for unbound WS, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
+
+    // 4. Cross-account WS (Bob using Alice's valid session_id) MUST be rejected.
+    ws_b_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-host-1".to_string(),
+                pin: "5678".to_string(),
+                client_name: "Bob Ctrl".to_string(),
+                client_unique_id: "uid-alice-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_b_ctrl).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult for cross-account WS, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
+
+    // 5. Target device mismatch (grant is for alice-host-1, request targets alice-host-2) MUST be rejected.
+    ws_a_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-host-2".to_string(),
+                pin: "4321".to_string(),
+                client_name: "Alice Ctrl".to_string(),
+                client_unique_id: "uid-alice-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_a_ctrl).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult for target mismatch, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_a_host2, Duration::from_millis(200)).await;
+
+    // 6. Legitimate bound controller + valid grant succeeds and host reply reaches controller.
+    ws_a_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-host-1".to_string(),
+                pin: "2468".to_string(),
+                client_name: "Alice Ctrl".to_string(),
+                client_unique_id: "uid-alice-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_a_host1).await {
+        SignalingMessage::SilentPairPinRequested {
+            session_id,
+            target_device_id,
+            pin,
+            ..
+        } => {
+            assert_eq!(session_id, grant.session_id);
+            assert_eq!(target_device_id, "alice-host-1");
+            assert_eq!(pin, "2468");
+        }
+        other => panic!("expected SilentPairPinRequested on alice-host-1, got {other:?}"),
+    }
+
+    // Spoofed SilentPairResult from non-target device (ws_a_ctrl) MUST be rejected.
+    ws_a_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairResult {
+                session_id: grant.session_id,
+                target_device_id: "alice-host-1".to_string(),
+                success: true,
+                method: "spoof".to_string(),
+                error: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_signal(&mut ws_a_ctrl).await,
+        SignalingMessage::Error { .. }
+    ));
+
+    // Legitimate SilentPairResult from target host (ws_a_host1) reaches controller (ws_a_ctrl).
+    ws_a_host1
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairResult {
+                session_id: grant.session_id,
+                target_device_id: "alice-host-1".to_string(),
+                success: true,
+                method: "host_control_pin".to_string(),
+                error: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_a_ctrl).await {
+        SignalingMessage::SilentPairResult {
+            session_id,
+            target_device_id,
+            success,
+            ..
+        } => {
+            assert_eq!(session_id, grant.session_id);
+            assert_eq!(target_device_id, "alice-host-1");
+            assert!(success);
+        }
+        other => panic!("expected SilentPairResult on alice-ctrl-1, got {other:?}"),
+    }
+    let _ = recv_signal(&mut ws_a_host2).await;
+    let _ = recv_signal(&mut ws_a_unbound).await;
+
+    // 7. Revoking grant immediately blocks subsequent SilentPairPinRequested.
+    let revoke_resp = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/revoke",
+            grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), reqwest::StatusCode::OK);
+
+    ws_a_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-host-1".to_string(),
+                pin: "9999".to_string(),
+                client_name: "Alice Ctrl".to_string(),
+                client_unique_id: "uid-alice-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_a_ctrl).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult after revoke, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
+
+    // 8. Expired grant blocks SilentPairPinRequested.
+    let exp_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "alice-host-1".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: Some("uid-alice-ctrl".to_string()),
+            client_name: Some("Alice Ctrl".to_string()),
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    ws_a_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: exp_grant.session_id,
+                target_device_id: "alice-host-1".to_string(),
+                pin: "1111".to_string(),
+                client_name: "Alice Ctrl".to_string(),
+                client_unique_id: "uid-alice-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_a_ctrl).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult for expired grant, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
 }

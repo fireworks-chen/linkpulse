@@ -8,12 +8,12 @@ use std::{
 use chrono::{DateTime, Utc};
 use linkpulse_proto::{
     ConnectionCandidate, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceRegisterPayload,
-    DeviceStatus, QrSessionState, UserProfile,
+    DeviceStatus, QrSessionState, SessionPermission, UserProfile,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::{auth::ct_eq_bytes, error::ApiError};
 
 #[derive(Clone)]
 pub struct Database {
@@ -29,6 +29,36 @@ pub struct QrSessionRecord {
     pub poll_secret_hash: Option<String>,
     pub creator_ip: Option<String>,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionGrantRecord {
+    pub session_id: Uuid,
+    pub user_id: String,
+    pub target_device_id: String,
+    pub token_hash: String,
+    pub controller_spki_sha256: Option<String>,
+    pub allowed_permissions: SessionPermission,
+    pub client_unique_id: Option<String>,
+    pub consumed: bool,
+    pub revoked: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumedSessionGrant {
+    pub target_device_id: String,
+    pub controller_spki_sha256: Option<String>,
+    pub allowed_permissions: SessionPermission,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeGrantError {
+    InvalidOrExpired,
+    Revoked,
+    SpkiMissing,
+    SpkiMismatch,
+    TargetRemoteDisabled,
 }
 
 impl Database {
@@ -104,7 +134,11 @@ impl Database {
                 user_id TEXT NOT NULL,
                 target_device_id TEXT NOT NULL,
                 token_hash TEXT NOT NULL,
+                controller_spki_sha256 TEXT,
+                allowed_permissions_json TEXT,
+                client_unique_id TEXT,
                 consumed INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0,
                 expires_at TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -124,6 +158,10 @@ impl Database {
         for ddl in [
             "ALTER TABLE qr_sessions ADD COLUMN poll_secret_hash TEXT",
             "ALTER TABLE qr_sessions ADD COLUMN creator_ip TEXT",
+            "ALTER TABLE session_grants ADD COLUMN controller_spki_sha256 TEXT",
+            "ALTER TABLE session_grants ADD COLUMN allowed_permissions_json TEXT",
+            "ALTER TABLE session_grants ADD COLUMN client_unique_id TEXT",
+            "ALTER TABLE session_grants ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(err) = conn.execute(ddl, []) {
                 let msg = err.to_string();
@@ -633,8 +671,9 @@ impl Database {
         self.find_user_by_id(&uid)
     }
 
-    /// Removes expired `qr_sessions` and expired/consumed `session_grants` rows to prevent
-    /// unbounded SQLite growth.
+    /// Removes expired `qr_sessions` and expired `session_grants` rows to prevent
+    /// unbounded SQLite growth. Unexpired consumed/revoked grants are retained until expiry
+    /// so replay detection, revocation checks, and silent-pair validation stay deterministic.
     pub fn cleanup_expired_auth_records(
         &self,
         qr_cutoff: DateTime<Utc>,
@@ -654,7 +693,7 @@ impl Database {
 
         let deleted_grants = conn
             .execute(
-                "DELETE FROM session_grants WHERE expires_at <= ?1 OR consumed = 1",
+                "DELETE FROM session_grants WHERE expires_at <= ?1",
                 params![grant_cutoff.to_rfc3339()],
             )
             .map_err(|err| ApiError::Database(err.to_string()))?;
@@ -662,15 +701,21 @@ impl Database {
         Ok((deleted_qr, deleted_grants))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_session_grant(
         &self,
         session_id: Uuid,
         user_id: &str,
         target_device_id: &str,
         token_hash: &str,
+        controller_spki_sha256: Option<&str>,
+        allowed_permissions: &SessionPermission,
+        client_unique_id: Option<&str>,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<(), ApiError> {
+        let allowed_permissions_json = serde_json::to_string(allowed_permissions)
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
         let conn = self
             .conn
             .lock()
@@ -678,13 +723,17 @@ impl Database {
 
         conn.execute(
             "INSERT INTO session_grants (
-                session_id, user_id, target_device_id, token_hash, consumed, expires_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                session_id, user_id, target_device_id, token_hash, controller_spki_sha256,
+                allowed_permissions_json, client_unique_id, consumed, revoked, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9)",
             params![
                 session_id.to_string(),
                 user_id,
                 target_device_id,
                 token_hash,
+                controller_spki_sha256,
+                allowed_permissions_json,
+                client_unique_id,
                 expires_at.to_rfc3339(),
                 now.to_rfc3339(),
             ],
@@ -693,24 +742,141 @@ impl Database {
         Ok(())
     }
 
-    pub fn consume_session_grant(
+    pub fn get_session_grant(
         &self,
         session_id: Uuid,
-        user_id: &str,
-        token_hash: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<String>, ApiError> {
+    ) -> Result<Option<SessionGrantRecord>, ApiError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
 
-        let target_device_id: Option<String> = conn
+        conn.query_row(
+            "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
+                    allowed_permissions_json, client_unique_id, consumed, revoked, expires_at
+             FROM session_grants
+             WHERE session_id = ?1",
+            params![session_id.to_string()],
+            |row| map_session_grant_row(session_id, row),
+        )
+        .optional()
+        .map_err(|err| ApiError::Database(err.to_string()))
+    }
+
+    /// Atomically verifies ownership, token hash, revocation, expiry, and bound SPKI (if any),
+    /// then marks the grant consumed in a single `IMMEDIATE` transaction.
+    pub fn consume_session_grant(
+        &self,
+        session_id: Uuid,
+        user_id: &str,
+        token_hash: &str,
+        provided_spki_sha256: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Result<ConsumedSessionGrant, ConsumeGrantError>, ApiError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| ApiError::Database(format!("begin consume grant tx failed: {err}")))?;
+
+        let record: Option<SessionGrantRecord> = tx
+            .query_row(
+                "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
+                        allowed_permissions_json, client_unique_id, consumed, revoked, expires_at
+                 FROM session_grants
+                 WHERE session_id = ?1",
+                params![session_id.to_string()],
+                |row| map_session_grant_row(session_id, row),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let Some(record) = record else {
+            return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+        };
+
+        if record.user_id != user_id
+            || !ct_eq_bytes(record.token_hash.as_bytes(), token_hash.as_bytes())
+        {
+            return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+        }
+
+        if record.revoked {
+            return Ok(Err(ConsumeGrantError::Revoked));
+        }
+
+        if record.consumed || record.expires_at <= now {
+            return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+        }
+
+        if let Some(ref bound_spki) = record.controller_spki_sha256 {
+            let Some(actual_spki) = provided_spki_sha256 else {
+                return Ok(Err(ConsumeGrantError::SpkiMissing));
+            };
+            if !ct_eq_bytes(bound_spki.as_bytes(), actual_spki.as_bytes()) {
+                return Ok(Err(ConsumeGrantError::SpkiMismatch));
+            }
+        }
+
+        let target_allow_remote: Option<i64> = tx
+            .query_row(
+                "SELECT allow_remote FROM devices WHERE user_id = ?1 AND device_id = ?2",
+                params![user_id, record.target_device_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        if target_allow_remote == Some(0) {
+            return Ok(Err(ConsumeGrantError::TargetRemoteDisabled));
+        }
+
+        let rows = tx
+            .execute(
+                "UPDATE session_grants
+                 SET consumed = 1
+                 WHERE session_id = ?1 AND user_id = ?2 AND consumed = 0 AND revoked = 0",
+                params![session_id.to_string(), user_id],
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        if rows != 1 {
+            return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+        }
+
+        tx.commit()
+            .map_err(|err| ApiError::Database(format!("commit consume grant tx failed: {err}")))?;
+
+        Ok(Ok(ConsumedSessionGrant {
+            target_device_id: record.target_device_id,
+            controller_spki_sha256: record.controller_spki_sha256,
+            allowed_permissions: record.allowed_permissions,
+        }))
+    }
+
+    /// Marks a session grant owned by `user_id` as revoked. Returns `Ok(None)` if not found
+    /// or owned by a different account.
+    pub fn revoke_session_grant(
+        &self,
+        session_id: Uuid,
+        user_id: &str,
+    ) -> Result<Option<String>, ApiError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| ApiError::Database(format!("begin revoke grant tx failed: {err}")))?;
+
+        let target_device_id: Option<String> = tx
             .query_row(
                 "SELECT target_device_id FROM session_grants
-                 WHERE session_id = ?1 AND user_id = ?2 AND token_hash = ?3
-                   AND consumed = 0 AND expires_at > ?4",
-                params![session_id.to_string(), user_id, token_hash, now.to_rfc3339()],
+                 WHERE session_id = ?1 AND user_id = ?2",
+                params![session_id.to_string(), user_id],
                 |row| row.get(0),
             )
             .optional()
@@ -720,20 +886,46 @@ impl Database {
             return Ok(None);
         };
 
-        let rows = conn
-            .execute(
-                "UPDATE session_grants SET consumed = 1
-                 WHERE session_id = ?1 AND consumed = 0",
-                params![session_id.to_string()],
-            )
-            .map_err(|err| ApiError::Database(err.to_string()))?;
+        tx.execute(
+            "UPDATE session_grants SET revoked = 1
+             WHERE session_id = ?1 AND user_id = ?2",
+            params![session_id.to_string(), user_id],
+        )
+        .map_err(|err| ApiError::Database(err.to_string()))?;
 
-        if rows == 0 {
-            return Ok(None);
-        }
+        tx.commit()
+            .map_err(|err| ApiError::Database(format!("commit revoke grant tx failed: {err}")))?;
 
         Ok(Some(target))
     }
+}
+
+fn map_session_grant_row(
+    session_id: Uuid,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<SessionGrantRecord> {
+    let permissions_raw: Option<String> = row.get(4)?;
+    let allowed_permissions = permissions_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<SessionPermission>(raw).ok())
+        .unwrap_or_else(SessionPermission::view_only);
+    let expires_raw: String = row.get(8)?;
+    let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now));
+
+    Ok(SessionGrantRecord {
+        session_id,
+        user_id: row.get(0)?,
+        target_device_id: row.get(1)?,
+        token_hash: row.get(2)?,
+        controller_spki_sha256: row.get(3)?,
+        allowed_permissions,
+        client_unique_id: row.get(5)?,
+        consumed: row.get::<_, i64>(6)? != 0,
+        revoked: row.get::<_, i64>(7)? != 0,
+        expires_at,
+    })
 }
 
 pub fn normalize_account(raw: &str) -> String {
@@ -983,6 +1175,9 @@ mod tests {
             &user.user_id,
             "dev-1",
             "tok-exp",
+            None,
+            &SessionPermission::view_only(),
+            None,
             now - Duration::minutes(10),
             now - Duration::minutes(1),
         )
@@ -992,6 +1187,9 @@ mod tests {
             &user.user_id,
             "dev-1",
             "tok-ok",
+            None,
+            &SessionPermission::control_only(),
+            None,
             now,
             now + Duration::minutes(5),
         )
@@ -1005,9 +1203,125 @@ mod tests {
 
         assert!(db.get_qr_session("qr-expired").unwrap().is_none());
         assert!(db.get_qr_session("qr-active").unwrap().is_some());
-        assert!(db
-            .consume_session_grant(active_grant, &user.user_id, "tok-ok", now)
+        let consumed = db
+            .consume_session_grant(active_grant, &user.user_id, "tok-ok", None, now)
             .unwrap()
-            .is_some());
+            .expect("active grant must consume");
+        assert_eq!(consumed.target_device_id, "dev-1");
+        assert_eq!(consumed.allowed_permissions, SessionPermission::control_only());
+    }
+
+    #[test]
+    fn migrates_legacy_session_grants_table_and_enforces_fail_closed_defaults() {
+        let db_path = std::env::temp_dir().join(format!(
+            "lp-legacy-grants-migration-{}.db",
+            Uuid::new_v4()
+        ));
+        let legacy_session_id = Uuid::new_v4();
+        let now = Utc::now();
+        let expires_at = now + Duration::minutes(5);
+
+        // Create a pre-v3 SQLite database lacking the new session_grants columns.
+        {
+            let conn = Connection::open(&db_path).expect("open raw legacy sqlite");
+            conn.execute_batch(
+                "
+                CREATE TABLE users (
+                    id TEXT PRIMARY KEY,
+                    account TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE session_grants (
+                    session_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    target_device_id TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    consumed INTEGER NOT NULL DEFAULT 0,
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                ",
+            )
+            .expect("create legacy tables");
+            conn.execute(
+                "INSERT INTO users (id, account, display_name, password_hash, created_at)
+                 VALUES ('u-legacy', 'legacy@example.com', 'Legacy', 'hash', ?1)",
+                params![now.to_rfc3339()],
+            )
+            .expect("insert legacy user");
+            conn.execute(
+                "INSERT INTO session_grants (session_id, user_id, target_device_id, token_hash, consumed, expires_at, created_at)
+                 VALUES (?1, 'u-legacy', 'dev-legacy', 'tok-legacy', 0, ?2, ?3)",
+                params![
+                    legacy_session_id.to_string(),
+                    expires_at.to_rfc3339(),
+                    now.to_rfc3339()
+                ],
+            )
+            .expect("insert legacy grant");
+        }
+
+        // Opening via Database::open must idempotently migrate and keep legacy grant fail-closed.
+        let db = Database::open(&db_path).expect("open migrated database");
+        let legacy_consumed = db
+            .consume_session_grant(legacy_session_id, "u-legacy", "tok-legacy", None, now)
+            .expect("db ok")
+            .expect("legacy grant consumes");
+        assert_eq!(legacy_consumed.target_device_id, "dev-legacy");
+        assert_eq!(legacy_consumed.controller_spki_sha256, None);
+        assert_eq!(
+            legacy_consumed.allowed_permissions,
+            SessionPermission::view_only()
+        );
+
+        // New SPKI-bound grants work on the migrated schema.
+        let new_session_id = Uuid::new_v4();
+        let spki = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        db.insert_session_grant(
+            new_session_id,
+            "u-legacy",
+            "dev-legacy",
+            "tok-v3",
+            Some(spki),
+            &SessionPermission::control_only(),
+            Some("uid-1"),
+            now,
+            expires_at,
+        )
+        .expect("insert v3 grant on migrated db");
+
+        assert_eq!(
+            db.consume_session_grant(new_session_id, "u-legacy", "tok-v3", None, now)
+                .unwrap(),
+            Err(ConsumeGrantError::SpkiMissing)
+        );
+        assert_eq!(
+            db.consume_session_grant(
+                new_session_id,
+                "u-legacy",
+                "tok-v3",
+                Some("spki-wrong"),
+                now
+            )
+            .unwrap(),
+            Err(ConsumeGrantError::SpkiMismatch)
+        );
+
+        let v3_consumed = db
+            .consume_session_grant(new_session_id, "u-legacy", "tok-v3", Some(spki), now)
+            .unwrap()
+            .expect("v3 grant consumes with matching SPKI");
+        assert_eq!(v3_consumed.controller_spki_sha256.as_deref(), Some(spki));
+        assert_eq!(
+            v3_consumed.allowed_permissions,
+            SessionPermission::control_only()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }

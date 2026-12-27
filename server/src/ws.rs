@@ -702,6 +702,22 @@ async fn handle_client_message(
                 .db
                 .touch_device_last_seen(user_id, &device_id, Utc::now());
         }
+        SignalingMessage::SilentPairCertificate { session_id, .. } => {
+            tracing::warn!(
+                %user_id,
+                %conn_id,
+                %session_id,
+                "Rejected client-originated SilentPairCertificate over WebSocket"
+            );
+            let _ = try_enqueue_signal(
+                tx,
+                Some(conn_id),
+                SignalingMessage::Error {
+                    message: "禁止通过客户端信令直接发送 SilentPairCertificate，必须由服务端在有效会话授权后下发"
+                        .to_string(),
+                },
+            );
+        }
         SignalingMessage::SilentPairPinRequested {
             session_id,
             target_device_id,
@@ -709,6 +725,40 @@ async fn handle_client_message(
             client_name,
             client_unique_id,
         } => {
+            if let Err(reason) = authorize_silent_pair_pin(
+                state,
+                user_id,
+                conn_id,
+                session_id,
+                &target_device_id,
+                &pin,
+                &client_name,
+                &client_unique_id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    %user_id,
+                    %conn_id,
+                    %session_id,
+                    %target_device_id,
+                    %reason,
+                    "Rejected unauthorized SilentPairPinRequested"
+                );
+                let _ = try_enqueue_signal(
+                    tx,
+                    Some(conn_id),
+                    SignalingMessage::SilentPairResult {
+                        session_id,
+                        target_device_id,
+                        success: false,
+                        method: "relay_pin".to_string(),
+                        error: Some(reason),
+                    },
+                );
+                return;
+            }
+
             let delivered = state
                 .hub
                 .send_to_device(
@@ -728,7 +778,7 @@ async fn handle_client_message(
                 %target_device_id,
                 %client_name,
                 delivered,
-                "Routed SilentPairPinRequested"
+                "Routed authorized SilentPairPinRequested"
             );
             if delivered == 0 {
                 let _ = try_enqueue_signal(
@@ -751,13 +801,51 @@ async fn handle_client_message(
             method,
             error,
         } => {
+            let bound_id = state.hub.bound_device_id(user_id, conn_id).await;
+            if bound_id.as_deref() != Some(target_device_id.as_str()) {
+                tracing::warn!(
+                    %user_id,
+                    %conn_id,
+                    %session_id,
+                    claimed_target_device_id = %target_device_id,
+                    ?bound_id,
+                    "Rejected SilentPairResult from unbound or mismatched device"
+                );
+                let _ = try_enqueue_signal(
+                    tx,
+                    Some(conn_id),
+                    SignalingMessage::Error {
+                        message: "SilentPairResult 发送方与目标设备不匹配".to_string(),
+                    },
+                );
+                return;
+            }
+            if let Err(reason) =
+                verify_active_grant_for_target(state, user_id, session_id, &target_device_id)
+            {
+                tracing::warn!(
+                    %user_id,
+                    %conn_id,
+                    %session_id,
+                    %target_device_id,
+                    %reason,
+                    "Rejected SilentPairResult for invalid or expired session grant"
+                );
+                let _ = try_enqueue_signal(
+                    tx,
+                    Some(conn_id),
+                    SignalingMessage::Error { message: reason },
+                );
+                return;
+            }
+
             tracing::info!(
                 %session_id,
                 %target_device_id,
                 success,
                 %method,
                 ?error,
-                "Broadcasting SilentPairResult"
+                "Broadcasting verified SilentPairResult"
             );
             state
                 .hub
@@ -776,6 +864,89 @@ async fn handle_client_message(
         }
         _ => {}
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_silent_pair_pin(
+    state: &AppState,
+    user_id: &str,
+    conn_id: Uuid,
+    session_id: Uuid,
+    target_device_id: &str,
+    pin: &str,
+    client_name: &str,
+    client_unique_id: &str,
+) -> Result<(), String> {
+    if target_device_id.trim().is_empty()
+        || pin.trim().is_empty()
+        || client_name.trim().is_empty()
+        || client_unique_id.trim().is_empty()
+    {
+        return Err("静默配对请求缺少必要参数".to_string());
+    }
+
+    let sender_device_id = state
+        .hub
+        .bound_device_id(user_id, conn_id)
+        .await
+        .ok_or_else(|| "当前信令连接尚未绑定设备，拒绝静默配对请求".to_string())?;
+
+    let sender_registered = state
+        .db
+        .get_device_for_user(user_id, &sender_device_id)
+        .map_err(|err| format!("校验发送设备归属失败: {err}"))?;
+    if sender_registered.is_none() {
+        return Err("发送方设备不属于当前账号，拒绝静默配对请求".to_string());
+    }
+
+    if sender_device_id == target_device_id {
+        return Err("不能向当前设备自身发起静默配对".to_string());
+    }
+
+    let grant = verify_active_grant_for_target(state, user_id, session_id, target_device_id)?;
+    if let Some(ref bound_uid) = grant.client_unique_id {
+        if bound_uid != client_unique_id.trim() {
+            return Err("主控端设备标识与会话授权不匹配，拒绝静默配对请求".to_string());
+        }
+    }
+
+    let target_device = state
+        .db
+        .get_device_for_user(user_id, target_device_id)
+        .map_err(|err| format!("校验目标设备失败: {err}"))?
+        .ok_or_else(|| "目标设备不存在或不属于当前账号".to_string())?;
+    if !target_device.allow_remote {
+        return Err("目标设备已关闭「允许本机被远程」开关".to_string());
+    }
+
+    Ok(())
+}
+
+fn verify_active_grant_for_target(
+    state: &AppState,
+    user_id: &str,
+    session_id: Uuid,
+    target_device_id: &str,
+) -> Result<crate::db::SessionGrantRecord, String> {
+    let grant = state
+        .db
+        .get_session_grant(session_id)
+        .map_err(|err| format!("查询会话授权失败: {err}"))?
+        .ok_or_else(|| "缺少有效的会话授权，拒绝静默配对请求".to_string())?;
+
+    if grant.user_id != user_id {
+        return Err("会话授权不属于当前账号，拒绝静默配对请求".to_string());
+    }
+    if grant.target_device_id != target_device_id {
+        return Err("目标设备与会话授权不匹配，拒绝静默配对请求".to_string());
+    }
+    if grant.revoked {
+        return Err("会话授权已被撤销，拒绝静默配对请求".to_string());
+    }
+    if grant.expires_at <= Utc::now() {
+        return Err("会话授权已过期，拒绝静默配对请求".to_string());
+    }
+    Ok(grant)
 }
 
 pub fn apply_online_status(devices: &mut [DeviceInfo], online_ids: &HashSet<String>) {
