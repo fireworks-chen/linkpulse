@@ -10,7 +10,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::rand_core::OsRng;
@@ -55,12 +55,62 @@ fn default_alt_key_map() -> String {
     "Option".to_string()
 }
 
-/// Atomically writes bytes to `path` via a unique sibling temporary file + `sync_all` + rename.
-pub(crate) fn write_bytes_atomic(
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `src_wide` and `dst_wide` are valid null-terminated UTF-16 slices alive across the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn write_bytes_atomic_with_replacer<F>(
     path: &Path,
     content: &[u8],
     restrict_owner_only: bool,
-) -> Result<(), String> {
+    replacer: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -100,19 +150,36 @@ pub(crate) fn write_bytes_atomic(
         return Err(format!("写入临时持久化文件失败 ({}): {err}", path.display()));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        // On Windows, replacing an existing file can occasionally fail if a reader briefly holds a handle.
-        let _ = fs::remove_file(path);
-        if let Err(err2) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "原子替换持久化文件失败 ({}): {err} / {err2}",
-                path.display()
-            ));
+    // Atomically replace destination WITHOUT ever deleting the prior good file first.
+    if let Err(err) = replacer(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "原子替换持久化文件失败 ({}): {err}",
+            path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
         }
     }
 
     Ok(())
+}
+
+/// Atomically writes bytes to `path` via a unique sibling temporary file + `sync_all` + atomic
+/// replacement (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on
+/// Windows, `fs::rename` on Unix), never pre-deleting the previous destination file.
+pub(crate) fn write_bytes_atomic(
+    path: &Path,
+    content: &[u8],
+    restrict_owner_only: bool,
+) -> Result<(), String> {
+    write_bytes_atomic_with_replacer(path, content, restrict_owner_only, replace_file_atomic)
 }
 
 /// Atomically serializes `value` as pretty JSON and writes it to `path`.
@@ -638,8 +705,16 @@ struct PersistedClientLock {
     updated_at: DateTime<Utc>,
 }
 
+enum LoadedLockRecord {
+    Unconfigured,
+    Valid(PersistedClientLock),
+    Corrupted(String),
+}
+
 struct ClientLockInner {
     record: Option<PersistedClientLock>,
+    corrupted: bool,
+    corruption_reason: Option<String>,
     failed_attempts: u32,
     cooldown_until: Option<Instant>,
 }
@@ -648,9 +723,17 @@ struct ClientLockInner {
 ///
 /// Uses Argon2id v0x13 with OWASP-recommended parameters (19 MiB memory, 2 iterations, 1 lane)
 /// and fresh per-password CSPRNG salts (`OsRng`). Plaintext passwords are never stored.
+///
+/// Security invariants (C16 & I17):
+/// - Any existing `client_lock.json` that cannot be stat'd, read, parsed, or validated as a
+///   complete Argon2id PHC record fails CLOSED (`enabled: true, locked: true, corrupted: true`)
+///   and NEVER degrades to unlocked/unconfigured.
+/// - All state transitions (`set_password`, `verify`, `lock_now`, `clear`) are serialized under
+///   a single `Mutex<ClientLockInner>` held across cooldown checks, Argon2id verification,
+///   failed-attempt accounting, atomic disk replacement, and in-memory state commits.
 pub(crate) struct ClientLockStore {
     path: PathBuf,
-    inner: RwLock<ClientLockInner>,
+    inner: Mutex<ClientLockInner>,
 }
 
 fn build_argon2id() -> Result<Argon2<'static>, String> {
@@ -677,61 +760,138 @@ fn validate_lock_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_valid_argon2id_phc(phc: &str) -> bool {
+    if !phc.starts_with("$argon2id$") {
+        return false;
+    }
+    let Ok(parsed) = PasswordHash::new(phc) else {
+        return false;
+    };
+    parsed.algorithm.as_str() == "argon2id"
+        && parsed.salt.is_some()
+        && parsed.hash.is_some()
+        && Params::try_from(&parsed).is_ok()
+}
+
 impl ClientLockStore {
     pub(crate) fn open(data_dir: impl AsRef<Path>) -> Self {
         let path = data_dir.as_ref().join(CLIENT_LOCK_FILENAME);
-        let record = Self::load_record(&path);
+        let (record, corrupted, corruption_reason) = match Self::load_record(&path) {
+            LoadedLockRecord::Unconfigured => (None, false, None),
+            LoadedLockRecord::Valid(rec) => (Some(rec), false, None),
+            LoadedLockRecord::Corrupted(reason) => (None, true, Some(reason)),
+        };
         Self {
             path,
-            inner: RwLock::new(ClientLockInner {
+            inner: Mutex::new(ClientLockInner {
                 record,
+                corrupted,
+                corruption_reason,
                 failed_attempts: 0,
                 cooldown_until: None,
             }),
         }
     }
 
-    fn load_record(path: &Path) -> Option<PersistedClientLock> {
-        if !path.exists() {
-            return None;
+    fn load_record(path: &Path) -> LoadedLockRecord {
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return LoadedLockRecord::Unconfigured;
+            }
+            Err(err) => {
+                tracing::error!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to stat client_lock.json; failing closed as corrupted/locked"
+                );
+                return LoadedLockRecord::Corrupted(format!("无法访问客户端锁文件: {err}"));
+            }
+            Ok(meta) => {
+                if !meta.is_file() {
+                    tracing::error!(
+                        path = %path.display(),
+                        "client_lock.json is not a regular file; failing closed as corrupted/locked"
+                    );
+                    return LoadedLockRecord::Corrupted(
+                        "客户端锁文件不是常规文件".to_string(),
+                    );
+                }
+            }
         }
+
         let raw = match fs::read_to_string(path) {
             Ok(content) => content,
             Err(err) => {
-                tracing::warn!(
+                tracing::error!(
                     path = %path.display(),
                     error = %err,
-                    "Failed to read client_lock.json"
+                    "Failed to read client_lock.json; failing closed as corrupted/locked"
                 );
-                return None;
+                return LoadedLockRecord::Corrupted(format!("读取客户端锁文件失败: {err}"));
             }
         };
+
         let rec = match serde_json::from_str::<PersistedClientLock>(&raw) {
             Ok(parsed) => parsed,
             Err(err) => {
-                tracing::warn!(
+                tracing::error!(
                     path = %path.display(),
                     error = %err,
-                    "Failed to parse client_lock.json"
+                    "Failed to parse client_lock.json; failing closed as corrupted/locked"
                 );
-                return None;
+                return LoadedLockRecord::Corrupted(format!("解析客户端锁文件 JSON 失败: {err}"));
             }
         };
-        // Reject non-Argon2id or unparseable PHC strings fail-closed.
-        if !rec.password_hash.starts_with("$argon2id$")
-            || PasswordHash::new(&rec.password_hash).is_err()
-        {
-            tracing::warn!(
+
+        if rec.version != CLIENT_LOCK_SCHEMA_VERSION {
+            tracing::error!(
                 path = %path.display(),
-                "Ignoring client_lock.json with invalid Argon2id PHC hash"
+                version = rec.version,
+                "Unsupported client_lock.json schema version; failing closed as corrupted/locked"
             );
-            return None;
+            return LoadedLockRecord::Corrupted(format!(
+                "不支持的客户端锁文件版本: {}",
+                rec.version
+            ));
         }
-        Some(rec)
+
+        if rec.algorithm != "argon2id" {
+            tracing::error!(
+                path = %path.display(),
+                algorithm = %rec.algorithm,
+                "Unknown client_lock.json hash algorithm; failing closed as corrupted/locked"
+            );
+            return LoadedLockRecord::Corrupted(format!(
+                "不支持的客户端锁哈希算法: {}",
+                rec.algorithm
+            ));
+        }
+
+        // Reject non-Argon2id or malformed/incomplete PHC strings fail-closed.
+        if !is_valid_argon2id_phc(&rec.password_hash) {
+            tracing::error!(
+                path = %path.display(),
+                "Invalid Argon2id PHC hash in client_lock.json; failing closed as corrupted/locked"
+            );
+            return LoadedLockRecord::Corrupted(
+                "客户端锁文件中的 Argon2id PHC 哈希无效或已损坏".to_string(),
+            );
+        }
+
+        LoadedLockRecord::Valid(rec)
     }
 
-    fn status_from_record(rec: Option<&PersistedClientLock>) -> ClientLockStatus {
-        match rec {
+    fn status_from_inner(inner: &ClientLockInner) -> ClientLockStatus {
+        if inner.corrupted {
+            return ClientLockStatus {
+                enabled: true,
+                locked: true,
+                corrupted: true,
+                algorithm: "argon2id".to_string(),
+                updated_at: None,
+            };
+        }
+        match inner.record.as_ref() {
             Some(r) => ClientLockStatus {
                 enabled: true,
                 locked: r.locked,
@@ -749,6 +909,16 @@ impl ClientLockStore {
         }
     }
 
+    fn corrupted_error(inner: &ClientLockInner) -> String {
+        match inner.corruption_reason.as_deref() {
+            Some(detail) if !detail.is_empty() => format!(
+                "客户端锁定状态文件损坏（{detail}），已按安全策略保持锁定，请先修复或重置本地锁定状态"
+            ),
+            _ => "客户端锁定状态文件损坏，已按安全策略保持锁定，请先修复或重置本地锁定状态"
+                .to_string(),
+        }
+    }
+
     fn check_cooldown(inner: &ClientLockInner) -> Result<(), String> {
         if let Some(until) = inner.cooldown_until {
             let now = Instant::now();
@@ -762,41 +932,52 @@ impl ClientLockStore {
         Ok(())
     }
 
+    fn record_failed_attempt(inner: &mut ClientLockInner) {
+        inner.failed_attempts = inner.failed_attempts.saturating_add(1);
+        if inner.failed_attempts >= CLIENT_LOCK_MAX_FAILED_ATTEMPTS {
+            inner.cooldown_until =
+                Some(Instant::now() + Duration::from_secs(CLIENT_LOCK_COOLDOWN_SECS));
+            inner.failed_attempts = 0;
+        }
+    }
+
     fn verify_hash(password: &str, phc_hash: &str) -> Result<bool, String> {
+        if !is_valid_argon2id_phc(phc_hash) {
+            return Err("本地客户端锁密码哈希损坏或算法不受支持".to_string());
+        }
         let parsed = PasswordHash::new(phc_hash)
             .map_err(|err| format!("本地客户端锁密码哈希损坏: {err}"))?;
-        if parsed.algorithm.as_str() != "argon2id" {
-            return Err("不支持的客户端锁哈希算法".to_string());
-        }
         let argon2 = build_argon2id()?;
         Ok(argon2.verify_password(password.as_bytes(), &parsed).is_ok())
     }
 
     pub(crate) fn status(&self) -> ClientLockStatus {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        Self::status_from_record(guard.record.as_ref())
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::status_from_inner(&guard)
     }
 
     /// Central Rust-side lock guard invoked before sensitive desktop IPC operations.
     pub(crate) fn require_unlocked(&self) -> Result<(), String> {
-        let st = self.status();
-        if st.corrupted {
-            return Err("客户端锁定状态文件损坏，已按安全策略保持锁定，请先修复或重置本地锁定状态".to_string());
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.corrupted {
+            return Err(Self::corrupted_error(&guard));
         }
-        if st.enabled && st.locked {
+        if guard.record.as_ref().is_some_and(|r| r.locked) {
             return Err("客户端当前已锁定，请先输入锁定密码解锁后再执行该操作".to_string());
         }
         Ok(())
     }
 
-    /// Sets or updates the Argon2id client lock password (refuses overwrite while locked).
+    /// Sets or updates the Argon2id client lock password (serialized; refuses overwrite while
+    /// locked or corrupted).
     pub(crate) fn set_password(&self, password: &str) -> Result<ClientLockStatus, String> {
         validate_lock_password(password)?;
-        {
-            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if guard.record.as_ref().is_some_and(|r| r.locked) {
-                return Err("客户端当前处于锁定状态，请先输入原密码解锁后再修改锁定密码".to_string());
-            }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.corrupted {
+            return Err(Self::corrupted_error(&guard));
+        }
+        if guard.record.as_ref().is_some_and(|r| r.locked) {
+            return Err("客户端当前处于锁定状态，请先输入原密码解锁后再修改锁定密码".to_string());
         }
 
         let argon2 = build_argon2id()?;
@@ -814,95 +995,95 @@ impl ClientLockStore {
             updated_at: Utc::now(),
         };
 
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if guard.record.as_ref().is_some_and(|r| r.locked) {
-            return Err("客户端当前处于锁定状态，请先输入原密码解锁后再修改锁定密码".to_string());
-        }
         write_json_atomic(&self.path, &record, true)?;
         guard.record = Some(record);
+        guard.corrupted = false;
+        guard.corruption_reason = None;
         guard.failed_attempts = 0;
         guard.cooldown_until = None;
-        Ok(Self::status_from_record(guard.record.as_ref()))
+        Ok(Self::status_from_inner(&guard))
     }
 
-    /// Verifies `password` in constant time against the persisted Argon2id hash and unlocks on success.
+    /// Verifies `password` in constant time against the persisted Argon2id hash and unlocks on
+    /// success (fully serialized across cooldown check, Argon2id verification, atomic write, and
+    /// in-memory record update).
     pub(crate) fn verify(&self, password: &str) -> Result<bool, String> {
-        let phc = {
-            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            Self::check_cooldown(&guard)?;
-            let Some(ref rec) = guard.record else {
-                return Err("尚未设置客户端锁定密码".to_string());
-            };
-            rec.password_hash.clone()
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.corrupted {
+            return Err(Self::corrupted_error(&guard));
+        }
+        Self::check_cooldown(&guard)?;
+        let Some(ref rec) = guard.record else {
+            return Err("尚未设置客户端锁定密码".to_string());
         };
+        let phc = rec.password_hash.clone();
 
         let matched = Self::verify_hash(password, &phc)?;
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if matched {
-            guard.failed_attempts = 0;
-            guard.cooldown_until = None;
-            if let Some(ref mut rec) = guard.record {
-                if rec.locked {
-                    rec.locked = false;
-                    rec.updated_at = Utc::now();
-                    write_json_atomic(&self.path, rec, true)?;
+            if let Some(ref existing) = guard.record {
+                if existing.locked {
+                    let mut unlocked = existing.clone();
+                    unlocked.locked = false;
+                    unlocked.updated_at = Utc::now();
+                    write_json_atomic(&self.path, &unlocked, true)?;
+                    guard.record = Some(unlocked);
                 }
             }
+            guard.failed_attempts = 0;
+            guard.cooldown_until = None;
             Ok(true)
         } else {
-            guard.failed_attempts = guard.failed_attempts.saturating_add(1);
-            if guard.failed_attempts >= CLIENT_LOCK_MAX_FAILED_ATTEMPTS {
-                guard.cooldown_until =
-                    Some(Instant::now() + Duration::from_secs(CLIENT_LOCK_COOLDOWN_SECS));
-                guard.failed_attempts = 0;
-            }
+            Self::record_failed_attempt(&mut guard);
             Ok(false)
         }
     }
 
-    /// Immediately locks the client if a lock password is configured.
+    /// Immediately locks the client if a lock password is configured (refuses to overwrite
+    /// corrupted state).
     pub(crate) fn lock_now(&self) -> Result<ClientLockStatus, String> {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let Some(ref mut rec) = guard.record else {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.corrupted {
+            return Err(Self::corrupted_error(&guard));
+        }
+        let Some(ref existing) = guard.record else {
             return Err("尚未设置客户端锁定密码，请先设置后再锁定".to_string());
         };
-        rec.locked = true;
-        rec.updated_at = Utc::now();
-        write_json_atomic(&self.path, rec, true)?;
-        Ok(Self::status_from_record(Some(rec)))
+        let mut locked = existing.clone();
+        locked.locked = true;
+        locked.updated_at = Utc::now();
+        write_json_atomic(&self.path, &locked, true)?;
+        guard.record = Some(locked);
+        Ok(Self::status_from_inner(&guard))
     }
 
-    /// Verifies `current_password` before removing the client lock password hash from disk.
+    /// Verifies `current_password` before removing the client lock password hash from disk
+    /// (fully serialized so stale passwords can never clear a concurrently updated password).
     pub(crate) fn clear(&self, current_password: &str) -> Result<ClientLockStatus, String> {
-        let phc = {
-            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            Self::check_cooldown(&guard)?;
-            let Some(ref rec) = guard.record else {
-                return Ok(Self::status_from_record(None));
-            };
-            rec.password_hash.clone()
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.corrupted {
+            return Err(Self::corrupted_error(&guard));
+        }
+        Self::check_cooldown(&guard)?;
+        let Some(ref rec) = guard.record else {
+            return Ok(Self::status_from_inner(&guard));
         };
+        let phc = rec.password_hash.clone();
 
         let matched = Self::verify_hash(current_password, &phc)?;
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if !matched {
-            guard.failed_attempts = guard.failed_attempts.saturating_add(1);
-            if guard.failed_attempts >= CLIENT_LOCK_MAX_FAILED_ATTEMPTS {
-                guard.cooldown_until =
-                    Some(Instant::now() + Duration::from_secs(CLIENT_LOCK_COOLDOWN_SECS));
-                guard.failed_attempts = 0;
-            }
+            Self::record_failed_attempt(&mut guard);
             return Err("当前锁定密码不正确，无法清除客户端锁定".to_string());
         }
 
-        if self.path.exists() {
-            fs::remove_file(&self.path)
-                .map_err(|err| format!("删除客户端锁文件失败: {err}"))?;
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("删除客户端锁文件失败: {err}")),
         }
         guard.record = None;
         guard.failed_attempts = 0;
         guard.cooldown_until = None;
-        Ok(Self::status_from_record(None))
+        Ok(Self::status_from_inner(&guard))
     }
 }
 
@@ -1072,6 +1253,230 @@ mod tests {
         assert!(!cleared.locked);
         assert_eq!(cleared.algorithm, "none");
         assert!(!dir.join(CLIENT_LOCK_FILENAME).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_lock_corrupted_or_invalid_file_fails_closed_locked() {
+        let cases: &[(&str, &str)] = &[
+            ("invalid-json", "{not valid json"),
+            (
+                "unknown-algorithm",
+                r#"{"version":1,"algorithm":"sha256","password_hash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locked":false,"updated_at":"2026-12-27T00:00:00Z"}"#,
+            ),
+            (
+                "invalid-phc",
+                r#"{"version":1,"algorithm":"argon2id","password_hash":"$argon2id$corrupted-phc","locked":false,"updated_at":"2026-12-27T00:00:00Z"}"#,
+            ),
+            (
+                "incomplete-phc-no-hash",
+                r#"{"version":1,"algorithm":"argon2id","password_hash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0","locked":false,"updated_at":"2026-12-27T00:00:00Z"}"#,
+            ),
+            (
+                "wrong-phc-alg",
+                r#"{"version":1,"algorithm":"argon2id","password_hash":"$argon2i$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locked":false,"updated_at":"2026-12-27T00:00:00Z"}"#,
+            ),
+            (
+                "unsupported-version",
+                r#"{"version":99,"algorithm":"argon2id","password_hash":"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locked":false,"updated_at":"2026-12-27T00:00:00Z"}"#,
+            ),
+        ];
+
+        for (tag, payload) in cases {
+            let dir = temp_dir(&format!("corrupt-{tag}"));
+            fs::write(dir.join(CLIENT_LOCK_FILENAME), payload).expect("write corrupt lock file");
+
+            let store = ClientLockStore::open(&dir);
+            let status = store.status();
+            assert_eq!(
+                status,
+                ClientLockStatus {
+                    enabled: true,
+                    locked: true,
+                    corrupted: true,
+                    algorithm: "argon2id".to_string(),
+                    updated_at: None,
+                },
+                "case `{tag}` must fail closed as corrupted & locked"
+            );
+            assert!(
+                store.require_unlocked().is_err(),
+                "case `{tag}` must fail require_unlocked"
+            );
+            assert!(
+                store.verify("anything").is_err(),
+                "case `{tag}` must reject verify"
+            );
+            assert!(
+                store.set_password("NewPass123").is_err(),
+                "case `{tag}` must refuse set_password overwrite"
+            );
+            assert!(
+                store.clear("anything").is_err(),
+                "case `{tag}` must refuse clear"
+            );
+            assert!(
+                store.lock_now().is_err(),
+                "case `{tag}` must refuse lock_now overwrite"
+            );
+            assert!(store.status().corrupted && store.status().locked);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Directory at client_lock.json path (unreadable regular file) must also fail closed.
+        let dir = temp_dir("corrupt-dir");
+        fs::create_dir_all(dir.join(CLIENT_LOCK_FILENAME)).expect("create blocking dir");
+        let store = ClientLockStore::open(&dir);
+        assert!(store.status().corrupted);
+        assert!(store.status().locked);
+        assert!(store.status().enabled);
+        assert_eq!(store.status().algorithm, "argon2id");
+        assert!(store.status().updated_at.is_none());
+        assert!(store.require_unlocked().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_bytes_atomic_preserves_previous_file_on_replacement_failure() {
+        let dir = temp_dir("atomic-preserve");
+        let target = dir.join("state.json");
+        let original = br#"{"version":1,"status":"good"}"#;
+        write_bytes_atomic(&target, original, true).expect("initial atomic write");
+        assert_eq!(fs::read(&target).expect("read original"), original);
+
+        // Simulated replacement failure MUST preserve `target` intact and remove the temp file.
+        let err = write_bytes_atomic_with_replacer(
+            &target,
+            br#"{"version":2,"status":"replacement"}"#,
+            true,
+            |_tmp, _dst| Err(std::io::Error::other("simulated atomic replace failure")),
+        )
+        .expect_err("simulated failure must propagate");
+        assert!(err.contains("原子替换持久化文件失败"));
+        assert_eq!(
+            fs::read(&target).expect("original file must remain untouched"),
+            original
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files must be cleaned up on failure");
+
+        // On Windows, holding an exclusive non-shared handle causes MoveFileExW to fail
+        // without ever deleting `target`.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _exclusive_handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&target)
+                .expect("open target with exclusive share_mode(0)");
+            let os_err = write_json_atomic(&target, &json!({ "version": 3 }), true)
+                .expect_err("MoveFileExW against exclusive handle must fail");
+            assert!(os_err.contains("原子替换持久化文件失败"));
+            drop(_exclusive_handle);
+            assert_eq!(
+                fs::read(&target).expect("original file must survive OS replace failure"),
+                original
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_lock_serializes_concurrent_set_verify_and_clear_operations() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Concurrent `set_password("pass-B")` vs `clear("pass-A")`:
+        //    Serialization guarantees `clear("pass-A")` can NEVER wipe the newly set `"pass-B"`.
+        for round in 0..4 {
+            let dir = temp_dir(&format!("concurrent-clear-{round}"));
+            let store = Arc::new(ClientLockStore::open(&dir));
+            store.set_password("pass-A-1234").expect("seed pass-A");
+
+            let barrier = Arc::new(Barrier::new(2));
+            let s1 = Arc::clone(&store);
+            let b1 = Arc::clone(&barrier);
+            let t_set = std::thread::spawn(move || {
+                b1.wait();
+                s1.set_password("pass-B-5678")
+            });
+
+            let s2 = Arc::clone(&store);
+            let b2 = Arc::clone(&barrier);
+            let t_clear = std::thread::spawn(move || {
+                b2.wait();
+                s2.clear("pass-A-1234")
+            });
+
+            let set_res = t_set.join().expect("set thread");
+            let clear_res = t_clear.join().expect("clear thread");
+
+            // In EVERY valid serial schedule:
+            // - Schedule 1 (set then clear): set=Ok, clear=Err (pass-A stale), final lock has pass-B.
+            // - Schedule 2 (clear then set): clear=Ok, set=Ok, final lock has pass-B.
+            // NEVER can pass-B be cleared by stale pass-A!
+            assert!(set_res.is_ok(), "set_password must succeed: {set_res:?}");
+            let st = store.status();
+            assert!(
+                st.enabled && !st.corrupted,
+                "newly set pass-B must remain active (clear_res={clear_res:?})"
+            );
+            assert!(
+                store.verify("pass-B-5678").expect("verify pass-B"),
+                "pass-B must verify cleanly after concurrent clear(pass-A)"
+            );
+            assert!(
+                !store.verify("pass-A-1234").expect("verify stale pass-A"),
+                "stale pass-A must NOT verify"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Concurrent wrong-password verifications accurately enforce cooldown with no lost increments.
+        let dir = temp_dir("concurrent-cooldown");
+        let store = Arc::new(ClientLockStore::open(&dir));
+        store.set_password("Correct#99").expect("seed password");
+        store.lock_now().expect("lock store");
+
+        let total_threads = CLIENT_LOCK_MAX_FAILED_ATTEMPTS as usize + 1;
+        let barrier = Arc::new(Barrier::new(total_threads));
+        let handles: Vec<_> = (0..total_threads)
+            .map(|_| {
+                let s = Arc::clone(&store);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    s.verify("Wrong#00")
+                })
+            })
+            .collect();
+
+        let mut false_count = 0usize;
+        let mut cooldown_err_count = 0usize;
+        for h in handles {
+            match h.join().expect("verify thread") {
+                Ok(false) => false_count += 1,
+                Err(msg) if msg.contains("错误次数过多") => cooldown_err_count += 1,
+                other => panic!("unexpected concurrent verify result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            false_count, CLIENT_LOCK_MAX_FAILED_ATTEMPTS as usize,
+            "exactly max failed attempts should execute before cooldown engages"
+        );
+        assert_eq!(
+            cooldown_err_count, 1,
+            "the 6th concurrent attempt must hit cooldown"
+        );
+        assert!(store.status().locked);
 
         let _ = fs::remove_dir_all(&dir);
     }

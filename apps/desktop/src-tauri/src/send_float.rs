@@ -4,15 +4,20 @@
 //! Security & UX invariants:
 //! - The lightweight borderless always-on-top `"send-float"` overlay window is ONLY created and
 //!   shown when ALL of the following hold:
-//!   1. An active incoming hosted session exists (`active_hosted_session == true`),
-//!   2. File transfer permission is granted for that hosted session (`file_permission_granted == true`),
+//!   1. An active incoming hosted session exists (`active_hosted_session == true`) with a live
+//!      authenticated `active_peer_id`,
+//!   2. Live directional `file_upload_granted == true` (and `file_permission_granted == true`)
+//!      for THAT hosted session (never broad client-wide preferences),
 //!   3. User preference `drag_drop_float_enabled == true`,
 //!   4. The session has not been revoked (`revoked == false`).
-//! - Whenever the hosted session ends, file permission is removed, the preference is turned off,
-//!   or the session is revoked, the overlay window is immediately hidden & destroyed.
-//! - `resolve_safe_receive_dir` strictly blocks `..` traversal, absolute escapes, Windows drive
-//!   prefix / UNC injection, NUL bytes, and symlink escapes outside the configured ordinary-user root.
+//! - Whenever the hosted session ends, directional upload permission is removed, the active
+//!   peer/session changes, the preference is turned off, or the session is revoked, the overlay
+//!   window is immediately hidden & destroyed.
+//! - `resolve_safe_receive_dir` (and `resolve_safe_receive_path_within`) strictly validate path
+//!   normalization, traversal (`..`), absolute/drive/UNC escapes, NUL bytes, and symlink escapes
+//!   WITHOUT performing any `fs::create_dir_all` or filesystem side effect.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
@@ -26,14 +31,21 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use uuid::Uuid;
 
 pub const SEND_FLOAT_WINDOW_LABEL: &str = "send-float";
+pub const SEND_FLOAT_WINDOW_URL: &str = "index.html?window=send-float";
+pub const SEND_FLOAT_STATE_EVENT_NAME: &str = "linkpulse://send-float-state";
 pub const TRANSFER_EVENT_NAME: &str = "linkpulse://transfer-event";
 
 /// Real-time gate state controlling whether the host-side send-float overlay may be displayed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Tracks the live hosted session's directional `file_upload_granted`, `session_id`,
+/// `active_peer_id`, preference flag, and revocation status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SendFloatGateState {
     pub(crate) active_hosted_session: bool,
+    pub(crate) session_id: Option<Uuid>,
     pub(crate) active_peer_id: Option<String>,
     pub(crate) file_permission_granted: bool,
+    pub(crate) file_upload_granted: bool,
     pub(crate) drag_drop_float_enabled: bool,
     pub(crate) revoked: bool,
 }
@@ -42,8 +54,10 @@ impl Default for SendFloatGateState {
     fn default() -> Self {
         Self {
             active_hosted_session: false,
+            session_id: None,
             active_peer_id: None,
             file_permission_granted: false,
+            file_upload_granted: false,
             drag_drop_float_enabled: true,
             revoked: false,
         }
@@ -61,8 +75,17 @@ pub(crate) fn evaluate_send_float_gate(state: &SendFloatGateState) -> Result<(),
     if !state.active_hosted_session {
         return Err("当前无活跃的被控会话，无法显示被控端发送浮窗".to_string());
     }
-    if !state.file_permission_granted {
-        return Err("当前被控会话未开启文件传输权限，已禁用被控端发送浮窗".to_string());
+    if state
+        .active_peer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Err("当前被控会话缺少已认证的对端设备标识，已禁用被控端发送浮窗".to_string());
+    }
+    if !state.file_permission_granted || !state.file_upload_granted {
+        return Err("当前被控会话未开启定向文件上传权限，已禁用被控端发送浮窗".to_string());
     }
     Ok(())
 }
@@ -146,8 +169,86 @@ impl SendFloatController {
         evaluate_send_float_gate(&guard.gate)
     }
 
+    /// Authorizes a host-side drop submission strictly against the live hosted session's
+    /// active status, non-revocation, directional upload grant, and exact target peer ID.
+    #[allow(dead_code)]
+    pub(crate) fn authorize_drop_for_peer(&self, target_peer: &str) -> Result<(), String> {
+        let peer = target_peer.trim();
+        if peer.is_empty() {
+            return Err("目标对端设备标识不能为空，已拒绝发送浮窗拖拽传输".to_string());
+        }
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        evaluate_send_float_gate(&guard.gate)?;
+        if guard.gate.active_peer_id.as_deref() != Some(peer) {
+            return Err(format!(
+                "当前活跃被控会话的对端与请求目标（{peer}）不匹配，已拒绝发送浮窗拖拽传输"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Updates the live hosted session gate with explicit `session_id`, `peer_device_id`, and
+    /// directional `file_upload_granted` authorization.
+    ///
+    /// Immediately hides and destroys the send-float overlay whenever the session ends,
+    /// directional upload authorization is lost/changed, the active session/peer changes,
+    /// or revocation occurs.
+    pub(crate) fn sync_hosted_session(
+        &self,
+        active_hosted_session: bool,
+        session_id: Option<Uuid>,
+        peer_device_id: Option<String>,
+        file_upload_granted: bool,
+        revoked: bool,
+        app_handle: Option<&AppHandle>,
+    ) -> bool {
+        let normalized_peer = if active_hosted_session && !revoked {
+            peer_device_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let normalized_session = if active_hosted_session && !revoked && normalized_peer.is_some() {
+            session_id
+        } else {
+            None
+        };
+        let effective_active = active_hosted_session && !revoked && normalized_peer.is_some();
+        let effective_upload = effective_active && file_upload_granted;
+
+        let (should_destroy, snapshot) = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let session_or_peer_changed = guard.gate.active_peer_id != normalized_peer
+                || guard.gate.session_id != normalized_session;
+            let direction_revoked = guard.gate.file_upload_granted && !effective_upload;
+
+            guard.gate.active_hosted_session = effective_active;
+            guard.gate.session_id = normalized_session;
+            guard.gate.active_peer_id = normalized_peer;
+            guard.gate.file_permission_granted = effective_upload;
+            guard.gate.file_upload_granted = effective_upload;
+            guard.gate.revoked = revoked;
+
+            let gate_ok = evaluate_send_float_gate(&guard.gate).is_ok();
+            let destroy = !gate_ok || session_or_peer_changed || direction_revoked;
+            if destroy {
+                guard.visible = false;
+            }
+            (destroy, guard.gate.clone())
+        };
+
+        if let Some(app) = app_handle {
+            if should_destroy {
+                destroy_send_float_window(app);
+            }
+            let _ = app.emit(SEND_FLOAT_STATE_EVENT_NAME, &snapshot);
+        }
+        self.is_visible()
+    }
+
     /// Updates the live hosted session gate and automatically destroys the overlay when
-    /// the session ends, file permission is dropped, or the session is revoked.
+    /// the session ends, directional upload permission is dropped, or the session is revoked.
     pub(crate) fn sync_host_session(
         &self,
         active_hosted_session: bool,
@@ -156,32 +257,83 @@ impl SendFloatController {
         revoked: bool,
         app_handle: Option<&AppHandle>,
     ) -> bool {
-        let should_destroy = {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            guard.gate.active_hosted_session = active_hosted_session;
-            guard.gate.active_peer_id = if active_hosted_session {
-                active_peer_id
+        let current_session_id = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let same_peer = guard.gate.active_peer_id.as_deref()
+                == active_peer_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+            if active_hosted_session && !revoked && same_peer {
+                guard.gate.session_id
             } else {
                 None
-            };
-            guard.gate.file_permission_granted = file_permission_granted;
-            guard.gate.revoked = revoked;
-
-            let gate_ok = evaluate_send_float_gate(&guard.gate).is_ok();
-            if !gate_ok {
-                guard.visible = false;
-                true
-            } else {
-                false
             }
         };
+        self.sync_hosted_session(
+            active_hosted_session,
+            current_session_id,
+            active_peer_id,
+            file_permission_granted,
+            revoked,
+            app_handle,
+        )
+    }
 
-        if should_destroy {
+    /// Targeted teardown invoked when a server-pushed `SessionGrantRevoked` arrives.
+    ///
+    /// Returns `true` if the send-float belonged to the revoked session (or had an untracked
+    /// active hosted session matching `revoked_target_device_id`) and was torn down.
+    pub(crate) fn on_session_grant_revoked(
+        &self,
+        revoked_session_id: Uuid,
+        revoked_target_device_id: Option<&str>,
+        local_device_id: Option<&str>,
+        app_handle: Option<&AppHandle>,
+    ) -> bool {
+        let (matched, snapshot) = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let matches_session = match guard.gate.session_id {
+                Some(active_sid) => active_sid == revoked_session_id,
+                None => {
+                    if !guard.gate.active_hosted_session {
+                        false
+                    } else {
+                        match (
+                            revoked_target_device_id.map(str::trim).filter(|s| !s.is_empty()),
+                            local_device_id.map(str::trim).filter(|s| !s.is_empty()),
+                        ) {
+                            (Some(target), Some(local)) => {
+                                target == local
+                                    || guard.gate.active_peer_id.as_deref() == Some(target)
+                            }
+                            _ => true,
+                        }
+                    }
+                }
+            };
+
+            if !matches_session {
+                return false;
+            }
+
+            guard.gate.active_hosted_session = false;
+            guard.gate.session_id = None;
+            guard.gate.active_peer_id = None;
+            guard.gate.file_permission_granted = false;
+            guard.gate.file_upload_granted = false;
+            guard.gate.revoked = true;
+            guard.visible = false;
+            (true, guard.gate.clone())
+        };
+
+        if matched {
             if let Some(app) = app_handle {
                 destroy_send_float_window(app);
+                let _ = app.emit(SEND_FLOAT_STATE_EVENT_NAME, &snapshot);
             }
         }
-        self.is_visible()
+        matched
     }
 
     /// Updates the `drag_drop_float_enabled` preference live; disabling immediately tears down the overlay.
@@ -190,21 +342,23 @@ impl SendFloatController {
         enabled: bool,
         app_handle: Option<&AppHandle>,
     ) -> bool {
-        let should_destroy = {
+        let (should_destroy, snapshot) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             guard.gate.drag_drop_float_enabled = enabled;
-            if !enabled {
+            let destroy = if !enabled {
                 guard.visible = false;
                 true
             } else {
                 false
-            }
+            };
+            (destroy, guard.gate.clone())
         };
 
-        if should_destroy {
-            if let Some(app) = app_handle {
+        if let Some(app) = app_handle {
+            if should_destroy {
                 destroy_send_float_window(app);
             }
+            let _ = app.emit(SEND_FLOAT_STATE_EVENT_NAME, &snapshot);
         }
         self.is_visible()
     }
@@ -215,7 +369,7 @@ impl SendFloatController {
         revoked: bool,
         app_handle: Option<&AppHandle>,
     ) {
-        self.sync_host_session(false, None, false, revoked, app_handle);
+        self.sync_hosted_session(false, None, None, false, revoked, app_handle);
     }
 
     /// Shows or hides/destroys the lightweight borderless always-on-top send-float window.
@@ -262,6 +416,11 @@ impl SendFloatController {
             return Err(reason);
         }
         guard.visible = true;
+        let snapshot = guard.gate.clone();
+        drop(guard);
+        if let Some(app) = app_handle {
+            let _ = app.emit(SEND_FLOAT_STATE_EVENT_NAME, &snapshot);
+        }
         Ok(true)
     }
 }
@@ -277,7 +436,7 @@ fn ensure_send_float_window(app: &AppHandle) -> Result<(), String> {
     let window = WebviewWindowBuilder::new(
         app,
         SEND_FLOAT_WINDOW_LABEL,
-        WebviewUrl::App("index.html?window=send-float".into()),
+        WebviewUrl::App(SEND_FLOAT_WINDOW_URL.into()),
     )
     .title("瞬连发送浮窗")
     .inner_size(320.0, 184.0)
@@ -397,6 +556,11 @@ pub(crate) fn expand_receive_dir_root(raw: &str, fallback_base: &Path) -> Result
         if matches!(comp, Component::ParentDir) {
             return Err(format!("拒绝路径穿越：接收目录包含「..」（{trimmed}）"));
         }
+        if matches!(comp, Component::Prefix(_)) && !candidate.is_absolute() {
+            return Err(format!(
+                "拒绝路径穿越：接收目录禁止包含相对盘符前缀（{trimmed}）"
+            ));
+        }
     }
     if candidate.is_absolute() {
         Ok(candidate)
@@ -405,32 +569,143 @@ pub(crate) fn expand_receive_dir_root(raw: &str, fallback_base: &Path) -> Result
     }
 }
 
+/// Validates a path lexically against NUL bytes, empty input, `..` traversal, and drive-relative
+/// prefixes without performing any filesystem mutation.
+fn validate_path_no_traversal(path: &Path, label: &str) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    let lossy = path.to_string_lossy();
+    if lossy.contains('\0') {
+        return Err(format!("{label}包含非法空字符"));
+    }
+    for seg in lossy.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(format!("拒绝路径穿越：{label}包含「..」"));
+        }
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!("拒绝路径穿越：{label}包含「..」"));
+        }
+        if matches!(comp, Component::Prefix(_)) && !path.is_absolute() {
+            return Err(format!("拒绝路径穿越：{label}包含非法相对盘符前缀"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a normalized canonical path by canonicalizing the deepest existing ancestor and
+/// appending non-existent normal components, WITHOUT creating any directory on disk.
+///
+/// Rejects broken symlinks, non-directory existing ancestors for nested tails, and inaccessible
+/// roots fail-closed.
+fn canonicalize_without_create(path: &Path) -> Result<PathBuf, String> {
+    validate_path_no_traversal(path, "接收路径")?;
+
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("获取当前工作目录失败: {err}"))?
+            .join(path)
+    };
+
+    // Strip `.` components cleanly before probing the filesystem.
+    let mut normalized = PathBuf::new();
+    for comp in anchored.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                return Err("拒绝路径穿越：规范化路径包含「..」".to_string());
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut probe = normalized;
+    let mut missing_tail: Vec<OsString> = Vec::new();
+
+    let canonical_ancestor = loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(_) => {
+                // `probe` exists (or is a symlink): canonicalize it so any symlink/junction is
+                // resolved and broken symlinks fail closed immediately.
+                let canon = fs::canonicalize(&probe).map_err(|err| {
+                    format!("规范化接收路径失败（可能为损坏的符号链接）({}): {err}", probe.display())
+                })?;
+                break canon;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
+                    return Err(format!(
+                        "安全接收路径根部不存在或不可访问 ({})",
+                        path.display()
+                    ));
+                };
+                let Some(parent) = probe.parent().map(Path::to_path_buf) else {
+                    return Err(format!(
+                        "安全接收路径根部不存在或不可访问 ({})",
+                        path.display()
+                    ));
+                };
+                if parent == probe {
+                    return Err(format!(
+                        "安全接收路径根部不存在或不可访问 ({})",
+                        path.display()
+                    ));
+                }
+                missing_tail.push(name);
+                probe = parent;
+            }
+            Err(err) => {
+                return Err(format!("访问接收路径失败 ({}): {err}", probe.display()));
+            }
+        }
+    };
+
+    if !missing_tail.is_empty() {
+        let ancestor_meta = fs::metadata(&canonical_ancestor).map_err(|err| {
+            format!(
+                "读取接收路径父目录元数据失败 ({}): {err}",
+                canonical_ancestor.display()
+            )
+        })?;
+        if !ancestor_meta.is_dir() {
+            return Err(format!(
+                "接收路径的既有父级不是目录 ({})",
+                canonical_ancestor.display()
+            ));
+        }
+    }
+
+    let mut resolved = canonical_ancestor;
+    for part in missing_tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 /// Resolves and strictly confines a target path inside `configured_root` to prevent
 /// directory traversal (`..`), absolute/drive escape, and symlink escape.
 ///
-/// Creates `configured_root` if missing so canonical prefix verification always runs against a
-/// concrete ordinary-user directory.
+/// Security invariant (I19): performs ZERO `fs::create_dir_all` or filesystem side effects;
+/// lexical validation, normalization, and canonical containment checks always complete read-only.
 pub(crate) fn resolve_safe_receive_dir(
     configured_root: &Path,
     sub_rel: Option<&str>,
 ) -> Result<PathBuf, String> {
-    for comp in configured_root.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err("拒绝路径穿越：接收根目录包含「..」".to_string());
-        }
-    }
-    if configured_root.to_string_lossy().contains('\0') {
-        return Err("接收根目录包含非法空字符".to_string());
-    }
+    validate_path_no_traversal(configured_root, "接收根目录")?;
 
-    fs::create_dir_all(configured_root)
-        .map_err(|err| format!("创建安全接收目录失败 ({}): {err}", configured_root.display()))?;
-    let canonical_root = fs::canonicalize(configured_root)
-        .map_err(|err| format!("规范化安全接收目录失败 ({}): {err}", configured_root.display()))?;
-
+    // Validate `sub_rel` purely lexically BEFORE touching the filesystem at all.
     let rel_clean = match sub_rel {
-        Some(raw) if !raw.trim().is_empty() => validate_safe_relative_subpath(raw)?,
-        _ => return Ok(canonical_root),
+        Some(raw) if !raw.trim().is_empty() => Some(validate_safe_relative_subpath(raw)?),
+        _ => None,
+    };
+
+    let canonical_root = canonicalize_without_create(configured_root)?;
+    let Some(rel_clean) = rel_clean else {
+        return Ok(canonical_root);
     };
 
     // Walk component-by-component so existing symlinks cannot escape `canonical_root`.
@@ -439,19 +714,25 @@ pub(crate) fn resolve_safe_receive_dir(
         match comp {
             Component::Normal(part) => {
                 let next = current.join(part);
-                if next.exists() || fs::symlink_metadata(&next).is_ok() {
-                    let canonical_next = fs::canonicalize(&next).map_err(|err| {
-                        format!("解析接收路径失败 ({}): {err}", next.display())
-                    })?;
-                    if !canonical_next.starts_with(&canonical_root) {
-                        return Err(format!(
-                            "拒绝路径穿越：目标路径或其符号链接越出安全接收目录（{}）",
-                            next.display()
-                        ));
+                match fs::symlink_metadata(&next) {
+                    Ok(_) => {
+                        let canonical_next = fs::canonicalize(&next).map_err(|err| {
+                            format!("解析接收路径失败 ({}): {err}", next.display())
+                        })?;
+                        if !canonical_next.starts_with(&canonical_root) {
+                            return Err(format!(
+                                "拒绝路径穿越：目标路径或其符号链接越出安全接收目录（{}）",
+                                next.display()
+                            ));
+                        }
+                        current = canonical_next;
                     }
-                    current = canonical_next;
-                } else {
-                    current = next;
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        current = next;
+                    }
+                    Err(err) => {
+                        return Err(format!("校验接收路径失败 ({}): {err}", next.display()));
+                    }
                 }
             }
             _ => {
@@ -464,6 +745,54 @@ pub(crate) fn resolve_safe_receive_dir(
         return Err("拒绝路径穿越：解析结果越出安全接收目录".to_string());
     }
     Ok(current)
+}
+
+/// Validates and confines an arbitrary destination `candidate` path (relative OR absolute)
+/// strictly inside `configured_root` WITHOUT creating any directory on disk.
+#[allow(dead_code)]
+pub(crate) fn resolve_safe_receive_path_within(
+    configured_root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, String> {
+    validate_path_no_traversal(configured_root, "接收根目录")?;
+    validate_path_no_traversal(candidate, "目标接收路径")?;
+
+    if !candidate.is_absolute() {
+        let candidate_str = candidate
+            .to_str()
+            .ok_or_else(|| "目标接收路径包含无效 UTF-8 字符".to_string())?;
+        return resolve_safe_receive_dir(configured_root, Some(candidate_str));
+    }
+
+    let canonical_root = canonicalize_without_create(configured_root)?;
+    let canonical_candidate = canonicalize_without_create(candidate)?;
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return Err(format!(
+            "拒绝路径穿越：绝对目标路径越出安全接收目录（{}）",
+            candidate.display()
+        ));
+    }
+    Ok(canonical_candidate)
+}
+
+/// Validates strict containment inside `configured_root` FIRST (with zero filesystem side effects)
+/// and ONLY after containment succeeds creates the validated directory on disk.
+#[allow(dead_code)]
+pub(crate) fn ensure_safe_receive_dir(
+    configured_root: &Path,
+    sub_rel: Option<&str>,
+) -> Result<PathBuf, String> {
+    let resolved = resolve_safe_receive_dir(configured_root, sub_rel)?;
+    fs::create_dir_all(&resolved)
+        .map_err(|err| format!("创建安全接收目录失败 ({}): {err}", resolved.display()))?;
+    let canonical_root = fs::canonicalize(configured_root)
+        .map_err(|err| format!("规范化安全接收根目录失败 ({}): {err}", configured_root.display()))?;
+    let canonical_final = fs::canonicalize(&resolved)
+        .map_err(|err| format!("规范化安全接收目录失败 ({}): {err}", resolved.display()))?;
+    if !canonical_final.starts_with(&canonical_root) {
+        return Err("拒绝路径穿越：创建后规范化目录越出安全接收目录".to_string());
+    }
+    Ok(canonical_final)
 }
 
 /// Converts local file paths dropped onto the host send-float overlay into unified
@@ -557,6 +886,115 @@ mod tests {
         ctrl.on_session_ended_or_revoked(false, None);
         assert!(!ctrl.is_visible());
         assert!(!ctrl.gate_state().active_hosted_session);
+    }
+
+    #[test]
+    fn send_float_tracks_directional_upload_session_peer_and_targeted_revocation() {
+        assert_eq!(SEND_FLOAT_WINDOW_URL, "index.html?window=send-float");
+
+        let ctrl = SendFloatController::new(true);
+        let sid_a = Uuid::new_v4();
+        let sid_b = Uuid::new_v4();
+
+        // Active hosted session with missing peer ID -> denied fail-closed.
+        ctrl.sync_hosted_session(true, Some(sid_a), None, true, false, None);
+        assert!(ctrl.set_visible(true, None).is_err());
+        assert!(ctrl.authorize_drop_for_peer("peer-a").is_err());
+
+        // Active hosted session with directional upload = false -> denied.
+        ctrl.sync_hosted_session(true, Some(sid_a), Some("peer-a".to_string()), false, false, None);
+        assert!(ctrl.set_visible(true, None).is_err());
+        assert!(ctrl.authorize_drop_for_peer("peer-a").is_err());
+
+        // Active hosted session with directional upload = true -> allowed ONLY for peer-a.
+        ctrl.sync_hosted_session(true, Some(sid_a), Some("peer-a".to_string()), true, false, None);
+        assert_eq!(ctrl.set_visible(true, None).expect("show for peer-a"), true);
+        assert!(ctrl.authorize_drop_for_peer("peer-a").is_ok());
+        assert!(ctrl.authorize_drop_for_peer("peer-b").is_err());
+        assert!(ctrl.authorize_drop_for_peer("   ").is_err());
+        assert_eq!(ctrl.gate_state().session_id, Some(sid_a));
+        assert!(ctrl.gate_state().file_upload_granted);
+
+        // Unrelated session revocation MUST NOT tear down peer-a's live session!
+        assert!(!ctrl.on_session_grant_revoked(sid_b, Some("host-local"), Some("host-local"), None));
+        assert!(ctrl.is_visible());
+        assert!(ctrl.authorize_drop_for_peer("peer-a").is_ok());
+
+        // Switching to peer-b immediately tears down peer-a's visible overlay (stale peer guard).
+        ctrl.sync_hosted_session(true, Some(sid_b), Some("peer-b".to_string()), true, false, None);
+        assert!(!ctrl.is_visible(), "peer/session change must tear down previous overlay");
+        assert!(ctrl.authorize_drop_for_peer("peer-a").is_err());
+        assert!(ctrl.authorize_drop_for_peer("peer-b").is_ok());
+        assert_eq!(ctrl.set_visible(true, None).expect("re-show for peer-b"), true);
+
+        // Removing directional upload grant immediately hides overlay and rejects drops.
+        ctrl.sync_hosted_session(true, Some(sid_b), Some("peer-b".to_string()), false, false, None);
+        assert!(!ctrl.is_visible());
+        assert!(!ctrl.gate_state().file_upload_granted);
+        assert!(ctrl.authorize_drop_for_peer("peer-b").is_err());
+
+        // Re-granting and receiving targeted SessionGrantRevoked for sid_b tears down immediately.
+        ctrl.sync_hosted_session(true, Some(sid_b), Some("peer-b".to_string()), true, false, None);
+        assert_eq!(ctrl.set_visible(true, None).expect("show again"), true);
+        assert!(ctrl.on_session_grant_revoked(sid_b, Some("host-local"), Some("host-local"), None));
+        assert!(!ctrl.is_visible());
+        assert!(ctrl.gate_state().revoked);
+        assert!(ctrl.authorize_drop_for_peer("peer-b").is_err());
+    }
+
+    #[test]
+    fn resolve_safe_receive_dir_has_zero_filesystem_side_effects_on_rejected_paths() {
+        let sandbox = temp_root("no-side-effects");
+        let root = sandbox.join("receive_root_not_created_yet");
+        let outside_abs = sandbox.join("outside_attacker_dir");
+
+        assert!(!root.exists());
+        assert!(!outside_abs.exists());
+
+        // 1. Traversal sub_rel against non-existent root returns Err AND creates NOTHING on disk.
+        assert!(resolve_safe_receive_dir(&root, Some("../outside_attacker_dir")).is_err());
+        assert!(!root.exists(), "rejected traversal must NOT create receive_root");
+        assert!(!outside_abs.exists(), "rejected traversal must NOT create outside dir");
+
+        // 2. Out-of-root absolute sub_rel returns Err AND creates NOTHING on disk.
+        let outside_str = outside_abs.to_string_lossy().to_string();
+        assert!(resolve_safe_receive_dir(&root, Some(&outside_str)).is_err());
+        assert!(!root.exists(), "rejected absolute escape must NOT create receive_root");
+        assert!(!outside_abs.exists(), "rejected absolute escape must NOT create outside dir");
+
+        // 3. `resolve_safe_receive_path_within` rejects out-of-root absolute path WITHOUT creating it!
+        assert!(resolve_safe_receive_path_within(&root, &outside_abs).is_err());
+        assert!(!root.exists());
+        assert!(!outside_abs.exists());
+
+        // 4. `resolve_safe_receive_dir` on non-existent outside path alone NEVER creates it either!
+        let _ = resolve_safe_receive_dir(&outside_abs, None);
+        assert!(
+            !outside_abs.exists(),
+            "resolve_safe_receive_dir must NEVER create directories as a side effect"
+        );
+
+        // 5. `ensure_safe_receive_dir` rejects traversal/absolute BEFORE calling create_dir_all!
+        assert!(ensure_safe_receive_dir(&root, Some("../../escape")).is_err());
+        assert!(!root.exists());
+        assert!(ensure_safe_receive_dir(&root, Some(&outside_str)).is_err());
+        assert!(!root.exists());
+        assert!(!outside_abs.exists());
+
+        // 6. Valid inside-root absolute path passes containment check without side effects,
+        //    and valid `ensure_safe_receive_dir` creates ONLY inside `root`.
+        let inside_abs = root.join("sub").join("nested");
+        let validated_inside =
+            resolve_safe_receive_path_within(&root, &inside_abs).expect("inside abs path valid");
+        assert!(!root.exists(), "validation alone must remain side-effect-free");
+        assert!(validated_inside.ends_with(Path::new("sub").join("nested")));
+
+        let created = ensure_safe_receive_dir(&root, Some("sub/nested")).expect("create inside root");
+        assert!(created.exists());
+        assert!(created.starts_with(fs::canonicalize(&root).expect("canonical root")));
+        assert!(!outside_abs.exists());
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 
     #[test]
