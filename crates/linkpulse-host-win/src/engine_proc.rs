@@ -23,6 +23,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -40,7 +41,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Child,
-    sync::Mutex,
+    sync::{watch, Mutex, Notify},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -58,9 +59,306 @@ pub const DEFAULT_ENGINE_EXE_NAME: &str = "linkpulse-engine.exe";
 pub const DEFAULT_ENGINE_DATA_DIR: &str = r"C:\ProgramData\LinkPulse\engine";
 pub const DEFAULT_ENGINE_LOG_DIR: &str = r"C:\ProgramData\LinkPulse\logs";
 
+/// Filename of the managed Sunshine/Apollo engine configuration written inside `data_dir`.
+pub const MANAGED_SUNSHINE_CONF_FILENAME: &str = "sunshine.conf";
+/// Sentinel returned by `WTSGetActiveConsoleSessionId()` when no interactive console session exists yet.
+pub const INVALID_CONSOLE_SESSION_ID: u32 = 0xFFFF_FFFF;
+/// Retry interval waiting for an active console session during Windows boot
+/// (aligns with upstream `Apollo/tools/sunshinesvc.cpp`).
+pub const CONSOLE_SESSION_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+/// Default maximum time to wait for an active console session per launch attempt.
+pub const DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 const ENGINE_LOG_FILENAME: &str = "engine.log";
 const ENGINE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_CLIENT_NAME: &str = "LinkPulse Client";
+
+/// Ensures `<data_dir>/sunshine.conf` exists with LinkPulse's managed low-latency and
+/// SudoVDA virtual-display isolation defaults (`isolated_virtual_display_option = enabled`,
+/// `nvenc_intra_refresh = enabled`, `min_log_level = info`) while preserving any existing
+/// port, state file path, and user-supplied configuration entries.
+pub fn ensure_managed_sunshine_conf(data_dir: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(data_dir)?;
+    let conf_path = data_dir.join(MANAGED_SUNSHINE_CONF_FILENAME);
+    let state_path = data_dir.join("sunshine_state.json");
+
+    let port_val = DEFAULT_LINKPULSE_HTTP_PORT.to_string();
+    let state_val = state_path.to_string_lossy().into_owned();
+    let desired: [(&str, &str); 5] = [
+        ("port", port_val.as_str()),
+        ("file_state", state_val.as_str()),
+        ("isolated_virtual_display_option", "enabled"),
+        ("nvenc_intra_refresh", "enabled"),
+        ("min_log_level", "info"),
+    ];
+
+    let existing_raw = if conf_path.is_file() {
+        fs::read_to_string(&conf_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let mut present_keys: BTreeMap<String, bool> = BTreeMap::new();
+    let mut output_lines: Vec<String> = Vec::new();
+    let mut modified = !conf_path.is_file();
+
+    if existing_raw.is_empty() {
+        output_lines.push("# Managed by LinkPulse Host Service".to_string());
+    } else {
+        for raw_line in existing_raw.lines() {
+            let trimmed = raw_line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                if let Some((key, val)) = trimmed.split_once('=') {
+                    let key_lower = key.trim().to_ascii_lowercase();
+                    let val_trimmed = val.trim();
+                    if let Some(&(_, default_val)) =
+                        desired.iter().find(|&&(k, _)| k == key_lower.as_str())
+                    {
+                        if val_trimmed.is_empty() {
+                            output_lines.push(format!("{key_lower} = {default_val}"));
+                            present_keys.insert(key_lower, true);
+                            modified = true;
+                            continue;
+                        }
+                        present_keys.insert(key_lower, true);
+                    }
+                }
+            }
+            output_lines.push(raw_line.to_string());
+        }
+    }
+
+    for &(key, val) in &desired {
+        if !present_keys.contains_key(key) {
+            output_lines.push(format!("{key} = {val}"));
+            modified = true;
+        }
+    }
+
+    if !modified {
+        return Ok(conf_path);
+    }
+
+    let mut rendered = output_lines.join("\n");
+    rendered.push('\n');
+
+    let tmp_path = data_dir.join(format!(
+        "{}.{}.tmp",
+        MANAGED_SUNSHINE_CONF_FILENAME,
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(rendered.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if fs::rename(&tmp_path, &conf_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(&conf_path, rendered.as_bytes())?;
+    }
+
+    Ok(conf_path)
+}
+
+/// Polls `probe_session_id` at `retry_interval` (3s in production, matching upstream
+/// `Apollo/tools/sunshinesvc.cpp`) until an active Windows console session (`!= 0xFFFFFFFF`)
+/// becomes available, `timeout` elapses, or `shutdown_rx` signals service stop.
+pub async fn wait_for_active_console_session<F>(
+    mut probe_session_id: F,
+    retry_interval: Duration,
+    timeout: Duration,
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
+    wake_notify: Option<Arc<Notify>>,
+) -> Result<u32, WinHostError>
+where
+    F: FnMut() -> u32,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(WinHostError::ServiceError(
+                "服务正在停止，中止等待活跃控制台会话".to_string(),
+            ));
+        }
+
+        let session_id = probe_session_id();
+        if session_id != INVALID_CONSOLE_SESSION_ID {
+            return Ok(session_id);
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(WinHostError::ServiceError(format!(
+                "等待活跃控制台会话超时 ({}s, WTSGetActiveConsoleSessionId = 0xFFFFFFFF)",
+                timeout.as_secs()
+            )));
+        }
+
+        tracing::info!(
+            retry_secs = retry_interval.as_secs(),
+            "No active Windows console session yet (0xFFFFFFFF); waiting before launching engine"
+        );
+
+        let sleep_for = retry_interval.min(deadline.saturating_duration_since(now));
+        match (&mut shutdown_rx, &wake_notify) {
+            (Some(rx), Some(notify)) => {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            return Err(WinHostError::ServiceError(
+                                "服务收到停止信号，中止等待活跃控制台会话".to_string(),
+                            ));
+                        }
+                    }
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+            (Some(rx), None) => {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            return Err(WinHostError::ServiceError(
+                                "服务收到停止信号，中止等待活跃控制台会话".to_string(),
+                            ));
+                        }
+                    }
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+            (None, Some(notify)) => {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+            (None, None) => {
+                tokio::time::sleep(sleep_for).await;
+            }
+        }
+    }
+}
+
+/// Outcome of a single watchdog health check on the supervised engine process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineWatchdogAction {
+    /// Remote hosting is disabled (`allow_remote == false`); no supervision action needed.
+    Disabled,
+    /// Supervised engine process is alive.
+    Healthy,
+    /// Engine binary is not installed on disk; skip restart until available.
+    BinaryMissing,
+    /// Engine was missing or exited unexpectedly while enabled and has been restarted.
+    Restarted,
+    /// Restart attempt failed; caller should apply exponential backoff before retrying.
+    RestartFailed(String),
+}
+
+/// Lightweight exponential backoff state machine for engine crash-restart supervision.
+#[derive(Debug, Clone)]
+pub struct WatchdogBackoff {
+    pub poll_interval: Duration,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub stable_window: Duration,
+    consecutive_failures: u32,
+    rapid_restarts: u32,
+    last_restart_at: Option<tokio::time::Instant>,
+}
+
+impl Default for WatchdogBackoff {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(5),
+            initial_backoff: Duration::from_secs(3),
+            max_backoff: Duration::from_secs(30),
+            stable_window: Duration::from_secs(60),
+            consecutive_failures: 0,
+            rapid_restarts: 0,
+            last_restart_at: None,
+        }
+    }
+}
+
+impl WatchdogBackoff {
+    pub fn new(
+        poll_interval: Duration,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        stable_window: Duration,
+    ) -> Self {
+        Self {
+            poll_interval,
+            initial_backoff,
+            max_backoff,
+            stable_window,
+            consecutive_failures: 0,
+            rapid_restarts: 0,
+            last_restart_at: None,
+        }
+    }
+
+    /// Computes the next sleep duration after observing `action` at `now`.
+    pub fn next_delay(
+        &mut self,
+        action: &EngineWatchdogAction,
+        now: tokio::time::Instant,
+    ) -> Duration {
+        match action {
+            EngineWatchdogAction::Disabled | EngineWatchdogAction::BinaryMissing => {
+                self.consecutive_failures = 0;
+                self.rapid_restarts = 0;
+                self.last_restart_at = None;
+                self.poll_interval
+            }
+            EngineWatchdogAction::Healthy => {
+                self.consecutive_failures = 0;
+                if let Some(prev) = self.last_restart_at {
+                    if now.saturating_duration_since(prev) >= self.stable_window {
+                        self.rapid_restarts = 0;
+                        self.last_restart_at = None;
+                    }
+                }
+                self.poll_interval
+            }
+            EngineWatchdogAction::Restarted => {
+                self.consecutive_failures = 0;
+                let within_stable_window = self
+                    .last_restart_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < self.stable_window);
+                self.rapid_restarts = if within_stable_window {
+                    self.rapid_restarts.saturating_add(1)
+                } else {
+                    1
+                };
+                self.last_restart_at = Some(now);
+                if self.rapid_restarts <= 1 {
+                    self.poll_interval
+                } else {
+                    self.exp_delay(self.rapid_restarts - 2)
+                }
+            }
+            EngineWatchdogAction::RestartFailed(_) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.exp_delay(self.consecutive_failures - 1)
+            }
+        }
+    }
+
+    fn exp_delay(&self, exp: u32) -> Duration {
+        let factor = 1u32 << exp.min(10);
+        self.initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff)
+    }
+}
 
 fn default_scheme() -> String {
     "http".to_string()
@@ -643,6 +941,8 @@ pub struct EngineProcessConfig {
     /// `true` when running inside Windows Session 0 SCM service (`LinkPulseService`).
     pub run_in_session_0_service: bool,
     pub ready_timeout: Duration,
+    /// Maximum wait for `WTSGetActiveConsoleSessionId() != 0xFFFFFFFF` in Session 0 mode.
+    pub console_session_wait_timeout: Duration,
 }
 
 impl Default for EngineProcessConfig {
@@ -653,6 +953,7 @@ impl Default for EngineProcessConfig {
             log_dir: default_engine_log_dir(),
             run_in_session_0_service: false,
             ready_timeout: Duration::from_secs(15),
+            console_session_wait_timeout: DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT,
         }
     }
 }
@@ -666,6 +967,7 @@ impl EngineProcessConfig {
             log_dir: default_engine_log_dir(),
             run_in_session_0_service: true,
             ready_timeout: Duration::from_secs(15),
+            console_session_wait_timeout: DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT,
         }
     }
 }
@@ -848,21 +1150,85 @@ struct EngineManagerState {
 pub struct EngineProcessManager {
     config: EngineProcessConfig,
     state: Mutex<EngineManagerState>,
+    stop_tx: watch::Sender<bool>,
+    external_shutdown: Option<watch::Receiver<bool>>,
+    session_wake: Arc<Notify>,
 }
 
 impl EngineProcessManager {
     pub fn new(config: EngineProcessConfig) -> Self {
+        let (stop_tx, _) = watch::channel(false);
         Self {
             config,
             state: Mutex::new(EngineManagerState {
                 allow_remote: false,
                 running: None,
             }),
+            stop_tx,
+            external_shutdown: None,
+            session_wake: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Creates an [`EngineProcessManager`] wired to an external service shutdown signal
+    /// so in-progress Session 0 console-session waits abort immediately on SCM stop.
+    pub fn with_shutdown_signal(
+        config: EngineProcessConfig,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let (stop_tx, _) = watch::channel(false);
+        Self {
+            config,
+            state: Mutex::new(EngineManagerState {
+                allow_remote: false,
+                running: None,
+            }),
+            stop_tx,
+            external_shutdown: Some(shutdown_rx),
+            session_wake: Arc::new(Notify::new()),
         }
     }
 
     pub fn config(&self) -> &EngineProcessConfig {
         &self.config
+    }
+
+    fn is_external_shutdown_requested(&self) -> bool {
+        self.external_shutdown
+            .as_ref()
+            .is_some_and(|rx| *rx.borrow())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn build_wait_cancel_rx(&self) -> watch::Receiver<bool> {
+        let mut internal_rx = self.stop_tx.subscribe();
+        let Some(mut external_rx) = self.external_shutdown.clone() else {
+            return internal_rx;
+        };
+        let initial = *internal_rx.borrow() || *external_rx.borrow();
+        let (tx, rx) = watch::channel(initial);
+        if !initial {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        changed = internal_rx.changed() => {
+                            if changed.is_err() || *internal_rx.borrow() {
+                                let _ = tx.send(true);
+                                break;
+                            }
+                        }
+                        changed = external_rx.changed() => {
+                            if changed.is_err() || *external_rx.borrow() {
+                                let _ = tx.send(true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        rx
     }
 
     /// Attaches an external or mock loopback Bearer engine (primarily for automated tests).
@@ -910,7 +1276,8 @@ impl EngineProcessManager {
 
     /// Refreshes hardware/driver/engine probes (`host.probe`).
     pub async fn probe(&self, allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
-        if allow_remote {
+        if allow_remote && !self.is_external_shutdown_requested() {
+            let _ = self.stop_tx.send(false);
             let mut guard = self.state.lock().await;
             Self::reap_if_exited(&mut guard);
             guard.allow_remote = true;
@@ -931,11 +1298,16 @@ impl EngineProcessManager {
         &self,
         allow: bool,
     ) -> Result<HostRuntimeStatus, HostControlError> {
+        if !allow {
+            // Cancel any in-progress Session 0 console-session wait before acquiring the state lock.
+            let _ = self.stop_tx.send(true);
+        }
         {
             let mut guard = self.state.lock().await;
             Self::reap_if_exited(&mut guard);
             guard.allow_remote = allow;
             if allow {
+                let _ = self.stop_tx.send(false);
                 if guard.running.is_none() {
                     self.start_engine_locked(&mut guard).await?;
                 }
@@ -948,9 +1320,11 @@ impl EngineProcessManager {
 
     /// Rebuilds the engine into `new_session_id` when Windows reports `WTS_CONSOLE_CONNECT`.
     pub async fn handle_console_session_change(&self, new_session_id: u32) {
+        // Wake any boot-time Session 0 console wait immediately so it re-probes WTS right away.
+        self.session_wake.notify_one();
         let mut guard = self.state.lock().await;
         Self::reap_if_exited(&mut guard);
-        if !guard.allow_remote {
+        if !guard.allow_remote || self.is_external_shutdown_requested() {
             return;
         }
         if let Some(ref running) = guard.running {
@@ -969,6 +1343,49 @@ impl EngineProcessManager {
                 error = %err,
                 "Failed recreating engine after console session change"
             );
+        }
+    }
+
+    /// Lightweight watchdog tick: verifies the engine process is alive when `allow_remote == true`
+    /// and automatically restarts it if it exited unexpectedly.
+    pub async fn supervise_once(&self) -> EngineWatchdogAction {
+        if self.is_external_shutdown_requested() {
+            return EngineWatchdogAction::Disabled;
+        }
+        let mut guard = self.state.lock().await;
+        let was_running = guard.running.is_some();
+        Self::reap_if_exited(&mut guard);
+
+        if !guard.allow_remote {
+            return EngineWatchdogAction::Disabled;
+        }
+        if guard.running.is_some() {
+            return EngineWatchdogAction::Healthy;
+        }
+        if self.resolved_binary_path().is_none() {
+            return EngineWatchdogAction::BinaryMissing;
+        }
+
+        if was_running {
+            tracing::warn!(
+                "Watchdog detected unexpected linkpulse-engine.exe exit while enabled; restarting"
+            );
+        } else {
+            tracing::info!(
+                "Watchdog detected linkpulse-engine.exe is stopped while enabled; starting"
+            );
+        }
+
+        let _ = self.stop_tx.send(false);
+        match self.start_engine_locked(&mut guard).await {
+            Ok(()) => EngineWatchdogAction::Restarted,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Watchdog failed to restart linkpulse-engine.exe"
+                );
+                EngineWatchdogAction::RestartFailed(err.to_string())
+            }
         }
     }
 
@@ -1031,6 +1448,7 @@ impl EngineProcessManager {
 
     /// Cleanly shuts down the supervised engine process (disconnecting active sessions first).
     pub async fn shutdown(&self) {
+        let _ = self.stop_tx.send(true);
         let mut guard = self.state.lock().await;
         guard.allow_remote = false;
         Self::stop_engine_locked(&mut guard).await;
@@ -1118,31 +1536,36 @@ impl EngineProcessManager {
         let _ = fs::create_dir_all(&self.config.data_dir);
         let _ = fs::create_dir_all(&self.config.log_dir);
 
+        if let Err(err) = ensure_managed_sunshine_conf(&self.config.data_dir) {
+            tracing::warn!(
+                error = %err,
+                data_dir = %self.config.data_dir.display(),
+                "Failed to write managed sunshine.conf defaults before starting engine"
+            );
+        }
+
         let token = generate_core_token();
         let log_path = self.config.log_dir.join(ENGINE_LOG_FILENAME);
 
         #[cfg(target_os = "windows")]
         if self.config.run_in_session_0_service {
-            match spawn_engine_session_0(
+            let cancel_rx = self.build_wait_cancel_rx();
+            // Never fall back to `spawn_engine_direct` in Session 0: running DXGI Desktop
+            // Duplication inside Session 0 always results in a black screen.
+            let running = spawn_engine_session_0(
                 &binary_path,
                 &self.config.data_dir,
                 &token,
-                log_path.clone(),
+                log_path,
                 self.config.ready_timeout,
+                self.config.console_session_wait_timeout,
+                cancel_rx,
+                Arc::clone(&self.session_wake),
             )
             .await
-            {
-                Ok(running) => {
-                    guard.running = Some(running);
-                    return Ok(());
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Session 0 CreateProcessAsUserW launch failed; falling back to direct hidden process"
-                    );
-                }
-            }
+            .map_err(|err| HostControlError::Unavailable(err.to_string()))?;
+            guard.running = Some(running);
+            return Ok(());
         }
 
         let running = spawn_engine_direct(
@@ -1417,9 +1840,23 @@ async fn spawn_engine_session_0(
     token: &str,
     log_path: PathBuf,
     ready_timeout: Duration,
+    console_wait_timeout: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+    session_wake: Arc<Notify>,
 ) -> Result<RunningEngine, WinHostError> {
-    let (session_id, pid, process_handle, job_handle, stdout_file) =
-        spawn_engine_session_0_handles(binary_path, data_dir, token)?;
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+
+    let session_id = wait_for_active_console_session(
+        || unsafe { WTSGetActiveConsoleSessionId() },
+        CONSOLE_SESSION_RETRY_INTERVAL,
+        console_wait_timeout,
+        Some(shutdown_rx),
+        Some(session_wake),
+    )
+    .await?;
+
+    let (pid, process_handle, job_handle, stdout_file) =
+        spawn_engine_session_0_handles(binary_path, data_dir, token, session_id)?;
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ParsedEngineReady>();
     let drain_task = tokio::task::spawn_blocking(move || {
@@ -1482,7 +1919,8 @@ fn spawn_engine_session_0_handles(
     binary_path: &Path,
     data_dir: &Path,
     token: &str,
-) -> Result<(u32, u32, OwnedWinHandle, OwnedWinHandle, std::fs::File), WinHostError> {
+    session_id: u32,
+) -> Result<(u32, OwnedWinHandle, OwnedWinHandle, std::fs::File), WinHostError> {
     use std::ffi::c_void;
     use std::os::windows::io::FromRawHandle;
     use windows::core::{PCWSTR, PWSTR};
@@ -1500,15 +1938,13 @@ fn spawn_engine_session_0_handles(
         JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Pipes::CreatePipe;
-    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, ResumeThread, TerminateProcess,
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
         STARTF_USESTDHANDLES, STARTUPINFOW,
     };
 
-    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-    if session_id == 0xFFFF_FFFF {
+    if session_id == INVALID_CONSOLE_SESSION_ID {
         return Err(WinHostError::ServiceError(
             "当前无活跃控制台会话 (WTSGetActiveConsoleSessionId = 0xFFFFFFFF)".to_string(),
         ));
@@ -1654,7 +2090,7 @@ fn spawn_engine_session_0_handles(
     drop(stdout_write_guard);
 
     let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_read_guard.into_raw().0) };
-    Ok((session_id, pi.dwProcessId, proc_guard, job_guard, stdout_file))
+    Ok((pi.dwProcessId, proc_guard, job_guard, stdout_file))
 }
 
 /// Builds a Windows UTF-16 double-NUL-terminated environment block merging current process
@@ -1850,5 +2286,280 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e == r"LINKPULSE_ENGINE_DATA_DIR=C:\ProgramData\LinkPulse\engine"));
+    }
+
+    #[test]
+    fn managed_sunshine_conf_generates_recommended_sudovda_and_encoder_settings() {
+        let dir = std::env::temp_dir().join(format!("lp-sunshine-conf-{}", Uuid::new_v4()));
+        let conf_path = ensure_managed_sunshine_conf(&dir).expect("generate sunshine.conf");
+        assert_eq!(conf_path, dir.join(MANAGED_SUNSHINE_CONF_FILENAME));
+
+        let raw = fs::read_to_string(&conf_path).expect("read sunshine.conf");
+        assert!(raw.contains("port = 48189"), "got:\n{raw}");
+        assert!(raw.contains("file_state = "), "got:\n{raw}");
+        assert!(raw.contains("sunshine_state.json"), "got:\n{raw}");
+        assert!(
+            raw.contains("isolated_virtual_display_option = enabled"),
+            "got:\n{raw}"
+        );
+        assert!(raw.contains("nvenc_intra_refresh = enabled"), "got:\n{raw}");
+        assert!(raw.contains("min_log_level = info"), "got:\n{raw}");
+        assert_eq!(
+            crate::apollo::parse_sunshine_conf_port(&conf_path),
+            Some(DEFAULT_LINKPULSE_HTTP_PORT)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_sunshine_conf_preserves_existing_ports_state_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("lp-sunshine-keep-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join(MANAGED_SUNSHINE_CONF_FILENAME);
+        fs::write(
+            &conf_path,
+            "# Custom host settings\nport = 48200\nfile_state = D:\\Custom\\sunshine_state.json\nencoder = nvenc\n",
+        )
+        .unwrap();
+
+        ensure_managed_sunshine_conf(&dir).expect("merge sunshine.conf");
+        let after_first = fs::read_to_string(&conf_path).unwrap();
+        assert!(after_first.contains("# Custom host settings"));
+        assert!(after_first.contains("port = 48200"));
+        assert!(after_first.contains(r"file_state = D:\Custom\sunshine_state.json"));
+        assert!(after_first.contains("encoder = nvenc"));
+        assert!(after_first.contains("isolated_virtual_display_option = enabled"));
+        assert!(after_first.contains("nvenc_intra_refresh = enabled"));
+        assert!(after_first.contains("min_log_level = info"));
+
+        // Re-running must be strictly idempotent (zero duplicate entries).
+        ensure_managed_sunshine_conf(&dir).expect("idempotent sunshine.conf");
+        let after_second = fs::read_to_string(&conf_path).unwrap();
+        assert_eq!(after_first, after_second);
+        assert_eq!(
+            after_second
+                .lines()
+                .filter(|l| l.starts_with("isolated_virtual_display_option"))
+                .count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_for_active_console_session_retries_until_valid_session() {
+        assert_eq!(CONSOLE_SESSION_RETRY_INTERVAL, Duration::from_secs(3));
+        let mut attempts = 0u32;
+        let sid = wait_for_active_console_session(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    INVALID_CONSOLE_SESSION_ID
+                } else {
+                    1
+                }
+            },
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .await
+        .expect("console session should become available");
+        assert_eq!(sid, 1);
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn wait_for_active_console_session_aborts_on_shutdown_and_wakes_on_notify() {
+        let (tx, rx) = watch::channel(false);
+        let waiter = tokio::spawn(wait_for_active_console_session(
+            || INVALID_CONSOLE_SESSION_ID,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+            Some(rx),
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tx.send(true);
+        let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must exit quickly on shutdown")
+            .unwrap();
+        assert!(res.is_err());
+
+        // WTS_CONSOLE_CONNECT wake notify immediately wakes wait before retry interval.
+        let notify = Arc::new(Notify::new());
+        let notify_bg = Arc::clone(&notify);
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_bg = Arc::clone(&ready);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ready_bg.store(true, std::sync::atomic::Ordering::Release);
+            notify_bg.notify_one();
+        });
+        let sid = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_active_console_session(
+                move || {
+                    if ready.load(std::sync::atomic::Ordering::Acquire) {
+                        2
+                    } else {
+                        INVALID_CONSOLE_SESSION_ID
+                    }
+                },
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                None,
+                Some(notify),
+            ),
+        )
+        .await
+        .expect("notify must wake waiter immediately")
+        .expect("valid session id");
+        assert_eq!(sid, 2);
+    }
+
+    #[tokio::test]
+    async fn wait_for_active_console_session_times_out_when_unavailable() {
+        let res = wait_for_active_console_session(
+            || INVALID_CONSOLE_SESSION_ID,
+            Duration::from_millis(10),
+            Duration::from_millis(35),
+            None,
+            None,
+        )
+        .await;
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn watchdog_backoff_escalates_on_failures_and_crash_loops_then_resets() {
+        let mut backoff = WatchdogBackoff::new(
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        );
+        let t0 = tokio::time::Instant::now();
+
+        // Consecutive start failures back off exponentially: 3s -> 6s -> 12s -> 24s -> 30s (capped).
+        assert_eq!(
+            backoff.next_delay(&EngineWatchdogAction::RestartFailed("e1".into()), t0),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            backoff.next_delay(&EngineWatchdogAction::RestartFailed("e2".into()), t0),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            backoff.next_delay(&EngineWatchdogAction::RestartFailed("e3".into()), t0),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            backoff.next_delay(&EngineWatchdogAction::RestartFailed("e4".into()), t0),
+            Duration::from_secs(24)
+        );
+        assert_eq!(
+            backoff.next_delay(&EngineWatchdogAction::RestartFailed("e5".into()), t0),
+            Duration::from_secs(30)
+        );
+
+        // First recovery returns to normal poll interval, rapid crash-loop restarts back off.
+        assert_eq!(
+            backoff.next_delay(&EngineWatchdogAction::Restarted, t0),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            backoff.next_delay(
+                &EngineWatchdogAction::Restarted,
+                t0 + Duration::from_secs(5)
+            ),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            backoff.next_delay(
+                &EngineWatchdogAction::Restarted,
+                t0 + Duration::from_secs(10)
+            ),
+            Duration::from_secs(6)
+        );
+
+        // Staying healthy past stable_window resets rapid-restart counter.
+        assert_eq!(
+            backoff.next_delay(
+                &EngineWatchdogAction::Healthy,
+                t0 + Duration::from_secs(80)
+            ),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            backoff.next_delay(
+                &EngineWatchdogAction::Restarted,
+                t0 + Duration::from_secs(90)
+            ),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervise_once_detects_unexpected_child_exit_and_restarts_engine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lp-watchdog-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("fake-engine.sh");
+        let launches_file = dir.join("launches.log");
+        // Emits LINKPULSE_CORE_READY, logs a line, and exits immediately on first launch
+        // (simulating a crash); stays alive briefly on second launch.
+        let script = format!(
+            "#!/bin/sh\n\
+             echo launch >> \"{launches}\"\n\
+             count=$(wc -l < \"{launches}\")\n\
+             echo 'LINKPULSE_CORE_READY {{\"port\":54321,\"pid\":'$$',\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-test\"}}'\n\
+             if [ \"$count\" -eq 1 ]; then\n\
+               exit 1\n\
+             fi\n\
+             sleep 5\n",
+            launches = launches_file.display()
+        );
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = EngineProcessManager::new(EngineProcessConfig {
+            binary_path: Some(script_path),
+            data_dir: dir.join("engine"),
+            log_dir: dir.join("logs"),
+            run_in_session_0_service: false,
+            ready_timeout: Duration::from_secs(5),
+            ..Default::default()
+        });
+
+        // Disabled state does not restart.
+        assert_eq!(mgr.supervise_once().await, EngineWatchdogAction::Disabled);
+
+        // Start engine (launch #1) which immediately crashes after LINKPULSE_CORE_READY.
+        let _ = mgr.set_allow_remote(true).await.expect("enable");
+        assert!(dir.join("engine").join(MANAGED_SUNSHINE_CONF_FILENAME).is_file());
+
+        // Wait briefly for launch #1 to exit, then supervise_once must restart it (launch #2)!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let action = mgr.supervise_once().await;
+        assert_eq!(action, EngineWatchdogAction::Restarted);
+
+        // Launch #2 is alive -> Healthy.
+        assert_eq!(mgr.supervise_once().await, EngineWatchdogAction::Healthy);
+
+        let launch_count = fs::read_to_string(&launches_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(launch_count, 2);
+
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

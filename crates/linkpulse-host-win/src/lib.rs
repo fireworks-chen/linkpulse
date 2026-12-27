@@ -45,10 +45,13 @@ pub use crate::{
     },
     engine_proc::{
         build_unicode_environment_block, default_engine_data_dir, default_engine_log_dir,
-        discover_engine_binary, generate_core_token, parse_engine_ready_line, CoreLoopbackClient,
+        discover_engine_binary, ensure_managed_sunshine_conf, generate_core_token,
+        parse_engine_ready_line, wait_for_active_console_session, CoreLoopbackClient,
         EngineApiStatus, EngineEncoderCaps, EngineProcessConfig, EngineProcessManager,
-        ParsedEngineReady, DEFAULT_ENGINE_DATA_DIR, DEFAULT_ENGINE_EXE_NAME,
+        EngineWatchdogAction, ParsedEngineReady, WatchdogBackoff, CONSOLE_SESSION_RETRY_INTERVAL,
+        DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT, DEFAULT_ENGINE_DATA_DIR, DEFAULT_ENGINE_EXE_NAME,
         DEFAULT_ENGINE_LOG_DIR, ENV_CORE_TOKEN, ENV_ENGINE_BIN, ENV_ENGINE_DATA_DIR,
+        INVALID_CONSOLE_SESSION_ID, MANAGED_SUNSHINE_CONF_FILENAME,
     },
     host_control::{
         ServiceHostController, WindowsHostControlClient, WindowsHostControlConfig,

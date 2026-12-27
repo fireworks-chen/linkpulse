@@ -6,6 +6,8 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Security/Security.h>
+#import <math.h>
+#import <pthread.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/sysctl.h>
@@ -86,6 +88,51 @@ void lp_mac_probe_system_info(LPMacSystemInfo *out_info) {
     }
 }
 
+typedef struct LPMacDisplayModeInfo {
+    uint32_t pixel_width;
+    uint32_t pixel_height;
+    double refresh_rate;
+} LPMacDisplayModeInfo;
+
+bool lp_mac_probe_main_display_mode(LPMacDisplayModeInfo *out_info);
+
+bool lp_mac_probe_main_display_mode(LPMacDisplayModeInfo *out_info) {
+    if (out_info == NULL) {
+        return false;
+    }
+    memset(out_info, 0, sizeof(LPMacDisplayModeInfo));
+
+    CGDirectDisplayID mainDisplay = CGMainDisplayID();
+    if (mainDisplay == kCGNullDirectDisplay) {
+        return false;
+    }
+
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(mainDisplay);
+    if (mode == NULL) {
+        return false;
+    }
+
+    size_t pixelWidth = CGDisplayModeGetPixelWidth(mode);
+    size_t pixelHeight = CGDisplayModeGetPixelHeight(mode);
+    double refreshRate = CGDisplayModeGetRefreshRate(mode);
+    CGDisplayModeRelease(mode);
+
+    if (pixelWidth == 0 || pixelHeight == 0) {
+        return false;
+    }
+
+    // Built-in Retina LCD panels (e.g. 60 Hz MacBook Air) commonly report 0.0 Hz
+    // from CGDisplayModeGetRefreshRate; safely fall back to 60.0 Hz.
+    if (!isfinite(refreshRate) || refreshRate <= 0.0) {
+        refreshRate = 60.0;
+    }
+
+    out_info->pixel_width = (uint32_t)pixelWidth;
+    out_info->pixel_height = (uint32_t)pixelHeight;
+    out_info->refresh_rate = refreshRate;
+    return true;
+}
+
 // ============================================================================
 // Privacy Permissions Preflight, Request & Deep-Links
 // ============================================================================
@@ -99,7 +146,9 @@ bool lp_mac_request_screen_capture(void) {
 }
 
 bool lp_mac_preflight_accessibility(void) {
-    return CGPreflightPostEventAccess();
+    // Dual-check CoreGraphics PostEvent and ApplicationServices AX trust
+    // to avoid brief TCC cache lag immediately after authorization on macOS 15/26/27.
+    return CGPreflightPostEventAccess() || AXIsProcessTrusted();
 }
 
 bool lp_mac_request_accessibility(void) {
@@ -159,14 +208,150 @@ uint32_t lp_mac_active_display_count(void) {
     return count;
 }
 
+static pthread_mutex_t s_wake_assertion_mutex = PTHREAD_MUTEX_INITIALIZER;
+static IOPMAssertionID s_wake_assertion_id = kIOPMNullAssertionID;
+
 bool lp_mac_wake_display(void) {
-    IOPMAssertionID assertionID = kIOPMNullAssertionID;
+    pthread_mutex_lock(&s_wake_assertion_mutex);
     IOReturn ret = IOPMAssertionDeclareUserActivity(
         CFSTR("LinkPulse remote session display wake"),
         kIOPMUserActiveLocal,
-        &assertionID
+        &s_wake_assertion_id
     );
+    if (ret != kIOReturnSuccess && s_wake_assertion_id != kIOPMNullAssertionID) {
+        // Previously tracked assertion handle may have expired; retry with a fresh ID.
+        s_wake_assertion_id = kIOPMNullAssertionID;
+        ret = IOPMAssertionDeclareUserActivity(
+            CFSTR("LinkPulse remote session display wake"),
+            kIOPMUserActiveLocal,
+            &s_wake_assertion_id
+        );
+    }
+    pthread_mutex_unlock(&s_wake_assertion_mutex);
     return (ret == kIOReturnSuccess);
+}
+
+void lp_mac_release_wake_assertion(void);
+
+void lp_mac_release_wake_assertion(void) {
+    pthread_mutex_lock(&s_wake_assertion_mutex);
+    if (s_wake_assertion_id != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(s_wake_assertion_id);
+        s_wake_assertion_id = kIOPMNullAssertionID;
+    }
+    pthread_mutex_unlock(&s_wake_assertion_mutex);
+}
+
+typedef void (*LPMacScreenLockCallback)(bool is_locked, void *context);
+typedef struct LPMacScreenLockObserverHandle LPMacScreenLockObserverHandle;
+
+LPMacScreenLockObserverHandle *lp_mac_screen_lock_observer_create(
+    LPMacScreenLockCallback callback,
+    void *context
+);
+void lp_mac_screen_lock_observer_destroy(LPMacScreenLockObserverHandle *handle);
+
+@interface LPMacScreenLockObserverBox : NSObject {
+    pthread_mutex_t _lock;
+    BOOL _cancelled;
+    LPMacScreenLockCallback _callback;
+    void *_context;
+}
+@property (nonatomic, strong) id<NSObject> lockObserver;
+@property (nonatomic, strong) id<NSObject> unlockObserver;
+- (instancetype)initWithCallback:(LPMacScreenLockCallback)callback context:(void *)context;
+- (void)dispatchLocked:(BOOL)locked;
+- (void)invalidate;
+@end
+
+@implementation LPMacScreenLockObserverBox
+
+- (instancetype)initWithCallback:(LPMacScreenLockCallback)callback context:(void *)context {
+    self = [super init];
+    if (self != nil) {
+        pthread_mutex_init(&_lock, NULL);
+        _cancelled = NO;
+        _callback = callback;
+        _context = context;
+    }
+    return self;
+}
+
+- (void)dispatchLocked:(BOOL)locked {
+    pthread_mutex_lock(&_lock);
+    if (!_cancelled && _callback != NULL) {
+        _callback(locked ? true : false, _context);
+    }
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)invalidate {
+    pthread_mutex_lock(&_lock);
+    _cancelled = YES;
+    _callback = NULL;
+    _context = NULL;
+    pthread_mutex_unlock(&_lock);
+
+    NSDistributedNotificationCenter *center = [NSDistributedNotificationCenter defaultCenter];
+    if (self.lockObserver != nil) {
+        [center removeObserver:self.lockObserver];
+        self.lockObserver = nil;
+    }
+    if (self.unlockObserver != nil) {
+        [center removeObserver:self.unlockObserver];
+        self.unlockObserver = nil;
+    }
+}
+
+- (void)dealloc {
+    [self invalidate];
+    pthread_mutex_destroy(&_lock);
+}
+
+@end
+
+LPMacScreenLockObserverHandle *lp_mac_screen_lock_observer_create(
+    LPMacScreenLockCallback callback,
+    void *context
+) {
+    if (callback == NULL) {
+        return NULL;
+    }
+    @autoreleasepool {
+        LPMacScreenLockObserverBox *box =
+            [[LPMacScreenLockObserverBox alloc] initWithCallback:callback context:context];
+        if (box == nil) {
+            return NULL;
+        }
+        __weak LPMacScreenLockObserverBox *weakBox = box;
+        NSDistributedNotificationCenter *center = [NSDistributedNotificationCenter defaultCenter];
+        box.lockObserver = [center addObserverForName:@"com.apple.screenIsLocked"
+                                               object:nil
+                                                queue:nil
+                                           usingBlock:^(NSNotification * __unused note) {
+            LPMacScreenLockObserverBox *strongBox = weakBox;
+            [strongBox dispatchLocked:YES];
+        }];
+        box.unlockObserver = [center addObserverForName:@"com.apple.screenIsUnlocked"
+                                                 object:nil
+                                                  queue:nil
+                                             usingBlock:^(NSNotification * __unused note) {
+            LPMacScreenLockObserverBox *strongBox = weakBox;
+            [strongBox dispatchLocked:NO];
+        }];
+        return (__bridge_retained LPMacScreenLockObserverHandle *)box;
+    }
+}
+
+void lp_mac_screen_lock_observer_destroy(LPMacScreenLockObserverHandle *handle) {
+    if (handle == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        LPMacScreenLockObserverBox *box =
+            (__bridge_transfer LPMacScreenLockObserverBox *)handle;
+        [box invalidate];
+    }
 }
 
 uint32_t lp_mac_create_display_sleep_assertion(const char *reason) {

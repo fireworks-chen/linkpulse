@@ -14,6 +14,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
 };
+use std::time::Duration;
 
 use linkpulse_proto::{HostDegradationCode, VirtualDisplayCapability};
 
@@ -23,6 +24,13 @@ use crate::virtual_display::MacVirtualDisplayManager;
 const DEFAULT_FALLBACK_VD_WIDTH: u32 = 1920;
 const DEFAULT_FALLBACK_VD_HEIGHT: u32 = 1080;
 const DEFAULT_FALLBACK_VD_FPS: u32 = 60;
+
+/// Maximum poll iterations after `wake_display()` before declaring `NoActiveDisplay`.
+/// Together with [`DEFAULT_WAKE_POLL_INTERVAL`] this waits up to 1.5s for macOS display wake.
+pub const DEFAULT_WAKE_POLL_ATTEMPTS: u32 = 15;
+
+/// Interval between `active_display_count()` checks after calling `wake_display()`.
+pub const DEFAULT_WAKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Outcome of inspecting lock state and ensuring at least one active display exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,16 +64,35 @@ pub struct DisplayGuard {
     adapter: Arc<dyn MacPlatformAdapter>,
     virtual_display: MacVirtualDisplayManager,
     sleep_assertion_id: AtomicU32,
+    wake_poll_attempts: u32,
+    wake_poll_interval: Duration,
 }
 
 impl DisplayGuard {
     pub fn new(adapter: Arc<dyn MacPlatformAdapter>, enable_virtual_display_opt_in: bool) -> Self {
+        Self::with_wake_poll(
+            adapter,
+            enable_virtual_display_opt_in,
+            DEFAULT_WAKE_POLL_ATTEMPTS,
+            DEFAULT_WAKE_POLL_INTERVAL,
+        )
+    }
+
+    /// Creates a [`DisplayGuard`] with custom post-wake polling parameters (primarily for tests).
+    pub fn with_wake_poll(
+        adapter: Arc<dyn MacPlatformAdapter>,
+        enable_virtual_display_opt_in: bool,
+        wake_poll_attempts: u32,
+        wake_poll_interval: Duration,
+    ) -> Self {
         let virtual_display =
             MacVirtualDisplayManager::new(Arc::clone(&adapter), enable_virtual_display_opt_in);
         Self {
             adapter,
             virtual_display,
             sleep_assertion_id: AtomicU32::new(0),
+            wake_poll_attempts,
+            wake_poll_interval,
         }
     }
 
@@ -104,29 +131,89 @@ impl DisplayGuard {
 
     /// Active guard invoked when starting or maintaining remote host streaming:
     /// 1. Rejects immediately if screen is locked (`ScreenLocked`).
-    /// 2. If 0 active displays (clamshell / display asleep), declares user activity to wake.
+    /// 2. If 0 active displays (clamshell / display asleep), declares user activity to wake
+    ///    and polls up to 1.5s (`15 × 100ms`) for displays to come online (returning early
+    ///    as soon as an active display is detected).
     /// 3. If still 0 displays and virtual display is opted-in, attempts soft-reflected `CGVirtualDisplay`.
     /// 4. If still 0 displays, returns `NoActiveDisplay`.
     /// 5. Acquires display-sleep prevention assertion while ready.
     pub fn ensure_display_ready(&self) -> DisplayGuardState {
+        if let Some(early) = self.check_initial_ready_or_locked() {
+            return early;
+        }
+
+        // Clamshell / sleeping display: declare IOKit user activity and poll up to 1.5s.
+        let woke = self.adapter.wake_display();
+        let mut after_wake_count = self.adapter.active_display_count();
+        if after_wake_count == 0 {
+            for _ in 0..self.wake_poll_attempts {
+                if self.adapter.is_screen_locked() {
+                    return DisplayGuardState::ScreenLocked;
+                }
+                if !self.wake_poll_interval.is_zero() {
+                    std::thread::sleep(self.wake_poll_interval);
+                }
+                after_wake_count = self.adapter.active_display_count();
+                if after_wake_count > 0 {
+                    break;
+                }
+            }
+        }
+
+        self.finalize_after_wake(woke, after_wake_count)
+    }
+
+    /// Async variant of [`Self::ensure_display_ready`] using non-blocking `tokio::time::sleep`
+    /// during the post-wake display-readiness poll window.
+    pub async fn ensure_display_ready_async(&self) -> DisplayGuardState {
+        if let Some(early) = self.check_initial_ready_or_locked() {
+            return early;
+        }
+
+        // Clamshell / sleeping display: declare IOKit user activity and poll up to 1.5s.
+        let woke = self.adapter.wake_display();
+        let mut after_wake_count = self.adapter.active_display_count();
+        if after_wake_count == 0 {
+            for _ in 0..self.wake_poll_attempts {
+                if self.adapter.is_screen_locked() {
+                    return DisplayGuardState::ScreenLocked;
+                }
+                if !self.wake_poll_interval.is_zero() {
+                    tokio::time::sleep(self.wake_poll_interval).await;
+                }
+                after_wake_count = self.adapter.active_display_count();
+                if after_wake_count > 0 {
+                    break;
+                }
+            }
+        }
+
+        self.finalize_after_wake(woke, after_wake_count)
+    }
+
+    fn check_initial_ready_or_locked(&self) -> Option<DisplayGuardState> {
         if self.adapter.is_screen_locked() {
-            return DisplayGuardState::ScreenLocked;
+            return Some(DisplayGuardState::ScreenLocked);
         }
 
         let initial_count = self.adapter.active_display_count();
         if initial_count > 0 {
             self.ensure_sleep_assertion();
-            return DisplayGuardState::Ready {
+            return Some(DisplayGuardState::Ready {
                 active_displays: initial_count,
                 woke_display: false,
                 used_virtual_display: false,
                 virtual_display_id: self.virtual_display.active_display_id(),
-            };
+            });
+        }
+        None
+    }
+
+    fn finalize_after_wake(&self, woke: bool, after_wake_count: u32) -> DisplayGuardState {
+        if self.adapter.is_screen_locked() {
+            return DisplayGuardState::ScreenLocked;
         }
 
-        // Clamshell / sleeping display: attempt IOKit display wake first.
-        let woke = self.adapter.wake_display();
-        let after_wake_count = self.adapter.active_display_count();
         if after_wake_count > 0 {
             self.ensure_sleep_assertion();
             return DisplayGuardState::Ready {
@@ -175,12 +262,14 @@ impl DisplayGuard {
         }
     }
 
-    /// Releases display-sleep prevention assertion and any experimental virtual display.
+    /// Releases display-sleep prevention assertion, user-activity wake assertion,
+    /// and any experimental virtual display.
     pub fn release(&self) {
         let prev = self.sleep_assertion_id.swap(0, Ordering::AcqRel);
         if prev != 0 {
             self.adapter.release_power_assertion(prev);
         }
+        self.adapter.release_wake_assertion();
         self.virtual_display.release();
     }
 }
@@ -206,7 +295,10 @@ mod tests {
         locked: AtomicBool,
         displays: AtomicU32,
         wake_brings_display: bool,
+        wake_ready_after_polls: AtomicU32,
+        display_count_calls: AtomicU32,
         wake_calls: AtomicU32,
+        wake_releases: AtomicU32,
         vd_available: bool,
         vd_succeeds: bool,
         assertions_created: AtomicU32,
@@ -219,7 +311,10 @@ mod tests {
                 locked: AtomicBool::new(locked),
                 displays: AtomicU32::new(displays),
                 wake_brings_display: false,
+                wake_ready_after_polls: AtomicU32::new(0),
+                display_count_calls: AtomicU32::new(0),
                 wake_calls: AtomicU32::new(0),
+                wake_releases: AtomicU32::new(0),
                 vd_available: false,
                 vd_succeeds: false,
                 assertions_created: AtomicU32::new(0),
@@ -258,6 +353,14 @@ mod tests {
             self.locked.load(Ordering::Acquire)
         }
         fn active_display_count(&self) -> u32 {
+            let calls = self.display_count_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let delayed_target = self.wake_ready_after_polls.load(Ordering::Acquire);
+            if delayed_target > 0
+                && self.wake_calls.load(Ordering::Acquire) > 0
+                && calls >= delayed_target
+            {
+                self.displays.store(1, Ordering::Release);
+            }
             self.displays.load(Ordering::Acquire)
         }
         fn wake_display(&self) -> bool {
@@ -266,6 +369,9 @@ mod tests {
                 self.displays.store(1, Ordering::Release);
             }
             true
+        }
+        fn release_wake_assertion(&self) {
+            self.wake_releases.fetch_add(1, Ordering::SeqCst);
         }
         fn create_display_sleep_assertion(&self, _reason: &str) -> u32 {
             self.assertions_created.fetch_add(1, Ordering::SeqCst) + 1
@@ -323,6 +429,64 @@ mod tests {
 
         guard.release();
         assert_eq!(adapter.assertions_released.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter.wake_releases.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn wake_display_polls_until_display_appears_and_returns_early() {
+        assert_eq!(DEFAULT_WAKE_POLL_ATTEMPTS, 15);
+        assert_eq!(DEFAULT_WAKE_POLL_INTERVAL, Duration::from_millis(100));
+
+        let raw = FakeDisplayAdapter::new(false, 0);
+        // Call 1 = initial check (0), call 2 = immediate post-wake check (0),
+        // call 3 = poll 1 (0), call 4 = poll 2 (0), call 5 = poll 3 -> wakes up (1)!
+        raw.wake_ready_after_polls.store(5, Ordering::Release);
+        let adapter = Arc::new(raw);
+        let guard = DisplayGuard::with_wake_poll(
+            adapter.clone(),
+            false,
+            DEFAULT_WAKE_POLL_ATTEMPTS,
+            Duration::from_millis(5),
+        );
+
+        let state = guard.ensure_display_ready();
+        assert_eq!(
+            state,
+            DisplayGuardState::Ready {
+                active_displays: 1,
+                woke_display: true,
+                used_virtual_display: false,
+                virtual_display_id: None,
+            }
+        );
+        assert_eq!(adapter.wake_calls.load(Ordering::SeqCst), 1);
+        // Must have stopped polling early right at call 5 instead of exhausting all 15 attempts.
+        assert_eq!(adapter.display_count_calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn wake_display_async_polls_and_returns_early() {
+        let raw = FakeDisplayAdapter::new(false, 0);
+        raw.wake_ready_after_polls.store(4, Ordering::Release);
+        let adapter = Arc::new(raw);
+        let guard = DisplayGuard::with_wake_poll(
+            adapter.clone(),
+            false,
+            DEFAULT_WAKE_POLL_ATTEMPTS,
+            Duration::from_millis(5),
+        );
+
+        let state = guard.ensure_display_ready_async().await;
+        assert_eq!(
+            state,
+            DisplayGuardState::Ready {
+                active_displays: 1,
+                woke_display: true,
+                used_virtual_display: false,
+                virtual_display_id: None,
+            }
+        );
+        assert_eq!(adapter.display_count_calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -331,7 +495,12 @@ mod tests {
         raw.vd_available = true;
         raw.vd_succeeds = true;
         let adapter = Arc::new(raw);
-        let guard = DisplayGuard::new(adapter.clone(), true);
+        let guard = DisplayGuard::with_wake_poll(
+            adapter.clone(),
+            true,
+            3,
+            Duration::from_millis(5),
+        );
 
         let state = guard.ensure_display_ready();
         assert_eq!(
@@ -354,7 +523,12 @@ mod tests {
         raw.vd_available = true;
         raw.vd_succeeds = false;
         let adapter = Arc::new(raw);
-        let guard = DisplayGuard::new(adapter.clone(), true);
+        let guard = DisplayGuard::with_wake_poll(
+            adapter.clone(),
+            true,
+            3,
+            Duration::from_millis(5),
+        );
 
         let state = guard.ensure_display_ready();
         assert_eq!(state, DisplayGuardState::NoActiveDisplay);
@@ -363,5 +537,7 @@ mod tests {
             Some(HostDegradationCode::NoActiveDisplay)
         );
         assert_eq!(adapter.wake_calls.load(Ordering::SeqCst), 1);
+        // 1 initial + 1 immediate post-wake + 3 polls = 5 total checks.
+        assert_eq!(adapter.display_count_calls.load(Ordering::SeqCst), 5);
     }
 }

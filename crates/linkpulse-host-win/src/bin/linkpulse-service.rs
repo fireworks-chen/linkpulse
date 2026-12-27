@@ -13,12 +13,16 @@
 //! - On non-Windows targets, prints a clear diagnostic message and exits cleanly so
 //!   `cargo check --workspace --all-targets` passes on macOS and Linux.
 
-use std::{env, path::PathBuf, process::ExitCode};
+use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
 
-use linkpulse_host_win::sudovda::{
-    detect_sudovda_driver, discover_sudovda_driver_dir, install_sudovda_idempotent,
-    SudoVdaInstallOutcome,
+use linkpulse_host_win::{
+    engine_proc::{EngineProcessManager, EngineWatchdogAction, WatchdogBackoff},
+    sudovda::{
+        detect_sudovda_driver, discover_sudovda_driver_dir, install_sudovda_idempotent,
+        SudoVdaInstallOutcome,
+    },
 };
+use tokio::sync::watch;
 
 #[cfg(target_os = "windows")]
 const SERVICE_NAME: &str = "LinkPulseService";
@@ -130,6 +134,54 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+/// Lightweight background watchdog that detects unexpected `linkpulse-engine.exe` exits
+/// while remote hosting is enabled and automatically restarts the engine with exponential backoff.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+async fn run_engine_crash_watchdog(
+    engine: Arc<EngineProcessManager>,
+    mut backoff: WatchdogBackoff,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut next_wait = backoff.poll_interval;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(next_wait) => {}
+        }
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let action = engine.supervise_once().await;
+        next_wait = backoff.next_delay(&action, tokio::time::Instant::now());
+        match action {
+            EngineWatchdogAction::Restarted => {
+                tracing::info!(
+                    next_check_secs = next_wait.as_secs(),
+                    "Engine crash watchdog successfully restarted linkpulse-engine.exe"
+                );
+            }
+            EngineWatchdogAction::RestartFailed(ref err) => {
+                tracing::warn!(
+                    error = %err,
+                    retry_in_secs = next_wait.as_secs(),
+                    "Engine crash watchdog restart failed; backing off before retry"
+                );
+            }
+            EngineWatchdogAction::Disabled
+            | EngineWatchdogAction::Healthy
+            | EngineWatchdogAction::BinaryMissing => {}
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_service {
     use std::{
@@ -144,7 +196,7 @@ mod win_service {
     use async_trait::async_trait;
     use linkpulse_core::{HostControlContract, HostControlError};
     use linkpulse_host_win::{
-        engine_proc::{EngineProcessConfig, EngineProcessManager},
+        engine_proc::{EngineProcessConfig, EngineProcessManager, WatchdogBackoff},
         host_control::ServiceHostController,
         pipe_ipc::{serve_named_pipe, HOST_CTRL_PIPE_NAME},
     };
@@ -318,10 +370,14 @@ mod win_service {
         };
 
         rt.block_on(async move {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let mut cfg = EngineProcessConfig::default();
             cfg.run_in_session_0_service = false;
             let state_dir = cfg.data_dir.clone();
-            let engine = Arc::new(EngineProcessManager::new(cfg));
+            let engine = Arc::new(EngineProcessManager::with_shutdown_signal(
+                cfg,
+                shutdown_rx.clone(),
+            ));
             let controller = Arc::new(PersistingServiceController::new(
                 Arc::clone(&engine),
                 state_dir.clone(),
@@ -331,7 +387,12 @@ mod win_service {
                 let _ = controller.probe(true).await;
             }
 
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let watchdog_task = tokio::spawn(super::run_engine_crash_watchdog(
+                Arc::clone(&engine),
+                WatchdogBackoff::default(),
+                shutdown_rx.clone(),
+            ));
+
             let ctrl_c_tx = shutdown_tx.clone();
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
@@ -351,6 +412,7 @@ mod win_service {
             {
                 tracing::error!(error = %err, "Named Pipe server exited with error");
             }
+            watchdog_task.abort();
             let _ = controller.shutdown().await;
         });
 
@@ -405,7 +467,10 @@ mod win_service {
 
         let cfg = EngineProcessConfig::for_windows_service();
         let state_dir = cfg.data_dir.clone();
-        let engine = Arc::new(EngineProcessManager::new(cfg));
+        let engine = Arc::new(EngineProcessManager::with_shutdown_signal(
+            cfg,
+            shutdown_rx.clone(),
+        ));
         let controller = Arc::new(PersistingServiceController::new(
             Arc::clone(&engine),
             state_dir.clone(),
@@ -457,6 +522,14 @@ mod win_service {
                 }
             });
 
+            // Lightweight crash-detection watchdog: automatically restarts linkpulse-engine.exe
+            // with exponential backoff whenever it exits unexpectedly while enabled.
+            let watchdog_task = tokio::spawn(super::run_engine_crash_watchdog(
+                Arc::clone(&engine),
+                WatchdogBackoff::default(),
+                shutdown_rx.clone(),
+            ));
+
             if let Err(err) = serve_named_pipe(
                 HOST_CTRL_PIPE_NAME.to_string(),
                 Arc::clone(&controller) as Arc<dyn HostControlContract>,
@@ -467,6 +540,7 @@ mod win_service {
                 tracing::error!(error = %err, "LinkPulseService Named Pipe server terminated");
             }
 
+            watchdog_task.abort();
             session_task.abort();
             let _ = status_handle.set_service_status(ServiceStatus {
                 service_type: ServiceType::OWN_PROCESS,
@@ -501,5 +575,87 @@ mod win_service {
             .with_env_filter(filter)
             .with_target(false)
             .try_init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use linkpulse_host_win::engine_proc::{EngineProcessConfig, EngineProcessManager, WatchdogBackoff};
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crash_watchdog_automatically_restarts_exited_engine_without_ipc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lp-svc-watchdog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("fake-engine.sh");
+        let counter_path = dir.join("count.log");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo run >> \"{counter}\"\n\
+             n=$(wc -l < \"{counter}\")\n\
+             echo 'LINKPULSE_CORE_READY {{\"port\":54322,\"pid\":'$$',\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-wd\"}}'\n\
+             if [ \"$n\" -eq 1 ]; then\n\
+               exit 1\n\
+             fi\n\
+             sleep 10\n",
+            counter = counter_path.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let engine = Arc::new(EngineProcessManager::with_shutdown_signal(
+            EngineProcessConfig {
+                binary_path: Some(script_path),
+                data_dir: dir.join("engine"),
+                log_dir: dir.join("logs"),
+                run_in_session_0_service: false,
+                ready_timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+            shutdown_rx.clone(),
+        ));
+
+        let _ = engine.set_allow_remote(true).await.expect("start engine");
+
+        let backoff = WatchdogBackoff::new(
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        let wd = tokio::spawn(run_engine_crash_watchdog(
+            Arc::clone(&engine),
+            backoff,
+            shutdown_rx,
+        ));
+
+        // Watchdog must detect launch #1's crash and restart launch #2 with zero IPC calls.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let count = std::fs::read_to_string(&counter_path)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                if count >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("watchdog must auto-restart crashed engine");
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), wd)
+            .await
+            .expect("watchdog must exit on shutdown");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

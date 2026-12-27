@@ -18,8 +18,18 @@ function Write-Ok([string]$Msg)   { Write-Host "[OK]   $Msg" -ForegroundColor Gr
 function Write-Warn([string]$Msg) { Write-Host "[WARN] $Msg" -ForegroundColor Yellow }
 function Write-Info([string]$Msg) { Write-Host "[INFO] $Msg" -ForegroundColor White }
 
+$LinkPulseHttpsPort = 48184
+$LinkPulseHttpPort = 48189
+$LinkPulseLanCtrlPort = 48191
+$LinkPulseRtspPort = 48210
+
 function Find-ApolloExe {
-    $candidates = @(
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($ScriptDir)) {
+        $candidates += (Join-Path $ScriptDir "core\linkpulse-engine.exe")
+    }
+    $candidates += @(
+        "C:\Program Files\LinkPulse\core\linkpulse-engine.exe",
         "C:\Program Files\Apollo\apollo.exe",
         "C:\Program Files\Apollo\sunshine.exe",
         (Join-Path $env:LOCALAPPDATA "Apollo\apollo.exe"),
@@ -103,44 +113,50 @@ if ($ApolloExe) {
     }
 }
 
-# Check Apollo Web UI readiness
-if (-not (Test-LocalPort 47990)) {
+# Check LinkPulse host streaming HTTP (48189) & LAN control (48191) readiness
+$httpReady = Test-LocalPort $LinkPulseHttpPort
+$lanCtrlReady = Test-LocalPort $LinkPulseLanCtrlPort
+
+if (-not $httpReady) {
     if ($ApolloExe) {
-        Write-Info "正在尝试启动 Apollo 后台服务..."
+        Write-Info "正在尝试启动串流引擎后台服务（目标端口 $LinkPulseHttpPort / $LinkPulseLanCtrlPort）..."
         try { Start-Process -FilePath $ApolloExe -WindowStyle Hidden } catch {}
         Start-Sleep -Seconds 3
+        $httpReady = Test-LocalPort $LinkPulseHttpPort
+        $lanCtrlReady = Test-LocalPort $LinkPulseLanCtrlPort
     }
 }
 
-if (Test-LocalPort 47990) {
-    Write-Ok "Apollo Web UI (https://localhost:47990) 已就绪。"
+if ($httpReady) {
+    Write-Ok "串流引擎 HTTP 端口 ($LinkPulseHttpPort) 已就绪。"
 } else {
-    Write-Warn "暂未检测到 47990 端口响应，请确认任务栏右下角已启动 Apollo。"
+    Write-Warn "暂未检测到 $LinkPulseHttpPort 端口响应（如尚未启动引擎或正等待首次配置，稍后被控守护进程将自动拉起）。"
 }
 
-$openUi = Read-Host "如尚未在 Apollo 设置管理员账号密码，是否现在打开 https://localhost:47990 进行设置？[y/N]"
-if ($openUi -match "^[Yy]") {
-    Start-Process "https://localhost:47990"
-    Read-Host "在网页中完成 Apollo 管理员账号密码设置后，按回车继续"
+if ($lanCtrlReady) {
+    Write-Ok "局域网控制与配对端口 ($LinkPulseLanCtrlPort) 已就绪。"
+} else {
+    Write-Info "局域网控制与配对端口 ($LinkPulseLanCtrlPort) 将在启动瞬连被控守护进程后自动监听。"
 }
 
 # 3. Configure Windows Firewall (Private/Domain profile)
 Write-Section "步骤 2/4：配置局域网防火墙放行规则"
 $fwAns = Read-Host "是否自动添加局域网专用网络防火墙放行规则（需弹出一次管理员授权）？[Y/n]"
 if ([string]::IsNullOrWhiteSpace($fwAns) -or $fwAns -match "^[Yy]") {
+    $tcpPorts = "$LinkPulseHttpsPort,$LinkPulseHttpPort,$LinkPulseLanCtrlPort,$LinkPulseRtspPort"
     $fwCmd = @"
 netsh advfirewall firewall delete rule name="LinkPulse Stream TCP" >`$null 2>&1
 netsh advfirewall firewall delete rule name="LinkPulse Stream TCP (Public LAN)" >`$null 2>&1
 netsh advfirewall firewall delete rule name="LinkPulse Stream UDP" >`$null 2>&1
 netsh advfirewall firewall delete rule name="LinkPulse Stream UDP (Public LAN)" >`$null 2>&1
-netsh advfirewall firewall add rule name="LinkPulse Stream TCP" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 profile=private,domain | Out-Null
-netsh advfirewall firewall add rule name="LinkPulse Stream TCP (Public LAN)" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 remoteip=localsubnet profile=public | Out-Null
-netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 profile=private,domain | Out-Null
-netsh advfirewall firewall add rule name="LinkPulse Stream UDP (Public LAN)" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 remoteip=localsubnet profile=public | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream TCP" dir=in action=allow protocol=TCP localport=$tcpPorts profile=private,domain | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream TCP (Public LAN)" dir=in action=allow protocol=TCP localport=$tcpPorts remoteip=localsubnet profile=public | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48192,48198-48200,$LinkPulseRtspPort,5353 profile=private,domain | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream UDP (Public LAN)" dir=in action=allow protocol=UDP localport=48192,48198-48200,$LinkPulseRtspPort,5353 remoteip=localsubnet profile=public | Out-Null
 "@
     try {
         Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $fwCmd
-        Write-Ok "已放行局域网专用/域网络 TCP 48184,48189,48191,48210 与 UDP 48198-48200,48210,5353。"
+        Write-Ok "已放行局域网专用/域网络 TCP $tcpPorts 与 UDP 48192,48198-48200,$LinkPulseRtspPort,5353。"
     } catch {
         Write-Warn "未完成管理员授权，已跳过防火墙配置（若主控端连不上请手动放行上述端口或切换网络为「专用网络」）。"
     }
@@ -179,20 +195,35 @@ if ($NeedSetup) {
     $deviceName = Read-Host "4) 本机显示名称（直接回车默认：$defaultName）"
     if ([string]::IsNullOrWhiteSpace($deviceName)) { $deviceName = $defaultName }
 
-    $apolloUser = Read-Host "5) Apollo Web UI 管理员用户名（https://localhost:47990，如 admin）"
-    $secApolloPass = Read-Host "6) Apollo Web UI 管理员密码" -AsSecureString
-    $apolloPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
-        [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secApolloPass)
-    )
+    $apolloUser = Read-Host "5) [可选] 本地 Apollo 管理员用户名（使用内置去壳引擎时直接回车跳过）"
+    $apolloPass = ""
+    if (-not [string]::IsNullOrWhiteSpace($apolloUser)) {
+        $secApolloPass = Read-Host "6) 本地 Apollo 管理员密码" -AsSecureString
+        $apolloPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+            [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secApolloPass)
+        )
+    }
 
-    $RunArgs += @("--server", $serverUrl, "--account", $account.Trim(), "--password", $password, "--name", $deviceName.Trim())
+    $RunArgs += @(
+        "--server", $serverUrl,
+        "--account", $account.Trim(),
+        "--password", $password,
+        "--name", $deviceName.Trim(),
+        "--apollo-http-port", $LinkPulseHttpPort,
+        "--apollo-https-port", $LinkPulseHttpsPort
+    )
     if ($isRegister) { $RunArgs += "--register" }
     if (-not [string]::IsNullOrWhiteSpace($apolloUser)) {
         $RunArgs += @("--apollo-user", $apolloUser.Trim(), "--apollo-pass", $apolloPass)
     }
 
     Write-Info "正在执行环境自检 (--doctor)..."
-    $DoctorArgs = @("--doctor", "--server", $serverUrl)
+    $DoctorArgs = @(
+        "--doctor",
+        "--server", $serverUrl,
+        "--apollo-http-port", $LinkPulseHttpPort,
+        "--apollo-https-port", $LinkPulseHttpsPort
+    )
     if (-not [string]::IsNullOrWhiteSpace($apolloUser)) {
         $DoctorArgs += @("--apollo-user", $apolloUser.Trim(), "--apollo-pass", $apolloPass)
     }

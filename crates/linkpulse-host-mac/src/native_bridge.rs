@@ -3,8 +3,9 @@
 //! unit tests on both macOS and non-macOS hosts.
 
 use linkpulse_proto::PermissionKind;
+use tokio::sync::mpsc;
 
-use crate::gate::HardwareOsInfo;
+use crate::gate::{HardwareOsInfo, MainDisplayMode};
 use crate::permissions::PermissionSnapshot;
 
 /// Opaque handle representing a soft-reflected macOS virtual display instance.
@@ -48,9 +49,74 @@ impl Drop for NativeVirtualDisplay {
     }
 }
 
+/// RAII handle keeping a macOS `NSDistributedNotificationCenter` screen lock/unlock
+/// observer (`com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`) registered until dropped.
+pub struct NativeScreenLockObserver {
+    #[cfg(target_os = "macos")]
+    raw: *mut ffi::LPMacScreenLockObserverHandle,
+    #[cfg(target_os = "macos")]
+    ctx: *mut mpsc::UnboundedSender<bool>,
+    #[cfg(not(target_os = "macos"))]
+    _phantom: std::marker::PhantomData<()>,
+}
+
+// SAFETY: The native observer handle is invalidated synchronously under an internal mutex
+// on `Drop` before freeing the boxed `UnboundedSender<bool>`.
+unsafe impl Send for NativeScreenLockObserver {}
+unsafe impl Sync for NativeScreenLockObserver {}
+
+impl NativeScreenLockObserver {
+    #[allow(dead_code)]
+    pub(crate) fn mock() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                raw: std::ptr::null_mut(),
+                ctx: std::ptr::null_mut(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                _phantom: std::marker::PhantomData,
+            }
+        }
+    }
+}
+
+impl Drop for NativeScreenLockObserver {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.raw.is_null() {
+                unsafe { ffi::lp_mac_screen_lock_observer_destroy(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+            if !self.ctx.is_null() {
+                // SAFETY: `lp_mac_screen_lock_observer_destroy` synchronously disabled all
+                // callbacks before returning, so no native code can access `self.ctx` again.
+                unsafe { drop(Box::from_raw(self.ctx)) };
+                self.ctx = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn screen_lock_observer_trampoline(is_locked: bool, context: *mut std::ffi::c_void) {
+    if context.is_null() {
+        return;
+    }
+    let sender = unsafe { &*(context as *const mpsc::UnboundedSender<bool>) };
+    let _ = sender.send(is_locked);
+}
+
 /// Injectable platform abstraction over macOS ObjC/CoreGraphics/IOKit APIs.
 pub trait MacPlatformAdapter: Send + Sync {
     fn probe_system_info(&self) -> HardwareOsInfo;
+    fn probe_main_display_mode(&self) -> Option<MainDisplayMode> {
+        None
+    }
     fn preflight_permissions(&self) -> PermissionSnapshot;
     fn request_screen_capture(&self) -> bool;
     fn request_accessibility(&self) -> bool;
@@ -58,8 +124,15 @@ pub trait MacPlatformAdapter: Send + Sync {
     fn is_screen_locked(&self) -> bool;
     fn active_display_count(&self) -> u32;
     fn wake_display(&self) -> bool;
+    fn release_wake_assertion(&self) {}
     fn create_display_sleep_assertion(&self, reason: &str) -> u32;
     fn release_power_assertion(&self, assertion_id: u32);
+    fn subscribe_screen_lock_events(
+        &self,
+        _tx: mpsc::UnboundedSender<bool>,
+    ) -> Option<NativeScreenLockObserver> {
+        None
+    }
     fn virtual_display_available(&self) -> bool;
     fn create_virtual_display(
         &self,
@@ -114,6 +187,29 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
                 os_patch: 0,
                 chip_brand: None,
             }
+        }
+    }
+
+    fn probe_main_display_mode(&self) -> Option<MainDisplayMode> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut raw = ffi::LPMacDisplayModeInfo::default();
+            if unsafe { ffi::lp_mac_probe_main_display_mode(&mut raw) }
+                && raw.pixel_width > 0
+                && raw.pixel_height > 0
+            {
+                Some(MainDisplayMode {
+                    pixel_width: raw.pixel_width,
+                    pixel_height: raw.pixel_height,
+                    refresh_hz: crate::gate::normalize_display_refresh_hz(raw.refresh_rate),
+                })
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 
@@ -207,6 +303,13 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
         }
     }
 
+    fn release_wake_assertion(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { ffi::lp_mac_release_wake_assertion() };
+        }
+    }
+
     fn create_display_sleep_assertion(&self, reason: &str) -> u32 {
         #[cfg(target_os = "macos")]
         {
@@ -233,6 +336,32 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = assertion_id;
+        }
+    }
+
+    fn subscribe_screen_lock_events(
+        &self,
+        tx: mpsc::UnboundedSender<bool>,
+    ) -> Option<NativeScreenLockObserver> {
+        #[cfg(target_os = "macos")]
+        {
+            let ctx = Box::into_raw(Box::new(tx));
+            let raw = unsafe {
+                ffi::lp_mac_screen_lock_observer_create(
+                    screen_lock_observer_trampoline,
+                    ctx as *mut std::ffi::c_void,
+                )
+            };
+            if raw.is_null() {
+                unsafe { drop(Box::from_raw(ctx)) };
+                return None;
+            }
+            Some(NativeScreenLockObserver { raw, ctx })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = tx;
+            None
         }
     }
 
@@ -284,7 +413,7 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
 
 #[cfg(target_os = "macos")]
 pub(crate) mod ffi {
-    use std::ffi::c_char;
+    use std::ffi::{c_char, c_void};
 
     #[repr(C)]
     pub(crate) struct LPMacSystemInfo {
@@ -308,12 +437,28 @@ pub(crate) mod ffi {
     }
 
     #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct LPMacDisplayModeInfo {
+        pub pixel_width: u32,
+        pub pixel_height: u32,
+        pub refresh_rate: f64,
+    }
+
+    #[repr(C)]
     pub(crate) struct LPMacVirtualDisplayHandle {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    pub(crate) struct LPMacScreenLockObserverHandle {
+        _private: [u8; 0],
+    }
+
+    pub(crate) type LPMacScreenLockCallback = extern "C" fn(bool, *mut c_void);
+
     extern "C" {
         pub(crate) fn lp_mac_probe_system_info(out_info: *mut LPMacSystemInfo);
+        pub(crate) fn lp_mac_probe_main_display_mode(out_info: *mut LPMacDisplayModeInfo) -> bool;
         pub(crate) fn lp_mac_preflight_screen_capture() -> bool;
         pub(crate) fn lp_mac_request_screen_capture() -> bool;
         pub(crate) fn lp_mac_preflight_accessibility() -> bool;
@@ -322,8 +467,16 @@ pub(crate) mod ffi {
         pub(crate) fn lp_mac_is_screen_locked() -> bool;
         pub(crate) fn lp_mac_active_display_count() -> u32;
         pub(crate) fn lp_mac_wake_display() -> bool;
+        pub(crate) fn lp_mac_release_wake_assertion();
         pub(crate) fn lp_mac_create_display_sleep_assertion(reason: *const c_char) -> u32;
         pub(crate) fn lp_mac_release_power_assertion(assertion_id: u32);
+        pub(crate) fn lp_mac_screen_lock_observer_create(
+            callback: LPMacScreenLockCallback,
+            context: *mut c_void,
+        ) -> *mut LPMacScreenLockObserverHandle;
+        pub(crate) fn lp_mac_screen_lock_observer_destroy(
+            handle: *mut LPMacScreenLockObserverHandle,
+        );
         pub(crate) fn lp_mac_virtual_display_is_available() -> bool;
         pub(crate) fn lp_mac_virtual_display_create(
             width: u32,
