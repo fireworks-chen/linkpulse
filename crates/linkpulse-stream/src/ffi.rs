@@ -6,7 +6,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
-use std::ffi::{c_char, c_int, c_schar, c_short, c_uchar, c_uint, c_ushort, c_void, CStr};
+use std::ffi::{c_char, c_int, c_schar, c_short, c_uchar, c_uint, c_ushort, c_void, CStr, VaList};
 
 // Values for `StreamConfiguration::streaming_remotely`
 pub const STREAM_CFG_LOCAL: c_int = 0;
@@ -220,6 +220,55 @@ pub const MODIFIER_META: u8 = 0x08;
 pub const MODIFIER_EXTENDED: u8 = 0x10;
 pub const SS_KBE_FLAG_NON_NORMALIZED: c_char = 0x01;
 
+/// Variadic `vprintf`-style logging callback passed to `LiSetLoggingCallback`.
+///
+/// Matches `typedef void (*LiLogMessage)(const char* format, ...);` in `Limelight.h`.
+/// May be invoked concurrently on multiple `moonlight-common-c` internal threads.
+pub type LiLogMessage = Option<unsafe extern "C" fn(*const c_char, ...)>;
+
+/// Raw C `RTP_AUDIO_STATS` structure returned by `LiGetRTPAudioStats` (`Limelight.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpAudioStats {
+    /// Total audio data RTP packets observed.
+    pub packet_count_audio: u32,
+    /// Total audio FEC parity packets observed.
+    pub packet_count_fec: u32,
+    /// Audio data shards recovered via Reed-Solomon FEC.
+    pub packet_count_fec_recovered: u32,
+    /// Audio FEC blocks that could not be recovered.
+    pub packet_count_fec_failed: u32,
+    /// Out-of-sequence audio packets observed.
+    pub packet_count_oos: u32,
+    /// Invalid/corrupted audio data packets observed.
+    pub packet_count_invalid: u32,
+    /// Invalid audio FEC packets observed.
+    pub packet_count_fec_invalid: u32,
+    /// Total audio + FEC bytes received (including RTP headers; wraps around `u32::MAX`).
+    pub byte_count_received: u32,
+}
+
+/// Raw C `RTP_VIDEO_STATS` structure returned by `LiGetRTPVideoStats` (`Limelight.h`).
+///
+/// Important upstream `moonlight-common-c` caveat (`RtpVideoQueue.c` / `VideoStream.c`):
+/// - Populated by upstream C code: `packet_count_video`, `packet_count_fec`,
+///   `packet_count_fec_invalid`, `byte_count_received` (wraps around `u32::MAX`).
+/// - NOT incremented by upstream `RtpVideoQueue.c` (always `0`): `packet_count_fec_recovered`,
+///   `packet_count_fec_failed`, `packet_count_oos`, `packet_count_invalid`.
+///   Callers MUST NOT fabricate packet-loss, congestion, or ABR decisions from those zero fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpVideoStats {
+    pub packet_count_video: u32,
+    pub packet_count_fec: u32,
+    pub packet_count_fec_recovered: u32,
+    pub packet_count_fec_failed: u32,
+    pub packet_count_oos: u32,
+    pub packet_count_invalid: u32,
+    pub packet_count_fec_invalid: u32,
+    pub byte_count_received: u32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamConfiguration {
@@ -368,6 +417,7 @@ impl Default for ServerInformation {
 }
 
 extern "C" {
+    pub fn LiSetLoggingCallback(log_callback: LiLogMessage);
     pub fn LiGetLaunchUrlQueryParameters() -> *const c_char;
 
     pub fn LiInitializeStreamConfiguration(stream_config: *mut StreamConfiguration);
@@ -479,6 +529,65 @@ extern "C" {
     pub fn LiGetMicroseconds() -> u64;
     pub fn LiGetPendingVideoFrames() -> c_int;
     pub fn LiGetPendingAudioDuration() -> c_int;
+    pub fn LiGetRTPAudioStats(stats: *mut RtpAudioStats);
+    pub fn LiGetRTPVideoStats(stats: *mut RtpVideoStats);
+}
+
+#[cfg(target_env = "msvc")]
+extern "C" {
+    fn __stdio_common_vsprintf(
+        options: u64,
+        buffer: *mut c_char,
+        buffer_count: usize,
+        format: *const c_char,
+        locale: *mut c_void,
+        arglist: VaList<'_>,
+    ) -> c_int;
+}
+
+#[cfg(not(target_env = "msvc"))]
+extern "C" {
+    fn vsnprintf(
+        buffer: *mut c_char,
+        buffer_count: usize,
+        format: *const c_char,
+        arglist: VaList<'_>,
+    ) -> c_int;
+}
+
+/// Formats a C `printf`-style format string and `VaList` into a bounded Rust `String`
+/// using the platform C runtime without modifying any `moonlight-common-c` C sources.
+///
+/// # Safety
+/// `format` must be a valid NUL-terminated C format string matching the arguments in `ap`.
+pub unsafe fn format_c_varargs(format: *const c_char, ap: VaList<'_>) -> Option<String> {
+    if format.is_null() {
+        return None;
+    }
+    let mut buf = [0u8; 2048];
+    #[cfg(target_env = "msvc")]
+    let written = {
+        // `_CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR` guarantees NUL termination
+        // and C99 return semantics on UCRT.
+        const CRT_STANDARD_SNPRINTF_BEHAVIOR: u64 = 0x0002;
+        __stdio_common_vsprintf(
+            CRT_STANDARD_SNPRINTF_BEHAVIOR,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+            format,
+            std::ptr::null_mut(),
+            ap,
+        )
+    };
+    #[cfg(not(target_env = "msvc"))]
+    let written = vsnprintf(buf.as_mut_ptr() as *mut c_char, buf.len(), format, ap);
+
+    if written < 0 {
+        return None;
+    }
+    buf[buf.len() - 1] = 0;
+    let cstr = CStr::from_ptr(buf.as_ptr() as *const c_char);
+    Some(cstr.to_string_lossy().into_owned())
 }
 
 /// Returns the static query parameter suffix recommended by `moonlight-common-c`
