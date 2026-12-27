@@ -1201,7 +1201,7 @@ impl HostControlContract for MacHostController {
         // Read-back verification: confirm the revoked client is genuinely absent from the
         // engine's live paired-client list; otherwise isolate the engine fail-closed.
         match client.list_clients().await {
-            Ok(clients) if !clients.iter().any(|c| c.uuid == trimmed) => Ok(()),
+            Ok(clients) if !clients.iter().any(|c| c.uuid.eq_ignore_ascii_case(trimmed)) => Ok(()),
             Ok(_) => {
                 let reason = format!(
                     "revoke_client({trimmed}) read-back mismatch: client still present in macOS engine"
@@ -1435,6 +1435,7 @@ mod tests {
         audio_state: StdMutex<Option<String>>,
         display_target: AtomicU32,
         clients: StdMutex<HashMap<String, PairedEngineClient>>,
+        clients_list_raw_override: StdMutex<Option<Value>>,
         submitted_pins: StdMutex<Vec<(String, String)>>,
     }
 
@@ -1456,6 +1457,7 @@ mod tests {
                 audio_state: StdMutex::new(Some("active".to_string())),
                 display_target: AtomicU32::new(0),
                 clients: StdMutex::new(HashMap::new()),
+                clients_list_raw_override: StdMutex::new(None),
                 submitted_pins: StdMutex::new(Vec::new()),
             }
         }
@@ -1538,6 +1540,9 @@ mod tests {
         headers: HeaderMap,
     ) -> Result<Json<Value>, StatusCode> {
         verify_bearer(&headers, &st)?;
+        if let Some(raw) = st.clients_list_raw_override.lock().unwrap().clone() {
+            return Ok(Json(raw));
+        }
         let clients: Vec<PairedEngineClient> = st.clients.lock().unwrap().values().cloned().collect();
         Ok(Json(json!({ "clients": clients })))
     }
@@ -2724,5 +2729,149 @@ mod tests {
 
         assert_eq!(adapter.assertions_released.load(Ordering::SeqCst), 1);
         ctrl.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn verify_and_update_client_permission_reject_missing_permission_and_missing_clients_array() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        spawner.state.clients.lock().unwrap().insert(
+            "client-strict-1".to_string(),
+            PairedEngineClient {
+                uuid: "client-strict-1".to_string(),
+                name: "Guest Mac".to_string(),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: None,
+                paired_at: None,
+            },
+        );
+
+        let ctrl: Arc<dyn HostControlContract> = Arc::new(MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()),
+            adapter,
+            spawner.clone(),
+        ));
+        ctrl.set_allow_remote(true).await.expect("start engine");
+
+        // Case 1: `/internal/clients/list` omits `permission`/`perm` -> MUST NOT false-succeed as view_only.
+        *spawner.state.clients_list_raw_override.lock().unwrap() = Some(json!({
+            "clients": [{
+                "uuid": "client-strict-1",
+                "name": "Guest Mac"
+            }]
+        }));
+
+        let verify_err = ctrl
+            .verify_client_permission("client-strict-1", LinkPulsePermission::view_only())
+            .await
+            .expect_err("missing permission must fail verify_client_permission rather than defaulting to view_only");
+        assert!(matches!(verify_err, HostControlError::Ipc(_)));
+
+        let update_err = ctrl
+            .update_client_permission("client-strict-1", LinkPulsePermission::view_only(), false)
+            .await
+            .expect_err("missing permission on read-back must fail update_client_permission");
+        assert!(matches!(update_err, HostControlError::Ipc(_)));
+
+        // Case 2: `/internal/clients/list` omits `clients` array entirely -> MUST NOT treat as empty list.
+        *spawner.state.clients_list_raw_override.lock().unwrap() = Some(json!({}));
+        let list_err = ctrl
+            .list_clients()
+            .await
+            .expect_err("missing clients array must return IPC error");
+        assert!(matches!(list_err, HostControlError::Ipc(_)));
+
+        let verify_missing_arr_err = ctrl
+            .verify_client_permission("client-strict-1", LinkPulsePermission::view_only())
+            .await
+            .expect_err("missing clients array must fail verify_client_permission");
+        assert!(matches!(verify_missing_arr_err, HostControlError::Ipc(_)));
+
+        ctrl.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn revoke_client_isolates_engine_on_malformed_or_missing_field_clients_list_readback() {
+        let cases = [
+            (
+                "missing_permission_on_surviving_client",
+                json!({
+                    "clients": [{
+                        "uuid": "client-other",
+                        "name": "Other iPad"
+                    }]
+                }),
+            ),
+            ("missing_clients_array", json!({})),
+            ("malformed_clients_not_array", json!({ "clients": "corrupted" })),
+            ("malformed_clients_entry", json!({ "clients": [123] })),
+        ];
+
+        for (label, malformed_response) in cases {
+            let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+            let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+            spawner.state.clients.lock().unwrap().insert(
+                "client-rev-target".to_string(),
+                PairedEngineClient {
+                    uuid: "client-rev-target".to_string(),
+                    name: "Revoked Device".to_string(),
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    connected: true,
+                    spki_sha256: None,
+                    paired_at: None,
+                },
+            );
+
+            let events: Arc<StdMutex<Vec<HostRuntimeStatus>>> = Arc::new(StdMutex::new(Vec::new()));
+            let events_cb = Arc::clone(&events);
+            let ctrl: Arc<dyn HostControlContract> = Arc::new(MacHostController::with_adapters(
+                MacHostConfig::new(temp_data_dir()).with_status_callback(Arc::new(move |st| {
+                    events_cb.lock().unwrap().push(st);
+                })),
+                adapter.clone(),
+                spawner.clone(),
+            ));
+
+            ctrl.set_allow_remote(true).await.expect("start engine");
+            assert_eq!(adapter.assertions_created.load(Ordering::SeqCst), 1);
+
+            // Engine returns HTTP 200 for revoke, then responds to read-back `/internal/clients/list`
+            // with a malformed / missing-field payload.
+            *spawner.state.clients_list_raw_override.lock().unwrap() = Some(malformed_response);
+
+            let err = ctrl
+                .revoke_client("client-rev-target")
+                .await
+                .expect_err(&format!(
+                    "[{label}] revoke_client must fail and isolate engine when read-back list is malformed"
+                ));
+            assert!(
+                matches!(err, HostControlError::Ipc(ref msg) if msg.contains("post-revoke verification failed")),
+                "[{label}] unexpected error: {err}"
+            );
+
+            let st = ctrl.status().await.expect("status after isolation");
+            assert!(!st.engine_running, "[{label}] engine must be stopped");
+            assert!(!st.allow_remote, "[{label}] allow_remote must be cleared");
+            assert_eq!(
+                st.degradation,
+                Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure),
+                "[{label}] must report EngineIsolatedAfterRevokeFailure"
+            );
+            assert_eq!(
+                adapter.assertions_released.load(Ordering::SeqCst),
+                1,
+                "[{label}] display sleep assertion must be released"
+            );
+            assert!(
+                events.lock().unwrap().iter().any(|s| {
+                    s.degradation == Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure)
+                }),
+                "[{label}] status callback must emit EngineIsolatedAfterRevokeFailure"
+            );
+        }
     }
 }
