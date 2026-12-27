@@ -22,6 +22,7 @@ import {
   Wifi,
   type LucideIcon,
 } from "lucide-react";
+import { isTauriRuntime } from "../lib/tauriBridge";
 import { OsTile } from "./OsIcon";
 import type { MockOs } from "./types";
 
@@ -38,6 +39,12 @@ const dock: [string, LucideIcon, string][] = [
   ["废纸篓", Trash2, "#a6aec3"],
 ];
 
+/**
+ * Decorative OS wallpaper thumbnail for device cards and browser/mobile UI design previews.
+ * Architecture guard: In Tauri desktop runtime (`isTauriRuntime()`), interactive WebView
+ * remote-session rendering is strictly disabled because real video sessions run exclusively
+ * in native Metal / D3D11 GPU windows.
+ */
 export function DesktopScene({
   os,
   interactive = false,
@@ -50,6 +57,8 @@ export function DesktopScene({
   display?: number;
 }) {
   const mac = os === "macos";
+  const allowInteractive = interactive && !isTauriRuntime();
+  const allowSessionDemo = session && !isTauriRuntime();
   const [windowName, setWindowName] = useState("访达");
   const [selection, setSelection] = useState("");
   const [section, setSection] = useState("文稿");
@@ -63,8 +72,8 @@ export function DesktopScene({
     <div
       className={`scene ${mac ? "alpine" : "bloom"} ${display === 2 ? "second" : ""}`}
       style={{ backgroundImage: `url("${mac ? alpine : bloom}")` }}
-      aria-hidden={!interactive}
-      inert={!interactive}
+      aria-hidden={!allowInteractive}
+      inert={!allowInteractive}
     >
       {mac && (
         <div className="menubar">
@@ -84,6 +93,7 @@ export function DesktopScene({
           <button
             key={f}
             onClick={() => {
+              if (!allowInteractive) return;
               setSection(f);
               setWindowName("访达");
             }}
@@ -93,7 +103,7 @@ export function DesktopScene({
           </button>
         ))}
       </div>
-      {session && windowName && (
+      {allowSessionDemo && windowName && (
         <div className={`finder ${zoom ? "zoomed" : ""}`}>
           <div className="finder-side">
             <div className="lights">
@@ -158,7 +168,9 @@ export function DesktopScene({
             key={name}
             style={{ backgroundColor: color }}
             title={!mac && !i ? "资源管理器" : name}
-            onClick={() => setWindowName(name)}
+            onClick={() => {
+              if (allowInteractive) setWindowName(name);
+            }}
           >
             {!i && mac ? <span className="face">◡</span> : <Icon />}
           </button>
