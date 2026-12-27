@@ -1,9 +1,9 @@
 use std::{
     collections::HashMap,
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex as StdMutex, RwLock},
     time::Duration,
 };
 
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     auth_policy::{AccountDirectoryProvider, ControlServerAccountDirectory},
-    business::{build_default_registry_and_sink, default_tool_capabilities},
+    business::{build_default_registry_with_manager, default_tool_capabilities, TransferManager},
     client::{normalize_base_url, run_signaling_loop, ControlClient},
     discovery::{
         DeviceRole, DiscoveredPeer, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
@@ -38,8 +38,11 @@ use crate::{
             ControlServerGrantVerifier, DefaultSessionAuthority, SessionAuthority,
             SessionGrantVerifier,
         },
-        bus::BusServerHandle,
-        p2p_relay::{P2pRelayConfig, P2pRelayTransport, RelayTicketProvider},
+        bus::{BusServerHandle, LiveAuthorizedBusSession},
+        p2p_relay::{
+            format_lprelay_handshake, resolve_relay_url_against_control_base, P2pRelayConfig,
+            P2pRelayTransport, RelayEndpoint, RelayHostTunnel, RelayTicketProvider,
+        },
         tls::{generate_self_signed_identity, BusTlsServerConfig},
         transport::UnifiedRouteSelector,
         BusinessRegistry, DeviceIdentityRef, TransferSink,
@@ -304,6 +307,54 @@ pub const SIGNALING_OUTBOUND_CAPACITY: usize = 256;
 const SIGNALING_INBOUND_CAPACITY: usize = 256;
 const SIGNALING_STATE_CAPACITY: usize = 64;
 const MAX_QR_POLL_TOKENS: usize = 16;
+const MAX_ACTIVE_RELAY_HOST_TUNNELS: usize = 64;
+const DEFAULT_RELAY_HOST_TUNNEL_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ManagedRelayHostTunnel {
+    cancel_tx: watch::Sender<bool>,
+    tunnel: Arc<StdMutex<Option<Arc<RelayHostTunnel>>>>,
+    task: JoinHandle<()>,
+    expires_at: DateTime<Utc>,
+}
+
+impl ManagedRelayHostTunnel {
+    fn cancel_and_abort(self) {
+        let _ = self.cancel_tx.send(true);
+        if let Ok(mut guard) = self.tunnel.lock() {
+            if let Some(tunnel) = guard.take() {
+                tunnel.shutdown();
+            }
+        }
+        self.task.abort();
+    }
+}
+
+async fn wait_watch_true_engine(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn prune_relay_host_tunnels_locked(
+    tunnels: &mut HashMap<(Uuid, Uuid), ManagedRelayHostTunnel>,
+    now: DateTime<Utc>,
+) {
+    let stale_keys: Vec<(Uuid, Uuid)> = tunnels
+        .iter()
+        .filter(|(_, entry)| entry.task.is_finished() || entry.expires_at <= now)
+        .map(|(k, _)| *k)
+        .collect();
+    for key in stale_keys {
+        if let Some(entry) = tunnels.remove(&key) {
+            entry.cancel_and_abort();
+        }
+    }
+}
 
 struct SignalingRuntime {
     outbound_tx: mpsc::Sender<SignalingMessage>,
@@ -607,10 +658,18 @@ pub struct LinkPulseEngine {
     shared: Arc<RwLock<SharedState>>,
     discovery: Option<Arc<LanDiscovery>>,
     lan_pair_server: Option<Arc<LanPairingServer>>,
+    host_transfer_manager: Option<Arc<TransferManager>>,
+    relay_host_tunnels: Arc<StdMutex<HashMap<(Uuid, Uuid), ManagedRelayHostTunnel>>>,
     _rtt_responder: Option<RttResponder>,
     signaling: AsyncMutex<Option<SignalingRuntime>>,
     events_tx: broadcast::Sender<EngineEvent>,
     background_tasks: AsyncMutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for LinkPulseEngine {
+    fn drop(&mut self) {
+        self.cancel_all_relay_host_tunnels();
+    }
 }
 
 impl LinkPulseEngine {
@@ -735,6 +794,7 @@ impl LinkPulseEngine {
             mpsc::unbounded_channel::<LanPairIncomingEvent>();
 
         let mut bound_lan_ctrl_port = config.lan_ctrl_port;
+        let mut host_transfer_manager: Option<Arc<TransferManager>> = None;
         let lan_pair_server = if config.role.can_host() && config.enable_lan_pair_server {
             let explicit_tls_identity = config.lan_pair_tls_identity.clone();
             let tls_identity = match explicit_tls_identity.as_ref() {
@@ -797,25 +857,32 @@ impl LinkPulseEngine {
                 }
                 meta.capabilities.tools = default_tool_capabilities();
 
-                // C11: Construct ONE shared BusinessRegistry + TransferSink (FileTransferModule::manager)
-                // whenever the caller did not supply a custom TransferSink so host clipboard file
-                // handoff on the production :48191 listener NEVER falls back to NoopTransferSink.
-                let (bus_registry, bus_transfer_sink) = match (
+                // C11: Construct ONE shared Arc<TransferManager> for BOTH FileTransferModule and
+                // BusServer::with_transfer_sink whenever the caller did not supply custom overrides,
+                // guaranteeing host clipboard file handoff and file transfer share the exact same
+                // TransferManager instance with ZERO NoopTransferSink fallback.
+                let (bus_registry, bus_transfer_sink, constructed_manager) = match (
                     config.business_registry.clone(),
                     config.transfer_sink.clone(),
                 ) {
-                    (Some(registry), Some(sink)) => (registry, Some(sink)),
+                    (Some(registry), Some(sink)) => (registry, Some(sink), None),
                     (Some(registry), None) => {
-                        let (_, default_sink) = build_default_registry_and_sink();
-                        (registry, Some(default_sink))
+                        let shared_mgr = Arc::new(TransferManager::default());
+                        let default_sink: Arc<dyn TransferSink> =
+                            Arc::clone(&shared_mgr) as Arc<dyn TransferSink>;
+                        (registry, Some(default_sink), Some(shared_mgr))
                     }
                     (None, Some(sink)) => {
-                        let (registry, _) = build_default_registry_and_sink();
-                        (Arc::new(registry), Some(sink))
+                        let shared_mgr = Arc::new(TransferManager::default());
+                        let (registry, _) =
+                            build_default_registry_with_manager(Arc::clone(&shared_mgr));
+                        (Arc::new(registry), Some(sink), Some(shared_mgr))
                     }
                     (None, None) => {
-                        let (registry, default_sink) = build_default_registry_and_sink();
-                        (Arc::new(registry), Some(default_sink))
+                        let shared_mgr = Arc::new(TransferManager::default());
+                        let (registry, default_sink) =
+                            build_default_registry_with_manager(Arc::clone(&shared_mgr));
+                        (Arc::new(registry), Some(default_sink), Some(shared_mgr))
                     }
                 };
 
@@ -843,6 +910,7 @@ impl LinkPulseEngine {
                         if host_spki_sha256.is_none() {
                             host_spki_sha256 = server.tls_spki_sha256().map(ToOwned::to_owned);
                         }
+                        host_transfer_manager = constructed_manager;
                         Some(server)
                     }
                     Err(err) => {
@@ -982,6 +1050,8 @@ impl LinkPulseEngine {
             shared,
             discovery,
             lan_pair_server,
+            host_transfer_manager,
+            relay_host_tunnels: Arc::new(StdMutex::new(HashMap::new())),
             _rtt_responder: rtt_responder,
             signaling: AsyncMutex::new(None),
             events_tx,
@@ -1111,6 +1181,280 @@ impl LinkPulseEngine {
     /// Returns the embedded unified `:48191` [`BusServerHandle`] when hosting is active.
     pub fn bus_handle(&self) -> Option<Arc<BusServerHandle>> {
         self.lan_pair_server.as_ref().and_then(|s| s.bus_handle())
+    }
+
+    /// Returns the shared host-side [`TransferManager`] constructed for the unified `:48191`
+    /// business bus when the engine built its own default [`TransferManager`] (C11).
+    pub fn host_transfer_manager(&self) -> Option<Arc<TransferManager>> {
+        self.host_transfer_manager.as_ref().map(Arc::clone)
+    }
+
+    /// Returns the live authorized sessions currently active on this host's unified `:48191`
+    /// TLS 1.3 + HTTP/2 business bus listener, excluding revoked, cancelled, or expired sessions
+    /// (C13 / I18).
+    pub fn active_hosted_bus_sessions(&self) -> Vec<LiveAuthorizedBusSession> {
+        self.bus_handle()
+            .map(|bus| bus.active_authorized_sessions())
+            .unwrap_or_default()
+    }
+
+    /// Returns the number of currently active managed host-side [`RelayHostTunnel`] tasks (I14).
+    pub fn active_relay_host_tunnel_count(&self) -> usize {
+        self.prune_relay_host_tunnels();
+        self.relay_host_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Validates an incoming business-bus [`RelayTicket`] targeting this host and spawns a
+    /// managed background [`RelayHostTunnel::connect`] bridging the Control Server's relay
+    /// endpoint to this host's local `:48191` TLS 1.3 + HTTP/2 bus listener (`127.0.0.1:<port>`).
+    ///
+    /// Returns:
+    /// - `Ok(true)` when a new managed tunnel task is spawned for `(session_id, ticket_id)`
+    /// - `Ok(false)` when a live tunnel for `(session_id, ticket_id)` is already active (deduplicated)
+    /// - `Err(_)` when validation fails (target mismatch, non-business ticket, expired/revoked
+    ///   ticket or session, invalid relay endpoint, or `:48191` bus listener unavailable).
+    pub async fn handle_relay_tunnel_request(
+        &self,
+        mut ticket: RelayTicket,
+    ) -> Result<bool, CoreError> {
+        let now = Utc::now();
+        if ticket.ticket_id.is_nil() || ticket.session_id.is_nil() {
+            return Err(CoreError::InvalidConfig(
+                "中转隧道请求缺少有效的 ticket_id 或 session_id".to_string(),
+            ));
+        }
+
+        let (local_device_id, server_url) = {
+            let guard = self.shared.read().expect("shared state poisoned");
+            (
+                guard.profile.device_id.clone(),
+                guard.persisted.server_url.clone(),
+            )
+        };
+        if ticket.target_device_id.trim() != local_device_id {
+            return Err(CoreError::InvalidConfig(format!(
+                "中转隧道请求目标设备不匹配: ticket={}, local={local_device_id}",
+                ticket.target_device_id
+            )));
+        }
+        if !ticket.supports_business_bus {
+            return Err(CoreError::InvalidConfig(
+                "中转票据不支持业务总线 (supports_business_bus=false)，拒绝建立主机中转隧道"
+                    .to_string(),
+            ));
+        }
+        if ticket.expires_at <= now {
+            return Err(CoreError::Transport(
+                "中转票据已过期，拒绝建立主机中转隧道".to_string(),
+            ));
+        }
+        if let Err(err) = format_lprelay_handshake(&ticket) {
+            return Err(CoreError::InvalidConfig(err.to_string()));
+        }
+
+        let Some(bus_handle) = self.bus_handle() else {
+            return Err(CoreError::Transport(
+                "本机未启用 :48191 业务总线监听，无法建立主机中转隧道".to_string(),
+            ));
+        };
+        let Some(bound_lan_ctrl_port) = self.lan_ctrl_port().filter(|p| *p > 0) else {
+            return Err(CoreError::Transport(
+                "本机 :48191 业务总线监听端口不可用，无法建立主机中转隧道".to_string(),
+            ));
+        };
+
+        if bus_handle.is_session_revoked(ticket.session_id)
+            || bus_handle.is_spki_revoked(&ticket.controller_spki_sha256)
+        {
+            return Err(CoreError::Transport(
+                "关联会话或主控端 SPKI 已被撤销，拒绝建立主机中转隧道".to_string(),
+            ));
+        }
+
+        let grant_expires_at = self.session_authority.grant_expires_at(ticket.session_id);
+        if grant_expires_at.is_some_and(|exp| exp <= now) {
+            return Err(CoreError::Transport(
+                "关联会话授权已过期，拒绝建立主机中转隧道".to_string(),
+            ));
+        }
+
+        let resolved_url = resolve_relay_url_against_control_base(&ticket.relay_url, &server_url)
+            .map_err(|err| CoreError::Transport(err.to_string()))?;
+        match RelayEndpoint::parse(&resolved_url)
+            .map_err(|err| CoreError::Transport(err.to_string()))?
+        {
+            RelayEndpoint::WebSocket { .. } => {}
+            RelayEndpoint::TicketTcp { .. } => {
+                return Err(CoreError::Transport(
+                    "RelayHostTunnel 仅支持鉴权 WebSocket 中继端点 (ws:// / wss://)".to_string(),
+                ));
+            }
+        }
+        ticket.relay_url = resolved_url;
+
+        let local_bus_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, bound_lan_ctrl_port));
+        let key = (ticket.session_id, ticket.ticket_id);
+        let effective_expires_at = match grant_expires_at {
+            Some(grant_exp) => ticket.expires_at.min(grant_exp),
+            None => ticket.expires_at,
+        };
+
+        let mut guard = self
+            .relay_host_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        prune_relay_host_tunnels_locked(&mut guard, now);
+
+        if guard.contains_key(&key) {
+            return Ok(false);
+        }
+        if guard.len() >= MAX_ACTIVE_RELAY_HOST_TUNNELS {
+            return Err(CoreError::Transport(format!(
+                "活跃主机中转隧道数已达上限 ({MAX_ACTIVE_RELAY_HOST_TUNNELS})"
+            )));
+        }
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let cancel_tx_for_cleanup = cancel_tx.clone();
+        let tunnel_slot: Arc<StdMutex<Option<Arc<RelayHostTunnel>>>> =
+            Arc::new(StdMutex::new(None));
+        let tunnel_slot_for_task = Arc::clone(&tunnel_slot);
+        let tunnels_map = Arc::clone(&self.relay_host_tunnels);
+
+        let task = tokio::spawn(async move {
+            let connect_fut = RelayHostTunnel::connect(
+                ticket,
+                local_bus_addr,
+                grant_expires_at,
+                DEFAULT_RELAY_HOST_TUNNEL_DIAL_TIMEOUT,
+            );
+            let connected = tokio::select! {
+                biased;
+                _ = wait_watch_true_engine(&mut cancel_rx) => None,
+                res = connect_fut => {
+                    match res {
+                        Ok(tunnel) => Some(Arc::new(tunnel)),
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %key.0,
+                                ticket_id = %key.1,
+                                error = %err,
+                                "RelayHostTunnel::connect failed"
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+
+            if let Some(tunnel) = connected {
+                let cancelled_before_store = {
+                    let mut slot = tunnel_slot_for_task
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *cancel_rx.borrow() {
+                        true
+                    } else {
+                        *slot = Some(Arc::clone(&tunnel));
+                        false
+                    }
+                };
+
+                if cancelled_before_store || *cancel_rx.borrow() {
+                    if let Ok(mut slot) = tunnel_slot_for_task.lock() {
+                        slot.take();
+                    }
+                    tunnel.shutdown();
+                } else {
+                    let wait_closed = async {
+                        while !tunnel.is_closed() {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_true_engine(&mut cancel_rx) => {
+                            tunnel.shutdown();
+                        }
+                        _ = wait_closed => {}
+                    }
+                    if let Ok(mut slot) = tunnel_slot_for_task.lock() {
+                        slot.take();
+                    }
+                    tunnel.shutdown();
+                }
+            }
+
+            if let Ok(mut map) = tunnels_map.lock() {
+                if map
+                    .get(&key)
+                    .is_some_and(|entry| entry.cancel_tx.same_channel(&cancel_tx_for_cleanup))
+                {
+                    map.remove(&key);
+                }
+            }
+        });
+
+        guard.insert(
+            key,
+            ManagedRelayHostTunnel {
+                cancel_tx,
+                tunnel: tunnel_slot,
+                task,
+                expires_at: effective_expires_at,
+            },
+        );
+        Ok(true)
+    }
+
+    fn prune_relay_host_tunnels(&self) {
+        let mut guard = self
+            .relay_host_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        prune_relay_host_tunnels_locked(&mut guard, Utc::now());
+    }
+
+    fn cancel_relay_host_tunnels_for_session(&self, session_id: Uuid) -> usize {
+        let removed: Vec<ManagedRelayHostTunnel> = {
+            let mut guard = self
+                .relay_host_tunnels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(Uuid, Uuid)> = guard
+                .keys()
+                .copied()
+                .filter(|(sid, _)| *sid == session_id)
+                .collect();
+            let mut entries = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(entry) = guard.remove(&key) {
+                    entries.push(entry);
+                }
+            }
+            entries
+        };
+        let count = removed.len();
+        for entry in removed {
+            entry.cancel_and_abort();
+        }
+        count
+    }
+
+    fn cancel_all_relay_host_tunnels(&self) {
+        let removed: Vec<ManagedRelayHostTunnel> = {
+            let mut guard = self
+                .relay_host_tunnels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in removed {
+            entry.cancel_and_abort();
+        }
     }
 
     /// Returns `true` when the unified `:48191` TLS 1.3 + HTTP/2 business bus listener is active.
@@ -1305,6 +1649,7 @@ impl LinkPulseEngine {
         };
 
         if changed {
+            self.cancel_all_relay_host_tunnels();
             self.stop_signaling().await;
             self.default_relay_ticket_provider.clear_session_contexts();
             if let Some(ref dir) = self.default_account_directory {
@@ -1361,6 +1706,7 @@ impl LinkPulseEngine {
     }
 
     pub async fn logout(self: &Arc<Self>) -> Result<(), CoreError> {
+        self.cancel_all_relay_host_tunnels();
         self.stop_signaling().await;
         self.default_relay_ticket_provider.clear_session_contexts();
         let ann = {
@@ -2095,6 +2441,7 @@ impl LinkPulseEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.cancel_all_relay_host_tunnels();
         self.stop_signaling().await;
         if let Some(ref server) = self.lan_pair_server {
             server.shutdown();
@@ -2154,8 +2501,11 @@ impl LinkPulseEngine {
     }
 
     async fn apply_auth_response(self: &Arc<Self>, auth: &AuthResponse) -> Result<(), CoreError> {
-        let (account_id, account_hash, ann) = {
+        let (account_changed, account_id, account_hash, ann) = {
             let mut guard = self.shared.write().expect("shared state poisoned");
+            let prev_user_id = guard.persisted.user.as_ref().map(|u| u.user_id.clone());
+            let account_changed =
+                prev_user_id.as_deref() != Some(auth.user.user_id.as_str());
             guard.persisted.access_token = Some(auth.access_token.clone());
             guard.persisted.user = Some(auth.user.clone());
             guard.server_devices.clear();
@@ -2164,8 +2514,12 @@ impl LinkPulseEngine {
             self.store.save(&guard.persisted)?;
             let account_id = auth.user.user_id.clone();
             let account_hash = compute_account_hash(&account_id);
-            (account_id, account_hash, guard.build_announcement())
+            (account_changed, account_id, account_hash, guard.build_announcement())
         };
+        if account_changed {
+            self.cancel_all_relay_host_tunnels();
+            self.default_relay_ticket_provider.clear_session_contexts();
+        }
         if let Some(ref dir) = self.default_account_directory {
             dir.set_credentials(auth.access_token.clone(), Some(auth.user.clone()));
         }
@@ -2396,6 +2750,14 @@ impl LinkPulseEngine {
                     reason = reason_str,
                     "Received SessionGrantRevoked over signaling channel; revoking active session"
                 );
+                let cancelled_tunnels = self.cancel_relay_host_tunnels_for_session(session_id);
+                if cancelled_tunnels > 0 {
+                    tracing::info!(
+                        %session_id,
+                        cancelled_tunnels,
+                        "Cancelled managed RelayHostTunnel(s) on SessionGrantRevoked"
+                    );
+                }
                 if let Err(err) = self
                     .session_authority
                     .revoke_session(session_id, "", reason_str)
@@ -2416,6 +2778,97 @@ impl LinkPulseEngine {
                     assist_id,
                     reason,
                 });
+            }
+            SignalingMessage::RelayTunnelRequested { ticket } => {
+                let session_id = ticket.session_id;
+                let ticket_id = ticket.ticket_id;
+                match self.handle_relay_tunnel_request(ticket).await {
+                    Ok(true) => {
+                        tracing::info!(
+                            %session_id,
+                            %ticket_id,
+                            "Spawned managed RelayHostTunnel for incoming RelayTunnelRequested"
+                        );
+                    }
+                    Ok(false) => {
+                        tracing::debug!(
+                            %session_id,
+                            %ticket_id,
+                            "Deduplicated duplicate RelayTunnelRequested for already-active tunnel"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %session_id,
+                            %ticket_id,
+                            error = %err,
+                            "Rejected incoming RelayTunnelRequested"
+                        );
+                    }
+                }
+            }
+            SignalingMessage::AssistSessionActivated {
+                assist_id,
+                session_id,
+                target_device_id,
+                controller_device_id,
+                controller_spki_sha256,
+                allowed_permissions,
+                expires_at,
+            } => {
+                let local_device_id = self
+                    .shared
+                    .read()
+                    .expect("shared state poisoned")
+                    .profile
+                    .device_id
+                    .clone();
+                if assist_id.is_nil() || session_id.is_nil() {
+                    tracing::warn!(
+                        %assist_id,
+                        %session_id,
+                        "Ignoring AssistSessionActivated with nil assist_id or session_id"
+                    );
+                } else if target_device_id.trim() != local_device_id {
+                    tracing::debug!(
+                        %assist_id,
+                        %session_id,
+                        %target_device_id,
+                        %local_device_id,
+                        "Ignoring AssistSessionActivated targeting another device"
+                    );
+                } else if controller_spki_sha256.trim().is_empty() {
+                    tracing::warn!(
+                        %assist_id,
+                        %session_id,
+                        "Ignoring AssistSessionActivated with empty controller_spki_sha256"
+                    );
+                } else if expires_at <= Utc::now() {
+                    tracing::debug!(
+                        %assist_id,
+                        %session_id,
+                        %expires_at,
+                        "Ignoring already-expired AssistSessionActivated"
+                    );
+                } else {
+                    tracing::info!(
+                        %assist_id,
+                        %session_id,
+                        %target_device_id,
+                        %controller_device_id,
+                        %expires_at,
+                        "Received AssistSessionActivated over signaling channel"
+                    );
+                    let _ = self.events_tx.send(EngineEvent::AssistSessionActivated {
+                        assist_id,
+                        session_id,
+                        target_device_id,
+                        controller_device_id,
+                        controller_spki_sha256,
+                        allowed_permissions,
+                        expires_at,
+                    });
+                }
             }
             SignalingMessage::Error { message } => {
                 tracing::warn!(%message, "Signaling error from Control Server");
@@ -4257,6 +4710,365 @@ mod tests {
             consented_subset,
             "approve_lan_pair must persist explicit host tool consent"
         );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w6_c11_host_transfer_manager_shares_single_instance_with_bus_transfer_sink() {
+        let dir = std::env::temp_dir().join(format!("lp-engine-w6-c11-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = true;
+        cfg.lan_ctrl_port = 0;
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start host engine");
+
+        let host_mgr = engine
+            .host_transfer_manager()
+            .expect("default engine must expose shared host_transfer_manager");
+        let bus = engine.bus_handle().expect("unified :48191 bus handle");
+        let transfer_id = Uuid::new_v4();
+        let item = bus
+            .transfer_sink()
+            .enqueue(linkpulse_proto::TransferRequest {
+                transfer_id,
+                direction: linkpulse_proto::TransferDirection::Upload,
+                source_kind: linkpulse_proto::TransferSourceKind::ClipboardFile,
+                local_path: "shared-manager-proof.txt".to_string(),
+                remote_dir: "clipboard".to_string(),
+                conflict_policy: linkpulse_proto::ConflictPolicy::Rename,
+            })
+            .await
+            .expect("bus transfer_sink enqueue succeeds");
+        assert_eq!(item.transfer_id, transfer_id);
+
+        let observed = host_mgr
+            .get_item(transfer_id)
+            .expect("enqueued transfer must appear directly in engine.host_transfer_manager()");
+        assert_eq!(observed.file_name, "shared-manager-proof.txt");
+        assert_eq!(
+            observed.source_kind,
+            linkpulse_proto::TransferSourceKind::ClipboardFile
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w6_i14_relay_tunnel_request_validation_dedup_revocation_logout_and_shutdown() {
+        use axum::{
+            extract::ws::{Message as AxumWsMsg, WebSocketUpgrade},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+        use futures_util::StreamExt;
+        use tokio::net::TcpListener;
+
+        let connected_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn_c = Arc::clone(&connected_count);
+        let closed_c = Arc::clone(&closed_count);
+
+        let app = Router::new().route(
+            "/api/v1/relay/tunnel",
+            get(move |ws: WebSocketUpgrade| {
+                let conn_c = Arc::clone(&conn_c);
+                let closed_c = Arc::clone(&closed_c);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        conn_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        while let Some(Ok(msg)) = socket.next().await {
+                            if matches!(msg, AxumWsMsg::Close(_)) {
+                                break;
+                            }
+                        }
+                        closed_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    })
+                    .into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/api/v1/relay/tunnel");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("lp-engine-w6-i14-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.server_url_override = Some(format!("http://{addr}"));
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = true;
+        cfg.lan_ctrl_port = 0;
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start host engine");
+        let local_dev_id = engine.local_host_state().device_id;
+        let ctrl_spki =
+            "spki-1111111111111111111111111111111111111111111111111111111111111111";
+
+        let make_ticket = |sid: Uuid, tid: Uuid, target: &str, url: &str| RelayTicket {
+            ticket_id: tid,
+            relay_url: url.to_string(),
+            session_id: sid,
+            target_device_id: target.to_string(),
+            controller_spki_sha256: ctrl_spki.to_string(),
+            token: format!("lpr1.{}", Uuid::new_v4().simple()),
+            expires_at: Utc::now() + chrono::Duration::minutes(2),
+            supports_business_bus: true,
+            supports_media_direct: false,
+        };
+
+        // 1. Rejects wrong target_device_id, non-business ticket, expired ticket, and non-WS endpoint.
+        let sid_bad = Uuid::new_v4();
+        assert!(engine
+            .handle_relay_tunnel_request(make_ticket(sid_bad, Uuid::new_v4(), "other-host", &ws_url))
+            .await
+            .is_err());
+
+        let mut no_bus_ticket = make_ticket(sid_bad, Uuid::new_v4(), &local_dev_id, &ws_url);
+        no_bus_ticket.supports_business_bus = false;
+        assert!(engine.handle_relay_tunnel_request(no_bus_ticket).await.is_err());
+
+        let mut expired_ticket = make_ticket(sid_bad, Uuid::new_v4(), &local_dev_id, &ws_url);
+        expired_ticket.expires_at = Utc::now() - chrono::Duration::seconds(5);
+        assert!(engine.handle_relay_tunnel_request(expired_ticket).await.is_err());
+
+        let tcp_ticket = make_ticket(
+            sid_bad,
+            Uuid::new_v4(),
+            &local_dev_id,
+            "lprelay://127.0.0.1:49991",
+        );
+        assert!(engine.handle_relay_tunnel_request(tcp_ticket).await.is_err());
+        assert_eq!(engine.active_relay_host_tunnel_count(), 0);
+
+        // 2. Valid request (including relative /api/v1/relay/tunnel URL) spawns & deduplicates!
+        let sid_1 = Uuid::new_v4();
+        let tid_1 = Uuid::new_v4();
+        let t1 = make_ticket(sid_1, tid_1, &local_dev_id, "/api/v1/relay/tunnel");
+        assert_eq!(
+            engine
+                .handle_relay_tunnel_request(t1.clone())
+                .await
+                .expect("first request spawns tunnel"),
+            true
+        );
+        assert_eq!(
+            engine
+                .handle_relay_tunnel_request(t1)
+                .await
+                .expect("duplicate request deduplicated"),
+            false
+        );
+
+        let sid_2 = Uuid::new_v4();
+        let tid_2 = Uuid::new_v4();
+        let t2 = make_ticket(sid_2, tid_2, &local_dev_id, &ws_url);
+        assert_eq!(
+            engine
+                .handle_relay_tunnel_request(t2)
+                .await
+                .expect("second independent session spawns tunnel"),
+            true
+        );
+        assert_eq!(engine.active_relay_host_tunnel_count(), 2);
+
+        // Wait until both RelayHostTunnels connect to the mock relay WS.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while connected_count.load(std::sync::atomic::Ordering::SeqCst) < 2
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            connected_count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both managed RelayHostTunnels must connect (and duplicate must NOT open a 3rd)"
+        );
+
+        // 3. SessionGrantRevoked for sid_1 cancels ONLY sid_1's tunnel and preserves sid_2!
+        engine
+            .handle_signaling_message(SignalingMessage::SessionGrantRevoked {
+                session_id: sid_1,
+                target_device_id: local_dev_id.clone(),
+                assist_id: None,
+                reason: Some("revoke sid_1".to_string()),
+            })
+            .await;
+        assert_eq!(
+            engine.active_relay_host_tunnel_count(),
+            1,
+            "revoking sid_1 must cancel only sid_1's tunnel and keep sid_2 alive"
+        );
+        // Re-requesting a tunnel for already-revoked sid_1 MUST be rejected fail-closed!
+        assert!(engine
+            .handle_relay_tunnel_request(make_ticket(
+                sid_1,
+                Uuid::new_v4(),
+                &local_dev_id,
+                &ws_url
+            ))
+            .await
+            .is_err());
+
+        // 4. logout() cancels all remaining managed relay host tunnels!
+        engine.logout().await.expect("logout succeeds");
+        assert_eq!(
+            engine.active_relay_host_tunnel_count(),
+            0,
+            "logout() must cancel all active RelayHostTunnels"
+        );
+
+        // 5. shutdown() also cancels active managed relay host tunnels!
+        let sid_3 = Uuid::new_v4();
+        assert_eq!(
+            engine
+                .handle_relay_tunnel_request(make_ticket(
+                    sid_3,
+                    Uuid::new_v4(),
+                    &local_dev_id,
+                    &ws_url
+                ))
+                .await
+                .expect("third session spawns tunnel"),
+            true
+        );
+        assert_eq!(engine.active_relay_host_tunnel_count(), 1);
+        engine.shutdown().await;
+        assert_eq!(
+            engine.active_relay_host_tunnel_count(),
+            0,
+            "shutdown() must cancel all active RelayHostTunnels"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w6_c13_i18_assist_session_activated_signaling_emits_event_and_filters_invalid() {
+        let dir = std::env::temp_dir().join(format!("lp-engine-w6-assist-act-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start engine");
+        let local_dev_id = engine.local_host_state().device_id;
+        let mut ev_rx = engine.subscribe();
+
+        let assist_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let ctrl_spki =
+            "spki-2222222222222222222222222222222222222222222222222222222222222222";
+        let allowed_permissions = linkpulse_proto::SessionPermission {
+            view: true,
+            input: false,
+            tools: ToolPermission {
+                clipboard_read: true,
+                clipboard_write: false,
+                file_upload: true,
+                file_download: false,
+                terminal: false,
+                port_mapping: false,
+            },
+        };
+        let expires_at = Utc::now() + chrono::Duration::minutes(10);
+
+        // Wrong target_device_id, nil UUIDs, empty SPKI, and expired messages must be ignored.
+        engine
+            .handle_signaling_message(SignalingMessage::AssistSessionActivated {
+                assist_id,
+                session_id,
+                target_device_id: "different-host".to_string(),
+                controller_device_id: "ctrl-1".to_string(),
+                controller_spki_sha256: ctrl_spki.to_string(),
+                allowed_permissions,
+                expires_at,
+            })
+            .await;
+        engine
+            .handle_signaling_message(SignalingMessage::AssistSessionActivated {
+                assist_id: Uuid::nil(),
+                session_id,
+                target_device_id: local_dev_id.clone(),
+                controller_device_id: "ctrl-1".to_string(),
+                controller_spki_sha256: ctrl_spki.to_string(),
+                allowed_permissions,
+                expires_at,
+            })
+            .await;
+        engine
+            .handle_signaling_message(SignalingMessage::AssistSessionActivated {
+                assist_id,
+                session_id,
+                target_device_id: local_dev_id.clone(),
+                controller_device_id: "ctrl-1".to_string(),
+                controller_spki_sha256: ctrl_spki.to_string(),
+                allowed_permissions,
+                expires_at: Utc::now() - chrono::Duration::seconds(1),
+            })
+            .await;
+        assert!(
+            ev_rx.try_recv().is_err(),
+            "invalid or mismatched AssistSessionActivated must not emit EngineEvent"
+        );
+
+        // Valid AssistSessionActivated targeting this host emits EngineEvent::AssistSessionActivated.
+        engine
+            .handle_signaling_message(SignalingMessage::AssistSessionActivated {
+                assist_id,
+                session_id,
+                target_device_id: local_dev_id.clone(),
+                controller_device_id: "ctrl-remote-1".to_string(),
+                controller_spki_sha256: ctrl_spki.to_string(),
+                allowed_permissions,
+                expires_at,
+            })
+            .await;
+
+        let ev = ev_rx
+            .try_recv()
+            .expect("EngineEvent::AssistSessionActivated emitted");
+        assert!(matches!(
+            ev,
+            EngineEvent::AssistSessionActivated {
+                assist_id: a,
+                session_id: s,
+                target_device_id: t,
+                controller_device_id: c,
+                controller_spki_sha256: spki,
+                allowed_permissions: perms,
+                expires_at: exp,
+            } if a == assist_id
+                && s == session_id
+                && t == local_dev_id
+                && c == "ctrl-remote-1"
+                && spki == ctrl_spki
+                && perms == allowed_permissions
+                && exp == expires_at
+        ));
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

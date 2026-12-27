@@ -108,6 +108,17 @@ pub struct BusServerConfig {
     pub tls: BusTlsServerConfig,
 }
 
+/// Live snapshot of an active, authorized, non-revoked, non-expired session on the unified
+/// `:48191` TLS 1.3 + HTTP/2 host business bus listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveAuthorizedBusSession {
+    pub session_id: Uuid,
+    pub peer_device_id: String,
+    pub peer_spki_sha256: String,
+    pub effective_permissions: SessionPermission,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
 /// Unified `:48191` TLS 1.3 + HTTP/2 host bus server builder and dispatcher.
 pub struct BusServer {
     pub config: BusServerConfig,
@@ -391,6 +402,35 @@ impl BusServerHandle {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Returns the live authorized sessions currently active on this `:48191` bus listener,
+    /// strictly filtering out unauthenticated, revoked, cancelled, or expired sessions.
+    pub fn active_authorized_sessions(&self) -> Vec<LiveAuthorizedBusSession> {
+        if *self.shutdown_tx.borrow() {
+            return Vec::new();
+        }
+        let connections: Vec<Arc<ConnectionSession>> = self
+            .state
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let now = Utc::now();
+        let mut sessions = Vec::with_capacity(connections.len());
+        for conn in connections {
+            if let Some(snapshot) = conn.live_authorized_snapshot(&self.state, now) {
+                sessions.push(snapshot);
+            }
+        }
+        sessions.sort_by(|a, b| {
+            a.session_id
+                .cmp(&b.session_id)
+                .then_with(|| a.peer_spki_sha256.cmp(&b.peer_spki_sha256))
+        });
+        sessions
     }
 
     pub fn is_spki_revoked(&self, spki_sha256: &str) -> bool {
@@ -764,6 +804,7 @@ impl ConnectionSession {
     }
 
     fn cancel_only(&self) {
+        self.authorized.store(false, Ordering::Release);
         {
             let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
             let _ = guard.gen_cancel_tx.send(true);
@@ -884,6 +925,78 @@ impl ConnectionSession {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn live_authorized_snapshot(
+        &self,
+        state: &BusServerState,
+        now: DateTime<Utc>,
+    ) -> Option<LiveAuthorizedBusSession> {
+        if self.is_revoked() || self.is_cancelled() {
+            return None;
+        }
+
+        let (session_id, effective_permissions, expires_at) = {
+            let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.authorized.load(Ordering::Acquire) || guard.grant_expired {
+                return None;
+            }
+            let sid = guard.session_id?;
+            if sid.is_nil() {
+                return None;
+            }
+            if state.is_session_revoked(sid) {
+                self.authorized.store(false, Ordering::Release);
+                guard.effective_permissions = SessionPermission::deny_all();
+                let _ = guard.gen_cancel_tx.send(true);
+                if let Some(task) = guard.expiry_task.take() {
+                    task.abort();
+                }
+                return None;
+            }
+            if let Some(deadline) = guard.grant_expires_at {
+                if now >= deadline {
+                    self.authorized.store(false, Ordering::Release);
+                    guard.effective_permissions = SessionPermission::deny_all();
+                    guard.grant_expired = true;
+                    let _ = guard.gen_cancel_tx.send(true);
+                    if let Some(task) = guard.expiry_task.take() {
+                        task.abort();
+                    }
+                    return None;
+                }
+            }
+            let effective = guard.effective_permissions;
+            if !(effective.view || effective.input || effective.tools.has_any()) {
+                return None;
+            }
+            (sid, effective, guard.grant_expires_at)
+        };
+
+        let peer_spki_sha256 = self
+            .tls_verified_spki
+            .clone()
+            .unwrap_or_else(|| self.current_spki());
+        if peer_spki_sha256.trim().is_empty() || state.is_spki_revoked(&peer_spki_sha256) {
+            return None;
+        }
+        if self.is_revoked() || self.is_cancelled() || !self.authorized.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let peer_device_id = self
+            .peer_device_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        Some(LiveAuthorizedBusSession {
+            session_id,
+            peer_device_id,
+            peer_spki_sha256,
+            effective_permissions,
+            expires_at,
+        })
     }
 
     fn build_business_context(

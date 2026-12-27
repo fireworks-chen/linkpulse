@@ -3648,3 +3648,199 @@ async fn c04_n05_i14_exact_server_grant_expiry_teardown_cleanup_and_relay_lease_
     relay_ep.shutdown();
     bus_handle.shutdown();
 }
+
+#[tokio::test]
+async fn w6_c11_c13_i18_engine_shared_transfer_manager_clipboard_handoff_and_live_bus_sessions_e2e() {
+    use linkpulse_core::business::build_default_registry_with_manager;
+    use linkpulse_core::business::TransferManager;
+    use linkpulse_proto::{ClipboardFileDescriptor, TransferSourceKind};
+
+    let dir = TempDirGuard::new("w6-c11-c13-i18");
+    let client_id =
+        generate_self_signed_identity("ctrl-w6-sec", &["localhost", "127.0.0.1"]).unwrap();
+
+    // 1. Default standalone engine (`business_registry: None, transfer_sink: None`):
+    //    ONE shared TransferManager backs BOTH FileTransferModule and BusServer::with_transfer_sink!
+    let mut cfg = EngineConfig::new(dir.path().to_path_buf());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = true;
+    cfg.lan_ctrl_port = 0;
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start host engine");
+    let host_mgr = engine
+        .host_transfer_manager()
+        .expect("default engine exposes shared host TransferManager");
+    let port = engine.lan_ctrl_port().expect("bound :48191 port");
+    let host_spki = engine.lan_pair_tls_spki().expect("host :48191 TLS SPKI");
+
+    // Seed trusted controller with directional permissions (`clipboard_write`, `file_upload`, `clipboard_read=false`, `file_download=false`).
+    let directional_tools = ToolPermission {
+        clipboard_read: false,
+        clipboard_write: true,
+        file_upload: true,
+        file_download: false,
+        terminal: false,
+        port_mapping: false,
+    };
+    seed_trusted_controller(
+        &engine.trust_store(),
+        &client_id.device_id,
+        &client_id.spki_sha256,
+        LinkPulsePermission::full_control(),
+        directional_tools,
+    );
+
+    let route = prepared_loopback_route(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    let client = BusClient::connect_pinned(&route, &client_id, &host_spki)
+        .await
+        .expect("connect to engine :48191");
+    let mut ctrl = client.open_stream(BusStreamKind::Control).await.unwrap();
+    client
+        .hello(&mut ctrl, HostCapabilities::default())
+        .await
+        .unwrap();
+
+    let sid = Uuid::new_v4();
+    let auth_res = client
+        .authorize_session(
+            &mut ctrl,
+            sid,
+            None,
+            SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission::all_enabled(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth_res,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+
+    // C13 + I18: Engine reports exact live directional permissions on :48191!
+    let live = engine.active_hosted_bus_sessions();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].session_id, sid);
+    assert_eq!(live[0].peer_device_id, client_id.device_id);
+    assert_eq!(live[0].peer_spki_sha256, client_id.spki_sha256);
+    assert_eq!(live[0].effective_permissions.tools, directional_tools);
+
+    // C11: Clipboard FileRequest over :48191 hands off into the EXACT SAME shared TransferManager!
+    let mut clip = client.open_stream(BusStreamKind::Clipboard).await.unwrap();
+    clip.send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+        origin_device_id: client_id.device_id.clone(),
+        seq: 1,
+        files: vec![ClipboardFileDescriptor {
+            id: "c11-f1".to_string(),
+            name: "handoff-c11.txt".to_string(),
+            size_bytes: 128,
+            is_dir: false,
+            sha256: None,
+        }],
+    }))
+    .await
+    .unwrap();
+    let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut offer_accepted = false;
+    while tokio::time::Instant::now() < offer_deadline {
+        let rem = offer_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, clip.recv()).await {
+            Ok(Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 1, accepted, ..
+            }))) => {
+                offer_accepted = accepted;
+                break;
+            }
+            Ok(Some(BusFrame::Clipboard(ClipboardMessage::TextUpdate { .. }))) => continue,
+            Ok(other) => panic!("unexpected Clipboard frame waiting for offer ack: {other:?}"),
+            Err(_) => break,
+        }
+    }
+    assert!(offer_accepted, "FileOffer ack must be accepted");
+
+    let handoff_transfer_id = Uuid::new_v4();
+    clip.send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+        transfer_id: handoff_transfer_id,
+        descriptor_ids: vec!["c11-f1".to_string()],
+    }))
+    .await
+    .unwrap();
+    let req_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut req_accepted = None;
+    while tokio::time::Instant::now() < req_deadline {
+        let rem = req_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, clip.recv()).await {
+            Ok(Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                accepted, reason, ..
+            }))) => {
+                req_accepted = Some((accepted, reason));
+                break;
+            }
+            Ok(Some(BusFrame::Clipboard(ClipboardMessage::TextUpdate { .. }))) => continue,
+            Ok(other) => panic!("unexpected Clipboard frame waiting for file_request ack: {other:?}"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        matches!(req_accepted, Some((true, _))),
+        "FileRequest ack must be accepted, got {req_accepted:?}"
+    );
+    let queued = host_mgr.list_items_by_source(TransferSourceKind::ClipboardFile);
+    assert!(
+        queued.iter().any(|item| item.file_name == "handoff-c11.txt"),
+        "Clipboard FileRequest handoff MUST enqueue directly into engine.host_transfer_manager(), got {queued:?}"
+    );
+
+    // Revoking SPKI immediately clears live hosted bus sessions!
+    engine
+        .bus_handle()
+        .unwrap()
+        .revoke_spki(&client_id.spki_sha256, "w6-revoke-test")
+        .await
+        .expect("revoke_spki");
+    assert!(engine.active_hosted_bus_sessions().is_empty());
+
+    drop(clip);
+    drop(ctrl);
+    drop(client);
+    engine.shutdown().await;
+
+    // 2. Custom shared manager via `build_default_registry_with_manager` works cleanly with EngineConfig.
+    let dir2 = TempDirGuard::new("w6-c11-custom-mgr");
+    let custom_mgr = Arc::new(TransferManager::with_root(dir2.path().join("transfers")));
+    let (custom_reg, custom_sink) = build_default_registry_with_manager(Arc::clone(&custom_mgr));
+    let mut cfg2 = EngineConfig::new(dir2.path().to_path_buf())
+        .with_business_registry(Arc::new(custom_reg))
+        .with_transfer_sink(custom_sink);
+    cfg2.enable_mdns = false;
+    cfg2.enable_udp_discovery = false;
+    cfg2.enable_lan_pair_server = true;
+    cfg2.lan_ctrl_port = 0;
+
+    let engine2 =
+        LinkPulseEngine::start_with_store(cfg2, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start engine with custom shared TransferManager");
+    let custom_tid = Uuid::new_v4();
+    engine2
+        .bus_handle()
+        .unwrap()
+        .transfer_sink()
+        .enqueue(linkpulse_proto::TransferRequest {
+            transfer_id: custom_tid,
+            direction: linkpulse_proto::TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            local_path: "custom-shared.txt".to_string(),
+            remote_dir: "clipboard".to_string(),
+            conflict_policy: linkpulse_proto::ConflictPolicy::Rename,
+        })
+        .await
+        .expect("custom shared sink enqueues");
+    assert!(custom_mgr.get_item(custom_tid).is_some());
+    engine2.shutdown().await;
+}
