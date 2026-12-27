@@ -3,8 +3,8 @@
 //! Provides both:
 //! - The frozen `HOST_CONTRACT_VERSION = 1` de-shelled Windows host service stack
 //!   (`LinkPulseService.exe`, Session 0 `engine_proc`, strict-DACL Named Pipe JSON-RPC 2.0
-//!   `pipe_ipc`, Windows DPAPI `SecretVault`, idempotent `sudovda` Crypt32/SetupAPI helper, and
-//!   `WindowsHostControlClient`).
+//!   `pipe_ipc`, Windows DPAPI `SecretVault`, fail-closed `service_state`, idempotent `sudovda`
+//!   Crypt32/SetupAPI helper, and `WindowsHostControlClient`).
 //! - Backward-compatible `apollo` / `config` / `runtime` APIs for legacy `linkpulse-host` CLI
 //!   consumers and existing integration tests.
 
@@ -47,21 +47,24 @@ pub use crate::{
     engine_proc::{
         build_unicode_environment_block, default_engine_data_dir, default_engine_log_dir,
         discover_engine_binary, ensure_managed_sunshine_conf, generate_core_token,
-        parse_engine_ready_line, wait_for_active_console_session, ConsoleSessionEvent,
-        CoreLoopbackClient, EngineApiStatus, EngineEncoderCaps, EngineProcessConfig,
-        EngineProcessManager, EngineWatchdogAction, ParsedEngineReady, WatchdogBackoff,
-        CONSOLE_SESSION_RETRY_INTERVAL, DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT,
-        DEFAULT_ENGINE_DATA_DIR, DEFAULT_ENGINE_EXE_NAME, DEFAULT_ENGINE_LOG_DIR, ENV_CORE_TOKEN,
-        ENV_ENGINE_BIN, ENV_ENGINE_DATA_DIR, INVALID_CONSOLE_SESSION_ID,
-        MANAGED_SUNSHINE_CONF_FILENAME,
+        is_valid_console_session_id, parse_engine_ready_line, should_handle_console_session_event,
+        wait_for_active_console_session, ConsoleSessionEvent, CoreLoopbackClient, EngineApiStatus,
+        EngineEncoderCaps, EngineProcessConfig, EngineProcessManager, EngineWatchdogAction,
+        ParsedEngineReady, WatchdogBackoff, WatchdogConfig, CONSOLE_SESSION_RETRY_INTERVAL,
+        DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT, DEFAULT_ENGINE_DATA_DIR, DEFAULT_ENGINE_EXE_NAME,
+        DEFAULT_ENGINE_LOG_DIR, ENV_CORE_TOKEN, ENV_ENGINE_BIN, ENV_ENGINE_DATA_DIR,
+        INVALID_CONSOLE_SESSION_ID, MANAGED_SUNSHINE_CONF_FILENAME,
     },
     host_control::{
         ServiceHostController, WindowsHostControlClient, WindowsHostControlConfig,
     },
     pipe_ipc::{
         call_rpc_stream, dispatch_rpc_request, inject_sas_ctrl_alt_del, serve_named_pipe,
-        serve_named_pipe_with_sddl, serve_rpc_stream, JsonRpcError, JsonRpcRequest,
-        JsonRpcResponse, PipeRpcClient, HOST_CTRL_PIPE_NAME, HOST_CTRL_PIPE_SDDL,
+        serve_named_pipe_with_options, serve_named_pipe_with_sddl, serve_rpc_stream,
+        serve_rpc_stream_with_limits, verify_client_integrity_policy, JsonRpcError,
+        JsonRpcRequest, JsonRpcResponse, PipeRpcClient, HOST_CTRL_PIPE_NAME, HOST_CTRL_PIPE_SDDL,
+        MAX_CONCURRENT_PIPE_CONNECTIONS, MAX_RPC_FRAME_BYTES, RPC_READ_TIMEOUT,
+        SECURITY_MANDATORY_MEDIUM_RID,
     },
     runtime::{
         run_doctor, ControlServerCheck, DoctorReport, HostRuntime, HostRuntimeConfig,
@@ -72,10 +75,16 @@ pub use crate::{
         SERVICE_STATE_FILENAME,
     },
     sudovda::{
-        cert_bytes_to_der, detect_sudovda_driver, discover_sudovda_driver_dir,
-        import_cert_file_to_local_machine_stores, import_cert_to_local_machine_store,
-        install_sudovda_idempotent, matches_sudovda_hardware_id, parse_multi_sz_utf16,
-        SudoVdaInstallOutcome, SudoVdaStatus, DISPLAY_CLASS_GUID, SUDOVDA_HARDWARE_ID,
+        cert_bytes_to_der, cert_sha256_hex, cleanup_imported_sudovda_cert, detect_sudovda_driver,
+        discover_sudovda_driver_dir, import_cert_file_to_local_machine_stores,
+        import_cert_to_local_machine_store, import_verified_cert_file_to_local_machine_stores,
+        install_sudovda_idempotent, install_sudovda_idempotent_with_cert_pin,
+        matches_sudovda_hardware_id, normalize_sha256_hex, parse_multi_sz_utf16,
+        parse_sha256_sidecar_file, remove_cert_by_sha256_from_local_machine_store,
+        validate_der_certificate_framing, verify_cert_sha256, verify_sudovda_certificate,
+        ImportedCertManifest, SudoVdaCertCleanupOutcome, SudoVdaCertVerification,
+        SudoVdaInstallOutcome, SudoVdaStatus, DISPLAY_CLASS_GUID, ENV_SUDOVDA_CERT_SHA256,
+        IMPORTED_CERT_MANIFEST_NAME, SUDOVDA_CER_SHA256_NAME, SUDOVDA_HARDWARE_ID,
     },
 };
 
