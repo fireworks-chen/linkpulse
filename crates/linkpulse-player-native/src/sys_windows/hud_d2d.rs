@@ -120,15 +120,20 @@ impl HudRenderState {
     }
 
     pub fn telemetry_text(&self) -> String {
+        let rtt_str = if self.rtt_ms == 0 {
+            "--ms".to_string()
+        } else {
+            format!("{}ms", self.rtt_ms)
+        };
         if self.mouse_locked {
             format!(
-                "{}ms · {} FPS · {}×{} · 锁定(Ctrl+Alt+Shift+Q)",
-                self.rtt_ms, self.fps, self.video_width, self.video_height
+                "{} · {} FPS · {}×{} · 锁定(Ctrl+Alt+Shift+Q)",
+                rtt_str, self.fps, self.video_width, self.video_height
             )
         } else {
             format!(
-                "{}ms · {} FPS · {}×{}",
-                self.rtt_ms, self.fps, self.video_width, self.video_height
+                "{} · {} FPS · {}×{}",
+                rtt_str, self.fps, self.video_width, self.video_height
             )
         }
     }

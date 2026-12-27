@@ -6,7 +6,8 @@
 //   (older iGPUs that reject SRV binding on decoder array surfaces) and CPU-staged software fallback frames.
 // - Accurate NV12 (R8_UNORM + R8G8_UNORM) and P010 (R16_UNORM + R16G16_UNORM, 10-bit MSB-aligned)
 //   color conversion with BT.709 / BT.601 / BT.2020 matrices and Limited (Video) / Full range.
-// - Visible-region UV scaling (`uv_scale`) to crop macroblock/CTU decoder padding (e.g. 1080 -> 1088).
+// - Visible-region UV scaling (`uv_scale`) with half-texel luma/chroma clamping (`y_uv_max`,
+//   `c_uv_max`) to crop macroblock/CTU decoder padding (e.g. 1080 -> 1088) without green edge bleed.
 
 cbuffer RenderUniforms : register(b0) {
     float2 ndc_scale;     // Aspect-ratio-preserving quad NDC scale in (0, 1]
@@ -15,6 +16,8 @@ cbuffer RenderUniforms : register(b0) {
     int    is_p010;       // 0 = 8-bit NV12, 1 = 10-bit P010
     int    array_slice;   // Texture2DArray slice index (used by ps_nv12_array)
     float2 uv_scale;      // Visible/allocated UV scale factor in (0, 1]
+    float2 y_uv_max;      // Half-texel luma UV max: ((w - 0.5) / tex_w, (h - 0.5) / tex_h)
+    float2 c_uv_max;      // Half-texel chroma UV max: ((w - 1.0) / tex_w, (h - 1.0) / tex_h)
 };
 
 SamplerState linear_clamp : register(s0);
@@ -100,8 +103,10 @@ Texture2D<float>  y_2d_tex  : register(t0);
 Texture2D<float2> uv_2d_tex : register(t1);
 
 float4 ps_nv12_tex2d(VsOut inp) : SV_Target {
-    float  y_raw = y_2d_tex.Sample(linear_clamp, inp.uv);
-    float2 uv_raw = uv_2d_tex.Sample(linear_clamp, inp.uv);
+    float2 y_uv = min(inp.uv, y_uv_max);
+    float2 c_uv = min(inp.uv, c_uv_max);
+    float  y_raw = y_2d_tex.Sample(linear_clamp, y_uv);
+    float2 uv_raw = uv_2d_tex.Sample(linear_clamp, c_uv);
     return yuv_to_rgb(y_raw, uv_raw);
 }
 
@@ -110,8 +115,9 @@ Texture2DArray<float>  y_array_tex  : register(t2);
 Texture2DArray<float2> uv_array_tex : register(t3);
 
 float4 ps_nv12_array(VsOut inp) : SV_Target {
-    float3 coord = float3(inp.uv, (float)array_slice);
-    float  y_raw = y_array_tex.Sample(linear_clamp, coord);
-    float2 uv_raw = uv_array_tex.Sample(linear_clamp, coord);
+    float2 y_uv = min(inp.uv, y_uv_max);
+    float2 c_uv = min(inp.uv, c_uv_max);
+    float  y_raw = y_array_tex.Sample(linear_clamp, float3(y_uv, (float)array_slice));
+    float2 uv_raw = uv_array_tex.Sample(linear_clamp, float3(c_uv, (float)array_slice));
     return yuv_to_rgb(y_raw, uv_raw);
 }

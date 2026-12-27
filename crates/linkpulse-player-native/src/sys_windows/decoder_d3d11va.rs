@@ -54,10 +54,35 @@ use crate::{NativePlayerError, NativeVideoCodec};
 const CLSID_CMSH264_DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
 
 const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
+pub(crate) const AV_CODEC_FLAG_OUTPUT_CORRUPT: i64 = 1 << 3;
 const AV_CODEC_FLAG_LOW_DELAY: i64 = 1 << 19;
+pub(crate) const AV_CODEC_FLAG2_SHOW_ALL: i64 = 1 << 22;
+pub(crate) const FF_THREAD_SLICE: c_int = 2;
+pub(crate) const AVERROR_EAGAIN: c_int = -11;
+/// `AVERROR_EOF = -MKTAG('E', 'O', 'F', ' ') = -0x20464F45 = -541478725`.
+pub(crate) const AVERROR_EOF: c_int = -541_478_725;
 const AV_PKT_FLAG_KEY: c_int = 0x0001;
 const AV_NOPTS_VALUE: i64 = i64::MIN;
 const AV_OPT_SEARCH_CHILDREN: c_int = 1;
+
+/// Action to take after an `avcodec_receive_frame` return code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiveFrameStatus {
+    FrameReady,
+    DrainComplete,
+    FatalNeedIdr,
+}
+
+#[inline]
+pub(crate) fn classify_receive_frame_rc(rc: c_int) -> ReceiveFrameStatus {
+    if rc >= 0 {
+        ReceiveFrameStatus::FrameReady
+    } else if rc == AVERROR_EAGAIN || rc == AVERROR_EOF {
+        ReceiveFrameStatus::DrainComplete
+    } else {
+        ReceiveFrameStatus::FatalNeedIdr
+    }
+}
 
 // FFmpeg 7.1 `AVColorRange` / `AVColorSpace` values (verified from `libavutil/pixfmt.h`).
 const AVCOL_RANGE_JPEG: c_int = 2;
@@ -603,18 +628,10 @@ impl FfmpegD3d11Decoder {
             // Runtime ABI offset self-verification before touching struct fields directly!
             let abi_ok = Self::verify_avcodec_context_offsets(api, ctx);
 
-            // Set low-delay & single-threaded decode via AVOption API (zero-buffering).
-            let _ = (api.av_opt_set_int)(
-                ctx as *mut c_void,
-                b"threads\0".as_ptr() as *const c_char,
-                1,
-                AV_OPT_SEARCH_CHILDREN,
-            );
-
             let mut hw_device_ctx: *mut AvBufferRef = ptr::null_mut();
             if abi_ok {
-                (*ctx).flags |= AV_CODEC_FLAG_LOW_DELAY as c_int;
-                (*ctx).thread_count = 1;
+                (*ctx).flags |= (AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT) as c_int;
+                (*ctx).flags2 |= AV_CODEC_FLAG2_SHOW_ALL as c_int;
 
                 // Attach shared ID3D11Device for D3D11VA zero-copy hardware decoding.
                 if api.hwdev_d3d11va > 0 && api.pix_fmt_d3d11 >= 0 {
@@ -639,7 +656,7 @@ impl FfmpegD3d11Decoder {
                                 (api.av_buffer_unref)(&mut tmp);
                                 tracing::warn!(
                                     codec = chosen_name,
-                                    "FFmpeg D3D11VA hwdevice init failed; falling back to FFmpeg software decode"
+                                    "FFmpeg D3D11VA hwdevice init failed; falling back to multi-core FFmpeg software decode"
                                 );
                             }
                         } else {
@@ -648,9 +665,48 @@ impl FfmpegD3d11Decoder {
                         }
                     }
                 }
+
+                if !hw_device_ctx.is_null() {
+                    // Hardware D3D11VA: keep single-threaded for zero-buffering low latency.
+                    (*ctx).thread_count = 1;
+                    let _ = (api.av_opt_set_int)(
+                        ctx as *mut c_void,
+                        b"threads\0".as_ptr() as *const c_char,
+                        1,
+                        AV_OPT_SEARCH_CHILDREN,
+                    );
+                } else {
+                    // Software fallback: unlock multi-core slice-level threading (zero extra frame delay).
+                    (*ctx).thread_count = 0;
+                    (*ctx).thread_type = FF_THREAD_SLICE;
+                    let _ = (api.av_opt_set_int)(
+                        ctx as *mut c_void,
+                        b"threads\0".as_ptr() as *const c_char,
+                        0,
+                        AV_OPT_SEARCH_CHILDREN,
+                    );
+                    let _ = (api.av_opt_set_int)(
+                        ctx as *mut c_void,
+                        b"thread_type\0".as_ptr() as *const c_char,
+                        FF_THREAD_SLICE as i64,
+                        AV_OPT_SEARCH_CHILDREN,
+                    );
+                }
             } else {
                 tracing::warn!(
-                    "FFmpeg AVCodecContext ABI offset verification failed; opening without D3D11VA"
+                    "FFmpeg AVCodecContext ABI offset verification failed; opening software decode with multi-core slice threading"
+                );
+                let _ = (api.av_opt_set_int)(
+                    ctx as *mut c_void,
+                    b"threads\0".as_ptr() as *const c_char,
+                    0,
+                    AV_OPT_SEARCH_CHILDREN,
+                );
+                let _ = (api.av_opt_set_int)(
+                    ctx as *mut c_void,
+                    b"thread_type\0".as_ptr() as *const c_char,
+                    FF_THREAD_SLICE as i64,
+                    AV_OPT_SEARCH_CHILDREN,
                 );
             }
 
@@ -760,25 +816,72 @@ impl FfmpegD3d11Decoder {
             (*self.packet).data = ptr::null_mut();
             (*self.packet).size = 0;
 
-            if send_rc < 0 {
-                // EAGAIN (-11 on Windows MSVC/POSIX) means drain frames first; other errors -> fail.
-                if send_rc != -11 {
-                    return Err(NativePlayerError::VideoDecodeFailed(format!(
-                        "avcodec_send_packet failed (code {send_rc})"
-                    )));
-                }
+            if send_rc < 0 && send_rc != AVERROR_EAGAIN {
+                tracing::warn!(
+                    send_rc,
+                    "avcodec_send_packet failed; flushing decoder buffers and requesting IDR"
+                );
+                (self.api.avcodec_flush_buffers)(self.ctx);
+                return Err(NativePlayerError::NeedIdr);
             }
 
             let mut latest: Option<DecodedVideoFrame> = None;
             loop {
                 let recv_rc = (self.api.avcodec_receive_frame)(self.ctx, self.frame);
-                if recv_rc < 0 {
-                    break;
+                match classify_receive_frame_rc(recv_rc) {
+                    ReceiveFrameStatus::FrameReady => {
+                        if let Some(decoded) = self.extract_frame() {
+                            latest = Some(decoded);
+                        }
+                        (self.api.av_frame_unref)(self.frame);
+                    }
+                    ReceiveFrameStatus::DrainComplete => break,
+                    ReceiveFrameStatus::FatalNeedIdr => {
+                        tracing::warn!(
+                            recv_rc,
+                            "avcodec_receive_frame failed; flushing decoder buffers and requesting IDR"
+                        );
+                        (self.api.avcodec_flush_buffers)(self.ctx);
+                        return Err(NativePlayerError::NeedIdr);
+                    }
                 }
-                if let Some(decoded) = self.extract_frame() {
-                    latest = Some(decoded);
+            }
+
+            if send_rc == AVERROR_EAGAIN {
+                // Retry once after draining queued frames; if still failing, flush & request IDR.
+                (*self.packet).data = self.padded_input.as_mut_ptr();
+                (*self.packet).size = data.len() as c_int;
+                let retry_rc = (self.api.avcodec_send_packet)(self.ctx, self.packet);
+                (*self.packet).data = ptr::null_mut();
+                (*self.packet).size = 0;
+                if retry_rc < 0 {
+                    tracing::warn!(
+                        retry_rc,
+                        "avcodec_send_packet retry after EAGAIN failed; flushing and requesting IDR"
+                    );
+                    (self.api.avcodec_flush_buffers)(self.ctx);
+                    return Err(NativePlayerError::NeedIdr);
                 }
-                (self.api.av_frame_unref)(self.frame);
+                loop {
+                    let recv_rc = (self.api.avcodec_receive_frame)(self.ctx, self.frame);
+                    match classify_receive_frame_rc(recv_rc) {
+                        ReceiveFrameStatus::FrameReady => {
+                            if let Some(decoded) = self.extract_frame() {
+                                latest = Some(decoded);
+                            }
+                            (self.api.av_frame_unref)(self.frame);
+                        }
+                        ReceiveFrameStatus::DrainComplete => break,
+                        ReceiveFrameStatus::FatalNeedIdr => {
+                            tracing::warn!(
+                                recv_rc,
+                                "avcodec_receive_frame after EAGAIN retry failed; flushing and requesting IDR"
+                            );
+                            (self.api.avcodec_flush_buffers)(self.ctx);
+                            return Err(NativePlayerError::NeedIdr);
+                        }
+                    }
+                }
             }
             Ok(latest)
         }

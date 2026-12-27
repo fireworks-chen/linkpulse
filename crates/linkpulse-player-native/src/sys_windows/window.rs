@@ -17,38 +17,45 @@ use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, UpdateWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_OWNDC, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HTCLIENT,
-    IDC_ARROW, IDC_HAND, MSG, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE,
+    GWL_STYLE, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND, MSG, PM_NOREMOVE, PM_REMOVE, SIZE_MINIMIZED,
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW,
+    WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYFIRST,
+    WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE, XBUTTON1,
 };
 
+use crate::geometry::map_view_point_to_video;
 use crate::sys_windows::d3d11::{
     D3d11Renderer, DecodedVideoFrame, PresentOutcome, SendD3d11Device,
 };
 use crate::sys_windows::hud_d2d::{HudButton, HudHoverController, HudLayout, HudRenderState};
 use crate::sys_windows::input_raw::{
-    normalize_wheel_delta, Win32InputManager, WM_APP_DRAIN_KEY_HOOK, WM_APP_ESCAPE_CHORD,
+    normalize_wheel_delta, KeyChordAction, Win32InputManager, WM_APP_DRAIN_KEY_HOOK,
+    WM_APP_ESCAPE_CHORD, WM_APP_TOGGLE_MOUSE_LOCK,
 };
 use crate::{
     NativePlayerConfig, NativePlayerError, PlayerControlEvent, PlayerInputEvent,
@@ -67,11 +74,177 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
 
+/// Desired local OS cursor inside the client area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DesiredCursor {
+    Hidden,
+    Hand,
+    Arrow,
+}
+
+/// Computes the desired local OS cursor in client coordinates (matching upstream `moonlight-qt`:
+/// auto-hide local cursor over the active remote video region in interactive absolute mode, and
+/// restore `Arrow`/`Hand` over HUD, letterbox bars, view-only mode, unfocused window, or outside).
+pub(crate) fn compute_desired_cursor(
+    mouse_locked: bool,
+    view_only: bool,
+    focused: bool,
+    pointer_in_client: bool,
+    hovered_hud_button: bool,
+    in_visible_hud: bool,
+    inside_video: bool,
+) -> DesiredCursor {
+    if mouse_locked {
+        return DesiredCursor::Hidden;
+    }
+    if hovered_hud_button {
+        return DesiredCursor::Hand;
+    }
+    if !view_only && focused && pointer_in_client && !in_visible_hud && inside_video {
+        return DesiredCursor::Hidden;
+    }
+    DesiredCursor::Arrow
+}
+
+/// Returns whether `WH_KEYBOARD_LL` should be active.
+/// Matches upstream `CSK_FULLSCREEN`: only hook system keys in fullscreen or mouse-locked mode
+/// so windowed office use never blocks `Alt+Tab`, `Win`, or local Chinese IME.
+#[inline]
+pub(crate) const fn should_install_keyboard_hook(
+    focused: bool,
+    closed: bool,
+    view_only: bool,
+    fullscreen: bool,
+    mouse_locked: bool,
+) -> bool {
+    focused && !closed && !view_only && (fullscreen || mouse_locked)
+}
+
+/// Pure-Rust tracker for absolute-mode mouse button presses, Win32 `SetCapture`/`ReleaseCapture`
+/// lifecycle, black-bar click filtering, and HUD `WM_LBUTTONUP` suppression.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AbsoluteMouseState {
+    pressed_mask: u8,
+    captured: bool,
+    swallow_next_lbutton_up: bool,
+}
+
+impl AbsoluteMouseState {
+    const fn button_bit(button: u8) -> u8 {
+        match button {
+            MOUSE_BUTTON_LEFT => 1 << 0,
+            MOUSE_BUTTON_MIDDLE => 1 << 1,
+            MOUSE_BUTTON_RIGHT => 1 << 2,
+            MOUSE_BUTTON_X1 => 1 << 3,
+            MOUSE_BUTTON_X2 => 1 << 4,
+            _ => 0,
+        }
+    }
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            pressed_mask: 0,
+            captured: false,
+            swallow_next_lbutton_up: false,
+        }
+    }
+
+    /// Marks that `WM_LBUTTONDOWN` hit the visible HUD so its matching `WM_LBUTTONUP` is consumed
+    /// locally rather than leaking an orphan mouse-up event to the remote host.
+    pub(crate) fn mark_hud_lbutton_down(&mut self) {
+        self.swallow_next_lbutton_up = true;
+    }
+
+    /// Consumes any pending HUD `WM_LBUTTONUP` suppression.
+    pub(crate) fn take_swallow_hud_lbutton_up(&mut self) -> bool {
+        if self.swallow_next_lbutton_up {
+            self.swallow_next_lbutton_up = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles a button press in absolute mode.
+    /// Returns `(forward_to_remote, should_call_set_capture)`:
+    /// - Presses outside the effective video region (`!inside_video`) or in `view_only` are blocked.
+    /// - Valid presses inside the video region arm `SetCapture` if not yet captured.
+    pub(crate) fn on_button_down(
+        &mut self,
+        button: u8,
+        inside_video: bool,
+        view_only: bool,
+    ) -> (bool, bool) {
+        if view_only || !inside_video {
+            return (false, false);
+        }
+        let bit = Self::button_bit(button);
+        self.pressed_mask |= bit;
+        let need_capture = !self.captured;
+        if need_capture {
+            self.captured = true;
+        }
+        (true, need_capture)
+    }
+
+    /// Handles a button release in absolute mode.
+    /// Returns `(forward_to_remote, should_call_release_capture)`:
+    /// - Left-button releases matching a HUD click are consumed locally (`forward = false`).
+    /// - All other releases pass through (including over black bars) so remote buttons never stick.
+    /// - Releases Win32 capture once all tracked buttons are up.
+    pub(crate) fn on_button_up(&mut self, button: u8) -> (bool, bool) {
+        if button == MOUSE_BUTTON_LEFT && self.take_swallow_hud_lbutton_up() {
+            let release_cap = self.captured && self.pressed_mask == 0;
+            if release_cap {
+                self.captured = false;
+            }
+            return (false, release_cap);
+        }
+        let bit = Self::button_bit(button);
+        self.pressed_mask &= !bit;
+        let release_cap = self.captured && self.pressed_mask == 0;
+        if release_cap {
+            self.captured = false;
+        }
+        (true, release_cap)
+    }
+
+    /// Clears capture state and returns `MouseButton { pressed: false }` events for every button
+    /// still held (used on `WM_KILLFOCUS`, `WM_CAPTURECHANGED`, view-only switch, mouse lock, close).
+    /// Also returns whether the caller should invoke Win32 `ReleaseCapture()`.
+    pub(crate) fn release_all(&mut self) -> (Vec<PlayerInputEvent>, bool) {
+        let was_captured = self.captured;
+        self.captured = false;
+        self.swallow_next_lbutton_up = false;
+
+        let mut events = Vec::new();
+        let all_buttons = [
+            MOUSE_BUTTON_LEFT,
+            MOUSE_BUTTON_MIDDLE,
+            MOUSE_BUTTON_RIGHT,
+            MOUSE_BUTTON_X1,
+            MOUSE_BUTTON_X2,
+        ];
+        for btn in all_buttons {
+            let bit = Self::button_bit(btn);
+            if (self.pressed_mask & bit) != 0 {
+                events.push(PlayerInputEvent::MouseButton {
+                    button: btn,
+                    pressed: false,
+                });
+            }
+        }
+        self.pressed_mask = 0;
+        (events, was_captured)
+    }
+}
+
 /// Shared cross-thread state synchronized between `WindowsPlayerInner` and the Win32 UI thread.
 pub(crate) struct SharedWindowState {
     pub closed: AtomicBool,
     pub view_only: AtomicBool,
     pub audio_enabled: AtomicBool,
+    pub present_pending: AtomicBool,
     pub video_width: AtomicU32,
     pub video_height: AtomicU32,
     pub rtt_ms: AtomicU32,
@@ -92,6 +265,7 @@ impl SharedWindowState {
             closed: AtomicBool::new(false),
             view_only: AtomicBool::new(config.view_only),
             audio_enabled: AtomicBool::new(true),
+            present_pending: AtomicBool::new(false),
             video_width: AtomicU32::new(config.width),
             video_height: AtomicU32::new(config.height),
             rtt_ms: AtomicU32::new(0),
@@ -131,8 +305,10 @@ struct WindowRuntime {
     shared: Arc<SharedWindowState>,
     renderer: D3d11Renderer,
     input: Win32InputManager,
+    mouse_state: AbsoluteMouseState,
     hud_hover: HudHoverController,
     hud_state: HudRenderState,
+    hud_dirty: bool,
     current_frame: Option<DecodedVideoFrame>,
     client_width: u32,
     client_height: u32,
@@ -161,6 +337,19 @@ impl WindowRuntime {
         self.hud_state.opacity = self.hud_hover.opacity();
     }
 
+    fn schedule_present(&self) {
+        if !self.shared.present_pending.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_PRESENT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn mark_hud_dirty_and_schedule(&mut self) {
+        self.hud_dirty = true;
+        self.schedule_present();
+    }
+
     fn ensure_hud_timer(&mut self) {
         let should_run = self.hud_hover.needs_timer();
         if should_run && !self.hud_timer_active {
@@ -181,22 +370,31 @@ impl WindowRuntime {
         }
     }
 
-    fn render_now(&mut self) {
+    fn render_now(&mut self, force_present: bool) {
         if self.client_width == 0 || self.client_height == 0 {
             return;
         }
 
         // Pull the latest decoded frame (if a newer one arrived) before presenting.
+        let mut is_new_video_frame = false;
         if let Ok(mut guard) = self.shared.latest_frame.lock() {
             if let Some(new_frame) = guard.take() {
                 self.current_frame = Some(new_frame);
+                is_new_video_frame = true;
             }
         }
 
+        if !is_new_video_frame && !self.hud_dirty && !force_present {
+            return;
+        }
+        self.hud_dirty = false;
+
         self.sync_hud_state_from_shared();
-        let outcome = self
-            .renderer
-            .render_and_present(self.current_frame.as_ref(), &self.hud_state);
+        let outcome = self.renderer.render_and_present(
+            self.current_frame.as_ref(),
+            &self.hud_state,
+            is_new_video_frame,
+        );
 
         if outcome == PresentOutcome::DeviceResetNeedIdr {
             // Drop any frame tied to the lost D3D11 device before rebuilding.
@@ -267,18 +465,56 @@ impl WindowRuntime {
         if self.input.is_mouse_locked() {
             self.input.update_clip_cursor(true);
         }
-        self.render_now();
+        self.sync_hook_state();
+        self.apply_cursor_for_current_pos();
+        self.render_now(true);
+    }
+
+    fn release_mouse_capture_and_buttons(&mut self, call_release_capture: bool) {
+        let (released_events, was_captured) = self.mouse_state.release_all();
+        if call_release_capture && was_captured {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        for ev in released_events {
+            (self.shared.on_input)(ev);
+        }
     }
 
     fn handle_escape_chord(&mut self) {
         if self.input.is_mouse_locked() {
             self.input.set_mouse_lock(false);
+            self.sync_hook_state();
         } else if self.fullscreen {
             self.toggle_borderless_fullscreen();
         }
         self.hud_hover.nudge_reveal(2.0);
         self.ensure_hud_timer();
-        self.render_now();
+        self.apply_cursor_for_current_pos();
+        self.mark_hud_dirty_and_schedule();
+    }
+
+    fn handle_toggle_mouse_lock(&mut self) {
+        let currently_locked = self.input.is_mouse_locked();
+        if !currently_locked && self.shared.view_only.load(Ordering::Acquire) {
+            return;
+        }
+        self.release_mouse_capture_and_buttons(true);
+        self.input.set_mouse_lock(!currently_locked);
+        self.sync_hook_state();
+        self.hud_hover.nudge_reveal(2.0);
+        self.ensure_hud_timer();
+        self.apply_cursor_for_current_pos();
+        self.mark_hud_dirty_and_schedule();
+    }
+
+    fn dispatch_chord_action(&mut self, action: KeyChordAction) {
+        match action {
+            KeyChordAction::None => {}
+            KeyChordAction::Escape => self.handle_escape_chord(),
+            KeyChordAction::ToggleMouseLock => self.handle_toggle_mouse_lock(),
+        }
     }
 
     fn handle_hud_button(&mut self, btn: HudButton) {
@@ -287,12 +523,13 @@ impl WindowRuntime {
                 let next = !self.shared.audio_enabled.load(Ordering::Acquire);
                 self.shared.audio_enabled.store(next, Ordering::Release);
                 self.shared.emit_control(PlayerControlEvent::ToggleAudio(next));
-                self.render_now();
+                self.mark_hud_dirty_and_schedule();
             }
             HudButton::ViewOnlyToggle => {
                 let next = !self.shared.view_only.load(Ordering::Acquire);
                 self.shared.view_only.store(next, Ordering::Release);
                 if next {
+                    self.release_mouse_capture_and_buttons(true);
                     let shared = Arc::clone(&self.shared);
                     self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 } else {
@@ -300,7 +537,8 @@ impl WindowRuntime {
                 }
                 self.shared
                     .emit_control(PlayerControlEvent::ToggleViewOnly(next));
-                self.render_now();
+                self.apply_cursor_for_current_pos();
+                self.mark_hud_dirty_and_schedule();
             }
             HudButton::SendCtrlAltDel => {
                 self.shared.emit_control(PlayerControlEvent::SendCtrlAltDel);
@@ -315,9 +553,13 @@ impl WindowRuntime {
     }
 
     fn sync_hook_state(&mut self) {
-        let capture = self.focused
-            && !self.shared.closed.load(Ordering::Acquire)
-            && !self.shared.view_only.load(Ordering::Acquire);
+        let capture = should_install_keyboard_hook(
+            self.focused,
+            self.shared.closed.load(Ordering::Acquire),
+            self.shared.view_only.load(Ordering::Acquire),
+            self.fullscreen,
+            self.input.is_mouse_locked(),
+        );
         self.input.sync_keyboard_hook(capture);
     }
 
@@ -339,32 +581,140 @@ impl WindowRuntime {
         HudLayout::compute(dip_w, self.input.is_mouse_locked()).contains_capsule(dip_x, dip_y)
     }
 
-    fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    fn is_point_inside_video(&self, px_x: i32, px_y: i32) -> bool {
+        if self.client_width == 0 || self.client_height == 0 {
+            return false;
+        }
+        let vw = self.shared.video_width.load(Ordering::Acquire);
+        let vh = self.shared.video_height.load(Ordering::Acquire);
+        map_view_point_to_video(
+            px_x as f64,
+            px_y as f64,
+            self.client_width as f64,
+            self.client_height as f64,
+            vw,
+            vh,
+        )
+        .is_some_and(|pt| pt.inside_video)
+    }
+
+    fn apply_cursor_for_point(&self, px_x: i32, px_y: i32) {
+        let in_client = px_x >= 0
+            && px_y >= 0
+            && (px_x as u32) < self.client_width
+            && (px_y as u32) < self.client_height;
+        let in_visible_hud = in_client && self.is_pointer_in_visible_hud(px_x, px_y);
+        let inside_video = in_client && self.is_point_inside_video(px_x, px_y);
+        let desired = compute_desired_cursor(
+            self.input.is_mouse_locked(),
+            self.shared.view_only.load(Ordering::Acquire),
+            self.focused,
+            in_client,
+            self.hud_state.hovered_button.is_some(),
+            in_visible_hud,
+            inside_video,
+        );
+        unsafe {
+            match desired {
+                DesiredCursor::Hidden => {
+                    SetCursor(None);
+                }
+                DesiredCursor::Hand => {
+                    SetCursor(Some(self.hand_cursor));
+                }
+                DesiredCursor::Arrow => {
+                    SetCursor(Some(self.arrow_cursor));
+                }
+            }
+        }
+    }
+
+    fn apply_cursor_for_current_pos(&self) {
+        let mut pt = POINT::default();
+        let ok = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(self.hwnd, &mut pt).as_bool() };
+        if ok {
+            self.apply_cursor_for_point(pt.x, pt.y);
+        } else {
+            unsafe {
+                if self.input.is_mouse_locked() {
+                    SetCursor(None);
+                } else {
+                    SetCursor(Some(self.arrow_cursor));
+                }
+            }
+        }
+    }
+
+    fn handle_abs_button_down(&mut self, button: u8, px_x: i32, px_y: i32) {
+        if self.input.is_mouse_locked() || self.is_pointer_in_visible_hud(px_x, px_y) {
+            return;
+        }
+        let view_only = self.shared.view_only.load(Ordering::Acquire);
+        let inside_video = self.is_point_inside_video(px_x, px_y);
+        let (forward, should_capture) =
+            self.mouse_state.on_button_down(button, inside_video, view_only);
+        if should_capture {
+            unsafe {
+                let _ = SetCapture(self.hwnd);
+            }
+        }
+        if forward {
+            self.shared.emit_input(PlayerInputEvent::MouseButton {
+                button,
+                pressed: true,
+            });
+        }
+    }
+
+    fn handle_abs_button_up(&mut self, button: u8) {
+        if self.input.is_mouse_locked() {
+            return;
+        }
+        let (forward, should_release) = self.mouse_state.on_button_up(button);
+        if should_release {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        if forward {
+            self.shared.emit_input(PlayerInputEvent::MouseButton {
+                button,
+                pressed: false,
+            });
+        }
+    }
+
+    fn handle_message(&mut self, msg: u32, wparam: WPARAM, mut lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_ERASEBKGND => Some(LRESULT(1)),
 
             WM_APP_PRESENT => {
-                self.render_now();
+                // Clear coalescing flag BEFORE reading `latest_frame` so any frame arriving
+                // concurrently either gets picked up now or schedules another WM_APP_PRESENT.
+                self.shared.present_pending.store(false, Ordering::Release);
+                self.render_now(false);
                 Some(LRESULT(0))
             }
 
             WM_APP_TELEMETRY => {
                 self.sync_hud_state_from_shared();
                 if self.hud_hover.is_visible() {
-                    self.render_now();
+                    self.mark_hud_dirty_and_schedule();
                 }
                 Some(LRESULT(0))
             }
 
             WM_APP_SYNC_STATE => {
                 if self.shared.view_only.load(Ordering::Acquire) {
+                    self.release_mouse_capture_and_buttons(true);
                     let shared = Arc::clone(&self.shared);
                     self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 } else {
                     self.sync_hook_state();
                 }
+                self.apply_cursor_for_current_pos();
                 if self.hud_hover.is_visible() {
-                    self.render_now();
+                    self.mark_hud_dirty_and_schedule();
                 }
                 Some(LRESULT(0))
             }
@@ -379,17 +729,28 @@ impl WindowRuntime {
             WM_APP_DRAIN_KEY_HOOK => {
                 let view_only = self.shared.view_only.load(Ordering::Acquire);
                 let shared = Arc::clone(&self.shared);
-                let escaped = self
+                let action = self
                     .input
                     .drain_hook_keys(view_only, |ev| shared.emit_input(ev));
-                if escaped {
-                    self.handle_escape_chord();
-                }
+                self.dispatch_chord_action(action);
                 Some(LRESULT(0))
             }
 
             WM_APP_ESCAPE_CHORD => {
+                let shared = Arc::clone(&self.shared);
+                self.input
+                    .on_hook_chord_triggered(KeyChordAction::Escape, |ev| shared.emit_input(ev));
                 self.handle_escape_chord();
+                Some(LRESULT(0))
+            }
+
+            WM_APP_TOGGLE_MOUSE_LOCK => {
+                let shared = Arc::clone(&self.shared);
+                self.input
+                    .on_hook_chord_triggered(KeyChordAction::ToggleMouseLock, |ev| {
+                        shared.emit_input(ev)
+                    });
+                self.handle_toggle_mouse_lock();
                 Some(LRESULT(0))
             }
 
@@ -410,7 +771,7 @@ impl WindowRuntime {
                     if self.input.is_mouse_locked() {
                         self.input.update_clip_cursor(true);
                     }
-                    self.render_now();
+                    self.render_now(true);
                 }
                 Some(LRESULT(0))
             }
@@ -435,22 +796,61 @@ impl WindowRuntime {
                         );
                     }
                 }
-                self.render_now();
+                self.render_now(true);
                 Some(LRESULT(0))
             }
 
             WM_TIMER => {
                 if wparam.0 == HUD_TIMER_ID {
+                    let was_visible = self.hud_hover.is_visible();
                     let changed = self.hud_hover.step(HUD_TIMER_INTERVAL_MS as f32 / 1000.0);
                     self.ensure_hud_timer();
-                    if changed || self.hud_hover.is_visible() {
-                        self.render_now();
+                    let now_visible = self.hud_hover.is_visible();
+                    if was_visible != now_visible {
+                        if !now_visible {
+                            self.hud_state.hovered_button = None;
+                        }
+                        self.apply_cursor_for_current_pos();
+                    }
+                    if changed || self.hud_dirty {
+                        self.mark_hud_dirty_and_schedule();
                     }
                 }
                 Some(LRESULT(0))
             }
 
             WM_MOUSEMOVE => {
+                // Coalesce consecutive WM_MOUSEMOVE messages without ever crossing over mouse
+                // button clicks or wheel events (peek next in WM_MOUSEFIRST..=WM_MOUSELAST first).
+                let mut next_msg = MSG::default();
+                unsafe {
+                    while PeekMessageW(
+                        &mut next_msg,
+                        Some(self.hwnd),
+                        WM_MOUSEFIRST,
+                        WM_MOUSELAST,
+                        PM_NOREMOVE,
+                    )
+                    .as_bool()
+                    {
+                        if next_msg.message != WM_MOUSEMOVE {
+                            break;
+                        }
+                        if !PeekMessageW(
+                            &mut next_msg,
+                            Some(self.hwnd),
+                            WM_MOUSEMOVE,
+                            WM_MOUSEMOVE,
+                            PM_REMOVE,
+                        )
+                        .as_bool()
+                        {
+                            break;
+                        }
+                        lparam = next_msg.lParam;
+                    }
+                }
+
                 if !self.tracking_mouse_leave {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -481,9 +881,11 @@ impl WindowRuntime {
                 };
                 if new_hovered_btn != self.hud_state.hovered_button {
                     self.hud_state.hovered_button = new_hovered_btn;
-                    self.render_now();
+                    self.apply_cursor_for_point(px_x, px_y);
+                    self.mark_hud_dirty_and_schedule();
                 } else if hover_changed {
-                    self.render_now();
+                    self.apply_cursor_for_point(px_x, px_y);
+                    self.mark_hud_dirty_and_schedule();
                 }
 
                 if !locked
@@ -512,6 +914,20 @@ impl WindowRuntime {
                 self.hud_hover.on_pointer_leave();
                 self.hud_state.hovered_button = None;
                 self.ensure_hud_timer();
+                if !self.input.is_mouse_locked() {
+                    unsafe {
+                        SetCursor(Some(self.arrow_cursor));
+                    }
+                }
+                Some(LRESULT(0))
+            }
+
+            WM_CAPTURECHANGED => {
+                // Capture lost externally (e.g. UAC prompt or Alt+Tab): flush any held remote
+                // mouse buttons without re-calling ReleaseCapture.
+                if lparam.0 != self.hwnd.0 as isize {
+                    self.release_mouse_capture_and_buttons(false);
+                }
                 Some(LRESULT(0))
             }
 
@@ -522,71 +938,45 @@ impl WindowRuntime {
                     let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
                     let layout = HudLayout::compute(dip_w, self.input.is_mouse_locked());
                     if let Some(btn) = layout.hit_test_button(dip_x, dip_y) {
+                        self.mouse_state.mark_hud_lbutton_down();
                         self.handle_hud_button(btn);
                         return Some(LRESULT(0));
                     }
                     if layout.contains_capsule(dip_x, dip_y) {
+                        self.mouse_state.mark_hud_lbutton_down();
                         return Some(LRESULT(0));
                     }
                 }
-                if !self.input.is_mouse_locked() {
-                    self.shared.emit_input(PlayerInputEvent::MouseButton {
-                        button: MOUSE_BUTTON_LEFT,
-                        pressed: true,
-                    });
-                }
+                self.handle_abs_button_down(MOUSE_BUTTON_LEFT, px_x, px_y);
                 Some(LRESULT(0))
             }
 
             WM_LBUTTONUP => {
-                if !self.input.is_mouse_locked() {
-                    self.shared.emit_input(PlayerInputEvent::MouseButton {
-                        button: MOUSE_BUTTON_LEFT,
-                        pressed: false,
-                    });
-                }
+                self.handle_abs_button_up(MOUSE_BUTTON_LEFT);
                 Some(LRESULT(0))
             }
 
             WM_RBUTTONDOWN => {
                 let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if !self.input.is_mouse_locked() && !self.is_pointer_in_visible_hud(px_x, px_y) {
-                    self.shared.emit_input(PlayerInputEvent::MouseButton {
-                        button: MOUSE_BUTTON_RIGHT,
-                        pressed: true,
-                    });
-                }
+                self.handle_abs_button_down(MOUSE_BUTTON_RIGHT, px_x, px_y);
                 Some(LRESULT(0))
             }
 
             WM_RBUTTONUP => {
-                if !self.input.is_mouse_locked() {
-                    self.shared.emit_input(PlayerInputEvent::MouseButton {
-                        button: MOUSE_BUTTON_RIGHT,
-                        pressed: false,
-                    });
-                }
+                self.handle_abs_button_up(MOUSE_BUTTON_RIGHT);
                 Some(LRESULT(0))
             }
 
             WM_MBUTTONDOWN => {
-                if !self.input.is_mouse_locked() {
-                    self.shared.emit_input(PlayerInputEvent::MouseButton {
-                        button: MOUSE_BUTTON_MIDDLE,
-                        pressed: true,
-                    });
-                }
+                let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                self.handle_abs_button_down(MOUSE_BUTTON_MIDDLE, px_x, px_y);
                 Some(LRESULT(0))
             }
 
             WM_MBUTTONUP => {
-                if !self.input.is_mouse_locked() {
-                    self.shared.emit_input(PlayerInputEvent::MouseButton {
-                        button: MOUSE_BUTTON_MIDDLE,
-                        pressed: false,
-                    });
-                }
+                self.handle_abs_button_up(MOUSE_BUTTON_MIDDLE);
                 Some(LRESULT(0))
             }
 
@@ -598,10 +988,13 @@ impl WindowRuntime {
                     } else {
                         MOUSE_BUTTON_X2
                     };
-                    self.shared.emit_input(PlayerInputEvent::MouseButton {
-                        button,
-                        pressed: msg == WM_XBUTTONDOWN,
-                    });
+                    if msg == WM_XBUTTONDOWN {
+                        let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        self.handle_abs_button_down(button, px_x, px_y);
+                    } else {
+                        self.handle_abs_button_up(button);
+                    }
                 }
                 Some(LRESULT(1))
             }
@@ -643,16 +1036,14 @@ impl WindowRuntime {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let view_only = self.shared.view_only.load(Ordering::Acquire);
                 let shared = Arc::clone(&self.shared);
-                let escaped = self.input.handle_wm_key(
+                let action = self.input.handle_wm_key(
                     wparam,
                     lparam,
                     true,
                     view_only,
                     |ev| shared.emit_input(ev),
                 );
-                if escaped {
-                    self.handle_escape_chord();
-                }
+                self.dispatch_chord_action(action);
                 Some(LRESULT(0))
             }
 
@@ -672,13 +1063,16 @@ impl WindowRuntime {
             WM_SETFOCUS => {
                 self.focused = true;
                 self.sync_hook_state();
+                self.apply_cursor_for_current_pos();
                 Some(LRESULT(0))
             }
 
             WM_KILLFOCUS => {
                 self.focused = false;
+                self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
                 self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.apply_cursor_for_current_pos();
                 Some(LRESULT(0))
             }
 
@@ -686,27 +1080,21 @@ impl WindowRuntime {
                 let active_state = (wparam.0 & 0xFFFF) as u32;
                 if active_state == WA_INACTIVE {
                     self.focused = false;
+                    self.release_mouse_capture_and_buttons(true);
                     let shared = Arc::clone(&self.shared);
                     self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 } else {
                     self.focused = true;
                     self.sync_hook_state();
                 }
+                self.apply_cursor_for_current_pos();
                 Some(LRESULT(0))
             }
 
             WM_SETCURSOR => {
                 let hit_test = (lparam.0 & 0xFFFF) as u32;
                 if hit_test == HTCLIENT {
-                    unsafe {
-                        if self.input.is_mouse_locked() {
-                            SetCursor(None);
-                        } else if self.hud_state.hovered_button.is_some() {
-                            SetCursor(Some(self.hand_cursor));
-                        } else {
-                            SetCursor(Some(self.arrow_cursor));
-                        }
-                    }
+                    self.apply_cursor_for_current_pos();
                     return Some(LRESULT(1));
                 }
                 None
@@ -714,6 +1102,7 @@ impl WindowRuntime {
 
             WM_CLOSE => {
                 self.shared.closed.store(true, Ordering::Release);
+                self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
                 self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 self.shared.emit_control(PlayerControlEvent::WindowClosed);
@@ -730,6 +1119,7 @@ impl WindowRuntime {
                     }
                     self.hud_timer_active = false;
                 }
+                self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
                 self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 unsafe {
@@ -941,8 +1331,10 @@ fn run_ui_thread(
         shared: Arc::clone(&shared),
         renderer,
         input: Win32InputManager::new(hwnd),
+        mouse_state: AbsoluteMouseState::new(),
         hud_hover: HudHoverController::new(),
         hud_state,
+        hud_dirty: true,
         current_frame: None,
         client_width: client_w,
         client_height: client_h,
@@ -964,19 +1356,84 @@ fn run_ui_thread(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
         // Perform initial black-frame present immediately so window shows cleanly.
-        let _ = PostMessageW(Some(hwnd), WM_APP_PRESENT, WPARAM(0), LPARAM(0));
+        if !shared.present_pending.swap(true, Ordering::AcqRel) {
+            let _ = PostMessageW(Some(hwnd), WM_APP_PRESENT, WPARAM(0), LPARAM(0));
+        }
     }
 
     let _ = ready_tx.send(Ok((hwnd.0 as isize, shared_device)));
 
-    // Standard Win32 UI message loop.
+    // Input-prioritized Win32 UI message loop: before presenting a frame, drain all pending
+    // raw input, keyboard, and mouse messages so high-FPS rendering never starves pointer/key input.
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_APP_PRESENT && !drain_priority_input_messages() {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Drains all queued `WM_INPUT`, `WM_KEYFIRST..=WM_KEYLAST`, hook chord messages, and
+/// `WM_MOUSEFIRST..=WM_MOUSELAST` ahead of `WM_APP_PRESENT`.
+/// Returns `false` if `WM_QUIT` was observed.
+fn drain_priority_input_messages() -> bool {
+    let mut input_msg = MSG::default();
+    for _ in 0..256 {
+        let mut drained_any = false;
+        unsafe {
+            while PeekMessageW(&mut input_msg, None, WM_INPUT, WM_INPUT, PM_REMOVE).as_bool() {
+                if input_msg.message == WM_QUIT {
+                    PostQuitMessage(input_msg.wParam.0 as i32);
+                    return false;
+                }
+                DispatchMessageW(&input_msg);
+                drained_any = true;
+            }
+            while PeekMessageW(&mut input_msg, None, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE).as_bool() {
+                if input_msg.message == WM_QUIT {
+                    PostQuitMessage(input_msg.wParam.0 as i32);
+                    return false;
+                }
+                let _ = TranslateMessage(&input_msg);
+                DispatchMessageW(&input_msg);
+                drained_any = true;
+            }
+            while PeekMessageW(
+                &mut input_msg,
+                None,
+                WM_APP_DRAIN_KEY_HOOK,
+                WM_APP_TOGGLE_MOUSE_LOCK,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                if input_msg.message == WM_QUIT {
+                    PostQuitMessage(input_msg.wParam.0 as i32);
+                    return false;
+                }
+                DispatchMessageW(&input_msg);
+                drained_any = true;
+            }
+            while PeekMessageW(&mut input_msg, None, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)
+                .as_bool()
+            {
+                if input_msg.message == WM_QUIT {
+                    PostQuitMessage(input_msg.wParam.0 as i32);
+                    return false;
+                }
+                DispatchMessageW(&input_msg);
+                drained_any = true;
+            }
+        }
+        if !drained_any {
+            break;
+        }
+    }
+    true
 }
 
 /// Computes a comfortable initial windowed client size preserving the remote stream aspect ratio.

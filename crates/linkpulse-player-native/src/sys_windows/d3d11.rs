@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use windows::core::{s, Interface, BOOL, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND};
+use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, ID3DInclude, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -36,19 +36,21 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGIOutput, IDXGISwapChain1,
-    IDXGISwapChain2, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::System::Threading::WaitForSingleObject;
 
 use crate::geometry::compute_video_viewport;
 use crate::sys_windows::hud_d2d::{HudD2d, HudRenderState};
 use crate::NativePlayerError;
 
 const SHADER_SOURCE: &str = include_str!("../../shaders/nv12_p010.hlsl");
+/// Upstream `moonlight-qt` uses 5 swapchain buffers with Flip-Discard to avoid AMD buffer
+/// starvation and UI-thread stalls without relying on a frame-latency waitable handle.
+pub(crate) const SWAP_CHAIN_BUFFER_COUNT: u32 = 5;
+const MAX_CACHED_2D_SRVS: usize = 8;
 
 /// YUV-to-RGB color matrix matching `shaders/nv12_p010.hlsl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +189,7 @@ pub(crate) enum PresentOutcome {
     DeviceResetNeedIdr,
 }
 
-/// Constant buffer layout matching `cbuffer RenderUniforms` in `shaders/nv12_p010.hlsl` (32 bytes).
+/// Constant buffer layout matching `cbuffer RenderUniforms` in `shaders/nv12_p010.hlsl` (48 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct RenderUniforms {
@@ -197,6 +199,50 @@ struct RenderUniforms {
     is_p010: i32,
     array_slice: i32,
     uv_scale: [f32; 2],
+    y_uv_max: [f32; 2],
+    c_uv_max: [f32; 2],
+}
+
+/// Computes `(uv_scale, y_uv_max, c_uv_max)` for sampling a `visible_w × visible_h` video frame
+/// out of a `tex_w × tex_h` NV12/P010 texture.
+///
+/// Half-texel clamping (`(w - 0.5) / tex_w` for luma, `(w - 1.0) / tex_w` for 4:2:0 chroma)
+/// prevents bilinear filtering from sampling into macroblock/CTU padding rows (e.g. 1080 -> 1088),
+/// eliminating the green bottom/right edge artifact.
+pub(crate) fn compute_uv_bounds(
+    visible_w: u32,
+    visible_h: u32,
+    tex_w: u32,
+    tex_h: u32,
+) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let tw = tex_w.max(1) as f32;
+    let th = tex_h.max(1) as f32;
+    let vw = visible_w.clamp(1, tex_w.max(1)) as f32;
+    let vh = visible_h.clamp(1, tex_h.max(1)) as f32;
+
+    let uv_scale = [(vw / tw).clamp(0.01, 1.0), (vh / th).clamp(0.01, 1.0)];
+    let y_uv_max = [
+        ((vw - 0.5) / tw).clamp(0.0, 1.0),
+        ((vh - 0.5) / th).clamp(0.0, 1.0),
+    ];
+    let c_uv_max = [
+        ((vw - 1.0) / tw).clamp(0.0, 1.0),
+        ((vh - 1.0) / th).clamp(0.0, 1.0),
+    ];
+    (uv_scale, y_uv_max, c_uv_max)
+}
+
+/// Cached direct-sampling planar SRV pair keyed by the raw `ID3D11Texture2D` pointer.
+/// Because each `ID3D11ShaderResourceView` holds an internal COM reference to its parent texture,
+/// the underlying texture address cannot be freed/reused (no ABA hazard) while cached.
+struct CachedDirectSrv {
+    tex_ptr: usize,
+    width: u32,
+    height: u32,
+    array_size: u32,
+    format: FramePixelFormat,
+    y_srv: ID3D11ShaderResourceView,
+    uv_srv: ID3D11ShaderResourceView,
 }
 
 /// Compiled HLSL shader pipeline objects.
@@ -512,17 +558,18 @@ pub(crate) struct D3d11Renderer {
     width: u32,
     height: u32,
     dpi: f32,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain1,
-    rtv: Option<ID3D11RenderTargetView>,
-    pipeline: D3d11Pipeline,
-    hud: HudD2d,
-    allow_tearing: bool,
-    swap_flags: DXGI_SWAP_CHAIN_FLAG,
-    frame_latency_waitable: HANDLE,
+    direct_array_srv_cache: Option<CachedDirectSrv>,
+    direct_2d_srv_cache: Vec<CachedDirectSrv>,
     vram_copy_cache: Option<VramCopyCache>,
     cpu_upload_cache: Option<CpuUploadCache>,
+    hud: HudD2d,
+    rtv: Option<ID3D11RenderTargetView>,
+    pipeline: D3d11Pipeline,
+    swap_chain: IDXGISwapChain1,
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
+    allow_tearing: bool,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
     rendered_frames: Arc<AtomicU64>,
 }
 
@@ -567,10 +614,11 @@ impl D3d11Renderer {
             }
         }
 
-        let mut swap_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        if allow_tearing {
-            swap_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        }
+        let swap_flags = if allow_tearing {
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+        } else {
+            DXGI_SWAP_CHAIN_FLAG(0)
+        };
 
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: safe_w,
@@ -582,7 +630,7 @@ impl D3d11Renderer {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            BufferCount: SWAP_CHAIN_BUFFER_COUNT,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -607,16 +655,6 @@ impl D3d11Renderer {
             let _ = factory2.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
         }
 
-        // Enforce 1-frame maximum swapchain queue latency.
-        let frame_latency_waitable = if let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>() {
-            unsafe {
-                let _ = sc2.SetMaximumFrameLatency(1);
-                sc2.GetFrameLatencyWaitableObject()
-            }
-        } else {
-            HANDLE::default()
-        };
-
         let mut hud = HudD2d::new(&dxgi_device)?;
         let rtv = Self::create_backbuffer_rtv(&device, &swap_chain)?;
         hud.attach_backbuffer(&swap_chain, safe_dpi)?;
@@ -626,17 +664,18 @@ impl D3d11Renderer {
             width: safe_w,
             height: safe_h,
             dpi: safe_dpi,
-            device,
-            context,
-            swap_chain,
-            rtv: Some(rtv),
-            pipeline,
-            hud,
-            allow_tearing,
-            swap_flags,
-            frame_latency_waitable,
+            direct_array_srv_cache: None,
+            direct_2d_srv_cache: Vec::new(),
             vram_copy_cache: None,
             cpu_upload_cache: None,
+            hud,
+            rtv: Some(rtv),
+            pipeline,
+            swap_chain,
+            context,
+            device,
+            allow_tearing,
+            swap_flags,
             rendered_frames,
         })
     }
@@ -666,7 +705,13 @@ impl D3d11Renderer {
             self.context.Flush();
 
             self.swap_chain
-                .ResizeBuffers(2, safe_w, safe_h, DXGI_FORMAT_B8G8R8A8_UNORM, self.swap_flags)
+                .ResizeBuffers(
+                    SWAP_CHAIN_BUFFER_COUNT,
+                    safe_w,
+                    safe_h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    self.swap_flags,
+                )
                 .map_err(|e| {
                     NativePlayerError::InitFailed(format!("SwapChain::ResizeBuffers failed: {e}"))
                 })?;
@@ -697,17 +742,15 @@ impl D3d11Renderer {
 
     /// Renders the latest decoded video frame (if any) plus the Direct2D capsule HUD onto the
     /// backbuffer and presents via Flip-Discard SwapChain.
+    ///
+    /// Only increments `rendered_frames` when `is_new_video_frame` is true so static-desktop HUD
+    /// repaints do not manufacture fake FPS readings.
     pub(crate) fn render_and_present(
         &mut self,
         frame: Option<&DecodedVideoFrame>,
         hud_state: &HudRenderState,
+        is_new_video_frame: bool,
     ) -> PresentOutcome {
-        if !self.frame_latency_waitable.is_invalid() {
-            unsafe {
-                let _ = WaitForSingleObject(self.frame_latency_waitable, 16);
-            }
-        }
-
         let Some(rtv) = self.rtv.clone() else {
             return PresentOutcome::DeviceResetNeedIdr;
         };
@@ -754,7 +797,7 @@ impl D3d11Renderer {
             return PresentOutcome::DeviceResetNeedIdr;
         }
 
-        if hr.is_ok() {
+        if hr.is_ok() && is_new_video_frame && frame.is_some() {
             self.rendered_frames.fetch_add(1, Ordering::Release);
         }
         PresentOutcome::Presented
@@ -770,7 +813,7 @@ impl D3d11Renderer {
             return;
         };
 
-        // Resolve SRVs, shader mode (array vs 2D), slice index, and visible UV scale.
+        // Resolve SRVs, shader mode (array vs 2D), slice index, and visible UV bounds.
         let binding = match &frame.source {
             DecodedFrameSource::D3d11Texture {
                 texture,
@@ -785,7 +828,8 @@ impl D3d11Renderer {
             } => self.prepare_cpu_plane_srvs(frame, y_plane, *y_stride, uv_plane, *uv_stride),
         };
 
-        let Some((y_srv, uv_srv, use_array_ps, slice_idx, uv_scale)) = binding else {
+        let Some((y_srv, uv_srv, use_array_ps, slice_idx, uv_scale, y_uv_max, c_uv_max)) = binding
+        else {
             return;
         };
 
@@ -796,6 +840,8 @@ impl D3d11Renderer {
             is_p010: i32::from(frame.format == FramePixelFormat::P010),
             array_slice: slice_idx as i32,
             uv_scale,
+            y_uv_max,
+            c_uv_max,
         };
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -855,28 +901,107 @@ impl D3d11Renderer {
         bool,
         u32,
         [f32; 2],
+        [f32; 2],
+        [f32; 2],
     )> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
         let tex_w = desc.Width.max(1);
         let tex_h = desc.Height.max(1);
-        let uv_scale = [
-            (frame.width as f32 / tex_w as f32).clamp(0.01, 1.0),
-            (frame.height as f32 / tex_h as f32).clamp(0.01, 1.0),
-        ];
+        let (uv_scale, y_uv_max, c_uv_max) =
+            compute_uv_bounds(frame.width, frame.height, tex_w, tex_h);
 
         let has_srv_flag = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
         if has_srv_flag {
+            let tex_ptr = texture.as_raw() as usize;
             if desc.ArraySize > 1 {
-                if let Ok((y_srv, uv_srv)) =
-                    create_planar_srvs_array(&self.device, texture, desc.ArraySize, frame.format)
-                {
-                    return Some((y_srv, uv_srv, true, array_slice, uv_scale));
+                // FFmpeg D3D11VA reuses a single Texture2DArray across all frames.
+                // Cache its planar SRV pair by texture pointer and immediately drop any stale
+                // entry on resolution/format/pool change to avoid pinning old decoder VRAM.
+                let hit = self.direct_array_srv_cache.as_ref().is_some_and(|c| {
+                    c.tex_ptr == tex_ptr
+                        && c.width == tex_w
+                        && c.height == tex_h
+                        && c.array_size == desc.ArraySize
+                        && c.format == frame.format
+                });
+                if !hit {
+                    if let Ok((y_srv, uv_srv)) = create_planar_srvs_array(
+                        &self.device,
+                        texture,
+                        desc.ArraySize,
+                        frame.format,
+                    ) {
+                        self.direct_array_srv_cache = Some(CachedDirectSrv {
+                            tex_ptr,
+                            width: tex_w,
+                            height: tex_h,
+                            array_size: desc.ArraySize,
+                            format: frame.format,
+                            y_srv,
+                            uv_srv,
+                        });
+                    }
                 }
-            } else if let Ok((y_srv, uv_srv)) =
-                create_planar_srvs_2d(&self.device, texture, frame.format)
-            {
-                return Some((y_srv, uv_srv, false, 0, uv_scale));
+                if let Some(ref c) = self.direct_array_srv_cache {
+                    if c.tex_ptr == tex_ptr
+                        && c.width == tex_w
+                        && c.height == tex_h
+                        && c.array_size == desc.ArraySize
+                        && c.format == frame.format
+                    {
+                        return Some((
+                            c.y_srv.clone(),
+                            c.uv_srv.clone(),
+                            true,
+                            array_slice,
+                            uv_scale,
+                            y_uv_max,
+                            c_uv_max,
+                        ));
+                    }
+                }
+            } else {
+                // Single-slice DXGI texture pool (e.g. Media Foundation MFT): cache by pointer
+                // up to MAX_CACHED_2D_SRVS entries, clearing immediately on format/size change.
+                if self.direct_2d_srv_cache.first().is_some_and(|c| {
+                    c.width != tex_w || c.height != tex_h || c.format != frame.format
+                }) {
+                    self.direct_2d_srv_cache.clear();
+                }
+                if let Some(pos) = self
+                    .direct_2d_srv_cache
+                    .iter()
+                    .position(|c| c.tex_ptr == tex_ptr)
+                {
+                    let c = &self.direct_2d_srv_cache[pos];
+                    return Some((
+                        c.y_srv.clone(),
+                        c.uv_srv.clone(),
+                        false,
+                        0,
+                        uv_scale,
+                        y_uv_max,
+                        c_uv_max,
+                    ));
+                }
+                if let Ok((y_srv, uv_srv)) =
+                    create_planar_srvs_2d(&self.device, texture, frame.format)
+                {
+                    if self.direct_2d_srv_cache.len() >= MAX_CACHED_2D_SRVS {
+                        self.direct_2d_srv_cache.remove(0);
+                    }
+                    self.direct_2d_srv_cache.push(CachedDirectSrv {
+                        tex_ptr,
+                        width: tex_w,
+                        height: tex_h,
+                        array_size: 1,
+                        format: frame.format,
+                        y_srv: y_srv.clone(),
+                        uv_srv: uv_srv.clone(),
+                    });
+                    return Some((y_srv, uv_srv, false, 0, uv_scale, y_uv_max, c_uv_max));
+                }
             }
         }
 
@@ -937,6 +1062,8 @@ impl D3d11Renderer {
             false,
             0,
             uv_scale,
+            y_uv_max,
+            c_uv_max,
         ))
     }
 
@@ -952,6 +1079,8 @@ impl D3d11Renderer {
         ID3D11ShaderResourceView,
         bool,
         u32,
+        [f32; 2],
+        [f32; 2],
         [f32; 2],
     )> {
         let w = frame.width.max(2);
@@ -1082,12 +1211,15 @@ impl D3d11Renderer {
             self.context.Unmap(&cache.uv_tex, 0);
         }
 
+        let (uv_scale, y_uv_max, c_uv_max) = compute_uv_bounds(w, h, w, h);
         Some((
             cache.y_srv.clone(),
             cache.uv_srv.clone(),
             false,
             0,
-            [1.0, 1.0],
+            uv_scale,
+            y_uv_max,
+            c_uv_max,
         ))
     }
 
@@ -1114,14 +1246,12 @@ impl D3d11Renderer {
 
 impl Drop for D3d11Renderer {
     fn drop(&mut self) {
+        self.direct_array_srv_cache = None;
+        self.direct_2d_srv_cache.clear();
+        self.vram_copy_cache = None;
+        self.cpu_upload_cache = None;
         self.hud.release_target();
         self.rtv = None;
-        if !self.frame_latency_waitable.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.frame_latency_waitable);
-            }
-            self.frame_latency_waitable = HANDLE::default();
-        }
     }
 }
 
@@ -1210,13 +1340,16 @@ pub fn probe_d3d11_pipeline() -> Result<(), NativePlayerError> {
                         },
                     )?;
 
+                let (uv_scale, y_uv_max, c_uv_max) = compute_uv_bounds(64, 64, 64, 64);
                 let uniforms = RenderUniforms {
                     ndc_scale: [1.0, 1.0],
                     color_matrix: ColorMatrix::Bt709 as i32,
                     full_range: ColorRange::Limited as i32,
                     is_p010: 0,
                     array_slice: 0,
-                    uv_scale: [1.0, 1.0],
+                    uv_scale,
+                    y_uv_max,
+                    c_uv_max,
                 };
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 context
