@@ -20,8 +20,8 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use linkpulse_proto::{
-    CandidateType, ConnectionCandidate, DeviceInfo, DeviceStatus, SignalingMessage,
-    DEFAULT_LINKPULSE_HTTP_PORT,
+    CandidateType, ConnectionCandidate, DeviceInfo, DeviceStatus, RelayTicket, SessionPermission,
+    SignalingMessage, DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc, RwLock};
@@ -210,6 +210,48 @@ impl SignalHub {
                 target_device_id: target_device_id.to_string(),
                 assist_id,
                 reason,
+            },
+        )
+        .await
+    }
+
+    pub async fn notify_relay_tunnel_requested(
+        &self,
+        owner_user_id: &str,
+        ticket: RelayTicket,
+    ) -> usize {
+        let target_device_id = ticket.target_device_id.clone();
+        self.send_to_device(
+            owner_user_id,
+            &target_device_id,
+            SignalingMessage::RelayTunnelRequested { ticket },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn notify_assist_session_activated(
+        &self,
+        owner_user_id: &str,
+        assist_id: Uuid,
+        session_id: Uuid,
+        target_device_id: &str,
+        controller_device_id: &str,
+        controller_spki_sha256: &str,
+        allowed_permissions: SessionPermission,
+        expires_at: DateTime<Utc>,
+    ) -> usize {
+        self.send_to_device(
+            owner_user_id,
+            target_device_id,
+            SignalingMessage::AssistSessionActivated {
+                assist_id,
+                session_id,
+                target_device_id: target_device_id.to_string(),
+                controller_device_id: controller_device_id.to_string(),
+                controller_spki_sha256: controller_spki_sha256.to_string(),
+                allowed_permissions,
+                expires_at,
             },
         )
         .await
@@ -755,6 +797,47 @@ async fn handle_client_message(
                 },
             );
         }
+        SignalingMessage::RelayTunnelRequested { ticket } => {
+            tracing::warn!(
+                %user_id,
+                %conn_id,
+                ticket_id = %ticket.ticket_id,
+                session_id = %ticket.session_id,
+                target_device_id = %ticket.target_device_id,
+                "Rejected client-originated RelayTunnelRequested over WebSocket"
+            );
+            let _ = try_enqueue_signal(
+                tx,
+                Some(conn_id),
+                SignalingMessage::Error {
+                    message: "禁止通过客户端信令直接发送 RelayTunnelRequested，必须由服务端在签发中转票据后下发"
+                        .to_string(),
+                },
+            );
+        }
+        SignalingMessage::AssistSessionActivated {
+            assist_id,
+            session_id,
+            target_device_id,
+            ..
+        } => {
+            tracing::warn!(
+                %user_id,
+                %conn_id,
+                %assist_id,
+                %session_id,
+                %target_device_id,
+                "Rejected client-originated AssistSessionActivated over WebSocket"
+            );
+            let _ = try_enqueue_signal(
+                tx,
+                Some(conn_id),
+                SignalingMessage::Error {
+                    message: "禁止通过客户端信令直接发送 AssistSessionActivated，必须由服务端在远程协助兑换成功后下发"
+                        .to_string(),
+                },
+            );
+        }
         SignalingMessage::SilentPairPinRequested {
             session_id,
             target_device_id,
@@ -944,6 +1027,18 @@ async fn authorize_silent_pair_pin(
         return Err("不能向当前设备自身发起静默配对".to_string());
     }
 
+    // N07 defense-in-depth: tool-only grants (`view == false`) never need Apollo/Sunshine media
+    // pairing and must never claim a silent media pairing slot.
+    if let Some(grant) = state
+        .db
+        .get_session_grant(session_id)
+        .map_err(|err| format!("查询会话授权失败: {err}"))?
+    {
+        if grant.user_id == user_id && !grant.allowed_permissions.view {
+            return Err("仅工具会话授权不包含画面查看权限，拒绝发起媒体静默配对".to_string());
+        }
+    }
+
     match state
         .db
         .claim_silent_pair_pin(session_id, user_id, target_device_id, client_unique_id, Utc::now())
@@ -1007,6 +1102,9 @@ fn verify_active_grant_for_target(
     }
     if grant.expires_at <= Utc::now() {
         return Err("会话授权已过期，拒绝静默配对请求".to_string());
+    }
+    if !grant.allowed_permissions.view {
+        return Err("仅工具会话授权不包含画面查看权限，拒绝广播媒体配对结果".to_string());
     }
     if method == "apollo_state_json" {
         if grant.controller_spki_sha256.is_none() {
@@ -1177,6 +1275,113 @@ mod tests {
         assert!(
             other_rx.try_recv().is_err(),
             "unrelated device host-b must not receive host-a revocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_relay_tunnel_requested_targets_only_bound_host_device() {
+        let hub = SignalHub::default();
+        let host_conn = Uuid::new_v4();
+        let other_conn = Uuid::new_v4();
+        let (host_tx, mut host_rx) = mpsc::channel::<SignalingMessage>(16);
+        let (other_tx, mut other_rx) = mpsc::channel::<SignalingMessage>(16);
+
+        hub.register_connection("owner-a", host_conn, host_tx).await;
+        hub.bind_device("owner-a", host_conn, "host-a".to_string())
+            .await;
+        hub.register_connection("owner-a", other_conn, other_tx)
+            .await;
+        hub.bind_device("owner-a", other_conn, "host-b".to_string())
+            .await;
+
+        let ticket = RelayTicket {
+            ticket_id: Uuid::new_v4(),
+            relay_url: "ws://127.0.0.1:8080/api/v1/relay/tunnel".to_string(),
+            session_id: Uuid::new_v4(),
+            target_device_id: "host-a".to_string(),
+            controller_spki_sha256: "spki-14141414141414141414141414141414".to_string(),
+            token: "lpr1.deadbeef".to_string(),
+            expires_at: Utc::now() + chrono::Duration::seconds(120),
+            supports_business_bus: true,
+            supports_media_direct: false,
+        };
+        let delivered = hub
+            .notify_relay_tunnel_requested("owner-a", ticket.clone())
+            .await;
+        assert_eq!(delivered, 1);
+
+        match host_rx.try_recv().expect("host-a receives RelayTunnelRequested") {
+            SignalingMessage::RelayTunnelRequested { ticket: got } => {
+                assert_eq!(got, ticket);
+            }
+            other => panic!("expected RelayTunnelRequested, got {other:?}"),
+        }
+        assert!(
+            other_rx.try_recv().is_err(),
+            "unrelated device host-b must not receive host-a RelayTunnelRequested"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_assist_session_activated_targets_only_bound_host_device() {
+        let hub = SignalHub::default();
+        let host_conn = Uuid::new_v4();
+        let other_conn = Uuid::new_v4();
+        let (host_tx, mut host_rx) = mpsc::channel::<SignalingMessage>(16);
+        let (other_tx, mut other_rx) = mpsc::channel::<SignalingMessage>(16);
+
+        hub.register_connection("owner-a", host_conn, host_tx).await;
+        hub.bind_device("owner-a", host_conn, "host-a".to_string())
+            .await;
+        hub.register_connection("owner-a", other_conn, other_tx)
+            .await;
+        hub.bind_device("owner-a", other_conn, "host-b".to_string())
+            .await;
+
+        let assist_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let perms = SessionPermission::view_only();
+        let expires_at = Utc::now() + chrono::Duration::seconds(300);
+        let delivered = hub
+            .notify_assist_session_activated(
+                "owner-a",
+                assist_id,
+                session_id,
+                "host-a",
+                "ctrl-b",
+                "spki-18181818181818181818181818181818",
+                perms,
+                expires_at,
+            )
+            .await;
+        assert_eq!(delivered, 1);
+
+        match host_rx.try_recv().expect("host-a receives AssistSessionActivated") {
+            SignalingMessage::AssistSessionActivated {
+                assist_id: got_aid,
+                session_id: got_sid,
+                target_device_id,
+                controller_device_id,
+                controller_spki_sha256,
+                allowed_permissions,
+                expires_at: got_exp,
+            } => {
+                assert_eq!(got_aid, assist_id);
+                assert_eq!(got_sid, session_id);
+                assert_eq!(target_device_id, "host-a");
+                assert_eq!(controller_device_id, "ctrl-b");
+                assert_eq!(
+                    controller_spki_sha256,
+                    "spki-18181818181818181818181818181818"
+                );
+                assert_eq!(allowed_permissions, perms);
+                assert_eq!(got_exp, expires_at);
+            }
+            other => panic!("expected AssistSessionActivated, got {other:?}"),
+        }
+        assert!(
+            other_rx.try_recv().is_err(),
+            "unrelated device host-b must not receive host-a AssistSessionActivated"
         );
     }
 

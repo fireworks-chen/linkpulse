@@ -610,22 +610,27 @@ pub async fn create_session(
         expires_at,
     )?;
 
-    // Push SilentPairCertificate ONLY after persisting an unexpired, account- and device-bound grant.
-    if let Some(client_cert_pem) = validated_cert_pem {
-        let _ = state
-            .hub
-            .send_to_device(
-                &user.user_id,
-                &device.device_id,
-                SignalingMessage::SilentPairCertificate {
-                    session_id,
-                    client_cert_pem,
-                    client_unique_id: client_unique_id.clone(),
-                    client_name: req.client_name.clone(),
-                    expires_at,
-                },
-            )
-            .await;
+    // Push SilentPairCertificate ONLY for media-capable grants (`allowed_permissions.view == true`)
+    // and ONLY after persisting an unexpired, account- and device-bound grant (N07).
+    // Tool-only grants (`view == false`) never need Apollo/Sunshine media pairing certificates and
+    // must not trigger host-side media pairing or hosted-media registration.
+    if allowed_permissions.view {
+        if let Some(client_cert_pem) = validated_cert_pem {
+            let _ = state
+                .hub
+                .send_to_device(
+                    &user.user_id,
+                    &device.device_id,
+                    SignalingMessage::SilentPairCertificate {
+                        session_id,
+                        client_cert_pem,
+                        client_unique_id: client_unique_id.clone(),
+                        client_name: req.client_name.clone(),
+                        expires_at,
+                    },
+                )
+                .await;
+        }
     }
 
     Ok(Json(SessionGrant {

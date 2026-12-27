@@ -484,7 +484,7 @@ impl AssistStore {
         controller_spki_sha256: &str,
         controller_name: &str,
         now: DateTime<Utc>,
-    ) -> Result<Result<AssistRedeemResponse, ClaimAssistError>, ApiError> {
+    ) -> Result<Result<(String, AssistRedeemResponse), ClaimAssistError>, ApiError> {
         let mut conn = self
             .conn
             .lock()
@@ -637,12 +637,15 @@ impl AssistStore {
             revoked: false,
         };
 
-        Ok(Ok(AssistRedeemResponse {
-            assist_id: ticket.assist_id,
-            target_device_id: identity.device_id,
-            target_spki_sha256: identity.spki_sha256,
-            grant,
-        }))
+        Ok(Ok((
+            identity.user_id,
+            AssistRedeemResponse {
+                assist_id: ticket.assist_id,
+                target_device_id: identity.device_id,
+                target_spki_sha256: identity.spki_sha256,
+                grant,
+            },
+        )))
     }
 
     pub fn revoke_ticket_with_db(
@@ -1127,7 +1130,7 @@ async fn redeem_ticket(
     store.check_redeem_rate_limit(&nine_digit_code, &caller.user_id, peer_ip, now)?;
 
     let temp_code_hash = hash_grant_token(&normalized_temp_code);
-    let redeemed = match store.redeem_ticket_atomic(
+    let (owner_user_id, redeemed) = match store.redeem_ticket_atomic(
         &state.db,
         &nine_digit_code,
         &temp_code_hash,
@@ -1171,6 +1174,35 @@ async fn redeem_ticket(
             ));
         }
     };
+
+    // C13 + I18: Immediately after the atomic SQLite redeem transaction commits, notify the
+    // target host's live signaling WebSocket so it learns the live `session_id`, controller
+    // identity, effective permissions, and expiry for hosted-media tracking and directional
+    // send-float authorization.
+    let notified = state
+        .hub
+        .notify_assist_session_activated(
+            &owner_user_id,
+            redeemed.assist_id,
+            redeemed.grant.session_id,
+            &redeemed.target_device_id,
+            &controller_device_id,
+            &controller_spki_sha256,
+            redeemed.grant.allowed_permissions,
+            redeemed.grant.expires_at,
+        )
+        .await;
+
+    tracing::info!(
+        %owner_user_id,
+        redeemer_user_id = %caller.user_id,
+        assist_id = %redeemed.assist_id,
+        session_id = %redeemed.grant.session_id,
+        target_device_id = %redeemed.target_device_id,
+        %controller_device_id,
+        notified,
+        "Redeemed remote assist ticket and pushed AssistSessionActivated to target host"
+    );
 
     Ok(Json(redeemed))
 }
