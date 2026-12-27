@@ -16,9 +16,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter};
 
-/// Production macOS major version threshold (matches `tauri.macos.conf.json` `"25.0"`,
-/// covering macOS 26 Tahoe and newer under Apple's 2025+ numbering).
+/// Production macOS major version threshold (`25`), kept strictly aligned with
+/// `apps/desktop/src-tauri/tauri.macos.conf.json` (`"minimumSystemVersion": "25.0"`).
+///
+/// ## Version mapping (Darwin 25 vs macOS 26 Tahoe Marketing version)
+/// - Apple skipped marketing numbers `16..=25` when adopting year-based numbering at WWDC 2025:
+///   - **macOS 15 Sequoia**: Marketing `15.x` (`NSProcessInfo.operatingSystemVersion.majorVersion == 15`), Darwin kernel `24.x`
+///   - **macOS 26 Tahoe**: Marketing `26.x` (`NSProcessInfo.operatingSystemVersion.majorVersion == 26`), Darwin kernel `25.x`
+/// - `gate.rs` reads `NSProcessInfo.operatingSystemVersion.majorVersion` (Marketing version), and
+///   Tauri's `bundle.macOS.minimumSystemVersion` emits `Info.plist` `LSMinimumSystemVersion = "25.0"`.
+/// - Because no shipping macOS marketing release uses `25.x`, setting both thresholds to `25` / `"25.0"`:
+///   1. Rejects macOS 15 Sequoia (`15.x`, Darwin 24) and all older versions by default;
+///   2. Accepts macOS 26 Tahoe (`26.0+`, Darwin `25.0+`) and newer (`27+`) on real Apple releases;
+///   3. Keeps `gate.rs` and `tauri.macos.conf.json` numerically aligned (`25` <-> `"25.0"`).
+/// - **Test / dev override conditions**:
+///   - `LINKPULSE_MAC_HOST_MIN_MAJOR=15` lowers only the runtime gate for Sequoia 15 dev/CI
+///     (`cargo test` on GitHub Actions `macos-15` runners runs directly without LaunchServices
+///     enforcing `LSMinimumSystemVersion`).
+///   - `LINKPULSE_MAC_HOST_MIN_MAJOR=26` tightens the runtime gate strictly to Marketing major `26`.
 pub const DEFAULT_MIN_MACOS_MAJOR: u32 = 25;
+
+/// Canonical Tauri `bundle.macOS.minimumSystemVersion` string paired with [`DEFAULT_MIN_MACOS_MAJOR`].
+pub const TAURI_MIN_MACOS_SYSTEM_VERSION: &str = "25.0";
+
+/// Darwin kernel major version for macOS 26 Tahoe (`uname -r` -> `25.x`).
+pub const MACOS_TAHOE_DARWIN_MAJOR: u32 = 25;
+
+/// Apple marketing major version for macOS 26 Tahoe (`NSProcessInfo.operatingSystemVersion.majorVersion == 26`).
+pub const MACOS_TAHOE_MARKETING_MAJOR: u32 = 26;
 
 /// Development override environment variable (e.g. `LINKPULSE_MAC_HOST_MIN_MAJOR=15` for Sequoia 15).
 pub const MIN_MAJOR_ENV_VAR: &str = "LINKPULSE_MAC_HOST_MIN_MAJOR";
@@ -492,5 +517,80 @@ mod tests {
     #[test]
     fn default_min_macos_major_is_25() {
         assert_eq!(DEFAULT_MIN_MACOS_MAJOR, 25);
+    }
+
+    #[test]
+    fn gate_threshold_aligns_with_tauri_macos_conf_and_tahoe_mapping() {
+        assert_eq!(MACOS_TAHOE_DARWIN_MAJOR, DEFAULT_MIN_MACOS_MAJOR);
+        assert_eq!(MACOS_TAHOE_MARKETING_MAJOR, 26);
+        assert_eq!(
+            TAURI_MIN_MACOS_SYSTEM_VERSION,
+            format!("{DEFAULT_MIN_MACOS_MAJOR}.0")
+        );
+
+        let conf_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/desktop/src-tauri/tauri.macos.conf.json");
+        let raw = std::fs::read_to_string(&conf_path)
+            .expect("tauri.macos.conf.json must exist at apps/desktop/src-tauri/tauri.macos.conf.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("tauri.macos.conf.json must be valid JSON");
+
+        let macos_cfg = parsed
+            .get("bundle")
+            .and_then(|b| b.get("macOS"))
+            .expect("bundle.macOS section must exist");
+        let min_ver = macos_cfg
+            .get("minimumSystemVersion")
+            .and_then(|v| v.as_str())
+            .expect("bundle.macOS.minimumSystemVersion must be set");
+        assert_eq!(
+            min_ver, TAURI_MIN_MACOS_SYSTEM_VERSION,
+            "tauri.macos.conf.json minimumSystemVersion must align with gate::DEFAULT_MIN_MACOS_MAJOR"
+        );
+        assert_eq!(
+            macos_cfg.get("hardenedRuntime").and_then(|v| v.as_bool()),
+            Some(true),
+            "hardenedRuntime must remain enabled in tauri.macos.conf.json"
+        );
+        assert_eq!(
+            macos_cfg.get("entitlements").and_then(|v| v.as_str()),
+            Some("Entitlements.mac.plist")
+        );
+
+        // Verify boundary: Sequoia 15.9 (Darwin 24) and synthetic 24.9 reject; Tahoe 26.0 (Darwin 25) accepts.
+        for (major, minor) in [(15, 9), (24, 9)] {
+            let hw = info_ver("arm64", true, major, minor, Some("Apple M4"));
+            assert!(!evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false).is_eligible());
+        }
+        let tahoe = info_ver("arm64", true, MACOS_TAHOE_MARKETING_MAJOR, 0, Some("Apple M4"));
+        assert!(evaluate_gate(&tahoe, DEFAULT_MIN_MACOS_MAJOR, false).is_eligible());
+    }
+
+    #[test]
+    fn macos_packaging_script_forbids_microphone_usage_and_formal_sha_skip() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // 1. Source Info.plist must never declare NSMicrophoneUsageDescription.
+        let info_plist = std::fs::read_to_string(
+            manifest_dir.join("../../apps/desktop/src-tauri/Info.plist"),
+        )
+        .expect("apps/desktop/src-tauri/Info.plist must exist");
+        assert!(
+            !info_plist.contains("NSMicrophoneUsageDescription"),
+            "Info.plist must never declare NSMicrophoneUsageDescription"
+        );
+
+        // 2. Packaging script must enforce NSMicrophoneUsageDescription ban, LSMinimumSystemVersion >= 25,
+        //    and reject skipping engine SHA-256 verification on formal releases.
+        let script = std::fs::read_to_string(
+            manifest_dir.join("../../scripts/macos/package_and_notarize.sh"),
+        )
+        .expect("scripts/macos/package_and_notarize.sh must exist");
+        assert!(script.contains("NSMicrophoneUsageDescription"));
+        assert!(script.contains("LSMinimumSystemVersion"));
+        assert!(script.contains("verify_engine_sha256"));
+        assert!(script.contains("IS_FORMAL_RELEASE"));
+        assert!(script.contains("ALLOW_UNVERIFIED_ENGINE_SHA"));
+        assert!(script.contains("Formal release builds MUST NOT skip engine SHA-256 verification"));
     }
 }

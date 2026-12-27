@@ -4,16 +4,18 @@
 //! Security & lifecycle invariants (Plan 00 §4 & Plan 03 §二–三):
 //! - Generates a fresh 256-bit per-process Bearer token and sends it on every `/internal/*`
 //!   request via `Authorization: Bearer <token>`.
-//! - Hardened token transport (primary): delivers the token via a piped `stdin` line
-//!   (`LINKPULSE_CORE_TOKEN=<hex>\n`) AND an ephemeral `0600` owner-only credential file
-//!   (`LINKPULSE_CORE_TOKEN_FILE`, wiped and unlinked immediately after `LINKPULSE_CORE_READY`),
-//!   stripping `LINKPULSE_CORE_TOKEN` from child process environment variables so `ps eww` /
-//!   `KERN_PROCARGS2` cannot read the secret. The `stdin` write handle stays open for the child's
-//!   lifetime as a kernel-guaranteed parent-death EOF keepalive pipe alongside `LINKPULSE_PARENT_PID`.
-//! - Legacy binary compatibility: if a pre-hardening `v0.1.0-mac-engine` binary exits before
-//!   ready or rejects `/internal/health` auth (401/403) because it only reads
-//!   `getenv("LINKPULSE_CORE_TOKEN")`, the supervisor retries once in compatibility mode with a
-//!   warning log (disabled when `LINKPULSE_MAC_ENGINE_STRICT_TOKEN_TRANSPORT=1`).
+//! - Hardened token transport (mandatory, zero env fallback): delivers the token ONLY via a
+//!   piped `stdin` line (`LINKPULSE_CORE_TOKEN=<hex>\n`) AND an ephemeral `0600` owner-only
+//!   credential file (`LINKPULSE_CORE_TOKEN_FILE`, wiped and unlinked immediately after startup),
+//!   actively stripping `LINKPULSE_CORE_TOKEN` from child process environment variables so
+//!   `ps eww` / `KERN_PROCARGS2` can never read the secret. The `stdin` write handle stays open
+//!   for the child's lifetime as a kernel-guaranteed parent-death EOF keepalive pipe alongside
+//!   `LINKPULSE_PARENT_PID`.
+//! - Legacy binary fail-closed rejection: legacy `LINKPULSE_CORE_TOKEN` environment-variable
+//!   fallback is permanently removed. If an older engine exits before ready or rejects
+//!   `/internal/health` auth (401/403) because it does not read stdin / `0600` token file,
+//!   startup is refused immediately with [`ENGINE_UPGRADE_REQUIRED_MARKER`] so callers surface
+//!   `HostDegradationCode::EngineUpgradeRequired`.
 //! - Always builds the loopback `reqwest::Client` with `.no_proxy()` so local VPN/proxy
 //!   tools never intercept `127.0.0.1`.
 //! - Parses the stdout handshake `LINKPULSE_CORE_READY {"port":...,"pid":...,"http_port":48189,"https_port":48184,"spki_sha256":"spki-..."}`.
@@ -52,9 +54,14 @@ pub const CORE_TOKEN_FILE_ENV_VAR: &str = "LINKPULSE_CORE_TOKEN_FILE";
 /// Environment variable carrying the parent supervisor PID for orphan self-termination checks.
 pub const PARENT_PID_ENV_VAR: &str = "LINKPULSE_PARENT_PID";
 
-/// Set to `1` / `true` to forbid legacy `LINKPULSE_CORE_TOKEN` env fallback for older engine binaries.
+/// Retained for API compatibility: strict non-env token transport is now unconditionally enforced
+/// in all builds and legacy `LINKPULSE_CORE_TOKEN` env fallback has been permanently removed.
 pub const ENGINE_STRICT_TOKEN_TRANSPORT_ENV_VAR: &str =
     "LINKPULSE_MAC_ENGINE_STRICT_TOKEN_TRANSPORT";
+
+/// Machine-readable marker embedded in [`HostControlError::Unavailable`] when an external
+/// `linkpulse-mac-engine` binary fails hardened stdin / `0600` token handoff and must be upgraded.
+pub const ENGINE_UPGRADE_REQUIRED_MARKER: &str = "ENGINE_UPGRADE_REQUIRED";
 
 /// Default binary name placed inside `瞬连 LinkPulse.app/Contents/MacOS/`.
 pub const ENGINE_BINARY_NAME: &str = "linkpulse-mac-engine";
@@ -64,6 +71,22 @@ const ENGINE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Grace period after `/internal/shutdown` before forcibly killing the child process.
 const ENGINE_SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
+
+/// Bounded RPC timeout used during emergency fail-closed engine isolation.
+const ENGINE_ISOLATION_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Builds a [`HostControlError::Unavailable`] tagged with [`ENGINE_UPGRADE_REQUIRED_MARKER`].
+pub fn engine_upgrade_required_error(reason: impl std::fmt::Display) -> HostControlError {
+    HostControlError::Unavailable(format!(
+        "{ENGINE_UPGRADE_REQUIRED_MARKER}: linkpulse-mac-engine failed hardened stdin/0600 token handoff ({reason}); legacy LINKPULSE_CORE_TOKEN env fallback is permanently disabled — upgrade linkpulse-mac-engine"
+    ))
+}
+
+/// Returns `true` when `err` indicates the bundled engine failed hardened token transport and
+/// must be upgraded (`HostDegradationCode::EngineUpgradeRequired`).
+pub fn is_engine_upgrade_required_error(err: &HostControlError) -> bool {
+    matches!(err, HostControlError::Unavailable(msg) if msg.contains(ENGINE_UPGRADE_REQUIRED_MARKER))
+}
 
 /// Generates a 256-bit (64 lowercase hex characters) per-process Bearer token using OS CSPRNG.
 pub fn generate_core_token() -> String {
@@ -414,6 +437,27 @@ impl LoopbackEngineClient {
         Ok(())
     }
 
+    /// Reads back `GET /internal/clients/list` and verifies that `uuid` currently holds
+    /// the exact expected permission mask (`LinkPulsePermission` + Apollo bits).
+    pub async fn verify_client_permission(
+        &self,
+        uuid: &str,
+        expected: LinkPulsePermission,
+    ) -> Result<bool, HostControlError> {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return Err(HostControlError::InvalidRequest(
+                "client uuid must not be empty".to_string(),
+            ));
+        }
+        let clients = self.list_clients().await?;
+        Ok(clients.iter().any(|c| {
+            c.uuid == trimmed
+                && c.permission == expected
+                && c.permission.to_apollo_bits() == expected.to_apollo_bits()
+        }))
+    }
+
     /// `POST /internal/clients/revoke`
     pub async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
         let trimmed = uuid.trim();
@@ -437,8 +481,20 @@ impl LoopbackEngineClient {
         Ok(())
     }
 
-    /// `POST /internal/input-mode` — hot toggles `view_only_enforced` without interrupting video!
+    /// `POST /internal/input-mode` — hot toggles `view_only_enforced` without interrupting video,
+    /// followed by mandatory live `GET /internal/health` read-back verification.
     pub async fn set_input_mode(&self, view_only_enforced: bool) -> Result<(), HostControlError> {
+        let _ = self.set_input_mode_verified(view_only_enforced).await?;
+        Ok(())
+    }
+
+    /// `POST /internal/input-mode` + mandatory `GET /internal/health` read-back returning the
+    /// verified [`EngineHealthResponse`]. Returns an IPC error if read-back disagrees with
+    /// `view_only_enforced`.
+    pub async fn set_input_mode_verified(
+        &self,
+        view_only_enforced: bool,
+    ) -> Result<EngineHealthResponse, HostControlError> {
         let path = "/internal/input-mode";
         let resp = self
             .http
@@ -451,7 +507,16 @@ impl LoopbackEngineClient {
         if !resp.status().is_success() {
             return Err(Self::map_error_response(path, resp).await);
         }
-        Ok(())
+
+        let health = self.health().await.map_err(|err| {
+            HostControlError::Ipc(format!(
+                "read-back GET /internal/health after POST {path} (view_only_enforced={view_only_enforced}) failed: {err}"
+            ))
+        })?;
+        let snap = health.to_capture_health();
+        crate::permissions::verify_view_only_readback(view_only_enforced, &snap)
+            .map_err(HostControlError::Ipc)?;
+        Ok(health)
     }
 
     /// `POST /internal/display-target` — selects capture target display ID (e.g. optional virtual display).
@@ -515,11 +580,9 @@ pub fn format_stdin_token_line(token: &str) -> String {
     format!("LINKPULSE_CORE_TOKEN={token}\n")
 }
 
-/// Returns `true` when `LINKPULSE_MAC_ENGINE_STRICT_TOKEN_TRANSPORT` disables legacy env fallback.
+/// Strict non-env token transport is permanently enabled in all builds; always returns `true`.
 pub fn is_strict_token_transport_enabled() -> bool {
-    std::env::var(ENGINE_STRICT_TOKEN_TRANSPORT_ENV_VAR)
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
-        .unwrap_or(false)
+    true
 }
 
 /// Ephemeral `0600` (owner-only on Unix) credential file wiped and unlinked on cleanup or `Drop`.
@@ -613,11 +676,6 @@ pub struct ProcessEngineSpawner {
     data_dir: PathBuf,
 }
 
-enum SpawnAttemptError {
-    LegacyEnvRequired(String),
-    Fatal(HostControlError),
-}
-
 impl ProcessEngineSpawner {
     pub fn new(data_dir: PathBuf, explicit_bin: Option<PathBuf>) -> Self {
         Self {
@@ -630,18 +688,17 @@ impl ProcessEngineSpawner {
         resolve_engine_binary(self.explicit_bin.as_deref(), &self.data_dir)
     }
 
-    async fn spawn_attempt(
+    async fn spawn_hardened(
         &self,
         bin: &Path,
         token: &str,
         engine_data_dir: &Path,
-        legacy_env_token: bool,
-    ) -> Result<SpawnedEngine, SpawnAttemptError> {
-        let mut token_file = EphemeralTokenFile::create(engine_data_dir, token)
-            .map_err(SpawnAttemptError::Fatal)?;
+    ) -> Result<SpawnedEngine, HostControlError> {
+        let mut token_file = EphemeralTokenFile::create(engine_data_dir, token)?;
 
         let mut cmd = Command::new(bin);
-        // Never inherit any stray LINKPULSE_CORE_TOKEN from parent environment.
+        // Hardened token transport ONLY: NEVER expose LINKPULSE_CORE_TOKEN in child env
+        // and actively strip any stray value inherited from the parent process.
         cmd.env_remove("LINKPULSE_CORE_TOKEN")
             .env(CORE_TOKEN_FILE_ENV_VAR, token_file.path())
             .env(PARENT_PID_ENV_VAR, std::process::id().to_string())
@@ -656,18 +713,12 @@ impl ProcessEngineSpawner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        if legacy_env_token {
-            // Backward-compatibility path for pre-v0.2 external `linkpulse-mac-engine` binaries
-            // that only read `getenv("LINKPULSE_CORE_TOKEN")` instead of stdin / 0600 token file.
-            cmd.env("LINKPULSE_CORE_TOKEN", token);
-        }
-
         let mut child = cmd.spawn().map_err(|err| {
-            SpawnAttemptError::Fatal(HostControlError::Unavailable(format!(
+            HostControlError::Unavailable(format!(
                 "failed to spawn {} ({}): {err}",
                 ENGINE_BINARY_NAME,
                 bin.display()
-            )))
+            ))
         })?;
 
         // Deliver the Bearer token over the private stdin pipe and retain `ChildStdin`
@@ -692,9 +743,7 @@ impl ProcessEngineSpawner {
         }
 
         let stdout = child.stdout.take().ok_or_else(|| {
-            SpawnAttemptError::Fatal(HostControlError::Internal(
-                "missing stdout pipe on linkpulse-mac-engine".to_string(),
-            ))
+            HostControlError::Internal("missing stdout pipe on linkpulse-mac-engine".to_string())
         })?;
 
         let mut lines = BufReader::new(stdout).lines();
@@ -718,19 +767,20 @@ impl ProcessEngineSpawner {
                 drop(stdin_keepalive);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                if !legacy_env_token {
-                    return Err(SpawnAttemptError::LegacyEnvRequired(msg));
-                }
-                return Err(SpawnAttemptError::Fatal(HostControlError::Unavailable(msg)));
+                tracing::error!(
+                    reason = %msg,
+                    "linkpulse-mac-engine exited during hardened stdin/0600 startup; env token fallback is forbidden"
+                );
+                return Err(engine_upgrade_required_error(msg));
             }
             Err(_) => {
                 drop(stdin_keepalive);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                return Err(SpawnAttemptError::Fatal(HostControlError::Unavailable(
+                return Err(HostControlError::Unavailable(
                     "timed out waiting for LINKPULSE_CORE_READY from linkpulse-mac-engine"
                         .to_string(),
-                )));
+                ));
             }
         };
 
@@ -741,20 +791,21 @@ impl ProcessEngineSpawner {
             }
         });
 
-        // In hardened mode (no LINKPULSE_CORE_TOKEN in env), verify the engine accepted
-        // our stdin / 0600 file token by probing `/internal/health`. If it responds with
-        // 401/403, the external binary is a legacy build that requires env fallback.
-        if !legacy_env_token {
-            let probe_client = LoopbackEngineClient::new(handshake.port, token.to_string(), None)
-                .map_err(SpawnAttemptError::Fatal)?;
-            if let Err(err) = probe_client.health().await {
-                let err_msg = err.to_string();
-                if err_msg.contains("loopback auth rejected") {
-                    drop(stdin_keepalive);
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(SpawnAttemptError::LegacyEnvRequired(err_msg));
-                }
+        // Verify the engine actually accepted our stdin / 0600 file token by probing
+        // `/internal/health`. If it responds with 401/403, the external binary does not support
+        // hardened non-env token handoff — fail closed with EngineUpgradeRequired.
+        let probe_client = LoopbackEngineClient::new(handshake.port, token.to_string(), None)?;
+        if let Err(err) = probe_client.health().await {
+            let err_msg = err.to_string();
+            if err_msg.contains("loopback auth rejected") {
+                drop(stdin_keepalive);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                tracing::error!(
+                    reason = %err_msg,
+                    "linkpulse-mac-engine rejected hardened stdin/0600 token on /internal/health; env token fallback is forbidden"
+                );
+                return Err(engine_upgrade_required_error(err_msg));
             }
         }
 
@@ -763,8 +814,7 @@ impl ProcessEngineSpawner {
             pid = handshake.pid,
             http_port = handshake.http_port,
             https_port = handshake.https_port,
-            legacy_env_token,
-            "linkpulse-mac-engine ready"
+            "linkpulse-mac-engine ready (hardened stdin/0600 token transport)"
         );
 
         Ok(SpawnedEngine {
@@ -791,31 +841,9 @@ impl EngineSpawner for ProcessEngineSpawner {
         let engine_data_dir = data_dir.join("host");
         let _ = std::fs::create_dir_all(&engine_data_dir);
 
-        // Attempt 1 (Hardened): pass token ONLY via stdin pipe + ephemeral 0600 file
-        // (zero exposure in child env / `ps eww`).
-        match self.spawn_attempt(&bin, token, &engine_data_dir, false).await {
-            Ok(spawned) => Ok(spawned),
-            Err(SpawnAttemptError::Fatal(err)) => Err(err),
-            Err(SpawnAttemptError::LegacyEnvRequired(reason)) => {
-                if is_strict_token_transport_enabled() {
-                    return Err(HostControlError::Unavailable(format!(
-                        "linkpulse-mac-engine rejected hardened stdin/0600 token transport ({reason}) and {ENGINE_STRICT_TOKEN_TRANSPORT_ENV_VAR} forbids legacy env fallback"
-                    )));
-                }
-                tracing::warn!(
-                    reason = %reason,
-                    "linkpulse-mac-engine appears to be a legacy binary requiring LINKPULSE_CORE_TOKEN env; retrying once in compatibility mode (upgrade linkpulse-mac-engine to consume stdin or LINKPULSE_CORE_TOKEN_FILE to eliminate env exposure)"
-                );
-                self.spawn_attempt(&bin, token, &engine_data_dir, true)
-                    .await
-                    .map_err(|err| match err {
-                        SpawnAttemptError::Fatal(e) => e,
-                        SpawnAttemptError::LegacyEnvRequired(msg) => {
-                            HostControlError::Unavailable(msg)
-                        }
-                    })
-            }
-        }
+        // Hardened transport ONLY: pass token exclusively via stdin pipe + ephemeral 0600 file.
+        // Legacy LINKPULSE_CORE_TOKEN environment variable fallback is permanently forbidden.
+        self.spawn_hardened(&bin, token, &engine_data_dir).await
     }
 }
 
@@ -935,6 +963,34 @@ impl EngineSupervisor {
         }
     }
 
+    /// Emergency fail-closed engine isolation (e.g. after `revoke_client` fails).
+    ///
+    /// Immediately detaches the active engine handle, attempts bounded best-effort disconnect
+    /// and shutdown RPCs, closes the stdin keepalive pipe, and forcibly kills the child process
+    /// so a revoked peer can never continue streaming through a compromised/unresponsive engine.
+    pub async fn isolate_engine(&self) {
+        let running = {
+            let mut guard = self.running.lock().await;
+            guard.take()
+        };
+        let Some(mut engine) = running else {
+            return;
+        };
+
+        let _ = tokio::time::timeout(
+            ENGINE_ISOLATION_RPC_TIMEOUT,
+            engine.client.disconnect_session(None),
+        )
+        .await;
+        let _ = tokio::time::timeout(ENGINE_ISOLATION_RPC_TIMEOUT, engine.client.shutdown()).await;
+        drop(engine.stdin_keepalive.take());
+
+        if let Some(mut child) = engine.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
     fn reap_if_exited(slot: &mut Option<RunningEngine>) {
         if let Some(engine) = slot.as_mut() {
             if let Some(child) = engine.child.as_mut() {
@@ -1008,5 +1064,206 @@ mod tests {
             format_stdin_token_line(token),
             "LINKPULSE_CORE_TOKEN=abcdef0123456789\n"
         );
+    }
+
+    #[test]
+    fn strict_token_transport_is_unconditionally_enabled() {
+        assert!(is_strict_token_transport_enabled());
+        let err = engine_upgrade_required_error("legacy 401");
+        assert!(is_engine_upgrade_required_error(&err));
+        assert!(!is_engine_upgrade_required_error(
+            &HostControlError::Unavailable("generic spawn failure".to_string())
+        ));
+    }
+
+    fn write_test_script(dir: &Path, name: &str, windows_body: &str, unix_body: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("create test script dir");
+        #[cfg(windows)]
+        {
+            let _ = unix_body;
+            let path = dir.join(format!("{name}.cmd"));
+            std::fs::write(&path, windows_body).expect("write .cmd test script");
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = windows_body;
+            let path = dir.join(format!("{name}.sh"));
+            std::fs::write(&path, unix_body).expect("write .sh test script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod +x test script");
+            path
+        }
+    }
+
+    #[tokio::test]
+    async fn process_spawner_rejects_legacy_env_only_engine_without_env_fallback() {
+        let dir = std::env::temp_dir().join(format!("lp-mac-legacy-env-{}", Uuid::new_v4()));
+        let env_seen_marker = dir.join("saw_env_token.txt");
+        let win_script = format!(
+            "@echo off\r\nif not \"%LINKPULSE_CORE_TOKEN%\"==\"\" (\r\n  echo SAW_ENV>\"{}\"\r\n  echo LINKPULSE_CORE_READY {{\"port\":1,\"pid\":1,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-test\"}}\r\n  exit /b 0\r\n)\r\nexit /b 42\r\n",
+            env_seen_marker.display()
+        );
+        let unix_script = format!(
+            "#!/bin/sh\nif [ -n \"$LINKPULSE_CORE_TOKEN\" ]; then\n  echo SAW_ENV > \"{}\"\n  echo 'LINKPULSE_CORE_READY {{\"port\":1,\"pid\":1,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-test\"}}'\n  exit 0\nfi\nexit 42\n",
+            env_seen_marker.display()
+        );
+        let script_path = write_test_script(&dir, "legacy_engine", &win_script, &unix_script);
+        let spawner = ProcessEngineSpawner::new(dir.clone(), Some(script_path));
+        let token = generate_core_token();
+
+        let err = spawner
+            .spawn(&token, &dir)
+            .await
+            .err()
+            .expect("legacy env-only engine must fail startup");
+        assert!(
+            is_engine_upgrade_required_error(&err),
+            "expected ENGINE_UPGRADE_REQUIRED error, got: {err}"
+        );
+        assert!(
+            !env_seen_marker.exists(),
+            "ProcessEngineSpawner must NEVER retry with LINKPULSE_CORE_TOKEN in child env"
+        );
+
+        // Verify ephemeral 0600 token file was wiped and unlinked.
+        let host_dir = dir.join("host");
+        if host_dir.is_dir() {
+            let leftover: Vec<_> = std::fs::read_dir(&host_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().contains(".core-token-"))
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "ephemeral token file must be cleaned up on failure"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn process_spawner_rejects_401_health_engine_with_upgrade_required_and_no_env_retry() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 401 listener");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = Router::new().route("/internal/health", get(|| async { StatusCode::UNAUTHORIZED }));
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("lp-mac-legacy-401-{}", Uuid::new_v4()));
+        let spawn_count_file = dir.join("spawn_count.txt");
+        let win_script = format!(
+            "@echo off\r\necho RUN>>\"{}\"\r\nif not \"%LINKPULSE_CORE_TOKEN%\"==\"\" echo SAW_ENV>>\"{}\"\r\necho LINKPULSE_CORE_READY {{\"port\":{port},\"pid\":1234,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-test\"}}\r\nping -n 6 127.0.0.1 >nul\r\n",
+            spawn_count_file.display(),
+            spawn_count_file.display(),
+        );
+        let unix_script = format!(
+            "#!/bin/sh\necho RUN >> \"{}\"\nif [ -n \"$LINKPULSE_CORE_TOKEN\" ]; then echo SAW_ENV >> \"{}\"; fi\necho 'LINKPULSE_CORE_READY {{\"port\":{port},\"pid\":1234,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-test\"}}'\nsleep 5\n",
+            spawn_count_file.display(),
+            spawn_count_file.display(),
+        );
+        let script_path = write_test_script(&dir, "legacy_401_engine", &win_script, &unix_script);
+        let spawner = ProcessEngineSpawner::new(dir.clone(), Some(script_path));
+        let token = generate_core_token();
+
+        let err = spawner
+            .spawn(&token, &dir)
+            .await
+            .err()
+            .expect("engine rejecting hardened token with 401 must fail");
+        assert!(
+            is_engine_upgrade_required_error(&err),
+            "expected ENGINE_UPGRADE_REQUIRED error, got: {err}"
+        );
+
+        let log = std::fs::read_to_string(&spawn_count_file).unwrap_or_default();
+        assert_eq!(
+            log.lines().filter(|l| l.trim() == "RUN").count(),
+            1,
+            "spawner must attempt exactly once (zero env fallback retry), got: {log:?}"
+        );
+        assert!(
+            !log.contains("SAW_ENV"),
+            "LINKPULSE_CORE_TOKEN must never be passed in child env"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn process_spawner_succeeds_with_0600_token_file_and_strips_env_token() {
+        use axum::{
+            extract::State,
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let token = generate_core_token();
+        let expected_auth = format!("Bearer {token}");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind auth listener");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/internal/health",
+                    get(
+                        |State(exp): State<String>, headers: HeaderMap| async move {
+                            let got = headers
+                                .get(AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default();
+                            if got == exp {
+                                Ok(Json(serde_json::json!({ "ok": true })))
+                            } else {
+                                Err(StatusCode::UNAUTHORIZED)
+                            }
+                        },
+                    ),
+                )
+                .with_state(expected_auth);
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("lp-mac-hardened-ok-{}", Uuid::new_v4()));
+        let captured_token_path = dir.join("captured_from_file.txt");
+        let win_script = format!(
+            "@echo off\r\nif not \"%LINKPULSE_CORE_TOKEN%\"==\"\" exit /b 99\r\ncopy /y \"%LINKPULSE_CORE_TOKEN_FILE%\" \"{}\" >nul\r\necho LINKPULSE_CORE_READY {{\"port\":{port},\"pid\":4321,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-ok\"}}\r\nping -n 6 127.0.0.1 >nul\r\n",
+            captured_token_path.display()
+        );
+        let unix_script = format!(
+            "#!/bin/sh\nif [ -n \"$LINKPULSE_CORE_TOKEN\" ]; then exit 99; fi\ncp \"$LINKPULSE_CORE_TOKEN_FILE\" \"{}\"\necho 'LINKPULSE_CORE_READY {{\"port\":{port},\"pid\":4321,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-ok\"}}'\nsleep 5\n",
+            captured_token_path.display()
+        );
+        let script_path = write_test_script(&dir, "hardened_engine", &win_script, &unix_script);
+        let spawner = ProcessEngineSpawner::new(dir.clone(), Some(script_path));
+
+        let mut spawned = spawner
+            .spawn(&token, &dir)
+            .await
+            .expect("hardened engine reading LINKPULSE_CORE_TOKEN_FILE should succeed");
+        assert_eq!(spawned.handshake.port, port);
+        assert_eq!(
+            std::fs::read_to_string(&captured_token_path)
+                .expect("captured token")
+                .trim(),
+            token
+        );
+
+        drop(spawned.stdin_keepalive.take());
+        if let Some(mut child) = spawned.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
