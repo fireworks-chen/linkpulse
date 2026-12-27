@@ -114,6 +114,7 @@ extern "C" {
     fn lp_player_release(handle: *mut LPPlayerHandle);
 
     fn lp_native_abi_version() -> u32;
+    fn lp_native_supports_hardware_av1() -> bool;
     fn lp_native_probe_metal_pipeline(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_converter(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_decode(
@@ -416,6 +417,11 @@ pub fn native_abi_version() -> u32 {
     unsafe { lp_native_abi_version() }
 }
 
+/// Returns `true` if this Mac supports hardware-accelerated AV1 decoding via VideoToolbox.
+pub fn supports_hardware_av1() -> bool {
+    unsafe { lp_native_supports_hardware_av1() }
+}
+
 /// Headless verification that Metal device initialization, inline NV12 MSL shader
 /// compilation, and `CVMetalTextureCache` creation succeed on this Mac.
 pub fn probe_metal_pipeline() -> Result<(), NativePlayerError> {
@@ -497,5 +503,144 @@ pub fn probe_videotoolbox_annex_b(
             .to_string_lossy()
             .into_owned();
         Err(NativePlayerError::VideoDecodeFailed(msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    fn make_test_config() -> NativePlayerConfig {
+        NativePlayerConfig {
+            session_id: Uuid::new_v4(),
+            device_name: "TestMacPlayer".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: NativeVideoCodec::H264,
+            view_only: false,
+            virtual_display: false,
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(|_| {}),
+        }
+    }
+
+    #[test]
+    fn supports_hardware_av1_probe_links_and_returns_cleanly() {
+        // Hardware AV1 decode depends on Apple Silicon generation (M3+ = true, M1/M2/Intel = false).
+        // Verify the native VideoToolbox capability query links and executes cleanly.
+        let _supported: bool = supports_hardware_av1();
+    }
+
+    #[test]
+    fn videotoolbox_decode_error_sets_need_idr_and_recovers_on_idr() {
+        let handle = std::thread::spawn(|| {
+            let player = MacosPlayerInner::open(make_test_config())
+                .expect("MacosPlayerInner::open should succeed");
+
+            // Initialize H.264 VideoToolbox session with valid 1920x1080 SPS + PPS.
+            let h264_sps_pps: &[u8] = &[
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02,
+                0x27, 0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
+                0xF0, 0x3C, 0x60, 0xC6, 0x58, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB,
+                0x22, 0xC0,
+            ];
+            player
+                .submit_video_annex_b(NativeVideoCodec::H264, true, h264_sps_pps, 1_000)
+                .expect("valid H.264 SPS/PPS should initialize VT session");
+
+            // Submit malformed P-frame slices; VideoToolbox either errors synchronously or reports
+            // an async callback error/drop, which MUST trigger Err(NeedIdr) rather than swallowing errors.
+            let corrupt_pframe: &[u8] = &[
+                0x00, 0x00, 0x00, 0x01, 0x41, 0xFF, 0xFF, 0xFF, 0x00, 0xAA, 0x55, 0xFF,
+            ];
+            let mut observed_need_idr = false;
+            for i in 0..10u64 {
+                match player.submit_video_annex_b(
+                    NativeVideoCodec::H264,
+                    false,
+                    corrupt_pframe,
+                    2_000 + i * 16_666,
+                ) {
+                    Err(NativePlayerError::NeedIdr) => {
+                        observed_need_idr = true;
+                        break;
+                    }
+                    Ok(()) => {
+                        // Allow async VT decompression callback to fire and latch _vtNeedsIdr.
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(other) => {
+                        panic!("expected NeedIdr on VT decode failure, got: {other:?}");
+                    }
+                }
+            }
+            assert!(
+                observed_need_idr,
+                "corrupt H.264 frame must latch _vtNeedsIdr and return NeedIdr"
+            );
+
+            // Subsequent P-frame while _vtNeedsIdr is set MUST immediately return NeedIdr.
+            let next_pframe = player.submit_video_annex_b(
+                NativeVideoCodec::H264,
+                false,
+                corrupt_pframe,
+                500_000,
+            );
+            assert!(
+                matches!(next_pframe, Err(NativePlayerError::NeedIdr)),
+                "P-frame submitted while _vtNeedsIdr is true must immediately return NeedIdr"
+            );
+
+            // Submitting a fresh IDR with parameter sets must clear _vtNeedsIdr and succeed.
+            player
+                .submit_video_annex_b(NativeVideoCodec::H264, true, h264_sps_pps, 600_000)
+                .expect("fresh IDR parameter sets should clear _vtNeedsIdr and succeed");
+
+            player.close();
+        });
+        handle.join().expect("VT recovery test thread panicked");
+    }
+
+    #[test]
+    fn audio_empty_plc_packet_and_low_latency_queue_burst_succeed() {
+        let handle = std::thread::spawn(|| {
+            let player = MacosPlayerInner::open(make_test_config())
+                .expect("MacosPlayerInner::open should succeed");
+
+            // Empty slice (moonlight-common-c PLC signal) MUST be accepted as a 5ms smooth fade/silence
+            // frame instead of returning AudioDecodeFailed("invalid Opus audio packet").
+            player
+                .submit_opus_packet(&[])
+                .expect("empty PLC packet should succeed when audio is enabled");
+
+            // Valid 5ms stereo Opus packet followed by PLC packet (exercises smooth fade-out path).
+            let opus_5ms_silence: &[u8] = &[0xEC, 0xFF, 0xFE];
+            player
+                .submit_opus_packet(opus_5ms_silence)
+                .expect("valid 5ms Opus packet should succeed");
+            player
+                .submit_opus_packet(&[])
+                .expect("subsequent PLC packet after audio frame should succeed");
+
+            // Burst of 12 packets exceeds LP_AUDIO_QUEUE_MAX_INFLIGHT (4): excess stale packets
+            // must be dropped cleanly returning Ok(()) to prevent permanent audio latency drift.
+            for _ in 0..12 {
+                player
+                    .submit_opus_packet(opus_5ms_silence)
+                    .expect("burst Opus submission must drop overflow cleanly without error");
+            }
+
+            // Muted PLC packet must also return Ok(()).
+            player.set_audio_enabled(false);
+            player
+                .submit_opus_packet(&[])
+                .expect("muted PLC packet should succeed");
+
+            player.close();
+        });
+        handle.join().expect("audio PLC test thread panicked");
     }
 }

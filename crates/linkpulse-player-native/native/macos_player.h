@@ -119,6 +119,8 @@ void lp_player_release(LPPlayerHandle *handle);
 // Headless native capability / self-test probes (no NSWindow created).
 uint32_t lp_native_abi_version(void);
 
+bool lp_native_supports_hardware_av1(void);
+
 int32_t lp_native_probe_metal_pipeline(char *err_buf, size_t err_buf_len);
 
 int32_t lp_native_probe_audio_opus_converter(char *err_buf, size_t err_buf_len);

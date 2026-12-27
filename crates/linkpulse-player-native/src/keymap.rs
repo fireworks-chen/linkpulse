@@ -208,3 +208,88 @@ pub fn map_macos_key_event(mac_keycode: u16, mac_modifiers: u64) -> Option<(i16,
     }
     Some((mapped.vk_code, modifiers))
 }
+
+/// Returns `true` when `(mac_keycode, mac_modifiers)` matches a local macOS system
+/// Command shortcut (`Cmd+Tab`, `Cmd+Shift+Tab`, `Cmd+Space`, `Cmd+Q`, `Cmd+H`, `Cmd+M`)
+/// that should be intercepted locally when pointer capture is not engaged.
+pub fn is_macos_local_system_shortcut(mac_keycode: u16, mac_modifiers: u64) -> bool {
+    if (mac_modifiers & MAC_MOD_COMMAND) == 0 {
+        return false;
+    }
+    let has_ctrl = (mac_modifiers & MAC_MOD_CONTROL) != 0;
+    let has_opt = (mac_modifiers & MAC_MOD_OPTION) != 0;
+    let has_shift = (mac_modifiers & MAC_MOD_SHIFT) != 0;
+
+    match mac_keycode {
+        0x30 => !has_ctrl && !has_opt,                 // kVK_Tab: Cmd+Tab / Cmd+Shift+Tab
+        0x31 => !has_ctrl && !has_shift,               // kVK_Space: Cmd+Space / Cmd+Opt+Space
+        0x0C => !has_ctrl && !has_opt && !has_shift,   // kVK_ANSI_Q: Cmd+Q
+        0x04 => !has_ctrl && !has_shift,               // kVK_ANSI_H: Cmd+H / Cmd+Opt+H
+        0x2E => !has_ctrl && !has_shift,               // kVK_ANSI_M: Cmd+M / Cmd+Opt+M
+        _ => false,
+    }
+}
+
+/// Returns `true` when the `Cmd+Ctrl+Opt` pointer-capture escape chord is active.
+pub fn is_macos_escape_chord(mac_modifiers: u64) -> bool {
+    const ESCAPE_CHORD: u64 = MAC_MOD_COMMAND | MAC_MOD_CONTROL | MAC_MOD_OPTION;
+    (mac_modifiers & ESCAPE_CHORD) == ESCAPE_CHORD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_macos_system_shortcuts_are_classified_accurately() {
+        // Local macOS shortcuts intercepted when un-captured
+        assert!(is_macos_local_system_shortcut(0x30, MAC_MOD_COMMAND)); // Cmd+Tab
+        assert!(is_macos_local_system_shortcut(
+            0x30,
+            MAC_MOD_COMMAND | MAC_MOD_SHIFT
+        )); // Cmd+Shift+Tab
+        assert!(is_macos_local_system_shortcut(0x31, MAC_MOD_COMMAND)); // Cmd+Space
+        assert!(is_macos_local_system_shortcut(
+            0x31,
+            MAC_MOD_COMMAND | MAC_MOD_OPTION
+        )); // Cmd+Opt+Space
+        assert!(is_macos_local_system_shortcut(0x0C, MAC_MOD_COMMAND)); // Cmd+Q
+        assert!(is_macos_local_system_shortcut(0x04, MAC_MOD_COMMAND)); // Cmd+H
+        assert!(is_macos_local_system_shortcut(0x2E, MAC_MOD_COMMAND)); // Cmd+M
+
+        // Remote Win+Key shortcuts must NOT be treated as local shortcuts
+        assert!(!is_macos_local_system_shortcut(0x0E, MAC_MOD_COMMAND)); // Cmd+E (Explorer)
+        assert!(!is_macos_local_system_shortcut(0x0F, MAC_MOD_COMMAND)); // Cmd+R (Run)
+        assert!(!is_macos_local_system_shortcut(0x02, MAC_MOD_COMMAND)); // Cmd+D (Desktop)
+        assert!(!is_macos_local_system_shortcut(0x25, MAC_MOD_COMMAND)); // Cmd+L (Lock)
+        assert!(!is_macos_local_system_shortcut(
+            0x01,
+            MAC_MOD_COMMAND | MAC_MOD_SHIFT
+        )); // Cmd+Shift+S
+
+        // Non-Command chords must NOT match
+        assert!(!is_macos_local_system_shortcut(0x30, MAC_MOD_OPTION)); // Alt+Tab
+        assert!(!is_macos_local_system_shortcut(0x0C, MAC_MOD_CONTROL)); // Ctrl+Q
+        assert!(!is_macos_local_system_shortcut(
+            0x30,
+            MAC_MOD_COMMAND | MAC_MOD_CONTROL
+        ));
+    }
+
+    #[test]
+    fn escape_chord_and_capslock_mapping_match_windows_expectations() {
+        assert!(is_macos_escape_chord(
+            MAC_MOD_COMMAND | MAC_MOD_CONTROL | MAC_MOD_OPTION
+        ));
+        assert!(is_macos_escape_chord(
+            MAC_MOD_COMMAND | MAC_MOD_CONTROL | MAC_MOD_OPTION | MAC_MOD_SHIFT
+        ));
+        assert!(!is_macos_escape_chord(MAC_MOD_COMMAND | MAC_MOD_CONTROL));
+        assert!(!is_macos_escape_chord(MAC_MOD_COMMAND | MAC_MOD_OPTION));
+
+        // CapsLock -> VK_CAPITAL (0x14), non-extended
+        let (vk, mods) = map_macos_key_event(0x39, 0).expect("CapsLock should map");
+        assert_eq!(vk, 0x14);
+        assert_eq!(mods, 0);
+    }
+}
