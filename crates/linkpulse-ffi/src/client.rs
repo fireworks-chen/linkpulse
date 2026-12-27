@@ -1,33 +1,41 @@
 //! Core `ControllerOnly` mobile FFI client runtime, callback registry, pairing, and session engine.
 //!
-//! Security & architectural invariants (Wave 4 & Wave 5 — C17, C18, C19, I20, I21, N04):
+//! Security & architectural invariants (Wave 4, Wave 5 & Wave 6 — C17, C18, C19, I20, I21, N04):
 //! - Strictly `DeviceRole::ControllerOnly`: NEVER opens host/listening ports (`:48184`, `:48189`,
 //!   `:48191`, `:48192`, `:48198`, `:48199`, `:48200`, `:48210`) or advertises host presence.
-//! - Controller X.509 identity (`controller_cert.pem` + `controller_key.pem` with `0600` mode on
-//!   Unix) is persisted atomically inside `data_dir` so restarts retain the exact same SPKI.
+//! - Unified controller RSA-2048 X.509 identity (`controller_cert.pem` + `controller_key.pem` with
+//!   `0600` mode on Unix + `controller_unique_id`) is persisted atomically inside `data_dir` and
+//!   shared across `:48191` TLS 1.3 `BusClient` and pinned Apollo HTTPS mTLS (`linkpulse_stream::ClientIdentity`)
+//!   so restarts retain the exact same SPKI and pairing credentials.
 //! - LAN pairing redemption MUST present a complete 64-hex SPKI SHA-256 fingerprint and goes
 //!   exclusively through `linkpulse_core::lan_pair::redeem_lan_trust_code_pinned` (TLS 1.3 + ALPN h2).
 //! - `start_session_json` NEVER fabricates a local connected session: it requires a verified pinned
 //!   `host_spki_sha256` (from persisted `TrustStore` or explicit pinned `host_addr` +
 //!   `host_spki_sha256`), enforces N04 (`grant_token` requires a matching non-nil `session_id` or
 //!   `grant_session_id`), dials a real TLS 1.3 + HTTP/2 `:48191` `BusClient::connect_pinned`
-//!   connection, performs `ControlMessage::Hello` + `ControlMessage::AuthorizeSession`, and adopts
-//!   ONLY the intersected `effective_permissions` returned by `AuthorizeResult { allowed: true }`.
-//! - Honest media negotiation & connectivity state (C17):
+//!   connection, performs `ControlMessage::Hello` (capturing `HostCapabilities`) +
+//!   `ControlMessage::AuthorizeSession`, and adopts ONLY the intersected `effective_permissions`
+//!   returned by `AuthorizeResult { allowed: true }`.
+//! - Real Apollo/Moonlight media negotiation & honest connectivity state (C17):
 //!   - Tools-only sessions (`view == false && input == false && tools.has_any()`) connect cleanly
 //!     over `:48191` with `phase: "connected"`, `bus_connected: true`, `media_connected: false`,
 //!     `view_only: true`, and execute host-authorized ordinary-user tools while denying media input.
-//!   - Media-requested sessions (`view == true || input == true`) NEVER falsely report
-//!     `phase: "connected"` or `media_connected: true` when no Apollo/Moonlight media transport is
-//!     negotiated and attached: by default they fail closed with `ErrUnsupported` and emit
-//!     `session_status { phase: "error", reason: "media_negotiation_failed" }`, or when the caller
-//!     explicitly sets `allow_business_bus_only_fallback: true` they degrade honestly to
+//!   - Media-requested sessions (`view == true || input == true`) run REAL SPKI-pinned Apollo mTLS
+//!     HTTPS negotiation (`ApolloClient` -> `server_info_https()` verifying `PairStatus == 1` ->
+//!     `app_list()` selecting Desktop / requested app -> `launch_or_resume(...)` obtaining RTSP URL
+//!     + AES `rikey`/`rikey_id`) and start a live `linkpulse_stream::MoonlightSession` bridging
+//!     Annex-B video frames -> `callbacks.on_video` and Opus audio packets -> `callbacks.on_audio`.
+//!   - `media_connected = true` is reported ONLY when BOTH Apollo launch/resume AND
+//!     `MoonlightSession::start` succeed. When negotiation fails (unreachable/unpaired/SPKI mismatch/
+//!     RTSP transport failure), by default it fails closed with `session_status { phase: "error",
+//!     reason: "media_negotiation_failed" }`, or when `allow_business_bus_only_fallback: true` is
+//!     explicitly set (and the failure is not a TLS SPKI mismatch) it degrades honestly to
 //!     `phase: "bus_only"`, `bus_connected: true`, `media_connected: false`,
 //!     `effective_permissions.view = false`, `effective_permissions.input = false`.
-//! - Hot-path input (`send_touch` / `send_mouse_abs` / `send_key`) NEVER fabricates local success
-//!   counters: it returns `ErrNotConnected` when disconnected, `ErrUnauthorized` when view-only or
-//!   denied by host permissions (including tools-only and `bus_only` sessions), and `ErrUnsupported`
-//!   if media input transport is not attached.
+//! - Hot-path input (`send_touch` / `send_mouse_abs` / `send_key` and internal mouse/scroll helpers)
+//!   dispatches directly into the live `ActiveSession`'s attached `MoonlightSession` transport when
+//!   `media_connected && !view_only && effective_permissions.input`, returning `ErrNotConnected`
+//!   when disconnected/unattached and `ErrUnauthorized` when `view_only` or denied by permissions.
 //! - Callbacks are stopped atomically before teardown (`seal_and_clear`) and never invoked while
 //!   holding internal state mutexes (zero UAF, zero lock-order deadlocks).
 
@@ -38,13 +46,12 @@ use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use linkpulse_core::discovery::DeviceRole;
 use linkpulse_core::foundation::tls::{
-    generate_self_signed_identity, normalize_spki_sha256, parse_identity_cert_and_key,
-    verify_spki_sha256_constant_time,
+    normalize_spki_sha256, parse_identity_cert_and_key, verify_spki_sha256_constant_time,
 };
 use linkpulse_core::foundation::{BusClient, BusStream, DeviceIdentityRef, FoundationError};
 use linkpulse_core::lan_pair::{normalize_trust_code, redeem_lan_trust_code_pinned, LanPairError};
@@ -61,6 +68,13 @@ use linkpulse_proto::{
     DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
     DEFAULT_LINKPULSE_RTSP_PORT, HOST_CONTRACT_VERSION,
 };
+use linkpulse_stream::ffi as stream_ffi;
+use linkpulse_stream::session::recommended_bitrate_kbps;
+use linkpulse_stream::{
+    ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
+    OpusAudioConfig, PairingCrypto, StreamConfig, StreamError, VideoFrameSink, VideoFrameType,
+    VideoSetupInfo, DR_OK,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{watch, Mutex as AsyncMutex};
@@ -75,8 +89,11 @@ use crate::tools::{map_foundation_error, ActiveSessionContext, MobileToolsBridge
 const DEFAULT_MOBILE_DEVICE_NAME: &str = "LinkPulse Mobile";
 const CONTROLLER_CERT_FILENAME: &str = "controller_cert.pem";
 const CONTROLLER_KEY_FILENAME: &str = "controller_key.pem";
+const CONTROLLER_UNIQUE_ID_FILENAME: &str = "controller_unique_id";
 const BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BUS_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const APOLLO_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
+const APOLLO_CANCEL_TIMEOUT: Duration = Duration::from_millis(350);
 const MIN_STREAM_DIMENSION: u32 = 320;
 const MAX_STREAM_WIDTH: u32 = 7680;
 const MAX_STREAM_HEIGHT: u32 = 7680;
@@ -164,7 +181,6 @@ impl CallbackRegistry {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn emit_video_frame(&self, annex_b: &[u8], pts_us: u64, is_idr: bool) {
         if self.sealed.load(Ordering::Acquire) || annex_b.is_empty() {
             return;
@@ -186,7 +202,6 @@ impl CallbackRegistry {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn emit_audio_packet(&self, opus: &[u8], pts_us: u64) {
         if self.sealed.load(Ordering::Acquire) || opus.is_empty() {
             return;
@@ -263,6 +278,12 @@ struct MobileSessionRequest {
     grant_token: Option<String>,
     #[serde(default)]
     allow_business_bus_only_fallback: bool,
+    #[serde(default)]
+    stream_http_port: Option<u16>,
+    #[serde(default)]
+    stream_https_port: Option<u16>,
+    #[serde(default)]
+    app_id: Option<i32>,
 }
 
 /// Mobile `NativeSessionDescriptor` JSON returned by `lp_ffi_start_session_json`.
@@ -295,8 +316,249 @@ pub struct MobileSessionDescriptor {
 }
 
 struct MediaNegotiationError {
+    status: LpFfiStatus,
     reason: &'static str,
     message: String,
+    allow_bus_only_fallback: bool,
+}
+
+/// Live media session transport interface backed in production by `linkpulse_stream::MoonlightSession`
+/// (and cleanly mockable in unit tests to verify hot-path input dispatch & lifecycle teardown).
+pub(crate) trait MediaSessionTransport: Send + Sync {
+    fn is_active(&self) -> bool;
+
+    fn send_touch_event(
+        &self,
+        event_type: u8,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+        pressure: f32,
+    ) -> Result<(), StreamError>;
+
+    fn send_mouse_position(
+        &self,
+        x: i16,
+        y: i16,
+        ref_width: i16,
+        ref_height: i16,
+    ) -> Result<(), StreamError>;
+
+    #[allow(dead_code)]
+    fn send_mouse_move(&self, dx: i16, dy: i16) -> Result<(), StreamError>;
+
+    #[allow(dead_code)]
+    fn send_mouse_button(&self, button: u8, pressed: bool) -> Result<(), StreamError>;
+
+    #[allow(dead_code)]
+    fn send_scroll(&self, delta_y: i16) -> Result<(), StreamError>;
+
+    fn send_keyboard_vk(&self, vk: i16, pressed: bool, modifiers: u8) -> Result<(), StreamError>;
+
+    fn stop(&self);
+}
+
+struct MoonlightMediaTransport {
+    session: Arc<MoonlightSession>,
+}
+
+impl MoonlightMediaTransport {
+    fn new(session: Arc<MoonlightSession>) -> Self {
+        Self { session }
+    }
+}
+
+impl MediaSessionTransport for MoonlightMediaTransport {
+    fn is_active(&self) -> bool {
+        self.session.is_active()
+    }
+
+    fn send_touch_event(
+        &self,
+        event_type: u8,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+        pressure: f32,
+    ) -> Result<(), StreamError> {
+        self.session.send_touch_event(
+            event_type,
+            pointer_id,
+            x,
+            y,
+            pressure,
+            0.0,
+            0.0,
+            stream_ffi::LI_ROT_UNKNOWN,
+        )
+    }
+
+    fn send_mouse_position(
+        &self,
+        x: i16,
+        y: i16,
+        ref_width: i16,
+        ref_height: i16,
+    ) -> Result<(), StreamError> {
+        self.session
+            .send_mouse_position(x, y, ref_width, ref_height)
+    }
+
+    fn send_mouse_move(&self, dx: i16, dy: i16) -> Result<(), StreamError> {
+        self.session.send_mouse_move(dx, dy)
+    }
+
+    fn send_mouse_button(&self, button: u8, pressed: bool) -> Result<(), StreamError> {
+        self.session.send_mouse_button(button, pressed)
+    }
+
+    fn send_scroll(&self, delta_y: i16) -> Result<(), StreamError> {
+        self.session.send_high_res_scroll(delta_y)
+    }
+
+    fn send_keyboard_vk(&self, vk: i16, pressed: bool, modifiers: u8) -> Result<(), StreamError> {
+        self.session.send_keyboard_vk(vk, pressed, modifiers)
+    }
+
+    fn stop(&self) {
+        self.session.stop();
+    }
+}
+
+struct MobileVideoSink {
+    callbacks: Arc<CallbackRegistry>,
+}
+
+impl VideoFrameSink for MobileVideoSink {
+    fn setup(&self, _info: VideoSetupInfo) -> i32 {
+        0
+    }
+
+    fn submit_decode_unit(
+        &self,
+        _video_format: i32,
+        frame_type: VideoFrameType,
+        payload: &[u8],
+        pts_us: u64,
+    ) -> i32 {
+        self.callbacks
+            .emit_video_frame(payload, pts_us, frame_type.is_idr());
+        DR_OK
+    }
+}
+
+struct MobileAudioSink {
+    callbacks: Arc<CallbackRegistry>,
+    frame_duration_us: AtomicU64,
+    next_pts_us: AtomicU64,
+}
+
+impl MobileAudioSink {
+    fn new(callbacks: Arc<CallbackRegistry>) -> Self {
+        Self {
+            callbacks,
+            frame_duration_us: AtomicU64::new(5_000),
+            next_pts_us: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AudioSampleSink for MobileAudioSink {
+    fn setup(&self, config: OpusAudioConfig) -> i32 {
+        if config.sample_rate > 0 && config.samples_per_frame > 0 {
+            let dur_us = ((config.samples_per_frame as u64).saturating_mul(1_000_000)
+                / (config.sample_rate as u64))
+                .max(1_000);
+            self.frame_duration_us.store(dur_us, Ordering::Release);
+        }
+        self.next_pts_us.store(0, Ordering::Release);
+        0
+    }
+
+    fn submit_opus_packet(&self, payload: &[u8]) {
+        let step = self.frame_duration_us.load(Ordering::Acquire).max(1_000);
+        let pts_us = self.next_pts_us.fetch_add(step, Ordering::Relaxed);
+        self.callbacks.emit_audio_packet(payload, pts_us);
+    }
+}
+
+struct MobileConnectionListener {
+    callbacks: Arc<CallbackRegistry>,
+    tools: Arc<MobileToolsBridge>,
+    session_slot: Arc<OnceLock<Weak<ActiveSession>>>,
+    last_stage_failure: Arc<Mutex<Option<(String, i32)>>>,
+}
+
+impl ConnectionEventListener for MobileConnectionListener {
+    fn stage_failed(&self, _stage: i32, stage_name: &str, error_code: i32) {
+        if let Ok(mut guard) = self.last_stage_failure.lock() {
+            *guard = Some((stage_name.to_string(), error_code));
+        }
+    }
+
+    fn connection_terminated(&self, error_code: i32) {
+        let Some(sess) = self.session_slot.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        if sess.disconnected.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let reason = format!("media_terminated:{error_code}");
+        let closed_terminals = self.tools.destroy_session_resources(sess.session_id);
+        let _ = sess.cancel_tx.send(true);
+        for term in closed_terminals {
+            let seq = sess.tracker.next_seq();
+            let t_ev = json!({
+                "type": "terminal_exited",
+                "attempt_id": sess.attempt_id.to_string(),
+                "session_id": sess.session_id.to_string(),
+                "seq": seq,
+                "terminal_id": term.terminal_id,
+                "target_device_id": term.target_device_id,
+                "reason": reason
+            })
+            .to_string();
+            self.callbacks.emit_event_json(&t_ev);
+        }
+        if let Some(ended) = sess.claim_ended_event(&reason) {
+            self.callbacks.emit_event_json(&ended);
+        }
+    }
+
+    fn connection_status_update(&self, status: i32) {
+        let Some(sess) = self.session_slot.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        if !sess.is_live() {
+            return;
+        }
+        let quality = if status == stream_ffi::CONN_STATUS_POOR {
+            "poor"
+        } else {
+            "okay"
+        };
+        let seq = sess.tracker.next_seq();
+        let ev = json!({
+            "type": "media_connection_status",
+            "attempt_id": sess.attempt_id.to_string(),
+            "session_id": sess.session_id.to_string(),
+            "seq": seq,
+            "target_device_id": sess.target_device_id,
+            "status": quality
+        })
+        .to_string();
+        self.callbacks.emit_event_json(&ev);
+    }
+}
+
+struct NegotiatedMediaSession {
+    transport: Arc<dyn MediaSessionTransport>,
+    apollo_for_cancel: Option<ApolloClient>,
+    listener_slot: Arc<OnceLock<Weak<ActiveSession>>>,
+    effective_virtual_display: bool,
+    negotiated_width: u32,
+    negotiated_height: u32,
+    negotiated_fps: u32,
 }
 
 struct ActiveSession {
@@ -322,14 +584,41 @@ struct ActiveSession {
     cancel_rx: watch::Receiver<bool>,
     disconnected: AtomicBool,
     ended_emitted: AtomicBool,
-    /// `true` ONLY when a real Moonlight/ENet media-input channel is negotiated and attached.
-    media_input_attached: AtomicBool,
+    /// Live Apollo/Moonlight media transport handle (`Some` ONLY when BOTH Apollo launch/resume
+    /// AND `MoonlightSession::start` succeeded).
+    media_transport: Option<Arc<dyn MediaSessionTransport>>,
+    /// Best-effort Apollo `/cancel` handle retained ONLY for freshly launched non-view-only
+    /// sessions so teardown cleans up the host desktop session.
+    apollo_cancel: Mutex<Option<ApolloClient>>,
     events_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActiveSession {
     fn is_live(&self) -> bool {
         !self.disconnected.load(Ordering::Acquire) && !*self.cancel_rx.borrow()
+    }
+
+    fn stop_media_transport(&self) {
+        if let Some(ref transport) = self.media_transport {
+            transport.stop();
+        }
+    }
+
+    async fn stop_media_transport_async(&self) {
+        if let Some(ref transport) = self.media_transport {
+            let transport_owned = Arc::clone(transport);
+            let _ = tokio::task::spawn_blocking(move || {
+                transport_owned.stop();
+            })
+            .await;
+        }
+    }
+
+    fn take_apollo_cancel(&self) -> Option<ApolloClient> {
+        self.apollo_cancel
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     fn to_tool_context(&self, callbacks: &Arc<CallbackRegistry>) -> ActiveSessionContext {
@@ -382,6 +671,7 @@ pub(crate) struct MobileClient {
     device_name: String,
     role: DeviceRole,
     identity: DeviceIdentityRef,
+    stream_identity: ClientIdentity,
     credential_store: FileCredentialStore,
     trust_store: Arc<TrustStore>,
     callbacks: Arc<CallbackRegistry>,
@@ -435,9 +725,12 @@ impl MobileClient {
         let trust_store =
             Arc::new(TrustStore::open(&data_dir).map_err(|_| LpFfiStatus::ErrInternal)?);
 
-        // I20: Persist and reload the mobile controller X.509 identity inside `data_dir` so
-        // recreating a client with the same `data_dir` preserves the exact controller SPKI.
-        let identity = load_or_generate_controller_identity(&data_dir, &device_id)?;
+        // I20 & C17: Persist and reload the unified mobile controller RSA-2048 X.509 identity
+        // inside `data_dir` so both `:48191` TLS 1.3 BusClient and pinned Apollo mTLS HTTPS
+        // (`linkpulse_stream::ClientIdentity`) share the exact same certificate and SPKI across
+        // restarts.
+        let (identity, stream_identity) =
+            load_or_generate_controller_identities(&data_dir, &device_id)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -458,6 +751,7 @@ impl MobileClient {
             device_name,
             role,
             identity,
+            stream_identity,
             credential_store,
             trust_store,
             callbacks: Arc::new(CallbackRegistry::new()),
@@ -891,14 +1185,20 @@ impl MobileClient {
             .await
         })?;
 
-        let (bus_client, control_stream, events_stream, host_effective_permissions, verified_spki) =
-            match negotiation_result {
-                Ok(negotiated) => negotiated,
-                Err((status, reason, message)) => {
-                    self.emit_session_failure(&tracker, &target_device_id, reason, &message);
-                    return Err(status);
-                }
-            };
+        let (
+            bus_client,
+            control_stream,
+            events_stream,
+            host_effective_permissions,
+            host_caps,
+            verified_spki,
+        ) = match negotiation_result {
+            Ok(negotiated) => negotiated,
+            Err((status, reason, message)) => {
+                self.emit_session_failure(&tracker, &target_device_id, reason, &message);
+                return Err(status);
+            }
+        };
 
         // Adopt ONLY the strict intersection of requested permissions and host-granted
         // `effective_permissions` (keeping tools-only scope independent of media `view_only`).
@@ -929,17 +1229,35 @@ impl MobileClient {
             return Err(LpFfiStatus::ErrUnauthorized);
         }
 
-        // C17: Never falsely report `phase: "connected"` or `media_connected: true` when media
-        // was requested (`view || input`) but no Apollo/Moonlight media transport was negotiated.
+        // Resolve authoritative Apollo HTTP/HTTPS ports from explicit request override -> live
+        // authenticated `Hello` HostCapabilities -> persisted TrustStore / defaults.
+        let apollo_http_port = req
+            .stream_http_port
+            .filter(|&p| p > 0)
+            .or_else(|| (host_caps.stream_http_port > 0).then_some(host_caps.stream_http_port))
+            .unwrap_or(stream_http_port);
+        let apollo_https_port = req
+            .stream_https_port
+            .filter(|&p| p > 0)
+            .or_else(|| (host_caps.stream_https_port > 0).then_some(host_caps.stream_https_port))
+            .unwrap_or(stream_https_port);
+
+        // C17: Execute REAL SPKI-pinned Apollo mTLS HTTPS negotiation + MoonlightSession startup
+        // whenever media is requested (`view || input`). Never falsely report `phase: "connected"`
+        // or `media_connected: true` unless BOTH Apollo launch/resume AND MoonlightSession succeed.
         let (
             phase,
             bus_connected,
             media_connected,
-            media_input_attached,
             effective_view_only,
             tools_read_only,
             status_reason,
             status_message,
+            negotiated_media,
+            descriptor_virtual_display,
+            descriptor_width,
+            descriptor_height,
+            descriptor_fps,
         ) = if !requested_media {
             // Pure `:48191` tools-only bus session: no media requested, bus is authenticated and live.
             effective_permissions.view = false;
@@ -948,27 +1266,72 @@ impl MobileClient {
                 "connected".to_string(),
                 true,
                 false,
-                false,
                 true,
                 false,
                 None,
                 "移动端业务总线工具会话已完成鉴权并连接".to_string(),
+                None,
+                false,
+                req.base.client_width,
+                req.base.client_height,
+                req.base.client_fps,
             )
         } else {
-            match negotiate_media_transport(&effective_permissions) {
-                Ok(()) => (
-                    "connected".to_string(),
-                    true,
-                    true,
-                    effective_permissions.input && !req.base.view_only,
-                    req.base.view_only || !effective_permissions.input,
-                    req.base.view_only,
-                    None,
-                    "移动端主控媒体与业务总线会话已完成鉴权并连接".to_string(),
-                ),
+            let media_view_only = req.base.view_only || !effective_permissions.input;
+            let dial_host_for_media = dial_host.clone();
+            let spki_for_media = verified_spki.clone();
+            let stream_identity_for_media = self.stream_identity.clone();
+            let device_name_for_media = self.device_name.clone();
+            let req_base_for_media = req.base.clone();
+            let host_caps_for_media = host_caps.clone();
+            let requested_app_id = req.app_id;
+            let callbacks_for_media = Arc::clone(&self.callbacks);
+            let tools_for_media = Arc::clone(&self.tools);
+
+            let media_res = self.block_on_future(async move {
+                negotiate_apollo_moonlight_media(
+                    dial_host_for_media,
+                    apollo_http_port,
+                    apollo_https_port,
+                    spki_for_media,
+                    stream_identity_for_media,
+                    device_name_for_media,
+                    req_base_for_media,
+                    requested_app_id,
+                    effective_permissions,
+                    media_view_only,
+                    host_caps_for_media,
+                    callbacks_for_media,
+                    tools_for_media,
+                )
+                .await
+            })?;
+
+            match media_res {
+                Ok(media) => {
+                    let vdisp = media.effective_virtual_display;
+                    let width = media.negotiated_width;
+                    let height = media.negotiated_height;
+                    let fps = media.negotiated_fps;
+                    (
+                        "connected".to_string(),
+                        true,
+                        true,
+                        media_view_only,
+                        req.base.view_only,
+                        None,
+                        "移动端主控 Apollo/Moonlight 媒体与业务总线会话已完成鉴权并连接"
+                            .to_string(),
+                        Some(media),
+                        vdisp,
+                        width,
+                        height,
+                        fps,
+                    )
+                }
                 Err(media_err) => {
-                    if !req.allow_business_bus_only_fallback {
-                        // Fail closed when media was required and no media transport is attached.
+                    if !req.allow_business_bus_only_fallback || !media_err.allow_bus_only_fallback {
+                        // Fail closed when media was required (or TLS SPKI pin mismatch occurred).
                         self.disconnect_uninstalled_bus(
                             bus_client,
                             control_stream,
@@ -981,7 +1344,7 @@ impl MobileClient {
                             media_err.reason,
                             &media_err.message,
                         );
-                        return Err(LpFfiStatus::ErrUnsupported);
+                        return Err(media_err.status);
                     }
 
                     // Caller explicitly opted into `allow_business_bus_only_fallback: true`:
@@ -992,12 +1355,18 @@ impl MobileClient {
                         "bus_only".to_string(),
                         true,
                         false,
-                        false,
                         true,
                         req.base.view_only,
                         Some(media_err.reason),
-                        "媒体通道未协商建立，已按显式回退策略降级为仅 :48191 业务总线模式"
-                            .to_string(),
+                        format!(
+                            "媒体通道未协商建立（{}），已按显式回退策略降级为仅 :48191 业务总线模式",
+                            media_err.message
+                        ),
+                        None,
+                        false,
+                        req.base.client_width,
+                        req.base.client_height,
+                        req.base.client_fps,
                     )
                 }
             }
@@ -1010,10 +1379,10 @@ impl MobileClient {
             quality: req.base.quality,
             backend: mobile_gpu_backend_label().to_string(),
             view_only: effective_view_only,
-            virtual_display: req.base.virtual_display,
-            client_width: req.base.client_width,
-            client_height: req.base.client_height,
-            client_fps: req.base.client_fps,
+            virtual_display: descriptor_virtual_display,
+            client_width: descriptor_width,
+            client_height: descriptor_height,
+            client_fps: descriptor_fps,
             effective_permissions,
             host_spki_sha256: verified_spki.clone(),
             phase: phase.clone(),
@@ -1024,6 +1393,15 @@ impl MobileClient {
 
         let descriptor_json =
             serde_json::to_string(&descriptor).map_err(|_| LpFfiStatus::ErrInternal)?;
+
+        let (media_transport, apollo_for_cancel, listener_slot) = match negotiated_media {
+            Some(m) => (
+                Some(m.transport),
+                m.apollo_for_cancel,
+                Some(m.listener_slot),
+            ),
+            None => (None, None, None),
+        };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let new_session = Arc::new(ActiveSession {
@@ -1044,9 +1422,14 @@ impl MobileClient {
             cancel_rx,
             disconnected: AtomicBool::new(false),
             ended_emitted: AtomicBool::new(false),
-            media_input_attached: AtomicBool::new(media_input_attached),
+            media_transport,
+            apollo_cancel: Mutex::new(apollo_for_cancel),
             events_task: Mutex::new(None),
         });
+
+        if let Some(slot) = listener_slot {
+            let _ = slot.set(Arc::downgrade(&new_session));
+        }
 
         // Monitor host-initiated disconnect / revocation on the opened `Events` stream.
         if let Some(rt) = self.runtime.as_ref() {
@@ -1108,25 +1491,25 @@ impl MobileClient {
         LpFfiStatus::Ok
     }
 
-    /// Hot-path touch dispatch (C17).
+    /// Hot-path touch dispatch directly into the live `MoonlightSession` input channel (C17).
     ///
     /// Enforces:
     /// 1. Strict parameter bounds (`LpFfiStatus::ErrInvalidArg`).
     /// 2. Live authenticated session (`LpFfiStatus::ErrNotConnected`).
     /// 3. Non-view-only + host-granted `effective_permissions.input` (`LpFfiStatus::ErrUnauthorized`).
-    /// 4. Attached Moonlight/ENet media-input transport handle (`LpFfiStatus::ErrUnsupported` on
-    ///    `:48191` bus-only sessions; NEVER silently increments fake local counters).
+    /// 4. Attached live `MoonlightSession` transport (`LpFfiStatus::ErrNotConnected` if unattached
+    ///    or inactive; forwards to `LiSendTouchEvent` and maps real `StreamError` return codes).
     pub(crate) fn send_touch(
         &self,
-        _pointer_id: u32,
+        pointer_id: u32,
         action_raw: c_int,
         x_norm: f32,
         y_norm: f32,
         pressure: f32,
     ) -> LpFfiStatus {
-        if !LpTouchAction::is_valid_raw(action_raw) {
+        let Some(event_type) = map_touch_action_to_moonlight(action_raw) else {
             return LpFfiStatus::ErrInvalidArg;
-        }
+        };
         if !(0.0..=1.0).contains(&x_norm)
             || !(0.0..=1.0).contains(&y_norm)
             || !(0.0..=1.0).contains(&pressure)
@@ -1134,10 +1517,17 @@ impl MobileClient {
             return LpFfiStatus::ErrInvalidArg;
         }
 
-        self.check_media_input_gate()
+        let transport = match self.active_media_input_transport() {
+            Ok(t) => t,
+            Err(status) => return status,
+        };
+        match transport.send_touch_event(event_type, pointer_id, x_norm, y_norm, pressure) {
+            Ok(()) => LpFfiStatus::Ok,
+            Err(err) => map_stream_input_error(&err),
+        }
     }
 
-    /// Hot-path absolute mouse dispatch (C17 — see [`Self::send_touch`] contract).
+    /// Hot-path absolute mouse dispatch directly into `MoonlightSession::send_mouse_position` (C17).
     pub(crate) fn send_mouse_abs(
         &self,
         x: i16,
@@ -1149,35 +1539,92 @@ impl MobileClient {
             return LpFfiStatus::ErrInvalidArg;
         }
 
-        self.check_media_input_gate()
+        let transport = match self.active_media_input_transport() {
+            Ok(t) => t,
+            Err(status) => return status,
+        };
+        match transport.send_mouse_position(x, y, ref_width, ref_height) {
+            Ok(()) => LpFfiStatus::Ok,
+            Err(err) => map_stream_input_error(&err),
+        }
     }
 
-    /// Hot-path keyboard dispatch (C17 — see [`Self::send_touch`] contract).
-    pub(crate) fn send_key(&self, vk_code: i16, _pressed: bool, _modifiers: u8) -> LpFfiStatus {
+    /// Hot-path keyboard dispatch directly into `MoonlightSession::send_keyboard_vk` (C17).
+    pub(crate) fn send_key(&self, vk_code: i16, pressed: bool, modifiers: u8) -> LpFfiStatus {
         if vk_code <= 0 || vk_code > 0xFF {
             return LpFfiStatus::ErrInvalidArg;
         }
 
-        self.check_media_input_gate()
+        let transport = match self.active_media_input_transport() {
+            Ok(t) => t,
+            Err(status) => return status,
+        };
+        match transport.send_keyboard_vk(vk_code, pressed, modifiers) {
+            Ok(()) => LpFfiStatus::Ok,
+            Err(err) => map_stream_input_error(&err),
+        }
     }
 
-    fn check_media_input_gate(&self) -> LpFfiStatus {
+    #[allow(dead_code)]
+    pub(crate) fn send_mouse_move(&self, dx: i16, dy: i16) -> LpFfiStatus {
+        let transport = match self.active_media_input_transport() {
+            Ok(t) => t,
+            Err(status) => return status,
+        };
+        match transport.send_mouse_move(dx, dy) {
+            Ok(()) => LpFfiStatus::Ok,
+            Err(err) => map_stream_input_error(&err),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn send_mouse_button(&self, button: u8, pressed: bool) -> LpFfiStatus {
+        if !(1..=5).contains(&button) {
+            return LpFfiStatus::ErrInvalidArg;
+        }
+        let transport = match self.active_media_input_transport() {
+            Ok(t) => t,
+            Err(status) => return status,
+        };
+        match transport.send_mouse_button(button, pressed) {
+            Ok(()) => LpFfiStatus::Ok,
+            Err(err) => map_stream_input_error(&err),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn send_mouse_scroll(&self, delta_y: i16) -> LpFfiStatus {
+        let transport = match self.active_media_input_transport() {
+            Ok(t) => t,
+            Err(status) => return status,
+        };
+        match transport.send_scroll(delta_y) {
+            Ok(()) => LpFfiStatus::Ok,
+            Err(err) => map_stream_input_error(&err),
+        }
+    }
+
+    fn active_media_input_transport(&self) -> Result<Arc<dyn MediaSessionTransport>, LpFfiStatus> {
         let guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sess) = guard.as_ref() else {
-            return LpFfiStatus::ErrNotConnected;
+            return Err(LpFfiStatus::ErrNotConnected);
         };
         if !sess.is_live() {
-            return LpFfiStatus::ErrNotConnected;
+            return Err(LpFfiStatus::ErrNotConnected);
         }
         if sess.view_only || !sess.effective_permissions.input {
-            return LpFfiStatus::ErrUnauthorized;
+            return Err(LpFfiStatus::ErrUnauthorized);
         }
-        if !sess.media_connected || !sess.media_input_attached.load(Ordering::Acquire) {
-            // Defensive guard: never report Ok when no real Moonlight/ENet media-input transport
-            // handle is negotiated and attached (C17).
-            return LpFfiStatus::ErrUnsupported;
+        if !sess.media_connected {
+            return Err(LpFfiStatus::ErrNotConnected);
         }
-        LpFfiStatus::Ok
+        let Some(ref transport) = sess.media_transport else {
+            return Err(LpFfiStatus::ErrNotConnected);
+        };
+        if !transport.is_active() {
+            return Err(LpFfiStatus::ErrNotConnected);
+        }
+        Ok(Arc::clone(transport))
     }
 
     fn disconnect_uninstalled_bus(
@@ -1281,16 +1728,25 @@ impl MobileClient {
         sess.disconnected.store(true, Ordering::Release);
         sess.abort_events_task();
 
+        // Stop any live MoonlightSession media transport first (outside internal locks).
+        sess.stop_media_transport();
+
         // Destroy ALL session-owned resources keyed by `session_id` immediately (I20).
         let closed_terminals = self.tools.destroy_session_resources(sess.session_id);
         let _ = sess.cancel_tx.send(true);
 
-        // Best-effort graceful Control Disconnect over `:48191` before dropping `BusClient`.
+        // Best-effort Apollo `/cancel` (only if we freshly launched a non-view-only host session)
+        // and graceful Control Disconnect over `:48191` before dropping `BusClient`.
         if self.runtime.is_some() {
+            let apollo_cancel = sess.take_apollo_cancel();
             let bus_client = Arc::clone(&sess.bus_client);
             let control_stream = Arc::clone(&sess.control_stream);
             let reason_owned = reason.to_string();
             let _ = self.block_on_future(async move {
+                if let Some(apollo) = apollo_cancel {
+                    let _ = tokio::time::timeout(APOLLO_CANCEL_TIMEOUT, apollo.cancel_session())
+                        .await;
+                }
                 let _ = tokio::time::timeout(BUS_DISCONNECT_TIMEOUT, async move {
                     let mut ctrl = control_stream.lock().await;
                     let _ = bus_client.disconnect(&mut ctrl, Some(reason_owned)).await;
@@ -1507,7 +1963,14 @@ async fn negotiate_pinned_bus_session(
     grant_token: Option<String>,
     requested_permissions: SessionPermission,
 ) -> Result<
-    (BusClient, BusStream, BusStream, SessionPermission, String),
+    (
+        BusClient,
+        BusStream,
+        BusStream,
+        SessionPermission,
+        HostCapabilities,
+        String,
+    ),
     (LpFfiStatus, &'static str, String),
 > {
     let connect_res = tokio::time::timeout(
@@ -1588,8 +2051,12 @@ async fn negotiate_pinned_bus_session(
         (map_foundation_error(err), reason, "总线 Hello 握手失败".to_string())
     })?;
 
-    match hello_reply {
-        ControlMessage::Hello { spki_sha256, .. } => {
+    let host_capabilities = match hello_reply {
+        ControlMessage::Hello {
+            spki_sha256,
+            capabilities,
+            ..
+        } => {
             if !verify_spki_sha256_constant_time(&spki_sha256, &verified_spki) {
                 return Err((
                     LpFfiStatus::ErrUnauthorized,
@@ -1597,6 +2064,7 @@ async fn negotiate_pinned_bus_session(
                     "主机 Hello 声明的 SPKI 与 TLS 证书指纹不一致".to_string(),
                 ));
             }
+            capabilities
         }
         other => {
             return Err((
@@ -1605,7 +2073,7 @@ async fn negotiate_pinned_bus_session(
                 format!("收到非预期 Hello 响应: {other:?}"),
             ));
         }
-    }
+    };
 
     let auth_reply = tokio::time::timeout(
         BUS_CONNECT_TIMEOUT,
@@ -1691,6 +2159,7 @@ async fn negotiate_pinned_bus_session(
         control,
         events_stream,
         host_effective_permissions,
+        host_capabilities,
         verified_spki,
     ))
 }
@@ -1715,6 +2184,7 @@ async fn run_events_monitor(
             match ev {
                 BusEventMessage::PeerDisconnected { reason, .. } => {
                     session.disconnected.store(true, Ordering::Release);
+                    session.stop_media_transport_async().await;
                     let closed_terminals = tools.destroy_session_resources(session.session_id);
                     let _ = session.cancel_tx.send(true);
                     for term in closed_terminals {
@@ -1757,6 +2227,7 @@ async fn run_events_monitor(
     // Remote host closed the Events stream (e.g. revocation or server shutdown).
     if !*session.cancel_rx.borrow() {
         session.disconnected.store(true, Ordering::Release);
+        session.stop_media_transport_async().await;
         let closed_terminals = tools.destroy_session_resources(session.session_id);
         let _ = session.cancel_tx.send(true);
         for term in closed_terminals {
@@ -1790,17 +2261,22 @@ async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Loads the persisted mobile controller X.509 certificate + private key from `data_dir`, or
-/// generates and atomically persists a new identity (`0600` on private key on Unix) on first launch.
+/// Loads the persisted unified mobile controller X.509 certificate + RSA-2048 private key +
+/// GameStream `unique_id` from `data_dir`, or generates and atomically persists a fresh identity
+/// (`0600` on private key on Unix) on first launch.
+///
+/// The exact same X.509 certificate and private key back both `:48191` TLS 1.3 `BusClient`
+/// (`DeviceIdentityRef`) and SPKI-pinned Apollo mTLS HTTPS (`linkpulse_stream::ClientIdentity`).
 ///
 /// Fails closed if only one of the identity files exists or the stored PEM material is corrupted,
 /// preventing silent random identity rotation on launch (I20).
-fn load_or_generate_controller_identity(
+fn load_or_generate_controller_identities(
     data_dir: &Path,
     device_id: &str,
-) -> Result<DeviceIdentityRef, LpFfiStatus> {
+) -> Result<(DeviceIdentityRef, ClientIdentity), LpFfiStatus> {
     let cert_path = data_dir.join(CONTROLLER_CERT_FILENAME);
     let key_path = data_dir.join(CONTROLLER_KEY_FILENAME);
+    let uid_path = data_dir.join(CONTROLLER_UNIQUE_ID_FILENAME);
 
     let cert_exists = cert_path.exists();
     let key_exists = key_path.exists();
@@ -1817,18 +2293,34 @@ fn load_or_generate_controller_identity(
         let (_, _, computed_spki) =
             parse_identity_cert_and_key(&candidate).map_err(|_| LpFfiStatus::ErrInternal)?;
 
+        let unique_id = fs::read_to_string(&uid_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or_else(|| {
+                let derived = derive_unique_id_from_spki(&computed_spki);
+                let _ = write_file_atomic(&uid_path, derived.as_bytes(), false);
+                derived
+            });
+
+        let stream_identity = ClientIdentity::from_pem(unique_id, cert_pem.clone(), key_pem.clone())
+            .map_err(|_| LpFfiStatus::ErrInternal)?;
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
         }
 
-        return Ok(DeviceIdentityRef {
-            device_id: device_id.to_string(),
-            spki_sha256: computed_spki,
-            cert_pem: Some(cert_pem),
-            key_pem: Some(key_pem),
-        });
+        return Ok((
+            DeviceIdentityRef {
+                device_id: device_id.to_string(),
+                spki_sha256: computed_spki,
+                cert_pem: Some(cert_pem),
+                key_pem: Some(key_pem),
+            },
+            stream_identity,
+        ));
     }
 
     if cert_exists != key_exists {
@@ -1836,22 +2328,58 @@ fn load_or_generate_controller_identity(
         return Err(LpFfiStatus::ErrInternal);
     }
 
-    let generated = generate_self_signed_identity(device_id, &["localhost", "127.0.0.1"])
-        .map_err(|_| LpFfiStatus::ErrInternal)?;
-    let cert_pem = generated
-        .cert_pem
-        .as_deref()
-        .ok_or(LpFfiStatus::ErrInternal)?;
-    let key_pem = generated
-        .key_pem
-        .as_deref()
-        .ok_or(LpFfiStatus::ErrInternal)?;
+    let stream_identity =
+        ClientIdentity::generate_ephemeral().map_err(|_| LpFfiStatus::ErrInternal)?;
+    let cert_pem = stream_identity.cert_pem().to_string();
+    let key_pem = stream_identity.key_pem().to_string();
+    let unique_id = stream_identity.unique_id().to_string();
+
+    let candidate = DeviceIdentityRef {
+        device_id: device_id.to_string(),
+        spki_sha256: String::new(),
+        cert_pem: Some(cert_pem.clone()),
+        key_pem: Some(key_pem.clone()),
+    };
+    let (_, _, computed_spki) =
+        parse_identity_cert_and_key(&candidate).map_err(|_| LpFfiStatus::ErrInternal)?;
 
     write_file_atomic(&key_path, key_pem.as_bytes(), true).map_err(|_| LpFfiStatus::ErrInternal)?;
     write_file_atomic(&cert_path, cert_pem.as_bytes(), false)
         .map_err(|_| LpFfiStatus::ErrInternal)?;
+    write_file_atomic(&uid_path, unique_id.as_bytes(), false)
+        .map_err(|_| LpFfiStatus::ErrInternal)?;
 
-    Ok(generated)
+    Ok((
+        DeviceIdentityRef {
+            device_id: device_id.to_string(),
+            spki_sha256: computed_spki,
+            cert_pem: Some(cert_pem),
+            key_pem: Some(key_pem),
+        },
+        stream_identity,
+    ))
+}
+
+#[cfg(test)]
+fn load_or_generate_controller_identity(
+    data_dir: &Path,
+    device_id: &str,
+) -> Result<DeviceIdentityRef, LpFfiStatus> {
+    load_or_generate_controller_identities(data_dir, device_id).map(|(id, _)| id)
+}
+
+fn derive_unique_id_from_spki(spki: &str) -> String {
+    let hex_part = spki.strip_prefix("spki-").unwrap_or(spki);
+    let mut out: String = hex_part
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    while out.len() < 16 {
+        out.push('0');
+    }
+    out
 }
 
 fn write_file_atomic(path: &Path, data: &[u8], restrict_private: bool) -> std::io::Result<()> {
@@ -2083,25 +2611,322 @@ fn resolve_session_id_and_grant_token(
     Ok((session_id, normalized_grant_token))
 }
 
-/// Attempts to negotiate an Apollo/Moonlight media session for a media-requested mobile session.
+/// Executes REAL SPKI-pinned Apollo mTLS HTTPS negotiation (`server_info_https` -> `app_list` ->
+/// `launch_or_resume`) followed by real `linkpulse_stream::MoonlightSession::start` (C17).
 ///
-/// The pure-Rust `linkpulse-ffi` crate does not link `linkpulse-stream` (`moonlight-common-c`),
-/// so media transport negotiation honestly fails closed instead of falsely claiming media
-/// connectivity over a `:48191` business-bus-only connection (C17).
-fn negotiate_media_transport(
-    effective_permissions: &SessionPermission,
-) -> Result<(), MediaNegotiationError> {
+/// Only succeeds when BOTH Apollo launch/resume AND `MoonlightSession` initialization succeed.
+#[allow(clippy::too_many_arguments)]
+async fn negotiate_apollo_moonlight_media(
+    dial_host: String,
+    apollo_http_port: u16,
+    apollo_https_port: u16,
+    verified_spki: String,
+    stream_identity: ClientIdentity,
+    device_name: String,
+    req: SessionRequest,
+    requested_app_id: Option<i32>,
+    effective_permissions: SessionPermission,
+    effective_view_only: bool,
+    host_caps: HostCapabilities,
+    callbacks: Arc<CallbackRegistry>,
+    tools: Arc<MobileToolsBridge>,
+) -> Result<NegotiatedMediaSession, MediaNegotiationError> {
     if !effective_permissions.view {
         return Err(MediaNegotiationError {
+            status: LpFfiStatus::ErrUnauthorized,
             reason: "media_negotiation_failed",
             message: "主机未授予媒体观看权限，无法建立 Apollo/Moonlight 媒体会话".to_string(),
+            allow_bus_only_fallback: true,
         });
     }
-    Err(MediaNegotiationError {
+
+    let apollo = ApolloClient::new(
+        &dial_host,
+        apollo_http_port,
+        apollo_https_port,
+        stream_identity,
+    )
+    .and_then(|client| client.try_with_pinned_server_spki(&verified_spki))
+    .map(|client| client.with_device_name(&device_name))
+    .map_err(|err| map_media_negotiation_error("初始化 Apollo 固定指纹客户端失败", err))?;
+
+    // Step 1: Strictly pinned mTLS HTTPS `/serverinfo` (NEVER downgrades to plaintext HTTP).
+    let server_info = tokio::time::timeout(APOLLO_MEDIA_TIMEOUT, apollo.server_info_https())
+        .await
+        .map_err(|_| MediaNegotiationError {
+            status: LpFfiStatus::ErrNotConnected,
+            reason: "media_negotiation_failed",
+            message: format!(
+                "Apollo HTTPS /serverinfo ({dial_host}:{apollo_https_port}) 握手超时"
+            ),
+            allow_bus_only_fallback: true,
+        })?
+        .map_err(|err| map_media_negotiation_error("Apollo HTTPS /serverinfo 协商失败", err))?;
+
+    if !server_info.pair_status {
+        return Err(MediaNegotiationError {
+            status: LpFfiStatus::ErrUnauthorized,
+            reason: "media_negotiation_failed",
+            message: "Apollo 主机报告当前移动设备未配对 (PairStatus=0)，拒绝建立媒体会话"
+                .to_string(),
+            allow_bus_only_fallback: true,
+        });
+    }
+    if server_info.appversion.trim().is_empty() {
+        return Err(MediaNegotiationError {
+            status: LpFfiStatus::ErrInternal,
+            reason: "media_negotiation_failed",
+            message: "Apollo /serverinfo 缺少服务端版本信息 (appversion)".to_string(),
+            allow_bus_only_fallback: true,
+        });
+    }
+
+    // Step 2: Pinned mTLS HTTPS `/applist` and Desktop / requested app selection.
+    let apps = tokio::time::timeout(APOLLO_MEDIA_TIMEOUT, apollo.app_list())
+        .await
+        .map_err(|_| MediaNegotiationError {
+            status: LpFfiStatus::ErrNotConnected,
+            reason: "media_negotiation_failed",
+            message: "Apollo HTTPS /applist 请求超时".to_string(),
+            allow_bus_only_fallback: true,
+        })?
+        .map_err(|err| map_media_negotiation_error("Apollo HTTPS /applist 获取失败", err))?;
+
+    let app_id = if let Some(explicit_id) = requested_app_id.filter(|&id| id > 0) {
+        if !apps.is_empty() && !apps.iter().any(|app| app.id == explicit_id) {
+            return Err(MediaNegotiationError {
+                status: LpFfiStatus::ErrInvalidArg,
+                reason: "media_negotiation_failed",
+                message: format!("Apollo /applist 未包含请求的 app_id={explicit_id}"),
+                allow_bus_only_fallback: true,
+            });
+        }
+        explicit_id
+    } else {
+        ApolloClient::select_desktop_app_id(&apps).ok_or_else(|| MediaNegotiationError {
+            status: LpFfiStatus::ErrNotConnected,
+            reason: "media_negotiation_failed",
+            message: "Apollo 主机 /applist 未配置可用的桌面入口".to_string(),
+            allow_bus_only_fallback: true,
+        })?
+    };
+
+    // Step 3: Build StreamConfig aligned with host capabilities and fresh AES rikey/rikey_id.
+    let stream_cfg = build_mobile_stream_config(
+        &dial_host,
+        &req,
+        &host_caps,
+        server_info.server_codec_mode_support,
+        server_info.virtual_display_capable,
+    );
+    let (rikey, rikey_id) = PairingCrypto::generate_rikey_and_id()
+        .map_err(|err| map_media_negotiation_error("生成媒体会话加密密钥失败", err))?;
+
+    // Step 4: Pinned mTLS HTTPS `/launch` or `/resume` to obtain RTSP session URL.
+    let launch = tokio::time::timeout(
+        APOLLO_MEDIA_TIMEOUT,
+        apollo.launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id),
+    )
+    .await
+    .map_err(|_| MediaNegotiationError {
+        status: LpFfiStatus::ErrNotConnected,
         reason: "media_negotiation_failed",
-        message: "移动端 FFI 未协商建立 Apollo/Moonlight 媒体传输通道，拒绝虚假上报媒体已连接"
-            .to_string(),
+        message: "Apollo HTTPS /launch 或 /resume 请求超时".to_string(),
+        allow_bus_only_fallback: true,
+    })?
+    .map_err(|err| map_media_negotiation_error("Apollo /launch 或 /resume 启动失败", err))?;
+
+    if launch.session_url.trim().is_empty() {
+        return Err(MediaNegotiationError {
+            status: LpFfiStatus::ErrInternal,
+            reason: "media_negotiation_failed",
+            message: "Apollo /launch 响应缺少 RTSP sessionUrl0".to_string(),
+            allow_bus_only_fallback: true,
+        });
+    }
+
+    // Step 5: Start live `MoonlightSession` bridging Annex-B video & Opus audio into FFI callbacks.
+    let video_sink: Arc<dyn VideoFrameSink> = Arc::new(MobileVideoSink {
+        callbacks: Arc::clone(&callbacks),
+    });
+    let audio_sink: Arc<dyn AudioSampleSink> = Arc::new(MobileAudioSink::new(Arc::clone(&callbacks)));
+    let listener_slot = Arc::new(OnceLock::<Weak<ActiveSession>>::new());
+    let last_stage_failure = Arc::new(Mutex::new(None::<(String, i32)>));
+    let listener: Arc<dyn ConnectionEventListener> = Arc::new(MobileConnectionListener {
+        callbacks,
+        tools,
+        session_slot: Arc::clone(&listener_slot),
+        last_stage_failure: Arc::clone(&last_stage_failure),
+    });
+
+    let server_info_owned = server_info.clone();
+    let rtsp_url = launch.session_url.clone();
+    let stream_cfg_for_start = stream_cfg.clone();
+
+    let start_res = tokio::task::spawn_blocking(move || {
+        MoonlightSession::start(
+            &server_info_owned,
+            Some(&rtsp_url),
+            &stream_cfg_for_start,
+            rikey,
+            rikey_id,
+            video_sink,
+            Some(audio_sink),
+            Some(listener),
+        )
     })
+    .await;
+
+    let moonlight = match start_res {
+        Ok(Ok(session)) => session,
+        Ok(Err(err)) => {
+            if !launch.resumed && !effective_view_only {
+                let _ = tokio::time::timeout(APOLLO_CANCEL_TIMEOUT, apollo.cancel_session()).await;
+            }
+            let stage_detail = last_stage_failure
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|(stage, code)| format!(" [stage={stage}, code={code}]"))
+                .unwrap_or_default();
+            return Err(MediaNegotiationError {
+                status: map_stream_error_status(&err),
+                reason: "media_negotiation_failed",
+                message: format!("Moonlight 媒体传输握手失败{stage_detail}: {err}"),
+                allow_bus_only_fallback: true,
+            });
+        }
+        Err(join_err) => {
+            if !launch.resumed && !effective_view_only {
+                let _ = tokio::time::timeout(APOLLO_CANCEL_TIMEOUT, apollo.cancel_session()).await;
+            }
+            return Err(MediaNegotiationError {
+                status: LpFfiStatus::ErrInternal,
+                reason: "media_negotiation_failed",
+                message: format!("启动 Moonlight 媒体线程异常: {join_err}"),
+                allow_bus_only_fallback: true,
+            });
+        }
+    };
+
+    Ok(NegotiatedMediaSession {
+        transport: Arc::new(MoonlightMediaTransport::new(Arc::new(moonlight))),
+        apollo_for_cancel: (!launch.resumed && !effective_view_only).then_some(apollo),
+        listener_slot,
+        effective_virtual_display: stream_cfg.virtual_display,
+        negotiated_width: stream_cfg.width,
+        negotiated_height: stream_cfg.height,
+        negotiated_fps: stream_cfg.fps,
+    })
+}
+
+fn build_mobile_stream_config(
+    dial_host: &str,
+    req: &SessionRequest,
+    host_caps: &HostCapabilities,
+    server_codec_mode_support: i32,
+    virtual_display_capable: Option<bool>,
+) -> StreamConfig {
+    let preset_cfg = StreamConfig::from_preset(dial_host.to_string(), req.quality);
+    let preset_cap_bitrate = preset_cfg.bitrate_kbps;
+    let mut cfg = preset_cfg;
+
+    let max_w = if host_caps.max_width >= MIN_STREAM_DIMENSION {
+        host_caps.max_width
+    } else {
+        MAX_STREAM_WIDTH
+    };
+    let max_h = if host_caps.max_height >= MIN_STREAM_DIMENSION {
+        host_caps.max_height
+    } else {
+        MAX_STREAM_HEIGHT
+    };
+    let max_fps = if host_caps.max_fps >= MIN_STREAM_FPS {
+        host_caps.max_fps
+    } else {
+        MAX_STREAM_FPS
+    };
+
+    let mut width = req.client_width.min(max_w).max(MIN_STREAM_DIMENSION);
+    let mut height = req.client_height.min(max_h).max(MIN_STREAM_DIMENSION);
+    width &= !1;
+    height &= !1;
+    let fps = req.client_fps.min(max_fps).max(MIN_STREAM_FPS);
+
+    let host_allows_hevc = (server_codec_mode_support & stream_ffi::SCM_HEVC) != 0
+        && (host_caps.codecs.is_empty() || host_caps.codecs.contains(&VideoCodec::Hevc));
+
+    cfg.width = width;
+    cfg.height = height;
+    cfg.fps = fps;
+    cfg.chroma_444 = false;
+    cfg.codec = if host_allows_hevc {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    };
+    cfg.bitrate_kbps = recommended_bitrate_kbps(width, height, fps, false)
+        .min(preset_cap_bitrate.max(1_000))
+        .max(1_000);
+    cfg.virtual_display = req.virtual_display
+        && virtual_display_capable
+            .unwrap_or(host_caps.virtual_display != VirtualDisplayCapability::Unsupported);
+    cfg
+}
+
+fn map_touch_action_to_moonlight(action_raw: c_int) -> Option<u8> {
+    if !LpTouchAction::is_valid_raw(action_raw) {
+        return None;
+    }
+    match action_raw {
+        0 => Some(stream_ffi::LI_TOUCH_EVENT_DOWN),
+        1 => Some(stream_ffi::LI_TOUCH_EVENT_MOVE),
+        2 => Some(stream_ffi::LI_TOUCH_EVENT_UP),
+        3 => Some(stream_ffi::LI_TOUCH_EVENT_CANCEL),
+        _ => None,
+    }
+}
+
+fn map_stream_error_status(err: &StreamError) -> LpFfiStatus {
+    match err {
+        StreamError::CertificatePinMismatch { .. } | StreamError::CertificatePinRequired => {
+            LpFfiStatus::ErrUnauthorized
+        }
+        StreamError::RemoteError { code, .. } if matches!(*code, 401 | 403) => {
+            LpFfiStatus::ErrUnauthorized
+        }
+        StreamError::Http(_)
+        | StreamError::ConnectionFailed(_)
+        | StreamError::Io(_)
+        | StreamError::SessionNotActive => LpFfiStatus::ErrNotConnected,
+        StreamError::Unsupported(_) | StreamError::NotImplemented => LpFfiStatus::ErrUnsupported,
+        StreamError::InvalidArgument(_) => LpFfiStatus::ErrInvalidArg,
+        _ => LpFfiStatus::ErrInternal,
+    }
+}
+
+fn map_stream_input_error(err: &StreamError) -> LpFfiStatus {
+    match err {
+        StreamError::SessionNotActive | StreamError::ConnectionFailed(_) | StreamError::Io(_) => {
+            LpFfiStatus::ErrNotConnected
+        }
+        StreamError::Unsupported(_) => LpFfiStatus::ErrUnsupported,
+        StreamError::InvalidArgument(_) => LpFfiStatus::ErrInvalidArg,
+        _ => LpFfiStatus::ErrInternal,
+    }
+}
+
+fn map_media_negotiation_error(context: &str, err: StreamError) -> MediaNegotiationError {
+    let is_pin_mismatch = matches!(
+        err,
+        StreamError::CertificatePinMismatch { .. } | StreamError::CertificatePinRequired
+    );
+    MediaNegotiationError {
+        status: map_stream_error_status(&err),
+        reason: "media_negotiation_failed",
+        message: format!("{context}: {err}"),
+        allow_bus_only_fallback: !is_pin_mismatch,
+    }
 }
 
 fn resolve_requested_permissions(
@@ -2355,6 +3180,9 @@ mod tests {
             host_spki_sha256: None,
             grant_token: Some("tok-123".to_string()),
             allow_business_bus_only_fallback: false,
+            stream_http_port: None,
+            stream_https_port: None,
+            app_id: None,
         };
         assert_eq!(
             resolve_session_id_and_grant_token(&missing_sid),
@@ -2444,5 +3272,541 @@ mod tests {
             resolve_requested_permissions(&bad_media),
             Err(LpFfiStatus::ErrInvalidArg)
         );
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum RecordedMediaInput {
+        Touch {
+            event_type: u8,
+            pointer_id: u32,
+            x: f32,
+            y: f32,
+            pressure: f32,
+        },
+        MouseAbs {
+            x: i16,
+            y: i16,
+            ref_width: i16,
+            ref_height: i16,
+        },
+        MouseMove {
+            dx: i16,
+            dy: i16,
+        },
+        MouseButton {
+            button: u8,
+            pressed: bool,
+        },
+        Scroll {
+            delta_y: i16,
+        },
+        Key {
+            vk: i16,
+            pressed: bool,
+            modifiers: u8,
+        },
+    }
+
+    struct RecordingMediaTransport {
+        active: AtomicBool,
+        stop_calls: AtomicU64,
+        fail_touch_unsupported: AtomicBool,
+        events: Mutex<Vec<RecordedMediaInput>>,
+    }
+
+    impl RecordingMediaTransport {
+        fn new() -> Self {
+            Self {
+                active: AtomicBool::new(true),
+                stop_calls: AtomicU64::new(0),
+                fail_touch_unsupported: AtomicBool::new(false),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MediaSessionTransport for RecordingMediaTransport {
+        fn is_active(&self) -> bool {
+            self.active.load(Ordering::Acquire)
+        }
+
+        fn send_touch_event(
+            &self,
+            event_type: u8,
+            pointer_id: u32,
+            x: f32,
+            y: f32,
+            pressure: f32,
+        ) -> Result<(), StreamError> {
+            if !self.is_active() {
+                return Err(StreamError::SessionNotActive);
+            }
+            if self.fail_touch_unsupported.load(Ordering::Acquire) {
+                return Err(StreamError::Unsupported("touch unsupported".to_string()));
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(RecordedMediaInput::Touch {
+                    event_type,
+                    pointer_id,
+                    x,
+                    y,
+                    pressure,
+                });
+            Ok(())
+        }
+
+        fn send_mouse_position(
+            &self,
+            x: i16,
+            y: i16,
+            ref_width: i16,
+            ref_height: i16,
+        ) -> Result<(), StreamError> {
+            if !self.is_active() {
+                return Err(StreamError::SessionNotActive);
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(RecordedMediaInput::MouseAbs {
+                    x,
+                    y,
+                    ref_width,
+                    ref_height,
+                });
+            Ok(())
+        }
+
+        fn send_mouse_move(&self, dx: i16, dy: i16) -> Result<(), StreamError> {
+            if !self.is_active() {
+                return Err(StreamError::SessionNotActive);
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(RecordedMediaInput::MouseMove { dx, dy });
+            Ok(())
+        }
+
+        fn send_mouse_button(&self, button: u8, pressed: bool) -> Result<(), StreamError> {
+            if !self.is_active() {
+                return Err(StreamError::SessionNotActive);
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(RecordedMediaInput::MouseButton { button, pressed });
+            Ok(())
+        }
+
+        fn send_scroll(&self, delta_y: i16) -> Result<(), StreamError> {
+            if !self.is_active() {
+                return Err(StreamError::SessionNotActive);
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(RecordedMediaInput::Scroll { delta_y });
+            Ok(())
+        }
+
+        fn send_keyboard_vk(
+            &self,
+            vk: i16,
+            pressed: bool,
+            modifiers: u8,
+        ) -> Result<(), StreamError> {
+            if !self.is_active() {
+                return Err(StreamError::SessionNotActive);
+            }
+            self.events.lock().unwrap().push(RecordedMediaInput::Key {
+                vk,
+                pressed,
+                modifiers,
+            });
+            Ok(())
+        }
+
+        fn stop(&self) {
+            self.active.store(false, Ordering::Release);
+            self.stop_calls.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn c17_unified_controller_identity_shares_spki_with_stream_client_identity() {
+        let dir = std::env::temp_dir().join(format!("lp-ffi-stream-id-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let (bus_id_1, stream_id_1) =
+            load_or_generate_controller_identities(&dir, "mob-unified").expect("initial gen");
+        assert_eq!(
+            bus_id_1.spki_sha256,
+            stream_id_1.spki_sha256().expect("stream spki")
+        );
+        assert_eq!(bus_id_1.cert_pem.as_deref(), Some(stream_id_1.cert_pem()));
+        assert_eq!(bus_id_1.key_pem.as_deref(), Some(stream_id_1.key_pem()));
+
+        let (bus_id_2, stream_id_2) =
+            load_or_generate_controller_identities(&dir, "mob-unified").expect("reload");
+        assert_eq!(bus_id_1.spki_sha256, bus_id_2.spki_sha256);
+        assert_eq!(stream_id_1.unique_id(), stream_id_2.unique_id());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c17_video_and_audio_sinks_bridge_decode_units_and_opus_packets_to_ffi_callbacks() {
+        struct MediaCapture {
+            video_frames: Mutex<Vec<(Vec<u8>, u64, bool)>>,
+            audio_packets: Mutex<Vec<(Vec<u8>, u64)>>,
+        }
+
+        unsafe extern "C" fn on_video(
+            ud: *mut c_void,
+            ptr: *const u8,
+            len: usize,
+            pts_us: u64,
+            is_idr: bool,
+        ) {
+            let cap = &*(ud as *const MediaCapture);
+            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+            cap.video_frames.lock().unwrap().push((bytes, pts_us, is_idr));
+        }
+
+        unsafe extern "C" fn on_audio(ud: *mut c_void, ptr: *const u8, len: usize, pts_us: u64) {
+            let cap = &*(ud as *const MediaCapture);
+            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+            cap.audio_packets.lock().unwrap().push((bytes, pts_us));
+        }
+
+        let cap = Box::new(MediaCapture {
+            video_frames: Mutex::new(Vec::new()),
+            audio_packets: Mutex::new(Vec::new()),
+        });
+        let cbs = Arc::new(CallbackRegistry::new());
+        cbs.set(
+            (&*cap as *const MediaCapture) as *mut c_void,
+            None,
+            Some(on_video),
+            Some(on_audio),
+        );
+
+        let video_sink = MobileVideoSink {
+            callbacks: Arc::clone(&cbs),
+        };
+        assert_eq!(
+            video_sink.submit_decode_unit(
+                stream_ffi::VIDEO_FORMAT_H265,
+                VideoFrameType::Idr,
+                &[0, 0, 0, 1, 0x40, 0x01],
+                16_667,
+            ),
+            DR_OK
+        );
+        assert_eq!(
+            video_sink.submit_decode_unit(
+                stream_ffi::VIDEO_FORMAT_H265,
+                VideoFrameType::PFrame,
+                &[0, 0, 0, 1, 0x02, 0x99],
+                33_334,
+            ),
+            DR_OK
+        );
+
+        let audio_sink = MobileAudioSink::new(Arc::clone(&cbs));
+        assert_eq!(
+            audio_sink.setup(OpusAudioConfig {
+                audio_configuration: stream_ffi::AUDIO_CONFIGURATION_STEREO,
+                sample_rate: 48_000,
+                channel_count: 2,
+                streams: 1,
+                coupled_streams: 1,
+                samples_per_frame: 240,
+                mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+            }),
+            0
+        );
+        audio_sink.submit_opus_packet(&[0xAA, 0xBB, 0xCC]);
+        audio_sink.submit_opus_packet(&[0xDD, 0xEE]);
+
+        cbs.seal_and_clear();
+        // Post-seal frames must be silently ignored (zero UAF).
+        video_sink.submit_decode_unit(
+            stream_ffi::VIDEO_FORMAT_H265,
+            VideoFrameType::Idr,
+            &[0, 0, 0, 1],
+            50_000,
+        );
+        audio_sink.submit_opus_packet(&[0xFF]);
+
+        let vframes = cap.video_frames.lock().unwrap();
+        assert_eq!(vframes.len(), 2);
+        assert_eq!(vframes[0], (vec![0, 0, 0, 1, 0x40, 0x01], 16_667, true));
+        assert_eq!(vframes[1], (vec![0, 0, 0, 1, 0x02, 0x99], 33_334, false));
+
+        let apackets = cap.audio_packets.lock().unwrap();
+        assert_eq!(apackets.len(), 2);
+        assert_eq!(apackets[0], (vec![0xAA, 0xBB, 0xCC], 0));
+        assert_eq!(apackets[1], (vec![0xDD, 0xEE], 5_000));
+    }
+
+    #[test]
+    fn c17_active_media_transport_routes_all_inputs_respects_view_only_and_stops_on_teardown() {
+        let dir = std::env::temp_dir().join(format!("lp-ffi-media-input-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut client = MobileClient::create(dir.to_str().unwrap(), Some("Test Phone")).unwrap();
+
+        // Spin up a real local TLS 1.3 BusServer so ActiveSession holds a genuine BusClient.
+        let host_dir = std::env::temp_dir().join(format!("lp-ffi-mi-host-{}", Uuid::new_v4()));
+        fs::create_dir_all(&host_dir).unwrap();
+        let host_id = linkpulse_core::foundation::tls::generate_self_signed_identity(
+            "host-mi",
+            &["localhost", "127.0.0.1"],
+        )
+        .unwrap();
+        let host_trust = Arc::new(TrustStore::open(&host_dir).unwrap());
+        let authority = Arc::new(
+            linkpulse_core::foundation::auth::DefaultSessionAuthority::new(
+                "host-mi",
+                Arc::clone(&host_trust),
+            ),
+        );
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = host_rt
+            .block_on(async {
+                linkpulse_core::foundation::BusServer::new(
+                    linkpulse_core::foundation::BusServerConfig {
+                        bind_addr: "127.0.0.1:0".parse().unwrap(),
+                        tls: linkpulse_core::foundation::tls::BusTlsServerConfig {
+                            identity: host_id.clone(),
+                            require_client_auth: true,
+                        },
+                    },
+                    Arc::new(linkpulse_core::foundation::BusinessRegistry::new()),
+                )
+                .with_authority(authority)
+                .start()
+                .await
+            })
+            .unwrap();
+
+        let connect_bus = |client: &MobileClient| -> (BusClient, BusStream) {
+            let route = PreparedRoute {
+                dial_host: "127.0.0.1".to_string(),
+                stream_http_port: DEFAULT_LINKPULSE_HTTP_PORT,
+                stream_https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+                lan_ctrl_port: server.local_addr().port(),
+                kind: RouteKind::LanDirect,
+                is_remote: false,
+                mtu_packet_size: 1392,
+                candidate: ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: format!("127.0.0.1:{}", server.local_addr().port()),
+                    priority: 100,
+                },
+                transport_name: "unit-test",
+                lease: Box::new(NoopRouteLease),
+            };
+            let id = client.identity.clone();
+            let spki = host_id.spki_sha256.clone();
+            client
+                .block_on_future(async move {
+                    let bc = BusClient::connect_pinned(&route, &id, &spki).await.unwrap();
+                    let ctrl = bc.open_stream(BusStreamKind::Control).await.unwrap();
+                    (bc, ctrl)
+                })
+                .unwrap()
+        };
+
+        // 1. Attach active read/write media transport -> all inputs route with exact translation!
+        let transport = Arc::new(RecordingMediaTransport::new());
+        let (bc1, ctrl1) = connect_bus(&client);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let sid = Uuid::new_v4();
+        let aid = Uuid::new_v4();
+        *client.active_session.lock().unwrap() = Some(Arc::new(ActiveSession {
+            session_id: sid,
+            attempt_id: aid,
+            target_device_id: "host-mi".to_string(),
+            host_spki_sha256: host_id.spki_sha256.clone(),
+            view_only: false,
+            tools_read_only: false,
+            phase: "connected".to_string(),
+            bus_connected: true,
+            media_connected: true,
+            effective_permissions: SessionPermission {
+                view: true,
+                input: true,
+                tools: linkpulse_proto::ToolPermission::none(),
+            },
+            tracker: Arc::new(MobileLifecycleTracker::new(aid, sid)),
+            bus_client: Arc::new(bc1),
+            control_stream: Arc::new(AsyncMutex::new(ctrl1)),
+            cancel_tx,
+            cancel_rx,
+            disconnected: AtomicBool::new(false),
+            ended_emitted: AtomicBool::new(false),
+            media_transport: Some(Arc::clone(&transport) as Arc<dyn MediaSessionTransport>),
+            apollo_cancel: Mutex::new(None),
+            events_task: Mutex::new(None),
+        }));
+
+        assert_eq!(client.send_touch(1, 0, 0.25, 0.75, 0.9), LpFfiStatus::Ok);
+        assert_eq!(client.send_touch(1, 1, 0.30, 0.70, 0.8), LpFfiStatus::Ok);
+        assert_eq!(client.send_touch(1, 2, 0.30, 0.70, 0.0), LpFfiStatus::Ok);
+        assert_eq!(client.send_touch(2, 3, 0.50, 0.50, 0.0), LpFfiStatus::Ok);
+        assert_eq!(client.send_mouse_abs(640, 360, 1280, 720), LpFfiStatus::Ok);
+        assert_eq!(client.send_mouse_move(12, -8), LpFfiStatus::Ok);
+        assert_eq!(client.send_mouse_button(1, true), LpFfiStatus::Ok);
+        assert_eq!(client.send_mouse_scroll(-120), LpFfiStatus::Ok);
+        assert_eq!(client.send_key(0x41, true, 0x02), LpFfiStatus::Ok);
+
+        {
+            let recorded = transport.events.lock().unwrap();
+            assert_eq!(recorded.len(), 9);
+            assert_eq!(
+                recorded[0],
+                RecordedMediaInput::Touch {
+                    event_type: stream_ffi::LI_TOUCH_EVENT_DOWN,
+                    pointer_id: 1,
+                    x: 0.25,
+                    y: 0.75,
+                    pressure: 0.9,
+                }
+            );
+            assert_eq!(
+                recorded[1],
+                RecordedMediaInput::Touch {
+                    event_type: stream_ffi::LI_TOUCH_EVENT_MOVE,
+                    pointer_id: 1,
+                    x: 0.30,
+                    y: 0.70,
+                    pressure: 0.8,
+                }
+            );
+            assert_eq!(
+                recorded[2],
+                RecordedMediaInput::Touch {
+                    event_type: stream_ffi::LI_TOUCH_EVENT_UP,
+                    pointer_id: 1,
+                    x: 0.30,
+                    y: 0.70,
+                    pressure: 0.0,
+                }
+            );
+            assert_eq!(
+                recorded[3],
+                RecordedMediaInput::Touch {
+                    event_type: stream_ffi::LI_TOUCH_EVENT_CANCEL,
+                    pointer_id: 2,
+                    x: 0.50,
+                    y: 0.50,
+                    pressure: 0.0,
+                }
+            );
+            assert_eq!(
+                recorded[4],
+                RecordedMediaInput::MouseAbs {
+                    x: 640,
+                    y: 360,
+                    ref_width: 1280,
+                    ref_height: 720,
+                }
+            );
+            assert_eq!(recorded[5], RecordedMediaInput::MouseMove { dx: 12, dy: -8 });
+            assert_eq!(
+                recorded[6],
+                RecordedMediaInput::MouseButton {
+                    button: 1,
+                    pressed: true,
+                }
+            );
+            assert_eq!(recorded[7], RecordedMediaInput::Scroll { delta_y: -120 });
+            assert_eq!(
+                recorded[8],
+                RecordedMediaInput::Key {
+                    vk: 0x41,
+                    pressed: true,
+                    modifiers: 0x02,
+                }
+            );
+        }
+
+        // Unsupported touch error from host maps cleanly to ErrUnsupported.
+        transport.fail_touch_unsupported.store(true, Ordering::Release);
+        assert_eq!(
+            client.send_touch(1, 0, 0.5, 0.5, 0.5),
+            LpFfiStatus::ErrUnsupported
+        );
+
+        // Stopping session MUST call transport.stop() and reject subsequent inputs!
+        assert_eq!(client.stop_session(), LpFfiStatus::Ok);
+        assert!(!transport.is_active());
+        assert_eq!(transport.stop_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            client.send_mouse_abs(10, 10, 1280, 720),
+            LpFfiStatus::ErrNotConnected
+        );
+
+        // 2. View-only media session denies ALL input (ErrUnauthorized) and still stops cleanly on revoke_host.
+        let vo_transport = Arc::new(RecordingMediaTransport::new());
+        let (bc2, ctrl2) = connect_bus(&client);
+        let (cancel_tx2, cancel_rx2) = watch::channel(false);
+        let sid2 = Uuid::new_v4();
+        let aid2 = Uuid::new_v4();
+        *client.active_session.lock().unwrap() = Some(Arc::new(ActiveSession {
+            session_id: sid2,
+            attempt_id: aid2,
+            target_device_id: "host-mi".to_string(),
+            host_spki_sha256: host_id.spki_sha256.clone(),
+            view_only: true,
+            tools_read_only: true,
+            phase: "connected".to_string(),
+            bus_connected: true,
+            media_connected: true,
+            effective_permissions: SessionPermission {
+                view: true,
+                input: false,
+                tools: linkpulse_proto::ToolPermission::none(),
+            },
+            tracker: Arc::new(MobileLifecycleTracker::new(aid2, sid2)),
+            bus_client: Arc::new(bc2),
+            control_stream: Arc::new(AsyncMutex::new(ctrl2)),
+            cancel_tx: cancel_tx2,
+            cancel_rx: cancel_rx2,
+            disconnected: AtomicBool::new(false),
+            ended_emitted: AtomicBool::new(false),
+            media_transport: Some(Arc::clone(&vo_transport) as Arc<dyn MediaSessionTransport>),
+            apollo_cancel: Mutex::new(None),
+            events_task: Mutex::new(None),
+        }));
+
+        assert_eq!(
+            client.send_touch(1, 0, 0.5, 0.5, 0.5),
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(
+            client.send_mouse_abs(10, 10, 1280, 720),
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(client.send_key(0x41, true, 0), LpFfiStatus::ErrUnauthorized);
+        assert!(vo_transport.events.lock().unwrap().is_empty());
+
+        assert_eq!(client.revoke_host("host-mi"), LpFfiStatus::Ok);
+        assert!(!vo_transport.is_active());
+        assert_eq!(vo_transport.stop_calls.load(Ordering::Acquire), 1);
+
+        client.shutdown_internal();
+        server.shutdown();
+        drop(host_rt);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&host_dir);
     }
 }

@@ -13,8 +13,26 @@
     "require_release_provenance_artifact": true,
     "require_post_build_installer_payload_verification": true,
     "require_exact_pinned_recipe_file": true,
+    "require_verified_producer_recipe_content": true,
+    "forbid_wildcard_workflow_recipe_discovery": true,
+    "forbid_unverified_third_party_empty_patches": true,
     "forbid_directory_recipe_paths": true,
     "forbid_unpinned_branch_refs": true,
+    "forbidden_generic_workflow_names": [
+      "ci.yml",
+      "ci.yaml",
+      "lint.yml",
+      "lint.yaml",
+      "test.yml",
+      "test.yaml",
+      "format.yml",
+      "format.yaml",
+      "codeql.yml",
+      "codeql.yaml",
+      "dependabot.yml",
+      "stale.yml",
+      "labeler.yml"
+    ],
     "reject_unpinned_ref_patterns": [
       "/tree/",
       "/blob/main/",
@@ -107,11 +125,28 @@
       "corresponding_source_requirements": {
         "source_archive_url_template": "https://github.com/{engine_repo}/archive/{commit_sha}.tar.gz",
         "recipe_file_url_template": "https://github.com/{engine_repo}/blob/{commit_sha}/{recipe_file_path}",
-        "allowed_recipe_file_candidates": [
+        "producer_recipe_candidates": [
           ".github/workflows/build-engine-win.yml",
-          "CMakeLists.txt",
-          "Makefile"
+          ".github/workflows/build-windows-engine.yml",
+          ".github/workflows/release.yml",
+          "CMakeLists.txt"
         ],
+        "required_workflow_artifact_tokens": [
+          "linkpulse-engine.exe",
+          "linkpulse-engine-win-x64.zip"
+        ],
+        "required_workflow_build_tokens": [
+          "cmake",
+          "ninja",
+          "Compress-Archive",
+          "msbuild"
+        ],
+        "required_cmake_build_tokens": [
+          "add_executable",
+          "project("
+        ],
+        "forbid_wildcard_workflow_discovery": true,
+        "require_producer_recipe_content_verification": true,
         "forbid_directory_recipes": true,
         "forbid_unpinned_branch_refs": true,
         "required_metadata_fields": [
@@ -123,6 +158,7 @@
           "recipe_file",
           "recipe_file_path",
           "recipe_file_sha256",
+          "producer_recipe_verified",
           "patch_files",
           "patch_series_sha256",
           "patch_manifest_file",
@@ -135,7 +171,7 @@
         "require_patch_series_manifest_in_ci": true,
         "require_sha256_verification_stamp": true,
         "require_provenance_artifact_attachment": true,
-        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, verify HTTP 200 reachability and SHA-256 of an exact pinned build recipe file (blob URL at the 40-hex commit SHA; bare directories such as .github or scripts and unpinned main/master branch refs are strictly forbidden), enumerate and SHA-256 hash every patch file (or record an explicitly verified empty patch list with canonical patch_series_sha256), and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
+        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, select ONLY an explicitly declared producer recipe from producer_recipe_candidates (NEVER wildcard-enumerating arbitrary .github/workflows/*.yml files and strictly rejecting generic workflows such as ci.yml or lint.yml), download and verify the producer recipe file content contains the target binary/package build commands for linkpulse-engine.exe / linkpulse-engine-win-x64.zip and hash it into recipe_file_sha256, enumerate and SHA-256 hash every patch file (or record an explicitly verified empty patch list with canonical patch_series_sha256), and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
       }
     },
     {
@@ -160,11 +196,28 @@
       "corresponding_source_requirements": {
         "source_archive_url_template": "https://github.com/{engine_repo}/archive/{commit_sha}.tar.gz",
         "recipe_file_url_template": "https://github.com/{engine_repo}/blob/{commit_sha}/{recipe_file_path}",
-        "allowed_recipe_file_candidates": [
+        "producer_recipe_candidates": [
           ".github/workflows/build-engine-mac.yml",
-          "CMakeLists.txt",
-          "Makefile"
+          ".github/workflows/build-macos-engine.yml",
+          ".github/workflows/release.yml",
+          "CMakeLists.txt"
         ],
+        "required_workflow_artifact_tokens": [
+          "linkpulse-mac-engine",
+          "linkpulse-mac-engine-arm64.tar.gz"
+        ],
+        "required_workflow_build_tokens": [
+          "cmake",
+          "ninja",
+          "tar ",
+          "xcodebuild"
+        ],
+        "required_cmake_build_tokens": [
+          "add_executable",
+          "project("
+        ],
+        "forbid_wildcard_workflow_discovery": true,
+        "require_producer_recipe_content_verification": true,
         "forbid_directory_recipes": true,
         "forbid_unpinned_branch_refs": true,
         "required_metadata_fields": [
@@ -176,6 +229,7 @@
           "recipe_file",
           "recipe_file_path",
           "recipe_file_sha256",
+          "producer_recipe_verified",
           "patch_files",
           "patch_series_sha256",
           "patch_manifest_file",
@@ -188,15 +242,15 @@
         "require_patch_series_manifest_in_ci": true,
         "require_sha256_verification_stamp": true,
         "require_provenance_artifact_attachment": true,
-        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, verify HTTP 200 reachability and SHA-256 of an exact pinned build recipe file (blob URL at the 40-hex commit SHA; bare directories such as .github or scripts and unpinned main/master branch refs are strictly forbidden), enumerate and SHA-256 hash every patch file (e.g. patches/boost-1.93.0-serialization-null.patch, or an explicitly verified empty patch list with canonical patch_series_sha256), and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
+        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, select ONLY an explicitly declared producer recipe from producer_recipe_candidates (NEVER wildcard-enumerating arbitrary .github/workflows/*.yml files and strictly rejecting generic workflows such as ci.yml or lint.yml), download and verify the producer recipe file content contains the target binary/package build commands for linkpulse-mac-engine / linkpulse-mac-engine-arm64.tar.gz and hash it into recipe_file_sha256, enumerate and SHA-256 hash every patch file (e.g. patches/boost-1.93.0-serialization-null.patch, or an explicitly verified empty patch list with canonical patch_series_sha256), and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
       }
     },
     {
       "id": "ffmpeg-windows-shared",
-      "name": "FFmpeg 7.1.1 Shared Decoder Libraries (Windows All-in-One Installer Only)",
+      "name": "FFmpeg 7.1.1 Shared Decoder Libraries (Windows All-in-One Installer Only — Self-Built in CI)",
       "license": "GPL-3.0",
-      "lgpl_upgrade_clause": "LGPL/GPL FFmpeg libraries compiled with --enable-gpl --enable-version3; redistributed under GNU GPL-3.0",
-      "provenance_scope": "ci_bundled_external",
+      "lgpl_upgrade_clause": "LGPL/GPL FFmpeg libraries compiled with --enable-gpl --enable-version3 --enable-shared; redistributed under GNU GPL-3.0",
+      "provenance_scope": "ci_self_built_from_verified_upstream",
       "platforms": [
         "windows"
       ],
@@ -204,11 +258,11 @@
       "upstream_git_tag": "n7.1.1",
       "upstream_git_commit_sha": "db69d06eeeab4f46da15030a80d539efb4503ca8",
       "binary_distribution": {
-        "provider": "GyanD/codexffmpeg",
-        "release_page": "https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1",
-        "release_commit_sha": "6473e72373c86cbf4173cda6b2f44827ed5cce2e",
-        "archive_url": "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip",
-        "pinned_archive_sha256": "9f28727e8b472a04c1d2e520aaa425dca82721b995139b35710091130ea6e699",
+        "producer_mode": "self_built_in_ci",
+        "producer_repository": "https://github.com/fireworks-chen/linkpulse",
+        "producer_recipe_path": ".github/workflows/build-windows-allinone.yml",
+        "producer_recipe_url_template": "https://github.com/fireworks-chen/linkpulse/blob/{commit_sha}/.github/workflows/build-windows-allinone.yml",
+        "compiler_toolchain": "msvc-x64",
         "bundled_dlls": [
           "avcodec-61.dll",
           "avutil-59.dll",
@@ -226,17 +280,21 @@
         "official_git_repository": "https://git.ffmpeg.org/ffmpeg.git",
         "official_git_tag": "n7.1.1",
         "official_git_commit_sha": "db69d06eeeab4f46da15030a80d539efb4503ca8",
-        "recipe_file": "https://github.com/FFmpeg/FFmpeg/blob/db69d06eeeab4f46da15030a80d539efb4503ca8/configure",
-        "recipe_file_path": "configure",
-        "recipe_file_commit_sha": "db69d06eeeab4f46da15030a80d539efb4503ca8",
-        "recipe_file_sha256": "e7c000ab52464fe5bf1e88b07ff2118875e79c056cd85ff0b877415f7d9deb54",
-        "patch_files": [],
-        "patch_series_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "patch_policy": "Explicit verified empty custom patch list (0 LinkPulse patches); verbatim GyanD 7.1.1 binaries built from upstream FFmpeg commit db69d06eeeab4f46da15030a80d539efb4503ca8 (tag n7.1.1) with compiled-in configure flags verified directly from the bundled binary and FFMPEG-README.txt.",
+        "upstream_configure_url": "https://github.com/FFmpeg/FFmpeg/blob/db69d06eeeab4f46da15030a80d539efb4503ca8/configure",
+        "upstream_configure_path": "configure",
+        "upstream_configure_sha256": "e7c000ab52464fe5bf1e88b07ff2118875e79c056cd85ff0b877415f7d9deb54",
+        "ffmpeg_producer_recipe_path": ".github/workflows/build-windows-allinone.yml",
+        "ffmpeg_producer_recipe_url_template": "https://github.com/fireworks-chen/linkpulse/blob/{commit_sha}/.github/workflows/build-windows-allinone.yml",
+        "patch_source_directory": "patches/ffmpeg",
+        "patch_verification_mode": "self_built_in_ci_from_verified_upstream_tarball",
+        "forbid_unverified_third_party_binaries": true,
+        "patch_policy": "Windows FFmpeg 7.1.1 shared decoder DLLs are compiled directly inside .github/workflows/build-windows-allinone.yml from the SHA-256-verified official upstream tarball ffmpeg-7.1.1.tar.xz (commit db69d06eeeab4f46da15030a80d539efb4503ca8, tag n7.1.1) using --toolchain=msvc --enable-gpl --enable-version3 --enable-shared. Before invoking ./configure, CI exhaustively enumerates and SHA-256 hashes every .patch/.diff file under patches/ffmpeg/ at the exact release commit SHA (failing closed on untracked/unhashed patches and never assuming an unverified empty patch list for a third-party binary), applies only the recorded patches, cross-checks compiled-in ffmpeg.exe -buildconf flags and bundled DLL SHA-256 digests, and attaches patch-series-manifest-windows.json and corresponding-source-provenance-windows.json to the GitHub Release.",
         "ffmpeg_configure_flags_file": "dist/ffmpeg-configure-flags.txt",
         "required_configure_flags": [
           "--enable-gpl",
-          "--enable-version3"
+          "--enable-version3",
+          "--enable-shared",
+          "--toolchain=msvc"
         ],
         "required_metadata_fields": [
           "version",
@@ -244,19 +302,26 @@
           "source_archive_sha256",
           "official_git_tag",
           "official_git_commit_sha",
-          "recipe_file",
-          "recipe_file_path",
-          "recipe_file_commit_sha",
-          "recipe_file_sha256",
+          "upstream_configure_url",
+          "upstream_configure_sha256",
+          "ffmpeg_producer_recipe_url",
+          "ffmpeg_producer_recipe_path",
+          "ffmpeg_producer_recipe_commit_sha",
+          "ffmpeg_producer_recipe_sha256",
+          "patch_source_directory",
+          "patch_verification_mode",
           "patch_files",
           "patch_series_sha256",
+          "patch_manifest_file",
           "ffmpeg_configure_flags_file",
           "ffmpeg_configure_flags_sha256",
-          "configure_flags"
+          "configure_flags",
+          "bundled_dll_sha256s"
         ],
         "require_configure_flags_extraction_from_binary_and_readme": true,
         "require_source_tarball_accessibility_and_sha256_in_ci": true,
-        "require_accessible_recipe_file_in_ci": true,
+        "require_accessible_producer_recipe_in_ci": true,
+        "require_patch_series_manifest_in_ci": true,
         "require_provenance_artifact_attachment": true
       }
     }

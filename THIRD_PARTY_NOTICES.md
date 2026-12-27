@@ -55,25 +55,32 @@ binary corresponding-source manifests**:
      upstream provenance pinned and verified against approved git tree object SHA
      `5836567e1c5e3412bf6ded4ddd67658767b16172` with clean working tree and `0` custom C patches
      (enforced by `scripts/verify-release.ps1` `RL-07` & `RL-09`).
-2. **CI-Bundled External Engines & FFmpeg Corresponding-Source Manifests (Verified at Release Time)**:
+2. **CI-Bundled External Engines & Self-Built FFmpeg Corresponding-Source Manifests (Verified at Release Time)**:
    - External engine archives (`fireworks-chen/linkpulse-engine-win` derived from Apollo/Sunshine,
-     `fireworks-chen/linkpulse-engine-mac` derived from Sunshine) and Windows FFmpeg 7.1.1 shared
-     libraries (`GyanD/codexffmpeg` release `7.1.1`) are **not** stored as source trees inside this
-     monorepo.
-   - Accordingly, this file does **not** claim static in-repo availability of those external source
+     `fireworks-chen/linkpulse-engine-mac` derived from Sunshine) are **not** stored as source trees
+     inside this monorepo, and Windows FFmpeg 7.1.1 shared decoder libraries are **self-built
+     directly in CI** from the SHA-256-verified official upstream `ffmpeg-7.1.1.tar.xz` source
+     archive (eliminating unverified opaque third-party FFmpeg binaries).
+   - Accordingly, this file does **not** claim static in-repo availability of external engine source
      trees; instead, every official GitHub Release workflow (`build-windows-allinone.yml` and
      `build-macos-allinone.yml`) MUST validate `docs/compliance/corresponding_source_manifest.json`,
      verify the external engine archive SHA-256 stamp (`engine-sha256-verified.stamp.json`), resolve
      and verify exact SHA-pinned corresponding-source artifacts — specifically `source_archive_url`
-     (HTTP 200 reachability + computed `source_archive_sha256`), an exact pinned build recipe file
-     `recipe_file` (immutable `/blob/<40-hex-commit-sha>/<file>` URL + `recipe_file_sha256`; bare
-     repository directories such as `.github`/`scripts` and unpinned `main`/`master` branch refs are
-     strictly rejected), an exact patch-series SHA-256 manifest (`patch_series_sha256` +
-     `patch-series-manifest-*.json` listing every patch file SHA-256 or an explicitly verified empty
-     patch list), and on Windows the binary-verified FFmpeg configure flags artifact
-     (`ffmpeg_configure_flags_file` = `dist/ffmpeg-configure-flags.txt`, verifying `--enable-gpl` and
-     `--enable-version3` directly from the distributed binaries and `FFMPEG-README.txt`) — and attach
-     the resulting provenance and patch/recipe manifests to the GitHub Release before publication.
+     (HTTP 200 reachability + computed `source_archive_sha256`), an exact declared **producer build
+     recipe file** `recipe_file` selected exclusively from `producer_recipe_candidates` (immutable
+     `/blob/<40-hex-commit-sha>/<file>` URL + `recipe_file_sha256`, with recipe content verified to
+     contain the actual build/package commands for the distributed target binary; wildcard
+     `.github/workflows/*.yml` matching, generic non-producer workflows such as `ci.yml`/`lint.yml`,
+     bare directories, and unpinned `main`/`master` branch refs are strictly rejected), an exact
+     patch-series SHA-256 manifest (`patch_series_sha256` + `patch-series-manifest-*.json` listing
+     every patch file SHA-256 or an explicitly verified empty patch list), and on Windows the
+     self-built FFmpeg producer recipe (`ffmpeg_producer_recipe_url` +
+     `ffmpeg_producer_recipe_sha256`), mechanically verified `patches/ffmpeg/` patch declaration,
+     bundled DLL SHA-256 digests, and binary-verified FFmpeg configure flags artifact
+     (`ffmpeg_configure_flags_file` = `dist/ffmpeg-configure-flags.txt`, verifying `--enable-gpl`,
+     `--enable-version3`, `--enable-shared`, and `--toolchain=msvc` directly from the compiled
+     `ffmpeg.exe -buildconf` output and `FFMPEG-README.txt`) — and attach the resulting provenance
+     and patch/recipe manifests to the GitHub Release before publication.
    - On Windows all-in-one builds (`build-windows-allinone.yml`), immediately after compiling the
      final NSIS installer (`makensis`) and before hashing or publishing, CI MUST extract the compiled
      `.exe` payload with `7z x`, run `scripts/verify-release.ps1 -StagingDir <extracted_dir> -StagingOnly`,
@@ -117,22 +124,29 @@ binary corresponding-source manifests**:
 
 ---
 
-## 4. FFmpeg 7.1.1 Shared Decoder Libraries (Windows Installer Only — GPL-3.0)
+## 4. FFmpeg 7.1.1 Shared Decoder Libraries (Windows Installer Only — Self-Built GPL-3.0)
 
-The Windows all-in-one installer bundles unmodified precompiled shared libraries from FFmpeg 7.1.1
-(`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`, `swscale-8.dll`) to enable hardware
-D3D11VA HEVC 8/10-bit and AV1 decoding on clean Windows installations.
+The Windows all-in-one installer bundles shared libraries compiled directly by LinkPulse CI from the
+official verified FFmpeg 7.1.1 source archive (`avcodec-61.dll`, `avutil-59.dll`,
+`swresample-5.dll`, `swscale-8.dll`) to enable hardware D3D11VA H.264 / HEVC 8/10-bit / AV1 and
+Opus decoding on clean Windows installations without relying on opaque third-party precompiled
+binaries.
 
 - **Version**: FFmpeg `7.1.1`
-- **License**: **GNU General Public License v3.0 (`GPL-3.0`)** — compiled with
-  `--enable-gpl --enable-version3` (and accompanying third-party codec licenses documented in the
-  bundled `FFMPEG-README.txt` and `FFMPEG-LICENSE.txt`).
-- **Binary Provenance & Pinned Integrity Checksum**:
-  - Upstream build: GyanD `codexffmpeg` release `7.1.1`
-    (<https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1>, release tag commit
-    `6473e72373c86cbf4173cda6b2f44827ed5cce2e`)
-  - Archive: `ffmpeg-7.1.1-full_build-shared.zip`
-  - Pinned Binary Archive SHA-256: `9F28727E8B472A04C1D2E520AAA425DCA82721B995139B35710091130EA6E699`
+- **License**: **GNU General Public License v3.0 (`GPL-3.0`)** — compiled directly in CI with
+  `--toolchain=msvc --enable-gpl --enable-version3 --enable-shared` and verbatim upstream
+  `COPYING.GPLv3` packaged as `FFMPEG-LICENSE.txt` alongside the build-generated `FFMPEG-README.txt`.
+- **Binary Producer Provenance (In-Repo Self-Built Workflow)**:
+  - **Producer Mode**: `self_built_in_ci` (compiled directly from verified upstream source inside
+    `.github/workflows/build-windows-allinone.yml` — zero opaque third-party FFmpeg binaries)
+  - **Producer Recipe Path**: `.github/workflows/build-windows-allinone.yml`
+  - **Pinned Producer Recipe URL (`ffmpeg_producer_recipe_url`)**:
+    `https://github.com/fireworks-chen/linkpulse/blob/<release_commit_sha>/.github/workflows/build-windows-allinone.yml`
+    (verified HTTP 200 and hashed into `ffmpeg_producer_recipe_sha256` at the exact release commit)
+  - **Distributed DLL Integrity**: Every compiled DLL (`avcodec-61.dll`, `avutil-59.dll`,
+    `swresample-5.dll`, `swscale-8.dll`) is SHA-256 hashed at build time and recorded in
+    `bundled_dll_sha256s` inside `corresponding-source-provenance-windows.json` and
+    `ffmpeg-configure-flags.txt`.
 - **Corresponding Source Delivery Requirements (GPL-3.0 §6)**:
   - Official FFmpeg 7.1.1 source tarball (`source_archive_url`):
     <https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz>
@@ -140,32 +154,35 @@ D3D11VA HEVC 8/10-bit and AV1 decoding on clean Windows installations.
       `733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1`
   - Official FFmpeg Git repository (tag `n7.1.1`, commit `db69d06eeeab4f46da15030a80d539efb4503ca8`):
     <https://git.ffmpeg.org/ffmpeg.git>
-  - Exact pinned upstream build recipe file (`recipe_file`):
+  - Pinned upstream `configure` reference (`upstream_configure_url`):
     <https://github.com/FFmpeg/FFmpeg/blob/db69d06eeeab4f46da15030a80d539efb4503ca8/configure>
-    - Pinned Recipe File SHA-256 (`recipe_file_sha256`):
+    - Pinned Upstream `configure` SHA-256 (`upstream_configure_sha256`):
       `e7c000ab52464fe5bf1e88b07ff2118875e79c056cd85ff0b877415f7d9deb54`
-  - Verified patch series (`patch_series_sha256`): `0` custom LinkPulse patches (`patch_files: []`,
-    canonical empty `patch_series_sha256`:
-    `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`); verbatim upstream GyanD
-    `7.1.1` binaries built from commit `db69d06eeeab4f46da15030a80d539efb4503ca8`, with bundled
-    `FFMPEG-README.txt` and `FFMPEG-LICENSE.txt` installed in the LinkPulse application directory.
+  - Mechanically verified patch series (`patch_source_directory`: `patches/ffmpeg`,
+    `patch_series_sha256`): BEFORE invoking `./configure`, CI enumerates and SHA-256 hashes every
+    `.patch`/`.diff` file in `patches/ffmpeg/` at the exact release commit SHA (verifying against
+    `git ls-tree` and GitHub's git tree API so untracked or unverified patches fail closed), applies
+    only those recorded patches (currently `0` patches -> canonical empty `patch_series_sha256`:
+    `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`), and records the exact
+    applied patch manifest into `patch-series-manifest-windows.json`.
   - Exact compiled-in configure flags artifact (`ffmpeg_configure_flags_file`):
-    `ffmpeg-configure-flags.txt` (generated in CI directly from the extracted `bin/ffmpeg.exe -buildconf`
-    binary output and cross-verified against `FFMPEG-README.txt` for `--enable-gpl --enable-version3`,
+    `ffmpeg-configure-flags.txt` (generated in CI directly from the freshly compiled
+    `ffmpeg.exe -buildconf` binary output linked against the exact distributed DLLs and
+    cross-verified against `FFMPEG-README.txt` for `--enable-gpl --enable-version3 --enable-shared --toolchain=msvc`,
     then attached to every Windows all-in-one GitHub Release).
   - CI release provenance gate (`docs/compliance/corresponding_source_manifest.json` &
     `build-windows-allinone.yml`): every published Windows all-in-one release verifies HTTP 200
-    reachability and exact SHA-256 of both `ffmpeg-7.1.1.tar.xz` and the pinned `configure` recipe
-    file at commit `db69d06eeeab4f46da15030a80d539efb4503ca8`, extracts and verifies the actual
-    `--enable-gpl --enable-version3` configure flags from the distributed binary and `FFMPEG-README.txt`,
-    and attaches `corresponding-source-provenance-windows.json`, `patch-series-manifest-windows.json`,
-    and `ffmpeg-configure-flags.txt` to the GitHub Release.
-  - Because LinkPulse redistributes these `GPL-3.0` FFmpeg binaries in its Windows installer, the
-    FFmpeg 7.1.1 Corresponding Source is also covered by LinkPulse's Section 2.3 three-year Written
-    Offer alongside the pinned upstream archives above.
+    reachability and exact SHA-256 of `ffmpeg-7.1.1.tar.xz`, the pinned upstream `configure` script,
+    and the pinned producer recipe `.github/workflows/build-windows-allinone.yml` at `${{ github.sha }}`,
+    mechanically verifies the applied `patches/ffmpeg/` series, extracts and verifies the compiled-in
+    configure flags and DLL SHA-256 digests, and attaches `corresponding-source-provenance-windows.json`,
+    `patch-series-manifest-windows.json`, and `ffmpeg-configure-flags.txt` to the GitHub Release.
+  - Because LinkPulse builds and redistributes these `GPL-3.0` FFmpeg binaries in its Windows
+    installer, the FFmpeg 7.1.1 Corresponding Source and exact producer build recipe are also covered
+    by LinkPulse's Section 2.3 three-year Written Offer alongside the pinned upstream archives above.
 - **Compliance Notice**: LinkPulse dynamically loads these FFmpeg shared libraries at runtime and
-  distributes the verbatim `FFMPEG-LICENSE.txt` and `FFMPEG-README.txt` from the upstream GyanD
-  archive alongside the DLLs.
+  distributes the verbatim `COPYING.GPLv3` (`FFMPEG-LICENSE.txt`) and build-generated
+  `FFMPEG-README.txt` alongside the DLLs.
 
 ---
 

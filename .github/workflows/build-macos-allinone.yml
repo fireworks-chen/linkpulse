@@ -503,62 +503,116 @@ jobs:
           )
           print(f"Verified macOS engine source archive ({engine_source_archive}): sha256={engine_source_archive_sha256} ({engine_archive_size} B)")
 
-          # Resolve an EXACT pinned build recipe file (NEVER bare directories like .github/scripts or unpinned branches).
-          recipe_file_path = ""
+          # Resolve an EXACT declared producer build recipe file from corresponding_source_manifest.json
+          # (NEVER wildcard-enumerating arbitrary .github/workflows/*.yml files or accepting generic
+          # non-producer workflows like ci.yml / lint.yml). Every candidate MUST be in
+          # producer_recipe_candidates AND its raw content at engine_commit_sha MUST contain the
+          # actual build & packaging commands for linkpulse-mac-engine / linkpulse-mac-engine-arm64.tar.gz.
+          mac_cs_req = comps["linkpulse-engine-mac"]["corresponding_source_requirements"]
+          producer_candidates = [str(p).strip() for p in mac_cs_req.get("producer_recipe_candidates", []) if str(p).strip()]
+          if not producer_candidates:
+              sys.exit("PROVENANCE GATE BLOCKED: Manifest linkpulse-engine-mac missing producer_recipe_candidates!")
+          forbidden_generic_wfs = {
+              str(n).strip().lower()
+              for n in manifest["release_gate_requirements"].get("forbidden_generic_workflow_names", [])
+              if str(n).strip()
+          }
+          req_wf_artifacts = [str(t) for t in mac_cs_req.get("required_workflow_artifact_tokens", [])]
+          req_wf_builds = [str(t) for t in mac_cs_req.get("required_workflow_build_tokens", [])]
+          req_cmake_builds = [str(t) for t in mac_cs_req.get("required_cmake_build_tokens", [])]
+
+          def download_bytes_and_sha256(url: str, hdrs: dict, label: str, min_bytes: int = 1):
+              req = urllib.request.Request(url, headers=hdrs, method="GET")
+              with opener.open(req, timeout=60) as resp:
+                  if resp.status < 200 or resp.status >= 300:
+                      sys.exit(f"PROVENANCE GATE BLOCKED: {label} returned status {resp.status}: {url}")
+                  raw = resp.read()
+              if len(raw) < min_bytes:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: {label} unexpectedly small ({len(raw)} bytes): {url}")
+              return raw, hashlib.sha256(raw).hexdigest()
+
+          def validate_producer_recipe_content(rel_path: str, content_text: str) -> None:
+              assert_exact_file_rel_path("external_engine.recipe_file_path", rel_path)
+              base_name = os.path.basename(rel_path).lower()
+              if base_name in forbidden_generic_wfs:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Generic non-producer workflow '{rel_path}' is strictly forbidden as engine recipe!")
+              if rel_path not in producer_candidates:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Recipe path '{rel_path}' is not in declared producer_recipe_candidates {producer_candidates}!")
+              lower_text = content_text.lower()
+              if rel_path.startswith(".github/workflows/"):
+                  has_artifact = any(tok.lower() in lower_text for tok in req_wf_artifacts)
+                  has_build = any(tok.lower() in lower_text for tok in req_wf_builds)
+                  if not (has_artifact and has_build):
+                      sys.exit(
+                          f"PROVENANCE GATE BLOCKED: Workflow '{rel_path}' does not contain verified build/package commands "
+                          f"for macOS engine (required artifact tokens={req_wf_artifacts}, build tokens={req_wf_builds})!"
+                      )
+              elif rel_path == "CMakeLists.txt":
+                  has_cmake = all(tok.lower() in lower_text for tok in req_cmake_builds)
+                  has_target = ("linkpulse-mac-engine" in lower_text) or ("sunshine" in lower_text)
+                  if not (has_cmake and has_target):
+                      sys.exit(
+                          f"PROVENANCE GATE BLOCKED: CMakeLists.txt does not contain verified macOS engine target build rules!"
+                      )
+              else:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Unsupported engine producer recipe type '{rel_path}'!")
+
+          embedded_recipe_path = ""
           for cand in glob.glob("dist/mac-engine/**/SOURCE_PROVENANCE.json", recursive=True) + glob.glob("dist/mac-engine/**/corresponding-source.json", recursive=True):
               with open(cand, "r", encoding="utf-8") as ef:
                   emb = json.load(ef)
               if emb.get("recipe_file_path"):
-                  recipe_file_path = str(emb["recipe_file_path"]).strip().replace("\\", "/")
+                  embedded_recipe_path = str(emb["recipe_file_path"]).strip().replace("\\", "/")
               elif emb.get("recipe_file"):
                   m = re.fullmatch(rf"https://github\.com/{re.escape(engine_repo)}/blob/{engine_commit_sha}/(.+[^/])", str(emb["recipe_file"]).strip())
                   if not m:
                       sys.exit(f"PROVENANCE GATE BLOCKED: Embedded recipe_file is not a pinned /blob/{engine_commit_sha}/<file> URL: {emb['recipe_file']}")
-                  recipe_file_path = m.group(1)
+                  embedded_recipe_path = m.group(1)
               break
 
-          if not recipe_file_path:
-              candidate_paths = [".github/workflows/build-engine-mac.yml"]
-              try:
-                  wf_entries = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents/.github/workflows?ref={engine_commit_sha}")
-                  if isinstance(wf_entries, list):
-                      for wf_item in sorted(wf_entries, key=lambda x: x.get("name", "")):
-                          if wf_item.get("type") == "file" and re.search(r"\.ya?ml$", wf_item.get("name", "")):
-                              p = str(wf_item["path"]).strip()
-                              if p not in candidate_paths:
-                                  candidate_paths.append(p)
-              except urllib.error.HTTPError:
-                  pass
-              candidate_paths.extend(["CMakeLists.txt", "Makefile"])
-
-              for cand_path in candidate_paths:
+          recipe_file_path = ""
+          recipe_file_sha256 = ""
+          if embedded_recipe_path:
+              raw_bytes, raw_sha = download_bytes_and_sha256(
+                  f"https://api.github.com/repos/{engine_repo}/contents/{embedded_recipe_path}?ref={engine_commit_sha}",
+                  raw_headers,
+                  f"external_engine.recipe_file({embedded_recipe_path})",
+                  min_bytes=1,
+              )
+              validate_producer_recipe_content(embedded_recipe_path, raw_bytes.decode("utf-8", errors="replace"))
+              recipe_file_path = embedded_recipe_path
+              recipe_file_sha256 = raw_sha
+          else:
+              for cand_path in producer_candidates:
                   try:
-                      meta = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents/{cand_path}?ref={engine_commit_sha}")
-                      if isinstance(meta, dict) and meta.get("type") == "file" and int(meta.get("size", 0)) > 0:
-                          recipe_file_path = str(meta["path"]).strip()
-                          break
+                      raw_bytes, raw_sha = download_bytes_and_sha256(
+                          f"https://api.github.com/repos/{engine_repo}/contents/{cand_path}?ref={engine_commit_sha}",
+                          raw_headers,
+                          f"external_engine.recipe_file({cand_path})",
+                          min_bytes=1,
+                      )
                   except urllib.error.HTTPError:
                       continue
-          else:
-              assert_exact_file_rel_path("external_engine.recipe_file_path", recipe_file_path)
-              meta = api_get_json(f"https://api.github.com/repos/{engine_repo}/contents/{recipe_file_path}?ref={engine_commit_sha}")
-              if not isinstance(meta, dict) or meta.get("type") != "file" or int(meta.get("size", 0)) <= 0:
-                  sys.exit(f"PROVENANCE GATE BLOCKED: Embedded recipe_file_path '{recipe_file_path}' is not a non-empty file at {engine_commit_sha}")
+                  content_text = raw_bytes.decode("utf-8", errors="replace")
+                  try:
+                      validate_producer_recipe_content(cand_path, content_text)
+                  except SystemExit:
+                      continue
+                  recipe_file_path = cand_path
+                  recipe_file_sha256 = raw_sha
+                  break
 
-          if not recipe_file_path:
-              sys.exit(f"PROVENANCE GATE BLOCKED: No exact pinned build recipe file (.github/workflows/*.yml, CMakeLists.txt, or Makefile) found in {engine_repo}@{engine_commit_sha}")
+          if not recipe_file_path or not recipe_file_sha256:
+              sys.exit(
+                  f"PROVENANCE GATE BLOCKED: No verified producer build recipe matching {producer_candidates} "
+                  f"with macOS engine build/package commands found in {engine_repo}@{engine_commit_sha}!"
+              )
 
           assert_exact_file_rel_path("external_engine.recipe_file_path", recipe_file_path)
           recipe_file = f"{engine_source_repo}/blob/{engine_commit_sha}/{recipe_file_path}"
           assert_exact_pinned_file_url("external_engine.recipe_file", recipe_file, engine_commit_sha)
           head_ok(recipe_file, headers, "external_engine.recipe_file")
-          recipe_file_sha256, _ = download_sha256(
-              f"https://api.github.com/repos/{engine_repo}/contents/{recipe_file_path}?ref={engine_commit_sha}",
-              raw_headers,
-              "external_engine.recipe_file",
-              min_bytes=1,
-          )
-          print(f"Verified pinned macOS engine recipe_file ({recipe_file}): sha256={recipe_file_sha256}")
+          print(f"Verified exact pinned macOS engine producer recipe_file ({recipe_file}): sha256={recipe_file_sha256}")
 
           # Enumerate and SHA-256 hash every patch file at commit SHA (or record explicitly verified empty list).
           tree_resp = api_get_json(f"https://api.github.com/repos/{engine_repo}/git/trees/{engine_commit_sha}?recursive=1")
@@ -622,6 +676,7 @@ jobs:
                   "recipe_file": recipe_file,
                   "recipe_file_path": recipe_file_path,
                   "recipe_file_sha256": recipe_file_sha256,
+                  "producer_recipe_verified": True,
                   "patch_count": len(patch_files),
                   "patch_files": patch_files,
                   "patch_series_sha256": patch_series_sha256,
@@ -663,6 +718,7 @@ jobs:
                   "recipe_file": recipe_file,
                   "recipe_file_path": recipe_file_path,
                   "recipe_file_sha256": recipe_file_sha256,
+                  "producer_recipe_verified": True,
                   "patch_count": len(patch_files),
                   "patch_files": patch_files,
                   "patch_series_sha256": patch_series_sha256,
@@ -906,6 +962,16 @@ jobs:
                   sys.exit(f"RELEASE PUBLISH BLOCKED: external_engine.recipe_file contains forbidden ref '{bad_ref}': {recipe_url}")
           if recipe_url.endswith("/") or not re.fullmatch(rf"https://github\.com/[^/]+/[^/]+/blob/{commit_sha}/.+[^/]", recipe_url):
               sys.exit(f"RELEASE PUBLISH BLOCKED: external_engine.recipe_file is not a pinned /blob/{commit_sha}/<file> URL: {recipe_url}")
+          mac_comp = {c["id"]: c for c in manifest["components"]}["linkpulse-engine-mac"]
+          allowed_mac_recipes = mac_comp["corresponding_source_requirements"]["producer_recipe_candidates"]
+          forbidden_wfs = {n.lower() for n in manifest["release_gate_requirements"]["forbidden_generic_workflow_names"]}
+          recipe_rel_path = str(ext.get("recipe_file_path", "")).strip()
+          if (
+              ext.get("producer_recipe_verified") is not True
+              or recipe_rel_path not in allowed_mac_recipes
+              or os.path.basename(recipe_rel_path).lower() in forbidden_wfs
+          ):
+              sys.exit(f"RELEASE PUBLISH BLOCKED: external_engine.recipe_file_path '{recipe_rel_path}' failed declared producer recipe allowlist/verification gate!")
           if not isinstance(ext.get("patch_files"), list):
               sys.exit("RELEASE PUBLISH BLOCKED: external_engine.patch_files must be a list!")
           for pf_entry in ext.get("patch_files", []):
