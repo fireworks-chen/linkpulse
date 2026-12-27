@@ -1,38 +1,115 @@
 //! macOS `Security.framework` Keychain implementation of [`linkpulse_core::SecretVault`].
 //!
-//! Uses service name `io.linkpulse.desktop.vault` on macOS and transparently falls back
-//! to [`linkpulse_core::FileSecretVault`] on non-macOS targets (or when Keychain access
-//! is unavailable in headless/CI environments if a fallback directory was configured).
+//! Security invariant (P0):
+//! - Uses service name `io.linkpulse.desktop.vault` via native `Security.framework` Keychain on macOS.
+//! - **NEVER** silently falls back to hex-plaintext `FileSecretVault` on disk when Keychain is
+//!   locked, unavailable, or returns an OSStatus error. Any failure returns an explicit
+//!   [`TrustStoreError::Vault`].
+//! - Only explicit `#[cfg(test)]` in-memory/failing test backends exist for deterministic unit tests.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use linkpulse_core::{FileSecretVault, SecretVault, TrustStoreError};
+use linkpulse_core::{SecretVault, TrustStoreError};
 
 /// Canonical macOS Keychain `kSecAttrService` name for LinkPulse desktop secrets.
 pub const KEYCHAIN_SERVICE_NAME: &str = "io.linkpulse.desktop.vault";
 
-/// macOS Keychain-backed [`SecretVault`] with non-macOS [`FileSecretVault`] fallback.
-pub struct MacKeychainVault {
-    service: String,
-    fallback: Option<FileSecretVault>,
+trait KeychainBackend: Send + Sync {
+    fn get(&self, service: &str, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError>;
+    fn set(&self, service: &str, key: &str, value: &[u8]) -> Result<(), TrustStoreError>;
+    fn delete(&self, service: &str, key: &str) -> Result<(), TrustStoreError>;
 }
 
-impl MacKeychainVault {
-    /// Creates a Keychain vault using the default `io.linkpulse.desktop.vault` service,
-    /// with a `FileSecretVault` fallback inside `data_dir` for non-macOS builds or locked
-    /// headless CI keychains.
-    pub fn new(data_dir: impl AsRef<Path>) -> Self {
-        Self {
-            service: KEYCHAIN_SERVICE_NAME.to_string(),
-            fallback: Some(FileSecretVault::new(data_dir)),
+struct SystemKeychainBackend;
+
+impl KeychainBackend for SystemKeychainBackend {
+    fn get(&self, service: &str, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_keychain_get(service, key)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (service, key);
+            Err(TrustStoreError::Vault(
+                "macOS Security.framework Keychain is unavailable on non-macOS platforms (plaintext file fallback is forbidden)"
+                    .to_string(),
+            ))
         }
     }
 
-    /// Creates a Keychain vault with a custom service name and optional file fallback dir.
-    pub fn with_service(service: impl Into<String>, fallback_dir: Option<PathBuf>) -> Self {
+    fn set(&self, service: &str, key: &str, value: &[u8]) -> Result<(), TrustStoreError> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_keychain_set(service, key, value)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (service, key, value);
+            Err(TrustStoreError::Vault(
+                "macOS Security.framework Keychain is unavailable on non-macOS platforms (plaintext file fallback is forbidden)"
+                    .to_string(),
+            ))
+        }
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), TrustStoreError> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_keychain_delete(service, key)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (service, key);
+            Err(TrustStoreError::Vault(
+                "macOS Security.framework Keychain is unavailable on non-macOS platforms (plaintext file fallback is forbidden)"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+/// Strict macOS Keychain-backed [`SecretVault`] with zero plaintext file fallback.
+pub struct MacKeychainVault {
+    service: String,
+    backend: Arc<dyn KeychainBackend>,
+}
+
+impl Default for MacKeychainVault {
+    fn default() -> Self {
+        Self {
+            service: KEYCHAIN_SERVICE_NAME.to_string(),
+            backend: Arc::new(SystemKeychainBackend),
+        }
+    }
+}
+
+impl MacKeychainVault {
+    /// Creates a Keychain vault using the default `io.linkpulse.desktop.vault` service.
+    ///
+    /// Note: `_data_dir` is retained solely for constructor signature compatibility with
+    /// cross-platform vault wiring; `MacKeychainVault` NEVER writes secrets to plaintext files.
+    pub fn new(_data_dir: impl AsRef<Path>) -> Self {
+        Self::default()
+    }
+
+    /// Creates a Keychain vault with a custom service name.
+    ///
+    /// Plaintext file fallback is permanently disabled; if `Some(_)` is passed for the legacy
+    /// `_ignored_fallback_dir` parameter it is ignored and never written to.
+    pub fn with_service(
+        service: impl Into<String>,
+        ignored_fallback_dir: Option<PathBuf>,
+    ) -> Self {
+        if ignored_fallback_dir.is_some() {
+            tracing::warn!(
+                "MacKeychainVault::with_service ignored fallback_dir: plaintext FileSecretVault fallback is permanently disabled"
+            );
+        }
         Self {
             service: service.into(),
-            fallback: fallback_dir.map(FileSecretVault::new),
+            backend: Arc::new(SystemKeychainBackend),
         }
     }
 
@@ -40,99 +117,37 @@ impl MacKeychainVault {
     pub fn service_name(&self) -> &str {
         &self.service
     }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory_for_tests(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+            backend: Arc::new(tests::InMemoryKeychainBackend::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failing_for_tests(service: impl Into<String>, err_msg: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+            backend: Arc::new(tests::FailingKeychainBackend {
+                error_message: err_msg.into(),
+            }),
+        }
+    }
 }
 
 impl SecretVault for MacKeychainVault {
     fn get_secret(&self, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
-        #[cfg(target_os = "macos")]
-        {
-            match macos_keychain_get(&self.service, key) {
-                Ok(val) => return Ok(val),
-                Err(err) => {
-                    if let Some(fallback) = &self.fallback {
-                        tracing::warn!(
-                            error = %err,
-                            key,
-                            "macOS Keychain get failed; falling back to FileSecretVault"
-                        );
-                        return fallback.get_secret(key);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            match &self.fallback {
-                Some(fallback) => fallback.get_secret(key),
-                None => Err(TrustStoreError::Vault(
-                    "macOS Keychain is unavailable on non-macOS platforms".to_string(),
-                )),
-            }
-        }
+        self.backend.get(&self.service, key)
     }
 
     fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), TrustStoreError> {
-        #[cfg(target_os = "macos")]
-        {
-            match macos_keychain_set(&self.service, key, value) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    if let Some(fallback) = &self.fallback {
-                        tracing::warn!(
-                            error = %err,
-                            key,
-                            "macOS Keychain set failed; falling back to FileSecretVault"
-                        );
-                        return fallback.set_secret(key, value);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            match &self.fallback {
-                Some(fallback) => fallback.set_secret(key, value),
-                None => Err(TrustStoreError::Vault(
-                    "macOS Keychain is unavailable on non-macOS platforms".to_string(),
-                )),
-            }
-        }
+        self.backend.set(&self.service, key, value)
     }
 
     fn delete_secret(&self, key: &str) -> Result<(), TrustStoreError> {
-        #[cfg(target_os = "macos")]
-        {
-            match macos_keychain_delete(&self.service, key) {
-                Ok(()) => {
-                    if let Some(fallback) = &self.fallback {
-                        let _ = fallback.delete_secret(key);
-                    }
-                    return Ok(());
-                }
-                Err(err) => {
-                    if let Some(fallback) = &self.fallback {
-                        tracing::warn!(
-                            error = %err,
-                            key,
-                            "macOS Keychain delete failed; falling back to FileSecretVault"
-                        );
-                        return fallback.delete_secret(key);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            match &self.fallback {
-                Some(fallback) => fallback.delete_secret(key),
-                None => Err(TrustStoreError::Vault(
-                    "macOS Keychain is unavailable on non-macOS platforms".to_string(),
-                )),
-            }
-        }
+        self.backend.delete(&self.service, key)
     }
 }
 
@@ -233,15 +248,59 @@ fn macos_keychain_delete(service: &str, key: &str) -> Result<(), TrustStoreError
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
     use uuid::Uuid;
 
     use super::*;
 
+    #[derive(Default)]
+    pub(crate) struct InMemoryKeychainBackend {
+        entries: Mutex<HashMap<(String, String), Vec<u8>>>,
+    }
+
+    impl KeychainBackend for InMemoryKeychainBackend {
+        fn get(&self, service: &str, key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+            let guard = self.entries.lock().unwrap();
+            Ok(guard.get(&(service.to_string(), key.to_string())).cloned())
+        }
+
+        fn set(&self, service: &str, key: &str, value: &[u8]) -> Result<(), TrustStoreError> {
+            let mut guard = self.entries.lock().unwrap();
+            guard.insert((service.to_string(), key.to_string()), value.to_vec());
+            Ok(())
+        }
+
+        fn delete(&self, service: &str, key: &str) -> Result<(), TrustStoreError> {
+            let mut guard = self.entries.lock().unwrap();
+            guard.remove(&(service.to_string(), key.to_string()));
+            Ok(())
+        }
+    }
+
+    pub(crate) struct FailingKeychainBackend {
+        pub(crate) error_message: String,
+    }
+
+    impl KeychainBackend for FailingKeychainBackend {
+        fn get(&self, _service: &str, _key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+            Err(TrustStoreError::Vault(self.error_message.clone()))
+        }
+
+        fn set(&self, _service: &str, _key: &str, _value: &[u8]) -> Result<(), TrustStoreError> {
+            Err(TrustStoreError::Vault(self.error_message.clone()))
+        }
+
+        fn delete(&self, _service: &str, _key: &str) -> Result<(), TrustStoreError> {
+            Err(TrustStoreError::Vault(self.error_message.clone()))
+        }
+    }
+
     #[test]
     fn keychain_vault_roundtrips_secrets() {
-        let dir = std::env::temp_dir().join(format!("lp-mac-vault-test-{}", Uuid::new_v4()));
         let service = format!("{KEYCHAIN_SERVICE_NAME}.test.{}", Uuid::new_v4().simple());
-        let vault = MacKeychainVault::with_service(service, Some(dir.clone()));
+        let vault = MacKeychainVault::in_memory_for_tests(service);
 
         assert_eq!(vault.get_secret("host-key").expect("get missing"), None);
 
@@ -268,7 +327,84 @@ mod tests {
         vault
             .delete_secret("host-key")
             .expect("idempotent delete");
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn keychain_vault_returns_explicit_error_without_plaintext_fallback_on_failure() {
+        let service = format!("{KEYCHAIN_SERVICE_NAME}.fail.{}", Uuid::new_v4().simple());
+        let vault = MacKeychainVault::failing_for_tests(
+            service,
+            "Security.framework SecItemAdd/Update failed (OSStatus -25308)",
+        );
+
+        let get_err = vault
+            .get_secret("host-key")
+            .expect_err("keychain get failure must return explicit TrustStoreError");
+        assert!(matches!(get_err, TrustStoreError::Vault(ref m) if m.contains("-25308")));
+
+        let set_err = vault
+            .set_secret("host-key", b"top-secret")
+            .expect_err("keychain set failure must return explicit TrustStoreError");
+        assert!(matches!(set_err, TrustStoreError::Vault(ref m) if m.contains("-25308")));
+
+        let del_err = vault
+            .delete_secret("host-key")
+            .expect_err("keychain delete failure must return explicit TrustStoreError");
+        assert!(matches!(del_err, TrustStoreError::Vault(ref m) if m.contains("-25308")));
+    }
+
+    #[test]
+    fn keychain_vault_constructors_never_write_plaintext_fallback_files() {
+        let dir = std::env::temp_dir().join(format!("lp-mac-no-fallback-{}", Uuid::new_v4()));
+        let service = format!("{KEYCHAIN_SERVICE_NAME}.nofallback.{}", Uuid::new_v4().simple());
+
+        let v_default = MacKeychainVault::new(&dir);
+        assert_eq!(v_default.service_name(), KEYCHAIN_SERVICE_NAME);
+
+        let v_custom = MacKeychainVault::with_service(service.clone(), Some(dir.clone()));
+        assert_eq!(v_custom.service_name(), service);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(matches!(
+                v_default.set_secret("jwt", b"token"),
+                Err(TrustStoreError::Vault(_))
+            ));
+            assert!(matches!(
+                v_default.get_secret("jwt"),
+                Err(TrustStoreError::Vault(_))
+            ));
+            assert!(matches!(
+                v_default.delete_secret("jwt"),
+                Err(TrustStoreError::Vault(_))
+            ));
+            assert!(matches!(
+                v_custom.set_secret("client_key", b"pem-secret"),
+                Err(TrustStoreError::Vault(_))
+            ));
+            assert!(matches!(
+                v_custom.get_secret("client_key"),
+                Err(TrustStoreError::Vault(_))
+            ));
+            assert!(matches!(
+                v_custom.delete_secret("client_key"),
+                Err(TrustStoreError::Vault(_))
+            ));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = v_custom.set_secret("client_key", b"pem-secret");
+            let _ = v_custom.delete_secret("client_key");
+        }
+
+        assert!(
+            !dir.join("linkpulse_secrets.json").exists(),
+            "MacKeychainVault must never create plaintext linkpulse_secrets.json"
+        );
+        assert!(
+            !dir.exists(),
+            "MacKeychainVault must not even create the ignored fallback directory"
+        );
     }
 }

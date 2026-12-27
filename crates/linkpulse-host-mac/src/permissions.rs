@@ -102,6 +102,27 @@ impl CaptureHealthSnapshot {
             )
         )
     }
+
+    /// Returns `true` when the engine's live read-back `view_only_enforced` state matches `expected`.
+    pub const fn matches_view_only(&self, expected: bool) -> bool {
+        self.view_only_enforced == expected
+    }
+}
+
+/// Verifies that the engine's live `/internal/health` read-back matches the requested
+/// `view_only_enforced` input-mode enforcement state (fail-closed against blind write-only calls).
+pub fn verify_view_only_readback(
+    expected_view_only: bool,
+    health: &CaptureHealthSnapshot,
+) -> Result<(), String> {
+    if health.matches_view_only(expected_view_only) {
+        Ok(())
+    } else {
+        Err(format!(
+            "engine /internal/input-mode read-back mismatch: expected view_only_enforced={expected_view_only}, but /internal/health reported view_only_enforced={}",
+            health.view_only_enforced
+        ))
+    }
 }
 
 /// Checks whether a ScreenCaptureKit error code requires the macOS 15/26 monthly permission re-confirm.
@@ -523,5 +544,31 @@ mod tests {
                 Some(HostDegradationCode::SckMonthlyRecheckRequired)
             );
         }
+    }
+
+    #[test]
+    fn view_only_readback_verification_detects_mismatch_fail_closed() {
+        let vo_true = CaptureHealthSnapshot {
+            view_only_enforced: true,
+            ..Default::default()
+        };
+        let vo_false = CaptureHealthSnapshot {
+            view_only_enforced: false,
+            ..Default::default()
+        };
+
+        assert!(vo_true.matches_view_only(true));
+        assert!(!vo_true.matches_view_only(false));
+        assert!(verify_view_only_readback(true, &vo_true).is_ok());
+        assert!(verify_view_only_readback(false, &vo_false).is_ok());
+
+        let err = verify_view_only_readback(true, &vo_false)
+            .expect_err("view-only enforcement mismatch must fail closed");
+        assert!(err.contains("expected view_only_enforced=true"));
+        assert!(err.contains("view_only_enforced=false"));
+
+        let err2 = verify_view_only_readback(false, &vo_true)
+            .expect_err("full-control read-back mismatch must fail closed");
+        assert!(err2.contains("expected view_only_enforced=false"));
     }
 }

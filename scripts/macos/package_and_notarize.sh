@@ -5,8 +5,12 @@ set -euo pipefail
 #
 # Environment variables:
 #   APP_PATH                    Path to built .app bundle (auto-detected if unset)
-#   ENGINE_BIN                  Path to arm64 linkpulse-mac-engine Mach-O binary (optional if ALLOW_MISSING_ENGINE=1)
-#   ALLOW_MISSING_ENGINE        Set to "1" to allow dev smoke packaging without linkpulse-mac-engine
+#   ENGINE_BIN                  Path to arm64 linkpulse-mac-engine Mach-O binary (optional if ALLOW_MISSING_ENGINE=1 in dev)
+#   ENGINE_BIN_SHA256           Expected 64-hex SHA-256 of ENGINE_BIN (or provide ENGINE_SHA256_FILE / sidecar .sha256 / SHA256SUMS.txt)
+#   ENGINE_SHA256_FILE          Optional explicit path to .sha256 or SHA256SUMS.txt file verifying ENGINE_BIN
+#   ALLOW_MISSING_ENGINE        Set to "1" to allow dev smoke packaging without linkpulse-mac-engine (FORBIDDEN in formal release)
+#   ALLOW_UNVERIFIED_ENGINE_SHA Dev-only switch: allow ad-hoc dev packaging when engine .sha256 is missing (FORBIDDEN in formal release; mismatch ALWAYS fails)
+#   FORMAL_RELEASE              Set to "1" to enforce formal release gates (auto-enabled on tag builds or Developer ID signing)
 #   ENTITLEMENTS_PATH           Default: apps/desktop/src-tauri/Entitlements.mac.plist
 #   OUT_DMG                     Default: dist/LinkPulse-macOS-arm64.dmg
 #   PACKAGING_STATUS_FILE       Optional path to write key=value signing/notarization status
@@ -22,8 +26,146 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENTITLEMENTS_PATH="${ENTITLEMENTS_PATH:-$ROOT_DIR/apps/desktop/src-tauri/Entitlements.mac.plist}"
 OUT_DMG="${OUT_DMG:-$ROOT_DIR/dist/LinkPulse-macOS-arm64.dmg}"
 ALLOW_MISSING_ENGINE="${ALLOW_MISSING_ENGINE:-0}"
+ALLOW_UNVERIFIED_ENGINE_SHA="${ALLOW_UNVERIFIED_ENGINE_SHA:-0}"
+SKIP_ENGINE_SHA_CHECK="${SKIP_ENGINE_SHA_CHECK:-0}"
+ENGINE_BIN_SHA256="${ENGINE_BIN_SHA256:-}"
+ENGINE_SHA256_FILE="${ENGINE_SHA256_FILE:-}"
 APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
 PACKAGING_STATUS_FILE="${PACKAGING_STATUS_FILE:-}"
+
+# Formal release detection: tag builds, Developer ID signed builds, or explicit FORMAL_RELEASE/RELEASE_BUILD=1.
+IS_FORMAL_RELEASE=0
+if [[ "${FORMAL_RELEASE:-0}" == "1" || "${RELEASE_BUILD:-0}" == "1" || -n "$APPLE_SIGNING_IDENTITY" || "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
+    IS_FORMAL_RELEASE=1
+fi
+
+is_truthy() {
+    case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if [[ "$IS_FORMAL_RELEASE" == "1" ]]; then
+    if is_truthy "$ALLOW_UNVERIFIED_ENGINE_SHA" || is_truthy "$SKIP_ENGINE_SHA_CHECK"; then
+        echo "ERROR: Formal release builds MUST NOT skip engine SHA-256 verification (ALLOW_UNVERIFIED_ENGINE_SHA / SKIP_ENGINE_SHA_CHECK is forbidden)!" >&2
+        exit 1
+    fi
+    if is_truthy "$ALLOW_MISSING_ENGINE"; then
+        echo "ERROR: Formal release builds MUST bundle a verified arm64 linkpulse-mac-engine binary (ALLOW_MISSING_ENGINE=1 is dev-only)!" >&2
+        exit 1
+    fi
+fi
+
+verify_engine_sha256() {
+    local bin_path="$1"
+    local actual_sha
+    actual_sha="$(shasum -a 256 "$bin_path" | awk '{print tolower($1)}')"
+
+    # 1. Explicit expected binary SHA-256 env var
+    if [[ -n "$ENGINE_BIN_SHA256" ]]; then
+        local expected_sha
+        expected_sha="$(printf '%s' "$ENGINE_BIN_SHA256" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+        if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "ERROR: SHA-256 mismatch for $bin_path! expected=$expected_sha actual=$actual_sha" >&2
+            exit 1
+        fi
+        echo "==> Verified linkpulse-mac-engine SHA-256 via ENGINE_BIN_SHA256: $actual_sha"
+        return 0
+    fi
+
+    # 2. Explicit checksum file (ENGINE_SHA256_FILE) or direct binary sidecar (<bin>.sha256 / SHA256SUMS.txt)
+    local bin_dir bin_name
+    bin_dir="$(dirname "$bin_path")"
+    bin_name="$(basename "$bin_path")"
+    local candidate_sum=""
+    if [[ -n "$ENGINE_SHA256_FILE" ]]; then
+        if [[ ! -f "$ENGINE_SHA256_FILE" ]]; then
+            echo "ERROR: ENGINE_SHA256_FILE does not exist: $ENGINE_SHA256_FILE" >&2
+            exit 1
+        fi
+        candidate_sum="$ENGINE_SHA256_FILE"
+    elif [[ -f "${bin_path}.sha256" ]]; then
+        candidate_sum="${bin_path}.sha256"
+    elif [[ -f "${bin_dir}/SHA256SUMS.txt" ]] && grep -q "$bin_name" "${bin_dir}/SHA256SUMS.txt"; then
+        candidate_sum="${bin_dir}/SHA256SUMS.txt"
+    fi
+
+    if [[ -n "$candidate_sum" ]]; then
+        local expected_line expected_sha line_count
+        expected_line="$(grep -E "(^|[[:space:]]|\*?)${bin_name}([[:space:]]|$)" "$candidate_sum" | head -n 1 || true)"
+        if [[ -z "$expected_line" ]]; then
+            line_count="$(grep -c '[^[:space:]]' "$candidate_sum" || true)"
+            if [[ "$line_count" -eq 1 ]]; then
+                expected_line="$(grep -m 1 '[^[:space:]]' "$candidate_sum")"
+            else
+                echo "ERROR: Checksum file $candidate_sum does not contain an entry for $bin_name!" >&2
+                exit 1
+            fi
+        fi
+        expected_sha="$(printf '%s' "$expected_line" | awk '{print tolower($1)}')"
+        if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Invalid SHA-256 checksum format in $candidate_sum" >&2
+            exit 1
+        fi
+        if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "ERROR: SHA-256 mismatch for $bin_path against $candidate_sum! expected=$expected_sha actual=$actual_sha" >&2
+            exit 1
+        fi
+        echo "==> Verified linkpulse-mac-engine SHA-256 via $candidate_sum: $actual_sha"
+        return 0
+    fi
+
+    # 3. Verified release tarball sidecar (used by build-macos-allinone.yml in dist/mac-engine)
+    local archive_dir=""
+    for dir_candidate in "$bin_dir" "$ROOT_DIR/dist/mac-engine"; do
+        if [[ -f "$dir_candidate/linkpulse-mac-engine-arm64.tar.gz" ]]; then
+            archive_dir="$dir_candidate"
+            break
+        fi
+    done
+
+    if [[ -n "$archive_dir" ]]; then
+        local archive_verified=0
+        if [[ -f "$archive_dir/linkpulse-mac-engine-arm64.tar.gz.sha256" ]]; then
+            (cd "$archive_dir" && shasum -a 256 -c "linkpulse-mac-engine-arm64.tar.gz.sha256")
+            archive_verified=1
+        elif [[ -f "$archive_dir/SHA256SUMS.txt" ]] && grep -q "linkpulse-mac-engine-arm64.tar.gz" "$archive_dir/SHA256SUMS.txt"; then
+            (cd "$archive_dir" && grep "linkpulse-mac-engine-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -)
+            archive_verified=1
+        fi
+
+        if [[ "$archive_verified" == "1" ]]; then
+            local tar_member extracted_sha
+            tar_member="$(tar -tzf "$archive_dir/linkpulse-mac-engine-arm64.tar.gz" | grep -E '(^|/)linkpulse-mac-engine$' | head -n 1 || true)"
+            if [[ -z "$tar_member" ]]; then
+                echo "ERROR: Verified archive $archive_dir/linkpulse-mac-engine-arm64.tar.gz does not contain linkpulse-mac-engine!" >&2
+                exit 1
+            fi
+            extracted_sha="$(tar -xOzf "$archive_dir/linkpulse-mac-engine-arm64.tar.gz" "$tar_member" | shasum -a 256 | awk '{print tolower($1)}')"
+            if [[ "$actual_sha" != "$extracted_sha" ]]; then
+                echo "ERROR: $bin_path SHA-256 ($actual_sha) does not match verified archive member $tar_member ($extracted_sha)!" >&2
+                exit 1
+            fi
+            echo "==> Verified linkpulse-mac-engine SHA-256 against verified release tarball ($archive_dir): $actual_sha"
+            return 0
+        fi
+    fi
+
+    # 4. No checksum source available -> fail closed in formal releases and by default in dev.
+    if [[ "$IS_FORMAL_RELEASE" == "1" ]]; then
+        echo "ERROR: Missing engine SHA-256 checksum for formal release build! Provide ENGINE_BIN_SHA256, ENGINE_SHA256_FILE, or verified .sha256 / SHA256SUMS.txt sidecar." >&2
+        exit 1
+    fi
+
+    if is_truthy "$ALLOW_UNVERIFIED_ENGINE_SHA"; then
+        echo "WARNING: No SHA-256 checksum file found for $bin_path (sha256=$actual_sha); continuing ONLY because dev-only ALLOW_UNVERIFIED_ENGINE_SHA=1 was set on a non-formal ad-hoc build." >&2
+        return 0
+    fi
+
+    echo "ERROR: Missing SHA-256 checksum for $bin_path! Formal releases require verified SHA-256 (for local ad-hoc dev builds only, pass ALLOW_UNVERIFIED_ENGINE_SHA=1)." >&2
+    exit 1
+}
 
 emit_status() {
     local sign_status="$1"
@@ -77,7 +219,8 @@ echo "==> Packaging LinkPulse macOS 25+ / Apple Silicon (M1+, arm64) .app bundle
 # 1. Embed arm64 headless host engine directly in Contents/MacOS/ (no nested .app so TCC shares one identity).
 ENGINE_DEST="$APP_PATH/Contents/MacOS/linkpulse-mac-engine"
 if [[ -n "${ENGINE_BIN:-}" && -f "$ENGINE_BIN" ]]; then
-    echo "==> Verifying bundled arm64 engine (macOS 25+ / Apple Silicon M1+): $ENGINE_BIN"
+    echo "==> Verifying bundled arm64 engine (macOS 25+ / macOS 26 Tahoe / Apple Silicon M1+): $ENGINE_BIN"
+    verify_engine_sha256 "$ENGINE_BIN"
     if ! file "$ENGINE_BIN" | grep -q "arm64"; then
         echo "ERROR: $ENGINE_BIN is not an arm64 Mach-O binary:" >&2
         file "$ENGINE_BIN" >&2
@@ -119,15 +262,32 @@ fi
 
 INFO_PLIST="$APP_PATH/Contents/Info.plist"
 MAIN_EXEC_NAME=""
-if [[ -f "$INFO_PLIST" ]]; then
-    MAIN_EXEC_NAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$INFO_PLIST" 2>/dev/null || true)"
-    if /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
-        echo "ERROR: Info.plist MUST NOT declare NSMicrophoneUsageDescription!" >&2
-        exit 1
-    fi
-    if ! /usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$INFO_PLIST" 2>/dev/null | grep -q "_linkpulse._udp"; then
-        echo "WARNING: Info.plist missing _linkpulse._udp in NSBonjourServices" >&2
-    fi
+if [[ ! -f "$INFO_PLIST" ]]; then
+    echo "ERROR: Required macOS bundle Info.plist not found: $INFO_PLIST" >&2
+    exit 1
+fi
+
+MAIN_EXEC_NAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$INFO_PLIST" 2>/dev/null || true)"
+if /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || grep -q "NSMicrophoneUsageDescription" "$INFO_PLIST"; then
+    echo "ERROR: Info.plist MUST NOT declare NSMicrophoneUsageDescription!" >&2
+    exit 1
+fi
+if grep -Eq "com\.apple\.security\.device\.(audio-input|microphone)" "$ENTITLEMENTS_PATH"; then
+    echo "ERROR: Entitlements plist MUST NOT request microphone/audio-input entitlements ($ENTITLEMENTS_PATH)!" >&2
+    exit 1
+fi
+MIN_SYS_VER="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$INFO_PLIST" 2>/dev/null || true)"
+if [[ -z "$MIN_SYS_VER" ]]; then
+    echo "ERROR: Info.plist missing LSMinimumSystemVersion (must align with tauri.macos.conf.json 25.0 / macOS 26 Tahoe baseline)!" >&2
+    exit 1
+fi
+MIN_SYS_MAJOR="${MIN_SYS_VER%%.*}"
+if [[ ! "$MIN_SYS_MAJOR" =~ ^[0-9]+$ || "$MIN_SYS_MAJOR" -lt 25 ]]; then
+    echo "ERROR: Info.plist LSMinimumSystemVersion='$MIN_SYS_VER' is below required 25.0 (macOS 26 Tahoe / Darwin 25 baseline)!" >&2
+    exit 1
+fi
+if ! /usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$INFO_PLIST" 2>/dev/null | grep -q "_linkpulse._udp"; then
+    echo "WARNING: Info.plist missing _linkpulse._udp in NSBonjourServices" >&2
 fi
 
 # 3. Strict inside-out code signing (dylibs/so -> nested bundles/frameworks -> linkpulse-mac-engine -> main .app).
@@ -274,4 +434,4 @@ emit_status "$SIGN_STATUS" "$NOTARIZATION_STATUS" "$SIGN_MODE_LABEL"
 echo "==> Packaging status: sign_status=${SIGN_STATUS}, notarization_status=${NOTARIZATION_STATUS}, label='${SIGN_MODE_LABEL}'"
 echo "==> Final artifact checksum:"
 ls -lh "$OUT_DMG"
-shasum -a 256 "$OUT_DMG"
+(cd "$(dirname "$OUT_DMG")" && shasum -a 256 "$(basename "$OUT_DMG")" | tee "$(basename "$OUT_DMG").sha256" && shasum -a 256 -c "$(basename "$OUT_DMG").sha256")
