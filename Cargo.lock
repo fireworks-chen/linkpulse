@@ -2291,6 +2291,7 @@ version = "0.1.0"
 dependencies = [
  "linkpulse-core",
  "linkpulse-proto",
+ "linkpulse-stream",
  "serde",
  "serde_json",
  "tokio",

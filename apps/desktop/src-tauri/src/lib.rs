@@ -2624,6 +2624,28 @@ pub fn run() {
                                 .await;
                             });
                         }
+                        Ok(EngineEvent::AssistSessionActivated {
+                            assist_id,
+                            session_id,
+                            target_device_id,
+                            controller_device_id,
+                            controller_spki_sha256,
+                            allowed_permissions,
+                            expires_at,
+                        }) => {
+                            let _ = handle.emit(
+                                "linkpulse://assist-session-activated",
+                                serde_json::json!({
+                                    "assist_id": assist_id,
+                                    "session_id": session_id,
+                                    "target_device_id": target_device_id,
+                                    "controller_device_id": controller_device_id,
+                                    "controller_spki_sha256": controller_spki_sha256,
+                                    "allowed_permissions": allowed_permissions,
+                                    "expires_at": expires_at,
+                                }),
+                            );
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }

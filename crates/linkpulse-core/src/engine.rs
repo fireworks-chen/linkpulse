@@ -287,6 +287,16 @@ pub enum EngineEvent {
         assist_id: Option<Uuid>,
         reason: Option<String>,
     },
+    /// Server-pushed notification that a temporary assist ticket was redeemed remotely for this host.
+    AssistSessionActivated {
+        assist_id: Uuid,
+        session_id: Uuid,
+        target_device_id: String,
+        controller_device_id: String,
+        controller_spki_sha256: String,
+        allowed_permissions: linkpulse_proto::SessionPermission,
+        expires_at: DateTime<Utc>,
+    },
 }
 
 /// Bounded outbound capacity for the WebSocket signaling channel.

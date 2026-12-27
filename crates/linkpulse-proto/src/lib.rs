@@ -438,6 +438,22 @@ pub enum SignalingMessage {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// Server push instructing a connected host to open an authenticated `RelayHostTunnel`
+    /// bridging its local `:48191` TLS 1.3 bus to the server's `/api/v1/relay/tunnel` endpoint.
+    RelayTunnelRequested {
+        ticket: RelayTicket,
+    },
+    /// Server push notifying the controlled host that a temporary assist ticket was redeemed
+    /// remotely, binding the live `session_id`, controller identity, effective permissions, and expiry.
+    AssistSessionActivated {
+        assist_id: Uuid,
+        session_id: Uuid,
+        target_device_id: String,
+        controller_device_id: String,
+        controller_spki_sha256: String,
+        allowed_permissions: SessionPermission,
+        expires_at: DateTime<Utc>,
+    },
     Error {
         message: String,
     },

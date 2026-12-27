@@ -13,6 +13,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 [dependencies]
 linkpulse-core.workspace = true
 linkpulse-proto.workspace = true
+linkpulse-stream.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
