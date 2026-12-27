@@ -418,6 +418,7 @@ async fn full_phase1_control_plane_flow() {
         .await
         .unwrap();
     assert!(consumed.valid);
+    assert_eq!(consumed.expires_at, Some(grant.expires_at));
 
     // Reusing the one-time SessionGrant must fail with 401
     let replay = client
@@ -942,8 +943,38 @@ async fn session_grant_spki_binding_least_privilege_replay_and_revoke() {
     assert!(!ctrl_grant.allowed_permissions.tools.has_any());
     assert!(!ctrl_grant.revoked);
 
-    // view_only=true must clamp both input and tools to view_only even if requested_permissions asked for more.
+    // Legacy view_only=true with requested_permissions=None still resolves to SessionPermission::view_only().
     let vo_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-host-p0".to_string(),
+            quality: QualityPreset::Smooth,
+            view_only: true,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vo_grant.allowed_permissions, SessionPermission::view_only());
+    assert!(!vo_grant.allowed_permissions.input);
+    assert!(!vo_grant.allowed_permissions.tools.has_any());
+
+    // N01: view_only=true with explicit requested_permissions enforces input=false WITHOUT clobbering requested tools.
+    let vo_with_tools_grant: SessionGrant = client
         .post(format!("{http_base}/api/v1/sessions"))
         .bearer_auth(&alice.access_token)
         .json(&SessionRequest {
@@ -972,9 +1003,12 @@ async fn session_grant_spki_binding_least_privilege_replay_and_revoke() {
         .json()
         .await
         .unwrap();
-    assert_eq!(vo_grant.allowed_permissions, SessionPermission::view_only());
-    assert!(!vo_grant.allowed_permissions.input);
-    assert!(!vo_grant.allowed_permissions.tools.has_any());
+    assert!(vo_with_tools_grant.allowed_permissions.view);
+    assert!(!vo_with_tools_grant.allowed_permissions.input);
+    assert_eq!(
+        vo_with_tools_grant.allowed_permissions.tools,
+        ToolPermission::all_enabled()
+    );
 
     // Explicit tool scope persists and is returned verbatim on consume.
     let explicit_perm = SessionPermission {
@@ -1111,6 +1145,7 @@ async fn session_grant_spki_binding_least_privilege_replay_and_revoke() {
     assert_eq!(consumed.target_device_id, "dev-host-p0");
     assert_eq!(consumed.controller_spki_sha256.as_deref(), Some(spki_a));
     assert_eq!(consumed.allowed_permissions, explicit_perm);
+    assert_eq!(consumed.expires_at, Some(tool_grant.expires_at));
 
     // Immediate replay MUST fail (401).
     let replay = client
@@ -2718,5 +2753,360 @@ async fn consume_session_grant_rejects_deleted_target_device() {
         consume_resp.status(),
         reqwest::StatusCode::FORBIDDEN,
         "consuming grant for a deleted target device must be rejected with 403 Forbidden"
+    );
+}
+
+/// N01 regression: tool-only `POST /api/v1/sessions` requests (including legacy callers passing
+/// `view_only: true`) MUST preserve all 4 tool kinds intact while enforcing `input = false`,
+/// while legacy `requested_permissions: None` + `view_only: true` remains `view_only()`.
+#[tokio::test]
+async fn n01_tool_only_session_grants_preserve_all_four_tools_and_enforce_view_only_input() {
+    let (http_base, ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-n01@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice N01".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws_host = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_host,
+        "dev-n01-host",
+        "N01 Host",
+        Some("AA:BB:CC:DD:55:01"),
+    )
+    .await;
+
+    let spki = "spki-5151515151515151515151515151515151515151515151515151515151515151";
+
+    let four_tool_scopes: [(&str, ToolPermission); 4] = [
+        (
+            "terminal",
+            ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            },
+        ),
+        (
+            "port_mapping",
+            ToolPermission {
+                port_mapping: true,
+                ..ToolPermission::none()
+            },
+        ),
+        (
+            "file_transfer",
+            ToolPermission {
+                file_upload: true,
+                file_download: true,
+                ..ToolPermission::none()
+            },
+        ),
+        (
+            "clipboard",
+            ToolPermission {
+                clipboard_read: true,
+                clipboard_write: true,
+                ..ToolPermission::none()
+            },
+        ),
+    ];
+
+    for (label, tools) in four_tool_scopes {
+        for view_only_flag in [false, true] {
+            let requested = SessionPermission::tools_only(tools);
+            let grant: SessionGrant = client
+                .post(format!("{http_base}/api/v1/sessions"))
+                .bearer_auth(&alice.access_token)
+                .json(&SessionRequest {
+                    target_device_id: "dev-n01-host".to_string(),
+                    quality: QualityPreset::Balanced,
+                    view_only: view_only_flag,
+                    virtual_display: false,
+                    client_width: 1920,
+                    client_height: 1080,
+                    client_fps: 60,
+                    client_cert_pem: None,
+                    client_unique_id: None,
+                    client_name: None,
+                    controller_spki_sha256: Some(spki.to_string()),
+                    requested_permissions: Some(requested),
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+
+            assert_eq!(
+                grant.allowed_permissions, requested,
+                "tool-only grant ({label}, view_only={view_only_flag}) must preserve requested tools verbatim"
+            );
+            assert!(!grant.allowed_permissions.view);
+            assert!(!grant.allowed_permissions.input);
+
+            let consumed: ConsumeSessionResponse = client
+                .post(format!(
+                    "{http_base}/api/v1/sessions/{}/consume",
+                    grant.session_id
+                ))
+                .bearer_auth(&alice.access_token)
+                .json(&ConsumeSessionRequest {
+                    token: grant.token.clone(),
+                    controller_spki_sha256: Some(spki.to_string()),
+                })
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(consumed.valid);
+            assert_eq!(consumed.allowed_permissions, requested);
+            assert_eq!(consumed.expires_at, Some(grant.expires_at));
+        }
+    }
+
+    // Attempted `view: false, input: true` with a tool must strip `input` while keeping the tool.
+    let stripped_input_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n01-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: Some(SessionPermission {
+                view: false,
+                input: true,
+                tools: ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                },
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!stripped_input_grant.allowed_permissions.view);
+    assert!(!stripped_input_grant.allowed_permissions.input);
+    assert!(stripped_input_grant.allowed_permissions.tools.terminal);
+
+    // `view_only: true` with `view: true, input: true, tools: port_mapping` enforces `input = false`
+    // while keeping `view = true` and `port_mapping = true`.
+    let view_plus_tool: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n01-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: true,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: Some(SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    port_mapping: true,
+                    ..ToolPermission::none()
+                },
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(view_plus_tool.allowed_permissions.view);
+    assert!(!view_plus_tool.allowed_permissions.input);
+    assert!(view_plus_tool.allowed_permissions.tools.port_mapping);
+
+    // Legacy `requested_permissions: None` + `view_only: true` still resolves to `view_only()`.
+    let legacy_vo: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n01-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: true,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(legacy_vo.allowed_permissions, SessionPermission::view_only());
+
+    // Empty scope (`view: false`, zero tools) MUST be rejected with 400 Bad Request.
+    let empty_resp = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n01-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: true,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: Some(SessionPermission {
+                view: false,
+                input: true,
+                tools: ToolPermission::none(),
+            }),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+/// C04 regression: `POST /api/v1/sessions/:id/consume` MUST return the exact authoritative
+/// `grant.expires_at` originally persisted at issuance (never `None` and never a fabricated TTL).
+#[tokio::test]
+async fn c04_consume_session_grant_returns_exact_original_expires_at() {
+    // Use a non-default 17s grant TTL so any fabricated 5-minute expiry is immediately caught.
+    let (http_base, ws_base) = spawn_test_server_with_grant_ttl(17).await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-c04@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice C04".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws_host = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_host,
+        "dev-c04-host",
+        "C04 Host",
+        Some("AA:BB:CC:DD:04:01"),
+    )
+    .await;
+
+    let spki = "spki-0404040404040404040404040404040404040404040404040404040404040404";
+    let before = chrono::Utc::now();
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-c04-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Sleep briefly so `Utc::now()` at consume time differs from issuance time.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let consumed: ConsumeSessionResponse = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: grant.token.clone(),
+            controller_spki_sha256: Some(spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(consumed.valid);
+    assert_eq!(
+        consumed.expires_at,
+        Some(grant.expires_at),
+        "consume must return the exact original grant.expires_at"
+    );
+    let returned_exp = consumed.expires_at.expect("expires_at must be Some");
+    assert!(
+        returned_exp <= before + chrono::Duration::seconds(25),
+        "expires_at ({returned_exp}) must reflect the 17s grant TTL, not a fabricated 5-minute TTL"
     );
 }

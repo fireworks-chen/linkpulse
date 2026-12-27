@@ -2,22 +2,31 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration as StdDuration,
 };
 
 use axum::{
-    extract::{Path as AxumPath, State},
-    http::StatusCode,
+    extract::{
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+        Path as AxumPath, Query, State,
+    },
+    http::{
+        header::{AUTHORIZATION, HOST},
+        HeaderMap, StatusCode,
+    },
+    response::Response,
     routing::{get, post},
     Extension, Json, Router,
 };
 use chrono::{DateTime, Duration, Utc};
+use futures_util::{SinkExt, StreamExt};
 use linkpulse_proto::{CandidateType, ConnectionCandidate, RelayTicket, RelayTicketRequest};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::{
@@ -27,7 +36,18 @@ use crate::{
     AppState,
 };
 
-const DEFAULT_RELAY_URL: &str = "wss://relay.linkpulse.local/v1/bus";
+pub const RELAY_TUNNEL_PATH: &str = "/api/v1/relay/tunnel";
+pub const RELAY_TUNNEL_WS_ALIAS_PATH: &str = "/ws/relay";
+pub const RELAY_PROTOCOL_VERSION: &str = "LP-RELAY-V1";
+pub const RELAY_TICKET_HEADER: &str = "x-linkpulse-relay-ticket";
+pub const RELAY_PROTOCOL_HEADER: &str = "x-linkpulse-protocol";
+pub const RELAY_TICKET_ID_HEADER: &str = "x-linkpulse-ticket-id";
+pub const RELAY_SESSION_ID_HEADER: &str = "x-linkpulse-session-id";
+pub const RELAY_TARGET_DEVICE_HEADER: &str = "x-linkpulse-target-device-id";
+pub const RELAY_CONTROLLER_SPKI_HEADER: &str = "x-linkpulse-controller-spki";
+pub const RELAY_ROLE_HEADER: &str = "x-linkpulse-relay-role";
+
+const DEFAULT_RELAY_URL: &str = "wss://relay.linkpulse.local/api/v1/relay/tunnel";
 const DEFAULT_RELAY_TICKET_TTL_SECS: i64 = 180;
 const MAX_RELAY_TICKET_TTL_SECS: i64 = 300;
 const DEFAULT_CANDIDATES_TTL_SECS: i64 = 600;
@@ -36,6 +56,10 @@ const MAX_CANDIDATES_PER_DEVICE: usize = 32;
 const MAX_DEVICE_ID_LEN: usize = 128;
 const MAX_CANDIDATE_ADDR_LEN: usize = 256;
 const RELAY_TICKET_TOKEN_PREFIX: &str = "lpr1.";
+const RELAY_CHANNEL_CAPACITY: usize = 128;
+const MAX_RELAY_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACTIVE_RELAY_SLOTS: usize = 2048;
+const RELAY_LIVENESS_CHECK_INTERVAL: StdDuration = StdDuration::from_secs(1);
 
 #[derive(Clone)]
 pub struct RelayStore {
@@ -64,75 +88,69 @@ impl RelayStore {
         Self::init(conn)
     }
 
-    fn open_default() -> Self {
-        match resolve_sqlite_path() {
-            Some(path) => match Self::open(&path) {
-                Ok(store) => store,
-                Err(err) => {
-                    tracing::error!(error = %err, ?path, "Failed to open file-backed RelayStore; falling back to in-memory SQLite");
-                    Self::open_in_memory().expect("in-memory relay sqlite")
-                }
-            },
-            None => Self::open_in_memory().expect("in-memory relay sqlite"),
+    pub fn open_shared(conn: Arc<Mutex<Connection>>) -> Result<Self, ApiError> {
+        {
+            let guard = conn
+                .lock()
+                .map_err(|_| ApiError::Database("relay mutex poisoned".to_string()))?;
+            init_relay_schema_on_conn(&guard)?;
         }
+        Ok(Self { conn })
+    }
+
+    pub fn from_database(db: &crate::db::Database) -> Result<Self, ApiError> {
+        Self::open_shared(db.shared_connection())
     }
 
     fn init(conn: Connection) -> Result<Self, ApiError> {
-        conn.busy_timeout(StdDuration::from_secs(5))
-            .map_err(|err| ApiError::Database(err.to_string()))?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
-
-            CREATE TABLE IF NOT EXISTS relay_candidates (
-                user_id TEXT NOT NULL,
-                device_id TEXT NOT NULL,
-                candidates_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, device_id)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_relay_candidates_expires
-                ON relay_candidates(expires_at);
-
-            CREATE TABLE IF NOT EXISTS relay_tickets (
-                ticket_id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                target_device_id TEXT NOT NULL,
-                controller_spki_sha256 TEXT NOT NULL,
-                relay_url TEXT NOT NULL,
-                supports_business_bus INTEGER NOT NULL DEFAULT 1,
-                supports_media_direct INTEGER NOT NULL DEFAULT 0,
-                revoked INTEGER NOT NULL DEFAULT 0,
-                issued_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_relay_tickets_session
-                ON relay_tickets(session_id);
-            ",
-        )
-        .map_err(|err| ApiError::Database(format!("relay schema init failed: {err}")))?;
-
-        // Idempotent migration for pre-existing relay_tickets tables lacking `revoked`.
-        if let Err(err) = conn.execute(
-            "ALTER TABLE relay_tickets ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
-            [],
-        ) {
-            let msg = err.to_string();
-            if !msg.contains("duplicate column name") {
-                return Err(ApiError::Database(format!(
-                    "relay schema migration failed: {msg}"
-                )));
-            }
-        }
-
+        init_relay_schema_on_conn(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    pub fn get_ticket(&self, ticket_id: Uuid) -> Result<Option<(RelayTicket, bool)>, ApiError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("relay mutex poisoned".to_string()))?;
+        conn.query_row(
+            "SELECT ticket_id, session_id, target_device_id, controller_spki_sha256,
+                    relay_url, supports_business_bus, supports_media_direct, revoked, expires_at
+             FROM relay_tickets
+             WHERE ticket_id = ?1",
+            params![ticket_id.to_string()],
+            map_relay_ticket_row,
+        )
+        .optional()
+        .map_err(|err| ApiError::Database(err.to_string()))
+    }
+
+    pub fn list_tickets_for_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<(RelayTicket, bool)>, ApiError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("relay mutex poisoned".to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT ticket_id, session_id, target_device_id, controller_spki_sha256,
+                        relay_url, supports_business_bus, supports_media_direct, revoked, expires_at
+                 FROM relay_tickets
+                 WHERE session_id = ?1
+                 ORDER BY issued_at DESC",
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        let rows = stmt
+            .query_map(params![session_id.to_string()], map_relay_ticket_row)
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| ApiError::Database(err.to_string()))?);
+        }
+        Ok(out)
     }
 
     pub fn record_ticket(
@@ -314,27 +332,297 @@ pub struct RelayCandidatesResponse {
     pub expires_at: DateTime<Utc>,
 }
 
-/// P4 cross-network candidate signaling and SPKI-bound business-bus relay ticket endpoints.
-pub fn routes() -> Router<AppState> {
-    routes_with_store(RelayStore::open_default())
+#[derive(Clone)]
+enum RelayStoreSlot {
+    Explicit(RelayStore),
+    SharedFromState {
+        initialized_instance_id: Arc<Mutex<Option<String>>>,
+    },
 }
 
-/// Builds the cross-network relay sub-router backed by an explicit [`RelayStore`].
-pub fn routes_with_store(store: RelayStore) -> Router<AppState> {
+impl RelayStoreSlot {
+    fn resolve(&self, db: &crate::db::Database) -> Result<RelayStore, ApiError> {
+        match self {
+            Self::Explicit(store) => Ok(store.clone()),
+            Self::SharedFromState {
+                initialized_instance_id,
+            } => {
+                let conn = db.shared_connection();
+                let mut init_guard = initialized_instance_id
+                    .lock()
+                    .map_err(|_| ApiError::Database("relay init mutex poisoned".to_string()))?;
+                if init_guard.as_deref() != Some(db.instance_id()) {
+                    {
+                        let conn_guard = conn.lock().map_err(|_| {
+                            ApiError::Database("relay mutex poisoned".to_string())
+                        })?;
+                        init_relay_schema_on_conn(&conn_guard)?;
+                    }
+                    *init_guard = Some(db.instance_id().to_string());
+                }
+                Ok(RelayStore { conn })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPeerRole {
+    Controller,
+    Host,
+}
+
+type RelaySlotKey = (Uuid, Uuid);
+
+struct RelaySlotGuard {
+    slots: Arc<Mutex<HashMap<RelaySlotKey, RelaySlotEntry>>>,
+    key: RelaySlotKey,
+    slot_id: Uuid,
+}
+
+impl Drop for RelaySlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slots.lock() {
+            let should_remove = guard
+                .get(&self.key)
+                .is_some_and(|entry| entry.slot_id() == self.slot_id);
+            if should_remove {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+enum RelaySlotEntry {
+    Waiting {
+        slot_id: Uuid,
+        waiting_role: RelayPeerRole,
+        peer_outbound_tx: mpsc::Sender<Vec<u8>>,
+        peer_inbound_rx: mpsc::Receiver<Vec<u8>>,
+        shutdown_tx: watch::Sender<bool>,
+        guard: Arc<RelaySlotGuard>,
+    },
+    Active {
+        slot_id: Uuid,
+    },
+}
+
+impl RelaySlotEntry {
+    fn slot_id(&self) -> Uuid {
+        match self {
+            Self::Waiting { slot_id, .. } | Self::Active { slot_id } => *slot_id,
+        }
+    }
+}
+
+struct RelaySlotHandle {
+    slot_id: Uuid,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    inbound_rx: mpsc::Receiver<Vec<u8>>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    _guard: Arc<RelaySlotGuard>,
+}
+
+#[derive(Clone, Default)]
+pub struct RelayTunnelHub {
+    slots: Arc<Mutex<HashMap<RelaySlotKey, RelaySlotEntry>>>,
+}
+
+impl RelayTunnelHub {
+    fn check_slot_available(
+        &self,
+        key: RelaySlotKey,
+        role: RelayPeerRole,
+    ) -> Result<(), ApiError> {
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|_| ApiError::Internal("relay hub mutex poisoned".to_string()))?;
+        if let Some(existing) = guard.get(&key) {
+            match existing {
+                RelaySlotEntry::Waiting {
+                    waiting_role,
+                    shutdown_tx,
+                    ..
+                } => {
+                    if *shutdown_tx.borrow() {
+                        guard.remove(&key);
+                        return Ok(());
+                    }
+                    if *waiting_role == role {
+                        return Err(ApiError::Conflict(
+                            "该中转票据同角色连接已存在，拒绝重复接入".to_string(),
+                        ));
+                    }
+                    return Ok(());
+                }
+                RelaySlotEntry::Active { .. } => {
+                    return Err(ApiError::Conflict(
+                        "该中转票据隧道已配对建立，拒绝第三方重复接入".to_string(),
+                    ));
+                }
+            }
+        }
+        if guard.len() >= MAX_ACTIVE_RELAY_SLOTS {
+            return Err(ApiError::TooManyRequests(
+                "中转隧道活跃会话数已达上限，请稍后再试".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn join_or_create_slot(
+        &self,
+        key: RelaySlotKey,
+        role: RelayPeerRole,
+    ) -> Result<RelaySlotHandle, ApiError> {
+        let mut guard = self
+            .slots
+            .lock()
+            .map_err(|_| ApiError::Internal("relay hub mutex poisoned".to_string()))?;
+
+        if let Some(existing) = guard.get(&key) {
+            let remove_stale = matches!(
+                existing,
+                RelaySlotEntry::Waiting { shutdown_tx, .. } if *shutdown_tx.borrow()
+            );
+            if remove_stale {
+                guard.remove(&key);
+            }
+        }
+
+        if let Some(existing) = guard.remove(&key) {
+            match existing {
+                RelaySlotEntry::Waiting {
+                    slot_id,
+                    waiting_role,
+                    peer_outbound_tx,
+                    peer_inbound_rx,
+                    shutdown_tx,
+                    guard: slot_guard,
+                } => {
+                    if waiting_role == role {
+                        // Restore waiting slot untouched and reject duplicate role.
+                        guard.insert(
+                            key,
+                            RelaySlotEntry::Waiting {
+                                slot_id,
+                                waiting_role,
+                                peer_outbound_tx,
+                                peer_inbound_rx,
+                                shutdown_tx,
+                                guard: slot_guard,
+                            },
+                        );
+                        return Err(ApiError::Conflict(
+                            "该中转票据同角色连接已存在，拒绝重复接入".to_string(),
+                        ));
+                    }
+                    guard.insert(key, RelaySlotEntry::Active { slot_id });
+                    let shutdown_rx = shutdown_tx.subscribe();
+                    return Ok(RelaySlotHandle {
+                        slot_id,
+                        outbound_tx: peer_outbound_tx,
+                        inbound_rx: peer_inbound_rx,
+                        shutdown_tx,
+                        shutdown_rx,
+                        _guard: slot_guard,
+                    });
+                }
+                RelaySlotEntry::Active { slot_id } => {
+                    guard.insert(key, RelaySlotEntry::Active { slot_id });
+                    return Err(ApiError::Conflict(
+                        "该中转票据隧道已配对建立，拒绝第三方重复接入".to_string(),
+                    ));
+                }
+            }
+        }
+
+        if guard.len() >= MAX_ACTIVE_RELAY_SLOTS {
+            return Err(ApiError::TooManyRequests(
+                "中转隧道活跃会话数已达上限，请稍后再试".to_string(),
+            ));
+        }
+
+        let slot_id = Uuid::new_v4();
+        let (a_to_b_tx, a_to_b_rx) = mpsc::channel::<Vec<u8>>(RELAY_CHANNEL_CAPACITY);
+        let (b_to_a_tx, b_to_a_rx) = mpsc::channel::<Vec<u8>>(RELAY_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let slot_guard = Arc::new(RelaySlotGuard {
+            slots: Arc::clone(&self.slots),
+            key,
+            slot_id,
+        });
+
+        guard.insert(
+            key,
+            RelaySlotEntry::Waiting {
+                slot_id,
+                waiting_role: role,
+                peer_outbound_tx: b_to_a_tx,
+                peer_inbound_rx: a_to_b_rx,
+                shutdown_tx: shutdown_tx.clone(),
+                guard: Arc::clone(&slot_guard),
+            },
+        );
+
+        Ok(RelaySlotHandle {
+            slot_id,
+            outbound_tx: a_to_b_tx,
+            inbound_rx: b_to_a_rx,
+            shutdown_tx,
+            shutdown_rx,
+            _guard: slot_guard,
+        })
+    }
+
+    fn cancel_waiting_slot(&self, key: RelaySlotKey, slot_id: Uuid) {
+        if let Ok(mut guard) = self.slots.lock() {
+            let is_matching_waiting = matches!(
+                guard.get(&key),
+                Some(RelaySlotEntry::Waiting { slot_id: existing_id, .. }) if *existing_id == slot_id
+            );
+            if is_matching_waiting {
+                guard.remove(&key);
+            }
+        }
+    }
+}
+
+fn routes_with_slot(slot: RelayStoreSlot) -> Router<AppState> {
     Router::new()
         .route("/api/v1/relay/ticket", post(issue_relay_ticket))
         .route("/api/v1/relay/ticket/verify", post(verify_relay_ticket))
         .route("/api/v1/relay/candidates", post(report_candidates))
         .route("/api/v1/relay/candidates/{device_id}", get(get_candidates))
-        .layer(Extension(store))
+        .route(RELAY_TUNNEL_PATH, get(ws_relay_tunnel))
+        .route(RELAY_TUNNEL_WS_ALIAS_PATH, get(ws_relay_tunnel))
+        .layer(Extension(slot))
+        .layer(Extension(RelayTunnelHub::default()))
+}
+
+/// P4 cross-network candidate signaling, SPKI-bound business-bus relay ticket APIs, and the
+/// authenticated opaque TLS 1.3 mTLS WebSocket relay tunnel (`/api/v1/relay/tunnel`, `/ws/relay`).
+pub fn routes() -> Router<AppState> {
+    routes_with_slot(RelayStoreSlot::SharedFromState {
+        initialized_instance_id: Arc::new(Mutex::new(None)),
+    })
+}
+
+/// Builds the cross-network relay sub-router backed by an explicit [`RelayStore`].
+pub fn routes_with_store(store: RelayStore) -> Router<AppState> {
+    routes_with_slot(RelayStoreSlot::Explicit(store))
 }
 
 async fn issue_relay_ticket(
     State(state): State<AppState>,
-    Extension(store): Extension<RelayStore>,
+    Extension(slot): Extension<RelayStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
+    headers: HeaderMap,
     Json(req): Json<RelayTicketRequest>,
 ) -> Result<(StatusCode, Json<RelayTicket>), ApiError> {
+    let store = slot.resolve(&state.db)?;
     let target_device_id = validate_device_id(&req.target_device_id)?;
     let controller_spki_sha256 = validate_spki_sha256(&req.controller_spki_sha256)?;
     if req.session_id.is_nil() {
@@ -367,11 +655,7 @@ async fn issue_relay_ticket(
             "关联会话授权已过期，拒绝签发中转票据".to_string(),
         ));
     }
-    let relay_url = std::env::var("LINKPULSE_RELAY_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_RELAY_URL.to_string());
+    let relay_url = resolve_relay_tunnel_url(&headers);
 
     // Honest architectural boundary: the Control Server business relay carries ONLY
     // the encrypted `:48191` host business bus (`supports_business_bus = true`) and
@@ -393,13 +677,18 @@ async fn issue_relay_ticket(
     Ok((StatusCode::CREATED, Json(ticket)))
 }
 
-async fn verify_relay_ticket(
-    State(state): State<AppState>,
-    Extension(store): Extension<RelayStore>,
-    AuthenticatedUser(_user): AuthenticatedUser,
-    Json(req): Json<VerifyRelayTicketRequest>,
-) -> Result<Json<VerifyRelayTicketResponse>, ApiError> {
-    let ticket = &req.ticket;
+/// Verifies a signed [`RelayTicket`] against cryptographic HMAC signature, honest business-only
+/// capability bounds, ticket revocation/expiry, SPKI/session/target bindings, and live
+/// [`SessionGrantRecord`] validity (`min(ticket.expires_at, grant.expires_at)`).
+pub fn verify_relay_ticket_for_state(
+    state: &AppState,
+    store: &RelayStore,
+    ticket: &RelayTicket,
+    expected_controller_spki_sha256: Option<&str>,
+    expected_target_device_id: Option<&str>,
+    expected_session_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<(VerifyRelayTicketResponse, SessionGrantRecord), ApiError> {
     if ticket.ticket_id.is_nil()
         || ticket.session_id.is_nil()
         || ticket.target_device_id.trim().is_empty()
@@ -423,13 +712,12 @@ async fn verify_relay_ticket(
         ));
     }
 
-    let signing_key = derive_server_relay_signing_key(&state)?;
+    let signing_key = derive_server_relay_signing_key(state)?;
     let expected_token = sign_relay_ticket(&signing_key, ticket);
     if !ct_eq_bytes(ticket.token.as_bytes(), expected_token.as_bytes()) {
         return Err(ApiError::Unauthorized("中转票据签名校验失败".to_string()));
     }
 
-    let now = Utc::now();
     if ticket.expires_at <= now {
         return Err(ApiError::Unauthorized("中转票据已过期".to_string()));
     }
@@ -437,7 +725,7 @@ async fn verify_relay_ticket(
         return Err(ApiError::Forbidden("中转票据已被撤销".to_string()));
     }
 
-    if let Some(expected_spki) = req.expected_controller_spki_sha256.as_deref() {
+    if let Some(expected_spki) = expected_controller_spki_sha256 {
         let trimmed = expected_spki.trim();
         if trimmed.is_empty()
             || !ct_eq_bytes(ticket.controller_spki_sha256.as_bytes(), trimmed.as_bytes())
@@ -448,7 +736,7 @@ async fn verify_relay_ticket(
         }
     }
 
-    if let Some(expected_target) = req.expected_target_device_id.as_deref() {
+    if let Some(expected_target) = expected_target_device_id {
         let trimmed = expected_target.trim();
         if trimmed.is_empty() || ticket.target_device_id != trimmed {
             return Err(ApiError::Forbidden(
@@ -457,7 +745,7 @@ async fn verify_relay_ticket(
         }
     }
 
-    if let Some(expected_session_id) = req.expected_session_id {
+    if let Some(expected_session_id) = expected_session_id {
         if ticket.session_id != expected_session_id {
             return Err(ApiError::Forbidden(
                 "中转票据与会话 ID 不匹配".to_string(),
@@ -498,8 +786,23 @@ async fn verify_relay_ticket(
         ));
     }
 
+    if let Some(device) = state
+        .db
+        .get_device_for_user(&grant.user_id, &grant.target_device_id)?
+    {
+        if !device.allow_remote {
+            return Err(ApiError::Forbidden(
+                "目标设备已关闭「允许本机被远程」开关，中转票据失效".to_string(),
+            ));
+        }
+    }
+
     let effective_expires_at = ticket.expires_at.min(grant.expires_at);
-    Ok(Json(VerifyRelayTicketResponse {
+    if effective_expires_at <= now {
+        return Err(ApiError::Unauthorized("中转票据或会话授权已过期".to_string()));
+    }
+
+    let response = VerifyRelayTicketResponse {
         valid: true,
         ticket_id: ticket.ticket_id,
         session_id: ticket.session_id,
@@ -508,15 +811,626 @@ async fn verify_relay_ticket(
         expires_at: effective_expires_at,
         supports_business_bus: ticket.supports_business_bus,
         supports_media_direct: ticket.supports_media_direct,
+    };
+    Ok((response, grant))
+}
+
+async fn verify_relay_ticket(
+    State(state): State<AppState>,
+    Extension(slot): Extension<RelayStoreSlot>,
+    AuthenticatedUser(_user): AuthenticatedUser,
+    Json(req): Json<VerifyRelayTicketRequest>,
+) -> Result<Json<VerifyRelayTicketResponse>, ApiError> {
+    let store = slot.resolve(&state.db)?;
+    let (response, _grant) = verify_relay_ticket_for_state(
+        &state,
+        &store,
+        &req.ticket,
+        req.expected_controller_spki_sha256.as_deref(),
+        req.expected_target_device_id.as_deref(),
+        req.expected_session_id,
+        Utc::now(),
+    )?;
+    Ok(Json(response))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RelayTunnelQuery {
+    #[serde(default)]
+    ticket_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    target_device_id: Option<String>,
+    #[serde(default)]
+    controller_spki_sha256: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+struct RelayTunnelCredentials {
+    ticket_token: String,
+    ticket_id: Option<Uuid>,
+    session_id: Uuid,
+    target_device_id: Option<String>,
+    controller_spki_sha256: String,
+    role: RelayPeerRole,
+    caller_jwt: Option<String>,
+}
+
+/// Production WebSocket business-bus relay tunnel endpoint (`/api/v1/relay/tunnel` and `/ws/relay`).
+///
+/// Authenticates `LP-RELAY-V1` / `X-LinkPulse-Relay-Ticket` + `session_id` + `controller_spki_sha256`
+/// against signed ticket state and live `session_grants` expiry/revocation BEFORE WebSocket upgrade,
+/// pairs host and controller sockets by `(ticket_id, session_id)` with a hard
+/// `min(ticket.expires_at, grant.expires_at)` timeout and instant revocation teardown, and relays
+/// opaque TLS 1.3 mTLS binary frames end-to-end without terminating TLS.
+async fn ws_relay_tunnel(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Extension(slot): Extension<RelayStoreSlot>,
+    Extension(hub): Extension<RelayTunnelHub>,
+    headers: HeaderMap,
+    Query(query): Query<RelayTunnelQuery>,
+) -> Result<Response, ApiError> {
+    let store = slot.resolve(&state.db)?;
+    let creds = extract_relay_tunnel_credentials(&headers, &query)?;
+    let now = Utc::now();
+
+    let mut stored_ticket = match creds.ticket_id {
+        Some(ticket_id) => {
+            let Some((ticket, _revoked)) = store.get_ticket(ticket_id)? else {
+                return Err(ApiError::Unauthorized("未知或无效的中转票据".to_string()));
+            };
+            ticket
+        }
+        None => {
+            let signing_key = derive_server_relay_signing_key(&state)?;
+            let candidates = store.list_tickets_for_session(creds.session_id)?;
+            candidates
+                .into_iter()
+                .map(|(t, _)| t)
+                .find(|t| {
+                    let expected = sign_relay_ticket(&signing_key, t);
+                    ct_eq_bytes(expected.as_bytes(), creds.ticket_token.as_bytes())
+                })
+                .ok_or_else(|| {
+                    ApiError::Unauthorized("中转票据无效或签名校验失败".to_string())
+                })?
+        }
+    };
+    stored_ticket.token = creds.ticket_token.clone();
+
+    let (verified, grant) = verify_relay_ticket_for_state(
+        &state,
+        &store,
+        &stored_ticket,
+        Some(&creds.controller_spki_sha256),
+        creds.target_device_id.as_deref(),
+        Some(creds.session_id),
+        now,
+    )?;
+
+    // Optional defense-in-depth: if caller also attached a user Bearer JWT alongside
+    // `X-LinkPulse-Relay-Ticket`, verify account authorization for the requested role.
+    if let Some(ref jwt) = creds.caller_jwt {
+        let user = state.auth.verify_token(jwt)?;
+        let authorized = match creds.role {
+            RelayPeerRole::Host => user.user_id == grant.user_id,
+            RelayPeerRole::Controller => {
+                user.user_id == grant.user_id
+                    || grant
+                        .redeemer_user_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        == Some(user.user_id.as_str())
+            }
+        };
+        if !authorized {
+            return Err(ApiError::Forbidden(
+                "当前账号无权以该角色接入此中转隧道".to_string(),
+            ));
+        }
+    }
+
+    let slot_key = (verified.ticket_id, verified.session_id);
+    hub.check_slot_available(slot_key, creds.role)?;
+
+    // Subscribe to revocation broadcasts BEFORE WebSocket upgrade to avoid any race window.
+    let revocation_rx = state.db.subscribe_session_revocations();
+    let effective_expires_at = verified.expires_at;
+    let role = creds.role;
+
+    Ok(ws.on_upgrade(move |socket| {
+        handle_relay_tunnel_socket(
+            socket,
+            state,
+            store,
+            hub,
+            slot_key,
+            role,
+            effective_expires_at,
+            revocation_rx,
+        )
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_relay_tunnel_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    store: RelayStore,
+    hub: RelayTunnelHub,
+    slot_key: RelaySlotKey,
+    role: RelayPeerRole,
+    effective_expires_at: DateTime<Utc>,
+    mut revocation_rx: broadcast::Receiver<Uuid>,
+) {
+    let (ticket_id, session_id) = slot_key;
+
+    if !is_relay_session_still_live(&state, &store, ticket_id, session_id, effective_expires_at) {
+        let _ = socket.send(WsMessage::Close(None)).await;
+        return;
+    }
+
+    let remaining = match (effective_expires_at - Utc::now()).to_std() {
+        Ok(dur) if !dur.is_zero() => dur,
+        _ => {
+            let _ = socket.send(WsMessage::Close(None)).await;
+            return;
+        }
+    };
+
+    let Ok(slot_handle) = hub.join_or_create_slot(slot_key, role) else {
+        let _ = socket.send(WsMessage::Close(None)).await;
+        return;
+    };
+
+    let RelaySlotHandle {
+        slot_id,
+        outbound_tx,
+        mut inbound_rx,
+        shutdown_tx,
+        mut shutdown_rx,
+        _guard,
+    } = slot_handle;
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let deadline_sleep = tokio::time::sleep(remaining);
+    tokio::pin!(deadline_sleep);
+    let mut liveness_ticker = tokio::time::interval(RELAY_LIVENESS_CHECK_INTERVAL);
+    liveness_ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut deadline_sleep => {
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            rev = revocation_rx.recv() => {
+                match rev {
+                    Ok(revoked_sid) if revoked_sid == session_id => {
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !is_relay_session_still_live(&state, &store, ticket_id, session_id, effective_expires_at) {
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                }
+            }
+            _ = liveness_ticker.tick() => {
+                if !is_relay_session_still_live(&state, &store, ticket_id, session_id, effective_expires_at) {
+                    let _ = shutdown_tx.send(true);
+                    break;
+                }
+            }
+            from_peer = inbound_rx.recv() => {
+                match from_peer {
+                    Some(bytes) => {
+                        if ws_tx.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Binary(data))) => {
+                        if data.len() > MAX_RELAY_FRAME_BYTES {
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                        let mut payload = Some(data.to_vec());
+                        let send_ok = loop {
+                            let to_send = payload.take().expect("relay frame payload");
+                            let send_fut = outbound_tx.reserve();
+                            tokio::select! {
+                                biased;
+                                _ = &mut deadline_sleep => break false,
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break false;
+                                    }
+                                    payload = Some(to_send);
+                                }
+                                rev = revocation_rx.recv() => {
+                                    match rev {
+                                        Ok(revoked_sid) if revoked_sid == session_id => break false,
+                                        Ok(_) => {
+                                            payload = Some(to_send);
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                                            if !is_relay_session_still_live(&state, &store, ticket_id, session_id, effective_expires_at) {
+                                                break false;
+                                            }
+                                            payload = Some(to_send);
+                                        }
+                                        Err(broadcast::error::RecvError::Closed) => break false,
+                                    }
+                                }
+                                permit = send_fut => {
+                                    match permit {
+                                        Ok(permit) => {
+                                            permit.send(to_send);
+                                            break true;
+                                        }
+                                        Err(_) => break false,
+                                    }
+                                }
+                            }
+                        };
+                        if !send_ok {
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(_)))
+                    | Some(Ok(WsMessage::Text(_)))
+                    | Some(Err(_))
+                    | None => {
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    hub.cancel_waiting_slot(slot_key, slot_id);
+    let _ = ws_tx.send(WsMessage::Close(None)).await;
+    drop(_guard);
+}
+
+fn is_relay_session_still_live(
+    state: &AppState,
+    store: &RelayStore,
+    ticket_id: Uuid,
+    session_id: Uuid,
+    effective_expires_at: DateTime<Utc>,
+) -> bool {
+    let now = Utc::now();
+    if effective_expires_at <= now {
+        return false;
+    }
+    if store.is_ticket_revoked(ticket_id).unwrap_or(true) {
+        return false;
+    }
+    let Ok(Some(grant)) = state.db.get_session_grant(session_id) else {
+        return false;
+    };
+    !grant.revoked && grant.expires_at > now
+}
+
+fn extract_relay_tunnel_credentials(
+    headers: &HeaderMap,
+    query: &RelayTunnelQuery,
+) -> Result<RelayTunnelCredentials, ApiError> {
+    let header_str = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    if let Some(proto) = header_str(RELAY_PROTOCOL_HEADER) {
+        if proto != RELAY_PROTOCOL_VERSION {
+            return Err(ApiError::BadRequest(format!(
+                "不支持的中转握手协议版本: {proto}"
+            )));
+        }
+    }
+
+    let auth_bearer = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut ticket_token: Option<String> = None;
+    let mut preamble_ticket_id: Option<Uuid> = None;
+    let mut preamble_session_id: Option<Uuid> = None;
+    let mut preamble_target_device_id: Option<String> = None;
+    let mut preamble_spki: Option<String> = None;
+    let mut caller_jwt: Option<String> = None;
+
+    if let Some(raw_ticket_hdr) = header_str(RELAY_TICKET_HEADER) {
+        if raw_ticket_hdr.starts_with(RELAY_PROTOCOL_VERSION) {
+            let parts: Vec<&str> = raw_ticket_hdr.split_whitespace().collect();
+            if parts.len() != 6 || parts[0] != RELAY_PROTOCOL_VERSION {
+                return Err(ApiError::Unauthorized(
+                    "无效的 LP-RELAY-V1 中转票据握手头".to_string(),
+                ));
+            }
+            let tid = Uuid::parse_str(parts[1])
+                .map_err(|_| ApiError::Unauthorized("无效的 ticket_id".to_string()))?;
+            let sid = Uuid::parse_str(parts[2])
+                .map_err(|_| ApiError::Unauthorized("无效的 session_id".to_string()))?;
+            if tid.is_nil() || sid.is_nil() {
+                return Err(ApiError::Unauthorized(
+                    "ticket_id 与 session_id 不能为全零 UUID".to_string(),
+                ));
+            }
+            preamble_ticket_id = Some(tid);
+            preamble_session_id = Some(sid);
+            preamble_target_device_id = Some(validate_device_id(parts[3])?);
+            preamble_spki = Some(validate_spki_sha256(parts[4])?);
+            ticket_token = Some(parts[5].to_string());
+        } else {
+            ticket_token = Some(raw_ticket_hdr);
+        }
+        if let Some(bearer) = auth_bearer {
+            if !bearer.starts_with(RELAY_TICKET_TOKEN_PREFIX) {
+                caller_jwt = Some(bearer);
+            }
+        }
+    } else if let Some(bearer) = auth_bearer {
+        if bearer.starts_with(RELAY_TICKET_TOKEN_PREFIX) {
+            ticket_token = Some(bearer);
+        } else {
+            return Err(ApiError::Unauthorized(
+                "缺少有效的中转票据令牌（LP-RELAY-V1 / X-LinkPulse-Relay-Ticket）".to_string(),
+            ));
+        }
+    }
+
+    let ticket_token = ticket_token
+        .filter(|tok| tok.starts_with(RELAY_TICKET_TOKEN_PREFIX))
+        .ok_or_else(|| {
+            ApiError::Unauthorized(
+                "缺少有效的中转票据令牌（LP-RELAY-V1 / X-LinkPulse-Relay-Ticket）".to_string(),
+            )
+        })?;
+
+    let explicit_ticket_id = match header_str(RELAY_TICKET_ID_HEADER)
+        .or_else(|| query.ticket_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+    {
+        Some(raw) => {
+            let parsed = Uuid::parse_str(&raw)
+                .map_err(|_| ApiError::Unauthorized("无效的 ticket_id".to_string()))?;
+            if parsed.is_nil() {
+                return Err(ApiError::Unauthorized("ticket_id 不能为全零 UUID".to_string()));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let ticket_id = match (preamble_ticket_id, explicit_ticket_id) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::Forbidden("中转票据 ticket_id 不一致".to_string()));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
+
+    let explicit_session_id = match header_str(RELAY_SESSION_ID_HEADER)
+        .or_else(|| query.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+    {
+        Some(raw) => {
+            let parsed = Uuid::parse_str(&raw)
+                .map_err(|_| ApiError::Unauthorized("无效的 session_id".to_string()))?;
+            if parsed.is_nil() {
+                return Err(ApiError::Unauthorized("session_id 不能为全零 UUID".to_string()));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let session_id = match (preamble_session_id, explicit_session_id) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::Forbidden("中转票据 session_id 不一致".to_string()));
+        }
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => {
+            return Err(ApiError::Unauthorized("缺少必需的 session_id".to_string()));
+        }
+    };
+
+    let explicit_spki = match header_str(RELAY_CONTROLLER_SPKI_HEADER)
+        .or_else(|| header_str("x-linkpulse-controller-spki-sha256"))
+        .or_else(|| {
+            query
+                .controller_spki_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        }) {
+        Some(raw) => Some(
+            validate_spki_sha256(&raw)
+                .map_err(|_| ApiError::Unauthorized("无效的 controller_spki_sha256".to_string()))?,
+        ),
+        None => None,
+    };
+    let controller_spki_sha256 = match (preamble_spki, explicit_spki) {
+        (Some(a), Some(b)) if !ct_eq_bytes(a.as_bytes(), b.as_bytes()) => {
+            return Err(ApiError::Forbidden(
+                "中转票据 controller_spki_sha256 不一致".to_string(),
+            ));
+        }
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => {
+            return Err(ApiError::Unauthorized(
+                "缺少必需的 controller_spki_sha256".to_string(),
+            ));
+        }
+    };
+
+    let explicit_target = match header_str(RELAY_TARGET_DEVICE_HEADER).or_else(|| {
+        query
+            .target_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }) {
+        Some(raw) => Some(validate_device_id(&raw)?),
+        None => None,
+    };
+    let target_device_id = match (preamble_target_device_id, explicit_target) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::Forbidden(
+                "中转票据 target_device_id 不一致".to_string(),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
+
+    let role_raw = header_str(RELAY_ROLE_HEADER)
+        .or_else(|| header_str("x-linkpulse-role"))
+        .or_else(|| {
+            query
+                .role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    let role = match role_raw.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("controller") => RelayPeerRole::Controller,
+        Some("host") => RelayPeerRole::Host,
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "无效的中转对端角色 role={other}（仅允许 controller 或 host）"
+            )));
+        }
+    };
+
+    Ok(RelayTunnelCredentials {
+        ticket_token,
+        ticket_id,
+        session_id,
+        target_device_id,
+        controller_spki_sha256,
+        role,
+        caller_jwt,
+    })
+}
+
+fn resolve_relay_tunnel_url(headers: &HeaderMap) -> String {
+    if let Ok(explicit) = std::env::var("LINKPULSE_RELAY_URL") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    for env_key in ["LINKPULSE_PUBLIC_URL", "LINKPULSE_SERVER_URL"] {
+        if let Ok(base) = std::env::var(env_key) {
+            if let Some(url) = build_ws_tunnel_url_from_base(&base) {
+                return url;
+            }
+        }
+    }
+
+    if let Some(host) = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| {
+            !h.is_empty()
+                && !h
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
+        })
+    {
+        let forwarded_proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        let scheme = if forwarded_proto.eq_ignore_ascii_case("https")
+            || forwarded_proto.eq_ignore_ascii_case("wss")
+        {
+            "wss"
+        } else {
+            "ws"
+        };
+        return format!("{scheme}://{host}{RELAY_TUNNEL_PATH}");
+    }
+
+    DEFAULT_RELAY_URL.to_string()
+}
+
+fn build_ws_tunnel_url_from_base(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    if ws_base.ends_with(RELAY_TUNNEL_PATH) || ws_base.ends_with(RELAY_TUNNEL_WS_ALIAS_PATH) {
+        Some(ws_base)
+    } else {
+        Some(format!("{ws_base}{RELAY_TUNNEL_PATH}"))
+    }
 }
 
 async fn report_candidates(
     State(state): State<AppState>,
-    Extension(store): Extension<RelayStore>,
+    Extension(slot): Extension<RelayStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
     Json(req): Json<ReportRelayCandidatesRequest>,
 ) -> Result<Json<RelayCandidatesResponse>, ApiError> {
+    let store = slot.resolve(&state.db)?;
     let device_id = validate_device_id(&req.device_id)?;
     if req.candidates.len() > MAX_CANDIDATES_PER_DEVICE {
         return Err(ApiError::BadRequest(format!(
@@ -554,10 +1468,11 @@ async fn report_candidates(
 
 async fn get_candidates(
     State(state): State<AppState>,
-    Extension(store): Extension<RelayStore>,
+    Extension(slot): Extension<RelayStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
     AxumPath(device_id): AxumPath<String>,
 ) -> Result<Json<RelayCandidatesResponse>, ApiError> {
+    let store = slot.resolve(&state.db)?;
     let device_id = validate_device_id(&device_id)?;
     let Some(_) = state.db.get_device_for_user(&user.user_id, &device_id)? else {
         return Err(ApiError::NotFound(
@@ -620,10 +1535,17 @@ fn authorize_relay_target(
     }
 
     // Cross-account remote assist path: allow issuing a relay ticket ONLY when a valid,
-    // unexpired, non-revoked SessionGrant exists targeting `target_device_id` and explicitly
-    // bound to `controller_spki_sha256`, and the host device still has `allow_remote = true`.
+    // unexpired, non-revoked SessionGrant exists targeting `target_device_id`, explicitly
+    // bound to BOTH `redeemer_user_id == user_id` and `controller_spki_sha256`, and the host
+    // device still has `allow_remote = true`.
     if let Some(grant) = state.db.get_session_grant(session_id)? {
-        if grant.target_device_id == target_device_id {
+        if grant.target_device_id == target_device_id
+            && grant
+                .redeemer_user_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                == Some(user_id)
+        {
             let Some(host_device) = state
                 .db
                 .get_device_for_user(&grant.user_id, target_device_id)?
@@ -811,27 +1733,85 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn resolve_sqlite_path() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("LINKPULSE_P4_DB_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return (trimmed != ":memory:").then(|| PathBuf::from(trimmed));
+fn init_relay_schema_on_conn(conn: &Connection) -> Result<(), ApiError> {
+    conn.busy_timeout(StdDuration::from_secs(5))
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS relay_candidates (
+            user_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            candidates_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, device_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_relay_candidates_expires
+            ON relay_candidates(expires_at);
+
+        CREATE TABLE IF NOT EXISTS relay_tickets (
+            ticket_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            target_device_id TEXT NOT NULL,
+            controller_spki_sha256 TEXT NOT NULL,
+            relay_url TEXT NOT NULL,
+            supports_business_bus INTEGER NOT NULL DEFAULT 1,
+            supports_media_direct INTEGER NOT NULL DEFAULT 0,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            issued_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_relay_tickets_session
+            ON relay_tickets(session_id);
+        ",
+    )
+    .map_err(|err| ApiError::Database(format!("relay schema init failed: {err}")))?;
+
+    // Idempotent migration for pre-existing relay_tickets tables lacking `revoked`.
+    if let Err(err) = conn.execute(
+        "ALTER TABLE relay_tickets ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+        [],
+    ) {
+        let msg = err.to_string();
+        if !msg.contains("duplicate column name") {
+            return Err(ApiError::Database(format!(
+                "relay schema migration failed: {msg}"
+            )));
         }
     }
-    if let Ok(raw) = std::env::var("LINKPULSE_DB_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return (trimmed != ":memory:").then(|| PathBuf::from(trimmed));
-        }
-    }
-    let is_server_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("linkpulse-server"));
-    if is_server_bin {
-        return Some(PathBuf::from("./data/linkpulse.db"));
-    }
-    None
+    Ok(())
+}
+
+fn map_relay_ticket_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RelayTicket, bool)> {
+    let ticket_id_raw: String = row.get(0)?;
+    let session_id_raw: String = row.get(1)?;
+    let expires_raw: String = row.get(8)?;
+    let ticket_id = Uuid::parse_str(&ticket_id_raw).unwrap_or_else(|_| Uuid::nil());
+    let session_id = Uuid::parse_str(&session_id_raw).unwrap_or_else(|_| Uuid::nil());
+    let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now));
+    let revoked = row.get::<_, i64>(7)? != 0;
+    Ok((
+        RelayTicket {
+            ticket_id,
+            relay_url: row.get(4)?,
+            session_id,
+            target_device_id: row.get(2)?,
+            controller_spki_sha256: row.get(3)?,
+            token: String::new(),
+            expires_at,
+            supports_business_bus: row.get::<_, i64>(5)? != 0,
+            supports_media_direct: row.get::<_, i64>(6)? != 0,
+        },
+        revoked,
+    ))
 }
 
 fn validate_device_id(raw: &str) -> Result<String, ApiError> {
@@ -966,7 +1946,7 @@ mod tests {
             make_signed_ticket(expired_grant_sid, now + Duration::seconds(120));
         let err = verify_relay_ticket(
             State(state.clone()),
-            Extension(store.clone()),
+            Extension(RelayStoreSlot::Explicit(store.clone())),
             AuthenticatedUser(UserProfile {
                 user_id: user.user_id.clone(),
                 account: user.account.clone(),
@@ -1004,7 +1984,7 @@ mod tests {
             .expect("record ticket");
         let ok = verify_relay_ticket(
             State(state.clone()),
-            Extension(store.clone()),
+            Extension(RelayStoreSlot::Explicit(store.clone())),
             AuthenticatedUser(UserProfile {
                 user_id: user.user_id.clone(),
                 account: user.account.clone(),
@@ -1026,7 +2006,7 @@ mod tests {
         assert_eq!(store.revoke_tickets_for_session(live_sid).unwrap(), 1);
         let rev_ticket_err = verify_relay_ticket(
             State(state),
-            Extension(store),
+            Extension(RelayStoreSlot::Explicit(store)),
             AuthenticatedUser(user),
             Json(VerifyRelayTicketRequest {
                 ticket: live_ticket,
