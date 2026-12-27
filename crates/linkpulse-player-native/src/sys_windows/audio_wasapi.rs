@@ -1,12 +1,14 @@
-//! Low-latency Windows WASAPI Shared Event-Driven audio engine with pure-Rust RFC 6716 Opus
-//! decoding (`mousiki`), 15–25ms jitter ring buffer (>40ms overflow drop), Opus PLC underflow
-//! concealment, and `IMMNotificationClient` default output device hot-switching.
+//! Low-latency Windows WASAPI Shared Event-Driven audio engine with reference FFmpeg `libopus`
+//! / pure-Rust `mousiki` RFC 6716 Opus decoding, crossfaded jitter ring buffer, in-band Opus PLC,
+//! zero-drop fractional-phase `LinearStereoResampler`, `THREAD_PRIORITY_TIME_CRITICAL` playback,
+//! and mutex-synchronized `IMMNotificationClient` default output device hot-switching.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use mousiki::{Channels, Decoder as MousikiDecoder};
 use windows::core::{implement, GUID, Interface, PCWSTR};
@@ -32,6 +34,7 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_TIME_CRITICAL,
 };
 
+use crate::sys_windows::decoder_d3d11va::FfmpegOpusDecoder;
 use crate::NativePlayerError;
 
 /// Canonical LinkPulse remote audio stream parameters (48 kHz, 2-channel stereo).
@@ -40,13 +43,14 @@ pub const OPUS_CHANNELS: usize = 2;
 /// Maximum RFC 6716 Opus packet duration is 120 ms = 5760 frames @ 48 kHz.
 const MAX_OPUS_FRAME_SAMPLES: usize = 5760;
 
-/// Target low-latency ring buffer operating point: ~20 ms (15–25 ms window).
+/// Target low-latency ring buffer operating point: ~20 ms (used by default / contract tests).
 pub const TARGET_BUFFER_FRAMES: usize = 960; // 20 ms @ 48 kHz
-/// Overflow ceiling: >40 ms triggers smooth head-drop back to TARGET_BUFFER_FRAMES.
+/// Default overflow ceiling: >40 ms triggers smooth head-drop back to TARGET_BUFFER_FRAMES.
 pub const MAX_BUFFER_FRAMES: usize = 1920; // 40 ms @ 48 kHz
-/// Maximum consecutive PLC packets (10 ms each = 30 ms) before fading smoothly to silence.
-const MAX_CONSECUTIVE_PLC: u32 = 3;
-const PLC_FRAMES: usize = 480; // 10 ms @ 48 kHz
+/// Runtime live-playback target (~30 ms) and overflow ceiling (~80 ms) to absorb Wi-Fi &
+/// macOS CoreAudio Process Tap packet bursts cleanly without cutting mid-waveform chunks.
+const LIVE_TARGET_BUFFER_FRAMES: usize = 1440; // 30 ms @ 48 kHz
+const LIVE_MAX_BUFFER_FRAMES: usize = 3840; // 80 ms @ 48 kHz
 /// Default per-packet Opus PLC frame duration (5 ms @ 48 kHz, matching Moonlight's Opus framing)
 /// before the first real Opus packet updates `last_frame_size`.
 const DEFAULT_INBAND_PLC_FRAMES: usize = 240;
@@ -55,10 +59,12 @@ const DEFAULT_INBAND_PLC_FRAMES: usize = 240;
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
-/// Interleaved stereo `f32` PCM ring buffer @ 48 kHz with automatic >40 ms latency cap.
+/// Interleaved stereo `f32` PCM ring buffer @ 48 kHz with smooth crossfaded overflow trimming.
 #[derive(Debug)]
 pub struct PcmRingBuffer {
     samples: VecDeque<f32>,
+    target_frames: usize,
+    max_frames: usize,
     dropped_frames: u64,
 }
 
@@ -70,8 +76,15 @@ impl Default for PcmRingBuffer {
 
 impl PcmRingBuffer {
     pub fn new() -> Self {
+        Self::with_limits(TARGET_BUFFER_FRAMES, MAX_BUFFER_FRAMES)
+    }
+
+    pub fn with_limits(target_frames: usize, max_frames: usize) -> Self {
+        let max_f = max_frames.max(target_frames.max(240));
         Self {
-            samples: VecDeque::with_capacity(MAX_BUFFER_FRAMES * OPUS_CHANNELS * 2),
+            samples: VecDeque::with_capacity(max_f * OPUS_CHANNELS * 2),
+            target_frames: target_frames.max(240),
+            max_frames: max_f,
             dropped_frames: 0,
         }
     }
@@ -82,15 +95,15 @@ impl PcmRingBuffer {
         self.samples.len() / OPUS_CHANNELS
     }
 
-    /// Cumulative frames trimmed to prevent latency snowballing (>40 ms).
+    /// Cumulative frames trimmed to prevent latency snowballing.
     #[inline]
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames
     }
 
     /// Appends decoded stereo `f32` samples (length must be a multiple of 2).
-    /// If latency exceeds `MAX_BUFFER_FRAMES` (40 ms), drops oldest frames down to
-    /// `TARGET_BUFFER_FRAMES` (20 ms) with a 16-frame micro-fade to avoid clicks.
+    /// If latency exceeds `max_frames`, drops oldest frames down to `target_frames` with a
+    /// smooth crossfade from the dropped boundary so trims never click.
     pub fn push_stereo_f32(&mut self, interleaved: &[f32]) {
         let frames = interleaved.len() / OPUS_CHANNELS;
         if frames == 0 {
@@ -100,20 +113,26 @@ impl PcmRingBuffer {
             .extend(&interleaved[..frames * OPUS_CHANNELS]);
 
         let current_frames = self.buffered_frames();
-        if current_frames > MAX_BUFFER_FRAMES {
-            let to_drop = current_frames - TARGET_BUFFER_FRAMES;
+        if current_frames > self.max_frames {
+            let to_drop = current_frames - self.target_frames;
+            // Capture the last 64 frames right before the cut for a click-free crossfade.
+            let xfade = 64.min(to_drop).min(self.target_frames);
+            let mut old_tail = [0.0f32; 64 * OPUS_CHANNELS];
+            for i in 0..xfade {
+                let src = (to_drop - xfade + i) * OPUS_CHANNELS;
+                old_tail[i * 2] = self.samples[src];
+                old_tail[i * 2 + 1] = self.samples[src + 1];
+            }
             self.samples.drain(..to_drop * OPUS_CHANNELS);
             self.dropped_frames += to_drop as u64;
 
-            // Gentle 16-frame fade-in at the new head to prevent an audible pop.
-            let fade_frames = 16.min(self.buffered_frames());
-            for i in 0..fade_frames {
-                let gain = (i as f32) / (fade_frames as f32);
+            for i in 0..xfade {
+                let t = (i as f32 + 0.5) / (xfade as f32);
                 if let Some(l) = self.samples.get_mut(i * 2) {
-                    *l *= gain;
+                    *l = old_tail[i * 2] * (1.0 - t) + (*l) * t;
                 }
                 if let Some(r) = self.samples.get_mut(i * 2 + 1) {
-                    *r *= gain;
+                    *r = old_tail[i * 2 + 1] * (1.0 - t) + (*r) * t;
                 }
             }
         }
@@ -121,7 +140,10 @@ impl PcmRingBuffer {
 
     /// Pops up to `max_frames` stereo frames into `dst` (returns actual frames popped).
     pub fn pop_stereo_f32(&mut self, dst: &mut [f32], max_frames: usize) -> usize {
-        let avail = self.buffered_frames().min(max_frames).min(dst.len() / OPUS_CHANNELS);
+        let avail = self
+            .buffered_frames()
+            .min(max_frames)
+            .min(dst.len() / OPUS_CHANNELS);
         for i in 0..(avail * OPUS_CHANNELS) {
             dst[i] = self.samples.pop_front().unwrap_or(0.0);
         }
@@ -134,23 +156,61 @@ impl PcmRingBuffer {
     }
 }
 
-/// Safe pure-Rust RFC 6716 Opus decoder wrapper (48 kHz Stereo).
+enum OpusBackend {
+    FfmpegLibopus(FfmpegOpusDecoder),
+    Mousiki(MousikiDecoder),
+}
+
+/// High-fidelity RFC 6716 Opus decoder wrapper (48 kHz Stereo):
+/// uses official reference Xiph `libopus` via `avcodec-61.dll` when bundled, and falls back
+/// cleanly to pure-Rust `mousiki` when FFmpeg DLLs are absent.
 pub struct OpusAudioDecoder {
-    decoder: MousikiDecoder,
+    backend: OpusBackend,
     scratch: Vec<f32>,
+    last_l: f32,
+    last_r: f32,
     last_frame_size: usize,
 }
 
 impl OpusAudioDecoder {
     pub fn new() -> Result<Self, NativePlayerError> {
-        let decoder = MousikiDecoder::new(OPUS_SAMPLE_RATE, Channels::Stereo).map_err(|e| {
-            NativePlayerError::AudioDecodeFailed(format!("Opus decoder init failed: {e:?}"))
-        })?;
+        let backend = match FfmpegOpusDecoder::try_new() {
+            Ok(ff) => {
+                tracing::info!(
+                    decoder = ff.decoder_name(),
+                    "Initialized reference FFmpeg 7.1 Opus audio decoder (48 kHz Stereo float32)"
+                );
+                OpusBackend::FfmpegLibopus(ff)
+            }
+            Err(reason) => {
+                let decoder = MousikiDecoder::new(OPUS_SAMPLE_RATE, Channels::Stereo).map_err(
+                    |e| {
+                        NativePlayerError::AudioDecodeFailed(format!(
+                            "Opus decoder init failed: {e:?}"
+                        ))
+                    },
+                )?;
+                tracing::info!(
+                    reason,
+                    "Initialized pure-Rust mousiki Opus audio decoder fallback (48 kHz Stereo float32)"
+                );
+                OpusBackend::Mousiki(decoder)
+            }
+        };
         Ok(Self {
-            decoder,
+            backend,
             scratch: vec![0.0f32; MAX_OPUS_FRAME_SAMPLES * OPUS_CHANNELS],
+            last_l: 0.0,
+            last_r: 0.0,
             last_frame_size: DEFAULT_INBAND_PLC_FRAMES,
         })
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        match &self.backend {
+            OpusBackend::FfmpegLibopus(ff) => ff.decoder_name(),
+            OpusBackend::Mousiki(_) => "mousiki",
+        }
     }
 
     /// Decodes a single RFC 6716 Opus packet into interleaved stereo `f32` PCM.
@@ -160,32 +220,79 @@ impl OpusAudioDecoder {
         if packet.is_empty() {
             return self.conceal_f32(self.last_frame_size);
         }
-        let frames = self
-            .decoder
-            .decode_float(packet, &mut self.scratch, false)
-            .map_err(|e| {
-                NativePlayerError::AudioDecodeFailed(format!("Opus decode failed: {e:?}"))
-            })?;
+        let frames = match &mut self.backend {
+            OpusBackend::FfmpegLibopus(ff) => ff.decode_packet_f32(packet, &mut self.scratch)?,
+            OpusBackend::Mousiki(dec) => {
+                let needed = MAX_OPUS_FRAME_SAMPLES * OPUS_CHANNELS;
+                if self.scratch.len() < needed {
+                    self.scratch.resize(needed, 0.0);
+                }
+                dec.decode_float(packet, &mut self.scratch, false)
+                    .map_err(|e| {
+                        NativePlayerError::AudioDecodeFailed(format!("Opus decode failed: {e:?}"))
+                    })?
+            }
+        };
         if frames > 0 {
             self.last_frame_size = frames;
         }
-        Ok(&self.scratch[..frames * OPUS_CHANNELS])
+        let sample_count = frames * OPUS_CHANNELS;
+        if sample_count >= 2 {
+            self.last_l = self.scratch[sample_count - 2];
+            self.last_r = self.scratch[sample_count - 1];
+        }
+        Ok(&self.scratch[..sample_count])
     }
 
-    /// Generates `frames` stereo frames of Opus Packet Loss Concealment (PLC).
+    /// Generates `frames` stereo frames of Packet Loss Concealment (PLC).
     pub fn conceal_f32(&mut self, frames: usize) -> Result<&[f32], NativePlayerError> {
         let clamped = frames.clamp(120, MAX_OPUS_FRAME_SAMPLES);
         let len = clamped * OPUS_CHANNELS;
-        let out_frames = self
-            .decoder
-            .conceal_float(&mut self.scratch[..len])
-            .map_err(|e| NativePlayerError::AudioDecodeFailed(format!("Opus PLC failed: {e:?}")))?;
-        Ok(&self.scratch[..out_frames * OPUS_CHANNELS])
+        match &mut self.backend {
+            OpusBackend::Mousiki(dec) => {
+                if self.scratch.len() < len {
+                    self.scratch.resize(len, 0.0);
+                }
+                let out_frames = dec.conceal_float(&mut self.scratch[..len]).map_err(|e| {
+                    NativePlayerError::AudioDecodeFailed(format!("Opus PLC failed: {e:?}"))
+                })?;
+                let sample_count = out_frames * OPUS_CHANNELS;
+                if sample_count >= 2 {
+                    self.last_l = self.scratch[sample_count - 2];
+                    self.last_r = self.scratch[sample_count - 1];
+                }
+                Ok(&self.scratch[..sample_count])
+            }
+            OpusBackend::FfmpegLibopus(_) => {
+                // Smooth exponential decay from last stereo sample prevents audible clicks on
+                // rare lost UDP packets without touching FFmpeg's decoder EOF state.
+                self.scratch.clear();
+                self.scratch.reserve(len);
+                let mut l = self.last_l;
+                let mut r = self.last_r;
+                for _ in 0..clamped {
+                    l *= 0.96;
+                    r *= 0.96;
+                    self.scratch.push(l);
+                    self.scratch.push(r);
+                }
+                self.last_l = l;
+                self.last_r = r;
+                Ok(&self.scratch[..len])
+            }
+        }
     }
 
     pub fn reset(&mut self) {
-        let _ = self.decoder.reset_state();
+        self.last_l = 0.0;
+        self.last_r = 0.0;
         self.last_frame_size = DEFAULT_INBAND_PLC_FRAMES;
+        match &mut self.backend {
+            OpusBackend::FfmpegLibopus(ff) => ff.reset(),
+            OpusBackend::Mousiki(dec) => {
+                let _ = dec.reset_state();
+            }
+        }
     }
 }
 
@@ -400,12 +507,59 @@ impl EndpointFormat {
     }
 }
 
+/// Synchronizes `SetEvent` inside `IMMNotificationClient::OnDefaultDeviceChanged` against
+/// `CloseHandle` in `run_wasapi_session` so a closed or recycled Win32 `HANDLE` can never be
+/// passed to `SetEvent` (eliminating Use-After-Close races on endpoint hot-swap and shutdown).
+pub(crate) struct WakeupEventSlot {
+    handle: Mutex<Option<isize>>,
+}
+
+impl WakeupEventSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            handle: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn set_active(&self, event: HANDLE) {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(event.0 as isize);
+    }
+
+    /// Signals the active event (if any) while holding the slot lock so `clear_and_close` cannot
+    /// close the handle concurrently.
+    pub(crate) fn signal(&self) {
+        let guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = *guard {
+            if raw != 0 {
+                unsafe {
+                    let _ = SetEvent(HANDLE(raw as *mut c_void));
+                }
+            }
+        }
+    }
+
+    /// Clears and closes the active event while holding the slot lock, guaranteeing no
+    /// `OnDefaultDeviceChanged` callback is mid-`SetEvent` on this handle and no future callback
+    /// can ever observe it.
+    pub(crate) fn clear_and_close(&self) {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = guard.take() {
+            if raw != 0 {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(raw as *mut c_void));
+                }
+            }
+        }
+    }
+}
+
 /// COM notification listener detecting default playback device hot-swaps (headphones plugged in,
 /// Bluetooth connect/disconnect, monitor audio change).
 #[implement(IMMNotificationClient)]
 struct AudioEndpointNotifier {
     device_changed: Arc<AtomicBool>,
-    wakeup_event_raw: Arc<AtomicIsize>,
+    wakeup_slot: Arc<WakeupEventSlot>,
 }
 
 impl IMMNotificationClient_Impl for AudioEndpointNotifier_Impl {
@@ -433,12 +587,7 @@ impl IMMNotificationClient_Impl for AudioEndpointNotifier_Impl {
     ) -> windows::core::Result<()> {
         if flow == eRender && (role == eConsole || role == eMultimedia) {
             self.device_changed.store(true, Ordering::Release);
-            let raw = self.wakeup_event_raw.load(Ordering::Acquire);
-            if raw != 0 {
-                unsafe {
-                    let _ = SetEvent(HANDLE(raw as *mut c_void));
-                }
-            }
+            self.wakeup_slot.signal();
         }
         Ok(())
     }
@@ -459,8 +608,11 @@ struct SharedAudioState {
     stop: AtomicBool,
     device_changed: AtomicBool,
     stop_event_raw: AtomicIsize,
-    audio_event_raw: AtomicIsize,
     had_audio_packets: AtomicBool,
+    packets_rx: AtomicU64,
+    bytes_rx: AtomicU64,
+    plc_packets: AtomicU64,
+    underruns: AtomicU64,
 }
 
 /// Thread-safe WASAPI Shared Event-Driven low-latency audio player.
@@ -477,14 +629,20 @@ impl WasapiAudioPlayer {
         )?;
 
         let shared = Arc::new(SharedAudioState {
-            ring: Mutex::new(PcmRingBuffer::new()),
+            ring: Mutex::new(PcmRingBuffer::with_limits(
+                LIVE_TARGET_BUFFER_FRAMES,
+                LIVE_MAX_BUFFER_FRAMES,
+            )),
             decoder: Mutex::new(decoder),
             enabled: AtomicBool::new(audio_enabled),
             stop: AtomicBool::new(false),
             device_changed: AtomicBool::new(false),
             stop_event_raw: AtomicIsize::new(stop_event.0 as isize),
-            audio_event_raw: AtomicIsize::new(0),
             had_audio_packets: AtomicBool::new(false),
+            packets_rx: AtomicU64::new(0),
+            bytes_rx: AtomicU64::new(0),
+            plc_packets: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -504,7 +662,8 @@ impl WasapiAudioPlayer {
         })
     }
 
-    /// Decodes a 48 kHz stereo Opus packet and queues it into the low-latency ring buffer.
+    /// Decodes a 48 kHz stereo Opus packet (or runs in-band PLC when `data` is empty due to UDP
+    /// loss) and queues it into the low-latency ring buffer.
     pub(crate) fn submit_opus_packet(&self, data: &[u8]) -> Result<(), NativePlayerError> {
         if self.shared.stop.load(Ordering::Acquire) {
             return Err(NativePlayerError::Closed);
@@ -519,8 +678,29 @@ impl WasapiAudioPlayer {
             .decoder
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let pcm = dec.decode_packet_f32(data)?;
-        self.shared.had_audio_packets.store(true, Ordering::Release);
+        let pcm = if data.is_empty() {
+            if !self.shared.had_audio_packets.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.shared.plc_packets.fetch_add(1, Ordering::Relaxed);
+            dec.decode_packet_f32(&[])?
+        } else {
+            let n = self.shared.packets_rx.fetch_add(1, Ordering::Relaxed) + 1;
+            self.shared
+                .bytes_rx
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            if n == 1 {
+                tracing::info!(
+                    decoder = dec.backend_label(),
+                    bytes = data.len(),
+                    toc = format_args!("0x{:02x}", data[0]),
+                    "Decoded first remote Opus audio packet"
+                );
+            }
+            let decoded = dec.decode_packet_f32(data)?;
+            self.shared.had_audio_packets.store(true, Ordering::Release);
+            decoded
+        };
 
         let mut ring = self.shared.ring.lock().unwrap_or_else(|e| e.into_inner());
         ring.push_stereo_f32(pcm);
@@ -538,7 +718,9 @@ impl WasapiAudioPlayer {
                 if let Ok(mut dec) = self.shared.decoder.lock() {
                     dec.reset();
                 }
-                self.shared.had_audio_packets.store(false, Ordering::Release);
+                self.shared
+                    .had_audio_packets
+                    .store(false, Ordering::Release);
             }
         }
     }
@@ -593,16 +775,21 @@ fn wasapi_playback_thread(shared: Arc<SharedAudioState>) {
         return;
     }
 
-    let enumerator: Option<IMMDeviceEnumerator> =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None::<&windows::core::IUnknown>, CLSCTX_ALL) }
-            .ok();
+    let enumerator: Option<IMMDeviceEnumerator> = unsafe {
+        CoCreateInstance(
+            &MMDeviceEnumerator,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_ALL,
+        )
+    }
+    .ok();
 
-    let wakeup_raw = Arc::new(AtomicIsize::new(0));
+    let wakeup_slot = Arc::new(WakeupEventSlot::new());
     let device_changed_flag = Arc::new(AtomicBool::new(false));
     let notifier: Option<IMMNotificationClient> = if let Some(ref en) = enumerator {
         let client: IMMNotificationClient = AudioEndpointNotifier {
             device_changed: Arc::clone(&device_changed_flag),
-            wakeup_event_raw: Arc::clone(&wakeup_raw),
+            wakeup_slot: Arc::clone(&wakeup_slot),
         }
         .into();
         if unsafe { en.RegisterEndpointNotificationCallback(&client) }.is_ok() {
@@ -645,7 +832,7 @@ fn wasapi_playback_thread(shared: Arc<SharedAudioState>) {
             &device,
             &shared,
             &device_changed_flag,
-            &wakeup_raw,
+            &wakeup_slot,
             stop_handle,
         ) {
             tracing::debug!("WASAPI playback session ended ({err}), will retry if active");
@@ -653,11 +840,16 @@ fn wasapi_playback_thread(shared: Arc<SharedAudioState>) {
         }
     }
 
-    if let (Some(ref en), Some(ref client)) = (enumerator, notifier) {
+    // Unregister callback BEFORE closing any remaining handle and drop all COM interfaces BEFORE
+    // calling CoUninitialize on this thread.
+    if let (Some(ref en), Some(ref client)) = (&enumerator, &notifier) {
         unsafe {
             let _ = en.UnregisterEndpointNotificationCallback(client);
         }
     }
+    wakeup_slot.clear_and_close();
+    drop(notifier);
+    drop(enumerator);
 
     if need_co_uninit {
         unsafe {
@@ -670,19 +862,16 @@ fn run_wasapi_session(
     device: &IMMDevice,
     shared: &Arc<SharedAudioState>,
     device_changed_flag: &Arc<AtomicBool>,
-    wakeup_raw: &Arc<AtomicIsize>,
+    wakeup_slot: &Arc<WakeupEventSlot>,
     stop_handle: HANDLE,
 ) -> Result<(), String> {
     unsafe {
-        let (audio_client, endpoint_fmt) = open_low_latency_client(device)?;
         let audio_event = CreateEventW(None, false, false, PCWSTR::null())
             .map_err(|e| format!("CreateEventW(wasapi) failed: {e}"))?;
-        wakeup_raw.store(audio_event.0 as isize, Ordering::Release);
-        shared
-            .audio_event_raw
-            .store(audio_event.0 as isize, Ordering::Release);
+        wakeup_slot.set_active(audio_event);
 
         let init_res = (|| -> Result<(), String> {
+            let (audio_client, endpoint_fmt) = open_low_latency_client(device)?;
             audio_client
                 .SetEventHandle(audio_event)
                 .map_err(|e| format!("SetEventHandle failed: {e}"))?;
@@ -711,7 +900,8 @@ fn run_wasapi_session(
             let mut pop_scratch = Vec::<f32>::new();
             let mut resampled_scratch = Vec::<f32>::new();
             let mut resampler = LinearStereoResampler::new(endpoint_fmt.sample_rate);
-            let mut consecutive_plc = 0u32;
+            let mut prebuffer_primed = false;
+            let mut last_stats_log = Instant::now();
 
             while !shared.stop.load(Ordering::Acquire) {
                 if device_changed_flag.load(Ordering::Acquire)
@@ -771,41 +961,73 @@ fn run_wasapi_session(
                 };
 
                 if !shared.enabled.load(Ordering::Acquire) {
+                    prebuffer_primed = false;
                     resampler.reset();
                     let _ = render_client
                         .ReleaseBuffer(frames_to_write, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                     continue;
                 }
 
+                let out_frames = frames_to_write as usize;
+
+                // Wait until the jitter buffer has accumulated ~30ms (LIVE_TARGET_BUFFER_FRAMES)
+                // before un-gating playback so Wi-Fi/CoreAudio bursts never starve or buzz.
+                let to_pop_check = resampler.frames_needed_from_ring(out_frames);
+                if !prebuffer_primed {
+                    let ready = {
+                        let ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
+                        ring.buffered_frames() + resampler.buffered_staging_frames()
+                            >= LIVE_TARGET_BUFFER_FRAMES.max(to_pop_check)
+                    };
+                    if !ready {
+                        let _ = render_client
+                            .ReleaseBuffer(frames_to_write, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                        continue;
+                    }
+                    prebuffer_primed = true;
+                    resampler.reset();
+                }
+
                 // Pull ONLY the exact additional 48 kHz frames needed; retain leftover boundary
                 // samples + fractional phase across callbacks so 0 frames are ever dropped.
-                let out_frames = frames_to_write as usize;
                 let to_pop = resampler.frames_needed_from_ring(out_frames);
-                if to_pop > 0 {
+                let (got_frames, buffered_after, dropped_total) = if to_pop > 0 {
                     if pop_scratch.len() < to_pop * OPUS_CHANNELS {
                         pop_scratch.resize(to_pop * OPUS_CHANNELS, 0.0);
                     }
-                    let got_frames = {
-                        let mut ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
-                        ring.pop_stereo_f32(&mut pop_scratch, to_pop)
-                    };
-                    if got_frames > 0 {
-                        resampler.push_source_frames(&pop_scratch[..got_frames * OPUS_CHANNELS]);
-                        consecutive_plc = 0;
-                    } else if shared.had_audio_packets.load(Ordering::Acquire)
-                        && consecutive_plc < MAX_CONSECUTIVE_PLC
-                    {
-                        // Underflow: run short Opus PLC if a stream was active, otherwise silence.
-                        if let Ok(mut dec) = shared.decoder.try_lock() {
-                            if let Ok(plc_pcm) = dec.conceal_f32(PLC_FRAMES) {
-                                consecutive_plc += 1;
-                                resampler.push_source_frames(plc_pcm);
-                            }
-                        }
-                    }
+                    let mut ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
+                    let got = ring.pop_stereo_f32(&mut pop_scratch, to_pop);
+                    (got, ring.buffered_frames(), ring.dropped_frames())
+                } else {
+                    let ring = shared.ring.lock().unwrap_or_else(|e| e.into_inner());
+                    (0, ring.buffered_frames(), ring.dropped_frames())
+                };
+
+                if got_frames > 0 {
+                    resampler.push_source_frames(&pop_scratch[..got_frames * OPUS_CHANNELS]);
+                }
+
+                if last_stats_log.elapsed().as_secs() >= 10
+                    && shared.had_audio_packets.load(Ordering::Acquire)
+                {
+                    last_stats_log = Instant::now();
+                    let pkts = shared.packets_rx.load(Ordering::Relaxed);
+                    let bytes = shared.bytes_rx.load(Ordering::Relaxed);
+                    tracing::info!(
+                        packets = pkts,
+                        avg_pkt_bytes = if pkts > 0 { bytes / pkts } else { 0 },
+                        buffered_ms = (buffered_after * 1000) / OPUS_SAMPLE_RATE as usize,
+                        dropped_frames = dropped_total,
+                        underruns = shared.underruns.load(Ordering::Relaxed),
+                        plc_packets = shared.plc_packets.load(Ordering::Relaxed),
+                        "WASAPI audio playback telemetry"
+                    );
                 }
 
                 if resampler.buffered_staging_frames() == 0 {
+                    shared.underruns.fetch_add(1, Ordering::Relaxed);
+                    prebuffer_primed = false;
+                    resampler.reset();
                     let _ = render_client
                         .ReleaseBuffer(frames_to_write, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                     continue;
@@ -815,9 +1037,21 @@ fn run_wasapi_session(
                     resampled_scratch.resize(out_frames * OPUS_CHANNELS, 0.0);
                 }
                 if !resampler.render_stereo_f32(&mut resampled_scratch, out_frames) {
+                    shared.underruns.fetch_add(1, Ordering::Relaxed);
+                    prebuffer_primed = false;
+                    resampler.reset();
                     let _ = render_client
                         .ReleaseBuffer(frames_to_write, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                     continue;
+                }
+
+                // Genuine stream pause/stall: `LinearStereoResampler` smoothly faded the remaining
+                // tail with 0.85 decay; now re-prime cleanly without mutating Opus decoder state
+                // from the WASAPI render thread.
+                if got_frames < to_pop {
+                    shared.underruns.fetch_add(1, Ordering::Relaxed);
+                    prebuffer_primed = false;
+                    resampler.reset();
                 }
 
                 write_endpoint_pcm(out_ptr, out_frames, &endpoint_fmt, &resampled_scratch);
@@ -838,19 +1072,21 @@ fn run_wasapi_session(
             Ok(())
         })();
 
-        wakeup_raw.store(0, Ordering::Release);
-        shared.audio_event_raw.store(0, Ordering::Release);
-        let _ = CloseHandle(audio_event);
+        // `audio_client` and `render_client` are dropped before `clear_and_close`, which acquires
+        // the slot mutex barrier so no concurrent `OnDefaultDeviceChanged` callback can call
+        // `SetEvent` on a closed handle.
+        wakeup_slot.clear_and_close();
         init_res
     }
 }
 
-/// Attempts `IAudioClient3::InitializeSharedAudioStream` at the minimum engine period (~2.6–5 ms),
-/// and automatically falls back to `IAudioClient::Initialize` (10 ms shared mode with OS SRC).
+/// Attempts `IAudioClient3::InitializeSharedAudioStream` at the minimum engine period (~2.6–10 ms)
+/// when the endpoint natively runs at 48 kHz, and falls back to `IAudioClient::Initialize` (10 ms
+/// shared mode with Windows Audio Engine studio-grade polyphase SRC) for other endpoint rates.
 unsafe fn open_low_latency_client(
     device: &IMMDevice,
 ) -> Result<(IAudioClient, EndpointFormat), String> {
-    // Path 1: Ultra-low-latency IAudioClient3 shared stream at native endpoint mix format.
+    // Path 1: Ultra-low-latency IAudioClient3 shared stream at native 48 kHz endpoint mix format.
     if let Ok(client3) = device.Activate::<IAudioClient3>(CLSCTX_ALL, None) {
         if let Ok(mix_ptr) = client3.GetMixFormat() {
             let parsed_fmt = EndpointFormat::from_wave_format(mix_ptr);
@@ -869,28 +1105,46 @@ unsafe fn open_low_latency_client(
                 .is_ok();
 
             let mut init_ok = false;
-            if period_ok && parsed_fmt.is_some() && min_period > 0 {
+            let mut chosen_period_used = 0u32;
+            // Only use direct IAudioClient3 when the endpoint runs natively at 48 kHz so non-48 kHz
+            // headsets/DACs (44.1/96/192 kHz) use Windows Audio Engine's windowed-sinc polyphase SRC.
+            if period_ok
+                && parsed_fmt.is_some_and(|f| f.sample_rate == OPUS_SAMPLE_RATE)
+                && min_period > 0
+            {
+                let target_10ms = OPUS_SAMPLE_RATE / 100;
+                let chosen_period = if fundamental_period > 0 {
+                    let steps = ((target_10ms.max(min_period) + fundamental_period - 1)
+                        / fundamental_period)
+                        .max(1);
+                    (steps * fundamental_period).clamp(min_period, max_period.max(min_period))
+                } else {
+                    default_period.clamp(min_period, max_period.max(min_period))
+                };
                 if client3
                     .InitializeSharedAudioStream(
                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        min_period,
+                        chosen_period,
                         mix_ptr,
                         None,
                     )
                     .is_ok()
                 {
                     init_ok = true;
+                    chosen_period_used = chosen_period;
                 }
             }
             CoTaskMemFree(Some(mix_ptr as *const c_void));
 
             if init_ok {
                 if let (Ok(base_client), Some(fmt)) = (client3.cast::<IAudioClient>(), parsed_fmt) {
-                    tracing::debug!(
+                    tracing::info!(
                         rate = fmt.sample_rate,
                         channels = fmt.channels,
-                        min_period_frames = min_period,
-                        "Opened WASAPI IAudioClient3 low-latency shared stream"
+                        bits = fmt.bits_per_sample,
+                        is_float32 = fmt.is_float32,
+                        period_frames = chosen_period_used,
+                        "Opened WASAPI IAudioClient3 native 48 kHz shared audio stream"
                     );
                     return Ok((base_client, fmt));
                 }
@@ -898,8 +1152,8 @@ unsafe fn open_low_latency_client(
         }
     }
 
-    // Path 2: Automatic fallback to standard IAudioClient 10 ms shared event-driven stream
-    // with Windows AUTOCONVERTPCM + SRC so 48 kHz Stereo float32 is always accepted.
+    // Path 2: Standard IAudioClient 10 ms shared event-driven stream with Windows studio-grade
+    // AUTOCONVERTPCM + SRC so 48 kHz Stereo float32 is cleanly resampled to any endpoint rate.
     let client: IAudioClient = device
         .Activate(CLSCTX_ALL, None)
         .map_err(|e| format!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
@@ -918,7 +1172,7 @@ unsafe fn open_low_latency_client(
         is_float32: true,
         bits_per_sample: 32,
     };
-    tracing::debug!("Opened WASAPI IAudioClient 10ms fallback shared stream");
+    tracing::info!("Opened WASAPI IAudioClient 10ms OS-SRC shared audio stream (48 kHz f32)");
     Ok((client, fmt))
 }
 
@@ -979,7 +1233,7 @@ fn sample_linear_stereo(src: &[f32], src_frames: usize, pos: f64) -> (f32, f32) 
     (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
 }
 
-/// Headless verification that our pure-Rust Opus decoder decodes RFC 6716 packets and performs PLC.
+/// Headless verification that our Opus decoder decodes RFC 6716 packets and performs PLC.
 pub fn probe_opus_decoder(packet: &[u8]) -> Result<u32, NativePlayerError> {
     let mut dec = OpusAudioDecoder::new()?;
     let samples = dec.decode_packet_f32(packet)?;

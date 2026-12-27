@@ -45,6 +45,7 @@ pub const HUD_KEEP_OPEN_ZONE_DIP: f32 = 76.0;
 pub enum HudButton {
     AudioToggle,
     ViewOnlyToggle,
+    MouseLockToggle,
     SendCtrlAltDel,
     FullscreenToggle,
     Disconnect,
@@ -120,7 +121,7 @@ impl HudRenderState {
     }
 
     pub fn telemetry_text(&self) -> String {
-        let rtt_str = if self.rtt_ms == 0 {
+        let rtt = if self.rtt_ms == 0 {
             "--ms".to_string()
         } else {
             format!("{}ms", self.rtt_ms)
@@ -128,12 +129,12 @@ impl HudRenderState {
         if self.mouse_locked {
             format!(
                 "{} · {} FPS · {}×{} · 锁定(Ctrl+Alt+Shift+Q)",
-                rtt_str, self.fps, self.video_width, self.video_height
+                rtt, self.fps, self.video_width, self.video_height
             )
         } else {
             format!(
                 "{} · {} FPS · {}×{}",
-                rtt_str, self.fps, self.video_width, self.video_height
+                rtt, self.fps, self.video_width, self.video_height
             )
         }
     }
@@ -149,6 +150,7 @@ pub struct HudLayout {
     pub separator_x: f32,
     pub audio_btn: HudRect,
     pub view_only_btn: HudRect,
+    pub mouse_lock_btn: HudRect,
     pub cad_btn: HudRect,
     pub fullscreen_btn: HudRect,
     pub disconnect_btn: HudRect,
@@ -166,6 +168,7 @@ impl HudLayout {
         let telemetry_w: f32 = if mouse_locked { 300.0 } else { 196.0 };
         let audio_w: f32 = 64.0;
         let view_only_w: f32 = 70.0;
+        let mouse_lock_w: f32 = 64.0;
         let cad_w: f32 = 96.0;
         let fullscreen_w: f32 = 54.0;
         let disconnect_w: f32 = 58.0;
@@ -180,6 +183,8 @@ impl HudLayout {
             + audio_w
             + BTN_GAP
             + view_only_w
+            + BTN_GAP
+            + mouse_lock_w
             + BTN_GAP
             + cad_w
             + BTN_GAP
@@ -210,6 +215,9 @@ impl HudLayout {
         let view_only_btn = HudRect::new(cursor_x, btn_top, cursor_x + view_only_w, btn_bottom);
         cursor_x += view_only_w + BTN_GAP;
 
+        let mouse_lock_btn = HudRect::new(cursor_x, btn_top, cursor_x + mouse_lock_w, btn_bottom);
+        cursor_x += mouse_lock_w + BTN_GAP;
+
         let cad_btn = HudRect::new(cursor_x, btn_top, cursor_x + cad_w, btn_bottom);
         cursor_x += cad_w + BTN_GAP;
 
@@ -226,6 +234,7 @@ impl HudLayout {
             separator_x,
             audio_btn,
             view_only_btn,
+            mouse_lock_btn,
             cad_btn,
             fullscreen_btn,
             disconnect_btn,
@@ -240,6 +249,8 @@ impl HudLayout {
             Some(HudButton::AudioToggle)
         } else if self.view_only_btn.contains(dip_x, dip_y) {
             Some(HudButton::ViewOnlyToggle)
+        } else if self.mouse_lock_btn.contains(dip_x, dip_y) {
+            Some(HudButton::MouseLockToggle)
         } else if self.cad_btn.contains(dip_x, dip_y) {
             Some(HudButton::SendCtrlAltDel)
         } else if self.fullscreen_btn.contains(dip_x, dip_y) {
@@ -288,7 +299,13 @@ impl HudHoverController {
 
     /// Updates hover state from a client pointer coordinate in DIPs.
     /// Returns `true` if visibility/animation state changed and requires a repaint/timer.
-    pub fn on_pointer_move(&mut self, dip_x: f32, dip_y: f32, dip_width: f32, mouse_locked: bool) -> bool {
+    pub fn on_pointer_move(
+        &mut self,
+        dip_x: f32,
+        dip_y: f32,
+        dip_width: f32,
+        mouse_locked: bool,
+    ) -> bool {
         if mouse_locked {
             // Never accidentally reveal HUD while relative mouse lock is active.
             self.pointer_inside_zone = false;
@@ -319,7 +336,9 @@ impl HudHoverController {
             self.dwell_remaining_secs = 0.35;
         }
 
-        was_expanded != self.expanded || self.expanded
+        // Only signal a state change when expansion toggles; continuous fade animation is driven
+        // by the 60 Hz WM_TIMER so high-rate WM_MOUSEMOVE never triggers redundant D3D11 presents.
+        was_expanded != self.expanded
     }
 
     /// Called when the pointer leaves the window client area.
@@ -330,12 +349,10 @@ impl HudHoverController {
     /// Advances smooth fade-in / fade-out by `dt_secs`. Returns `true` if opacity changed.
     pub fn step(&mut self, dt_secs: f32) -> bool {
         let prev = self.opacity;
-        if self.expanded {
-            if !self.pointer_inside_zone {
-                self.dwell_remaining_secs = (self.dwell_remaining_secs - dt_secs).max(0.0);
-                if self.dwell_remaining_secs <= 0.0 {
-                    self.expanded = false;
-                }
+        if self.expanded && !self.pointer_inside_zone {
+            self.dwell_remaining_secs = (self.dwell_remaining_secs - dt_secs).max(0.0);
+            if self.dwell_remaining_secs <= 0.0 {
+                self.expanded = false;
             }
         }
 
@@ -488,7 +505,7 @@ impl HudD2d {
         self.target_bitmap = None;
     }
 
-    /// Draws the floating space-gray `#1C1C1E` capsule HUD directly onto the SwapChain backbuffer.
+    /// Draws the floating obsidian `#12141A` capsule HUD directly onto the SwapChain backbuffer.
     /// Zero draw cost when `state.opacity <= 0.001`.
     pub(crate) fn draw(&self, state: &HudRenderState, client_w_px: u32, dpi: f32) {
         if state.opacity <= 0.001 || self.target_bitmap.is_none() || client_w_px == 0 {
@@ -504,17 +521,18 @@ impl HudD2d {
             self.dc.SetDpi(safe_dpi, safe_dpi);
             self.dc.BeginDraw();
 
-            // 1. Dark space-gray capsule background (#1C1C1E @ 88% alpha)
+            // 1. High-contrast obsidian capsule background (#12141A @ 95% alpha) for crisp
+            //    legibility even over bright white webpages.
             let capsule_rr = D2D1_ROUNDED_RECT {
                 rect: layout.capsule.to_d2d(),
                 radiusX: 20.0,
                 radiusY: 20.0,
             };
-            self.set_color(rgba(28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 0.88 * alpha));
+            self.set_color(rgba(18.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, 0.95 * alpha));
             self.dc.FillRoundedRectangle(&capsule_rr, &self.brush);
 
-            // Subtle 1px hairline border
-            self.set_color(rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+            // Crisp 1px specular border
+            self.set_color(rgba(1.0, 1.0, 1.0, 0.22 * alpha));
             self.dc
                 .DrawRoundedRectangle(&capsule_rr, &self.brush, 1.0, None::<&ID2D1StrokeStyle>);
 
@@ -581,6 +599,16 @@ impl HudD2d {
                 alpha,
             );
 
+            let lock_label = if state.mouse_locked { "已锁定" } else { "锁鼠标" };
+            self.draw_pill_button(
+                layout.mouse_lock_btn,
+                lock_label,
+                state.hovered_button == Some(HudButton::MouseLockToggle),
+                state.mouse_locked,
+                false,
+                alpha,
+            );
+
             self.draw_pill_button(
                 layout.cad_btn,
                 "Ctrl+Alt+Del",
@@ -641,9 +669,9 @@ impl HudD2d {
                 rgba(10.0 / 255.0, 132.0 / 255.0, 1.0, 0.85 * alpha)
             }
         } else if hovered {
-            rgba(1.0, 1.0, 1.0, 0.20 * alpha)
+            rgba(1.0, 1.0, 1.0, 0.26 * alpha)
         } else {
-            rgba(1.0, 1.0, 1.0, 0.09 * alpha)
+            rgba(1.0, 1.0, 1.0, 0.14 * alpha)
         };
 
         self.set_color(bg);
