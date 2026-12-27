@@ -176,6 +176,33 @@ pub fn active_backend() -> NativeGpuBackend {
     }
 }
 
+/// Returns whether the local native GPU player backend can currently decode `codec`.
+///
+/// On Windows, H.264 is always supported via the built-in Media Foundation D3D11VA MFT, while
+/// HEVC and AV1 require the dynamically loaded FFmpeg 7.1 runtime DLLs (`avcodec-61.dll` +
+/// `avutil-59.dll`) to be present. Stream negotiation MUST query this so clients without
+/// FFmpeg DLLs cleanly negotiate H.264 instead of requesting an undecodable HEVC stream.
+pub fn supports_video_codec(codec: VideoCodec) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match codec {
+            VideoCodec::H264 | VideoCodec::Hevc => true,
+            VideoCodec::Av1 => sys_macos::supports_hardware_av1(),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match codec {
+            VideoCodec::H264 => true,
+            VideoCodec::Hevc | VideoCodec::Av1 => sys_windows::is_ffmpeg_d3d11va_available(),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        matches!(codec, VideoCodec::H264 | VideoCodec::Hevc)
+    }
+}
+
 /// Prepares the session descriptor and selects the active native GPU backend contract.
 pub fn prepare_native_session(
     request: &SessionRequest,

@@ -725,6 +725,9 @@ pub struct UdpBroadcastDiscovery {
     socket: Arc<UdpSocket>,
     announcement: Arc<RwLock<LocalMdnsAnnouncement>>,
     peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
+    /// Protected (trusted / active same-account) hosts keyed by `device_id -> pinned_spki_sha256`.
+    /// Prevents unauthenticated UDP `Beacon`/`Goodbye` packets from hijacking or evicting them.
+    protected_hosts: Arc<RwLock<HashMap<String, Option<String>>>>,
     change_tx: Arc<watch::Sender<u64>>,
     change_rx: watch::Receiver<u64>,
     stopped: Arc<AtomicBool>,
@@ -813,11 +816,14 @@ impl UdpBroadcastDiscovery {
         let announcement = Arc::new(RwLock::new(announcement));
         let peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let protected_hosts: Arc<RwLock<HashMap<String, Option<String>>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let stopped = Arc::new(AtomicBool::new(false));
 
         let sock_bg = Arc::clone(&socket);
         let ann_bg = Arc::clone(&announcement);
         let peers_bg = Arc::clone(&peers);
+        let protected_bg = Arc::clone(&protected_hosts);
         let notify_bg = Arc::clone(&change_tx);
         let stopped_bg = Arc::clone(&stopped);
         let explicit_targets_bg = explicit_targets.clone();
@@ -929,6 +935,61 @@ impl UdpBroadcastDiscovery {
                                     } else {
                                         DEFAULT_LINKPULSE_LAN_CTRL_PORT
                                     };
+                                    let incoming_spki =
+                                        host_spki_sha256.filter(|s| !s.trim().is_empty());
+
+                                    // Security invariant (P0-6): protect trusted/pinned hosts against
+                                    // unauthenticated UDP Beacon spoofing or SPKI downgrade/overwrite.
+                                    let protected_spki = protected_bg
+                                        .read()
+                                        .ok()
+                                        .and_then(|map| map.get(&device_id).cloned());
+                                    if let Some(pinned_opt) = protected_spki.as_ref() {
+                                        if let Some(pinned) = pinned_opt.as_deref() {
+                                            if incoming_spki.as_deref() != Some(pinned) {
+                                                tracing::warn!(
+                                                    %device_id,
+                                                    %peer_ip,
+                                                    "Ignoring unauthenticated UDP Beacon with mismatched/missing SPKI for protected host"
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+
+                                    let conflict_with_existing = peers_bg
+                                        .read()
+                                        .ok()
+                                        .and_then(|map| {
+                                            map.get(&device_id).map(|existing| {
+                                                if let Some(existing_spki) =
+                                                    existing.host_spki_sha256.as_deref()
+                                                {
+                                                    if incoming_spki.as_deref()
+                                                        != Some(existing_spki)
+                                                    {
+                                                        return true;
+                                                    }
+                                                }
+                                                if protected_spki.is_some()
+                                                    && existing.ip != peer_ip
+                                                    && incoming_spki.is_none()
+                                                {
+                                                    return true;
+                                                }
+                                                false
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    if conflict_with_existing {
+                                        tracing::warn!(
+                                            %device_id,
+                                            %peer_ip,
+                                            "Ignoring conflicting unauthenticated UDP Beacon for active host"
+                                        );
+                                        continue;
+                                    }
+
                                     let peer = DiscoveredPeer {
                                         protocol_version,
                                         device_id: device_id.clone(),
@@ -956,8 +1017,7 @@ impl UdpBroadcastDiscovery {
                                         } else {
                                             codecs
                                         },
-                                        host_spki_sha256: host_spki_sha256
-                                            .filter(|s| !s.trim().is_empty()),
+                                        host_spki_sha256: incoming_spki,
                                         mac_address: mac_address
                                             .filter(|s| !s.trim().is_empty())
                                             .map(|m| m.to_ascii_uppercase()),
@@ -975,6 +1035,34 @@ impl UdpBroadcastDiscovery {
                                     notify_bg.send_modify(|seq| *seq = seq.wrapping_add(1));
                                 }
                                 UdpDiscoveryPacket::Goodbye { device_id, .. } => {
+                                    // Security invariant (P0-6): never evict active trusted/same-account
+                                    // hosts via unauthenticated UDP Goodbye packets, and for all other
+                                    // peers require source IP match before removal.
+                                    let is_protected = protected_bg
+                                        .read()
+                                        .ok()
+                                        .is_some_and(|map| map.contains_key(&device_id));
+                                    if is_protected {
+                                        tracing::debug!(
+                                            %device_id,
+                                            peer_ip = %peer_addr.ip(),
+                                            "Ignoring unauthenticated UDP Goodbye for protected host"
+                                        );
+                                        continue;
+                                    }
+                                    let ip_matches = peers_bg
+                                        .read()
+                                        .ok()
+                                        .and_then(|map| map.get(&device_id).map(|p| p.ip))
+                                        .is_some_and(|existing_ip| existing_ip == peer_addr.ip());
+                                    if !ip_matches {
+                                        tracing::debug!(
+                                            %device_id,
+                                            peer_ip = %peer_addr.ip(),
+                                            "Ignoring UDP Goodbye from non-matching source IP"
+                                        );
+                                        continue;
+                                    }
                                     seen_at.remove(&device_id);
                                     let removed = peers_bg
                                         .write()
@@ -1010,10 +1098,19 @@ impl UdpBroadcastDiscovery {
             socket,
             announcement,
             peers,
+            protected_hosts,
             change_tx,
             change_rx,
             stopped,
         })
+    }
+
+    /// Updates the set of protected (trusted / active same-account) hosts whose pinned SPKIs
+    /// and online presence must not be overwritten or evicted by unauthenticated UDP packets.
+    pub fn set_protected_hosts(&self, hosts: HashMap<String, Option<String>>) {
+        if let Ok(mut guard) = self.protected_hosts.write() {
+            *guard = hosts;
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -1281,6 +1378,13 @@ impl LanDiscovery {
     pub fn trigger_probe(&self) {
         if let Some(ref udp) = self.udp_fallback {
             udp.trigger_probe();
+        }
+    }
+
+    /// Updates the set of protected (trusted / active same-account) hosts in UDP discovery.
+    pub fn set_protected_hosts(&self, hosts: HashMap<String, Option<String>>) {
+        if let Some(ref udp) = self.udp_fallback {
+            udp.set_protected_hosts(hosts);
         }
     }
 
@@ -1667,6 +1771,114 @@ mod tests {
             !host_udp.peers().contains_key("udp-ctrl-1"),
             "ControllerOnly must not emit UDP beacons"
         );
+
+        ctrl_udp.shutdown();
+        host_udp.shutdown();
+    }
+
+    #[test]
+    fn udp_discovery_protects_pinned_hosts_against_spoofed_beacon_and_goodbye() {
+        let pinned_spki =
+            "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let spoofed_spki =
+            "spki-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string();
+
+        let mut host_ann = LocalMdnsAnnouncement::new(
+            "trusted-host-1",
+            "受信任工作站",
+            DeviceOs::Windows,
+            "127.0.0.1",
+        );
+        host_ann.host_spki_sha256 = Some(pinned_spki.clone());
+
+        let host_udp = UdpBroadcastDiscovery::start_bound(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            host_ann,
+        )
+        .expect("start host udp");
+        let host_addr = host_udp.local_addr();
+
+        let mut ctrl_ann = LocalMdnsAnnouncement::new(
+            "ctrl-1",
+            "主控",
+            DeviceOs::Macos,
+            "127.0.0.1",
+        );
+        ctrl_ann.role = DeviceRole::ControllerOnly;
+
+        let ctrl_udp = UdpBroadcastDiscovery::start_bound(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![host_addr],
+            ctrl_ann,
+        )
+        .expect("start ctrl udp");
+        let ctrl_addr = ctrl_udp.local_addr();
+
+        // Mark trusted-host-1 as protected with pinned_spki.
+        let mut protected = HashMap::new();
+        protected.insert("trusted-host-1".to_string(), Some(pinned_spki.clone()));
+        ctrl_udp.set_protected_hosts(protected);
+
+        // Discover genuine host first.
+        ctrl_udp.trigger_probe();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if ctrl_udp.peers().contains_key("trusted-host-1") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            ctrl_udp.peers().get("trusted-host-1").map(|p| p.name.as_str()),
+            Some("受信任工作站")
+        );
+
+        // Attacker sends spoofed Beacon with wrong SPKI and allow_remote=false.
+        let attacker = UdpSocket::bind("127.0.0.1:0").expect("bind attacker");
+        let spoofed_beacon = UdpDiscoveryPacket::Beacon {
+            protocol_version: MDNS_TXT_PROTOCOL_VERSION,
+            device_id: "trusted-host-1".to_string(),
+            name: "假冒主机".to_string(),
+            os: DeviceOs::Windows,
+            arch: "x86_64".to_string(),
+            role: DeviceRole::HostAndController,
+            host_port: 49999,
+            https_port: 49994,
+            lan_ctrl_port: 48191,
+            probe_port: 47990,
+            allow_remote: false,
+            virtual_display: false,
+            codecs: vec![VideoCodec::H264],
+            host_spki_sha256: Some(spoofed_spki),
+            mac_address: None,
+            auth_policy: RemoteAuthPolicy::LanLocalTrust,
+            account_hash: None,
+        };
+        attacker
+            .send_to(&serde_json::to_vec(&spoofed_beacon).unwrap(), ctrl_addr)
+            .unwrap();
+
+        // Attacker sends spoofed Goodbye trying to evict protected host.
+        let spoofed_bye = UdpDiscoveryPacket::Goodbye {
+            protocol_version: MDNS_TXT_PROTOCOL_VERSION,
+            device_id: "trusted-host-1".to_string(),
+        };
+        attacker
+            .send_to(&serde_json::to_vec(&spoofed_bye).unwrap(), ctrl_addr)
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(250));
+
+        let peer = ctrl_udp
+            .peers()
+            .get("trusted-host-1")
+            .cloned()
+            .expect("protected host must not be evicted by unauthenticated Goodbye");
+        assert_eq!(peer.name, "受信任工作站");
+        assert_eq!(peer.host_spki_sha256.as_deref(), Some(pinned_spki.as_str()));
+        assert!(peer.allow_remote);
+        assert_eq!(peer.host_port, DEFAULT_LINKPULSE_HTTP_PORT);
 
         ctrl_udp.shutdown();
         host_udp.shutdown();

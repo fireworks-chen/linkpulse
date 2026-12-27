@@ -871,6 +871,7 @@ mod tests {
                 hw: StdMutex::new(HardwareOsInfo {
                     arch: "arm64".to_string(),
                     is_arm64: true,
+                    is_rosetta: false,
                     os_major: 26,
                     os_minor: 0,
                     os_patch: 0,
@@ -1243,6 +1244,7 @@ mod tests {
                             .to_string(),
                 },
                 child: None,
+                stdin_keepalive: None,
             })
         }
     }

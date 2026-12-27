@@ -11,8 +11,8 @@
 //!   thread (avoiding WebView2 STA deadlocks on Windows) and re-applies Mica / Vibrancy.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::Emitter;
@@ -35,6 +35,9 @@ static REBUILDING_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
 
 /// Keeps the tray process alive if launched with `--minimized` even before any window is shown.
 static STARTED_MINIMIZED_IDLE: AtomicBool = AtomicBool::new(false);
+
+/// Guarantees graceful shutdown runs at most once across tray quit and `RunEvent::Exit`.
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
 struct RebuildGuard;
 
@@ -65,13 +68,14 @@ pub fn apply_window_effects(window: &WebviewWindow) {
 }
 
 /// Configures the initial `main` window during Tauri `.setup()`:
-/// - With `--minimized`, immediately destroys the initial WebView so only Rust core + tray stay resident.
-/// - Otherwise applies native window vibrancy/Mica effects.
+/// - `tauri.conf.json` keeps the initial window `"visible": false` to eliminate `--minimized` startup flicker.
+/// - With `--minimized`, immediately destroys the hidden WebView so only Rust core + tray stay resident.
+/// - Otherwise applies native window vibrancy/Mica effects, then reveals and focuses the window.
 pub fn configure_initial_window(app: &App, start_minimized: bool) {
     if start_minimized {
         STARTED_MINIMIZED_IDLE.store(true, Ordering::Release);
         if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-            tracing::info!("Started with --minimized; destroying initial main WebView window");
+            tracing::info!("Started with --minimized; destroying hidden initial main WebView window");
             if let Err(err) = window.destroy() {
                 tracing::warn!(error = %err, "Failed to destroy initial window; falling back to close");
                 let _ = window.close();
@@ -82,6 +86,80 @@ pub fn configure_initial_window(app: &App, start_minimized: bool) {
 
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         apply_window_effects(&window);
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Ensures the `main` WebView window exists, is visible, unminimized, and focused.
+///
+/// Async variant suitable for background callers (such as incoming LAN SAS pairing notifications)
+/// that must ensure the main window is recreated and focused before emitting UI events.
+pub async fn ensure_main_window_ready(app: &AppHandle) -> bool {
+    STARTED_MINIMIZED_IDLE.store(false, Ordering::Release);
+
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return true;
+    }
+
+    if REBUILDING_MAIN_WINDOW
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let _guard = RebuildGuard;
+
+    // Re-check inside worker in case the window finished opening just before we ran.
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return true;
+    }
+
+    let Some(win_cfg) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|cfg| cfg.label == MAIN_WINDOW_LABEL)
+        .or_else(|| app.config().app.windows.first())
+        .cloned()
+    else {
+        tracing::error!("Cannot rebuild main window: no window entry in tauri.conf.json");
+        return false;
+    };
+
+    match WebviewWindowBuilder::from_config(app, &win_cfg).and_then(|builder| builder.build()) {
+        Ok(window) => {
+            let window_for_effects = window.clone();
+            let _ = app.run_on_main_thread(move || {
+                apply_window_effects(&window_for_effects);
+            });
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            tracing::info!("Cold-rebuilt main WebView window on demand");
+            true
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to cold-rebuild main WebView window");
+            false
+        }
     }
 }
 
@@ -100,55 +178,9 @@ pub fn ensure_main_window(app: &AppHandle) {
         return;
     }
 
-    if REBUILDING_MAIN_WINDOW
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _guard = RebuildGuard;
-
-        // Re-check inside worker in case the window finished opening just before we ran.
-        if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-            return;
-        }
-
-        let Some(win_cfg) = app_handle
-            .config()
-            .app
-            .windows
-            .iter()
-            .find(|cfg| cfg.label == MAIN_WINDOW_LABEL)
-            .or_else(|| app_handle.config().app.windows.first())
-            .cloned()
-        else {
-            tracing::error!("Cannot rebuild main window: no window entry in tauri.conf.json");
-            return;
-        };
-
-        match WebviewWindowBuilder::from_config(&app_handle, &win_cfg)
-            .and_then(|builder| builder.build())
-        {
-            Ok(window) => {
-                let window_for_effects = window.clone();
-                let _ = app_handle.run_on_main_thread(move || {
-                    apply_window_effects(&window_for_effects);
-                });
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-                tracing::info!("Cold-rebuilt main WebView window on demand");
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to cold-rebuild main WebView window");
-            }
-        }
+        let _ = ensure_main_window_ready(&app_handle).await;
     });
 }
 
@@ -249,6 +281,9 @@ pub fn handle_run_event(app_handle: &AppHandle, event: tauri::RunEvent) {
         }
         tauri::RunEvent::Exit => {
             tracing::info!("LinkPulse desktop runtime exiting");
+            if !SHUTDOWN_STARTED.load(Ordering::Acquire) {
+                tauri::async_runtime::block_on(perform_graceful_shutdown(app_handle));
+            }
         }
         _ => {}
     }
@@ -294,6 +329,57 @@ fn disconnect_all_remote_sessions(app: &AppHandle) {
     });
 }
 
+/// Idempotently shuts down active outbound streams, desktop-owned host controllers, and
+/// `LinkPulseEngine` with bounded timeouts so exit paths never hang or leak local child engines.
+///
+/// Note: on Windows, `WindowsHostControlClient::shutdown` preserves the resident system service
+/// `LinkPulseService` and only cleans up any local dev-mode fallback engine owned by this process.
+/// On macOS, `MacHostController::shutdown` cleanly stops the process-owned child streaming engine.
+async fn perform_graceful_shutdown(app: &AppHandle) {
+    if SHUTDOWN_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    STARTED_MINIMIZED_IDLE.store(false, Ordering::Release);
+
+    let handles = app.try_state::<DesktopState>().map(|s| {
+        (
+            Arc::clone(&s.streaming),
+            Arc::clone(&s.host_control),
+            Arc::clone(&s.engine),
+        )
+    });
+
+    if let Some((streaming, host_control, engine)) = handles {
+        if tokio::time::timeout(Duration::from_secs(3), streaming.stop_session())
+            .await
+            .is_err()
+        {
+            tracing::warn!("Timed out waiting for active remote streaming session to stop during exit");
+        }
+
+        match tokio::time::timeout(Duration::from_secs(3), host_control.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "host_control.shutdown failed during exit");
+            }
+            Err(_) => {
+                tracing::warn!("Timed out waiting for host_control.shutdown during exit");
+            }
+        }
+
+        if tokio::time::timeout(Duration::from_secs(2), engine.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("Timed out waiting for LinkPulseEngine.shutdown during exit");
+        }
+    }
+}
+
 /// Gracefully shuts down streaming sessions, `HostControlContract`, and `LinkPulseEngine`,
 /// then terminates the process with exit code `0`.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -301,22 +387,7 @@ fn quit_application(app: &AppHandle) {
     STARTED_MINIMIZED_IDLE.store(false, Ordering::Release);
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let handles = app_handle.try_state::<DesktopState>().map(|s| {
-            (
-                Arc::clone(&s.streaming),
-                Arc::clone(&s.host_control),
-                Arc::clone(&s.engine),
-            )
-        });
-
-        if let Some((streaming, host_control, engine)) = handles {
-            streaming.stop_session().await;
-            if let Err(err) = host_control.shutdown().await {
-                tracing::warn!(error = %err, "host_control.shutdown failed during quit");
-            }
-            engine.shutdown().await;
-        }
-
+        perform_graceful_shutdown(&app_handle).await;
         app_handle.exit(0);
     });
 }

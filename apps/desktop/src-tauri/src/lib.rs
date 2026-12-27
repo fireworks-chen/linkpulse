@@ -1,23 +1,25 @@
 mod host_bridge;
 #[cfg(target_os = "macos")]
 mod mac_host;
+mod otp_cipher;
 mod streaming;
 mod tray_lifecycle;
 #[cfg(target_os = "windows")]
 mod win_host;
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
 use linkpulse_core::{
-    fetch_lan_host_banner, redeem_envelope_context, redeem_lan_trust_code, AuthSessionState,
-    EngineConfig, EngineEvent, HostControlContract, HostControlError, LanPairIncomingEvent,
-    LinkPulseEngine, OtpEnvelopeCipher, Sha256StreamOtpCipher, TrustOrigin, TrustStore,
-    TrustedHostRecord,
+    compute_spki_sha256_id_from_cert_pem, fetch_lan_host_banner, redeem_envelope_context,
+    redeem_lan_trust_code, AuthSessionState, EngineConfig, EngineEvent, HostControlContract,
+    HostControlError, LanPairIncomingEvent, LinkPulseEngine, OtpEnvelopeCipher, OtpEnvelopePayload,
+    TrustOrigin, TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::NativeSessionDescriptor;
 use linkpulse_proto::{
@@ -27,12 +29,13 @@ use linkpulse_proto::{
     QualityPreset, RemoteAuthPolicy, SessionRequest, SignalingMessage, WakeDeviceResponse,
     DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
-use linkpulse_stream::ApolloClient;
+use linkpulse_stream::{ApolloClient, ClientIdentity};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+use crate::otp_cipher::RsaOaepOtpCipher;
 use crate::streaming::LiveStreamingController;
 
 pub(crate) struct DesktopState {
@@ -152,44 +155,60 @@ fn get_local_host_state(state: State<'_, DesktopState>) -> LocalHostState {
     state.engine.local_host_state()
 }
 
+async fn apply_allow_remote_change(
+    engine: &LinkPulseEngine,
+    allow: bool,
+) -> Result<(LocalHostState, Option<HostRuntimeStatus>), String> {
+    // `LinkPulseEngine::set_allow_remote` invokes `host_control.set_allow_remote(allow)` first
+    // and enforces that disabling remote access fails if the underlying host engine could not stop.
+    let updated = engine
+        .set_allow_remote(allow)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let status = match engine.refresh_host_status().await {
+        Ok(status) => {
+            if !allow && status.engine_running {
+                return Err("停止被控串流引擎失败，远程访问仍处于运行状态".to_string());
+            }
+            Some(status)
+        }
+        Err(err) => {
+            tracing::warn!(
+                allow,
+                error = %err,
+                "refresh_host_status after set_allow_remote failed"
+            );
+            None
+        }
+    };
+
+    Ok((updated, status))
+}
+
 #[tauri::command]
 async fn set_allow_remote(
     allow: bool,
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<LocalHostState, String> {
-    let updated = state
-        .engine
-        .set_allow_remote(allow)
-        .await
-        .map_err(|err| err.to_string())?;
-
-    // Propagate immediately to the unified HostControlContract so turning off
-    // `allow_remote` genuinely disconnects active sessions and stops the host engine.
-    match state.host_control.set_allow_remote(allow).await {
-        Ok(status) => {
-            let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
-            let _ = state.engine.refresh_host_status().await;
-        }
-        Err(HostControlError::Unsupported) => {
-            if let Ok(status) = state.host_control.status().await {
+    match apply_allow_remote_change(&state.engine, allow).await {
+        Ok((updated, status)) => {
+            if let Some(status) = status {
                 let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
             }
+            Ok(updated)
         }
         Err(err) => {
-            tracing::warn!(allow, error = %err, "host_control.set_allow_remote returned error");
+            tracing::warn!(allow, error = %err, "set_allow_remote failed");
             if let Ok(status) = state.host_control.status().await {
                 let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
             }
-            if !allow {
-                // Ensure engine state still reflects disabled hosting even if IPC was unreachable.
-                return Ok(updated);
-            }
-            return Err(err.to_string());
+            let current = state.engine.local_host_state();
+            let _ = app_handle.emit("linkpulse://host-state-updated", &current);
+            Err(err)
         }
     }
-
-    Ok(updated)
 }
 
 #[tauri::command]
@@ -341,6 +360,16 @@ async fn create_lan_pair_code(
         .map_err(|err| err.to_string())
 }
 
+fn validate_redeem_otp_payload(otp: &OtpEnvelopePayload) -> Result<(), String> {
+    if otp.fallback_pin_only || otp.passphrase.trim().is_empty() || otp.pin.trim().is_empty() {
+        return Err(
+            "目标主机未能签发完整的一次性 OTP 配对凭据（仅返回降级 PIN 或凭据为空），无法完成 mTLS 证书配对且未写入信任列表。请检查目标主机被控引擎状态后重试。"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn redeem_lan_pair_code(
     target_addr: Option<String>,
@@ -350,7 +379,7 @@ async fn redeem_lan_pair_code(
 ) -> Result<TrustedHostRecord, String> {
     let parsed = parse_pair_input(target_addr.as_deref(), &code)?;
     let local = state.engine.local_host_state();
-    let identity = state.streaming.client_identity().clone();
+    let identity = state.streaming.client_identity();
     let cert_pem = identity.cert_pem().to_string();
     let client_spki = identity
         .spki_sha256()
@@ -382,39 +411,41 @@ async fn redeem_lan_pair_code(
         }
     }
 
-    // Unseal the one-time OTP envelope and execute real mTLS pairing against the host engine.
+    // Unseal the one-time OTP envelope using production RSA-OAEP-SHA256 + AES-256-GCM
+    // (strictly rejecting weak legacy algorithms) and execute real mTLS pairing.
     let otp_context = redeem_envelope_context(&parsed.code, &redeemed.host_spki_sha256);
-    let otp_payload = Sha256StreamOtpCipher::new()
+    let otp_payload = RsaOaepOtpCipher::new(Arc::clone(&identity))
         .open(&redeemed.otp_envelope, &client_spki, &otp_context)
         .map_err(|err| format!("解密局域网配对凭据失败: {err}"))?;
 
-    let mut verified_spki = redeemed.host_spki_sha256.clone();
-    if !otp_payload.fallback_pin_only && !otp_payload.passphrase.is_empty() {
-        let apollo = ApolloClient::new(
-            &parsed.host,
-            redeemed.stream_http_port,
-            redeemed.stream_https_port,
-            identity,
-        )
-        .map_err(|err| format!("初始化远程配对客户端失败: {err}"))?
-        .with_device_name(&local.device_name);
+    // Security invariant (P1): never skip real mTLS engine pairing or persist TrustStore on
+    // `fallback_pin_only` or empty OTP credentials.
+    validate_redeem_otp_payload(&otp_payload)?;
 
-        let expected_prefix = parsed
-            .expected_spki
-            .as_deref()
-            .or_else(|| {
-                redeemed
-                    .host_spki_sha256
-                    .starts_with("spki-")
-                    .then_some(redeemed.host_spki_sha256.as_str())
-            });
+    let apollo = ApolloClient::new(
+        &parsed.host,
+        redeemed.stream_http_port,
+        redeemed.stream_https_port,
+        (*identity).clone(),
+    )
+    .map_err(|err| format!("初始化远程配对客户端失败: {err}"))?
+    .with_device_name(&local.device_name);
 
-        let paired = apollo
-            .pair_with_otp(&otp_payload.pin, &otp_payload.passphrase, expected_prefix)
-            .await
-            .map_err(|err| format!("与目标主机完成 mTLS 证书配对失败: {err}"))?;
-        verified_spki = paired.server_spki_sha256;
-    }
+    let expected_prefix = parsed
+        .expected_spki
+        .as_deref()
+        .or_else(|| {
+            redeemed
+                .host_spki_sha256
+                .starts_with("spki-")
+                .then_some(redeemed.host_spki_sha256.as_str())
+        });
+
+    let paired = apollo
+        .pair_with_otp(&otp_payload.pin, &otp_payload.passphrase, expected_prefix)
+        .await
+        .map_err(|err| format!("与目标主机完成 mTLS 证书配对失败: {err}"))?;
+    let verified_spki = paired.server_spki_sha256;
 
     let host_os = banner.map(|b| b.os).unwrap_or(DeviceOs::Windows);
     let existing_mac = state
@@ -571,6 +602,28 @@ async fn wake_device(
         .map_err(|err| err.to_string())
 }
 
+/// Resolves `auto_approve_lan_pair` strictly by build profile and explicit env opt-in.
+///
+/// Security invariant (P0-1):
+/// - Defaults to `false` in ALL builds (debug and release).
+/// - In release builds (`!is_debug_build`), unconditionally `false`.
+/// - In debug builds only, requires explicit `LINKPULSE_DEV_AUTO_PAIR=1`.
+fn resolve_auto_approve_lan_pair_for_build(is_debug_build: bool, env_val: Option<&str>) -> bool {
+    if !is_debug_build {
+        return false;
+    }
+    matches!(env_val.map(str::trim), Some("1"))
+}
+
+fn resolve_auto_approve_lan_pair() -> bool {
+    #[cfg(debug_assertions)]
+    let env_val = std::env::var("LINKPULSE_DEV_AUTO_PAIR").ok();
+    #[cfg(not(debug_assertions))]
+    let env_val: Option<String> = None;
+
+    resolve_auto_approve_lan_pair_for_build(cfg!(debug_assertions), env_val.as_deref())
+}
+
 fn resolve_engine_config(app: &tauri::App) -> EngineConfig {
     let data_dir = std::env::var("LINKPULSE_DATA_DIR")
         .ok()
@@ -586,14 +639,109 @@ fn resolve_engine_config(app: &tauri::App) -> EngineConfig {
     config.device_name_override = std::env::var("LINKPULSE_DEVICE_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    config.auto_approve_lan_pair = match std::env::var("LINKPULSE_DEV_AUTO_PAIR") {
-        Ok(raw) => {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            !matches!(trimmed.as_str(), "0" | "false" | "no" | "off")
-        }
-        Err(_) => true,
-    };
+    config.auto_approve_lan_pair = resolve_auto_approve_lan_pair();
     config
+}
+
+const SILENT_PAIR_SPKI_TTL: Duration = Duration::from_secs(300);
+const MAX_SILENT_PAIR_SPKI_ENTRIES: usize = 64;
+
+fn record_silent_pair_spki(
+    cache: &Mutex<HashMap<Uuid, (String, Instant)>>,
+    session_id: Uuid,
+    client_cert_pem: &str,
+) {
+    let Ok(spki) = compute_spki_sha256_id_from_cert_pem(client_cert_pem) else {
+        tracing::warn!(
+            %session_id,
+            "Ignoring invalid client_cert_pem in SilentPairReceived; cannot derive SPKI"
+        );
+        return;
+    };
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= SILENT_PAIR_SPKI_TTL);
+    if guard.len() >= MAX_SILENT_PAIR_SPKI_ENTRIES {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(session_id, (spki, now));
+}
+
+fn take_silent_pair_spki(
+    cache: &Mutex<HashMap<Uuid, (String, Instant)>>,
+    session_id: Uuid,
+) -> Option<String> {
+    let mut guard = cache.lock().ok()?;
+    let now = Instant::now();
+    guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= SILENT_PAIR_SPKI_TTL);
+    guard.remove(&session_id).map(|(spki, _)| spki)
+}
+
+/// Strictly selects a paired engine client for same-account post-pair permission promotion.
+///
+/// Security invariant (P0-6): ONLY matches by exact verified SPKI fingerprint or an explicit
+/// known engine client UUID. NEVER falls back to matching spoofable device/client names.
+fn find_client_for_same_account_promotion<'a>(
+    clients: &'a [PairedEngineClient],
+    expected_spki: Option<&str>,
+    known_engine_uuid: Option<&str>,
+) -> Option<&'a PairedEngineClient> {
+    let norm_spki = expected_spki
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let norm_uuid = known_engine_uuid.map(str::trim).filter(|s| !s.is_empty());
+
+    if norm_spki.is_none() && norm_uuid.is_none() {
+        return None;
+    }
+
+    clients.iter().find(|c| {
+        let spki_match = norm_spki.as_deref().is_some_and(|want| {
+            c.spki_sha256
+                .as_deref()
+                .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(want))
+        });
+        let uuid_match = norm_uuid.is_some_and(|want| c.uuid == want);
+        spki_match || uuid_match
+    })
+}
+
+async fn wake_window_and_deliver_lan_pair(
+    handle: AppHandle,
+    engine: Arc<LinkPulseEngine>,
+    event: LanPairIncomingEvent,
+) {
+    let existed = handle
+        .get_webview_window(tray_lifecycle::MAIN_WINDOW_LABEL)
+        .is_some();
+
+    tray_lifecycle::ensure_main_window_ready(&handle).await;
+    let _ = handle.emit("linkpulse://lan-pair-incoming", &event);
+
+    // When cold-rebuilding the main WebView from tray mode, React may still be booting and
+    // registering its event listeners. Re-emit idempotently while the request remains pending.
+    if !existed {
+        for delay_ms in [350u64, 800, 1600, 2800] {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let still_pending = engine
+                .list_pending_lan_pair_requests()
+                .iter()
+                .any(|pending| pending.request_id == event.request_id);
+            if !still_pending {
+                break;
+            }
+            let _ = handle.emit("linkpulse://lan-pair-incoming", &event);
+        }
+    }
 }
 
 fn current_device_os() -> DeviceOs {
@@ -738,15 +886,21 @@ pub fn run() {
         .setup(move |app| {
             let mut config = resolve_engine_config(app);
             let data_dir = config.data_dir.clone();
+            let client_identity = Arc::new(
+                ClientIdentity::load_or_generate(&data_dir).map_err(|err| {
+                    std::io::Error::other(format!("初始化客户端证书身份失败: {err}"))
+                })?,
+            );
             let host_control =
                 crate::host_bridge::create_host_controller(&data_dir, app.handle().clone());
             config.host_control = Arc::clone(&host_control);
+            config.otp_cipher = Some(Arc::new(RsaOaepOtpCipher::new(Arc::clone(
+                &client_identity,
+            ))));
 
             let engine = tauri::async_runtime::block_on(LinkPulseEngine::start(config))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
-            let streaming = Arc::new(
-                LiveStreamingController::init(&data_dir).map_err(std::io::Error::other)?,
-            );
+            let streaming = Arc::new(LiveStreamingController::from_identity(client_identity));
             let trust_store = engine.trust_store();
 
             // Probe unified HostControlContract in background so the UI opens instantaneously,
@@ -777,6 +931,9 @@ pub fn run() {
             let handle = app.handle().clone();
             let engine_for_events = Arc::clone(&engine);
             let host_control_for_events = Arc::clone(&host_control);
+            let trust_store_for_events = Arc::clone(&trust_store);
+            let silent_pair_spkis: Arc<Mutex<HashMap<Uuid, (String, Instant)>>> =
+                Arc::new(Mutex::new(HashMap::new()));
             tauri::async_runtime::spawn(async move {
                 loop {
                     match events.recv().await {
@@ -801,7 +958,16 @@ pub fn run() {
                                 },
                             );
                         }
-                        Ok(EngineEvent::SilentPairReceived { session_id, .. }) => {
+                        Ok(EngineEvent::SilentPairReceived {
+                            session_id,
+                            client_cert_pem,
+                            ..
+                        }) => {
+                            record_silent_pair_spki(
+                                &silent_pair_spkis,
+                                session_id,
+                                &client_cert_pem,
+                            );
                             let _ = handle.emit("linkpulse://silent-pair", session_id.to_string());
                         }
                         Ok(EngineEvent::SilentPairPinRequested {
@@ -813,6 +979,13 @@ pub fn run() {
                         }) => {
                             let hc = Arc::clone(&host_control_for_events);
                             let eng = Arc::clone(&engine_for_events);
+                            let ts = Arc::clone(&trust_store_for_events);
+                            let expected_spki = take_silent_pair_spki(&silent_pair_spkis, session_id);
+                            let known_engine_uuid = expected_spki.as_deref().and_then(|spki| {
+                                ts.get_controller_by_spki(spki)
+                                    .and_then(|rec| rec.engine_client_uuid)
+                                    .filter(|u| !u.trim().is_empty())
+                            });
                             let h = handle.clone();
                             tauri::async_runtime::spawn(async move {
                                 let (success, error) = if !eng.local_host_state().allow_remote {
@@ -820,39 +993,55 @@ pub fn run() {
                                 } else {
                                     match hc.submit_engine_pin(&pin, &client_name).await {
                                         Ok(()) => {
-                                            // Promote the newly paired same-account client to full control
-                                            // so Apollo's 2nd-device default `view | list` trap never blocks input.
-                                            let hc_promo = Arc::clone(&hc);
-                                            let promo_name = client_name.clone();
-                                            tauri::async_runtime::spawn(async move {
-                                                for delay_ms in [1000u64, 2000, 3500, 5000] {
-                                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                                    if let Ok(clients) = hc_promo.list_clients().await {
-                                                        if let Some(matched) = clients
-                                                            .iter()
-                                                            .rev()
-                                                            .find(|c| c.name == promo_name)
+                                            // Security invariant (P0-6): promote only by verified SPKI or
+                                            // known engine UUID; never match by spoofable client_name.
+                                            if expected_spki.is_some() || known_engine_uuid.is_some()
+                                            {
+                                                let hc_promo = Arc::clone(&hc);
+                                                let promo_spki = expected_spki.clone();
+                                                let promo_uuid = known_engine_uuid.clone();
+                                                tauri::async_runtime::spawn(async move {
+                                                    for delay_ms in [1000u64, 2000, 3500, 5000] {
+                                                        tokio::time::sleep(Duration::from_millis(
+                                                            delay_ms,
+                                                        ))
+                                                        .await;
+                                                        if let Ok(clients) =
+                                                            hc_promo.list_clients().await
                                                         {
-                                                            if hc_promo
-                                                                .update_client_permission(
-                                                                    &matched.uuid,
-                                                                    LinkPulsePermission::full_control(),
-                                                                    false,
+                                                            if let Some(matched) =
+                                                                find_client_for_same_account_promotion(
+                                                                    &clients,
+                                                                    promo_spki.as_deref(),
+                                                                    promo_uuid.as_deref(),
                                                                 )
-                                                                .await
-                                                                .is_ok()
                                                             {
-                                                                tracing::info!(
-                                                                    client_name = %promo_name,
-                                                                    uuid = %matched.uuid,
-                                                                    "Promoted same-account paired client to full control"
-                                                                );
-                                                                break;
+                                                                if hc_promo
+                                                                    .update_client_permission(
+                                                                        &matched.uuid,
+                                                                        LinkPulsePermission::full_control(),
+                                                                        false,
+                                                                    )
+                                                                    .await
+                                                                    .is_ok()
+                                                                {
+                                                                    tracing::info!(
+                                                                        uuid = %matched.uuid,
+                                                                        spki = ?matched.spki_sha256,
+                                                                        "Promoted same-account paired client by verified SPKI/UUID"
+                                                                    );
+                                                                    break;
+                                                                }
                                                             }
                                                         }
                                                     }
-                                                }
-                                            });
+                                                });
+                                            } else {
+                                                tracing::warn!(
+                                                    %session_id,
+                                                    "Skipping same-account automatic permission promotion: no verified SPKI or known engine UUID available"
+                                                );
+                                            }
                                             let _ = h.emit(
                                                 "linkpulse://host-notice",
                                                 format!("已完成与 {client_name} 的自动配对"),
@@ -884,19 +1073,21 @@ pub fn run() {
                             requested_permission,
                             expires_at,
                         }) => {
-                            let _ = handle.emit(
-                                "linkpulse://lan-pair-incoming",
-                                LanPairIncomingEvent {
-                                    request_id,
-                                    client_device_id,
-                                    client_name,
-                                    client_os,
-                                    client_spki_sha256,
-                                    sas_code,
-                                    requested_permission,
-                                    expires_at,
-                                },
-                            );
+                            let incoming = LanPairIncomingEvent {
+                                request_id,
+                                client_device_id,
+                                client_name,
+                                client_os,
+                                client_spki_sha256,
+                                sas_code,
+                                requested_permission,
+                                expires_at,
+                            };
+                            let h = handle.clone();
+                            let eng = Arc::clone(&engine_for_events);
+                            tauri::async_runtime::spawn(async move {
+                                wake_window_and_deliver_lan_pair(h, eng, incoming).await;
+                            });
                         }
                         Ok(EngineEvent::HostStatusUpdated(status)) => {
                             let _ = handle.emit("linkpulse://host-runtime-status", &status);
@@ -995,5 +1186,281 @@ mod tests {
 
         assert!(parse_pair_input(Some("192.168.1.88"), "1234").is_err());
         assert!(parse_pair_input(None, "123456").is_err());
+    }
+
+    #[test]
+    fn auto_approve_lan_pair_defaults_false_and_strictly_disabled_in_release() {
+        // Release build MUST ALWAYS be false even when env var is explicitly "1".
+        assert!(!resolve_auto_approve_lan_pair_for_build(false, None));
+        assert!(!resolve_auto_approve_lan_pair_for_build(false, Some("1")));
+        assert!(!resolve_auto_approve_lan_pair_for_build(false, Some("true")));
+
+        // Debug build defaults to false and only enables with exact "1".
+        assert!(!resolve_auto_approve_lan_pair_for_build(true, None));
+        assert!(!resolve_auto_approve_lan_pair_for_build(true, Some("")));
+        assert!(!resolve_auto_approve_lan_pair_for_build(true, Some("0")));
+        assert!(!resolve_auto_approve_lan_pair_for_build(true, Some("true")));
+        assert!(resolve_auto_approve_lan_pair_for_build(true, Some("1")));
+        assert!(resolve_auto_approve_lan_pair_for_build(true, Some(" 1 ")));
+    }
+
+    #[test]
+    fn redeem_rejects_fallback_pin_only_and_never_writes_trust_store() {
+        let dir = std::env::temp_dir().join(format!("lp-redeem-fallback-{}", Uuid::new_v4()));
+        let trust_store = TrustStore::open(&dir).expect("open trust store");
+
+        let fallback_payload = OtpEnvelopePayload {
+            pin: "1234".to_string(),
+            passphrase: "should-not-bypass".to_string(),
+            expires_at: Utc::now() + chrono::Duration::seconds(180),
+            fallback_pin_only: true,
+        };
+        assert!(validate_redeem_otp_payload(&fallback_payload).is_err());
+
+        let empty_passphrase = OtpEnvelopePayload {
+            pin: "1234".to_string(),
+            passphrase: "   ".to_string(),
+            expires_at: Utc::now() + chrono::Duration::seconds(180),
+            fallback_pin_only: false,
+        };
+        assert!(validate_redeem_otp_payload(&empty_passphrase).is_err());
+
+        let empty_pin = OtpEnvelopePayload {
+            pin: "".to_string(),
+            passphrase: "secret".to_string(),
+            expires_at: Utc::now() + chrono::Duration::seconds(180),
+            fallback_pin_only: false,
+        };
+        assert!(validate_redeem_otp_payload(&empty_pin).is_err());
+
+        // TrustStore MUST remain untouched because validation failed before pairing.
+        assert!(trust_store.list_hosts().is_empty());
+
+        let valid_payload = OtpEnvelopePayload {
+            pin: "4829".to_string(),
+            passphrase: "strong-otp-passphrase".to_string(),
+            expires_at: Utc::now() + chrono::Duration::seconds(180),
+            fallback_pin_only: false,
+        };
+        assert!(validate_redeem_otp_payload(&valid_payload).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_account_promotion_matches_only_exact_spki_or_known_uuid_never_name() {
+        let victim = PairedEngineClient {
+            uuid: "uuid-victim-1".to_string(),
+            name: "MacBook Pro".to_string(),
+            permission: LinkPulsePermission::view_only(),
+            always_use_virtual_display: false,
+            connected: false,
+            spki_sha256: Some(
+                "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+            ),
+            paired_at: None,
+        };
+        let attacker_same_name = PairedEngineClient {
+            uuid: "uuid-attacker-2".to_string(),
+            name: "MacBook Pro".to_string(),
+            permission: LinkPulsePermission::view_only(),
+            always_use_virtual_display: false,
+            connected: false,
+            spki_sha256: Some(
+                "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_string(),
+            ),
+            paired_at: None,
+        };
+        let clients = vec![victim.clone(), attacker_same_name];
+
+        // Without verified SPKI or known UUID, NEVER fall back to client.name.
+        assert!(find_client_for_same_account_promotion(&clients, None, None).is_none());
+
+        // Exact SPKI match selects only the matching client even when names collide.
+        let by_spki = find_client_for_same_account_promotion(
+            &clients,
+            Some("spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            None,
+        )
+        .expect("exact SPKI should match");
+        assert_eq!(by_spki.uuid, victim.uuid);
+
+        // Exact known UUID match selects only that UUID.
+        let by_uuid =
+            find_client_for_same_account_promotion(&clients, None, Some("uuid-victim-1"))
+                .expect("exact UUID should match");
+        assert_eq!(by_uuid.uuid, victim.uuid);
+
+        // Unknown SPKI must not fall back to matching name.
+        assert!(find_client_for_same_account_promotion(
+            &clients,
+            Some("spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            None,
+        )
+        .is_none());
+    }
+
+    struct MockAllowRemoteHostControl {
+        fail_stop: std::sync::atomic::AtomicBool,
+        fail_start: std::sync::atomic::AtomicBool,
+        leave_running_on_stop: std::sync::atomic::AtomicBool,
+        running: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl HostControlContract for MockAllowRemoteHostControl {
+        async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+            let running = self.running.load(std::sync::atomic::Ordering::Acquire);
+            let mut st = HostRuntimeStatus::unsupported("test");
+            st.engine_running = running;
+            st.allow_remote = running;
+            Ok(st)
+        }
+        async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+        async fn set_allow_remote(&self, allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            use std::sync::atomic::Ordering;
+            if !allow && self.fail_stop.load(Ordering::Acquire) {
+                return Err(HostControlError::Ipc("pipe unreachable".to_string()));
+            }
+            if allow && self.fail_start.load(Ordering::Acquire) {
+                return Err(HostControlError::Internal("engine failed to start".to_string()));
+            }
+            let next_running = if !allow && self.leave_running_on_stop.load(Ordering::Acquire) {
+                true
+            } else {
+                allow
+            };
+            self.running.store(next_running, Ordering::Release);
+            let mut st = HostRuntimeStatus::unsupported("test");
+            st.allow_remote = allow;
+            st.engine_running = next_running;
+            Ok(st)
+        }
+        async fn issue_engine_otp(
+            &self,
+            _client_name: &str,
+        ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn submit_engine_pin(
+            &self,
+            _pin: &str,
+            _client_name: &str,
+        ) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+            Ok(Vec::new())
+        }
+        async fn update_client_permission(
+            &self,
+            _uuid: &str,
+            _perm: LinkPulsePermission,
+            _always_vdisp: bool,
+        ) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn send_sas(&self) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn open_permission_settings(
+            &self,
+            _kind: PermissionKind,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_allow_remote_never_pretends_success_when_host_control_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("lp-allow-remote-{}", Uuid::new_v4()));
+        let mock = Arc::new(MockAllowRemoteHostControl {
+            fail_stop: AtomicBool::new(true),
+            fail_start: AtomicBool::new(false),
+            leave_running_on_stop: AtomicBool::new(false),
+            running: AtomicBool::new(true),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&mock) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        assert!(engine.local_host_state().allow_remote);
+
+        // 1. Failing IPC stop must fail and preserve allow_remote = true.
+        let err = apply_allow_remote_change(&engine, false)
+            .await
+            .expect_err("failing to stop host engine must return error");
+        assert!(!err.is_empty());
+        assert!(engine.local_host_state().allow_remote);
+
+        // 2. Engine still running after set_allow_remote(false) must also fail and keep allow_remote = true.
+        mock.fail_stop.store(false, Ordering::Release);
+        mock.leave_running_on_stop.store(true, Ordering::Release);
+        assert!(apply_allow_remote_change(&engine, false).await.is_err());
+        assert!(engine.local_host_state().allow_remote);
+
+        // 3. Clean stop succeeds and transitions allow_remote = false.
+        mock.leave_running_on_stop.store(false, Ordering::Release);
+        let (updated, status) = apply_allow_remote_change(&engine, false)
+            .await
+            .expect("clean stop should succeed");
+        assert!(!updated.allow_remote);
+        assert!(status.is_some_and(|s| !s.engine_running));
+
+        // 4. Failing engine start must return error and keep allow_remote = false.
+        mock.fail_start.store(true, Ordering::Release);
+        assert!(apply_allow_remote_change(&engine, true).await.is_err());
+        assert!(!engine.local_host_state().allow_remote);
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tauri_conf_enforces_hidden_initial_window_and_strict_csp_without_unsafe_eval() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let main_win = conf["app"]["windows"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|w| w["label"] == "main"))
+            .expect("main window config");
+        assert_eq!(
+            main_win["visible"].as_bool(),
+            Some(false),
+            "main window must start hidden so --minimized never flashes"
+        );
+
+        let csp = conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("app.security.csp must be a non-null string");
+        assert!(!csp.trim().is_empty());
+        assert!(
+            !csp.to_ascii_lowercase().contains("unsafe-eval"),
+            "CSP must forbid unsafe-eval: {csp}"
+        );
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'self'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("ipc:"));
     }
 }

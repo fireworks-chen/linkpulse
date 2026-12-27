@@ -8,5 +8,5 @@ if not exist "%EXE%" (
     pause
     exit /b 1
 )
-"%EXE%" --manage-apollo
+"%EXE%" --apollo-http-port 48189 --apollo-https-port 48184
 pause

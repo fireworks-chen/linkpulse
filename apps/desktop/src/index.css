@@ -111,7 +111,7 @@ dialog.lp-dialog::backdrop {
 }
 
 /* Crisp Apple-blue keyboard focus ring */
-:where(a:any-link, button, input):focus-visible {
+:where(a:any-link, button, input, textarea, [role="switch"]):focus-visible {
   outline: 2px solid #0066cc;
   outline-offset: 2px;
 }

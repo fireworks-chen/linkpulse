@@ -52,6 +52,7 @@ jobs:
           Copy-Item "scripts/windows/2_启动被控服务.bat" "$stage/2_启动被控服务.bat"
           Copy-Item "scripts/windows/3_环境自检.bat" "$stage/3_环境自检.bat"
           Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
 
           $zipPath = "dist/LinkPulse-Windows-Host-x64.zip"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }

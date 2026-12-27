@@ -14,8 +14,8 @@ use linkpulse_core::{
     compute_sas_code, fetch_lan_host_banner,
     network::{classify_ipv4_addr, EndpointKind},
     poll_lan_pair_status, request_lan_pair, sas_envelope_context, EngineEvent, LanDirectTransport,
-    LinkPulseEngine, OtpEnvelopeCipher, PreparedRoute, RouteRequest, Sha256StreamOtpCipher,
-    TransportLayer, TrustOrigin, TrustStore, TrustedHostRecord,
+    LinkPulseEngine, OtpEnvelopeCipher, PreparedRoute, RouteRequest, TransportLayer, TrustOrigin,
+    TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::{
     active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
@@ -101,7 +101,7 @@ impl ActiveStreamSession {
 }
 
 pub struct LiveStreamingController {
-    identity: ClientIdentity,
+    identity: Arc<ClientIdentity>,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
     /// Tracks the virtual display mode of the last launched session per `target_device_id`,
     /// so reconnects only `/cancel` when virtual-display topology actually changes.
@@ -109,18 +109,23 @@ pub struct LiveStreamingController {
 }
 
 impl LiveStreamingController {
-    pub fn init(data_dir: &Path) -> Result<Self, String> {
-        let identity = ClientIdentity::load_or_generate(data_dir)
-            .map_err(|err| format!("初始化客户端证书身份失败: {err}"))?;
-        Ok(Self {
+    pub fn from_identity(identity: Arc<ClientIdentity>) -> Self {
+        Self {
             identity,
             active: Arc::new(Mutex::new(None)),
             last_launched_virtual_display: Arc::new(Mutex::new(HashMap::new())),
-        })
+        }
     }
 
-    pub fn client_identity(&self) -> &ClientIdentity {
-        &self.identity
+    #[allow(dead_code)]
+    pub fn init(data_dir: &Path) -> Result<Self, String> {
+        let identity = ClientIdentity::load_or_generate(data_dir)
+            .map_err(|err| format!("初始化客户端证书身份失败: {err}"))?;
+        Ok(Self::from_identity(Arc::new(identity)))
+    }
+
+    pub fn client_identity(&self) -> Arc<ClientIdentity> {
+        Arc::clone(&self.identity)
     }
 
     pub fn active_descriptor(&self) -> Option<NativeSessionDescriptor> {
@@ -241,7 +246,7 @@ impl LiveStreamingController {
             &host_ip,
             prepared_route.stream_http_port,
             prepared_route.stream_https_port,
-            self.identity.clone(),
+            (*self.identity).clone(),
         )
         .map_err(|err| format!("初始化远程串流客户端失败: {err}"))?
         .with_device_name(&local_host.device_name);
@@ -1166,7 +1171,7 @@ fn local_device_os() -> DeviceOs {
 #[allow(clippy::too_many_arguments)]
 async fn run_lan_interactive_sas_pairing(
     apollo: &ApolloClient,
-    identity: &ClientIdentity,
+    identity: &Arc<ClientIdentity>,
     local_host: &linkpulse_proto::LocalHostState,
     request: &SessionRequest,
     device_name: &str,
@@ -1277,7 +1282,7 @@ async fn run_lan_interactive_sas_pairing(
         &pair_resp.host_nonce,
         &pair_resp.host_spki_sha256,
     );
-    let otp = Sha256StreamOtpCipher::new()
+    let otp = crate::otp_cipher::RsaOaepOtpCipher::new(Arc::clone(identity))
         .open(&envelope, &client_spki, &ctx)
         .map_err(|err| format!("解密局域网配对凭据失败: {err}"))?;
 

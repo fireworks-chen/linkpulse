@@ -33,18 +33,20 @@ pub use crate::host_control::{HostControlContract, HostControlError, NoopHostCon
 pub use crate::lan_pair::{
     compute_account_hash, compute_sas_code, fetch_lan_host_banner, normalize_trust_code,
     poll_lan_pair_status, redeem_envelope_context, redeem_lan_trust_code, request_lan_pair,
-    sas_envelope_context, LanPairError, LanPairHostMetadata, LanPairIncomingEvent,
-    LanPairingServer, OtpEnvelopeCipher, OtpEnvelopePayload, Sha256StreamOtpCipher,
-    MAX_FAILED_PAIR_ATTEMPTS, MAX_PENDING_PAIR_REQUESTS, PAIR_COOLDOWN_SECS,
-    PAIR_REQUEST_TTL_SECS, TRUST_CODE_TTL_SECS,
+    sas_envelope_context, verify_client_cert_pem_spki, LanPairError, LanPairHostMetadata,
+    LanPairIncomingEvent, LanPairingServer, OtpEnvelopeCipher, OtpEnvelopePayload,
+    Sha256StreamOtpCipher, MAX_FAILED_PAIR_ATTEMPTS, MAX_LIMITER_ENTRIES,
+    MAX_PENDING_PAIR_REQUESTS, PAIR_COOLDOWN_SECS, PAIR_REQUEST_TTL_SECS, RSA_OAEP_HYBRID_OTP_ALG,
+    TRUST_CODE_TTL_SECS,
 };
 pub use crate::transport::{
     LanDirectTransport, NoopRouteLease, PreparedRoute, ResolvedRoute, RouteKind, RouteLease,
     RouteRequest, TransportError, TransportLayer,
 };
 pub use crate::trust_store::{
-    compute_spki_sha256_id, compute_spki_sha256_id_from_der_cert, extract_spki_der_from_cert_der,
-    FileSecretVault, SecretVault, TrustOrigin, TrustStore, TrustStoreError, TrustStoreSnapshot,
+    compute_spki_sha256_id, compute_spki_sha256_id_from_cert_pem,
+    compute_spki_sha256_id_from_der_cert, extract_spki_der_from_cert_der, FileSecretVault,
+    SecretVault, TrustOrigin, TrustStore, TrustStoreError, TrustStoreSnapshot,
     TrustedControllerRecord, TrustedHostRecord,
 };
 

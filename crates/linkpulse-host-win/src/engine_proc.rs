@@ -69,6 +69,14 @@ pub const CONSOLE_SESSION_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 /// Default maximum time to wait for an active console session per launch attempt.
 pub const DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Windows WTS console session change event kinds handled by [`EngineProcessManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleSessionEvent {
+    ConsoleConnect,
+    SessionLogon,
+    Other(u32),
+}
+
 const ENGINE_LOG_FILENAME: &str = "engine.log";
 const ENGINE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_CLIENT_NAME: &str = "LinkPulse Client";
@@ -1237,13 +1245,24 @@ impl EngineProcessManager {
         ready: ParsedEngineReady,
         token: impl Into<String>,
     ) -> Result<(), HostControlError> {
+        self.attach_external_engine_in_session(ready, token, None)
+            .await
+    }
+
+    /// Attaches an external or mock engine associated with a specific Windows console session ID.
+    pub async fn attach_external_engine_in_session(
+        &self,
+        ready: ParsedEngineReady,
+        token: impl Into<String>,
+        console_session_id: Option<u32>,
+    ) -> Result<(), HostControlError> {
         let api = CoreLoopbackClient::new(ready.base_url(), token)
             .map_err(|err| HostControlError::Internal(err.to_string()))?;
         let mut guard = self.state.lock().await;
         guard.allow_remote = true;
         guard.running = Some(RunningEngine {
             pid: ready.pid,
-            console_session_id: None,
+            console_session_id,
             ready,
             api,
             process: ManagedProcess::ExternalMock,
@@ -1318,8 +1337,29 @@ impl EngineProcessManager {
         self.status().await
     }
 
+    /// Handles a structured Windows session change notification, ignoring non-console sessions
+    /// (`0` / `0xFFFFFFFF`) and same-session logons so an already healthy console engine is not
+    /// disrupted.
+    pub async fn handle_session_change(&self, event: ConsoleSessionEvent, session_id: u32) {
+        if session_id == 0 || session_id == INVALID_CONSOLE_SESSION_ID {
+            tracing::debug!(?event, session_id, "Ignoring non-interactive session change");
+            return;
+        }
+        match event {
+            ConsoleSessionEvent::ConsoleConnect | ConsoleSessionEvent::SessionLogon => {
+                self.handle_console_session_change(session_id).await;
+            }
+            ConsoleSessionEvent::Other(code) => {
+                tracing::debug!(code, session_id, "Ignoring unrelated WTS session event");
+            }
+        }
+    }
+
     /// Rebuilds the engine into `new_session_id` when Windows reports `WTS_CONSOLE_CONNECT`.
     pub async fn handle_console_session_change(&self, new_session_id: u32) {
+        if new_session_id == 0 || new_session_id == INVALID_CONSOLE_SESSION_ID {
+            return;
+        }
         // Wake any boot-time Session 0 console wait immediately so it re-probes WTS right away.
         self.session_wake.notify_one();
         let mut guard = self.state.lock().await;

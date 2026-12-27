@@ -155,6 +155,7 @@ const DEFAULT_PREVIEW_HOST_STATUS: HostRuntimeStatus = {
 let browserServerUrl = DEFAULT_SERVER_URL;
 let browserToken: string | null = null;
 let browserUser: AuthSessionState["user"] = null;
+let browserDevices: DeviceInfo[] = [...DEMO_DEVICES];
 let browserHostState: LocalHostState = { ...DEFAULT_LOCAL_HOST };
 let browserHostStatus: HostRuntimeStatus = { ...DEFAULT_PREVIEW_HOST_STATUS };
 let browserAuthPolicy: RemoteAuthPolicy = "lan_local_trust";
@@ -345,10 +346,10 @@ export async function fetchDevices(): Promise<DeviceInfo[]> {
       try {
         return await browserFetchJson<DeviceInfo[]>("/api/v1/devices");
       } catch {
-        return DEMO_DEVICES;
+        return [...browserDevices];
       }
     }
-    return DEMO_DEVICES;
+    return [...browserDevices];
   }
   return invoke<DeviceInfo[]>("get_devices");
 }
@@ -567,6 +568,37 @@ export async function redeemLanPairCode(
       ...browserTrustedHosts.filter((h) => h.device_id !== record.device_id),
       record,
     ];
+    const previewDevice: DeviceInfo = {
+      device_id: record.device_id,
+      name: record.name,
+      os: record.os,
+      os_version: "Windows 11",
+      status: "online",
+      latency_ms: 4,
+      connection_label: "4ms · 局域网直连",
+      display_label: "2560×1440 60Hz",
+      codec_label: "HEVC 硬件",
+      capabilities: {
+        os: record.os,
+        max_resolution: "2560x1440",
+        max_fps: 60,
+        codecs: ["hevc", "h264"],
+        chroma_444: true,
+        virtual_display: record.os === "windows",
+      },
+      candidates: [
+        { type: "lan_ipv4", addr: `${cleanAddr}:48189`, priority: 100 },
+      ],
+      allow_remote: true,
+      is_self: false,
+      is_trusted: true,
+      trust_origin: "lan_otp_qr",
+      spki_sha256: record.spki_sha256,
+    };
+    browserDevices = [
+      ...browserDevices.filter((d) => d.device_id !== previewDevice.device_id),
+      previewDevice,
+    ];
     return record;
   }
   try {
@@ -674,7 +706,7 @@ export async function subscribeEngineEvents(handlers: {
     return () => {};
   }
 
-  const unlisteners: UnlistenFn[] = await Promise.all([
+  const registrations: Array<Promise<UnlistenFn>> = [
     listen<DeviceInfo[]>("linkpulse://devices-updated", (event) => {
       handlers.onDevicesUpdated(event.payload);
     }),
@@ -714,11 +746,34 @@ export async function subscribeEngineEvents(handlers: {
     listen<LanPairIncomingEvent>("linkpulse://lan-pair-incoming", (event) => {
       handlers.onLanPairIncoming?.(event.payload);
     }),
-  ]);
+  ];
 
-  return () => {
+  const settled = await Promise.allSettled(registrations);
+  const unlisteners: UnlistenFn[] = [];
+  let firstError: unknown = null;
+
+  for (const outcome of settled) {
+    if (outcome.status === "fulfilled") {
+      unlisteners.push(outcome.value);
+    } else if (firstError === null) {
+      firstError = outcome.reason;
+    }
+  }
+
+  const cleanupAll = () => {
     for (const unlisten of unlisteners) {
-      unlisten();
+      try {
+        unlisten();
+      } catch {
+        // Ignore already-removed listener errors on teardown.
+      }
     }
   };
+
+  if (firstError !== null) {
+    cleanupAll();
+    throw firstError;
+  }
+
+  return cleanupAll;
 }

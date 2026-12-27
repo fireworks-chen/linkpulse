@@ -47,10 +47,16 @@ export function LanPairConfirmDialog({
   return (
     <dialog
       ref={dialogRef}
+      {...({ closedby: "closerequest" } as Record<string, string>)}
       aria-labelledby="lan-pair-confirm-title"
       onCancel={(e) => {
         e.preventDefault();
         void handleDecision({ action: "reject" });
+      }}
+      onClose={() => {
+        if (dialogRef.current) {
+          dialogRef.current.returnValue = "";
+        }
       }}
       className="lp-dialog p-0 m-auto w-[430px] max-w-[calc(100vw-32px)] rounded-md border border-outline-variant bg-surface text-on-surface shadow-lg overflow-hidden"
     >
@@ -117,6 +123,7 @@ export function LanPairConfirmDialog({
               </button>
               <button
                 type="button"
+                autoFocus
                 disabled={submitting}
                 onClick={() => void handleDecision({ action: "reject" })}
                 className="w-full py-2 px-4 rounded text-error font-label text-label-md hover:bg-error-container/70 disabled:opacity-60 transition-colors duration-state-change"

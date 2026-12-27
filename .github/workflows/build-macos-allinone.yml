@@ -12,7 +12,12 @@ on:
         required: false
         default: "v0.1.0-mac-engine"
       allow_missing_engine:
-        description: "Allow controller-only smoke packaging if engine release is not yet published"
+        description: "Allow controller-only smoke packaging if engine release is not yet published (dev-only)"
+        required: false
+        type: boolean
+        default: false
+      allow_unverified_engine_sha:
+        description: "Dev-only switch: allow continuing if external engine .sha256 checksum file is missing (mismatch ALWAYS fails)"
         required: false
         type: boolean
         default: false
@@ -25,7 +30,8 @@ permissions:
 
 jobs:
   build-macos-allinone:
-    name: Build macOS Apple Silicon (arm64) All-in-One (.dmg)
+    name: Build macOS 25+ / Apple Silicon (M1+, arm64) All-in-One (.dmg)
+    # GitHub Actions runner image tag (keep valid runner label; product host baseline is macOS 25+ / Apple Silicon M1+)
     runs-on: macos-15
 
     steps:
@@ -87,9 +93,13 @@ jobs:
       - name: Fetch bundled arm64 linkpulse-mac-engine from release
         id: fetch_engine
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Cross-repo release downloads from fireworks-chen/linkpulse-engine-mac (especially if private)
+          # require a token with contents:read on that repository (secrets.ENGINE_REPO_TOKEN);
+          # GITHUB_TOKEN alone is scoped to the current repository.
+          GH_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
           ENGINE_TAG: ${{ inputs.engine_release_tag || 'v0.1.0-mac-engine' }}
           ALLOW_MISSING: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
+          ALLOW_UNVERIFIED_SHA: ${{ inputs.allow_unverified_engine_sha == true && '1' || '0' }}
         run: |
           set -euo pipefail
           ENGINE_STAGE="$PWD/dist/mac-engine"
@@ -100,9 +110,30 @@ jobs:
             --pattern "linkpulse-mac-engine-arm64.tar.gz*" \
             --dir "$ENGINE_STAGE" \
             --clobber; then
+            # Also try fetching SHA256SUMS.txt if dedicated .sha256 sidecar was not published.
+            if [[ ! -f "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz.sha256" ]]; then
+              gh release download "$ENGINE_TAG" \
+                --repo "fireworks-chen/linkpulse-engine-mac" \
+                --pattern "SHA256SUMS.txt" \
+                --dir "$ENGINE_STAGE" \
+                --clobber || true
+            fi
+
             if [[ -f "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz.sha256" ]]; then
               (cd "$ENGINE_STAGE" && shasum -a 256 -c linkpulse-mac-engine-arm64.tar.gz.sha256)
+              echo "Verified SHA-256 via linkpulse-mac-engine-arm64.tar.gz.sha256"
+            elif [[ -f "$ENGINE_STAGE/SHA256SUMS.txt" ]] && grep -q "linkpulse-mac-engine-arm64.tar.gz" "$ENGINE_STAGE/SHA256SUMS.txt"; then
+              (cd "$ENGINE_STAGE" && grep "linkpulse-mac-engine-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -)
+              echo "Verified SHA-256 via SHA256SUMS.txt"
+            else
+              if [[ "$ALLOW_UNVERIFIED_SHA" == "1" ]]; then
+                echo "::warning::External macOS engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because allow_unverified_engine_sha=true was explicitly passed."
+              else
+                echo "ERROR: Missing linkpulse-mac-engine-arm64.tar.gz.sha256 (or SHA256SUMS.txt) checksum file! Formal builds require strict SHA-256 verification." >&2
+                exit 1
+              fi
             fi
+
             tar -xzf "$ENGINE_STAGE/linkpulse-mac-engine-arm64.tar.gz" -C "$ENGINE_STAGE"
             FOUND_BIN="$(find "$ENGINE_STAGE" -type f -name "linkpulse-mac-engine" | head -n 1)"
             if [[ -z "$FOUND_BIN" ]]; then
@@ -111,13 +142,13 @@ jobs:
             fi
             chmod 755 "$FOUND_BIN"
             echo "engine_bin=$FOUND_BIN" >> "$GITHUB_OUTPUT"
-            echo "Downloaded linkpulse-mac-engine ($ENGINE_TAG): $FOUND_BIN"
+            echo "Downloaded and verified linkpulse-mac-engine ($ENGINE_TAG): $FOUND_BIN"
           else
             if [[ "$ALLOW_MISSING" == "1" ]]; then
               echo "WARNING: Could not download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG; continuing with allow_missing_engine=true."
               echo "engine_bin=" >> "$GITHUB_OUTPUT"
             else
-              echo "ERROR: Failed to download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG" >&2
+              echo "ERROR: Failed to download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG. Note: cross-repo downloads require an accessible token (configure secrets.ENGINE_REPO_TOKEN with contents:read on fireworks-chen/linkpulse-engine-mac if private)." >&2
               exit 1
             fi
           fi
@@ -154,6 +185,7 @@ jobs:
           echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Package, sign inside-out, create DMG, and notarize
+        id: package_dmg
         env:
           ENGINE_BIN: ${{ steps.fetch_engine.outputs.engine_bin }}
           ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
@@ -189,12 +221,19 @@ jobs:
           INPUT_TAG: ${{ inputs.release_tag }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SIGN_STATUS: ${{ steps.package_dmg.outputs.sign_status }}
+          NOTARIZATION_STATUS: ${{ steps.package_dmg.outputs.notarization_status }}
+          SIGN_MODE_LABEL: ${{ steps.package_dmg.outputs.sign_mode_label }}
         run: |
           set -euo pipefail
-          SIGN_MODE="Ad-hoc (Development)"
-          if [[ -n "$APPLE_SIGNING_IDENTITY" ]]; then
-            SIGN_MODE="Developer ID + Notarized"
+          # Strictly derive Release Notes sign/notarization text from the actual packaging script outputs;
+          # NEVER report "Notarized" when notarization/stapling was skipped.
+          if [[ "$SIGN_STATUS" == "developer-id" && "$NOTARIZATION_STATUS" == "notarized-and-stapled" ]]; then
+            SIGN_MODE="${SIGN_MODE_LABEL:-Developer ID + Notarized & Stapled}"
+          elif [[ "$SIGN_STATUS" == "developer-id" ]]; then
+            SIGN_MODE="Developer ID (Notarization Skipped — Unnotarized)"
+          else
+            SIGN_MODE="Ad-hoc (Development — Unnotarized)"
           fi
           TAG="$INPUT_TAG"
           if [[ -z "$TAG" ]]; then
@@ -211,16 +250,16 @@ jobs:
           SIZE_MB="$(awk -v b="$SIZE_BYTES" 'BEGIN { printf "%.1f", b / 1048576 }')"
 
           cat > dist/release-notes-mac.md <<EOF
-          ## 瞬连 LinkPulse — macOS Apple Silicon (M1+) 一体化安装包 (\`LinkPulse-macOS-arm64.dmg\`)
+          ## 瞬连 LinkPulse — macOS 25+ / Apple Silicon (M1+) 一体化安装包 (\`LinkPulse-macOS-arm64.dmg\`)
 
-          单 \`.app\` 开箱即用（${SIZE_MB} MB，SHA-256: \`${SHA256}\`，签名模式：${SIGN_MODE}）：
-          1. **Apple Silicon 原生主控**：纯原生 Metal + VideoToolbox（H.264 / HEVC 8-bit & 10-bit P010 / AV1）+ AudioToolbox Opus 极速渲染窗口，支持耳机热切自动重建与防卡键保护；
-          2. **Apple Silicon M1+ & macOS 25/26+ 一体化被控**：内置 \`Contents/MacOS/linkpulse-mac-engine\`（ScreenCaptureKit + VideoToolbox + Core Audio Process Tap 免虚拟声卡、零麦克风权限申请），低于基线的旧 Mac 自动优雅降级为「仅主控模式」；
+          单 \`.app\` 开箱即用（${SIZE_MB} MB，SHA-256: \`${SHA256}\`，签名与公证状态：${SIGN_MODE}）：
+          1. **Apple Silicon (M1+) 原生主控**：纯原生 Metal + VideoToolbox（H.264 / HEVC 8-bit & 10-bit P010 / AV1）+ AudioToolbox Opus 极速渲染窗口，支持耳机热切自动重建与防卡键保护；
+          2. **macOS 25+ / Apple Silicon (M1+) 一体化被控**：内置 \`Contents/MacOS/linkpulse-mac-engine\`（ScreenCaptureKit + VideoToolbox + Core Audio Process Tap 免虚拟声卡、零麦克风权限申请），低于基线的旧 Mac 自动优雅降级为「仅主控模式」；
           3. **P2/P1/P0 分层权限**：缺辅助功能时画面秒开（仅观看），授权后不断流热升级完整键鼠控制；系统音频失败自动静音保活不黑屏；
-          4. **隐私极简声明**：仅申请屏幕录制 / 系统音频录制 / 本地网络（Bonjour \`_linkpulse._udp\`），零 Sunshine 界面或品牌暴露。
+          4. **隐私与 GPLv3 合规声明**：仅申请屏幕录制 / 系统音频录制 / 本地网络（Bonjour \`_linkpulse._udp\`），零 Sunshine 界面或品牌暴露，安装包内附 \`LICENSE\` 与 \`THIRD_PARTY_NOTICES.md\`。
 
           - Commit: ${{ github.sha }}
-          - License: GPL-3.0-or-later
+          - License: GPL-3.0 (see bundled \`LICENSE\` & \`THIRD_PARTY_NOTICES.md\`)
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

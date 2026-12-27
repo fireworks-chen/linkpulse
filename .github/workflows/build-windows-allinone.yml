@@ -16,7 +16,12 @@ on:
         required: false
         default: "v0.1.0-win-engine"
       allow_missing_engine:
-        description: "Allow building desktop+service installer if external engine release is not published yet (emits warning; never fails silently)"
+        description: "Allow building desktop+service installer if external engine release is not published yet (dev-only; emits warning)"
+        type: boolean
+        required: false
+        default: false
+      allow_unverified_engine_sha:
+        description: "Dev-only switch: allow continuing if external engine .sha256 checksum file is missing (mismatch ALWAYS fails)"
         type: boolean
         required: false
         default: false
@@ -117,6 +122,8 @@ jobs:
           ENGINE_REPO: ${{ github.event.inputs.engine_repo || 'fireworks-chen/linkpulse-engine-win' }}
           ENGINE_RELEASE_TAG: ${{ github.event.inputs.engine_release_tag || 'v0.1.0-win-engine' }}
           ALLOW_MISSING_ENGINE: ${{ github.event.inputs.allow_missing_engine || 'false' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ github.event.inputs.allow_unverified_engine_sha || 'false' }}
+          ENGINE_REPO_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           $stage = "dist/win-allinone-stage"
@@ -138,6 +145,10 @@ jobs:
           Copy-Item "target/release/linkpulse-host.exe" "$stage/tools/linkpulse-host.exe"
           Copy-Item "target/release/linkpulse-server.exe" "$stage/tools/linkpulse-server.exe"
           Copy-Item "LICENSE" "$stage/LICENSE"
+          if (-not (Test-Path "THIRD_PARTY_NOTICES.md")) {
+            throw "Required GPLv3 compliance file THIRD_PARTY_NOTICES.md is missing from repository root!"
+          }
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
 
           # Bundle app-local MSVC runtime DLLs so end-users NEVER need VC++ Redistributable installed.
           $crtNames = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
@@ -168,75 +179,79 @@ jobs:
             }
           }
 
-          # Bundle prebuilt FFmpeg 7.1 GPL shared decoder DLLs (avcodec-61 / avutil-59 / swresample-5 / swscale-8)
-          # so clean Windows 11 installs get out-of-the-box HEVC 8/10-bit & AV1 D3D11VA hardware decoding.
-          $ffmpegSearchDirs = @(
-            "target/release",
-            "apps/desktop/src-tauri/target/release",
-            "third_party/ffmpeg/windows-x64/bin"
-          )
-          if ($env:LINKPULSE_FFMPEG_DIR) {
-            $ffmpegSearchDirs += (Join-Path $env:LINKPULSE_FFMPEG_DIR "bin")
-            $ffmpegSearchDirs += $env:LINKPULSE_FFMPEG_DIR
-          }
-          $bundledFfmpeg = @()
-          foreach ($dir in $ffmpegSearchDirs) {
-            if (-not (Test-Path $dir)) { continue }
-            foreach ($pattern in @("avcodec*.dll", "avutil*.dll", "swresample*.dll", "swscale*.dll")) {
-              Get-ChildItem -Path $dir -Filter $pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
-                $dest = Join-Path $stage $_.Name
-                if (-not (Test-Path $dest)) {
-                  Copy-Item $_.FullName $dest
-                  $bundledFfmpeg += $_.Name
-                  Write-Host "Bundled FFmpeg DLL: $($_.FullName)"
-                }
-              }
-            }
-          }
-          if ($bundledFfmpeg.Count -eq 0) {
-            try {
-              $ffmpegUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"
-              $ffmpegZip = "dist/ffmpeg-n7.1-win64-shared.zip"
-              $ffmpegExtract = "dist/ffmpeg-extract"
-              Write-Host "Fetching FFmpeg 7.1 GPL shared DLLs from $ffmpegUrl ..."
-              Invoke-WebRequest -Uri $ffmpegUrl -OutFile $ffmpegZip -UseBasicParsing
-              if (Test-Path $ffmpegExtract) { Remove-Item -Recurse -Force $ffmpegExtract }
-              Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
-              foreach ($pattern in @("avcodec-61.dll", "avutil-59.dll", "swresample-5.dll", "swscale-8.dll")) {
-                $foundDll = Get-ChildItem -Path $ffmpegExtract -Filter $pattern -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($foundDll) {
-                  Copy-Item $foundDll.FullName (Join-Path $stage $foundDll.Name)
-                  $bundledFfmpeg += $foundDll.Name
-                  Write-Host "Bundled FFmpeg 7.1 DLL: $($foundDll.Name)"
-                }
-              }
-            } catch {
-              Write-Warning "Could not fetch FFmpeg 7.1 shared DLLs ($($_.Exception.Message)); Windows native player will use built-in Media Foundation H.264 MFT fallback."
-            }
+          # Supply-chain pinned FFmpeg 7.1.1 GPLv3 shared decoder DLLs + LICENSE + README.txt.
+          # Download or SHA-256 verification failures MUST fail the build (never warn-and-continue).
+          $expectedFfmpegSha256 = "9F28727E8B472A04C1D2E520AAA425DCA82721B995139B35710091130EA6E699".ToLowerInvariant()
+          $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip"
+          $ffmpegZip = "dist/ffmpeg-7.1.1-win64-shared.zip"
+          $ffmpegExtract = "dist/ffmpeg-extract"
+          $requiredFfmpegDlls = @("avcodec-61.dll", "avutil-59.dll", "swresample-5.dll", "swscale-8.dll")
+
+          Write-Host "Fetching pinned FFmpeg 7.1.1 GPLv3 shared archive from $ffmpegUrl ..."
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $ffmpegZip -UseBasicParsing
+          if (-not (Test-Path $ffmpegZip)) {
+            throw "Failed to download FFmpeg 7.1.1 archive from $ffmpegUrl"
           }
 
+          $actualFfmpegSha256 = (Get-FileHash $ffmpegZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualFfmpegSha256 -ne $expectedFfmpegSha256) {
+            throw "SHA-256 mismatch for ffmpeg-7.1.1-full_build-shared.zip! expected=$expectedFfmpegSha256 actual=$actualFfmpegSha256"
+          }
+          Write-Host "Verified pinned SHA-256 for ffmpeg-7.1.1-full_build-shared.zip: $actualFfmpegSha256"
+
+          if (Test-Path $ffmpegExtract) { Remove-Item -Recurse -Force $ffmpegExtract }
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
+
+          foreach ($dllName in $requiredFfmpegDlls) {
+            $foundDll = Get-ChildItem -Path $ffmpegExtract -Filter $dllName -Recurse -File | Select-Object -First 1
+            if (-not $foundDll) {
+              throw "Pinned FFmpeg 7.1.1 archive is missing required DLL: $dllName"
+            }
+            Copy-Item $foundDll.FullName (Join-Path $stage $foundDll.Name)
+            Write-Host "Bundled FFmpeg 7.1.1 DLL: $($foundDll.Name)"
+          }
+
+          $ffmpegLicense = Get-ChildItem -Path $ffmpegExtract -Filter "LICENSE" -Recurse -File | Select-Object -First 1
+          if (-not $ffmpegLicense) {
+            throw "Pinned FFmpeg 7.1.1 archive is missing LICENSE file required for GPLv3 compliance!"
+          }
+          Copy-Item $ffmpegLicense.FullName "$stage/FFMPEG-LICENSE.txt"
+          Write-Host "Bundled FFmpeg LICENSE -> $stage/FFMPEG-LICENSE.txt"
+
+          $ffmpegReadme = Get-ChildItem -Path $ffmpegExtract -Filter "README.txt" -Recurse -File | Select-Object -First 1
+          if (-not $ffmpegReadme) {
+            throw "Pinned FFmpeg 7.1.1 archive is missing README.txt required for GPLv3 compliance!"
+          }
+          Copy-Item $ffmpegReadme.FullName "$stage/FFMPEG-README.txt"
+          Write-Host "Bundled FFmpeg README.txt -> $stage/FFMPEG-README.txt"
+
           # Download de-shelled Windows engine archive from external repository release.
+          # Cross-repo access to a private ENGINE_REPO requires secrets.ENGINE_REPO_TOKEN (contents:read).
           $engineZipUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/linkpulse-engine-win-x64.zip"
           $engineShaUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/linkpulse-engine-win-x64.zip.sha256"
           $engineSumsUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/SHA256SUMS.txt"
           $engineZipPath = "dist/linkpulse-engine-win-x64.zip"
           $engineSumsPath = "dist/linkpulse-engine-SHA256SUMS.txt"
           $hasCoreEngine = $false
+          $engineHeaders = @{}
+          if (-not [string]::IsNullOrWhiteSpace($env:ENGINE_REPO_TOKEN)) {
+            $engineHeaders["Authorization"] = "Bearer $($env:ENGINE_REPO_TOKEN)"
+          }
 
           Write-Host "Fetching de-shelled engine from $engineZipUrl ..."
           try {
-            Invoke-WebRequest -Uri $engineZipUrl -OutFile $engineZipPath -UseBasicParsing
+            Invoke-WebRequest -Uri $engineZipUrl -OutFile $engineZipPath -Headers $engineHeaders -UseBasicParsing
             $zipSize = (Get-Item $engineZipPath).Length
             if ($zipSize -lt 1000000) {
               throw "Downloaded linkpulse-engine-win-x64.zip is unexpectedly small ($zipSize bytes)"
             }
             Write-Host "Downloaded linkpulse-engine-win-x64.zip ($zipSize bytes)"
 
-            # Verify SHA-256 against published .sha256 or SHA256SUMS.txt.
+            # Strictly verify SHA-256 against published .sha256 or SHA256SUMS.txt.
             $verifiedSha = $false
             foreach ($sumUrl in @($engineShaUrl, $engineSumsUrl)) {
               try {
-                Invoke-WebRequest -Uri $sumUrl -OutFile $engineSumsPath -UseBasicParsing
+                Invoke-WebRequest -Uri $sumUrl -OutFile $engineSumsPath -Headers $engineHeaders -UseBasicParsing
                 $actualHash = (Get-FileHash $engineZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
                 $expectedLine = Get-Content $engineSumsPath | Where-Object { $_ -match "linkpulse-engine-win-x64\.zip" -or $_.Trim() -match "^[0-9a-fA-F]{64}$" } | Select-Object -First 1
                 if ($expectedLine) {
@@ -253,7 +268,11 @@ jobs:
               }
             }
             if (-not $verifiedSha) {
-              Write-Warning "Could not verify external SHA-256 checksum file; continuing with downloaded archive."
+              if ($env:ALLOW_UNVERIFIED_ENGINE_SHA -eq "true") {
+                Write-Host "::warning::External engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because dev switch allow_unverified_engine_sha=true was explicitly passed."
+              } else {
+                throw "Missing or unverifiable SHA-256 checksum file (.sha256 / SHA256SUMS.txt) for linkpulse-engine-win-x64.zip! Formal builds MUST verify engine SHA-256 (or pass dev switch allow_unverified_engine_sha=true)."
+              }
             }
 
             Expand-Archive -Path $engineZipPath -DestinationPath "$stage/core" -Force
@@ -283,12 +302,15 @@ jobs:
             }
             $hasCoreEngine = $true
           } catch {
+            if ($_.Exception.Message -match "SHA-256 mismatch" -or $_.Exception.Message -match "Missing or unverifiable SHA-256") {
+              throw
+            }
             if ($env:ALLOW_MISSING_ENGINE -eq "true") {
               Write-Host "::warning::External engine release $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) unavailable ($($_.Exception.Message)). Continuing because allow_missing_engine=true."
               "Engine archive $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) was not available during this build.`nReason: $($_.Exception.Message)" |
                 Out-File -FilePath "$stage/core/ENGINE_NOT_BUNDLED.txt" -Encoding utf8
             } else {
-              throw "Failed to fetch required de-shelled engine ($engineZipUrl): $($_.Exception.Message). Publish $($env:ENGINE_REPO) tag $($env:ENGINE_RELEASE_TAG) first, or re-run workflow_dispatch with allow_missing_engine=true for a desktop/service-only verification build."
+              throw "Failed to fetch required de-shelled engine ($engineZipUrl): $($_.Exception.Message). If $($env:ENGINE_REPO) is private, configure secrets.ENGINE_REPO_TOKEN (contents:read); otherwise publish tag $($env:ENGINE_RELEASE_TAG) first or pass allow_missing_engine=true for a dev verification build."
             }
           }
 
@@ -361,11 +383,11 @@ jobs:
             '1. 内置 **瞬连 LinkPulse 一体化桌面端**（主控 + 被控融合、局域网零账号自动发现与系统托盘常驻）；',
             '2. 内置 **LinkPulseService.exe** Windows Session 0 系统服务（支持锁屏画面、UAC 授权、`Ctrl+Alt+Del` 注入与严格 DACL Named Pipe IPC，与已有同类服务和平共存）；',
             "3. ${engineNote}；",
-            '4. 自动初始化受保护的 `C:\ProgramData\LinkPulse` 数据目录、写入 `SoftwareSASGeneration = 1` 并使用 Win32 `Crypt32` 幂等注册 SudoVDA；',
-            '5. 自动放行专用/域网络防火墙端口（TCP `48184,48189,48191,48210`；UDP `48198-48200,48210,5353`）并内置 App-Local MSVC 运行库。',
+            '4. 先于服务启动前完成受保护 `C:\ProgramData\LinkPulse` 目录、`SoftwareSASGeneration = 1` 与校验后的 SudoVDA 驱动注册；',
+            '5. 默认仅放行「专用/域网络」防火墙端口（`profile=private,domain`：TCP `48184,48189,48191,48210`；UDP `48192,48198-48200,48210,5353`；公用局域网选项默认关闭），内置 SHA-256 锁定校验的 FFmpeg 7.1.1 GPLv3 解码 DLL、`THIRD_PARTY_NOTICES.md`、`FFMPEG-LICENSE.txt` 与 App-Local MSVC 运行库。',
             '',
             "- Commit: ${{ github.sha }}",
-            '- License: GPL-3.0-or-later'
+            '- License: GPL-3.0 (see bundled `LICENSE` & `THIRD_PARTY_NOTICES.md`)'
           ) -join "`n"
           [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
 

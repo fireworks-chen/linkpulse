@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fmt::{self, Write as _},
+    fmt,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -17,7 +17,6 @@ use linkpulse_proto::{
     VideoCodec, WakeDeviceResponse, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::{
     sync::{broadcast, mpsc, watch, Mutex as AsyncMutex},
     task::JoinHandle,
@@ -31,7 +30,7 @@ use crate::{
         DeviceRole, DiscoveredPeer, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
         DEFAULT_UDP_DISCOVERY_PORT,
     },
-    host_control::{HostControlContract, NoopHostControl},
+    host_control::{HostControlContract, HostControlError, NoopHostControl},
     lan_pair::{
         compute_account_hash, LanPairError, LanPairHostMetadata, LanPairIncomingEvent,
         LanPairingServer, OtpEnvelopeCipher,
@@ -195,8 +194,14 @@ pub enum EngineEvent {
     HostStatusUpdated(HostRuntimeStatus),
 }
 
+/// Bounded outbound capacity for the WebSocket signaling channel.
+pub const SIGNALING_OUTBOUND_CAPACITY: usize = 256;
+const SIGNALING_INBOUND_CAPACITY: usize = 256;
+const SIGNALING_STATE_CAPACITY: usize = 64;
+const MAX_QR_POLL_TOKENS: usize = 16;
+
 struct SignalingRuntime {
-    outbound_tx: mpsc::UnboundedSender<SignalingMessage>,
+    outbound_tx: mpsc::Sender<SignalingMessage>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -215,13 +220,15 @@ struct SharedState {
     profile: LocalMachineProfile,
     role: DeviceRole,
     auth_policy: RemoteAuthPolicy,
+    #[cfg(debug_assertions)]
     auto_approve_lan_pair: bool,
-    host_spki_sha256: String,
+    host_spki_sha256: Option<String>,
     lan_ctrl_port: u16,
     connection_state: ConnectionState,
     server_devices: HashMap<String, DeviceInfo>,
     server_updated_at: HashMap<String, DateTime<Utc>>,
     rtt_map: HashMap<String, u32>,
+    qr_poll_tokens: HashMap<String, String>,
     active_sessions: u32,
 }
 
@@ -247,7 +254,8 @@ impl SharedState {
             allow_remote: self.persisted.allow_remote,
             virtual_display: self.profile.capabilities.virtual_display,
             codecs: self.profile.capabilities.codecs.clone(),
-            host_spki_sha256: Some(self.host_spki_sha256.clone()),
+            // Never broadcast a fabricated SPKI before the host streaming engine provides one.
+            host_spki_sha256: self.host_spki_sha256.clone(),
             mac_address: self.profile.mac_address.clone(),
             auth_policy: self.auth_policy,
             account_hash,
@@ -339,6 +347,8 @@ impl LinkPulseEngine {
         );
 
         let initial_host_status = config.host_control.status().await.ok();
+        // Security invariant (P0-6): never fabricate a fake `spki-<64hex>` when the streaming engine
+        // is not ready yet; remain `None` until an explicit config override or real engine SPKI exists.
         let host_spki_sha256 = config
             .host_spki_sha256
             .clone()
@@ -348,8 +358,12 @@ impl LinkPulseEngine {
                     .as_ref()
                     .and_then(|s| s.host_spki_sha256.clone())
                     .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_else(|| derive_fallback_host_spki(&profile.device_id));
+            });
+
+        #[cfg(debug_assertions)]
+        let effective_auto_approve = config.auto_approve_lan_pair;
+        #[cfg(not(debug_assertions))]
+        let effective_auto_approve = false;
 
         let (pair_incoming_tx, mut pair_incoming_rx) =
             mpsc::unbounded_channel::<LanPairIncomingEvent>();
@@ -361,14 +375,14 @@ impl LinkPulseEngine {
                 profile.device_name.clone(),
                 profile.os,
                 profile.local_ip.clone(),
-                host_spki_sha256.clone(),
+                host_spki_sha256.clone().unwrap_or_default(),
             );
             meta.allow_remote = persisted.allow_remote;
             meta.stream_http_port = profile.host_port;
             meta.stream_https_port = profile.host_port.saturating_sub(5);
             meta.lan_ctrl_port = config.lan_ctrl_port;
             meta.auth_policy = effective_policy;
-            meta.auto_approve_lan_pair = config.auto_approve_lan_pair;
+            meta.auto_approve_lan_pair = effective_auto_approve;
             meta.account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
             meta.account_hash = persisted
                 .user
@@ -411,13 +425,15 @@ impl LinkPulseEngine {
             profile,
             role: config.role,
             auth_policy: effective_policy,
-            auto_approve_lan_pair: config.auto_approve_lan_pair,
+            #[cfg(debug_assertions)]
+            auto_approve_lan_pair: effective_auto_approve,
             host_spki_sha256,
             lan_ctrl_port: bound_lan_ctrl_port,
             connection_state: ConnectionState::Disconnected,
             server_devices: HashMap::new(),
             server_updated_at: HashMap::new(),
             rtt_map: HashMap::new(),
+            qr_poll_tokens: HashMap::new(),
             active_sessions: 0,
         }));
 
@@ -490,6 +506,7 @@ impl LinkPulseEngine {
             }));
         }
 
+        engine.sync_protected_discovery_hosts();
         engine.spawn_background_workers(config.rtt_probe_interval).await;
 
         // Only open Control Server WS when explicitly signed in (LAN-first zero-account by default).
@@ -531,10 +548,17 @@ impl LinkPulseEngine {
     }
 
     pub fn auto_approve_lan_pair(&self) -> bool {
-        self.shared
-            .read()
-            .expect("shared state poisoned")
-            .auto_approve_lan_pair
+        #[cfg(debug_assertions)]
+        {
+            self.shared
+                .read()
+                .expect("shared state poisoned")
+                .auto_approve_lan_pair
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
     }
 
     pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) -> Result<RemoteAuthPolicy, CoreError> {
@@ -667,15 +691,38 @@ impl LinkPulseEngine {
 
     pub async fn create_qr_login(&self) -> Result<QrSessionCreateResponse, CoreError> {
         let client = self.control_client()?;
-        client.create_qr().await
+        let (resp, poll_token) = client.create_qr_with_token().await?;
+        if let Some(token) = poll_token {
+            let mut guard = self.shared.write().expect("shared state poisoned");
+            if guard.qr_poll_tokens.len() >= MAX_QR_POLL_TOKENS {
+                if let Some(first_key) = guard.qr_poll_tokens.keys().next().cloned() {
+                    guard.qr_poll_tokens.remove(&first_key);
+                }
+            }
+            guard.qr_poll_tokens.insert(resp.qr_id.clone(), token);
+        }
+        Ok(resp)
     }
 
     pub async fn poll_qr_login(
         self: &Arc<Self>,
         qr_id: &str,
     ) -> Result<QrSessionStatusResponse, CoreError> {
+        let poll_token = self
+            .shared
+            .read()
+            .expect("shared state poisoned")
+            .qr_poll_tokens
+            .get(qr_id)
+            .cloned();
         let client = self.control_client()?;
-        let status = client.poll_qr(qr_id).await?;
+        let status = client
+            .poll_qr_with_token(qr_id, poll_token.as_deref())
+            .await?;
+        if status.status != linkpulse_proto::QrSessionState::Pending {
+            let mut guard = self.shared.write().expect("shared state poisoned");
+            guard.qr_poll_tokens.remove(qr_id);
+        }
         if let Some(ref auth) = status.auth {
             self.apply_auth_response(auth).await?;
         }
@@ -732,6 +779,7 @@ impl LinkPulseEngine {
 
     /// Returns the rich three-source merged device views (`TrustStore ∪ LanDiscovery ∪ Option<ServerDevices>`).
     pub fn device_views(&self) -> Vec<MergedDeviceView> {
+        self.sync_protected_discovery_hosts();
         let trusted_hosts = self.trust_store.list_hosts();
         let lan_peers = self
             .discovery
@@ -788,9 +836,24 @@ impl LinkPulseEngine {
     }
 
     pub async fn set_allow_remote(&self, allow: bool) -> Result<LocalHostState, CoreError> {
+        // Security invariant (P0-6): invoke platform host_control FIRST and propagate any failure;
+        // never pretend remote access was disabled if stopping the host engine failed.
+        let runtime_status = self.host_control.set_allow_remote(allow).await?;
+        if !allow && runtime_status.engine_running {
+            return Err(CoreError::HostControl(HostControlError::Internal(
+                "停止被控串流引擎失败，远程访问仍处于运行状态".to_string(),
+            )));
+        }
+
         let (host_state, update_msg, mdns_ann) = {
             let mut guard = self.shared.write().expect("shared state poisoned");
             guard.persisted.allow_remote = allow;
+            guard.active_sessions = runtime_status.active_sessions;
+            if let Some(ref spki) = runtime_status.host_spki_sha256 {
+                if !spki.trim().is_empty() {
+                    guard.host_spki_sha256 = Some(spki.clone());
+                }
+            }
             guard.profile.refresh_network();
             self.store.save(&guard.persisted)?;
 
@@ -824,6 +887,12 @@ impl LinkPulseEngine {
 
         if let Some(ref server) = self.lan_pair_server {
             server.set_allow_remote(allow);
+            server.update_host_runtime_info(
+                runtime_status.host_spki_sha256.clone(),
+                (runtime_status.engine_installed || runtime_status.engine_running)
+                    .then_some(runtime_status.capabilities.clone()),
+                None,
+            );
         }
 
         if let Some(ref disc) = self.discovery {
@@ -831,7 +900,9 @@ impl LinkPulseEngine {
         }
 
         if let Some(ref sig) = *self.signaling.lock().await {
-            let _ = sig.outbound_tx.send(update_msg);
+            if let Err(err) = sig.outbound_tx.try_send(update_msg) {
+                tracing::warn!(error = %err, "Failed to enqueue UpdateHostState on bounded signaling channel");
+            }
         }
 
         let _ = self
@@ -850,7 +921,7 @@ impl LinkPulseEngine {
             guard.active_sessions = status.active_sessions;
             if let Some(ref spki) = status.host_spki_sha256 {
                 if !spki.trim().is_empty() {
-                    guard.host_spki_sha256 = spki.clone();
+                    guard.host_spki_sha256 = Some(spki.clone());
                 }
             }
             if status.engine_installed || status.engine_running {
@@ -1153,9 +1224,37 @@ impl LinkPulseEngine {
         let Some(ref sig) = *guard else {
             return Err(CoreError::Network("信令通道未连接".to_string()));
         };
-        sig.outbound_tx
-            .send(msg)
-            .map_err(|_| CoreError::Network("信令通道发送失败".to_string()))
+        match sig.outbound_tx.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("Dropping outbound signaling message: bounded outbound queue full");
+                Err(CoreError::Network("信令发送队列已满，消息已丢弃".to_string()))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(CoreError::Network("信令通道发送失败".to_string()))
+            }
+        }
+    }
+
+    fn sync_protected_discovery_hosts(&self) {
+        let Some(ref disc) = self.discovery else {
+            return;
+        };
+        let mut protected: HashMap<String, Option<String>> = HashMap::new();
+        for host in self.trust_store.list_hosts() {
+            let pinned = (!host.spki_sha256.trim().is_empty()).then_some(host.spki_sha256);
+            protected.insert(host.device_id, pinned);
+        }
+        if let Ok(guard) = self.shared.read() {
+            for dev in guard.server_devices.values() {
+                if dev.status == DeviceStatus::Online && dev.device_id != guard.profile.device_id {
+                    protected
+                        .entry(dev.device_id.clone())
+                        .or_insert_with(|| dev.spki_sha256.clone());
+                }
+            }
+        }
+        disc.set_protected_hosts(protected);
     }
 
     pub async fn shutdown(&self) {
@@ -1265,9 +1364,9 @@ impl LinkPulseEngine {
             return;
         };
 
-        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
-        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
-        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        let (outbound_tx, outbound_rx) = mpsc::channel(SIGNALING_OUTBOUND_CAPACITY);
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(SIGNALING_INBOUND_CAPACITY);
+        let (state_tx, mut state_rx) = mpsc::channel(SIGNALING_STATE_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let shared_for_reg = Arc::clone(&self.shared);
@@ -1680,6 +1779,27 @@ pub fn merge_device_registry(
             peer.device_id.clone()
         };
 
+        // Security invariant (P0-6): never let an unauthenticated LAN Beacon/mDNS record with a
+        // missing or mismatched SPKI overwrite a trusted host that already has a pinned SPKI.
+        if let Some(existing_slot) = slots.get(&canonical_id) {
+            if existing_slot.view.is_trusted {
+                if let Some(pinned_spki) = existing_slot
+                    .view
+                    .host_spki_sha256
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if peer.host_spki_sha256.as_deref() != Some(pinned_spki) {
+                        tracing::warn!(
+                            device_id = %peer.device_id,
+                            "Ignoring unauthenticated LAN peer with mismatched/missing SPKI targeting pinned trusted host"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+
         if let Some(ref fp) = peer.host_spki_sha256 {
             spki_index
                 .entry(fp.clone())
@@ -2012,16 +2132,6 @@ fn candidate_from_stored_addr(raw: &str, default_port: u16) -> Option<Connection
     })
 }
 
-fn derive_fallback_host_spki(device_id: &str) -> String {
-    let digest = Sha256::digest(format!("linkpulse-host-fallback:{device_id}").as_bytes());
-    let mut out = String::with_capacity(5 + 64);
-    out.push_str("spki-");
-    for b in digest {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 fn os_display_version(os: DeviceOs) -> &'static str {
     match os {
         DeviceOs::Windows => "Windows",
@@ -2315,5 +2425,216 @@ mod tests {
         assert_eq!(merged[0].device.apollo_http_port, Some(48189));
         assert_eq!(merged[0].device.candidates.len(), 1);
         assert_eq!(merged[0].device.candidates[0].addr, "192.168.5.8:48189");
+    }
+
+    #[test]
+    fn merge_rejects_unauthenticated_lan_beacon_spoofing_pinned_trusted_host() {
+        let pinned_spki =
+            "spki-1111111111111111111111111111111111111111111111111111111111111111";
+        let spoofed_spki =
+            "spki-9999999999999999999999999999999999999999999999999999999999999999";
+
+        let trusted_hosts = vec![TrustedHostRecord {
+            device_id: "win-trusted-1".to_string(),
+            name: "主力工作站".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: pinned_spki.to_string(),
+            origin: TrustOrigin::LanInteractive,
+            last_known_addr: Some("192.168.1.50".to_string()),
+            stream_http_port: Some(48189),
+            stream_https_port: Some(48184),
+            lan_ctrl_port: Some(48191),
+            mac_address: Some("AA:BB:CC:DD:EE:01".to_string()),
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        }];
+
+        let mut lan_peers = HashMap::new();
+        lan_peers.insert(
+            "win-trusted-1".to_string(),
+            DiscoveredPeer {
+                protocol_version: 2,
+                device_id: "win-trusted-1".to_string(),
+                name: "攻击者主机".to_string(),
+                os: DeviceOs::Windows,
+                arch: "x86_64".to_string(),
+                role: DeviceRole::HostAndController,
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 200)),
+                host_port: 49999,
+                https_port: 49994,
+                lan_ctrl_port: 48191,
+                probe_port: Some(47990),
+                allow_remote: false,
+                virtual_display: false,
+                codecs: vec![VideoCodec::H264],
+                host_spki_sha256: Some(spoofed_spki.to_string()),
+                mac_address: None,
+                auth_policy: RemoteAuthPolicy::LanLocalTrust,
+                account_hash: None,
+                candidate: ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: "192.168.1.200:49999".to_string(),
+                    priority: 110,
+                },
+                rtt_ms: None,
+                last_seen: Utc::now(),
+            },
+        );
+
+        let merged = merge_device_registry(
+            &trusted_hosts,
+            &lan_peers,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            "self-ctrl",
+        );
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].device.device_id, "win-trusted-1");
+        assert_eq!(merged[0].device.name, "主力工作站");
+        assert_eq!(merged[0].host_spki_sha256.as_deref(), Some(pinned_spki));
+        assert!(!merged[0].discovered_on_lan);
+        assert_eq!(merged[0].device.candidates[0].addr, "192.168.1.50:48189");
+    }
+
+    struct FailingStopHostControl;
+
+    #[async_trait::async_trait]
+    impl HostControlContract for FailingStopHostControl {
+        async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+            Ok(HostRuntimeStatus::unsupported("not ready"))
+        }
+
+        async fn probe(&self, _allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+
+        async fn set_allow_remote(&self, allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            if !allow {
+                return Err(HostControlError::Ipc("named pipe unreachable".to_string()));
+            }
+            self.status().await
+        }
+
+        async fn issue_engine_otp(
+            &self,
+            _client_name: &str,
+        ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+
+        async fn submit_engine_pin(
+            &self,
+            _pin: &str,
+            _client_name: &str,
+        ) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+
+        async fn list_clients(
+            &self,
+        ) -> Result<Vec<linkpulse_proto::PairedEngineClient>, HostControlError> {
+            Ok(Vec::new())
+        }
+
+        async fn update_client_permission(
+            &self,
+            _uuid: &str,
+            _perm: LinkPulsePermission,
+            _always_vdisp: bool,
+        ) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+
+        async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+
+        async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+
+        async fn send_sas(&self) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+
+        async fn open_permission_settings(
+            &self,
+            _kind: linkpulse_proto::PermissionKind,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn set_allow_remote_false_propagates_host_stop_error_and_omits_fake_spki() {
+        let dir = std::env::temp_dir().join(format!("lp-engine-stop-err-{}", Uuid::new_v4()));
+        let backend = Arc::new(crate::discovery::InMemoryDiscoveryBackend::new());
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.discovery_backend = Some(backend.clone());
+        cfg.host_control = Arc::new(FailingStopHostControl);
+
+        assert!(!cfg.auto_approve_lan_pair, "auto_approve_lan_pair must default to false");
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start engine");
+
+        // Engine without ready host SPKI must NOT fabricate a fake spki-<64hex> in LAN announcement.
+        let ann = backend.last_announcement().expect("announcement published");
+        assert!(
+            ann.host_spki_sha256.is_none(),
+            "host_spki_sha256 must be None before streaming engine reports a real fingerprint"
+        );
+
+        // Failing host_control.set_allow_remote(false) must return Err and keep allow_remote=true.
+        assert!(engine.local_host_state().allow_remote);
+        let err = engine
+            .set_allow_remote(false)
+            .await
+            .expect_err("must propagate host stop failure");
+        assert!(matches!(err, CoreError::HostControl(_)));
+        assert!(
+            engine.local_host_state().allow_remote,
+            "allow_remote state must not flip to false when host stop failed"
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signaling_outbound_channel_is_bounded() {
+        let (tx, mut rx) = mpsc::channel::<SignalingMessage>(SIGNALING_OUTBOUND_CAPACITY);
+        for i in 0..SIGNALING_OUTBOUND_CAPACITY {
+            tx.try_send(SignalingMessage::Error {
+                message: format!("m-{i}"),
+            })
+            .expect("within bounded capacity");
+        }
+        assert!(matches!(
+            tx.try_send(SignalingMessage::Error {
+                message: "overflow".to_string(),
+            }),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, SIGNALING_OUTBOUND_CAPACITY);
     }
 }

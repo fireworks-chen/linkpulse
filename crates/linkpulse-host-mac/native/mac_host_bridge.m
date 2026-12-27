@@ -73,6 +73,14 @@ void lp_mac_probe_system_info(LPMacSystemInfo *out_info) {
 #endif
     }
 
+    int rosettaFlag = 0;
+    size_t rosettaSize = sizeof(rosettaFlag);
+    if (sysctlbyname("sysctl.proc_translated", &rosettaFlag, &rosettaSize, NULL, 0) == 0) {
+        out_info->is_rosetta = (rosettaFlag == 1);
+    } else {
+        out_info->is_rosetta = false;
+    }
+
     size_t brandLen = sizeof(out_info->chip_brand) - 1;
     if (sysctlbyname("machdep.cpu.brand_string", out_info->chip_brand, &brandLen, NULL, 0) == 0) {
         out_info->chip_brand[sizeof(out_info->chip_brand) - 1] = '\0';

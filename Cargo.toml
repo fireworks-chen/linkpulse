@@ -49,3 +49,7 @@ linkpulse-proto = { path = "crates/linkpulse-proto" }
 linkpulse-core = { path = "crates/linkpulse-core" }
 linkpulse-stream = { path = "crates/linkpulse-stream" }
 linkpulse-player-native = { path = "crates/linkpulse-player-native" }
+
+# Optimize pure-Rust Opus fallback even in debug `tauri dev` builds so audio decoding never stutters.
+[profile.dev.package.mousiki]
+opt-level = 3

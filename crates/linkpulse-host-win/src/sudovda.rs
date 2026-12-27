@@ -1,17 +1,27 @@
-//! Idempotent SudoVDA virtual display driver detection and silent Win32 `Crypt32`
-//! certificate / `nefconc.exe` installation helpers.
+//! Idempotent SudoVDA virtual display driver detection and hardened Win32 `Crypt32`
+//! certificate / `nefconc.exe` installation & uninstall cleanup helpers.
 //!
-//! Hard rule (`Plan 02`): NEVER modify a single byte of `SudoVDA.inf`, `SudoVDA.dll`,
-//! or `sudovda.cat` (Microsoft WHQL / Authenticode signature integrity).
+//! Hard rules (`Plan 02` & `P0-6`):
+//! - NEVER modify a single byte of `SudoVDA.inf`, `SudoVDA.dll`, or `sudovda.cat` (Microsoft WHQL /
+//!   Authenticode signature integrity).
+//! - NEVER silently import an unknown or unverified certificate into `LocalMachine\Root` or
+//!   `LocalMachine\TrustedPublisher`: every candidate certificate MUST pass DER/X.509 validation
+//!   and explicit SHA-256 fingerprint pinning and/or Authenticode catalog signer verification
+//!   against `sudovda.cat` / `SudoVDA.dll`.
+//! - Record any certificate imported by LinkPulse into a manifest file so uninstallation can
+//!   cleanly remove only the certificate(s) LinkPulse installed, and roll back partial store
+//!   imports on error.
 
 use std::{
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::{config::non_empty_env, WinHostError};
+use crate::{config::non_empty_env, engine_proc::default_engine_data_dir, WinHostError};
 
 /// Root-enumerated PnP hardware ID registered by the SudoVDA virtual display driver.
 pub const SUDOVDA_HARDWARE_ID: &str = r"root\sudomaker\sudovda";
@@ -22,7 +32,39 @@ pub const SUDOVDA_INF_NAME: &str = "SudoVDA.inf";
 pub const SUDOVDA_DLL_NAME: &str = "SudoVDA.dll";
 pub const SUDOVDA_CAT_NAME: &str = "sudovda.cat";
 pub const SUDOVDA_CER_NAME: &str = "sudovda.cer";
+pub const SUDOVDA_CER_SHA256_NAME: &str = "sudovda.cer.sha256";
 pub const SUDOVDA_NEFCONC_NAME: &str = "nefconc.exe";
+pub const ENV_SUDOVDA_CERT_SHA256: &str = "LINKPULSE_SUDOVDA_CERT_SHA256";
+pub const IMPORTED_CERT_MANIFEST_NAME: &str = "sudovda_imported_cert.json";
+
+const EXPECTED_SUDOVDA_PUBLISHER_TOKENS: &[&str] = &["sudomaker", "sudovda", "apollo"];
+
+/// Persisted record of a SudoVDA certificate imported by LinkPulse, used during uninstall cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedCertManifest {
+    pub sha256: String,
+    pub subject: String,
+    pub stores: Vec<String>,
+}
+
+/// Verification summary for a candidate SudoVDA signing certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SudoVdaCertVerification {
+    pub sha256: String,
+    pub subject: String,
+    pub issuer: String,
+    pub self_signed: bool,
+    pub matched_expected_sha256: bool,
+    pub matched_driver_catalog_signer: bool,
+}
+
+/// Outcome of uninstall-time SudoVDA certificate cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SudoVdaCertCleanupOutcome {
+    pub sha256: Option<String>,
+    pub removed_from_stores: Vec<String>,
+    pub manifest_removed: bool,
+}
 
 /// Real-time status of the SudoVDA virtual display driver on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,9 +308,283 @@ pub fn import_cert_to_local_machine_store(
     Err(WinHostError::UnsupportedPlatform)
 }
 
-/// Reads a `.cer` / `.crt` file (raw DER or PEM) and imports it into both
-/// `LocalMachine\Root` and `LocalMachine\TrustedPublisher` via Win32 `Crypt32`.
-pub fn import_cert_file_to_local_machine_stores(cert_path: &Path) -> Result<(), WinHostError> {
+/// Computes the lowercase 64-character SHA-256 hex thumbprint of DER-encoded certificate bytes.
+pub fn cert_sha256_hex(der_bytes: &[u8]) -> String {
+    let digest = Sha256::digest(der_bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Normalizes and validates a 64-hex-char SHA-256 fingerprint (tolerating whitespace, `:`, and `-`).
+pub fn normalize_sha256_hex(raw: &str) -> Result<String, WinHostError> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() != 64 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(WinHostError::InvalidCertificate(format!(
+            "无效的 SHA-256 证书指纹格式（需为 64 位十六进制）: '{}'",
+            raw.trim()
+        )));
+    }
+    Ok(cleaned)
+}
+
+/// Parses a `sudovda.cer.sha256` sidecar file (`<64-hex>  sudovda.cer` or `<64-hex>`).
+pub fn parse_sha256_sidecar_file(path: &Path) -> Result<String, WinHostError> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        WinHostError::InvalidCertificate(format!(
+            "读取 SudoVDA 证书校验文件失败 ({}): {err}",
+            path.display()
+        ))
+    })?;
+    let first_token = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .and_then(|line| line.split_whitespace().next())
+        .ok_or_else(|| {
+            WinHostError::InvalidCertificate(format!(
+                "SudoVDA 证书校验文件为空 ({})",
+                path.display()
+            ))
+        })?;
+    normalize_sha256_hex(first_token)
+}
+
+/// Validates ASN.1 DER outer SEQUENCE framing so corrupted or truncated bytes are rejected before
+/// touching any OS certificate API.
+pub fn validate_der_certificate_framing(der_bytes: &[u8]) -> Result<(), WinHostError> {
+    if der_bytes.len() < 4 || der_bytes[0] != 0x30 {
+        return Err(WinHostError::InvalidCertificate(
+            "证书不是合法的 ASN.1 DER SEQUENCE 结构".to_string(),
+        ));
+    }
+    let len_byte = der_bytes[1];
+    let (header_len, content_len) = if len_byte & 0x80 == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let count = (len_byte & 0x7F) as usize;
+        if count == 0 || count > 4 || der_bytes.len() < 2 + count {
+            return Err(WinHostError::InvalidCertificate(
+                "证书 ASN.1 DER 长度字段无效".to_string(),
+            ));
+        }
+        let mut len = 0usize;
+        for &b in &der_bytes[2..2 + count] {
+            len = (len << 8) | (b as usize);
+        }
+        (2 + count, len)
+    };
+    if header_len.saturating_add(content_len) != der_bytes.len() {
+        return Err(WinHostError::InvalidCertificate(format!(
+            "证书 ASN.1 DER 长度与文件实际大小不匹配 (header+content={}, actual={})",
+            header_len.saturating_add(content_len),
+            der_bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies that `der_bytes` is structurally valid and matches `expected_sha256`.
+pub fn verify_cert_sha256(der_bytes: &[u8], expected_sha256: &str) -> Result<String, WinHostError> {
+    validate_der_certificate_framing(der_bytes)?;
+    let expected = normalize_sha256_hex(expected_sha256)?;
+    let actual = cert_sha256_hex(der_bytes);
+    if actual != expected {
+        return Err(WinHostError::InvalidCertificate(format!(
+            "SudoVDA 证书 SHA-256 指纹不匹配，拒绝导入！expected={expected}, actual={actual}"
+        )));
+    }
+    Ok(actual)
+}
+
+fn resolve_expected_cert_sha256(
+    cert_path: &Path,
+    explicit_sha256: Option<&str>,
+) -> Result<Option<String>, WinHostError> {
+    if let Some(raw) = explicit_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(normalize_sha256_hex(raw)?));
+    }
+    if let Some(env_val) = non_empty_env(ENV_SUDOVDA_CERT_SHA256) {
+        return Ok(Some(normalize_sha256_hex(&env_val)?));
+    }
+    let sidecar = cert_path
+        .parent()
+        .map(|p| p.join(SUDOVDA_CER_SHA256_NAME))
+        .unwrap_or_else(|| PathBuf::from(SUDOVDA_CER_SHA256_NAME));
+    if sidecar.is_file() {
+        return Ok(Some(parse_sha256_sidecar_file(&sidecar)?));
+    }
+    Ok(None)
+}
+
+fn publisher_matches_sudovda(subject: &str) -> bool {
+    let lower = subject.to_ascii_lowercase();
+    EXPECTED_SUDOVDA_PUBLISHER_TOKENS
+        .iter()
+        .any(|token| lower.contains(token))
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_x509_der_windows(der_bytes: &[u8]) -> Result<(String, String, bool), WinHostError> {
+    use windows::Win32::Security::Cryptography::{
+        CertCreateCertificateContext, CertFreeCertificateContext, CertGetNameStringW,
+        CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE, PKCS_7_ASN_ENCODING,
+        X509_ASN_ENCODING,
+    };
+
+    let ctx = unsafe {
+        CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, der_bytes)
+    };
+    if ctx.is_null() {
+        return Err(WinHostError::InvalidCertificate(
+            "Windows Crypt32 无法解析该 X.509 证书（证书损坏或格式非法）".to_string(),
+        ));
+    }
+
+    struct CertCtxGuard(*const windows::Win32::Security::Cryptography::CERT_CONTEXT);
+    impl Drop for CertCtxGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CertFreeCertificateContext(Some(self.0));
+                }
+            }
+        }
+    }
+    let _guard = CertCtxGuard(ctx);
+
+    let read_name = |flags: u32| -> String {
+        let len = unsafe {
+            CertGetNameStringW(ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, None, None)
+        };
+        if len <= 1 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize];
+        let written = unsafe {
+            CertGetNameStringW(
+                ctx,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                flags,
+                None,
+                Some(buf.as_mut_slice()),
+            )
+        };
+        if written <= 1 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..(written as usize - 1)])
+    };
+
+    let subject = read_name(0);
+    let issuer = read_name(CERT_NAME_ISSUER_FLAG);
+
+    let info = unsafe { &*(*ctx).pCertInfo };
+    let subj_blob = unsafe {
+        std::slice::from_raw_parts(info.Subject.pbData, info.Subject.cbData as usize)
+    };
+    let iss_blob = unsafe {
+        std::slice::from_raw_parts(info.Issuer.pbData, info.Issuer.cbData as usize)
+    };
+    let self_signed = !subj_blob.is_empty() && subj_blob == iss_blob;
+
+    Ok((subject, issuer, self_signed))
+}
+
+/// Extracts SHA-256 thumbprints of all certificates embedded in an Authenticode-signed file
+/// (e.g. `sudovda.cat` or `SudoVDA.dll`) via Win32 `CryptQueryObject`.
+#[cfg(target_os = "windows")]
+fn extract_embedded_authenticode_cert_sha256s(file_path: &Path) -> Result<Vec<String>, WinHostError> {
+    use std::ffi::c_void;
+    use windows::Win32::Security::Cryptography::{
+        CertCloseStore, CertEnumCertificatesInStore, CryptQueryObject,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_CONTENT_TYPE_FLAGS, CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE,
+        HCERTSTORE,
+    };
+
+    let wide: Vec<u16> = file_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut store = HCERTSTORE::default();
+    unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr() as *const c_void,
+            CERT_QUERY_CONTENT_TYPE_FLAGS(
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED.0
+                    | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED.0,
+            ),
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            None,
+            None,
+            None,
+            Some(&mut store),
+            None,
+            None,
+        )
+    }
+    .map_err(|err| {
+        WinHostError::InvalidCertificate(format!(
+            "读取驱动签名证书链失败 ({}): {err}",
+            file_path.display()
+        ))
+    })?;
+
+    struct StoreGuard(HCERTSTORE);
+    impl Drop for StoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CertCloseStore(Some(self.0), 0);
+                }
+            }
+        }
+    }
+    let _guard = StoreGuard(store);
+
+    let mut hashes = Vec::new();
+    let mut prev: *const windows::Win32::Security::Cryptography::CERT_CONTEXT = std::ptr::null();
+    loop {
+        let next = unsafe { CertEnumCertificatesInStore(store, Some(prev)) };
+        if next.is_null() {
+            break;
+        }
+        let encoded = unsafe {
+            std::slice::from_raw_parts((*next).pbCertEncoded, (*next).cbCertEncoded as usize)
+        };
+        hashes.push(cert_sha256_hex(encoded));
+        prev = next;
+    }
+
+    Ok(hashes)
+}
+
+/// Verifies a candidate SudoVDA certificate BEFORE importing it into Windows machine stores.
+///
+/// Refuses to import unknown/unverified certificates:
+/// 1. Validates ASN.1 DER structure (and full X.509 parsing via `Crypt32` on Windows).
+/// 2. If an explicit SHA-256 pin (`explicit_sha256`, `LINKPULSE_SUDOVDA_CERT_SHA256`, or sibling
+///    `sudovda.cer.sha256`) exists, enforces an exact SHA-256 match.
+/// 3. On Windows, if `driver_dir` contains `sudovda.cat` / `SudoVDA.dll`, verifies that the
+///    candidate certificate actually appears in the driver's embedded Authenticode PKCS#7 chain.
+/// 4. Fails closed if neither an explicit SHA-256 pin nor a verified catalog-signer + recognized
+///    SudoVDA/SudoMaker publisher identity succeeded.
+pub fn verify_sudovda_certificate(
+    cert_path: &Path,
+    driver_dir: Option<&Path>,
+    explicit_sha256: Option<&str>,
+) -> Result<(Vec<u8>, SudoVdaCertVerification), WinHostError> {
     let raw = fs::read(cert_path).map_err(|err| {
         WinHostError::InvalidCertificate(format!(
             "读取 SudoVDA 证书文件失败 ({}): {err}",
@@ -276,26 +592,335 @@ pub fn import_cert_file_to_local_machine_stores(cert_path: &Path) -> Result<(), 
         ))
     })?;
     let der = cert_bytes_to_der(&raw)?;
-    import_cert_to_local_machine_store(&der, "Root")?;
-    import_cert_to_local_machine_store(&der, "TrustedPublisher")?;
+    validate_der_certificate_framing(&der)?;
+
+    let actual_sha256 = cert_sha256_hex(&der);
+    let expected_pin = resolve_expected_cert_sha256(cert_path, explicit_sha256)?;
+    let matched_expected_sha256 = match expected_pin {
+        Some(ref expected) => {
+            if actual_sha256 != *expected {
+                return Err(WinHostError::InvalidCertificate(format!(
+                    "SudoVDA 证书 SHA-256 指纹校验失败，拒绝导入 ({}): expected={expected}, actual={actual_sha256}",
+                    cert_path.display()
+                )));
+            }
+            true
+        }
+        None => false,
+    };
+
+    #[cfg(target_os = "windows")]
+    let (subject, issuer, self_signed, matched_driver_catalog_signer) = {
+        let (subject, issuer, self_signed) = inspect_x509_der_windows(&der)?;
+        let search_dir = driver_dir.or_else(|| cert_path.parent());
+        let mut catalog_hashes = Vec::new();
+        let mut checked_any_signed_file = false;
+        if let Some(dir) = search_dir {
+            for signed_name in [SUDOVDA_CAT_NAME, SUDOVDA_DLL_NAME] {
+                let candidate = dir.join(signed_name);
+                if candidate.is_file() {
+                    checked_any_signed_file = true;
+                    if let Ok(hashes) = extract_embedded_authenticode_cert_sha256s(&candidate) {
+                        catalog_hashes.extend(hashes);
+                    }
+                }
+            }
+        }
+        let matched_catalog = catalog_hashes.iter().any(|h| h == &actual_sha256);
+        if checked_any_signed_file && !matched_catalog {
+            return Err(WinHostError::InvalidCertificate(format!(
+                "拒绝导入未知证书 ({}, sha256={actual_sha256}, subject='{subject}')：该证书不在 SudoVDA 驱动签名链 (sudovda.cat / SudoVDA.dll) 中",
+                cert_path.display()
+            )));
+        }
+        (subject, issuer, self_signed, matched_catalog)
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let (subject, issuer, self_signed, matched_driver_catalog_signer) = {
+        let _ = driver_dir;
+        (String::new(), String::new(), true, false)
+    };
+
+    // Never silently import an unpinned certificate unless it is BOTH present in the signed
+    // driver's Authenticode catalog chain AND carries a recognized SudoVDA/SudoMaker subject.
+    if !matched_expected_sha256
+        && !(matched_driver_catalog_signer && publisher_matches_sudovda(&subject))
+    {
+        return Err(WinHostError::InvalidCertificate(format!(
+            "拒绝静默导入未固定指纹的未知证书 ({}, sha256={actual_sha256}, subject='{subject}')：请提供 {SUDOVDA_CER_SHA256_NAME}、--cert-sha256 或环境变量 {ENV_SUDOVDA_CERT_SHA256} 校验指纹",
+            cert_path.display()
+        )));
+    }
+
+    Ok((
+        der,
+        SudoVdaCertVerification {
+            sha256: actual_sha256,
+            subject,
+            issuer,
+            self_signed,
+            matched_expected_sha256,
+            matched_driver_catalog_signer,
+        },
+    ))
+}
+
+/// Removes every certificate matching `sha256_hex` from `LocalMachine\<store_name>` via Win32 `Crypt32`.
+/// Returns `Ok(true)` if at least one matching certificate was deleted.
+#[cfg(target_os = "windows")]
+pub fn remove_cert_by_sha256_from_local_machine_store(
+    sha256_hex: &str,
+    store_name: &str,
+) -> Result<bool, WinHostError> {
+    use std::ffi::c_void;
+    use windows::Win32::Security::Cryptography::{
+        CertCloseStore, CertDeleteCertificateFromStore, CertDuplicateCertificateContext,
+        CertEnumCertificatesInStore, CertOpenStore, CERT_OPEN_STORE_FLAGS,
+        CERT_QUERY_ENCODING_TYPE, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        HCERTSTORE,
+    };
+
+    let target = normalize_sha256_hex(sha256_hex)?;
+    let store_wide: Vec<u16> = store_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let store = unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            CERT_QUERY_ENCODING_TYPE(0),
+            None,
+            CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_LOCAL_MACHINE),
+            Some(store_wide.as_ptr() as *const c_void),
+        )
+    }
+    .map_err(|err| {
+        WinHostError::ServiceError(format!(
+            "CertOpenStore(LocalMachine\\{store_name}) 失败（清理证书需要管理员权限）: {err}"
+        ))
+    })?;
+
+    struct CertStoreGuard(HCERTSTORE);
+    impl Drop for CertStoreGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CertCloseStore(Some(self.0), 0);
+            }
+        }
+    }
+    let _guard = CertStoreGuard(store);
+
+    let mut removed = false;
+    let mut prev: *const windows::Win32::Security::Cryptography::CERT_CONTEXT = std::ptr::null();
+    loop {
+        let next = unsafe { CertEnumCertificatesInStore(store, Some(prev)) };
+        if next.is_null() {
+            break;
+        }
+        let encoded = unsafe {
+            std::slice::from_raw_parts((*next).pbCertEncoded, (*next).cbCertEncoded as usize)
+        };
+        if cert_sha256_hex(encoded) == target {
+            // Duplicate context so CertDeleteCertificateFromStore frees the duplicate while
+            // CertEnumCertificatesInStore continues cleanly from `next`.
+            let dup = unsafe { CertDuplicateCertificateContext(Some(next)) };
+            if !dup.is_null() {
+                unsafe { CertDeleteCertificateFromStore(dup) }.map_err(|err| {
+                    WinHostError::ServiceError(format!(
+                        "从 LocalMachine\\{store_name} 删除证书 (sha256={target}) 失败: {err}"
+                    ))
+                })?;
+                removed = true;
+            }
+        }
+        prev = next;
+    }
+
+    Ok(removed)
+}
+
+/// Non-Windows stub for Win32 `Crypt32` certificate removal.
+#[cfg(not(target_os = "windows"))]
+pub fn remove_cert_by_sha256_from_local_machine_store(
+    _sha256_hex: &str,
+    _store_name: &str,
+) -> Result<bool, WinHostError> {
+    Err(WinHostError::UnsupportedPlatform)
+}
+
+fn imported_cert_manifest_path(manifest_dir: &Path) -> PathBuf {
+    manifest_dir.join(IMPORTED_CERT_MANIFEST_NAME)
+}
+
+fn write_imported_cert_manifest(
+    manifest_dir: &Path,
+    manifest: &ImportedCertManifest,
+) -> Result<(), WinHostError> {
+    fs::create_dir_all(manifest_dir).map_err(|err| {
+        WinHostError::ServiceError(format!(
+            "创建 SudoVDA 证书清单目录失败 ({}): {err}",
+            manifest_dir.display()
+        ))
+    })?;
+    let path = imported_cert_manifest_path(manifest_dir);
+    let raw = serde_json::to_string_pretty(manifest).map_err(|err| {
+        WinHostError::ServiceError(format!("序列化 SudoVDA 证书清单失败: {err}"))
+    })?;
+    fs::write(&path, raw).map_err(|err| {
+        WinHostError::ServiceError(format!(
+            "写入 SudoVDA 证书清单失败 ({}): {err}",
+            path.display()
+        ))
+    })
+}
+
+/// Reads and validates a `.cer` / `.crt` file (requiring explicit SHA-256 pin or verified
+/// SudoVDA driver catalog match) and imports it into `LocalMachine\TrustedPublisher` (and
+/// `LocalMachine\Root` only if self-signed) via Win32 `Crypt32`, with rollback on partial failure.
+pub fn import_cert_file_to_local_machine_stores(cert_path: &Path) -> Result<(), WinHostError> {
+    let _ = import_verified_cert_file_to_local_machine_stores(
+        cert_path,
+        cert_path.parent(),
+        None,
+        Some(&default_engine_data_dir()),
+    )?;
     Ok(())
+}
+
+/// Verified certificate import with optional explicit SHA-256 pin, driver directory catalog check,
+/// rollback on partial failure, and uninstall manifest recording.
+pub fn import_verified_cert_file_to_local_machine_stores(
+    cert_path: &Path,
+    driver_dir: Option<&Path>,
+    explicit_sha256: Option<&str>,
+    manifest_dir: Option<&Path>,
+) -> Result<SudoVdaCertVerification, WinHostError> {
+    let (der, verification) = verify_sudovda_certificate(cert_path, driver_dir, explicit_sha256)?;
+
+    let mut imported_stores = Vec::new();
+    import_cert_to_local_machine_store(&der, "TrustedPublisher")?;
+    imported_stores.push("TrustedPublisher".to_string());
+
+    if verification.self_signed {
+        if let Err(err) = import_cert_to_local_machine_store(&der, "Root") {
+            // Roll back TrustedPublisher so we never leave half-imported certificate state.
+            let _ = remove_cert_by_sha256_from_local_machine_store(
+                &verification.sha256,
+                "TrustedPublisher",
+            );
+            return Err(err);
+        }
+        imported_stores.push("Root".to_string());
+    }
+
+    if let Some(dir) = manifest_dir {
+        let manifest = ImportedCertManifest {
+            sha256: verification.sha256.clone(),
+            subject: verification.subject.clone(),
+            stores: imported_stores,
+        };
+        if let Err(err) = write_imported_cert_manifest(dir, &manifest) {
+            tracing::warn!(error = %err, "Failed to record imported SudoVDA cert manifest");
+        }
+    }
+
+    Ok(verification)
+}
+
+/// Cleans up SudoVDA certificate(s) previously imported by LinkPulse (using either the recorded
+/// manifest in `manifest_dir` or an explicit SHA-256 fingerprint).
+pub fn cleanup_imported_sudovda_cert(
+    manifest_dir: &Path,
+    explicit_sha256: Option<&str>,
+) -> Result<SudoVdaCertCleanupOutcome, WinHostError> {
+    let manifest_path = imported_cert_manifest_path(manifest_dir);
+    let manifest_opt: Option<ImportedCertManifest> = if manifest_path.is_file() {
+        let raw = fs::read_to_string(&manifest_path).map_err(|err| {
+            WinHostError::ServiceError(format!(
+                "读取 SudoVDA 证书清理清单失败 ({}): {err}",
+                manifest_path.display()
+            ))
+        })?;
+        Some(serde_json::from_str(&raw).map_err(|err| {
+            WinHostError::InvalidCertificate(format!(
+                "解析 SudoVDA 证书清理清单失败 ({}): {err}",
+                manifest_path.display()
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    let (target_sha, stores) = if let Some(raw_sha) = explicit_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (
+            normalize_sha256_hex(raw_sha)?,
+            vec!["TrustedPublisher".to_string(), "Root".to_string()],
+        )
+    } else if let Some(ref m) = manifest_opt {
+        let stores = if m.stores.is_empty() {
+            vec!["TrustedPublisher".to_string(), "Root".to_string()]
+        } else {
+            m.stores.clone()
+        };
+        (normalize_sha256_hex(&m.sha256)?, stores)
+    } else {
+        return Ok(SudoVdaCertCleanupOutcome {
+            sha256: None,
+            removed_from_stores: Vec::new(),
+            manifest_removed: false,
+        });
+    };
+
+    let mut removed_from_stores = Vec::new();
+    for store in &stores {
+        if remove_cert_by_sha256_from_local_machine_store(&target_sha, store)? {
+            removed_from_stores.push(store.clone());
+        }
+    }
+
+    let manifest_removed = if manifest_path.is_file() {
+        fs::remove_file(&manifest_path).is_ok()
+    } else {
+        false
+    };
+
+    Ok(SudoVdaCertCleanupOutcome {
+        sha256: Some(target_sha),
+        removed_from_stores,
+        manifest_removed,
+    })
 }
 
 /// Idempotently registers the SudoVDA virtual display driver from `driver_dir`.
 ///
 /// 1. Checks `root\sudomaker\sudovda` via SetupAPI; if already present (and `force == false`),
 ///    returns [`SudoVdaInstallOutcome::AlreadyInstalled`] immediately.
-/// 2. Imports `sudovda.cer` into `LocalMachine\Root` and `LocalMachine\TrustedPublisher` using
-///    native Win32 `Crypt32` calls (never invoking `certutil.exe`).
+/// 2. If `sudovda.cer` is bundled, verifies its SHA-256 fingerprint and/or Authenticode catalog
+///    membership against `sudovda.cat` / `SudoVDA.dll` before importing via native Win32 `Crypt32`
+///    (never invoking `certutil.exe` and never silently importing unknown certificates).
 /// 3. Silently invokes `nefconc.exe` to create the root-enumerated Display device node and
 ///    install the unmodified `SudoVDA.inf`.
 pub fn install_sudovda_idempotent(
     driver_dir: &Path,
     force: bool,
 ) -> Result<SudoVdaInstallOutcome, WinHostError> {
+    install_sudovda_idempotent_with_cert_pin(driver_dir, force, None)
+}
+
+/// Same as [`install_sudovda_idempotent`], accepting an explicit SHA-256 pin for `sudovda.cer`.
+pub fn install_sudovda_idempotent_with_cert_pin(
+    driver_dir: &Path,
+    force: bool,
+    expected_cert_sha256: Option<&str>,
+) -> Result<SudoVdaInstallOutcome, WinHostError> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (driver_dir, force);
+        let _ = (driver_dir, force, expected_cert_sha256);
         return Err(WinHostError::UnsupportedPlatform);
     }
 
@@ -336,10 +961,20 @@ pub fn install_sudovda_idempotent(
             }
         }
 
-        // Import signing certificate into Root and TrustedPublisher via Crypt32 if bundled.
+        // Verify & import signing certificate via Crypt32 if bundled (never silently import unknown certs).
         let cer_path = driver_dir.join(SUDOVDA_CER_NAME);
         let certificate_imported = if cer_path.is_file() {
-            import_cert_file_to_local_machine_stores(&cer_path)?;
+            let verified = import_verified_cert_file_to_local_machine_stores(
+                &cer_path,
+                Some(driver_dir),
+                expected_cert_sha256,
+                Some(&default_engine_data_dir()),
+            )?;
+            tracing::info!(
+                sha256 = %verified.sha256,
+                subject = %verified.subject,
+                "Verified and imported SudoVDA driver certificate via Crypt32"
+            );
             true
         } else {
             false
@@ -469,7 +1104,6 @@ pub fn cert_bytes_to_der(raw: &[u8]) -> Result<Vec<u8>, WinHostError> {
                     continue;
                 }
                 if trimmed == "-----END CERTIFICATE-----" {
-                    in_block = false;
                     break;
                 }
                 if in_block && !trimmed.is_empty() {
@@ -588,5 +1222,49 @@ mod tests {
         assert_eq!(cert_bytes_to_der(pem).expect("pem der"), der);
 
         assert!(cert_bytes_to_der(b"not a cert").is_err());
+    }
+
+    #[test]
+    fn cert_fingerprint_and_der_framing_reject_unknown_or_mismatched_certs() {
+        let valid_der = vec![0x30, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00];
+        let expected = cert_sha256_hex(&valid_der);
+        assert_eq!(expected.len(), 64);
+
+        // Exact match (with uppercase / colons normalized) succeeds.
+        let colon_formatted = expected
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap().to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(
+            verify_cert_sha256(&valid_der, &colon_formatted).expect("matching sha256"),
+            expected
+        );
+
+        // Wrong fingerprint MUST fail.
+        let wrong = "0".repeat(64);
+        assert!(verify_cert_sha256(&valid_der, &wrong).is_err());
+
+        // Truncated DER length MUST fail.
+        let bad_der = vec![0x30, 0x10, 0x02, 0x01, 0x01];
+        assert!(validate_der_certificate_framing(&bad_der).is_err());
+
+        // Unpinned unknown cert file MUST be rejected (never silently imported).
+        let dir = std::env::temp_dir().join(format!("lp-sudovda-cert-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cer_path = dir.join(SUDOVDA_CER_NAME);
+        fs::write(&cer_path, &valid_der).unwrap();
+        let err = verify_sudovda_certificate(&cer_path, Some(&dir), None)
+            .expect_err("unpinned unknown cert must be rejected");
+        assert!(matches!(err, WinHostError::InvalidCertificate(_)));
+
+        // Cleanup with no manifest returns empty no-op outcome safely.
+        let cleanup = cleanup_imported_sudovda_cert(&dir, None).expect("noop cleanup");
+        assert!(cleanup.sha256.is_none());
+        assert!(cleanup.removed_from_stores.is_empty());
+        assert!(!cleanup.manifest_removed);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,6 +10,7 @@ extern "C" {
 
 typedef struct LPMacSystemInfo {
     bool is_arm64;
+    bool is_rosetta;
     int32_t os_major;
     int32_t os_minor;
     int32_t os_patch;
@@ -25,7 +26,7 @@ typedef enum LPMacPrivacyPane {
 
 typedef struct LPMacVirtualDisplayHandle LPMacVirtualDisplayHandle;
 
-// Hardware / OS baseline probe (sysctlbyname("hw.optional.arm64") + NSProcessInfo).
+// Hardware / OS baseline probe (sysctlbyname("sysctl.proc_translated" + "hw.optional.arm64") + NSProcessInfo).
 void lp_mac_probe_system_info(LPMacSystemInfo *out_info);
 
 // TCC permission preflight, interactive request, and System Settings deep-links.

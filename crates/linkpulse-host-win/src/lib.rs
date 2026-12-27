@@ -15,6 +15,7 @@ pub mod engine_proc;
 pub mod host_control;
 pub mod pipe_ipc;
 pub mod runtime;
+pub mod service_state;
 pub mod sudovda;
 
 use std::path::PathBuf;
@@ -46,12 +47,13 @@ pub use crate::{
     engine_proc::{
         build_unicode_environment_block, default_engine_data_dir, default_engine_log_dir,
         discover_engine_binary, ensure_managed_sunshine_conf, generate_core_token,
-        parse_engine_ready_line, wait_for_active_console_session, CoreLoopbackClient,
-        EngineApiStatus, EngineEncoderCaps, EngineProcessConfig, EngineProcessManager,
-        EngineWatchdogAction, ParsedEngineReady, WatchdogBackoff, CONSOLE_SESSION_RETRY_INTERVAL,
-        DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT, DEFAULT_ENGINE_DATA_DIR, DEFAULT_ENGINE_EXE_NAME,
-        DEFAULT_ENGINE_LOG_DIR, ENV_CORE_TOKEN, ENV_ENGINE_BIN, ENV_ENGINE_DATA_DIR,
-        INVALID_CONSOLE_SESSION_ID, MANAGED_SUNSHINE_CONF_FILENAME,
+        parse_engine_ready_line, wait_for_active_console_session, ConsoleSessionEvent,
+        CoreLoopbackClient, EngineApiStatus, EngineEncoderCaps, EngineProcessConfig,
+        EngineProcessManager, EngineWatchdogAction, ParsedEngineReady, WatchdogBackoff,
+        CONSOLE_SESSION_RETRY_INTERVAL, DEFAULT_CONSOLE_SESSION_WAIT_TIMEOUT,
+        DEFAULT_ENGINE_DATA_DIR, DEFAULT_ENGINE_EXE_NAME, DEFAULT_ENGINE_LOG_DIR, ENV_CORE_TOKEN,
+        ENV_ENGINE_BIN, ENV_ENGINE_DATA_DIR, INVALID_CONSOLE_SESSION_ID,
+        MANAGED_SUNSHINE_CONF_FILENAME,
     },
     host_control::{
         ServiceHostController, WindowsHostControlClient, WindowsHostControlConfig,
@@ -64,6 +66,10 @@ pub use crate::{
     runtime::{
         run_doctor, ControlServerCheck, DoctorReport, HostRuntime, HostRuntimeConfig,
         LocalNetworkCheck, ResolvedHostConfig,
+    },
+    service_state::{
+        PersistedServiceState, PersistingServiceController, ServiceStateStore,
+        SERVICE_STATE_FILENAME,
     },
     sudovda::{
         cert_bytes_to_der, detect_sudovda_driver, discover_sudovda_driver_dir,

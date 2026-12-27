@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration as StdDuration,
@@ -25,6 +26,8 @@ pub struct QrSessionRecord {
     pub status: QrSessionState,
     pub user_id: Option<String>,
     pub consumed: bool,
+    pub poll_secret_hash: Option<String>,
+    pub creator_ip: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -89,6 +92,8 @@ impl Database {
                 status TEXT NOT NULL,
                 user_id TEXT,
                 consumed INTEGER NOT NULL DEFAULT 0,
+                poll_secret_hash TEXT,
+                creator_ip TEXT,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
@@ -114,6 +119,19 @@ impl Database {
             ",
         )
         .map_err(|err| ApiError::Database(format!("schema init failed: {err}")))?;
+
+        // Idempotent migrations for pre-existing SQLite databases.
+        for ddl in [
+            "ALTER TABLE qr_sessions ADD COLUMN poll_secret_hash TEXT",
+            "ALTER TABLE qr_sessions ADD COLUMN creator_ip TEXT",
+        ] {
+            if let Err(err) = conn.execute(ddl, []) {
+                let msg = err.to_string();
+                if !msg.contains("duplicate column name") {
+                    return Err(ApiError::Database(format!("schema migration failed: {msg}")));
+                }
+            }
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -240,6 +258,7 @@ impl Database {
         &self,
         user_id: &str,
         payload: &DeviceRegisterPayload,
+        online_device_ids: &HashSet<String>,
         now: DateTime<Utc>,
     ) -> Result<DeviceInfo, ApiError> {
         let os_str = serialize_os(payload.os);
@@ -249,27 +268,55 @@ impl Database {
             .map_err(|err| ApiError::Internal(err.to_string()))?;
         let now_str = now.to_rfc3339();
 
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
 
-        // Deduplicate reinstalls on the same physical machine: if a valid hardware MAC registers
-        // under a fresh device_id for the same (user_id, os), drop stale OFFLINE duplicate rows
-        // (preserving any concurrently online sibling instance on the same host).
+        let tx = conn
+            .transaction()
+            .map_err(|err| ApiError::Database(format!("begin upsert_device tx failed: {err}")))?;
+
+        // Deduplicate reinstalls on the same physical machine inside the transaction:
+        // query existing rows with matching (user_id, os, normalized MAC) and remove only
+        // stale OFFLINE rows (determined from live `online_device_ids`, NOT a nonexistent DB column).
         if let Some(norm_mac) = normalize_real_mac(payload.mac_address.as_deref()) {
-            let _ = conn.execute(
-                "DELETE FROM devices
-                 WHERE user_id = ?1
-                   AND os = ?2
-                   AND device_id != ?3
-                   AND status != 'online'
-                   AND REPLACE(UPPER(COALESCE(mac_address, '')), '-', ':') = ?4",
-                params![user_id, os_str, payload.device_id, norm_mac],
-            );
+            let duplicate_ids: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT device_id FROM devices
+                         WHERE user_id = ?1
+                           AND os = ?2
+                           AND device_id != ?3
+                           AND REPLACE(UPPER(COALESCE(mac_address, '')), '-', ':') = ?4",
+                    )
+                    .map_err(|err| ApiError::Database(err.to_string()))?;
+                let rows = stmt
+                    .query_map(
+                        params![user_id, os_str, payload.device_id, norm_mac],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(|err| ApiError::Database(err.to_string()))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row.map_err(|err| ApiError::Database(err.to_string()))?);
+                }
+                ids
+            };
+
+            for dup_id in duplicate_ids {
+                if online_device_ids.contains(&dup_id) {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM devices WHERE user_id = ?1 AND device_id = ?2",
+                    params![user_id, dup_id],
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            }
         }
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO devices (
                 user_id, device_id, name, os, os_version, display_label, codec_label,
                 capabilities_json, candidates_json, mac_address, allow_remote, probe_port, last_seen_at
@@ -303,6 +350,9 @@ impl Database {
             ],
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        tx.commit()
+            .map_err(|err| ApiError::Database(format!("commit upsert_device tx failed: {err}")))?;
 
         drop(conn);
         self.get_device_for_user(user_id, &payload.device_id)?
@@ -430,6 +480,8 @@ impl Database {
     pub fn create_qr_session(
         &self,
         qr_id: &str,
+        poll_secret_hash: &str,
+        creator_ip: Option<&str>,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<(), ApiError> {
@@ -438,9 +490,16 @@ impl Database {
             .lock()
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
         conn.execute(
-            "INSERT INTO qr_sessions (qr_id, status, user_id, consumed, created_at, expires_at)
-             VALUES (?1, 'pending', NULL, 0, ?2, ?3)",
-            params![qr_id, now.to_rfc3339(), expires_at.to_rfc3339()],
+            "INSERT INTO qr_sessions (
+                qr_id, status, user_id, consumed, poll_secret_hash, creator_ip, created_at, expires_at
+             ) VALUES (?1, 'pending', NULL, 0, ?2, ?3, ?4, ?5)",
+            params![
+                qr_id,
+                poll_secret_hash,
+                creator_ip,
+                now.to_rfc3339(),
+                expires_at.to_rfc3339()
+            ],
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
         Ok(())
@@ -453,14 +512,14 @@ impl Database {
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT qr_id, status, user_id, consumed, expires_at
+                "SELECT qr_id, status, user_id, consumed, poll_secret_hash, creator_ip, expires_at
                  FROM qr_sessions WHERE qr_id = ?1",
             )
             .map_err(|err| ApiError::Database(err.to_string()))?;
 
         stmt.query_row(params![qr_id], |row| {
             let status_raw: String = row.get(1)?;
-            let expires_raw: String = row.get(4)?;
+            let expires_raw: String = row.get(6)?;
             let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
@@ -474,6 +533,8 @@ impl Database {
                 status,
                 user_id: row.get(2)?,
                 consumed: row.get::<_, i64>(3)? != 0,
+                poll_secret_hash: row.get(4)?,
+                creator_ip: row.get(5)?,
                 expires_at,
             })
         })
@@ -558,7 +619,7 @@ impl Database {
 
         let updated = conn
             .execute(
-                "UPDATE qr_sessions SET consumed = 1
+                "UPDATE qr_sessions SET consumed = 1, user_id = NULL
                  WHERE qr_id = ?1 AND status = 'confirmed' AND consumed = 0",
                 params![qr_id],
             )
@@ -570,6 +631,35 @@ impl Database {
         }
 
         self.find_user_by_id(&uid)
+    }
+
+    /// Removes expired `qr_sessions` and expired/consumed `session_grants` rows to prevent
+    /// unbounded SQLite growth.
+    pub fn cleanup_expired_auth_records(
+        &self,
+        qr_cutoff: DateTime<Utc>,
+        grant_cutoff: DateTime<Utc>,
+    ) -> Result<(usize, usize), ApiError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+
+        let deleted_qr = conn
+            .execute(
+                "DELETE FROM qr_sessions WHERE expires_at <= ?1",
+                params![qr_cutoff.to_rfc3339()],
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let deleted_grants = conn
+            .execute(
+                "DELETE FROM session_grants WHERE expires_at <= ?1 OR consumed = 1",
+                params![grant_cutoff.to_rfc3339()],
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        Ok((deleted_qr, deleted_grants))
     }
 
     pub fn insert_session_grant(
@@ -746,4 +836,178 @@ fn extract_port_from_addr(addr: &str) -> Option<u16> {
     }
     let (_, port_str) = trimmed.rsplit_once(':')?;
     port_str.parse::<u16>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use linkpulse_proto::{CandidateType, VideoCodec};
+
+    use super::*;
+
+    fn test_payload(
+        device_id: &str,
+        os: DeviceOs,
+        mac: Option<&str>,
+    ) -> DeviceRegisterPayload {
+        DeviceRegisterPayload {
+            device_id: device_id.to_string(),
+            name: format!("Host-{device_id}"),
+            os,
+            os_version: "Windows 11".to_string(),
+            display_label: "4K 120Hz".to_string(),
+            codec_label: "HEVC 硬件".to_string(),
+            capabilities: DeviceCapabilities {
+                os,
+                max_resolution: "3840x2160".to_string(),
+                max_fps: 120,
+                codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+                chroma_444: true,
+                virtual_display: true,
+            },
+            candidates: vec![ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: "192.168.1.50:48189".to_string(),
+                priority: 100,
+            }],
+            mac_address: mac.map(ToOwned::to_owned),
+            allow_remote: true,
+            probe_port: Some(47990),
+            apollo_http_port: Some(48189),
+            apollo_https_port: Some(48184),
+        }
+    }
+
+    #[test]
+    fn upsert_device_deduplicates_offline_same_mac_without_no_such_column_error() {
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let user = db
+            .create_user("alice@example.com", "Alice", "hash")
+            .expect("create user");
+        let now = Utc::now();
+
+        // Insert stale offline install with hyphenated lowercase MAC.
+        db.upsert_device(
+            &user.user_id,
+            &test_payload("dev-stale-win", DeviceOs::Windows, Some("aa-bb-cc-dd-ee-01")),
+            &HashSet::new(),
+            now - Duration::minutes(10),
+        )
+        .expect("insert stale device");
+
+        // Insert another sibling instance with same MAC that IS currently online.
+        db.upsert_device(
+            &user.user_id,
+            &test_payload(
+                "dev-online-sibling",
+                DeviceOs::Windows,
+                Some("AA:BB:CC:DD:EE:01"),
+            ),
+            &HashSet::from(["dev-stale-win".to_string()]),
+            now - Duration::minutes(5),
+        )
+        .expect("insert online sibling");
+
+        // Insert a different-OS device sharing the same MAC (e.g. dual boot) - must NOT be deleted.
+        db.upsert_device(
+            &user.user_id,
+            &test_payload("dev-mac-dualboot", DeviceOs::Macos, Some("AA:BB:CC:DD:EE:01")),
+            &HashSet::new(),
+            now - Duration::minutes(4),
+        )
+        .expect("insert dual-boot mac");
+
+        // Register a fresh Windows device ID on the same MAC while only `dev-online-sibling` is online.
+        let online_ids = HashSet::from(["dev-online-sibling".to_string()]);
+        let saved = db
+            .upsert_device(
+                &user.user_id,
+                &test_payload("dev-fresh-win", DeviceOs::Windows, Some("AA:BB:CC:DD:EE:01")),
+                &online_ids,
+                now,
+            )
+            .expect("upsert with real MAC dedup must succeed without SQL errors");
+        assert_eq!(saved.device_id, "dev-fresh-win");
+
+        let remaining_ids: HashSet<String> = db
+            .list_devices_for_user(&user.user_id)
+            .expect("list devices")
+            .into_iter()
+            .map(|d| d.device_id)
+            .collect();
+
+        assert!(
+            !remaining_ids.contains("dev-stale-win"),
+            "offline duplicate with same (user_id, os, mac) must be removed"
+        );
+        assert!(
+            remaining_ids.contains("dev-online-sibling"),
+            "currently online sibling device must be preserved"
+        );
+        assert!(
+            remaining_ids.contains("dev-mac-dualboot"),
+            "different OS device must be preserved"
+        );
+        assert!(remaining_ids.contains("dev-fresh-win"));
+    }
+
+    #[test]
+    fn cleanup_expired_auth_records_purges_expired_qr_sessions_and_grants() {
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let user = db
+            .create_user("bob@example.com", "Bob", "hash")
+            .expect("create user");
+        let now = Utc::now();
+
+        db.create_qr_session(
+            "qr-expired",
+            "hash-1",
+            Some("127.0.0.1"),
+            now - Duration::minutes(10),
+            now - Duration::minutes(5),
+        )
+        .expect("insert expired qr");
+        db.create_qr_session(
+            "qr-active",
+            "hash-2",
+            Some("127.0.0.1"),
+            now,
+            now + Duration::minutes(5),
+        )
+        .expect("insert active qr");
+
+        let expired_grant = Uuid::new_v4();
+        let active_grant = Uuid::new_v4();
+        db.insert_session_grant(
+            expired_grant,
+            &user.user_id,
+            "dev-1",
+            "tok-exp",
+            now - Duration::minutes(10),
+            now - Duration::minutes(1),
+        )
+        .expect("insert expired grant");
+        db.insert_session_grant(
+            active_grant,
+            &user.user_id,
+            "dev-1",
+            "tok-ok",
+            now,
+            now + Duration::minutes(5),
+        )
+        .expect("insert active grant");
+
+        let (del_qr, del_grants) = db
+            .cleanup_expired_auth_records(now, now)
+            .expect("cleanup expired records");
+        assert_eq!(del_qr, 1);
+        assert_eq!(del_grants, 1);
+
+        assert!(db.get_qr_session("qr-expired").unwrap().is_none());
+        assert!(db.get_qr_session("qr-active").unwrap().is_some());
+        assert!(db
+            .consume_session_grant(active_grant, &user.user_id, "tok-ok", now)
+            .unwrap()
+            .is_some());
+    }
 }

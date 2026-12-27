@@ -11,13 +11,17 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    http::{Extensions, HeaderMap},
+    http::{
+        header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
+        Extensions, HeaderMap,
+    },
     response::Response,
 };
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use linkpulse_proto::{
     CandidateType, ConnectionCandidate, DeviceInfo, DeviceStatus, SignalingMessage,
+    DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc, RwLock};
@@ -25,11 +29,15 @@ use uuid::Uuid;
 
 use crate::{error::ApiError, AppState};
 
+/// Bounded outbound signaling queue capacity per WebSocket connection.
+pub const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 256;
+
 const WS_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const WS_FIRST_FRAME_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ClientConn {
-    tx: mpsc::UnboundedSender<SignalingMessage>,
+    tx: mpsc::Sender<SignalingMessage>,
     device_id: Option<String>,
     last_heartbeat: DateTime<Utc>,
 }
@@ -44,12 +52,30 @@ pub struct SignalHub {
     users: Arc<RwLock<HashMap<String, UserHub>>>,
 }
 
+fn try_enqueue_signal(
+    tx: &mpsc::Sender<SignalingMessage>,
+    conn_id: Option<Uuid>,
+    msg: SignalingMessage,
+) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                ?conn_id,
+                "Dropping outbound WS signaling message: bounded client queue is full"
+            );
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 impl SignalHub {
     pub async fn register_connection(
         &self,
         user_id: &str,
         conn_id: Uuid,
-        tx: mpsc::UnboundedSender<SignalingMessage>,
+        tx: mpsc::Sender<SignalingMessage>,
     ) {
         let mut users = self.users.write().await;
         let hub = users.entry(user_id.to_string()).or_default();
@@ -71,6 +97,14 @@ impl SignalHub {
                 conn.last_heartbeat = Utc::now();
             }
         }
+    }
+
+    pub async fn bound_device_id(&self, user_id: &str, conn_id: Uuid) -> Option<String> {
+        let users = self.users.read().await;
+        users
+            .get(user_id)
+            .and_then(|hub| hub.connections.get(&conn_id))
+            .and_then(|conn| conn.device_id.clone())
     }
 
     pub async fn record_heartbeat(&self, user_id: &str, conn_id: Uuid, ts: DateTime<Utc>) {
@@ -135,7 +169,7 @@ impl SignalHub {
             if exclude_conn == Some(*cid) {
                 continue;
             }
-            let _ = conn.tx.send(msg.clone());
+            let _ = try_enqueue_signal(&conn.tx, Some(*cid), msg.clone());
         }
     }
 
@@ -150,8 +184,10 @@ impl SignalHub {
             return 0;
         };
         let mut delivered = 0;
-        for conn in hub.connections.values() {
-            if conn.device_id.as_deref() == Some(device_id) && conn.tx.send(msg.clone()).is_ok() {
+        for (cid, conn) in &hub.connections {
+            if conn.device_id.as_deref() == Some(device_id)
+                && try_enqueue_signal(&conn.tx, Some(*cid), msg.clone())
+            {
                 delivered += 1;
             }
         }
@@ -173,11 +209,11 @@ impl SignalHub {
             mac_address,
         };
         let mut notified = 0;
-        for conn in hub.connections.values() {
+        for (cid, conn) in &hub.connections {
             if conn.device_id.as_deref() == Some(target_device_id) {
                 continue;
             }
-            if conn.tx.send(msg.clone()).is_ok() {
+            if try_enqueue_signal(&conn.tx, Some(*cid), msg.clone()) {
                 notified += 1;
             }
         }
@@ -190,6 +226,56 @@ pub struct WsAuthQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct FirstFrameAuth {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    token: String,
+}
+
+fn extract_subprotocol_auth(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let mut extracted_token = None;
+    let mut has_v1_proto = false;
+    let mut matched_token_proto = None;
+
+    for hdr in headers.get_all(SEC_WEBSOCKET_PROTOCOL) {
+        if let Ok(raw) = hdr.to_str() {
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if item == "linkpulse-v1" {
+                    has_v1_proto = true;
+                } else if let Some(tok) = item
+                    .strip_prefix("linkpulse-auth.")
+                    .or_else(|| item.strip_prefix("bearer."))
+                {
+                    let trimmed = tok.trim();
+                    if !trimmed.is_empty() && extracted_token.is_none() {
+                        extracted_token = Some(trimmed.to_string());
+                        matched_token_proto = Some(item.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let selected_proto = if has_v1_proto {
+        Some("linkpulse-v1".to_string())
+    } else {
+        matched_token_proto
+    };
+    (extracted_token, selected_proto)
+}
+
+fn has_reverse_proxy_headers(headers: &HeaderMap) -> bool {
+    const PROXY_HEADERS: &[&str] = &[
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "via",
+        "cf-connecting-ip",
+    ];
+    PROXY_HEADERS.iter().any(|name| headers.contains_key(*name))
+}
+
 pub async fn ws_signal_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -198,33 +284,78 @@ pub async fn ws_signal_handler(
     extensions: Extensions,
 ) -> Result<Response, ApiError> {
     let header_token = headers
-        .get(axum::http::header::AUTHORIZATION)
+        .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
-    let token = header_token
-        .or(query.token.as_deref())
-        .ok_or_else(|| ApiError::Unauthorized("WebSocket 缺少鉴权令牌".to_string()))?;
+    let (subprotocol_token, selected_proto) = extract_subprotocol_auth(&headers);
+    let query_token = query
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
-    let user = state.auth.verify_token(token)?;
+    // Support Authorization header, Sec-WebSocket-Protocol subprotocol, legacy ?token= query,
+    // or first-frame JSON auth when none is supplied at upgrade time.
+    let pre_authenticated_user_id = if let Some(token) = header_token
+        .or(subprotocol_token)
+        .or(query_token)
+    {
+        let user = state.auth.verify_token(&token)?;
+        Some(user.user_id)
+    } else {
+        None
+    };
+
     let peer_ip = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
+    let behind_reverse_proxy = has_reverse_proxy_headers(&headers);
 
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user.user_id, peer_ip)))
+    let ws = match selected_proto {
+        Some(proto) => ws.protocols([proto]),
+        None => ws,
+    };
+
+    Ok(ws.on_upgrade(move |socket| {
+        handle_socket(
+            socket,
+            state,
+            pre_authenticated_user_id,
+            peer_ip,
+            behind_reverse_proxy,
+        )
+    }))
 }
 
 async fn handle_socket(
-    socket: WebSocket,
+    mut socket: WebSocket,
     state: AppState,
-    user_id: String,
+    pre_authenticated_user_id: Option<String>,
     peer_ip: Option<IpAddr>,
+    behind_reverse_proxy: bool,
 ) {
+    let user_id = match pre_authenticated_user_id {
+        Some(uid) => uid,
+        None => match authenticate_first_frame(&mut socket, &state).await {
+            Ok(uid) => uid,
+            Err(msg) => {
+                if let Ok(text) = serde_json::to_string(&SignalingMessage::Error { message: msg }) {
+                    let _ = socket.send(Message::Text(text.into())).await;
+                }
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+        },
+    };
+
     let conn_id = Uuid::new_v4();
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<SignalingMessage>();
+    let (tx, mut rx) = mpsc::channel::<SignalingMessage>(WS_OUTBOUND_CHANNEL_CAPACITY);
 
     state
         .hub
@@ -237,7 +368,7 @@ async fn handle_socket(
     if let Ok(mut devices) = state.db.list_devices_for_user(&user_id) {
         let online_ids = state.hub.online_device_ids(&user_id).await;
         apply_online_status(&mut devices, &online_ids);
-        let _ = tx.send(SignalingMessage::Snapshot { devices });
+        let _ = try_enqueue_signal(&tx, Some(conn_id), SignalingMessage::Snapshot { devices });
     }
 
     let writer_task = tokio::spawn(async move {
@@ -273,12 +404,25 @@ async fn handle_socket(
             Ok(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<SignalingMessage>(&text) {
                     Ok(msg) => {
-                        handle_client_message(&state, &user_id, conn_id, peer_ip, &tx, msg).await;
+                        handle_client_message(
+                            &state,
+                            &user_id,
+                            conn_id,
+                            peer_ip,
+                            behind_reverse_proxy,
+                            &tx,
+                            msg,
+                        )
+                        .await;
                     }
                     Err(err) => {
-                        let _ = tx.send(SignalingMessage::Error {
-                            message: format!("无法解析信令消息: {err}"),
-                        });
+                        let _ = try_enqueue_signal(
+                            &tx,
+                            Some(conn_id),
+                            SignalingMessage::Error {
+                                message: format!("无法解析信令消息: {err}"),
+                            },
+                        );
                     }
                 }
             }
@@ -340,28 +484,82 @@ async fn handle_socket(
     tracing::info!(%user_id, %conn_id, "WebSocket signaling client disconnected");
 }
 
+async fn authenticate_first_frame(
+    socket: &mut WebSocket,
+    state: &AppState,
+) -> Result<String, String> {
+    let frame = tokio::time::timeout(WS_FIRST_FRAME_AUTH_TIMEOUT, socket.next())
+        .await
+        .map_err(|_| "WebSocket 首帧鉴权超时".to_string())?;
+    let Some(Ok(Message::Text(text))) = frame else {
+        return Err("WebSocket 缺少鉴权令牌".to_string());
+    };
+    let parsed: FirstFrameAuth =
+        serde_json::from_str(&text).map_err(|_| "WebSocket 首帧鉴权格式无效".to_string())?;
+    if let Some(ref kind) = parsed.kind {
+        if kind != "auth" {
+            return Err("WebSocket 首帧必须为 auth 鉴权消息".to_string());
+        }
+    }
+    let token = parsed.token.trim();
+    if token.is_empty() {
+        return Err("WebSocket 缺少鉴权令牌".to_string());
+    }
+    state
+        .auth
+        .verify_token(token)
+        .map(|user| user.user_id)
+        .map_err(|_| "WebSocket 鉴权令牌无效或已过期".to_string())
+}
+
 async fn handle_client_message(
     state: &AppState,
     user_id: &str,
     conn_id: Uuid,
     peer_ip: Option<IpAddr>,
-    tx: &mpsc::UnboundedSender<SignalingMessage>,
+    behind_reverse_proxy: bool,
+    tx: &mpsc::Sender<SignalingMessage>,
     msg: SignalingMessage,
 ) {
     match msg {
         SignalingMessage::RegisterDevice { mut device } => {
             if device.device_id.trim().is_empty() || device.name.trim().is_empty() {
-                let _ = tx.send(SignalingMessage::Error {
-                    message: "device_id 与 name 不能为空".to_string(),
-                });
+                let _ = try_enqueue_signal(
+                    tx,
+                    Some(conn_id),
+                    SignalingMessage::Error {
+                        message: "device_id 与 name 不能为空".to_string(),
+                    },
+                );
                 return;
             }
 
-            let port = device.apollo_http_port.unwrap_or(47989);
-            sanitize_and_enrich_candidates(&mut device.candidates, peer_ip, port);
+            if let Some(existing_device_id) = state.hub.bound_device_id(user_id, conn_id).await {
+                if existing_device_id != device.device_id {
+                    let _ = try_enqueue_signal(
+                        tx,
+                        Some(conn_id),
+                        SignalingMessage::Error {
+                            message: "当前连接已绑定其他设备，禁止切换 device_id".to_string(),
+                        },
+                    );
+                    return;
+                }
+            }
 
+            let port = device
+                .apollo_http_port
+                .unwrap_or(DEFAULT_LINKPULSE_HTTP_PORT);
+            sanitize_and_enrich_candidates(
+                &mut device.candidates,
+                peer_ip,
+                behind_reverse_proxy,
+                port,
+            );
+
+            let online_ids = state.hub.online_device_ids(user_id).await;
             let now = Utc::now();
-            match state.db.upsert_device(user_id, &device, now) {
+            match state.db.upsert_device(user_id, &device, &online_ids, now) {
                 Ok(mut saved) => {
                     state
                         .hub
@@ -381,13 +579,21 @@ async fn handle_client_message(
                     if let Ok(mut devices) = state.db.list_devices_for_user(user_id) {
                         let online_ids = state.hub.online_device_ids(user_id).await;
                         apply_online_status(&mut devices, &online_ids);
-                        let _ = tx.send(SignalingMessage::Snapshot { devices });
+                        let _ = try_enqueue_signal(
+                            tx,
+                            Some(conn_id),
+                            SignalingMessage::Snapshot { devices },
+                        );
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(SignalingMessage::Error {
-                        message: format!("设备注册失败: {err}"),
-                    });
+                    let _ = try_enqueue_signal(
+                        tx,
+                        Some(conn_id),
+                        SignalingMessage::Error {
+                            message: format!("设备注册失败: {err}"),
+                        },
+                    );
                 }
             }
         }
@@ -398,7 +604,32 @@ async fn handle_client_message(
             mac_address,
             probe_port,
         } => {
-            sanitize_and_enrich_candidates(&mut candidates, peer_ip, 47989);
+            // Security invariant: strictly verify `device_id` belongs to THIS WS connection.
+            let bound_id = state.hub.bound_device_id(user_id, conn_id).await;
+            if bound_id.as_deref() != Some(device_id.as_str()) {
+                tracing::warn!(
+                    %user_id,
+                    %conn_id,
+                    claimed_device_id = %device_id,
+                    ?bound_id,
+                    "Rejected UpdateHostState for unbound or mismatched device_id"
+                );
+                let _ = try_enqueue_signal(
+                    tx,
+                    Some(conn_id),
+                    SignalingMessage::Error {
+                        message: "device_id 与当前信令连接未绑定或不匹配".to_string(),
+                    },
+                );
+                return;
+            }
+
+            sanitize_and_enrich_candidates(
+                &mut candidates,
+                peer_ip,
+                behind_reverse_proxy,
+                DEFAULT_LINKPULSE_HTTP_PORT,
+            );
             let now = Utc::now();
             match state.db.update_device_host_state(
                 user_id,
@@ -423,14 +654,22 @@ async fn handle_client_message(
                         .await;
                 }
                 Ok(None) => {
-                    let _ = tx.send(SignalingMessage::Error {
-                        message: "设备尚未注册，无法更新主机状态".to_string(),
-                    });
+                    let _ = try_enqueue_signal(
+                        tx,
+                        Some(conn_id),
+                        SignalingMessage::Error {
+                            message: "设备尚未注册，无法更新主机状态".to_string(),
+                        },
+                    );
                 }
                 Err(err) => {
-                    let _ = tx.send(SignalingMessage::Error {
-                        message: format!("更新主机状态失败: {err}"),
-                    });
+                    let _ = try_enqueue_signal(
+                        tx,
+                        Some(conn_id),
+                        SignalingMessage::Error {
+                            message: format!("更新主机状态失败: {err}"),
+                        },
+                    );
                 }
             }
         }
@@ -438,8 +677,30 @@ async fn handle_client_message(
             device_id,
             timestamp,
         } => {
+            // Security invariant: strictly verify `device_id` belongs to THIS WS connection.
+            let bound_id = state.hub.bound_device_id(user_id, conn_id).await;
+            if bound_id.as_deref() != Some(device_id.as_str()) {
+                tracing::warn!(
+                    %user_id,
+                    %conn_id,
+                    claimed_device_id = %device_id,
+                    ?bound_id,
+                    "Rejected Heartbeat for unbound or mismatched device_id"
+                );
+                let _ = try_enqueue_signal(
+                    tx,
+                    Some(conn_id),
+                    SignalingMessage::Error {
+                        message: "心跳 device_id 与当前信令连接不匹配".to_string(),
+                    },
+                );
+                return;
+            }
+
             state.hub.record_heartbeat(user_id, conn_id, timestamp).await;
-            let _ = state.db.touch_device_last_seen(user_id, &device_id, Utc::now());
+            let _ = state
+                .db
+                .touch_device_last_seen(user_id, &device_id, Utc::now());
         }
         SignalingMessage::SilentPairPinRequested {
             session_id,
@@ -470,13 +731,17 @@ async fn handle_client_message(
                 "Routed SilentPairPinRequested"
             );
             if delivered == 0 {
-                let _ = tx.send(SignalingMessage::SilentPairResult {
-                    session_id,
-                    target_device_id,
-                    success: false,
-                    method: "relay_pin".to_string(),
-                    error: Some("目标被控端未在线，无法自动完成静默配对".to_string()),
-                });
+                let _ = try_enqueue_signal(
+                    tx,
+                    Some(conn_id),
+                    SignalingMessage::SilentPairResult {
+                        session_id,
+                        target_device_id,
+                        success: false,
+                        method: "relay_pin".to_string(),
+                        error: Some("目标被控端未在线，无法自动完成静默配对".to_string()),
+                    },
+                );
             }
         }
         SignalingMessage::SilentPairResult {
@@ -545,6 +810,7 @@ fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
 fn sanitize_and_enrich_candidates(
     candidates: &mut Vec<ConnectionCandidate>,
     peer_ip: Option<IpAddr>,
+    behind_reverse_proxy: bool,
     default_port: u16,
 ) {
     // Strip fake-IP proxy TUN candidates (e.g. Clash/Mihomo/Surge 198.18.0.1).
@@ -556,8 +822,14 @@ fn sanitize_and_enrich_candidates(
         Err(_) => true,
     });
 
-    // If the TCP peer connecting to Control Server is a real LAN IPv4 (e.g. 192.168.5.8),
-    // promote it as the top-priority LAN candidate so proxies/TUNs on either host never break LAN direct dialing.
+    // Reverse-proxy safety: when reverse-proxy headers are present, `peer_ip` belongs to the
+    // proxy/gateway (e.g. Docker 172.17.0.1 or Nginx 10.x) and must never be injected as a client
+    // candidate. Even without proxy headers, never promote an arbitrary RFC1918 `peer_ip` above
+    // client-reported LAN candidates (priority 100); only append it as a lower-priority fallback.
+    if behind_reverse_proxy {
+        return;
+    }
+
     if let Some(IpAddr::V4(v4)) = peer_ip {
         if !v4.is_loopback() && is_rfc1918_ipv4(v4) && !is_proxy_tun_ipv4(v4) {
             let port = candidates
@@ -565,18 +837,110 @@ fn sanitize_and_enrich_candidates(
                 .find_map(|c| c.addr.parse::<SocketAddr>().ok().map(|s| s.port()))
                 .unwrap_or(default_port);
             let observed_addr = format!("{v4}:{port}");
-            if let Some(existing) = candidates.iter_mut().find(|c| c.addr == observed_addr) {
-                existing.priority = existing.priority.max(105);
-            } else {
-                candidates.insert(
-                    0,
-                    ConnectionCandidate {
-                        candidate_type: CandidateType::LanIpv4,
-                        addr: observed_addr,
-                        priority: 105,
-                    },
-                );
+            let already_has_ip = candidates.iter().any(|c| {
+                c.addr
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .is_some_and(|s| s.ip() == IpAddr::V4(v4))
+            });
+            if !already_has_ip {
+                candidates.push(ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: observed_addr,
+                    priority: 50,
+                });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_ws_outbound_channel_drops_excess_messages_without_unbounded_growth() {
+        let hub = SignalHub::default();
+        let conn_id = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel::<SignalingMessage>(WS_OUTBOUND_CHANNEL_CAPACITY);
+        hub.register_connection("user-1", conn_id, tx).await;
+        hub.bind_device("user-1", conn_id, "dev-1".to_string())
+            .await;
+
+        let mut delivered = 0usize;
+        for i in 0..(WS_OUTBOUND_CHANNEL_CAPACITY + 32) {
+            delivered += hub
+                .send_to_device(
+                    "user-1",
+                    "dev-1",
+                    SignalingMessage::Error {
+                        message: format!("msg-{i}"),
+                    },
+                )
+                .await;
+        }
+        assert_eq!(
+            delivered, WS_OUTBOUND_CHANNEL_CAPACITY,
+            "bounded WS outbound channel must cap queued messages at WS_OUTBOUND_CHANNEL_CAPACITY"
+        );
+
+        let mut drained = 0usize;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, WS_OUTBOUND_CHANNEL_CAPACITY);
+    }
+
+    #[test]
+    fn reverse_proxy_rfc1918_peer_ip_is_not_promoted_to_highest_priority() {
+        // 1. Behind reverse proxy: RFC1918 peer_ip (e.g. Docker bridge 172.17.0.1) is NOT injected.
+        let mut cands = vec![ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: "192.168.1.50:48189".to_string(),
+            priority: 100,
+        }];
+        sanitize_and_enrich_candidates(
+            &mut cands,
+            Some(IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1))),
+            true,
+            DEFAULT_LINKPULSE_HTTP_PORT,
+        );
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].addr, "192.168.1.50:48189");
+
+        // 2. Without proxy headers: arbitrary RFC1918 peer_ip must NOT outrank client LAN candidate.
+        let mut cands2 = vec![ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: "192.168.1.50:48189".to_string(),
+            priority: 100,
+        }];
+        sanitize_and_enrich_candidates(
+            &mut cands2,
+            Some(IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1))),
+            false,
+            DEFAULT_LINKPULSE_HTTP_PORT,
+        );
+        assert_eq!(cands2[0].addr, "192.168.1.50:48189");
+        assert_eq!(cands2[0].priority, 100);
+        let fallback = cands2
+            .iter()
+            .find(|c| c.addr.starts_with("172.17.0.1:"))
+            .expect("fallback candidate appended");
+        assert!(fallback.priority < 100);
+
+        // 3. Proxy TUN fake-IP stripped; empty candidate fallback uses default port 48189.
+        let mut cands3 = vec![ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: "198.18.0.1:48189".to_string(),
+            priority: 100,
+        }];
+        sanitize_and_enrich_candidates(
+            &mut cands3,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 5, 8))),
+            false,
+            DEFAULT_LINKPULSE_HTTP_PORT,
+        );
+        assert_eq!(cands3.len(), 1);
+        assert_eq!(cands3[0].addr, format!("192.168.5.8:{DEFAULT_LINKPULSE_HTTP_PORT}"));
     }
 }

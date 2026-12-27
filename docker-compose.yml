@@ -11,7 +11,7 @@ services:
     environment:
       LINKPULSE_BIND_ADDR: "0.0.0.0:8787"
       LINKPULSE_DB_PATH: "/data/linkpulse.db"
-      LINKPULSE_JWT_SECRET: "${LINKPULSE_JWT_SECRET:-change-me-to-a-long-random-secret}"
+      LINKPULSE_JWT_SECRET: "${LINKPULSE_JWT_SECRET:-}"
       RUST_LOG: "${RUST_LOG:-linkpulse_server=info,tower_http=info}"
     volumes:
       - linkpulse-data:/data

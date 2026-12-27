@@ -7,12 +7,13 @@ use std::{
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use linkpulse_core::{
-    compute_account_hash, compute_sas_code, fetch_lan_host_banner, poll_lan_pair_status,
-    redeem_envelope_context, redeem_lan_trust_code, request_lan_pair, rtt::RttResponder,
-    sas_envelope_context, storage::MemoryCredentialStore, AccountDirectoryProvider, AuthGateError,
-    CoreError, DeviceRole, DiscoveredPeer, EngineConfig, EngineEvent, HostControlContract,
-    HostControlError, InMemoryDiscoveryBackend, LanPairError, LinkPulseEngine, OtpEnvelopeCipher,
-    RouteKind, Sha256StreamOtpCipher, TrustOrigin, TrustedHostRecord,
+    compute_account_hash, compute_sas_code, compute_spki_sha256_id_from_cert_pem,
+    fetch_lan_host_banner, poll_lan_pair_status, redeem_envelope_context, redeem_lan_trust_code,
+    request_lan_pair, rtt::RttResponder, sas_envelope_context, storage::MemoryCredentialStore,
+    AccountDirectoryProvider, AuthGateError, CoreError, DeviceRole, DiscoveredPeer, EngineConfig,
+    EngineEvent, HostControlContract, HostControlError, InMemoryDiscoveryBackend, LanPairError,
+    LinkPulseEngine, OtpEnvelopeCipher, RouteKind, Sha256StreamOtpCipher, TrustOrigin,
+    TrustedHostRecord,
 };
 use linkpulse_proto::{
     apollo_perm_bits, AccountTrustAssertion, CandidateType, ConnectionCandidate, ConnectionState,
@@ -604,11 +605,119 @@ async fn offline_trusted_host_wol_without_account_or_server() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn der_tlv_e2e(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = value.len();
+    if len < 128 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+fn base64_encode_e2e(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn make_e2e_client_cert_pem(seed: u8) -> (String, String) {
+    let spki_alg = der_tlv_e2e(
+        0x30,
+        &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+    );
+    let mut key_bits = vec![0x00u8];
+    key_bits.extend((0u8..140u8).map(|i| i.wrapping_mul(19).wrapping_add(seed)));
+    let spki_bits = der_tlv_e2e(0x03, &key_bits);
+    let mut spki_inner = Vec::new();
+    spki_inner.extend_from_slice(&spki_alg);
+    spki_inner.extend_from_slice(&spki_bits);
+    let spki_der = der_tlv_e2e(0x30, &spki_inner);
+
+    let v3_int = der_tlv_e2e(0x02, &[0x02]);
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&der_tlv_e2e(0xA0, &v3_int));
+    tbs_body.extend_from_slice(&der_tlv_e2e(0x02, &[0x01, seed.max(1)]));
+    let sig_alg = der_tlv_e2e(
+        0x30,
+        &[
+            0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00,
+        ],
+    );
+    tbs_body.extend_from_slice(&sig_alg);
+    let cn_name = der_tlv_e2e(
+        0x30,
+        &der_tlv_e2e(
+            0x31,
+            &der_tlv_e2e(
+                0x30,
+                &[0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x03, b'E', b'2', b'E'],
+            ),
+        ),
+    );
+    tbs_body.extend_from_slice(&cn_name);
+    let validity = der_tlv_e2e(
+        0x30,
+        &[
+            0x17, 0x0D, b'2', b'6', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0',
+            b'Z', 0x17, 0x0D, b'3', b'6', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
+            b'0', b'Z',
+        ],
+    );
+    tbs_body.extend_from_slice(&validity);
+    tbs_body.extend_from_slice(&cn_name);
+    tbs_body.extend_from_slice(&spki_der);
+
+    let tbs_seq = der_tlv_e2e(0x30, &tbs_body);
+    let sig_bits = der_tlv_e2e(0x03, &[0x00, 0xAB, 0xCD, 0xEF, seed]);
+    let mut cert_body = Vec::new();
+    cert_body.extend_from_slice(&tbs_seq);
+    cert_body.extend_from_slice(&sig_alg);
+    cert_body.extend_from_slice(&sig_bits);
+    let cert_der = der_tlv_e2e(0x30, &cert_body);
+
+    let b64 = base64_encode_e2e(&cert_der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    let spki = compute_spki_sha256_id_from_cert_pem(&pem).expect("compute e2e cert spki");
+    (pem, spki)
+}
+
 #[tokio::test]
 async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
     let dir = std::env::temp_dir().join(format!("lp-sas-e2e-{}", Uuid::new_v4()));
     let host_spki = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let client_spki = "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (client_cert_pem, client_spki) = make_e2e_client_cert_pem(71);
     let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
 
     let mut cfg = EngineConfig::new(dir.clone());
@@ -633,15 +742,15 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
     assert_eq!(banner.auth_policy, RemoteAuthPolicy::LanLocalTrust);
     assert_eq!(banner.stream_http_port, DEFAULT_LINKPULSE_HTTP_PORT);
 
-    // 2. Controller submits Track A SAS pair request
-    let req_id = Uuid::new_v4();
+    // 2. Controller submits Track A SAS pair request (server mints authoritative request_id).
+    let client_req_id = Uuid::new_v4();
     let req = LanPairRequest {
-        request_id: req_id,
+        request_id: client_req_id,
         client_device_id: "mac-ctrl-e2e".to_string(),
         client_name: "MacBook Pro E2E".to_string(),
         client_os: DeviceOs::Macos,
-        client_spki_sha256: client_spki.to_string(),
-        client_cert_pem: "MOCK-PEM".to_string(),
+        client_spki_sha256: client_spki.clone(),
+        client_cert_pem,
         client_nonce: "nonce-client-e2e".to_string(),
         requested_permission: PermissionPreset::FullControl,
         account_assertion: None,
@@ -650,9 +759,11 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
         .await
         .expect("request lan pair");
     assert_eq!(req_resp.status, LanPairStatus::Pending);
+    assert_ne!(req_resp.request_id, client_req_id);
+    let server_req_id = req_resp.request_id;
 
     let expected_sas = compute_sas_code(
-        client_spki,
+        &client_spki,
         host_spki,
         &req.client_nonce,
         &req_resp.host_nonce,
@@ -669,7 +780,7 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
             ..
         })) = tokio::time::timeout(Duration::from_millis(300), host_events.recv()).await
         {
-            if request_id == req_id {
+            if request_id == server_req_id {
                 assert_eq!(sas_code, expected_sas);
                 got_incoming = true;
                 break;
@@ -680,11 +791,11 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
 
     // 4. Host approves with FullControl -> controller polls & decrypts OTP envelope
     host_engine
-        .respond_lan_pair(req_id, LanPairDecision::ApproveFullControl)
+        .respond_lan_pair(server_req_id, LanPairDecision::ApproveFullControl)
         .await
         .expect("approve lan pair");
 
-    let polled = poll_lan_pair_status("127.0.0.1", ctrl_port, req_id)
+    let polled = poll_lan_pair_status("127.0.0.1", ctrl_port, server_req_id)
         .await
         .expect("poll status");
     assert_eq!(polled.status, LanPairStatus::Approved);
@@ -693,9 +804,14 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
         Some(LinkPulsePermission::full_control())
     );
     let envelope = polled.otp_envelope.expect("encrypted otp envelope");
-    let ctx = sas_envelope_context(req_id, &req.client_nonce, &req_resp.host_nonce, host_spki);
+    let ctx = sas_envelope_context(
+        server_req_id,
+        &req.client_nonce,
+        &req_resp.host_nonce,
+        host_spki,
+    );
     let otp = Sha256StreamOtpCipher::new()
-        .open(&envelope, client_spki, &ctx)
+        .open(&envelope, &client_spki, &ctx)
         .expect("open otp envelope");
     assert_eq!(otp.pin, "6248");
     assert_eq!(otp.passphrase, "e2e-otp-passphrase");
@@ -704,10 +820,10 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
     mock_host.simulate_second_device_default_trap(
         "apollo-dev-2",
         "MacBook Pro E2E",
-        client_spki,
+        &client_spki,
     );
     let promoted = host_engine
-        .promote_paired_client_permission(client_spki, None)
+        .promote_paired_client_permission(&client_spki, None)
         .await
         .expect("promote permission");
     assert_eq!(promoted, Some(LinkPulsePermission::full_control()));
@@ -717,7 +833,7 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
     assert_eq!(
         host_engine
             .trust_store()
-            .get_controller_by_spki(client_spki)
+            .get_controller_by_spki(&client_spki)
             .and_then(|c| c.engine_client_uuid),
         Some("apollo-dev-2".to_string())
     );
@@ -730,7 +846,7 @@ async fn lan_sas_pair_48191_and_permission_promotion_e2e() {
 async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
     let dir = std::env::temp_dir().join(format!("lp-qr-e2e-{}", Uuid::new_v4()));
     let host_spki = "spki-9999999999999999999999999999999999999999999999999999999999999999";
-    let client_spki = "spki-8888888888888888888888888888888888888888888888888888888888888888";
+    let (client_cert_pem, client_spki) = make_e2e_client_cert_pem(72);
     let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
 
     let mut cfg = EngineConfig::new(dir.clone());
@@ -762,8 +878,8 @@ async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
         client_device_id: "ipad-ctrl".to_string(),
         client_name: "iPad Pro".to_string(),
         client_os: DeviceOs::Ios,
-        client_spki_sha256: client_spki.to_string(),
-        client_cert_pem: "MOCK-PEM".to_string(),
+        client_spki_sha256: client_spki.clone(),
+        client_cert_pem: client_cert_pem.clone(),
         account_assertion: None,
     };
 
@@ -796,7 +912,7 @@ async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
 
     let ctx = redeem_envelope_context(&fresh.code, host_spki);
     let otp = Sha256StreamOtpCipher::new()
-        .open(&redeemed.otp_envelope, client_spki, &ctx)
+        .open(&redeemed.otp_envelope, &client_spki, &ctx)
         .expect("decrypt redeem otp");
     assert_eq!(otp.pin, "6248");
 
@@ -808,7 +924,7 @@ async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
 async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
     let dir = std::env::temp_dir().join(format!("lp-same-acct-e2e-{}", Uuid::new_v4()));
     let host_spki = "spki-0101010101010101010101010101010101010101010101010101010101010101";
-    let client_spki = "spki-0202020202020202020202020202020202020202020202020202020202020202";
+    let (client_cert_pem, client_spki) = make_e2e_client_cert_pem(73);
     let mock_host = Arc::new(MockApolloHostControl::new(host_spki));
     let provider = Arc::new(MockAccountProvider {
         local_account_id: "user-alice".to_string(),
@@ -840,8 +956,8 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
         client_device_id: "mac-strict".to_string(),
         client_name: "Mac Strict".to_string(),
         client_os: DeviceOs::Macos,
-        client_spki_sha256: client_spki.to_string(),
-        client_cert_pem: "MOCK-PEM".to_string(),
+        client_spki_sha256: client_spki.clone(),
+        client_cert_pem: client_cert_pem.clone(),
         client_nonce: "nonce-strict".to_string(),
         requested_permission: PermissionPreset::FullControl,
         account_assertion: None,
@@ -857,8 +973,8 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
         client_device_id: "mac-strict".to_string(),
         client_name: "Mac Strict".to_string(),
         client_os: DeviceOs::Macos,
-        client_spki_sha256: client_spki.to_string(),
-        client_cert_pem: "MOCK-PEM".to_string(),
+        client_spki_sha256: client_spki.clone(),
+        client_cert_pem,
         account_assertion: None,
     };
     assert!(matches!(
@@ -866,7 +982,7 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
         Err(LanPairError::Remote { status: 403, .. })
     ));
 
-    // 3. Different account assertion is rejected (HTTP 403).
+    // 3. Different account assertion is rejected (HTTP 403) without leaking account IDs.
     let now = Utc::now();
     let bob_req = LanPairRequest {
         request_id: Uuid::new_v4(),
@@ -875,7 +991,7 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
             account_id: "user-bob".to_string(),
             account_hash: compute_account_hash("user-bob"),
             client_device_id: "mac-strict".to_string(),
-            client_spki_sha256: client_spki.to_string(),
+            client_spki_sha256: client_spki.clone(),
             target_device_id: None,
             issued_at: now - ChronoDuration::seconds(5),
             expires_at: now + ChronoDuration::minutes(5),
@@ -896,7 +1012,7 @@ async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
             account_id: "user-alice".to_string(),
             account_hash: compute_account_hash("user-alice"),
             client_device_id: "mac-strict".to_string(),
-            client_spki_sha256: client_spki.to_string(),
+            client_spki_sha256: client_spki,
             target_device_id: None,
             issued_at: now - ChronoDuration::seconds(5),
             expires_at: now + ChronoDuration::minutes(5),
