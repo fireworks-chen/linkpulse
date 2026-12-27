@@ -15,11 +15,13 @@ import {
   QrCode,
   RefreshCw,
   Settings,
+  ShieldAlert,
   Smartphone,
   Star,
   Sun,
   X,
 } from "lucide-react";
+import { isClientLockedError } from "../lib/tauriBridge";
 import {
   degradationInfo,
   IconButton,
@@ -28,7 +30,7 @@ import {
   OsTile,
   useDesktopUi,
 } from "./OsIcon";
-import { desktopStore, useDesktopStore } from "./store";
+import { desktopStore, useDesktopStore, type DesktopStore } from "./store";
 import type { AppNavActions, UiRoute } from "./types";
 
 function Group({ title, children, mini }: { title: string; children: ReactNode; mini: boolean }) {
@@ -72,8 +74,16 @@ const titles: Record<UiRoute["kind"], string> = {
   session: "远控中",
 };
 
-export function AppShell({ nav, children }: { nav: AppNavActions; children: ReactNode }) {
-  const store = useDesktopStore();
+export function AppShell({
+  nav,
+  children,
+  store: storeProp = desktopStore,
+}: {
+  nav: AppNavActions;
+  children: ReactNode;
+  store?: DesktopStore;
+}) {
+  const store = useDesktopStore(storeProp);
   const ui = useDesktopUi();
   const [mini, setMini] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -99,8 +109,22 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
   const hasUnreadBell = Boolean(
     store.incomingLanPair || store.notices.length > 0 || hostNeedsAttention
   );
-  const clientLocked = Boolean(ui.clientLockState?.locked);
-  const clientLockEnabled = Boolean(ui.clientLockState?.enabled);
+  const effectiveClientLock = ui.clientLockState ?? store.clientLock;
+  const clientLockCorrupted = Boolean(
+    ui.clientLockState?.corrupted || store.clientLock?.corrupted
+  );
+  const clientLocked =
+    clientLockCorrupted ||
+    Boolean(ui.clientLockState?.locked || store.clientLock?.locked);
+  const clientLockEnabled = Boolean(
+    effectiveClientLock?.enabled || clientLockCorrupted
+  );
+  const backendLockError =
+    store.lastError && isClientLockedError(store.lastError)
+      ? store.lastError
+      : store.notices.find(
+          (n) => n.tone === "error" && isClientLockedError(n.message)
+        )?.message ?? null;
   const computers = nav.devices.filter((d) => d.category === "computer");
 
   const handleToggleAllowRemote = async (checked: boolean) => {
@@ -129,6 +153,10 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
 
   const handleUnlockSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (clientLockCorrupted) {
+      setUnlockError("本地客户端锁定文件损坏，已按安全策略保持锁定，无法跳过或直接解锁");
+      return;
+    }
     if (!unlockDraft || unlocking) return;
     setUnlocking(true);
     setUnlockError("");
@@ -136,10 +164,18 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
       const ok = await ui.verifyClientLockPassword(unlockDraft);
       if (ok) {
         setUnlockDraft("");
+        storeProp.setClientLockStatus({
+          enabled: Boolean(effectiveClientLock?.enabled ?? true),
+          locked: false,
+          corrupted: false,
+          algorithm: effectiveClientLock?.algorithm ?? "argon2id",
+          updated_at: effectiveClientLock?.updated_at ?? null,
+        });
       } else {
         setUnlockError("密码不正确，请重试");
       }
     } catch (err) {
+      storeProp.reportClientLockRejection(err);
       setUnlockError(err instanceof Error ? err.message : "校验锁定密码失败");
     } finally {
       setUnlocking(false);
@@ -181,6 +217,8 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
         animate={{ width: mini ? 66 : 232 }}
         initial={false}
         transition={{ type: "spring", stiffness: 350, damping: 35 }}
+        aria-hidden={clientLocked || undefined}
+        inert={clientLocked}
       >
         <div className="logo-row" data-tauri-drag-region="">
           <Mark />
@@ -226,7 +264,7 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
           {store.activeSession && (
             <button
               className="link mb-2"
-              onClick={() => void desktopStore.stopSession()}
+              onClick={() => void storeProp.stopSession()}
             >
               {mini ? "断流" : "原生会话运行中 · 断开"}
             </button>
@@ -273,7 +311,7 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
         </footer>
       </motion.aside>
 
-      <div className="workspace">
+      <div className="workspace" aria-hidden={clientLocked || undefined} inert={clientLocked}>
         <header data-tauri-drag-region="">
           <IconButton
             title={mini ? "展开侧边栏" : "收起侧边栏"}
@@ -342,7 +380,7 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
                       className="link"
                       onClick={() => {
                         for (const n of store.notices) {
-                          desktopStore.dismissNotice(n.id);
+                          storeProp.dismissNotice(n.id);
                         }
                       }}
                     >
@@ -400,7 +438,7 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
                           type="button"
                           title="关闭"
                           aria-label="关闭通知"
-                          onClick={() => desktopStore.dismissNotice(n.id)}
+                          onClick={() => storeProp.dismissNotice(n.id)}
                         >
                           <X size={12} />
                         </button>
@@ -416,44 +454,88 @@ export function AppShell({ nav, children }: { nav: AppNavActions; children: Reac
         <main>{children}</main>
       </div>
 
-      {clientLocked && (
-        <form className="lockscreen" onSubmit={(e) => void handleUnlockSubmit(e)}>
-          <Mark />
-          <b>瞬连 LinkPulse 已锁定</b>
-          <small>
-            {ui.clientLockState?.algorithm === "argon2id"
-              ? "请输入客户端锁定密码（Argon2id 本地校验）"
-              : "请输入客户端锁定密码"}
-          </small>
-          <div>
-            <Input
-              name="password"
-              type="password"
-              autoFocus
-              value={unlockDraft}
-              onChange={(e) => {
-                setUnlockDraft(e.target.value);
-                setUnlockError("");
-              }}
-              placeholder="锁定密码"
-            />
-          </div>
-          {unlockError && (
-            <p role="alert" className="error">
-              {unlockError}
-            </p>
-          )}
-          <Button
-            variant="primary"
-            type="submit"
-            disabled={!unlockDraft || unlocking}
-            loading={unlocking}
-            loadingText="验证中…"
+      {clientLocked &&
+        (clientLockCorrupted ? (
+          <div
+            className="lockscreen"
+            role="dialog"
+            aria-modal="true"
+            aria-label="客户端安全锁定"
+            data-testid="client-lock-overlay"
+            data-corrupted="true"
           >
-            解锁
-          </Button>
-        </form>
-      )}
+            <Mark />
+            <b>瞬连 LinkPulse 已安全锁定</b>
+            <div
+              role="alert"
+              data-testid="client-lock-corrupted-banner"
+              className="flex items-start gap-2 rounded-xl border px-4 py-3 text-left max-w-md"
+              style={{
+                borderColor: "color-mix(in srgb, var(--red) 40%, var(--line))",
+                background: "rgba(199, 49, 41, 0.08)",
+                color: "var(--red, #c73129)",
+              }}
+            >
+              <ShieldAlert size={18} className="mt-0.5 shrink-0" />
+              <div className="flex flex-col gap-1">
+                <strong>本地客户端锁定文件损坏，已按安全策略保持锁定</strong>
+                <small className="leading-relaxed">
+                  检测到本地锁定记录无法读取或完整性校验失败，系统已禁止绕过或直接进入应用。请先修复或重置本地锁定状态文件后重启客户端。
+                </small>
+              </div>
+            </div>
+            {backendLockError && (
+              <p role="alert" data-testid="backend-lock-error" className="error max-w-md text-center">
+                {backendLockError}
+              </p>
+            )}
+          </div>
+        ) : (
+          <form
+            className="lockscreen"
+            role="dialog"
+            aria-modal="true"
+            aria-label="客户端锁定"
+            data-testid="client-lock-overlay"
+            data-corrupted="false"
+            onSubmit={(e) => void handleUnlockSubmit(e)}
+          >
+            <Mark />
+            <b>瞬连 LinkPulse 已锁定</b>
+            <small>
+              {effectiveClientLock?.algorithm === "argon2id"
+                ? "请输入客户端锁定密码（Argon2id 本地校验）"
+                : "请输入客户端锁定密码"}
+            </small>
+            <div>
+              <Input
+                name="password"
+                type="password"
+                autoFocus
+                value={unlockDraft}
+                onChange={(e) => {
+                  setUnlockDraft(e.target.value);
+                  setUnlockError("");
+                }}
+                placeholder="锁定密码"
+              />
+            </div>
+            {(unlockError || backendLockError) && (
+              <p role="alert" data-testid="backend-lock-error" className="error">
+                {unlockError || backendLockError}
+              </p>
+            )}
+            <Button
+              variant="primary"
+              type="submit"
+              disabled={!unlockDraft || unlocking}
+              loading={unlocking}
+              loadingText="验证中…"
+            >
+              解锁
+            </Button>
+          </form>
+        ))}
     </div>
   );
 }

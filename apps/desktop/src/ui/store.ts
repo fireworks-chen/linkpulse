@@ -1,14 +1,24 @@
 import { useEffect, useSyncExternalStore } from "react";
 import {
   callWithGracefulDegradation,
+  clearLastRedeemedAssist,
   DEFAULT_LOCAL_HOST,
   DEFAULT_SERVER_URL,
+  getLastRedeemedAssist,
+  isClientLockCorruptedError,
+  isClientLockedError,
+  onClientLockRejected,
+  onClientLockStatusUpdated,
   tauriBridge,
   type DesktopBridge,
   type EngineEventHandlers,
+  type StartRemoteSessionOptions,
 } from "../lib/tauriBridge";
 import {
   DEFAULT_TOOL_CAPABILITIES,
+  type AssistRedeemRequest,
+  type AssistRedeemResponse,
+  type ClientLockStatus,
   type ConnectionState,
   type DeviceInfo,
   type DiagnosticNotice,
@@ -19,6 +29,7 @@ import {
   type LocalHostState,
   type NativeSessionDescriptor,
   type NoticeTone,
+  type QualityPreset,
   type QrSessionConfirmResponse,
   type SessionEndedEvent,
   type SessionEventMeta,
@@ -422,6 +433,18 @@ function formatErrorMessage(err: unknown): string {
   return "操作失败，请稍后重试";
 }
 
+export interface RedeemedAssistState {
+  assist_id: string;
+  target_device_id: string;
+  target_spki_sha256: string | null;
+  grant: SessionGrant;
+  redeemed_at: string;
+}
+
+export interface DesktopStoreState extends DesktopStoreSnapshot {
+  redeemedAssist: RedeemedAssistState | null;
+}
+
 export interface DesktopStoreDeps {
   bridge?: DesktopBridge;
   now?: () => Date;
@@ -430,12 +453,23 @@ export interface DesktopStoreDeps {
 
 export interface StartConnectionOptions {
   grant?: SessionGrant | null;
+  assistId?: string | null;
+  targetSpkiSha256?: string | null;
+  attemptId?: string;
+}
+
+export interface ConnectViaAssistOptions {
+  quality?: QualityPreset;
+  virtualDisplay?: boolean;
+  clientWidth?: number;
+  clientHeight?: number;
+  clientFps?: number;
   attemptId?: string;
 }
 
 export interface DesktopStore {
-  getSnapshot: () => DesktopStoreSnapshot;
-  getServerSnapshot: () => DesktopStoreSnapshot;
+  getSnapshot: () => DesktopStoreState;
+  getServerSnapshot: () => DesktopStoreState;
   subscribe: (listener: () => void) => () => void;
   start: () => Promise<() => void>;
   hydrate: () => Promise<void>;
@@ -448,6 +482,14 @@ export interface DesktopStore {
   stopSession: () => Promise<void>;
   bindAttempt: (attemptId: string, sessionId?: string | null) => void;
   setActiveGrant: (grant: SessionGrant | null) => void;
+  setRedeemedAssist: (response: AssistRedeemResponse | null) => void;
+  redeemAssistCode: (request: AssistRedeemRequest) => Promise<AssistRedeemResponse>;
+  connectViaAssistCode: (
+    request: AssistRedeemRequest,
+    options?: ConnectViaAssistOptions
+  ) => Promise<{ redeem: AssistRedeemResponse; session: NativeSessionDescriptor | null }>;
+  reportClientLockRejection: (err: unknown) => void;
+  setClientLockStatus: (status: ClientLockStatus | null) => void;
   handleSessionStatus: (payload: SessionStatusEvent) => SessionEventApplyResult;
   handleSessionEnded: (payload: SessionEndedEvent) => SessionEventApplyResult;
   respondToIncomingLanPair: (requestId: string, decision: LanPairDecision) => Promise<void>;
@@ -463,7 +505,7 @@ export interface DesktopStore {
   ) => CapabilitiesGateMap;
 }
 
-function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopStoreSnapshot {
+function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopStoreState {
   return {
     runtime,
     hydrated: false,
@@ -483,6 +525,7 @@ function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopSto
     trustedClients: [],
     activeSession: null,
     activeGrant: null,
+    redeemedAssist: null,
     connection: null,
     incomingLanPair: null,
     lastWolEvent: null,
@@ -500,6 +543,32 @@ function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopSto
   };
 }
 
+function normalizeClientLockStatus(
+  status: ClientLockStatus | null
+): ClientLockStatus | null {
+  if (!status) return null;
+  if (status.corrupted) {
+    return {
+      ...status,
+      enabled: true,
+      locked: true,
+      corrupted: true,
+    };
+  }
+  return status;
+}
+
+function isGrantUsable(grant: SessionGrant | null | undefined, nowMs: number): grant is SessionGrant {
+  if (!grant || grant.revoked) return false;
+  if (grant.expires_at) {
+    const exp = Date.parse(grant.expires_at);
+    if (Number.isFinite(exp) && exp <= nowMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   const bridge: DesktopBridge = deps.bridge ?? tauriBridge;
   const now = deps.now ?? (() => new Date());
@@ -515,8 +584,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     });
 
   const initialRuntime = bridge.isTauriRuntime() ? "tauri" : "browser_preview";
-  const serverSnapshot: DesktopStoreSnapshot = createInitialSnapshot(initialRuntime);
-  let snapshot: DesktopStoreSnapshot = serverSnapshot;
+  let snapshot: DesktopStoreState = createInitialSnapshot(initialRuntime);
 
   const listeners = new Set<() => void>();
   let noticeSeq = 0;
@@ -525,6 +593,8 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   let disposed = false;
   let subscribeEpoch = 0;
   let unlistenEngine: (() => void) | null = null;
+  let unlistenLockRejections: (() => void) | null = null;
+  let unlistenLockStatus: (() => void) | null = null;
 
   // Connection cancellation / re-entrancy protection
   let connectEpoch = 0;
@@ -546,11 +616,46 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     }
   };
 
-  const setState = (updater: (prev: DesktopStoreSnapshot) => DesktopStoreSnapshot) => {
+  const setState = (updater: (prev: DesktopStoreState) => DesktopStoreState) => {
     const next = updater(snapshot);
     if (Object.is(next, snapshot)) return;
     snapshot = next;
     emitChange();
+  };
+
+  const setClientLockStatus = (status: ClientLockStatus | null): void => {
+    const normalized = normalizeClientLockStatus(status);
+    setState((prev) => ({
+      ...prev,
+      clientLock: normalized,
+      lastError:
+        normalized && !normalized.locked && !normalized.corrupted && prev.lastError && isClientLockedError(prev.lastError)
+          ? null
+          : prev.lastError,
+    }));
+  };
+
+  const reportClientLockRejection = (err: unknown): void => {
+    if (!isClientLockedError(err)) return;
+    const corrupted = isClientLockCorruptedError(err);
+    const message = formatErrorMessage(err);
+    setState((prev) => ({
+      ...prev,
+      lastError: message,
+      clientLock: {
+        enabled: true,
+        locked: true,
+        corrupted: corrupted || Boolean(prev.clientLock?.corrupted),
+        algorithm: prev.clientLock?.algorithm === "argon2id" ? "argon2id" : "argon2id",
+        updated_at: prev.clientLock?.updated_at ?? null,
+      },
+      notices: appendNotice(
+        prev.notices,
+        "error",
+        corrupted ? "本地客户端锁定文件损坏" : "客户端已锁定",
+        message
+      ),
+    }));
   };
 
   const appendNotice = (
@@ -812,10 +917,18 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         !payload.reason.includes("已断开") &&
         !payload.reason.includes("已结束");
 
+      const matchesRedeemedAssist =
+        Boolean(prev.redeemedAssist) &&
+        (!sessionId || prev.redeemedAssist?.grant.session_id === sessionId);
+      if (matchesRedeemedAssist && prev.redeemedAssist) {
+        clearLastRedeemedAssist(prev.redeemedAssist.grant.session_id);
+      }
+
       return {
         ...prev,
         activeSession: matchesActive ? null : prev.activeSession,
         activeGrant: matchesActive ? null : prev.activeGrant,
+        redeemedAssist: matchesRedeemedAssist ? null : prev.redeemedAssist,
         connection: nextConnection,
         notices: payload.reason
           ? appendNotice(
@@ -886,6 +999,24 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         // Ignore teardown errors from already-closed listeners.
       }
     }
+    const lockFn = unlistenLockRejections;
+    unlistenLockRejections = null;
+    if (lockFn) {
+      try {
+        lockFn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    const lockStatusFn = unlistenLockStatus;
+    unlistenLockStatus = null;
+    if (lockStatusFn) {
+      try {
+        lockStatusFn();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
   };
 
   const start = async (): Promise<() => void> => {
@@ -906,6 +1037,12 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     }
 
     unlistenEngine = unlisten;
+    unlistenLockRejections = onClientLockRejected((lockErr) => {
+      reportClientLockRejection(lockErr);
+    });
+    unlistenLockStatus = onClientLockStatusUpdated((status) => {
+      setClientLockStatus(status);
+    });
     let stopped = false;
     return () => {
       if (stopped) return;
@@ -989,6 +1126,19 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         activeSessionId = activeSession.session_id;
       }
 
+      const lockReadFailedUnexpectedly = !lockRes.ok && !lockRes.unavailable;
+      const nextClientLock: ClientLockStatus | null = lockRes.ok
+        ? normalizeClientLockStatus(lockRes.value)
+        : lockReadFailedUnexpectedly
+          ? {
+              enabled: true,
+              locked: true,
+              corrupted: true,
+              algorithm: "argon2id",
+              updated_at: null,
+            }
+          : snapshot.clientLock;
+
       setState((prev) => ({
         ...prev,
         runtime: bridge.isTauriRuntime() ? "tauri" : "browser_preview",
@@ -1007,11 +1157,50 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         favorites: favRes.ok ? favRes.value : prev.favorites,
         deviceRemarks: remarkRes.ok ? remarkRes.value : prev.deviceRemarks,
         desktopPrefs: prefsRes.ok ? prefsRes.value : prev.desktopPrefs,
-        clientLock: lockRes.ok ? lockRes.value : prev.clientLock,
+        clientLock: nextClientLock,
         unavailableCommands: Array.from(unavailable),
+        notices: lockReadFailedUnexpectedly
+          ? appendNotice(
+              prev.notices,
+              "error",
+              "本地客户端锁定文件损坏",
+              lockRes.error.message || "本地客户端锁定文件损坏，已按安全策略保持锁定"
+            )
+          : prev.notices,
       }));
     } catch (err) {
       const message = formatErrorMessage(err);
+      if (isClientLockedError(err)) {
+        const fetchedLock = await bridge.clientLockStatus().catch(() => null);
+        const corrupted = Boolean(fetchedLock?.corrupted) || isClientLockCorruptedError(err);
+        const failClosedLock: ClientLockStatus = fetchedLock
+          ? {
+              ...fetchedLock,
+              enabled: true,
+              locked: true,
+              corrupted,
+            }
+          : {
+              enabled: true,
+              locked: true,
+              corrupted,
+              algorithm: "argon2id",
+              updated_at: null,
+            };
+        setState((prev) => ({
+          ...prev,
+          loading: false,
+          clientLock: failClosedLock,
+          lastError: message,
+          notices: appendNotice(
+            prev.notices,
+            "error",
+            corrupted ? "本地客户端锁定文件损坏" : "客户端已锁定",
+            message
+          ),
+        }));
+        throw err;
+      }
       setState((prev) => ({
         ...prev,
         loading: false,
@@ -1063,6 +1252,50 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     setState((prev) => ({ ...prev, activeGrant: grant }));
   };
 
+  const setRedeemedAssist = (response: AssistRedeemResponse | null): void => {
+    if (!response) {
+      if (snapshot.redeemedAssist) {
+        clearLastRedeemedAssist(snapshot.redeemedAssist.grant.session_id);
+      }
+      setState((prev) => ({
+        ...prev,
+        redeemedAssist: null,
+        activeGrant:
+          prev.redeemedAssist &&
+          prev.activeGrant?.session_id === prev.redeemedAssist.grant.session_id
+            ? null
+            : prev.activeGrant,
+      }));
+      return;
+    }
+
+    const nextRedeemed: RedeemedAssistState = {
+      assist_id: response.assist_id,
+      target_device_id: response.target_device_id,
+      target_spki_sha256: response.target_spki_sha256 ?? null,
+      grant: response.grant,
+      redeemed_at: now().toISOString(),
+    };
+    setState((prev) => ({
+      ...prev,
+      redeemedAssist: nextRedeemed,
+      activeGrant: response.grant,
+    }));
+  };
+
+  const redeemAssistCode = async (
+    request: AssistRedeemRequest
+  ): Promise<AssistRedeemResponse> => {
+    try {
+      const response = await bridge.assistRedeem(request);
+      setRedeemedAssist(response);
+      return response;
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
+  };
+
   const startConnection = async (
     request: SessionRequest,
     options?: StartConnectionOptions
@@ -1080,6 +1313,51 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     cancelledUnboundTargets.delete(request.target_device_id);
     activeConnectEpoch = myEpoch;
 
+    const nowMs = now().getTime();
+    const explicitGrant = options?.grant;
+    const storeRedeemedForTarget =
+      snapshot.redeemedAssist?.target_device_id === request.target_device_id &&
+      isGrantUsable(snapshot.redeemedAssist.grant, nowMs)
+        ? snapshot.redeemedAssist
+        : null;
+    const storeGrantForTarget =
+      snapshot.activeGrant?.target_device_id === request.target_device_id &&
+      isGrantUsable(snapshot.activeGrant, nowMs)
+        ? snapshot.activeGrant
+        : null;
+
+    const effectiveGrant =
+      explicitGrant !== undefined
+        ? explicitGrant
+        : storeRedeemedForTarget?.grant ?? storeGrantForTarget ?? null;
+
+    const bridgeCachedAssist = effectiveGrant
+      ? getLastRedeemedAssist(effectiveGrant.session_id) ??
+        getLastRedeemedAssist(request.target_device_id)
+      : null;
+    const matchedBridgeAssist =
+      bridgeCachedAssist &&
+      bridgeCachedAssist.target_device_id === request.target_device_id &&
+      (!effectiveGrant || bridgeCachedAssist.grant.session_id === effectiveGrant.session_id)
+        ? bridgeCachedAssist
+        : null;
+    const matchedStoreAssist =
+      storeRedeemedForTarget &&
+      (!effectiveGrant || storeRedeemedForTarget.grant.session_id === effectiveGrant.session_id)
+        ? storeRedeemedForTarget
+        : null;
+
+    const effectiveAssistId =
+      cleanOptionalId(options?.assistId) ??
+      matchedStoreAssist?.assist_id ??
+      matchedBridgeAssist?.assist_id ??
+      null;
+    const effectiveTargetSpki =
+      cleanOptionalId(options?.targetSpkiSha256) ??
+      matchedStoreAssist?.target_spki_sha256 ??
+      cleanOptionalId(matchedBridgeAssist?.target_spki_sha256) ??
+      null;
+
     const clientAttemptId = cleanOptionalId(options?.attemptId) ?? generateId();
     if (options?.attemptId) {
       activeBackendAttemptId = clientAttemptId;
@@ -1088,7 +1366,18 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     const startedAt = now().toISOString();
     setState((prev) => ({
       ...prev,
-      activeGrant: options?.grant !== undefined ? options.grant : prev.activeGrant,
+      activeGrant: explicitGrant !== undefined ? explicitGrant : effectiveGrant ?? prev.activeGrant,
+      redeemedAssist:
+        matchedStoreAssist ??
+        (matchedBridgeAssist
+          ? {
+              assist_id: matchedBridgeAssist.assist_id,
+              target_device_id: matchedBridgeAssist.target_device_id,
+              target_spki_sha256: matchedBridgeAssist.target_spki_sha256 ?? null,
+              grant: matchedBridgeAssist.grant,
+              redeemed_at: startedAt,
+            }
+          : prev.redeemedAssist),
       lastError: null,
       connection: {
         attemptId: clientAttemptId,
@@ -1096,7 +1385,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         targetDeviceId: request.target_device_id,
         viewOnly: request.view_only,
         virtualDisplay: request.virtual_display,
-        sessionId: null,
+        sessionId: effectiveGrant?.session_id ?? null,
         stage: "connecting",
         message: "正在建立远程连接…",
         lastSeq: 0,
@@ -1120,7 +1409,17 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     }
 
     try {
-      const descriptor = await bridge.startRemoteSession(request);
+      const startOptions: StartRemoteSessionOptions | undefined =
+        effectiveGrant || effectiveAssistId || effectiveTargetSpki
+          ? {
+              sessionGrant: effectiveGrant,
+              assistId: effectiveAssistId,
+              targetSpkiSha256: effectiveTargetSpki,
+            }
+          : undefined;
+      const descriptor = startOptions
+        ? await bridge.startRemoteSession(request, startOptions)
+        : await bridge.startRemoteSession(request);
 
       if (myEpoch !== connectEpoch) {
         addBounded(retiredSessionIds, descriptor.session_id);
@@ -1158,6 +1457,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         return null;
       }
 
+      reportClientLockRejection(err);
       const message = formatErrorMessage(err);
       activeConnectEpoch = null;
       retireCurrentTracking(null);
@@ -1177,10 +1477,43 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
               updatedAt,
             }
           : null,
-        notices: appendNotice(prev.notices, "error", "建立远程会话失败", message),
+        notices: isClientLockedError(err)
+          ? prev.notices
+          : appendNotice(prev.notices, "error", "建立远程会话失败", message),
       }));
       throw err;
     }
+  };
+
+  const connectViaAssistCode = async (
+    request: AssistRedeemRequest,
+    options?: ConnectViaAssistOptions
+  ): Promise<{ redeem: AssistRedeemResponse; session: NativeSessionDescriptor | null }> => {
+    const redeem = await redeemAssistCode(request);
+    const viewOnly = !redeem.grant.allowed_permissions.input;
+    const sessionRequest: SessionRequest = {
+      target_device_id: redeem.target_device_id,
+      quality: options?.quality ?? snapshot.qualityPreset,
+      view_only: viewOnly,
+      virtual_display: Boolean(options?.virtualDisplay),
+      client_width: options?.clientWidth ?? 1920,
+      client_height: options?.clientHeight ?? 1080,
+      client_fps: options?.clientFps ?? 60,
+      controller_spki_sha256:
+        redeem.grant.controller_spki_sha256 ?? request.controller_spki_sha256,
+      requested_permissions: {
+        view: redeem.grant.allowed_permissions.view,
+        input: viewOnly ? false : redeem.grant.allowed_permissions.input,
+        tools: { ...redeem.grant.allowed_permissions.tools },
+      },
+    };
+    const session = await startConnection(sessionRequest, {
+      grant: redeem.grant,
+      assistId: redeem.assist_id,
+      targetSpkiSha256: redeem.target_spki_sha256 ?? null,
+      attemptId: options?.attemptId,
+    });
+    return { redeem, session };
   };
 
   const cancelConnection = async (): Promise<void> => {
@@ -1188,11 +1521,15 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     const targetToGuard = snapshot.connection?.targetDeviceId ?? null;
     activeConnectEpoch = null;
     retireCurrentTracking(targetToGuard);
+    if (snapshot.redeemedAssist) {
+      clearLastRedeemedAssist(snapshot.redeemedAssist.grant.session_id);
+    }
 
     setState((prev) => ({
       ...prev,
       activeSession: null,
       activeGrant: null,
+      redeemedAssist: null,
       connection: null,
     }));
 
@@ -1207,7 +1544,12 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     requestId: string,
     decision: LanPairDecision
   ): Promise<void> => {
-    await bridge.respondLanPair(requestId, decision);
+    try {
+      await bridge.respondLanPair(requestId, decision);
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
     setState((prev) => ({
       ...prev,
       incomingLanPair:
@@ -1216,23 +1558,43 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   };
 
   const setAllowRemote = async (allow: boolean): Promise<LocalHostState> => {
-    const updated = await bridge.updateAllowRemote(allow);
-    setState((prev) => ({ ...prev, localHost: updated }));
-    return updated;
+    try {
+      const updated = await bridge.updateAllowRemote(allow);
+      setState((prev) => ({ ...prev, localHost: updated }));
+      return updated;
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
   };
 
   const refreshDevices = async (): Promise<DeviceInfo[]> => {
-    const devices = await bridge.refreshDevices();
-    setState((prev) => ({ ...prev, devices }));
-    return devices;
+    try {
+      const devices = await bridge.refreshDevices();
+      setState((prev) => ({ ...prev, devices }));
+      return devices;
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
   };
 
   const sendHostSas = async (): Promise<void> => {
-    await bridge.sendHostSas();
+    try {
+      await bridge.sendHostSas();
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
   };
 
   const confirmQrLogin = async (qrId: string): Promise<QrSessionConfirmResponse> => {
-    return bridge.confirmQrLogin(qrId);
+    try {
+      return await bridge.confirmQrLogin(qrId);
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
   };
 
   const dismissNotice = (id: number): void => {
@@ -1255,7 +1617,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
 
   return {
     getSnapshot: () => snapshot,
-    getServerSnapshot: () => serverSnapshot,
+    getServerSnapshot: () => snapshot,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => {
@@ -1270,6 +1632,11 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     stopSession,
     bindAttempt,
     setActiveGrant,
+    setRedeemedAssist,
+    redeemAssistCode,
+    connectViaAssistCode,
+    reportClientLockRejection,
+    setClientLockStatus,
     handleSessionStatus,
     handleSessionEnded,
     respondToIncomingLanPair,
@@ -1288,7 +1655,7 @@ export const desktopStore: DesktopStore = createDesktopStore();
 /**
  * Subscribes a React component to the reactive desktop store via `useSyncExternalStore`.
  */
-export function useDesktopStore(store: DesktopStore = desktopStore): DesktopStoreSnapshot {
+export function useDesktopStore(store: DesktopStore = desktopStore): DesktopStoreState {
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getServerSnapshot);
 }
 
@@ -1297,7 +1664,7 @@ export function useDesktopStore(store: DesktopStore = desktopStore): DesktopStor
  * Callers should return primitives or referentially stable values from `selector`.
  */
 export function useDesktopSelector<T>(
-  selector: (snapshot: DesktopStoreSnapshot) => T,
+  selector: (snapshot: DesktopStoreState) => T,
   store: DesktopStore = desktopStore
 ): T {
   return useSyncExternalStore(
