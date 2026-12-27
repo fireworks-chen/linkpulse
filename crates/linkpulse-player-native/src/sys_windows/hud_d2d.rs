@@ -120,15 +120,20 @@ impl HudRenderState {
     }
 
     pub fn telemetry_text(&self) -> String {
+        let rtt = if self.rtt_ms == 0 {
+            "--ms".to_string()
+        } else {
+            format!("{}ms", self.rtt_ms)
+        };
         if self.mouse_locked {
             format!(
-                "{}ms · {} FPS · {}×{} · 锁定(Ctrl+Alt+Shift+Q)",
-                self.rtt_ms, self.fps, self.video_width, self.video_height
+                "{} · {} FPS · {}×{} · 锁定(Ctrl+Alt+Shift+Q)",
+                rtt, self.fps, self.video_width, self.video_height
             )
         } else {
             format!(
-                "{}ms · {} FPS · {}×{}",
-                self.rtt_ms, self.fps, self.video_width, self.video_height
+                "{} · {} FPS · {}×{}",
+                rtt, self.fps, self.video_width, self.video_height
             )
         }
     }
@@ -314,7 +319,9 @@ impl HudHoverController {
             self.dwell_remaining_secs = 0.35;
         }
 
-        was_expanded != self.expanded || self.expanded
+        // Only signal a state change when expansion toggles; continuous fade animation is driven
+        // by the 60 Hz WM_TIMER so high-rate WM_MOUSEMOVE never triggers redundant D3D11 presents.
+        was_expanded != self.expanded
     }
 
     /// Called when the pointer leaves the window client area.
@@ -499,17 +506,18 @@ impl HudD2d {
             self.dc.SetDpi(safe_dpi, safe_dpi);
             self.dc.BeginDraw();
 
-            // 1. Dark space-gray capsule background (#1C1C1E @ 88% alpha)
+            // 1. High-contrast obsidian capsule background (#12141A @ 95% alpha) for crisp
+            //    legibility even over bright white webpages.
             let capsule_rr = D2D1_ROUNDED_RECT {
                 rect: layout.capsule.to_d2d(),
                 radiusX: 20.0,
                 radiusY: 20.0,
             };
-            self.set_color(rgba(28.0 / 255.0, 28.0 / 255.0, 30.0 / 255.0, 0.88 * alpha));
+            self.set_color(rgba(18.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, 0.95 * alpha));
             self.dc.FillRoundedRectangle(&capsule_rr, &self.brush);
 
-            // Subtle 1px hairline border
-            self.set_color(rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+            // Crisp 1px specular border
+            self.set_color(rgba(1.0, 1.0, 1.0, 0.22 * alpha));
             self.dc
                 .DrawRoundedRectangle(&capsule_rr, &self.brush, 1.0, None::<&ID2D1StrokeStyle>);
 
@@ -636,9 +644,9 @@ impl HudD2d {
                 rgba(10.0 / 255.0, 132.0 / 255.0, 1.0, 0.85 * alpha)
             }
         } else if hovered {
-            rgba(1.0, 1.0, 1.0, 0.20 * alpha)
+            rgba(1.0, 1.0, 1.0, 0.26 * alpha)
         } else {
-            rgba(1.0, 1.0, 1.0, 0.09 * alpha)
+            rgba(1.0, 1.0, 1.0, 0.14 * alpha)
         };
 
         self.set_color(bg);

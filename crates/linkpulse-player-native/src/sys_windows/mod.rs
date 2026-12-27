@@ -103,7 +103,11 @@ impl WindowsPlayerInner {
             if let Ok(mut slot) = self.shared.latest_frame.lock() {
                 *slot = Some(frame);
             }
-            post_ui_message(self.hwnd_raw.load(Ordering::Acquire), WM_APP_PRESENT);
+            // Coalesce WM_APP_PRESENT so back-to-back decoded frames never flood the UI message
+            // queue and delay mouse/keyboard input dispatch.
+            if !self.shared.present_pending.swap(true, Ordering::AcqRel) {
+                post_ui_message(self.hwnd_raw.load(Ordering::Acquire), WM_APP_PRESENT);
+            }
         }
 
         Ok(())
@@ -357,16 +361,25 @@ mod tests {
         assert_eq!(offset_of!(AvD3d11VaDeviceContext, device), 0);
         assert_eq!(offset_of!(AvPacket71, data), 24);
         assert_eq!(offset_of!(AvPacket71, size), 32);
+        assert_eq!(offset_of!(AvPacket71, flags), 40);
         assert_eq!(offset_of!(AvFrame71, data), 0);
         assert_eq!(offset_of!(AvFrame71, linesize), 64);
         assert_eq!(offset_of!(AvFrame71, width), 104);
+        assert_eq!(offset_of!(AvFrame71, height), 108);
+        assert_eq!(offset_of!(AvFrame71, nb_samples), 112);
         assert_eq!(offset_of!(AvFrame71, format), 116);
-        // Verify AvCodecContext71 hw_device_ctx immediately follows hw_frames_ctx.
-        assert_eq!(
-            offset_of!(AvCodecContext71, hw_device_ctx)
-                - offset_of!(AvCodecContext71, hw_frames_ctx),
-            size_of::<usize>()
-        );
+        assert_eq!(offset_of!(AvFrame71, color_range), 296);
+        assert_eq!(offset_of!(AvFrame71, colorspace), 308);
+        assert_eq!(offset_of!(AvCodecContext71, opaque), 48);
+        assert_eq!(offset_of!(AvCodecContext71, flags), 64);
+        assert_eq!(offset_of!(AvCodecContext71, get_format), 192);
+        assert_eq!(offset_of!(AvCodecContext71, sample_rate), 344);
+        assert_eq!(offset_of!(AvCodecContext71, sample_fmt), 348);
+        assert_eq!(offset_of!(AvCodecContext71, ch_layout), 352);
+        assert_eq!(offset_of!(AvCodecContext71, err_recognition), 528);
+        assert_eq!(offset_of!(AvCodecContext71, hw_frames_ctx), 552);
+        assert_eq!(offset_of!(AvCodecContext71, hw_device_ctx), 560);
+        assert_eq!(offset_of!(AvCodecContext71, thread_count), 656);
 
         // Verify built-in Media Foundation H.264 MFT initializes and enforces NeedIdr gating.
         let _ =

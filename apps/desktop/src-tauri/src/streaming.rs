@@ -1168,15 +1168,27 @@ fn negotiate_stream_codec(
     server_codec_mode_support: i32,
     advertised_codecs: Option<&[VideoCodec]>,
 ) -> VideoCodec {
+    negotiate_stream_codec_with_local(
+        server_codec_mode_support,
+        advertised_codecs,
+        linkpulse_player_native::supports_video_codec,
+    )
+}
+
+fn negotiate_stream_codec_with_local<F: Fn(VideoCodec) -> bool>(
+    server_codec_mode_support: i32,
+    advertised_codecs: Option<&[VideoCodec]>,
+    local_supports: F,
+) -> VideoCodec {
     if server_codec_mode_support != 0 {
-        if (server_codec_mode_support & SCM_HEVC) != 0 {
+        if (server_codec_mode_support & SCM_HEVC) != 0 && local_supports(VideoCodec::Hevc) {
             return VideoCodec::Hevc;
         }
         return VideoCodec::H264;
     }
 
     if let Some(codecs) = advertised_codecs {
-        if codecs.contains(&VideoCodec::Hevc) {
+        if codecs.contains(&VideoCodec::Hevc) && local_supports(VideoCodec::Hevc) {
             return VideoCodec::Hevc;
         }
         if codecs.contains(&VideoCodec::H264) {
@@ -1184,7 +1196,11 @@ fn negotiate_stream_codec(
         }
     }
 
-    VideoCodec::Hevc
+    if local_supports(VideoCodec::Hevc) {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    }
 }
 
 fn send_ctrl_alt_del_sequence(session: &MoonlightSession) -> Result<(), linkpulse_stream::StreamError> {
@@ -1306,7 +1322,7 @@ impl AudioSampleSink for NativeAudioBridge {
     }
 
     fn submit_opus_packet(&self, payload: &[u8]) {
-        if !self.audio_enabled.load(Ordering::Relaxed) || payload.is_empty() {
+        if !self.audio_enabled.load(Ordering::Relaxed) {
             return;
         }
         static AUDIO_ERRS: AtomicU64 = AtomicU64::new(0);
@@ -1315,7 +1331,7 @@ impl AudioSampleSink for NativeAudioBridge {
             if c < 10 || (c % 200) == 0 {
                 tracing::warn!(
                     bytes = payload.len(),
-                    toc = format_args!("0x{:02x}", payload[0]),
+                    toc = format_args!("0x{:02x}", payload.first().copied().unwrap_or(0)),
                     error = %err,
                     "Native Opus audio packet playback failed"
                 );
@@ -1421,14 +1437,36 @@ mod tests {
     }
 
     #[test]
-    fn codec_negotiation_respects_host_capabilities() {
-        assert_eq!(negotiate_stream_codec(SCM_HEVC, None), VideoCodec::Hevc);
+    fn codec_negotiation_respects_host_and_local_capabilities() {
+        let both = |c: VideoCodec| matches!(c, VideoCodec::H264 | VideoCodec::Hevc);
+        let h264_only = |c: VideoCodec| matches!(c, VideoCodec::H264);
+
         assert_eq!(
-            negotiate_stream_codec(linkpulse_stream::ffi::SCM_H264, None),
+            negotiate_stream_codec_with_local(SCM_HEVC, None, both),
+            VideoCodec::Hevc
+        );
+        assert_eq!(
+            negotiate_stream_codec_with_local(SCM_HEVC, None, h264_only),
             VideoCodec::H264
         );
         assert_eq!(
-            negotiate_stream_codec(0, Some(&[VideoCodec::H264])),
+            negotiate_stream_codec_with_local(linkpulse_stream::ffi::SCM_H264, None, both),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_stream_codec_with_local(0, Some(&[VideoCodec::Hevc, VideoCodec::H264]), both),
+            VideoCodec::Hevc
+        );
+        assert_eq!(
+            negotiate_stream_codec_with_local(
+                0,
+                Some(&[VideoCodec::Hevc, VideoCodec::H264]),
+                h264_only
+            ),
+            VideoCodec::H264
+        );
+        assert_eq!(
+            negotiate_stream_codec_with_local(0, Some(&[VideoCodec::H264]), both),
             VideoCodec::H264
         );
     }

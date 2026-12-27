@@ -19,18 +19,20 @@ cbuffer RenderUniforms : register(b0) {
 
 SamplerState linear_clamp : register(s0);
 
+// Clockwise triangle-strip order (top-left, top-right, bottom-left, bottom-right) so both
+// triangles are front-facing under Direct3D 11's default clockwise winding convention.
 static const float2 kQuadPositions[4] = {
-    float2(-1.0, -1.0),
-    float2( 1.0, -1.0),
     float2(-1.0,  1.0),
-    float2( 1.0,  1.0)
+    float2( 1.0,  1.0),
+    float2(-1.0, -1.0),
+    float2( 1.0, -1.0)
 };
 
 static const float2 kQuadUvs[4] = {
-    float2(0.0, 1.0),
-    float2(1.0, 1.0),
     float2(0.0, 0.0),
-    float2(1.0, 0.0)
+    float2(1.0, 0.0),
+    float2(0.0, 1.0),
+    float2(1.0, 1.0)
 };
 
 struct VsOut {
@@ -100,8 +102,25 @@ Texture2D<float>  y_2d_tex  : register(t0);
 Texture2D<float2> uv_2d_tex : register(t1);
 
 float4 ps_nv12_tex2d(VsOut inp) : SV_Target {
-    float  y_raw = y_2d_tex.Sample(linear_clamp, inp.uv);
-    float2 uv_raw = uv_2d_tex.Sample(linear_clamp, inp.uv);
+    // 4-tap Rotated-Grid Supersampling (RGSS) when downscaling high-DPI/4K desktops into a
+    // smaller window; collapses smoothly to sharp 1:1 filtering when viewing at native scale.
+    float2 dx = ddx(inp.uv);
+    float2 dy = ddy(inp.uv);
+    float2 o1 = 0.125 * dx + 0.375 * dy;
+    float2 o2 = 0.375 * dx - 0.125 * dy;
+
+    float y_raw = 0.25 * (
+        y_2d_tex.Sample(linear_clamp, inp.uv + o1) +
+        y_2d_tex.Sample(linear_clamp, inp.uv - o1) +
+        y_2d_tex.Sample(linear_clamp, inp.uv + o2) +
+        y_2d_tex.Sample(linear_clamp, inp.uv - o2)
+    );
+    float2 uv_raw = 0.25 * (
+        uv_2d_tex.Sample(linear_clamp, inp.uv + o1) +
+        uv_2d_tex.Sample(linear_clamp, inp.uv - o1) +
+        uv_2d_tex.Sample(linear_clamp, inp.uv + o2) +
+        uv_2d_tex.Sample(linear_clamp, inp.uv - o2)
+    );
     return yuv_to_rgb(y_raw, uv_raw);
 }
 
@@ -110,8 +129,23 @@ Texture2DArray<float>  y_array_tex  : register(t2);
 Texture2DArray<float2> uv_array_tex : register(t3);
 
 float4 ps_nv12_array(VsOut inp) : SV_Target {
-    float3 coord = float3(inp.uv, (float)array_slice);
-    float  y_raw = y_array_tex.Sample(linear_clamp, coord);
-    float2 uv_raw = uv_array_tex.Sample(linear_clamp, coord);
+    float2 dx = ddx(inp.uv);
+    float2 dy = ddy(inp.uv);
+    float2 o1 = 0.125 * dx + 0.375 * dy;
+    float2 o2 = 0.375 * dx - 0.125 * dy;
+    float slice = (float)array_slice;
+
+    float y_raw = 0.25 * (
+        y_array_tex.Sample(linear_clamp, float3(inp.uv + o1, slice)) +
+        y_array_tex.Sample(linear_clamp, float3(inp.uv - o1, slice)) +
+        y_array_tex.Sample(linear_clamp, float3(inp.uv + o2, slice)) +
+        y_array_tex.Sample(linear_clamp, float3(inp.uv - o2, slice))
+    );
+    float2 uv_raw = 0.25 * (
+        uv_array_tex.Sample(linear_clamp, float3(inp.uv + o1, slice)) +
+        uv_array_tex.Sample(linear_clamp, float3(inp.uv - o1, slice)) +
+        uv_array_tex.Sample(linear_clamp, float3(inp.uv + o2, slice)) +
+        uv_array_tex.Sample(linear_clamp, float3(inp.uv - o2, slice))
+    );
     return yuv_to_rgb(y_raw, uv_raw);
 }
