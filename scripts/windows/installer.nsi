@@ -5,11 +5,11 @@
 ; 内置打包内容（单应用一体化，对外零第三方品牌、零额外运行库安装）：
 ;   1. 瞬连 LinkPulse 桌面端（Apple 极简蓝白界面、主控 + 被控融合与系统托盘）
 ;   2. LinkPulseService.exe 系统服务（Session 0 锁屏/UAC/SendSAS + Named Pipe IPC）
-;   3. 去壳无头串流引擎（$INSTDIR\core\linkpulse-engine.exe、DirectX 着色器与原样签名 SudoVDA 驱动）
+;   3. 去壳无头串流引擎（$INSTDIR\core\linkpulse-engine.exe、DirectX 着色器与可选自签开源 SudoVDA 驱动，CN=sudovda@su.mk）
 ;   4. App-Local MSVC 运行库与预编译 FFmpeg 7.1.1 GPLv3 解码 DLL（含 LICENSE / README / THIRD_PARTY_NOTICES.md）
 ;   5. 最小权限局域网防火墙放行规则（默认仅放行 profile=private,domain；公用局域网同子网放行默认关闭且可选）
 ;   6. C:\ProgramData\LinkPulse\{engine,logs} 严格 ACL 保护与 SoftwareSASGeneration = 1
-;   7. 严格安装时序：SudoVDA 驱动注册与防火墙放行完成后再启动 LinkPulseService
+;   7. 严格安装时序：若用户显式勾选可选 SudoVDA 驱动，将在防火墙放行后、启动 LinkPulseService 前完成注册
 ; ============================================================================
 
 Unicode True
@@ -66,10 +66,10 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 !define MUI_COMPONENTSPAGE_SMALLDESC
 
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 瞬连 LinkPulse"
-!define MUI_WELCOMEPAGE_TEXT "本安装包已内置全部核心组件，开箱即用，无需额外下载或安装运行库：$\r$\n$\r$\n• 瞬连 LinkPulse 一体化桌面端（主控 + 被控融合、局域网零账号自动发现）$\r$\n• 内置 LinkPulseService 系统服务与去壳无头串流引擎（锁屏/UAC/Ctrl+Alt+Del 支持）$\r$\n• 静默注册原样微软签名 SudoVDA 虚拟显示器驱动与完整局域网防火墙规则$\r$\n$\r$\n点击「下一步」继续安装。"
+!define MUI_WELCOMEPAGE_TEXT "本安装包已内置全部核心组件，开箱即用，无需额外下载或安装运行库：$\r$\n$\r$\n• 瞬连 LinkPulse 一体化桌面端（主控 + 被控融合、局域网零账号自动发现）$\r$\n• 内置 LinkPulseService 系统服务与去壳无头串流引擎（锁屏/UAC/Ctrl+Alt+Del 支持）$\r$\n• 可选安装开源虚拟显示器驱动 SudoVDA（CN=sudovda@su.mk 自签证书，默认不勾选，按需在组件页开启）与最小权限局域网防火墙规则$\r$\n$\r$\n点击「下一步」继续安装。"
 
 !define MUI_FINISHPAGE_TITLE "瞬连 LinkPulse 安装完成"
-!define MUI_FINISHPAGE_TEXT "瞬连 LinkPulse 桌面端、系统被控服务与 SudoVDA 虚拟显示器已全部就绪。$\r$\n$\r$\n打开瞬连即可在局域网内自动发现同网段设备，点击配对确认即可享受超低延迟原生远控。"
+!define MUI_FINISHPAGE_TEXT "瞬连 LinkPulse 桌面端与系统被控服务已安装就绪（如未勾选可选的 SudoVDA 自签虚拟显示器驱动，将直接使用物理显示器）。$\r$\n$\r$\n打开瞬连即可在局域网内自动发现同网段设备，点击配对确认即可享受超低延迟原生远控。"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 瞬连 LinkPulse"
 !define MUI_FINISHPAGE_RUN_FUNCTION "LaunchLinkPulseAsUser"
@@ -249,12 +249,13 @@ Section "瞬连 LinkPulse 桌面端与内置系统被控服务（必选）" SEC_
 SectionEnd
 
 ; ============================================================================
-; Section 2: Silent Idempotent SudoVDA Virtual Display Driver Registration
-; (MUST execute BEFORE LinkPulseService starts!)
+; Section 2 (Optional, UNCHECKED by default): Transparent Opt-In SudoVDA Driver
+; SudoVDA is an open-source virtual display driver self-signed by CN=sudovda@su.mk
+; (NOT signed by Microsoft). When selected, executes BEFORE LinkPulseService starts!
 ; ============================================================================
-Section "注册内置微软签名 SudoVDA 虚拟显示器驱动（推荐）" SEC_SUDOVDA
+Section /o "安装 SudoVDA 开源虚拟显示器驱动（可选，CN=sudovda@su.mk 自签证书）" SEC_SUDOVDA
   ${If} ${FileExists} "$INSTDIR\core\drivers\sudovda\SudoVDA.inf"
-    DetailPrint "正在先于系统服务启动前校验并幂等注册 SudoVDA 虚拟显示器驱动..."
+    DetailPrint "用户显式勾选：正在先于系统服务启动前校验 CN=sudovda@su.mk 自签证书并幂等注册 SudoVDA 开源虚拟显示器驱动..."
     nsExec::ExecToLog '"$INSTDIR\${SERVICE_EXE}" --install-sudovda --driver-dir "$INSTDIR\core\drivers\sudovda"'
     Pop $0
     DetailPrint "SudoVDA 驱动注册 helper 返回码: $0"
@@ -346,7 +347,7 @@ SectionEnd
 ; Hidden Post-Install Section: Start LinkPulseService AFTER SudoVDA & Firewall
 ; ============================================================================
 Section "-StartLinkPulseService"
-  DetailPrint "SudoVDA 驱动与防火墙规则已就绪，正在启动 ${SERVICE_NAME} 系统服务..."
+  DetailPrint "核心组件与防火墙规则已就绪，正在启动 ${SERVICE_NAME} 系统服务..."
   nsExec::ExecToLog 'sc.exe start ${SERVICE_NAME}'
   Pop $0
 SectionEnd
@@ -354,7 +355,7 @@ SectionEnd
 ; Component descriptions
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "安装瞬连 LinkPulse 一体化桌面端、LinkPulseService 系统服务、去壳无头串流引擎、本地运行库与开源合规声明。"
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_SUDOVDA} "先于系统服务启动前校验并幂等注册原样微软签名 SudoVDA 虚拟显示器驱动，确保首次安装后立即识别虚拟屏。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_SUDOVDA} "【默认不勾选 · 透明可选】SudoVDA 为开源虚拟显示器驱动，采用 CN=sudovda@su.mk 自签证书；勾选后将在启动系统服务前校验证书指纹、导入本机受信任证书库并注册虚拟显示器（卸载时自动清理导入的证书）。不勾选仍可正常使用物理显示器。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_NET_AUTOSTART} "默认仅放行「专用/域网络」(profile=private,domain) 串流与局域网发现端口（TCP 48184,48189,48191,48210；UDP 48192,48198-48200,48210,5353），并设置开机静默托盘自启。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_PUBLIC_LAN_FW} "【安全提示：默认不勾选】仅当受信任家庭/办公局域网被 Windows 误标为「公用网络」时按需勾选（限定 remoteip=localsubnet）；若常连接咖啡厅、酒店或机场等不可信公用 Wi-Fi，请保持取消勾选。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "在桌面创建「瞬连 LinkPulse」快捷方式。"

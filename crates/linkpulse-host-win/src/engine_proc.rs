@@ -15,11 +15,20 @@
 //! - Uses a short-lived `std::sync::Mutex` for state snapshots (never held across `.await`)
 //!   paired with a dedicated async `lifecycle_lock: tokio::sync::Mutex<()>` so `status()` /
 //!   health RPC calls never block during 15-26s engine start/stop transitions.
-//! - Injects a per-launch random 256-bit `LINKPULSE_CORE_TOKEN` exclusively via process
-//!   environment (never written to disk) and parses the `LINKPULSE_CORE_READY {...}` stdout line.
+//! - Injects a per-launch random 256-bit core token over a protected dual channel:
+//!   piped `stdin` (`LINKPULSE_CORE_TOKEN=<hex>\n`) AND an ephemeral strict-ACL file
+//!   (`LINKPULSE_CORE_TOKEN_FILE`, protected with `D:P` SYSTEM/current-user DACL on Windows
+//!   and `0600` on Unix, zero-wiped and unlinked immediately after `LINKPULSE_CORE_READY`),
+//!   while unconditionally stripping `LINKPULSE_CORE_TOKEN` from child process environment
+//!   variables on BOTH direct and Session 0 launch paths. Release builds (`not(debug_assertions)`)
+//!   contain zero env-token fallback switches and fail closed with
+//!   `HostDegradationCode::EngineUpgradeRequired` if the engine does not accept the secure channel.
 //! - Wraps the full loopback Bearer JSON control API (`/api/status`, `/api/pin`, `/api/otp`,
 //!   `/api/clients/list`, `/api/clients/update`, `/api/clients/unpair`,
-//!   `/api/clients/disconnect`, `/api/apps/close`, `/api/quit`).
+//!   `/api/clients/disconnect`, `/api/apps/close`, `/api/quit`), enforcing mandatory read-back
+//!   verification after `update_client_permission` and fail-closed engine isolation
+//!   (`HostDegradationCode::EngineIsolatedAfterRevokeFailure`) whenever client revocation or
+//!   disconnect fails.
 //! - Enforces the hard constraint that `set_allow_remote(false)` ALWAYS disconnects active
 //!   sessions first and then gracefully stops and reaps the engine process.
 
@@ -46,8 +55,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Child,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin},
     sync::{watch, Mutex, Notify},
     task::JoinHandle,
     time::Instant,
@@ -56,12 +65,236 @@ use uuid::Uuid;
 
 use crate::{config::non_empty_env, sudovda::detect_sudovda_driver, WinHostError};
 
-/// Environment variable carrying the ephemeral per-launch 256-bit Bearer token.
+/// Legacy environment variable name stripped from child process environments on both launch paths.
 pub const ENV_CORE_TOKEN: &str = "LINKPULSE_CORE_TOKEN";
+/// Environment variable pointing to the ephemeral strict-ACL credential file carrying the core token.
+pub const ENV_CORE_TOKEN_FILE: &str = "LINKPULSE_CORE_TOKEN_FILE";
+/// Environment variable carrying the supervising parent PID for orphan self-termination checks.
+pub const ENV_PARENT_PID: &str = "LINKPULSE_PARENT_PID";
+/// Debug-only developer/test escape hatch allowing a single legacy env-token retry with loud warning.
+/// Completely unavailable in release builds (`not(debug_assertions)`).
+#[cfg(debug_assertions)]
+pub const ENV_DEV_ALLOW_LEGACY_ENV_TOKEN: &str = "LINKPULSE_DEV_ALLOW_LEGACY_ENV_TOKEN";
 /// Environment variable overriding the `linkpulse-engine.exe` binary path.
 pub const ENV_ENGINE_BIN: &str = "LINKPULSE_ENGINE_BIN";
 /// Environment variable overriding the engine state/data directory.
 pub const ENV_ENGINE_DATA_DIR: &str = "LINKPULSE_ENGINE_DATA_DIR";
+
+/// Formats the newline-delimited stdin handshake line carrying the per-launch core Bearer token.
+pub fn format_stdin_token_line(token: &str) -> String {
+    format!("{ENV_CORE_TOKEN}={token}\n")
+}
+
+/// Evaluates whether legacy environment-variable token fallback is permitted.
+///
+/// Security invariant: Release builds (`is_debug_build == false`) ALWAYS return `false`,
+/// unconditionally forbidding environment-variable token exposure regardless of any flag.
+pub const fn resolve_legacy_env_token_policy(
+    is_debug_build: bool,
+    dev_flag_enabled: bool,
+) -> bool {
+    is_debug_build && dev_flag_enabled
+}
+
+/// Returns `true` ONLY in debug builds when `LINKPULSE_DEV_ALLOW_LEGACY_ENV_TOKEN=1` is explicitly
+/// set for local testing against legacy engine binaries.
+///
+/// Release builds (`not(debug_assertions)`) ALWAYS return `false` with zero compatibility switch.
+pub fn allow_legacy_env_token_fallback() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        let dev_flag = non_empty_env(ENV_DEV_ALLOW_LEGACY_ENV_TOKEN).is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+        let allowed = resolve_legacy_env_token_policy(true, dev_flag);
+        if allowed {
+            tracing::warn!(
+                env = ENV_DEV_ALLOW_LEGACY_ENV_TOKEN,
+                "DEBUG-ONLY ESCAPE HATCH ACTIVE: allowing controlled legacy LINKPULSE_CORE_TOKEN env retry for dev/test"
+            );
+        }
+        allowed
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        resolve_legacy_env_token_policy(false, false)
+    }
+}
+
+/// Builds a strict protected Windows SDDL for the ephemeral core token file.
+///
+/// Grants `FILE_ALL_ACCESS` (`FA`) ONLY to `LocalSystem` (`SY`) and, when running outside
+/// `LocalSystem`, the exact current user SID (`owner_sid`). Blocks inheritance (`D:P`) and
+/// denies/omits `Users`, `Everyone`, `Interactive Users`, and `AppContainer`.
+pub fn build_token_file_sddl(owner_sid: Option<&str>) -> String {
+    if let Some(sid) = owner_sid.map(str::trim).filter(|s| !s.is_empty()) {
+        if !sid.eq_ignore_ascii_case("S-1-5-18") && sid.to_ascii_uppercase().starts_with("S-1-") {
+            return format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})");
+        }
+    }
+    "D:P(A;;FA;;;SY)".to_string()
+}
+
+/// Ephemeral protected credential file carrying the per-launch core Bearer token.
+///
+/// Created atomically with a strict protected DACL (`D:P(A;;FA;;;SY)` or
+/// `D:P(A;;FA;;;SY)(A;;FA;;;<current_user_sid>)`) on Windows and `0600` on Unix, then
+/// zero-overwritten and unlinked as soon as `LINKPULSE_CORE_READY` completes or fails.
+pub(crate) struct EphemeralCoreTokenFile {
+    path: PathBuf,
+    byte_len: usize,
+    cleaned: bool,
+}
+
+impl EphemeralCoreTokenFile {
+    pub(crate) fn create(dir: &Path, token: &str) -> Result<Self, HostControlError> {
+        fs::create_dir_all(dir).map_err(|err| {
+            HostControlError::Internal(format!(
+                "创建引擎令牌临时目录失败 ({}): {err}",
+                dir.display()
+            ))
+        })?;
+        let file_name = format!(".core-token-{}.secret", Uuid::new_v4().simple());
+        let path = dir.join(file_name);
+        let bytes = token.as_bytes();
+
+        #[cfg(target_os = "windows")]
+        let mut file = {
+            let owner_sid = crate::pipe_ipc::current_process_user_sid().ok();
+            let sddl = build_token_file_sddl(owner_sid.as_deref());
+            create_protected_token_file_windows(&path, &sddl)?
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let mut file = {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&path).map_err(|err| {
+                HostControlError::Internal(format!(
+                    "创建受保护引擎令牌文件失败 ({}): {err}",
+                    path.display()
+                ))
+            })?
+        };
+
+        if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(HostControlError::Internal(format!(
+                "写入受保护引擎令牌文件失败 ({}): {err}",
+                path.display()
+            )));
+        }
+
+        Ok(Self {
+            path,
+            byte_len: bytes.len(),
+            cleaned: false,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        if let Ok(mut file) = OpenOptions::new().write(true).open(&self.path) {
+            let zeros = vec![0u8; self.byte_len.max(64)];
+            let _ = file.write_all(&zeros);
+            let _ = file.sync_all();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for EphemeralCoreTokenFile {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn create_protected_token_file_windows(
+    path: &Path,
+    sddl: &str,
+) -> Result<fs::File, HostControlError> {
+    use std::os::windows::io::FromRawHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LocalFree, FALSE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_TEMPORARY,
+        FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    };
+
+    let sddl_wide = encode_wide_null(sddl);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|err| {
+        HostControlError::Internal(format!("解析引擎令牌文件 SDDL ({sddl}) 失败: {err}"))
+    })?;
+
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                }
+            }
+        }
+    }
+    let sd_guard = SdGuard(sd);
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_guard.0.0,
+        bInheritHandle: FALSE,
+    };
+
+    let path_wide = encode_wide_null(&path.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ,
+            Some(&sa),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY,
+            None,
+        )
+    }
+    .map_err(|err| {
+        HostControlError::Internal(format!(
+            "使用严格 ACL 创建引擎令牌临时文件失败 ({}): {err}",
+            path.display()
+        ))
+    })?;
+
+    Ok(unsafe { fs::File::from_raw_handle(handle.0) })
+}
 
 pub const DEFAULT_ENGINE_EXE_NAME: &str = "linkpulse-engine.exe";
 pub const DEFAULT_ENGINE_DATA_DIR: &str = r"C:\ProgramData\LinkPulse\engine";
@@ -1176,11 +1409,15 @@ impl Drop for OwnedWinHandle {
 }
 
 enum ManagedProcess {
-    TokioChild(Child),
+    TokioChild {
+        child: Child,
+        _stdin_keepalive: Option<ChildStdin>,
+    },
     #[cfg(target_os = "windows")]
     WinSession0 {
         process_handle: OwnedWinHandle,
         job_handle: OwnedWinHandle,
+        _stdin_keepalive: OwnedWinHandle,
     },
     /// Attached external/mock loopback engine (used in automated integration tests).
     ExternalMock,
@@ -1189,7 +1426,7 @@ enum ManagedProcess {
 impl ManagedProcess {
     fn is_alive(&mut self) -> bool {
         match self {
-            ManagedProcess::TokioChild(child) => matches!(child.try_wait(), Ok(None)),
+            ManagedProcess::TokioChild { child, .. } => matches!(child.try_wait(), Ok(None)),
             #[cfg(target_os = "windows")]
             ManagedProcess::WinSession0 { process_handle, .. } => {
                 use windows::Win32::Foundation::STILL_ACTIVE;
@@ -1209,7 +1446,12 @@ impl ManagedProcess {
     async fn wait_or_kill(&mut self, grace: Duration) {
         let deadline = Instant::now() + grace;
         match self {
-            ManagedProcess::TokioChild(child) => {
+            ManagedProcess::TokioChild {
+                child,
+                _stdin_keepalive,
+            } => {
+                // Closing stdin delivers EOF to the child immediately during shutdown.
+                let _ = _stdin_keepalive.take();
                 while Instant::now() < deadline {
                     if !matches!(child.try_wait(), Ok(None)) {
                         return;
@@ -1223,6 +1465,7 @@ impl ManagedProcess {
             ManagedProcess::WinSession0 {
                 process_handle,
                 job_handle,
+                ..
             } => {
                 use windows::Win32::Foundation::STILL_ACTIVE;
                 use windows::Win32::System::JobObjects::TerminateJobObject;
@@ -1253,6 +1496,12 @@ enum LifecycleTransition {
     Stopping,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StickyDegradation {
+    EngineUpgradeRequired(String),
+    EngineIsolatedAfterRevokeFailure(String),
+}
+
 struct RunningEngine {
     pid: u32,
     console_session_id: Option<u32>,
@@ -1267,6 +1516,7 @@ struct EngineManagerState {
     allow_remote: bool,
     running: Option<RunningEngine>,
     transitioning: Option<LifecycleTransition>,
+    sticky_degradation: Option<StickyDegradation>,
 }
 
 /// Manages the lifecycle and loopback API control plane of `linkpulse-engine.exe`.
@@ -1300,6 +1550,7 @@ impl EngineProcessManager {
                 allow_remote: false,
                 running: None,
                 transitioning: None,
+                sticky_degradation: None,
             }),
             lifecycle_lock: Mutex::new(()),
             allow_remote_tx,
@@ -1321,6 +1572,7 @@ impl EngineProcessManager {
                 allow_remote: false,
                 running: None,
                 transitioning: None,
+                sticky_degradation: None,
             }),
             lifecycle_lock: Mutex::new(()),
             allow_remote_tx,
@@ -1429,6 +1681,7 @@ impl EngineProcessManager {
             let mut guard = self.lock_state();
             guard.allow_remote = true;
             guard.transitioning = None;
+            guard.sticky_degradation = None;
             guard.running = Some(RunningEngine {
                 pid: ready.pid,
                 console_session_id,
@@ -1448,7 +1701,7 @@ impl EngineProcessManager {
     /// Never acquires `lifecycle_lock`, so status/health checks respond immediately even while
     /// a 15-26s engine start or stop transition is in progress.
     pub async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
-        let (allow_remote, ready_opt, api_opt, transitioning, binary_exists) = {
+        let (allow_remote, ready_opt, api_opt, transitioning, sticky_degradation, binary_exists) = {
             let mut guard = self.lock_state();
             Self::reap_if_exited(&mut guard);
             let binary_exists = self.resolved_binary_path().is_some();
@@ -1458,6 +1711,7 @@ impl EngineProcessManager {
                     Some(running.ready.clone()),
                     Some(running.api.clone()),
                     guard.transitioning,
+                    guard.sticky_degradation.clone(),
                     binary_exists,
                 ),
                 None => (
@@ -1465,6 +1719,7 @@ impl EngineProcessManager {
                     None,
                     None,
                     guard.transitioning,
+                    guard.sticky_degradation.clone(),
                     binary_exists,
                 ),
             }
@@ -1476,6 +1731,7 @@ impl EngineProcessManager {
                 ready_opt,
                 api_opt,
                 transitioning,
+                sticky_degradation,
                 binary_exists,
             )
             .await)
@@ -1512,6 +1768,15 @@ impl EngineProcessManager {
                     self.ensure_started_serialized(None).await?;
                 }
             } else {
+                {
+                    let mut guard = self.lock_state();
+                    if matches!(
+                        guard.sticky_degradation,
+                        Some(StickyDegradation::EngineUpgradeRequired(_))
+                    ) {
+                        guard.sticky_degradation = None;
+                    }
+                }
                 self.stop_engine_serialized().await;
             }
         }
@@ -1644,7 +1909,7 @@ impl EngineProcessManager {
             let was_running = guard.running.is_some();
             Self::reap_if_exited(&mut guard);
 
-            if !guard.allow_remote {
+            if !guard.allow_remote || guard.sticky_degradation.is_some() {
                 return EngineWatchdogAction::Disabled;
             }
             if guard.running.is_some() {
@@ -1787,32 +2052,167 @@ impl EngineProcessManager {
         api.list_clients().await.map_err(map_win_err)
     }
 
-    /// `host.clients.update_permission`
+    /// `host.clients.verify_permission` — reads live client permissions back from the engine and
+    /// verifies that `uuid` holds the exact expected Apollo `crypto::PERM` bitmask.
+    pub async fn verify_client_permission(
+        &self,
+        uuid: &str,
+        expected: LinkPulsePermission,
+    ) -> Result<bool, HostControlError> {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return Err(HostControlError::InvalidRequest(
+                "客户端 uuid 不能为空".to_string(),
+            ));
+        }
+        let clients = self.list_clients().await?;
+        let expected_bits = expected.to_apollo_bits();
+        Ok(clients.iter().find(|c| c.uuid.eq_ignore_ascii_case(trimmed)).is_some_and(|c| {
+            c.permission == expected && c.permission.to_apollo_bits() == expected_bits
+        }))
+    }
+
+    /// `host.clients.update_permission` — writes the desired permission mask and ALWAYS performs
+    /// a mandatory read-back via `list_clients` to verify the engine actually enforced the exact
+    /// bitmask (never trusting a blind write-only response).
     pub async fn update_client_permission(
         &self,
         uuid: &str,
         perm: LinkPulsePermission,
         always_vdisp: bool,
     ) -> Result<(), HostControlError> {
+        let trimmed = uuid.trim();
         let (api, _) = self.active_api_and_spki().await?;
         let updated = api
-            .update_client_permission(uuid, perm, always_vdisp)
+            .update_client_permission(trimmed, perm, always_vdisp)
             .await
             .map_err(map_win_err)?;
         if !updated {
-            return Err(HostControlError::ClientNotFound(uuid.to_string()));
+            return Err(HostControlError::ClientNotFound(trimmed.to_string()));
         }
+
+        // Mandatory live read-back verification (P0 engine gate): confirm the engine persisted
+        // the exact expected permission bitmask before reporting success.
+        let clients = api.list_clients().await.map_err(map_win_err)?;
+        let Some(actual) = clients
+            .iter()
+            .find(|c| c.uuid.eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(HostControlError::Internal(format!(
+                "权限写后读回复核失败：引擎客户端列表中未找到 {trimmed}"
+            )));
+        };
+
+        let expected_bits = perm.to_apollo_bits();
+        let actual_bits = actual.permission.to_apollo_bits();
+        if actual.permission != perm || actual_bits != expected_bits {
+            tracing::error!(
+                uuid = %trimmed,
+                expected_bits = format_args!("0x{expected_bits:08x}"),
+                actual_bits = format_args!("0x{actual_bits:08x}"),
+                "Engine client permission read-back mismatch after update_client_permission"
+            );
+            return Err(HostControlError::Internal(format!(
+                "权限写后读回复核失败 (uuid={trimmed}): 期望位掩码 0x{expected_bits:08x}，引擎实际位掩码 0x{actual_bits:08x}"
+            )));
+        }
+
         Ok(())
     }
 
-    /// `host.clients.revoke` — disconnects active session first, then unpairs client.
-    pub async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
-        let (api, _) = self.active_api_and_spki().await?;
-        let _ = api.disconnect_client(Some(uuid)).await;
-        let removed = api.unpair_client(uuid).await.map_err(map_win_err)?;
-        if !removed {
-            return Err(HostControlError::ClientNotFound(uuid.to_string()));
+    /// `host.engine.isolate` — Fail-Closed isolation invoked when client revocation or disconnect
+    /// fails. Immediately disables `allow_remote`, disconnects all active sessions, terminates the
+    /// streaming engine, and surfaces `HostDegradationCode::EngineIsolatedAfterRevokeFailure`.
+    pub async fn isolate_engine(&self, reason: &str) -> Result<HostRuntimeStatus, HostControlError> {
+        let normalized_reason = if reason.trim().is_empty() {
+            "撤权失败触发 Fail-Closed 隔离".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        tracing::error!(
+            reason = %normalized_reason,
+            "Isolating Windows streaming engine fail-closed (EngineIsolatedAfterRevokeFailure)"
+        );
+
+        self.set_desired_allow_remote(false);
+        {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            {
+                let mut guard = self.lock_state();
+                guard.sticky_degradation = Some(
+                    StickyDegradation::EngineIsolatedAfterRevokeFailure(normalized_reason),
+                );
+            }
+            self.stop_engine_serialized().await;
         }
+        self.status().await
+    }
+
+    /// `host.clients.revoke` — disconnects active session first, unpairs client, and verifies via
+    /// live `list_clients` read-back that the peer is gone.
+    ///
+    /// Fail-Closed invariant: if disconnecting the peer, unpairing in the engine, or verifying
+    /// removal fails for an existing peer, immediately isolates & stops the streaming engine and
+    /// surfaces `HostDegradationCode::EngineIsolatedAfterRevokeFailure`.
+    pub async fn revoke_client(&self, uuid: &str) -> Result<(), HostControlError> {
+        let trimmed = uuid.trim();
+        if trimmed.is_empty() {
+            return Err(HostControlError::InvalidRequest(
+                "客户端 uuid 不能为空".to_string(),
+            ));
+        }
+
+        let (api, _) = self.active_api_and_spki().await?;
+
+        if let Err(err) = api.disconnect_client(Some(trimmed)).await {
+            let reason = format!("撤权前断开客户端 {trimmed} 失败: {err}");
+            let _ = self.isolate_engine(&reason).await;
+            return Err(HostControlError::Internal(format!(
+                "{reason}；已 Fail-Closed 隔离停止串流引擎 (EngineIsolatedAfterRevokeFailure)"
+            )));
+        }
+
+        let removed = match api.unpair_client(trimmed).await {
+            Ok(removed) => removed,
+            Err(err) => {
+                let reason = format!("引擎撤销客户端 {trimmed} 失败: {err}");
+                let _ = self.isolate_engine(&reason).await;
+                return Err(HostControlError::Internal(format!(
+                    "{reason}；已 Fail-Closed 隔离停止串流引擎 (EngineIsolatedAfterRevokeFailure)"
+                )));
+            }
+        };
+
+        // Read back client list to confirm whether the client is actually absent.
+        let clients_after = match api.list_clients().await {
+            Ok(list) => list,
+            Err(err) => {
+                let reason = format!("撤权后读回复核客户端 {trimmed} 列表失败: {err}");
+                let _ = self.isolate_engine(&reason).await;
+                return Err(HostControlError::Internal(format!(
+                    "{reason}；已 Fail-Closed 隔离停止串流引擎 (EngineIsolatedAfterRevokeFailure)"
+                )));
+            }
+        };
+
+        let still_present = clients_after
+            .iter()
+            .any(|c| c.uuid.eq_ignore_ascii_case(trimmed));
+
+        if still_present {
+            let reason = format!(
+                "引擎撤权返回 removed={removed} 但读回复核发现客户端 {trimmed} 仍残留于已配对列表"
+            );
+            let _ = self.isolate_engine(&reason).await;
+            return Err(HostControlError::Internal(format!(
+                "{reason}；已 Fail-Closed 隔离停止串流引擎 (EngineIsolatedAfterRevokeFailure)"
+            )));
+        }
+
+        if !removed {
+            return Err(HostControlError::ClientNotFound(trimmed.to_string()));
+        }
+
         Ok(())
     }
 
@@ -1949,6 +2349,7 @@ impl EngineProcessManager {
                     let mut guard = self.lock_state();
                     guard.transitioning = None;
                     if guard.allow_remote && !self.is_external_shutdown_requested() {
+                        guard.sticky_degradation = None;
                         guard.running = Some(running);
                         return Ok(());
                     }
@@ -1962,7 +2363,20 @@ impl EngineProcessManager {
                 }
                 Ok(())
             }
-            Err(err) => {
+            Err(EngineSpawnFailure::UpgradeRequired(reason)) => {
+                {
+                    let mut guard = self.lock_state();
+                    if guard.transitioning == Some(LifecycleTransition::Starting) {
+                        guard.transitioning = None;
+                    }
+                    guard.sticky_degradation =
+                        Some(StickyDegradation::EngineUpgradeRequired(reason.clone()));
+                }
+                Err(HostControlError::Unavailable(format!(
+                    "内置串流引擎不支持安全令牌通道（stdin / {ENV_CORE_TOKEN_FILE}），拒绝启动并要求升级引擎 (EngineUpgradeRequired): {reason}"
+                )))
+            }
+            Err(EngineSpawnFailure::Fatal(err)) => {
                 let mut guard = self.lock_state();
                 if guard.transitioning == Some(LifecycleTransition::Starting) {
                     guard.transitioning = None;
@@ -1975,12 +2389,12 @@ impl EngineProcessManager {
     async fn spawn_engine_detached(
         &self,
         preferred_session_id: Option<u32>,
-    ) -> Result<RunningEngine, HostControlError> {
+    ) -> Result<RunningEngine, EngineSpawnFailure> {
         let binary_path = self.resolved_binary_path().ok_or_else(|| {
-            HostControlError::Unavailable(
+            EngineSpawnFailure::Fatal(HostControlError::Unavailable(
                 "未找到去壳串流引擎 linkpulse-engine.exe，请使用瞬连 Windows 一体化安装包部署"
                     .to_string(),
-            )
+            ))
         })?;
 
         let _ = fs::create_dir_all(&self.config.data_dir);
@@ -2002,35 +2416,90 @@ impl EngineProcessManager {
             let cancel_rx = self.build_wait_cancel_rx();
             // HARD RULE: NEVER fall back to `spawn_engine_direct` inside Session 0 — launching a
             // graphics capture engine in Session 0 guarantees DXGI Desktop Duplication black screen.
-            return spawn_engine_session_0(
+            match spawn_engine_session_0(
                 &binary_path,
                 &self.config.data_dir,
                 &token,
-                log_path,
+                log_path.clone(),
                 self.config.ready_timeout,
                 preferred_session_id,
                 self.config.console_session_wait_timeout,
                 self.config.console_session_poll_interval,
                 cancel_rx,
                 Arc::clone(&self.session_wake),
+                false,
             )
             .await
-            .map_err(|err| {
-                HostControlError::Unavailable(format!(
-                    "在活跃控制台会话启动串流引擎失败（禁止回退到 Session 0）: {err}"
-                ))
-            });
+            {
+                Ok(running) => return Ok(running),
+                Err(EngineSpawnFailure::UpgradeRequired(reason)) => {
+                    #[cfg(debug_assertions)]
+                    if allow_legacy_env_token_fallback() {
+                        tracing::warn!(
+                            reason = %reason,
+                            "DEBUG-ONLY ESCAPE HATCH: retrying Session 0 engine launch once with legacy LINKPULSE_CORE_TOKEN env"
+                        );
+                        let retry_token = generate_core_token();
+                        let retry_cancel = self.build_wait_cancel_rx();
+                        return spawn_engine_session_0(
+                            &binary_path,
+                            &self.config.data_dir,
+                            &retry_token,
+                            log_path,
+                            self.config.ready_timeout,
+                            preferred_session_id,
+                            self.config.console_session_wait_timeout,
+                            self.config.console_session_poll_interval,
+                            retry_cancel,
+                            Arc::clone(&self.session_wake),
+                            true,
+                        )
+                        .await;
+                    }
+                    return Err(EngineSpawnFailure::UpgradeRequired(reason));
+                }
+                Err(EngineSpawnFailure::Fatal(err)) => {
+                    return Err(EngineSpawnFailure::Fatal(HostControlError::Unavailable(
+                        format!("在活跃控制台会话启动串流引擎失败（禁止回退到 Session 0）: {err}"),
+                    )));
+                }
+            }
         }
 
         let _ = preferred_session_id;
-        spawn_engine_direct(
+        match spawn_engine_direct(
             &binary_path,
             &self.config.data_dir,
             &token,
-            log_path,
+            log_path.clone(),
             self.config.ready_timeout,
+            false,
         )
         .await
+        {
+            Ok(running) => Ok(running),
+            Err(EngineSpawnFailure::UpgradeRequired(reason)) => {
+                #[cfg(debug_assertions)]
+                if allow_legacy_env_token_fallback() {
+                    tracing::warn!(
+                        reason = %reason,
+                        "DEBUG-ONLY ESCAPE HATCH: retrying direct engine launch once with legacy LINKPULSE_CORE_TOKEN env"
+                    );
+                    let retry_token = generate_core_token();
+                    return spawn_engine_direct(
+                        &binary_path,
+                        &self.config.data_dir,
+                        &retry_token,
+                        log_path,
+                        self.config.ready_timeout,
+                        true,
+                    )
+                    .await;
+                }
+                Err(EngineSpawnFailure::UpgradeRequired(reason))
+            }
+            Err(EngineSpawnFailure::Fatal(err)) => Err(EngineSpawnFailure::Fatal(err)),
+        }
     }
 
     async fn assemble_status(
@@ -2039,6 +2508,7 @@ impl EngineProcessManager {
         ready_opt: Option<ParsedEngineReady>,
         api_opt: Option<CoreLoopbackClient>,
         transitioning: Option<LifecycleTransition>,
+        sticky_degradation: Option<StickyDegradation>,
         binary_exists: bool,
     ) -> HostRuntimeStatus {
         let sudovda = detect_sudovda_driver();
@@ -2108,17 +2578,34 @@ impl EngineProcessManager {
             HostSupportLevel::ControllerOnlyFallback
         };
 
-        let degradation = if !engine_installed {
-            Some(HostDegradationCode::EngineMissing)
-        } else if !engine_running {
-            Some(HostDegradationCode::EngineNotRunning)
+        let (degradation, sticky_reason) = if !engine_running {
+            match sticky_degradation {
+                Some(StickyDegradation::EngineIsolatedAfterRevokeFailure(reason)) => (
+                    Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure),
+                    Some(reason),
+                ),
+                Some(StickyDegradation::EngineUpgradeRequired(reason)) => (
+                    Some(HostDegradationCode::EngineUpgradeRequired),
+                    Some(reason),
+                ),
+                None if !engine_installed => (Some(HostDegradationCode::EngineMissing), None),
+                None => (Some(HostDegradationCode::EngineNotRunning), None),
+            }
         } else if !vdisplay_ready {
-            Some(HostDegradationCode::VirtualDisplayDriverMissing)
+            (Some(HostDegradationCode::VirtualDisplayDriverMissing), None)
         } else {
-            None
+            (None, None)
         };
 
         let summary = match (degradation, transitioning) {
+            (Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure), _) => format!(
+                "因客户端撤权失败已触发 Fail-Closed 隔离，串流引擎已强制停止（{}）",
+                sticky_reason.as_deref().unwrap_or("请排查后重新开启远程控制")
+            ),
+            (Some(HostDegradationCode::EngineUpgradeRequired), _) => format!(
+                "内置串流引擎不支持安全令牌通道，请升级引擎版本后重试（{}）",
+                sticky_reason.as_deref().unwrap_or("缺少 stdin / LINKPULSE_CORE_TOKEN_FILE 支持")
+            ),
             (Some(HostDegradationCode::EngineNotRunning), Some(LifecycleTransition::Starting)) => {
                 "正在活跃控制台会话中启动内置串流引擎...".to_string()
             }
@@ -2193,24 +2680,43 @@ impl EngineProcessManager {
     }
 }
 
+enum EngineSpawnFailure {
+    UpgradeRequired(String),
+    Fatal(HostControlError),
+}
+
 async fn spawn_engine_direct(
     binary_path: &Path,
     data_dir: &Path,
     token: &str,
     log_path: PathBuf,
     ready_timeout: Duration,
-) -> Result<RunningEngine, HostControlError> {
+    legacy_env_token: bool,
+) -> Result<RunningEngine, EngineSpawnFailure> {
+    let mut token_file =
+        EphemeralCoreTokenFile::create(data_dir, token).map_err(EngineSpawnFailure::Fatal)?;
+
     let mut cmd = tokio::process::Command::new(binary_path);
     if let Some(parent) = binary_path.parent() {
         if !parent.as_os_str().is_empty() {
             cmd.current_dir(parent);
         }
     }
-    cmd.env(ENV_CORE_TOKEN, token)
+    // Always strip LINKPULSE_CORE_TOKEN from child environment first so parent env never leaks.
+    cmd.env_remove(ENV_CORE_TOKEN)
+        .env(ENV_CORE_TOKEN_FILE, token_file.path())
+        .env(ENV_PARENT_PID, std::process::id().to_string())
         .env(ENV_ENGINE_DATA_DIR, data_dir)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(debug_assertions)]
+    if legacy_env_token {
+        cmd.env(ENV_CORE_TOKEN, token);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = legacy_env_token;
 
     #[cfg(target_os = "windows")]
     {
@@ -2219,15 +2725,31 @@ async fn spawn_engine_direct(
     }
 
     let mut child = cmd.spawn().map_err(|err| {
-        HostControlError::Internal(format!(
+        token_file.cleanup();
+        EngineSpawnFailure::Fatal(HostControlError::Internal(format!(
             "启动串流引擎失败 ({}): {err}",
             binary_path.display()
-        ))
+        )))
     })?;
     let spawned_pid = child.id().unwrap_or(0);
 
+    // Deliver the core Bearer token over the private stdin pipe and retain the handle open
+    // as a kernel-guaranteed parent-death keepalive channel.
+    let mut stdin_keepalive = child.stdin.take();
+    if let Some(stdin) = stdin_keepalive.as_mut() {
+        let line = format_stdin_token_line(token);
+        if let Err(err) = stdin.write_all(line.as_bytes()).await {
+            tracing::debug!(error = %err, "Writing core token to direct engine stdin pipe failed");
+        } else {
+            let _ = stdin.flush().await;
+        }
+    }
+
     let stdout = child.stdout.take().ok_or_else(|| {
-        HostControlError::Internal("无法捕获串流引擎 stdout 管道".to_string())
+        token_file.cleanup();
+        EngineSpawnFailure::Fatal(HostControlError::Internal(
+            "无法捕获串流引擎 stdout 管道".to_string(),
+        ))
     })?;
     let stderr = child.stderr.take();
 
@@ -2256,29 +2778,53 @@ async fn spawn_engine_direct(
         }
     });
 
-    let ready = match tokio::time::timeout(ready_timeout, ready_rx).await {
+    let ready_wait = tokio::time::timeout(ready_timeout, ready_rx).await;
+    // Wipe and unlink ephemeral strict-ACL token file immediately after handshake completes or fails.
+    token_file.cleanup();
+
+    let ready = match ready_wait {
         Ok(Ok(ready)) => ready,
         Ok(Err(_)) => {
+            drop(stdin_keepalive);
             let _ = child.start_kill();
             let _ = child.wait().await;
             drain_task.abort();
-            return Err(HostControlError::Unavailable(
-                "串流引擎在输出 LINKPULSE_CORE_READY 之前意外退出".to_string(),
-            ));
+            let msg = "串流引擎在输出 LINKPULSE_CORE_READY 之前退出（未接受 stdin / LINKPULSE_CORE_TOKEN_FILE 安全通道）".to_string();
+            if !legacy_env_token {
+                return Err(EngineSpawnFailure::UpgradeRequired(msg));
+            }
+            return Err(EngineSpawnFailure::Fatal(HostControlError::Unavailable(msg)));
         }
         Err(_) => {
+            drop(stdin_keepalive);
             let _ = child.start_kill();
             let _ = child.wait().await;
             drain_task.abort();
-            return Err(HostControlError::Unavailable(format!(
-                "等待串流引擎 LINKPULSE_CORE_READY 超时 ({}s)",
-                ready_timeout.as_secs()
+            return Err(EngineSpawnFailure::Fatal(HostControlError::Unavailable(
+                format!(
+                    "等待串流引擎 LINKPULSE_CORE_READY 超时 ({}s)",
+                    ready_timeout.as_secs()
+                ),
             )));
         }
     };
 
     let api = CoreLoopbackClient::new(ready.base_url(), token)
-        .map_err(|err| HostControlError::Internal(err.to_string()))?;
+        .map_err(|err| EngineSpawnFailure::Fatal(HostControlError::Internal(err.to_string())))?;
+
+    // Verify in hardened mode that the running engine accepted our stdin / token-file secret
+    // (an outdated binary that ignored both channels will reject `/api/status` with 401/403).
+    if !legacy_env_token {
+        if let Err(WinHostError::ApolloAuthFailed(reason)) = api.get_status().await {
+            drop(stdin_keepalive);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            drain_task.abort();
+            return Err(EngineSpawnFailure::UpgradeRequired(format!(
+                "引擎回环 API 拒绝安全通道令牌 ({reason})"
+            )));
+        }
+    }
 
     Ok(RunningEngine {
         pid: if ready.pid != 0 {
@@ -2289,7 +2835,10 @@ async fn spawn_engine_direct(
         console_session_id: None,
         ready,
         api,
-        process: ManagedProcess::TokioChild(child),
+        process: ManagedProcess::TokioChild {
+            child,
+            _stdin_keepalive: stdin_keepalive,
+        },
         log_drain_task: Some(drain_task),
         started_at: Instant::now(),
     })
@@ -2308,7 +2857,8 @@ async fn spawn_engine_session_0(
     console_poll_interval: Duration,
     shutdown_rx: watch::Receiver<bool>,
     session_wake: Arc<Notify>,
-) -> Result<RunningEngine, WinHostError> {
+    legacy_env_token: bool,
+) -> Result<RunningEngine, EngineSpawnFailure> {
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 
     let session_id = if let Some(sid) =
@@ -2323,11 +2873,26 @@ async fn spawn_engine_session_0(
             Some(shutdown_rx),
             Some(session_wake),
         )
-        .await?
+        .await
+        .map_err(|err| EngineSpawnFailure::Fatal(HostControlError::Unavailable(err.to_string())))?
     };
 
-    let (pid, process_handle, job_handle, stdout_file) =
-        spawn_engine_session_0_handles(binary_path, data_dir, token, session_id)?;
+    let mut token_file =
+        EphemeralCoreTokenFile::create(data_dir, token).map_err(EngineSpawnFailure::Fatal)?;
+
+    let (pid, process_handle, job_handle, stdin_keepalive, stdout_file) =
+        spawn_engine_session_0_handles(
+            binary_path,
+            data_dir,
+            token_file.path(),
+            token,
+            session_id,
+            legacy_env_token,
+        )
+        .map_err(|err| {
+            token_file.cleanup();
+            EngineSpawnFailure::Fatal(HostControlError::Unavailable(err.to_string()))
+        })?;
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<ParsedEngineReady>();
     let drain_task = tokio::task::spawn_blocking(move || {
@@ -2353,28 +2918,48 @@ async fn spawn_engine_session_0(
     let mut process = ManagedProcess::WinSession0 {
         process_handle,
         job_handle,
+        _stdin_keepalive: stdin_keepalive,
     };
 
-    let ready = match tokio::time::timeout(ready_timeout, ready_rx).await {
+    let ready_wait = tokio::time::timeout(ready_timeout, ready_rx).await;
+    token_file.cleanup();
+
+    let ready = match ready_wait {
         Ok(Ok(ready)) => ready,
         Ok(Err(_)) => {
             process.wait_or_kill(Duration::from_millis(500)).await;
             drain_task.abort();
-            return Err(WinHostError::ServiceError(
-                "Session 0 串流引擎在输出 LINKPULSE_CORE_READY 前退出".to_string(),
-            ));
+            let msg = "Session 0 串流引擎在输出 LINKPULSE_CORE_READY 前退出（未接受 stdin / LINKPULSE_CORE_TOKEN_FILE 安全通道）".to_string();
+            if !legacy_env_token {
+                return Err(EngineSpawnFailure::UpgradeRequired(msg));
+            }
+            return Err(EngineSpawnFailure::Fatal(HostControlError::Unavailable(msg)));
         }
         Err(_) => {
             process.wait_or_kill(Duration::from_millis(500)).await;
             drain_task.abort();
-            return Err(WinHostError::ServiceError(format!(
-                "等待 Session 0 串流引擎 LINKPULSE_CORE_READY 超时 ({}s)",
-                ready_timeout.as_secs()
+            return Err(EngineSpawnFailure::Fatal(HostControlError::Unavailable(
+                format!(
+                    "等待 Session 0 串流引擎 LINKPULSE_CORE_READY 超时 ({}s)",
+                    ready_timeout.as_secs()
+                ),
             )));
         }
     };
 
-    let api = CoreLoopbackClient::new(ready.base_url(), token)?;
+    let api = CoreLoopbackClient::new(ready.base_url(), token)
+        .map_err(|err| EngineSpawnFailure::Fatal(HostControlError::Internal(err.to_string())))?;
+
+    if !legacy_env_token {
+        if let Err(WinHostError::ApolloAuthFailed(reason)) = api.get_status().await {
+            process.wait_or_kill(Duration::from_millis(500)).await;
+            drain_task.abort();
+            return Err(EngineSpawnFailure::UpgradeRequired(format!(
+                "Session 0 引擎回环 API 拒绝安全通道令牌 ({reason})"
+            )));
+        }
+    }
+
     Ok(RunningEngine {
         pid: if ready.pid != 0 { ready.pid } else { pid },
         console_session_id: Some(session_id),
@@ -2390,9 +2975,11 @@ async fn spawn_engine_session_0(
 fn spawn_engine_session_0_handles(
     binary_path: &Path,
     data_dir: &Path,
+    token_file_path: &Path,
     token: &str,
     session_id: u32,
-) -> Result<(u32, OwnedWinHandle, OwnedWinHandle, std::fs::File), WinHostError> {
+    legacy_env_token: bool,
+) -> Result<(u32, OwnedWinHandle, OwnedWinHandle, OwnedWinHandle, std::fs::File), WinHostError> {
     use std::ffi::c_void;
     use std::os::windows::io::FromRawHandle;
     use windows::core::{PCWSTR, PWSTR};
@@ -2404,6 +2991,7 @@ fn spawn_engine_session_0_handles(
         SECURITY_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS,
         TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
     };
+    use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -2473,7 +3061,7 @@ fn spawn_engine_session_0_handles(
     let mut stdout_read = HANDLE::default();
     let mut stdout_write = HANDLE::default();
     unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, Some(&pipe_sa), 0) }
-        .map_err(|err| WinHostError::ServiceError(format!("CreatePipe failed: {err}")))?;
+        .map_err(|err| WinHostError::ServiceError(format!("CreatePipe(stdout) failed: {err}")))?;
     let stdout_read_guard = OwnedWinHandle(stdout_read);
     let stdout_write_guard = OwnedWinHandle(stdout_write);
 
@@ -2484,7 +3072,27 @@ fn spawn_engine_session_0_handles(
             HANDLE_FLAGS(0),
         )
     }
-    .map_err(|err| WinHostError::ServiceError(format!("SetHandleInformation failed: {err}")))?;
+    .map_err(|err| {
+        WinHostError::ServiceError(format!("SetHandleInformation(stdout_read) failed: {err}"))
+    })?;
+
+    let mut stdin_read = HANDLE::default();
+    let mut stdin_write = HANDLE::default();
+    unsafe { CreatePipe(&mut stdin_read, &mut stdin_write, Some(&pipe_sa), 0) }
+        .map_err(|err| WinHostError::ServiceError(format!("CreatePipe(stdin) failed: {err}")))?;
+    let stdin_read_guard = OwnedWinHandle(stdin_read);
+    let stdin_write_guard = OwnedWinHandle(stdin_write);
+
+    unsafe {
+        SetHandleInformation(
+            stdin_write_guard.0,
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAGS(0),
+        )
+    }
+    .map_err(|err| {
+        WinHostError::ServiceError(format!("SetHandleInformation(stdin_write) failed: {err}"))
+    })?;
 
     let job_raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
         .map_err(|err| WinHostError::ServiceError(format!("CreateJobObjectW failed: {err}")))?;
@@ -2512,16 +3120,38 @@ fn spawn_engine_session_0_handles(
         .unwrap_or_else(|| Path::new("."));
     let cwd_wide = encode_wide_null(&working_dir.to_string_lossy());
 
-    let data_dir_str = data_dir.to_string_lossy().to_string();
-    let env_block = build_unicode_environment_block(&[
-        (ENV_CORE_TOKEN, token),
-        (ENV_ENGINE_DATA_DIR, &data_dir_str),
-    ]);
+    // Build hardened child environment block: ALWAYS strips LINKPULSE_CORE_TOKEN and passes
+    // LINKPULSE_CORE_TOKEN_FILE + LINKPULSE_PARENT_PID + LINKPULSE_ENGINE_DATA_DIR.
+    let env_block = {
+        #[cfg(debug_assertions)]
+        if legacy_env_token {
+            let data_dir_str = data_dir.to_string_lossy().to_string();
+            let token_file_str = token_file_path.to_string_lossy().to_string();
+            let parent_pid_str = std::process::id().to_string();
+            build_unicode_environment_block_with_removals(
+                &[
+                    (ENV_CORE_TOKEN, token),
+                    (ENV_CORE_TOKEN_FILE, &token_file_str),
+                    (ENV_PARENT_PID, &parent_pid_str),
+                    (ENV_ENGINE_DATA_DIR, &data_dir_str),
+                ],
+                &[],
+            )
+        } else {
+            build_engine_child_environment_block(data_dir, token_file_path, std::process::id())
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = legacy_env_token;
+            build_engine_child_environment_block(data_dir, token_file_path, std::process::id())
+        }
+    };
 
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     si.lpDesktop = PWSTR(desktop_wide.as_mut_ptr());
     si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = stdin_read_guard.0;
     si.hStdOutput = stdout_write_guard.0;
     si.hStdError = stdout_write_guard.0;
 
@@ -2555,25 +3185,56 @@ fn spawn_engine_session_0_handles(
         )));
     }
 
+    // Write the per-launch core Bearer token to the child's private stdin pipe before resuming
+    // (a ~86-byte line fits cleanly in the OS pipe buffer without blocking).
+    let stdin_line = format_stdin_token_line(token);
+    let mut written: u32 = 0;
+    if let Err(err) = unsafe {
+        WriteFile(
+            stdin_write_guard.0,
+            Some(stdin_line.as_bytes()),
+            Some(&mut written),
+            None,
+        )
+    } {
+        tracing::warn!(error = %err, "WriteFile(stdin token) failed for Session 0 engine");
+    }
+
     unsafe {
         ResumeThread(thread_guard.0);
     }
     drop(thread_guard);
     drop(stdout_write_guard);
+    drop(stdin_read_guard);
 
     let stdout_file = unsafe { std::fs::File::from_raw_handle(stdout_read_guard.into_raw().0) };
-    Ok((pi.dwProcessId, proc_guard, job_guard, stdout_file))
+    Ok((
+        pi.dwProcessId,
+        proc_guard,
+        job_guard,
+        stdin_write_guard,
+        stdout_file,
+    ))
 }
 
 /// Builds a Windows UTF-16 double-NUL-terminated environment block merging current process
-/// environment variables with `overrides` (case-insensitively deduplicated and sorted).
-pub fn build_unicode_environment_block(overrides: &[(&str, &str)]) -> Vec<u16> {
+/// environment variables with `overrides` while stripping every key listed in `removals`
+/// (case-insensitively deduplicated and sorted).
+pub fn build_unicode_environment_block_with_removals(
+    overrides: &[(&str, &str)],
+    removals: &[&str],
+) -> Vec<u16> {
     let mut vars: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
         let key = k.to_string_lossy().to_string();
         let val = v.to_string_lossy().to_string();
         if !key.is_empty() && !key.contains('=') {
             vars.insert(key.to_ascii_uppercase(), (key, val));
+        }
+    }
+    for &rm in removals {
+        if !rm.is_empty() {
+            vars.remove(&rm.to_ascii_uppercase());
         }
     }
     for &(k, v) in overrides {
@@ -2591,6 +3252,33 @@ pub fn build_unicode_environment_block(overrides: &[(&str, &str)]) -> Vec<u16> {
     }
     block.push(0);
     block
+}
+
+/// Builds the hardened Session 0 child process environment block for `linkpulse-engine.exe`:
+/// unconditionally removes `LINKPULSE_CORE_TOKEN` and injects `LINKPULSE_CORE_TOKEN_FILE`,
+/// `LINKPULSE_PARENT_PID`, and `LINKPULSE_ENGINE_DATA_DIR`.
+pub fn build_engine_child_environment_block(
+    data_dir: &Path,
+    token_file_path: &Path,
+    parent_pid: u32,
+) -> Vec<u16> {
+    let data_dir_str = data_dir.to_string_lossy().to_string();
+    let token_file_str = token_file_path.to_string_lossy().to_string();
+    let parent_pid_str = parent_pid.to_string();
+    build_unicode_environment_block_with_removals(
+        &[
+            (ENV_CORE_TOKEN_FILE, &token_file_str),
+            (ENV_PARENT_PID, &parent_pid_str),
+            (ENV_ENGINE_DATA_DIR, &data_dir_str),
+        ],
+        &[ENV_CORE_TOKEN],
+    )
+}
+
+/// Builds a Windows UTF-16 double-NUL-terminated environment block merging current process
+/// environment variables with `overrides` (case-insensitively deduplicated and sorted).
+pub fn build_unicode_environment_block(overrides: &[(&str, &str)]) -> Vec<u16> {
+    build_unicode_environment_block_with_removals(overrides, &[])
 }
 
 #[cfg(target_os = "windows")]
@@ -3180,6 +3868,143 @@ mod tests {
         assert_eq!(launch_count, 2);
 
         mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_child_environment_block_strips_core_token_and_sets_token_file() {
+        let data_dir = Path::new(r"C:\ProgramData\LinkPulse\engine");
+        let token_file = Path::new(r"C:\ProgramData\LinkPulse\engine\.core-token-test.secret");
+        let block = build_engine_child_environment_block(data_dir, token_file, 12345);
+        assert!(block.len() >= 2);
+        assert_eq!(block[block.len() - 1], 0);
+        assert_eq!(block[block.len() - 2], 0);
+
+        let entries: Vec<String> = block
+            .split(|&w| w == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("LINKPULSE_CORE_TOKEN=")),
+            "child environment block MUST NEVER contain LINKPULSE_CORE_TOKEN="
+        );
+        assert!(entries.iter().any(|e| {
+            e == &format!("LINKPULSE_CORE_TOKEN_FILE={}", token_file.display())
+        }));
+        assert!(entries.iter().any(|e| e == "LINKPULSE_PARENT_PID=12345"));
+        assert!(entries.iter().any(|e| {
+            e == &format!("LINKPULSE_ENGINE_DATA_DIR={}", data_dir.display())
+        }));
+
+        // Verify case-insensitive removal works against inherited process environment variables.
+        if let Some((sample_key, _)) = std::env::vars_os().next() {
+            let sample_name = sample_key.to_string_lossy().to_string();
+            if !sample_name.is_empty() && !sample_name.contains('=') {
+                let lower = sample_name.to_ascii_lowercase();
+                let stripped = build_unicode_environment_block_with_removals(&[], &[&lower]);
+                let stripped_entries: Vec<String> = stripped
+                    .split(|&w| w == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from_utf16_lossy)
+                    .collect();
+                let prefix = format!("{}=", sample_name.to_ascii_uppercase());
+                assert!(
+                    !stripped_entries
+                        .iter()
+                        .any(|e| e.to_ascii_uppercase().starts_with(&prefix)),
+                    "case-insensitive removal must strip inherited env var {sample_name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn release_policy_strictly_forbids_legacy_env_token_even_when_flag_is_set() {
+        assert!(!resolve_legacy_env_token_policy(false, false));
+        assert!(!resolve_legacy_env_token_policy(false, true));
+        assert!(!resolve_legacy_env_token_policy(true, false));
+        assert!(resolve_legacy_env_token_policy(true, true));
+        assert_eq!(
+            format_stdin_token_line("abc123"),
+            "LINKPULSE_CORE_TOKEN=abc123\n"
+        );
+    }
+
+    #[test]
+    fn token_file_sddl_is_protected_and_restricted_to_system_and_owner_sid() {
+        assert_eq!(build_token_file_sddl(None), "D:P(A;;FA;;;SY)");
+        assert_eq!(build_token_file_sddl(Some("S-1-5-18")), "D:P(A;;FA;;;SY)");
+        assert_eq!(
+            build_token_file_sddl(Some("S-1-5-21-100-200-300-1001")),
+            "D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-21-100-200-300-1001)"
+        );
+    }
+
+    #[test]
+    fn ephemeral_core_token_file_creates_protected_file_and_wipes_on_cleanup() {
+        let dir = std::env::temp_dir().join(format!("lp-token-file-{}", Uuid::new_v4()));
+        let token = generate_core_token();
+        let mut file = EphemeralCoreTokenFile::create(&dir, &token).expect("create token file");
+        let path = file.path().to_path_buf();
+        assert!(path.is_file());
+        assert_eq!(fs::read_to_string(&path).expect("read token file"), token);
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows::core::{PCWSTR, PWSTR};
+            use windows::Win32::Foundation::{LocalFree, HLOCAL};
+            use windows::Win32::Security::Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
+            };
+            use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+            let path_w = encode_wide_null(&path.to_string_lossy());
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = unsafe {
+                GetNamedSecurityInfoW(
+                    PCWSTR(path_w.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut sd,
+                )
+            };
+            assert!(err.is_ok(), "GetNamedSecurityInfoW failed: {err:?}");
+            let mut sddl_ptr = PWSTR::null();
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    sd,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut sddl_ptr,
+                    None,
+                )
+            }
+            .expect("convert sd to sddl");
+            let sddl_str = unsafe { sddl_ptr.to_string() }.expect("sddl utf16");
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sddl_ptr.0 as *mut std::ffi::c_void)));
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            assert!(
+                sddl_str.starts_with("D:P"),
+                "token file must have protected DACL (no inheritance), got: {sddl_str}"
+            );
+            assert!(
+                !sddl_str.contains("WD") && !sddl_str.contains("BU") && !sddl_str.contains("IU"),
+                "token file DACL must not grant Everyone/Users/Interactive, got: {sddl_str}"
+            );
+        }
+
+        file.cleanup();
+        assert!(!path.exists(), "token file must be deleted after cleanup");
         let _ = fs::remove_dir_all(&dir);
     }
 }
