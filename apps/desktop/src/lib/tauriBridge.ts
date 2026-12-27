@@ -1,12 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  DEFAULT_TOOL_CAPABILITIES,
   FULL_CONTROL_PERMISSION,
+  SESSION_PERMISSION_VIEW_ONLY,
   VIEW_ONLY_PERMISSION,
+  type AssistCodeMode,
+  type AssistCodeTicket,
+  type AssistDeviceIdentity,
+  type AssistRedeemRequest,
+  type AssistRedeemResponse,
   type AuthResponse,
   type AuthSessionState,
+  type ClientLockStatus,
+  type ClipboardFileDescriptor,
+  type ClipboardStateSnapshot,
   type ConnectionState,
+  type DesktopPreferences,
   type DeviceInfo,
+  type DeviceRemarkRecord,
+  type DeviceRemarkRequest,
   type HostRuntimeStatus,
   type LanPairDecision,
   type LanPairIncomingEvent,
@@ -15,18 +28,203 @@ import {
   type LocalHostState,
   type NativeSessionDescriptor,
   type PairedEngineClient,
+  type PartnerFavorite,
   type PermissionKind,
   type PermissionPreset,
+  type PortForwardRule,
+  type QrSessionConfirmResponse,
   type QrSessionCreateResponse,
   type QrSessionStatusResponse,
   type QualityPreset,
   type RemoteAuthPolicy,
+  type RemoteDirEntry,
+  type SessionEndedEvent,
+  type SessionPermission,
   type SessionRequest,
+  type SessionStatusEvent,
+  type TerminalOpenRequest,
+  type TerminalSessionInfo,
+  type TransferItem,
+  type TransferRequest,
   type TrustedHostRecord,
   type WakeDeviceResponse,
+  type WolExecutedEvent,
 } from "../types";
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
+
+/** All 33 existing Tauri commands registered in `apps/desktop/src-tauri/src/lib.rs`. */
+export const EXISTING_TAURI_COMMANDS = [
+  "get_auth_state",
+  "set_server_url",
+  "register_account",
+  "login_account",
+  "logout_account",
+  "create_qr_login",
+  "poll_qr_login",
+  "confirm_qr_login",
+  "get_devices",
+  "refresh_devices",
+  "get_local_host_state",
+  "set_allow_remote",
+  "get_host_status",
+  "recheck_host",
+  "list_trusted_clients",
+  "update_client_permission",
+  "revoke_client",
+  "disconnect_host_session",
+  "send_host_sas",
+  "open_permission_settings",
+  "get_auth_policy",
+  "set_auth_policy",
+  "list_trusted_hosts",
+  "remove_trusted_host",
+  "create_lan_pair_code",
+  "redeem_lan_pair_code",
+  "respond_lan_pair",
+  "get_quality_preset",
+  "set_quality_preset",
+  "get_active_session",
+  "start_remote_session",
+  "stop_remote_session",
+  "wake_device",
+] as const;
+
+/** Frozen v3 Tauri IPC commands for Wave 2 business modules & preferences. */
+export const V3_TAURI_COMMANDS = [
+  "terminal_open",
+  "terminal_write",
+  "terminal_resize",
+  "terminal_close",
+  "port_forward_list",
+  "port_forward_upsert",
+  "port_forward_remove",
+  "clipboard_get_state",
+  "clipboard_sync_text",
+  "clipboard_offer_files",
+  "clipboard_request_files",
+  "file_transfer_list_dir",
+  "file_transfer_list_queue",
+  "file_transfer_start",
+  "file_transfer_pause",
+  "file_transfer_resume",
+  "file_transfer_cancel",
+  "assist_get_identity",
+  "assist_set_config",
+  "assist_create_ticket",
+  "assist_redeem",
+  "assist_revoke_ticket",
+  "favorite_list",
+  "favorite_add",
+  "favorite_remove",
+  "device_remark_list",
+  "device_remark_set",
+  "device_remark_remove",
+  "desktop_prefs_get",
+  "desktop_prefs_update",
+  "client_lock_status",
+  "client_lock_set_password",
+  "client_lock_verify",
+  "client_lock_clear",
+  "client_lock_now",
+] as const;
+
+/** All 9 real engine events emitted by the desktop Rust backend. */
+export const ENGINE_EVENT_NAMES = [
+  "linkpulse://devices-updated",
+  "linkpulse://host-state-updated",
+  "linkpulse://connection-state",
+  "linkpulse://wol-executed",
+  "linkpulse://session-status",
+  "linkpulse://session-ended",
+  "linkpulse://host-runtime-status",
+  "linkpulse://host-notice",
+  "linkpulse://lan-pair-incoming",
+] as const;
+
+export type BridgeErrorCode =
+  | "command_unavailable"
+  | "unauthorized"
+  | "revoked"
+  | "not_supported_in_preview"
+  | "invoke_failed";
+
+export class TauriBridgeError extends Error {
+  readonly code: BridgeErrorCode;
+  readonly command: string;
+  readonly cause?: unknown;
+
+  constructor(
+    command: string,
+    code: BridgeErrorCode,
+    message: string,
+    cause?: unknown
+  ) {
+    super(message);
+    this.name = "TauriBridgeError";
+    this.command = command;
+    this.code = code;
+    this.cause = cause;
+  }
+
+  get unavailable(): boolean {
+    return this.code === "command_unavailable";
+  }
+}
+
+export function isTauriBridgeError(err: unknown): err is TauriBridgeError {
+  return err instanceof TauriBridgeError;
+}
+
+export function isCommandUnavailableError(err: unknown): boolean {
+  if (err instanceof TauriBridgeError) {
+    return err.code === "command_unavailable";
+  }
+  const msg = formatInvokeError(err).toLowerCase();
+  return (
+    (msg.includes("command ") && msg.includes(" not found")) ||
+    msg.includes("unknown command") ||
+    msg.includes("not implemented") ||
+    msg.includes("尚未实现") ||
+    msg.includes("尚未启用")
+  );
+}
+
+export type GracefulResult<T> =
+  | { ok: true; value: T; unavailable: false; error: null }
+  | { ok: false; value: T; unavailable: boolean; error: TauriBridgeError };
+
+/**
+ * Wraps read-only optional v3 queries so callers can gracefully degrade when a
+ * Wave 2 command is not yet registered in the native binary without ever faking
+ * success or hiding errors.
+ */
+export async function callWithGracefulDegradation<T>(
+  command: string,
+  task: () => Promise<T>,
+  fallback: T
+): Promise<GracefulResult<T>> {
+  try {
+    const value = await task();
+    return { ok: true, value, unavailable: false, error: null };
+  } catch (err) {
+    const bridgeErr =
+      err instanceof TauriBridgeError
+        ? err
+        : new TauriBridgeError(
+            command,
+            isCommandUnavailableError(err) ? "command_unavailable" : "invoke_failed",
+            formatInvokeError(err),
+            err
+          );
+    return {
+      ok: false,
+      value: fallback,
+      unavailable: bridgeErr.unavailable,
+      error: bridgeErr,
+    };
+  }
+}
 
 export const DEMO_DEVICES: DeviceInfo[] = [
   {
@@ -147,18 +345,52 @@ const DEFAULT_PREVIEW_HOST_STATUS: HostRuntimeStatus = {
     lan_ctrl_port: 48191,
     rtsp_port: 48210,
     gpu_adapter: "硬件编码已就绪",
+    tools: { ...DEFAULT_TOOL_CAPABILITIES },
   },
   summary: "本机被控服务运行中 · 硬件编码与虚拟显示已就绪",
   updated_at: new Date().toISOString(),
 };
 
+const DEFAULT_PREVIEW_DESKTOP_PREFS: DesktopPreferences = {
+  theme: "light",
+  close_to_tray: true,
+  close_action: "hide_to_tray",
+  auto_start: false,
+  prevent_sleep_when_hosted: true,
+  allow_wol: true,
+  auto_update: true,
+  drag_file_send_float: true,
+  detect_clipboard_device_id: false,
+  receive_dir: "~/Downloads/LinkPulse",
+  allow_assist: true,
+  allow_same_account: true,
+  allow_assist_file_transfer: false,
+  assist_code_mode: "temporary",
+  proxy_protocol: "none",
+  proxy_host: "127.0.0.1",
+  proxy_port: null,
+  shortcuts: [],
+  local_only_keys: [],
+  win_key_map: "Command",
+  alt_key_map: "Option",
+};
+
+// Pure browser dev preview state (NEVER read or written when `isTauriRuntime()` is true).
 let browserServerUrl = DEFAULT_SERVER_URL;
 let browserToken: string | null = null;
 let browserUser: AuthSessionState["user"] = null;
 let browserDevices: DeviceInfo[] = [...DEMO_DEVICES];
 let browserHostState: LocalHostState = { ...DEFAULT_LOCAL_HOST };
-let browserHostStatus: HostRuntimeStatus = { ...DEFAULT_PREVIEW_HOST_STATUS };
+let browserHostStatus: HostRuntimeStatus = {
+  ...DEFAULT_PREVIEW_HOST_STATUS,
+  capabilities: {
+    ...DEFAULT_PREVIEW_HOST_STATUS.capabilities,
+    tools: { ...DEFAULT_TOOL_CAPABILITIES },
+  },
+};
 let browserAuthPolicy: RemoteAuthPolicy = "lan_local_trust";
+let browserQualityPreset: QualityPreset = "original";
+let browserActiveSession: NativeSessionDescriptor | null = null;
 let browserTrustedClients: PairedEngineClient[] = [
   {
     uuid: "client-mbp-preview",
@@ -207,6 +439,78 @@ let browserTrustedHosts: TrustedHostRecord[] = [
     trusted_at: new Date().toISOString(),
   },
 ];
+let browserPortRules: Record<string, PortForwardRule[]> = {};
+let browserTransfers: TransferItem[] = [];
+let browserClipboardState: ClipboardStateSnapshot = {
+  enabled: false,
+  last_seq: 0,
+  last_text_sha256: null,
+  pending_files: [],
+};
+let browserAssistIdentity: AssistDeviceIdentity = {
+  device_id: "local-host-preview",
+  nine_digit_code: "641730578",
+  spki_sha256: DEFAULT_PREVIEW_HOST_STATUS.host_spki_sha256 ?? null,
+  allow_assist: true,
+  code_mode: "temporary",
+};
+let browserAssistTicket: AssistCodeTicket | null = null;
+let browserFavorites: PartnerFavorite[] = [];
+let browserDeviceRemarks: Record<string, string> = {};
+let browserDesktopPrefs: DesktopPreferences = { ...DEFAULT_PREVIEW_DESKTOP_PREFS };
+let browserClientLockStatus: ClientLockStatus = {
+  enabled: false,
+  locked: false,
+  algorithm: "none",
+  updated_at: null,
+};
+let browserPreviewLockToken: string | null = null;
+
+/** Resets browser-only preview memory (useful in tests; never affects Tauri runtime). */
+export function resetBrowserPreviewState(): void {
+  browserServerUrl = DEFAULT_SERVER_URL;
+  browserToken = null;
+  browserUser = null;
+  browserDevices = [...DEMO_DEVICES];
+  browserHostState = { ...DEFAULT_LOCAL_HOST };
+  browserHostStatus = {
+    ...DEFAULT_PREVIEW_HOST_STATUS,
+    capabilities: {
+      ...DEFAULT_PREVIEW_HOST_STATUS.capabilities,
+      tools: { ...DEFAULT_TOOL_CAPABILITIES },
+    },
+    updated_at: new Date().toISOString(),
+  };
+  browserAuthPolicy = "lan_local_trust";
+  browserQualityPreset = "original";
+  browserActiveSession = null;
+  browserPortRules = {};
+  browserTransfers = [];
+  browserClipboardState = {
+    enabled: false,
+    last_seq: 0,
+    last_text_sha256: null,
+    pending_files: [],
+  };
+  browserAssistIdentity = {
+    device_id: "local-host-preview",
+    nine_digit_code: "641730578",
+    spki_sha256: DEFAULT_PREVIEW_HOST_STATUS.host_spki_sha256 ?? null,
+    allow_assist: true,
+    code_mode: "temporary",
+  };
+  browserAssistTicket = null;
+  browserFavorites = [];
+  browserDeviceRemarks = {};
+  browserDesktopPrefs = { ...DEFAULT_PREVIEW_DESKTOP_PREFS };
+  browserClientLockStatus = {
+    enabled: false,
+    locked: false,
+    algorithm: "none",
+    updated_at: null,
+  };
+  browserPreviewLockToken = null;
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -216,6 +520,75 @@ function formatInvokeError(err: unknown): string {
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
   return "操作失败，请稍后重试";
+}
+
+function classifyBridgeError(
+  command: string,
+  err: unknown,
+  unavailableHint?: string
+): TauriBridgeError {
+  if (err instanceof TauriBridgeError) {
+    return err;
+  }
+  const raw = formatInvokeError(err);
+  const lower = raw.toLowerCase();
+  if (
+    (lower.includes("command ") && lower.includes(" not found")) ||
+    lower.includes("unknown command") ||
+    lower.includes("not implemented") ||
+    raw.includes("尚未实现") ||
+    raw.includes("尚未启用")
+  ) {
+    return new TauriBridgeError(
+      command,
+      "command_unavailable",
+      unavailableHint ?? `接口 ${command} 当前未在本地客户端启用`,
+      err
+    );
+  }
+  if (
+    lower.includes("revoked") ||
+    raw.includes("已撤销") ||
+    raw.includes("撤销")
+  ) {
+    return new TauriBridgeError(command, "revoked", raw, err);
+  }
+  if (
+    lower.includes("unauthorized") ||
+    lower.includes("forbidden") ||
+    lower.includes("permission denied") ||
+    raw.includes("未授权") ||
+    raw.includes("未授予")
+  ) {
+    return new TauriBridgeError(command, "unauthorized", raw, err);
+  }
+  return new TauriBridgeError(command, "invoke_failed", raw, err);
+}
+
+/**
+ * Strictly executes a real Tauri IPC command when inside the desktop runtime.
+ * Never swallows errors or fabricates success responses.
+ */
+async function invokeTauriCommand<T>(
+  command: string,
+  args?: Record<string, unknown>,
+  unavailableHint?: string
+): Promise<T> {
+  try {
+    if (args !== undefined) {
+      return await invoke<T>(command, args);
+    }
+    return await invoke<T>(command);
+  } catch (err) {
+    throw classifyBridgeError(command, err, unavailableHint);
+  }
+}
+
+function generateLocalId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
 }
 
 async function browserFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -235,6 +608,10 @@ async function browserFetchJson<T>(path: string, init?: RequestInit): Promise<T>
   return (await resp.json()) as T;
 }
 
+// ---------------------------------------------------------------------------
+// Existing 33 Tauri Commands (Complete 1:1 Bridge)
+// ---------------------------------------------------------------------------
+
 export async function fetchAuthState(): Promise<AuthSessionState> {
   if (!isTauriRuntime()) {
     return {
@@ -244,7 +621,7 @@ export async function fetchAuthState(): Promise<AuthSessionState> {
       connection_state: browserToken ? "connected" : "disconnected",
     };
   }
-  return invoke<AuthSessionState>("get_auth_state");
+  return invokeTauriCommand<AuthSessionState>("get_auth_state");
 }
 
 export async function saveServerUrl(serverUrl: string): Promise<AuthSessionState> {
@@ -254,11 +631,7 @@ export async function saveServerUrl(serverUrl: string): Promise<AuthSessionState
     browserUser = null;
     return fetchAuthState();
   }
-  try {
-    return await invoke<AuthSessionState>("set_server_url", { serverUrl });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<AuthSessionState>("set_server_url", { serverUrl });
 }
 
 export async function loginAccount(account: string, password: string): Promise<AuthResponse> {
@@ -271,11 +644,7 @@ export async function loginAccount(account: string, password: string): Promise<A
     browserUser = auth.user;
     return auth;
   }
-  try {
-    return await invoke<AuthResponse>("login_account", { account, password });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<AuthResponse>("login_account", { account, password });
 }
 
 export async function registerAccount(
@@ -293,51 +662,52 @@ export async function registerAccount(
     browserUser = auth.user;
     return auth;
   }
-  try {
-    return await invoke<AuthResponse>("register_account", {
-      account,
-      password,
-      displayName: trimmedName,
-    });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<AuthResponse>("register_account", {
+    account,
+    password,
+    displayName: trimmedName,
+  });
 }
 
 export async function logoutAccount(): Promise<void> {
   if (!isTauriRuntime()) {
     browserToken = null;
     browserUser = null;
+    browserActiveSession = null;
     return;
   }
-  await invoke("logout_account");
+  await invokeTauriCommand<void>("logout_account");
 }
 
 export async function createQrLogin(): Promise<QrSessionCreateResponse> {
   if (!isTauriRuntime()) {
     return browserFetchJson<QrSessionCreateResponse>("/api/v1/auth/qr", { method: "POST" });
   }
-  try {
-    return await invoke<QrSessionCreateResponse>("create_qr_login");
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<QrSessionCreateResponse>("create_qr_login");
 }
 
 export async function pollQrLogin(qrId: string): Promise<QrSessionStatusResponse> {
   if (!isTauriRuntime()) {
-    const status = await browserFetchJson<QrSessionStatusResponse>(`/api/v1/auth/qr/${qrId}`);
+    const status = await browserFetchJson<QrSessionStatusResponse>(
+      `/api/v1/auth/qr/${encodeURIComponent(qrId)}`
+    );
     if (status.auth) {
       browserToken = status.auth.access_token;
       browserUser = status.auth.user;
     }
     return status;
   }
-  try {
-    return await invoke<QrSessionStatusResponse>("poll_qr_login", { qrId });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
+  return invokeTauriCommand<QrSessionStatusResponse>("poll_qr_login", { qrId });
+}
+
+export async function confirmQrLogin(qrId: string): Promise<QrSessionConfirmResponse> {
+  if (!isTauriRuntime()) {
+    return browserFetchJson<QrSessionConfirmResponse>(
+      `/api/v1/auth/qr/${encodeURIComponent(qrId)}/confirm`,
+      { method: "POST" }
+    );
   }
+  return invokeTauriCommand<QrSessionConfirmResponse>("confirm_qr_login", { qrId });
 }
 
 export async function fetchDevices(): Promise<DeviceInfo[]> {
@@ -351,23 +721,19 @@ export async function fetchDevices(): Promise<DeviceInfo[]> {
     }
     return [...browserDevices];
   }
-  return invoke<DeviceInfo[]>("get_devices");
+  return invokeTauriCommand<DeviceInfo[]>("get_devices");
 }
 
 export async function refreshDevices(): Promise<DeviceInfo[]> {
   if (!isTauriRuntime()) {
     return fetchDevices();
   }
-  try {
-    return await invoke<DeviceInfo[]>("refresh_devices");
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<DeviceInfo[]>("refresh_devices");
 }
 
 export async function fetchLocalHostState(): Promise<LocalHostState> {
-  if (!isTauriRuntime()) return browserHostState;
-  return invoke<LocalHostState>("get_local_host_state");
+  if (!isTauriRuntime()) return { ...browserHostState };
+  return invokeTauriCommand<LocalHostState>("get_local_host_state");
 }
 
 export async function updateAllowRemote(allow: boolean): Promise<LocalHostState> {
@@ -383,47 +749,31 @@ export async function updateAllowRemote(allow: boolean): Promise<LocalHostState>
         : "已停止本机被控服务，当前仅主控模式",
       updated_at: new Date().toISOString(),
     };
-    return browserHostState;
+    return { ...browserHostState };
   }
-  try {
-    return await invoke<LocalHostState>("set_allow_remote", { allow });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<LocalHostState>("set_allow_remote", { allow });
 }
 
 export async function fetchHostStatus(): Promise<HostRuntimeStatus> {
   if (!isTauriRuntime()) {
-    return browserHostStatus;
+    return { ...browserHostStatus };
   }
-  try {
-    return await invoke<HostRuntimeStatus>("get_host_status");
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<HostRuntimeStatus>("get_host_status");
 }
 
 export async function recheckHost(): Promise<HostRuntimeStatus> {
   if (!isTauriRuntime()) {
     browserHostStatus = { ...browserHostStatus, updated_at: new Date().toISOString() };
-    return browserHostStatus;
+    return { ...browserHostStatus };
   }
-  try {
-    return await invoke<HostRuntimeStatus>("recheck_host");
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<HostRuntimeStatus>("recheck_host");
 }
 
 export async function listTrustedClients(): Promise<PairedEngineClient[]> {
   if (!isTauriRuntime()) {
     return [...browserTrustedClients];
   }
-  try {
-    return await invoke<PairedEngineClient[]>("list_trusted_clients");
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<PairedEngineClient[]>("list_trusted_clients");
 }
 
 export async function updateClientPermission(
@@ -439,15 +789,11 @@ export async function updateClientPermission(
     );
     return;
   }
-  try {
-    await invoke("update_client_permission", {
-      uuid,
-      permission,
-      alwaysUseVirtualDisplay,
-    });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  await invokeTauriCommand<void>("update_client_permission", {
+    uuid,
+    permission,
+    alwaysUseVirtualDisplay,
+  });
 }
 
 export async function revokeClient(uuid: string): Promise<void> {
@@ -455,11 +801,7 @@ export async function revokeClient(uuid: string): Promise<void> {
     browserTrustedClients = browserTrustedClients.filter((client) => client.uuid !== uuid);
     return;
   }
-  try {
-    await invoke("revoke_client", { uuid });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  await invokeTauriCommand<void>("revoke_client", { uuid });
 }
 
 export async function disconnectHostSession(uuid: string | null = null): Promise<void> {
@@ -467,25 +809,31 @@ export async function disconnectHostSession(uuid: string | null = null): Promise
     browserHostStatus = { ...browserHostStatus, active_sessions: 0 };
     return;
   }
-  try {
-    await invoke("disconnect_host_session", { uuid });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
+  await invokeTauriCommand<void>("disconnect_host_session", { uuid });
+}
+
+export async function sendHostSas(): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (!browserHostState.allow_remote) {
+      throw new TauriBridgeError(
+        "send_host_sas",
+        "not_supported_in_preview",
+        "本机被控服务未开启，无法发送安全注意序列 (Ctrl+Alt+Del)"
+      );
+    }
+    return;
   }
+  await invokeTauriCommand<void>("send_host_sas");
 }
 
 export async function openPermissionSettings(kind: PermissionKind): Promise<void> {
   if (!isTauriRuntime()) return;
-  try {
-    await invoke("open_permission_settings", { kind });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  await invokeTauriCommand<void>("open_permission_settings", { kind });
 }
 
 export async function fetchAuthPolicy(): Promise<RemoteAuthPolicy> {
   if (!isTauriRuntime()) return browserAuthPolicy;
-  return invoke<RemoteAuthPolicy>("get_auth_policy");
+  return invokeTauriCommand<RemoteAuthPolicy>("get_auth_policy");
 }
 
 export async function updateAuthPolicy(policy: RemoteAuthPolicy): Promise<RemoteAuthPolicy> {
@@ -493,18 +841,14 @@ export async function updateAuthPolicy(policy: RemoteAuthPolicy): Promise<Remote
     browserAuthPolicy = policy;
     return policy;
   }
-  try {
-    return await invoke<RemoteAuthPolicy>("set_auth_policy", { policy });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<RemoteAuthPolicy>("set_auth_policy", { policy });
 }
 
 export async function listTrustedHosts(): Promise<TrustedHostRecord[]> {
   if (!isTauriRuntime()) {
     return [...browserTrustedHosts];
   }
-  return invoke<TrustedHostRecord[]>("list_trusted_hosts");
+  return invokeTauriCommand<TrustedHostRecord[]>("list_trusted_hosts");
 }
 
 export async function removeTrustedHost(deviceId: string): Promise<void> {
@@ -512,11 +856,7 @@ export async function removeTrustedHost(deviceId: string): Promise<void> {
     browserTrustedHosts = browserTrustedHosts.filter((h) => h.device_id !== deviceId);
     return;
   }
-  try {
-    await invoke("remove_trusted_host", { deviceId });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  await invokeTauriCommand<void>("remove_trusted_host", { deviceId });
 }
 
 export async function createLanPairCode(
@@ -535,15 +875,12 @@ export async function createLanPairCode(
       qr_uri: `linkpulse://pair?v=1&id=${browserHostState.device_id ?? "local"}&ip=${browserHostState.local_ip}&cp=48191&code=${code}&fp=${spki}`,
       host_device_id: browserHostState.device_id ?? "local",
       host_spki_sha256: spki,
-      permission: preset === "view_only" ? { ...VIEW_ONLY_PERMISSION } : { ...FULL_CONTROL_PERMISSION },
+      permission:
+        preset === "view_only" ? { ...VIEW_ONLY_PERMISSION } : { ...FULL_CONTROL_PERMISSION },
       expires_at: new Date(Date.now() + 180_000).toISOString(),
     };
   }
-  try {
-    return await invoke<LanTrustCodeTicket>("create_lan_pair_code", { preset });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<LanTrustCodeTicket>("create_lan_pair_code", { preset });
 }
 
 export async function redeemLanPairCode(
@@ -586,9 +923,7 @@ export async function redeemLanPairCode(
         chroma_444: true,
         virtual_display: record.os === "windows",
       },
-      candidates: [
-        { type: "lan_ipv4", addr: `${cleanAddr}:48189`, priority: 100 },
-      ],
+      candidates: [{ type: "lan_ipv4", addr: `${cleanAddr}:48189`, priority: 100 }],
       allow_remote: true,
       is_self: false,
       is_trusted: true,
@@ -601,14 +936,10 @@ export async function redeemLanPairCode(
     ];
     return record;
   }
-  try {
-    return await invoke<TrustedHostRecord>("redeem_lan_pair_code", {
-      targetAddr: targetAddr?.trim() || null,
-      code,
-    });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<TrustedHostRecord>("redeem_lan_pair_code", {
+    targetAddr: targetAddr?.trim() || null,
+    code,
+  });
 }
 
 export async function respondLanPair(
@@ -616,58 +947,62 @@ export async function respondLanPair(
   decision: LanPairDecision
 ): Promise<void> {
   if (!isTauriRuntime()) return;
-  try {
-    await invoke("respond_lan_pair", { requestId, decision });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  await invokeTauriCommand<void>("respond_lan_pair", { requestId, decision });
 }
 
 export async function fetchQualityPreset(): Promise<QualityPreset> {
-  if (!isTauriRuntime()) return "original";
-  return invoke<QualityPreset>("get_quality_preset");
+  if (!isTauriRuntime()) return browserQualityPreset;
+  return invokeTauriCommand<QualityPreset>("get_quality_preset");
 }
 
 export async function updateQualityPreset(quality: QualityPreset): Promise<QualityPreset> {
-  if (!isTauriRuntime()) return quality;
-  try {
-    return await invoke<QualityPreset>("set_quality_preset", { quality });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
+  if (!isTauriRuntime()) {
+    browserQualityPreset = quality;
+    return quality;
   }
+  return invokeTauriCommand<QualityPreset>("set_quality_preset", { quality });
+}
+
+export async function getActiveSession(): Promise<NativeSessionDescriptor | null> {
+  if (!isTauriRuntime()) {
+    return browserActiveSession ? { ...browserActiveSession } : null;
+  }
+  return invokeTauriCommand<NativeSessionDescriptor | null>("get_active_session");
 }
 
 export async function startRemoteSession(
   request: SessionRequest
 ): Promise<NativeSessionDescriptor> {
   if (!isTauriRuntime()) {
-    return {
-      session_id: "browser-preview",
+    const descriptor: NativeSessionDescriptor = {
+      session_id: generateLocalId("preview-session"),
       target_device_id: request.target_device_id,
       quality: request.quality,
       backend: "headless_prototype",
       view_only: request.view_only,
       virtual_display: request.virtual_display,
     };
+    browserActiveSession = descriptor;
+    return { ...descriptor };
   }
-  try {
-    return await invoke<NativeSessionDescriptor>("start_remote_session", { request });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<NativeSessionDescriptor>("start_remote_session", { request });
 }
 
 export async function stopRemoteSession(): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke("stop_remote_session");
+  if (!isTauriRuntime()) {
+    browserActiveSession = null;
+    return;
+  }
+  await invokeTauriCommand<void>("stop_remote_session");
 }
 
 export async function sendWakeOnLan(deviceId: string): Promise<WakeDeviceResponse> {
   if (!isTauriRuntime()) {
     if (browserToken) {
-      return browserFetchJson<WakeDeviceResponse>(`/api/v1/devices/${deviceId}/wake`, {
-        method: "POST",
-      });
+      return browserFetchJson<WakeDeviceResponse>(
+        `/api/v1/devices/${encodeURIComponent(deviceId)}/wake`,
+        { method: "POST" }
+      );
     }
     return {
       target_device_id: deviceId,
@@ -675,33 +1010,617 @@ export async function sendWakeOnLan(deviceId: string): Promise<WakeDeviceRespons
       message: `已向 ${deviceId} 广播局域网 WOL 魔术包（预览模式）`,
     };
   }
-  try {
-    return await invoke<WakeDeviceResponse>("wake_device", { deviceId });
-  } catch (err) {
-    throw new Error(formatInvokeError(err));
-  }
+  return invokeTauriCommand<WakeDeviceResponse>("wake_device", { deviceId });
 }
 
-export async function subscribeEngineEvents(handlers: {
+// ---------------------------------------------------------------------------
+// Frozen v3 Typed IPC Bridges (Strict Tauri Runtime, Graceful Error Typing)
+// ---------------------------------------------------------------------------
+
+// 1. Remote PTY Terminal (`terminal*`)
+
+export async function terminalOpen(request: TerminalOpenRequest): Promise<TerminalSessionInfo> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "terminal_open",
+      "not_supported_in_preview",
+      "纯浏览器预览模式无法创建远端 PTY 终端，请在桌面客户端中运行"
+    );
+  }
+  return invokeTauriCommand<TerminalSessionInfo>(
+    "terminal_open",
+    { request },
+    "远端终端服务尚未在当前客户端启用"
+  );
+}
+
+export async function terminalWrite(terminalId: string, dataB64: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "terminal_write",
+      "not_supported_in_preview",
+      "纯浏览器预览模式不支持写入远端终端"
+    );
+  }
+  await invokeTauriCommand<void>(
+    "terminal_write",
+    { terminalId, dataB64 },
+    "远端终端服务尚未在当前客户端启用"
+  );
+}
+
+export async function terminalResize(
+  terminalId: string,
+  cols: number,
+  rows: number
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "terminal_resize",
+      "not_supported_in_preview",
+      "纯浏览器预览模式不支持调整远端终端尺寸"
+    );
+  }
+  await invokeTauriCommand<void>(
+    "terminal_resize",
+    { terminalId, cols, rows },
+    "远端终端服务尚未在当前客户端启用"
+  );
+}
+
+export async function terminalClose(terminalId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "terminal_close",
+      "not_supported_in_preview",
+      "纯浏览器预览模式不支持关闭远端终端"
+    );
+  }
+  await invokeTauriCommand<void>(
+    "terminal_close",
+    { terminalId },
+    "远端终端服务尚未在当前客户端启用"
+  );
+}
+
+// 2. TCP Port Forwarding (`portForward*`)
+
+export async function portForwardList(targetDeviceId: string): Promise<PortForwardRule[]> {
+  if (!isTauriRuntime()) {
+    return [...(browserPortRules[targetDeviceId] ?? [])];
+  }
+  return invokeTauriCommand<PortForwardRule[]>(
+    "port_forward_list",
+    { targetDeviceId },
+    "端口映射服务尚未在当前客户端启用"
+  );
+}
+
+export async function portForwardUpsert(
+  targetDeviceId: string,
+  rule: PortForwardRule
+): Promise<PortForwardRule> {
+  if (!isTauriRuntime()) {
+    const existing = browserPortRules[targetDeviceId] ?? [];
+    const normalized: PortForwardRule = {
+      ...rule,
+      local_bind: rule.local_bind || "127.0.0.1",
+    };
+    browserPortRules[targetDeviceId] = [
+      ...existing.filter((item) => item.id !== normalized.id),
+      normalized,
+    ];
+    return { ...normalized };
+  }
+  return invokeTauriCommand<PortForwardRule>(
+    "port_forward_upsert",
+    { targetDeviceId, rule },
+    "端口映射服务尚未在当前客户端启用"
+  );
+}
+
+export async function portForwardRemove(
+  targetDeviceId: string,
+  ruleId: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    const existing = browserPortRules[targetDeviceId] ?? [];
+    browserPortRules[targetDeviceId] = existing.filter((item) => item.id !== ruleId);
+    return;
+  }
+  await invokeTauriCommand<void>(
+    "port_forward_remove",
+    { targetDeviceId, ruleId },
+    "端口映射服务尚未在当前客户端启用"
+  );
+}
+
+// 3. Bidirectional Clipboard (`clipboard*`)
+
+export async function clipboardGetState(
+  targetDeviceId: string | null = null
+): Promise<ClipboardStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      ...browserClipboardState,
+      pending_files: [...browserClipboardState.pending_files],
+    };
+  }
+  return invokeTauriCommand<ClipboardStateSnapshot>(
+    "clipboard_get_state",
+    { targetDeviceId },
+    "剪贴板同步服务尚未在当前客户端启用"
+  );
+}
+
+export async function clipboardSyncText(targetDeviceId: string, text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    browserClipboardState = {
+      ...browserClipboardState,
+      last_seq: browserClipboardState.last_seq + 1,
+    };
+    return;
+  }
+  await invokeTauriCommand<void>(
+    "clipboard_sync_text",
+    { targetDeviceId, text },
+    "剪贴板同步服务尚未在当前客户端启用"
+  );
+}
+
+export async function clipboardOfferFiles(
+  targetDeviceId: string,
+  files: ClipboardFileDescriptor[]
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    browserClipboardState = {
+      ...browserClipboardState,
+      last_seq: browserClipboardState.last_seq + 1,
+      pending_files: [...files],
+    };
+    return;
+  }
+  await invokeTauriCommand<void>(
+    "clipboard_offer_files",
+    { targetDeviceId, files },
+    "剪贴板文件同步尚未在当前客户端启用"
+  );
+}
+
+export async function clipboardRequestFiles(
+  targetDeviceId: string,
+  descriptorIds: string[],
+  localDir: string
+): Promise<TransferItem[]> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "clipboard_request_files",
+      "not_supported_in_preview",
+      "纯浏览器预览模式无法拉取剪贴板文件，请在桌面客户端中运行"
+    );
+  }
+  return invokeTauriCommand<TransferItem[]>(
+    "clipboard_request_files",
+    { targetDeviceId, descriptorIds, localDir },
+    "剪贴板文件同步尚未在当前客户端启用"
+  );
+}
+
+// 4. Unified File Transfer (`fileTransfer*`)
+
+export async function fileTransferListDir(
+  targetDeviceId: string,
+  remotePath: string
+): Promise<RemoteDirEntry[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invokeTauriCommand<RemoteDirEntry[]>(
+    "file_transfer_list_dir",
+    { targetDeviceId, remotePath },
+    "远端文件浏览服务尚未在当前客户端启用"
+  );
+}
+
+export async function fileTransferListQueue(
+  targetDeviceId: string | null = null
+): Promise<TransferItem[]> {
+  if (!isTauriRuntime()) {
+    return [...browserTransfers];
+  }
+  return invokeTauriCommand<TransferItem[]>(
+    "file_transfer_list_queue",
+    { targetDeviceId },
+    "文件传输队列服务尚未在当前客户端启用"
+  );
+}
+
+export async function fileTransferStart(
+  targetDeviceId: string,
+  request: TransferRequest
+): Promise<TransferItem> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "file_transfer_start",
+      "not_supported_in_preview",
+      "纯浏览器预览模式不支持真实文件传输，请在桌面客户端中运行"
+    );
+  }
+  return invokeTauriCommand<TransferItem>(
+    "file_transfer_start",
+    { targetDeviceId, request },
+    "文件传输服务尚未在当前客户端启用"
+  );
+}
+
+export async function fileTransferPause(transferId: string): Promise<TransferItem> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "file_transfer_pause",
+      "not_supported_in_preview",
+      "纯浏览器预览模式不支持暂停传输任务"
+    );
+  }
+  return invokeTauriCommand<TransferItem>(
+    "file_transfer_pause",
+    { transferId },
+    "文件传输服务尚未在当前客户端启用"
+  );
+}
+
+export async function fileTransferResume(transferId: string): Promise<TransferItem> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "file_transfer_resume",
+      "not_supported_in_preview",
+      "纯浏览器预览模式不支持恢复传输任务"
+    );
+  }
+  return invokeTauriCommand<TransferItem>(
+    "file_transfer_resume",
+    { transferId },
+    "文件传输服务尚未在当前客户端启用"
+  );
+}
+
+export async function fileTransferCancel(
+  transferId: string,
+  reason: string | null = null
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    browserTransfers = browserTransfers.filter((t) => t.transfer_id !== transferId);
+    return;
+  }
+  await invokeTauriCommand<void>(
+    "file_transfer_cancel",
+    { transferId, reason },
+    "文件传输服务尚未在当前客户端启用"
+  );
+}
+
+// 5. Remote Assist (`assist*`)
+
+export async function assistGetIdentity(): Promise<AssistDeviceIdentity> {
+  if (!isTauriRuntime()) {
+    return { ...browserAssistIdentity };
+  }
+  return invokeTauriCommand<AssistDeviceIdentity>(
+    "assist_get_identity",
+    undefined,
+    "远程协助模块尚未在当前客户端启用"
+  );
+}
+
+export async function assistSetConfig(
+  allowAssist: boolean,
+  codeMode: AssistCodeMode
+): Promise<AssistDeviceIdentity> {
+  if (!isTauriRuntime()) {
+    browserAssistIdentity = {
+      ...browserAssistIdentity,
+      allow_assist: allowAssist,
+      code_mode: codeMode,
+    };
+    return { ...browserAssistIdentity };
+  }
+  return invokeTauriCommand<AssistDeviceIdentity>(
+    "assist_set_config",
+    { allowAssist, codeMode },
+    "远程协助模块尚未在当前客户端启用"
+  );
+}
+
+export async function assistCreateTicket(
+  allowedPermissions: SessionPermission = SESSION_PERMISSION_VIEW_ONLY,
+  maxDurationSecs = 1800
+): Promise<AssistCodeTicket> {
+  if (!isTauriRuntime()) {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let tempCode = "";
+    for (let i = 0; i < 6; i += 1) {
+      tempCode += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    const ticket: AssistCodeTicket = {
+      assist_id: generateLocalId("assist"),
+      device_id: browserAssistIdentity.device_id,
+      nine_digit_code: browserAssistIdentity.nine_digit_code,
+      temp_code: tempCode,
+      expires_at: new Date(Date.now() + maxDurationSecs * 1000).toISOString(),
+      allowed_permissions: {
+        view: allowedPermissions.view,
+        input: allowedPermissions.input,
+        tools: { ...allowedPermissions.tools },
+      },
+      max_duration_secs: maxDurationSecs,
+    };
+    browserAssistTicket = ticket;
+    return { ...ticket };
+  }
+  return invokeTauriCommand<AssistCodeTicket>(
+    "assist_create_ticket",
+    { allowedPermissions, maxDurationSecs },
+    "远程协助临时验证码服务尚未在当前客户端启用"
+  );
+}
+
+export async function assistRedeem(
+  request: AssistRedeemRequest
+): Promise<AssistRedeemResponse> {
+  if (!isTauriRuntime()) {
+    throw new TauriBridgeError(
+      "assist_redeem",
+      "not_supported_in_preview",
+      "纯浏览器预览模式不支持兑换远程协助凭据，请在桌面客户端中运行"
+    );
+  }
+  return invokeTauriCommand<AssistRedeemResponse>(
+    "assist_redeem",
+    { request },
+    "远程协助兑换服务尚未在当前客户端启用"
+  );
+}
+
+export async function assistRevokeTicket(assistId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (browserAssistTicket?.assist_id === assistId) {
+      browserAssistTicket = null;
+    }
+    return;
+  }
+  await invokeTauriCommand<void>(
+    "assist_revoke_ticket",
+    { assistId },
+    "远程协助撤销服务尚未在当前客户端启用"
+  );
+}
+
+// 6. Partner Favorites (`favorite*`)
+
+export async function favoriteList(): Promise<PartnerFavorite[]> {
+  if (!isTauriRuntime()) {
+    return [...browserFavorites];
+  }
+  return invokeTauriCommand<PartnerFavorite[]>(
+    "favorite_list",
+    undefined,
+    "收藏伙伴服务尚未在当前客户端启用"
+  );
+}
+
+export async function favoriteAdd(
+  favorite: Omit<PartnerFavorite, "added_at"> & { added_at?: string }
+): Promise<PartnerFavorite> {
+  if (!isTauriRuntime()) {
+    const entry: PartnerFavorite = {
+      ...favorite,
+      added_at: favorite.added_at ?? new Date().toISOString(),
+    };
+    browserFavorites = [
+      entry,
+      ...browserFavorites.filter((item) => item.device_id !== entry.device_id),
+    ];
+    return { ...entry };
+  }
+  return invokeTauriCommand<PartnerFavorite>(
+    "favorite_add",
+    { favorite },
+    "收藏伙伴服务尚未在当前客户端启用"
+  );
+}
+
+export async function favoriteRemove(deviceId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    browserFavorites = browserFavorites.filter((item) => item.device_id !== deviceId);
+    return;
+  }
+  await invokeTauriCommand<void>(
+    "favorite_remove",
+    { deviceId },
+    "收藏伙伴服务尚未在当前客户端启用"
+  );
+}
+
+// 7. Device Remarks (`deviceRemark*`)
+
+export async function deviceRemarkList(): Promise<Record<string, string>> {
+  if (!isTauriRuntime()) {
+    return { ...browserDeviceRemarks };
+  }
+  return invokeTauriCommand<Record<string, string>>(
+    "device_remark_list",
+    undefined,
+    "设备备注服务尚未在当前客户端启用"
+  );
+}
+
+export async function deviceRemarkSet(
+  deviceId: string,
+  request: DeviceRemarkRequest
+): Promise<DeviceRemarkRecord> {
+  if (!isTauriRuntime()) {
+    const clean = request.remark.trim();
+    browserDeviceRemarks[deviceId] = clean;
+    return {
+      device_id: deviceId,
+      remark: clean,
+      updated_at: new Date().toISOString(),
+    };
+  }
+  return invokeTauriCommand<DeviceRemarkRecord>(
+    "device_remark_set",
+    { deviceId, request },
+    "设备备注服务尚未在当前客户端启用"
+  );
+}
+
+export async function deviceRemarkRemove(deviceId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    delete browserDeviceRemarks[deviceId];
+    return;
+  }
+  await invokeTauriCommand<void>(
+    "device_remark_remove",
+    { deviceId },
+    "设备备注服务尚未在当前客户端启用"
+  );
+}
+
+// 8. Desktop Persistent Preferences (`desktopPrefs*`)
+
+export async function desktopPrefsGet(): Promise<DesktopPreferences> {
+  if (!isTauriRuntime()) {
+    return { ...browserDesktopPrefs };
+  }
+  return invokeTauriCommand<DesktopPreferences>(
+    "desktop_prefs_get",
+    undefined,
+    "桌面偏好配置服务尚未在当前客户端启用"
+  );
+}
+
+export async function desktopPrefsUpdate(
+  patch: Partial<DesktopPreferences>
+): Promise<DesktopPreferences> {
+  if (!isTauriRuntime()) {
+    browserDesktopPrefs = { ...browserDesktopPrefs, ...patch };
+    return { ...browserDesktopPrefs };
+  }
+  return invokeTauriCommand<DesktopPreferences>(
+    "desktop_prefs_update",
+    { patch },
+    "桌面偏好配置服务尚未在当前客户端启用"
+  );
+}
+
+// 9. Client Lock (`clientLock*`)
+
+export async function clientLockStatus(): Promise<ClientLockStatus> {
+  if (!isTauriRuntime()) {
+    return { ...browserClientLockStatus };
+  }
+  return invokeTauriCommand<ClientLockStatus>(
+    "client_lock_status",
+    undefined,
+    "客户端锁定服务尚未在当前客户端启用"
+  );
+}
+
+export async function clientLockSetPassword(password: string): Promise<ClientLockStatus> {
+  if (!isTauriRuntime()) {
+    browserPreviewLockToken = password;
+    browserClientLockStatus = {
+      enabled: true,
+      locked: false,
+      algorithm: "none",
+      updated_at: new Date().toISOString(),
+    };
+    return { ...browserClientLockStatus };
+  }
+  return invokeTauriCommand<ClientLockStatus>(
+    "client_lock_set_password",
+    { password },
+    "客户端锁定服务尚未在当前客户端启用"
+  );
+}
+
+export async function clientLockVerify(password: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const matched = browserPreviewLockToken !== null && browserPreviewLockToken === password;
+    if (matched) {
+      browserClientLockStatus = { ...browserClientLockStatus, locked: false };
+    }
+    return matched;
+  }
+  return invokeTauriCommand<boolean>(
+    "client_lock_verify",
+    { password },
+    "客户端锁定校验服务尚未在当前客户端启用"
+  );
+}
+
+export async function clientLockClear(currentPassword: string): Promise<ClientLockStatus> {
+  if (!isTauriRuntime()) {
+    if (browserPreviewLockToken !== null && browserPreviewLockToken !== currentPassword) {
+      throw new TauriBridgeError(
+        "client_lock_clear",
+        "unauthorized",
+        "当前锁定密码不正确"
+      );
+    }
+    browserPreviewLockToken = null;
+    browserClientLockStatus = {
+      enabled: false,
+      locked: false,
+      algorithm: "none",
+      updated_at: new Date().toISOString(),
+    };
+    return { ...browserClientLockStatus };
+  }
+  return invokeTauriCommand<ClientLockStatus>(
+    "client_lock_clear",
+    { currentPassword },
+    "客户端锁定服务尚未在当前客户端启用"
+  );
+}
+
+export async function clientLockNow(): Promise<ClientLockStatus> {
+  if (!isTauriRuntime()) {
+    if (!browserClientLockStatus.enabled) {
+      throw new TauriBridgeError(
+        "client_lock_now",
+        "invoke_failed",
+        "尚未设置客户端锁定密码"
+      );
+    }
+    browserClientLockStatus = { ...browserClientLockStatus, locked: true };
+    return { ...browserClientLockStatus };
+  }
+  return invokeTauriCommand<ClientLockStatus>(
+    "client_lock_now",
+    undefined,
+    "客户端锁定服务尚未在当前客户端启用"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Real-Time Engine Event Subscription (All 9 Events with Guaranteed Cleanup)
+// ---------------------------------------------------------------------------
+
+export interface EngineEventHandlers {
   onDevicesUpdated: (devices: DeviceInfo[]) => void;
   onHostStateUpdated: (host: LocalHostState) => void;
   onConnectionStateChanged: (state: ConnectionState) => void;
-  onWolExecuted?: (payload: { target_device_id: string; mac_address: string }) => void;
-  onSessionStatus?: (payload: {
-    session_id: string;
-    target_device_id: string;
-    phase: string;
-    message: string;
-  }) => void;
-  onSessionEnded?: (payload: {
-    session_id: string;
-    target_device_id: string;
-    reason: string;
-  }) => void;
+  onWolExecuted?: (payload: WolExecutedEvent) => void;
+  onSessionStatus?: (payload: SessionStatusEvent) => void;
+  onSessionEnded?: (payload: SessionEndedEvent) => void;
   onHostRuntimeStatus?: (status: HostRuntimeStatus) => void;
   onHostNotice?: (message: string) => void;
   onLanPairIncoming?: (request: LanPairIncomingEvent) => void;
-}): Promise<() => void> {
+}
+
+export async function subscribeEngineEvents(
+  handlers: EngineEventHandlers
+): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
@@ -716,25 +1635,13 @@ export async function subscribeEngineEvents(handlers: {
     listen<ConnectionState>("linkpulse://connection-state", (event) => {
       handlers.onConnectionStateChanged(event.payload);
     }),
-    listen<{ target_device_id: string; mac_address: string }>(
-      "linkpulse://wol-executed",
-      (event) => {
-        handlers.onWolExecuted?.(event.payload);
-      }
-    ),
-    listen<{
-      session_id: string;
-      target_device_id: string;
-      phase: string;
-      message: string;
-    }>("linkpulse://session-status", (event) => {
+    listen<WolExecutedEvent>("linkpulse://wol-executed", (event) => {
+      handlers.onWolExecuted?.(event.payload);
+    }),
+    listen<SessionStatusEvent>("linkpulse://session-status", (event) => {
       handlers.onSessionStatus?.(event.payload);
     }),
-    listen<{
-      session_id: string;
-      target_device_id: string;
-      reason: string;
-    }>("linkpulse://session-ended", (event) => {
+    listen<SessionEndedEvent>("linkpulse://session-ended", (event) => {
       handlers.onSessionEnded?.(event.payload);
     }),
     listen<HostRuntimeStatus>("linkpulse://host-runtime-status", (event) => {
@@ -760,7 +1667,10 @@ export async function subscribeEngineEvents(handlers: {
     }
   }
 
+  let cleaned = false;
   const cleanupAll = () => {
+    if (cleaned) return;
+    cleaned = true;
     for (const unlisten of unlisteners) {
       try {
         unlisten();
@@ -777,3 +1687,149 @@ export async function subscribeEngineEvents(handlers: {
 
   return cleanupAll;
 }
+
+export interface DesktopBridge {
+  isTauriRuntime: typeof isTauriRuntime;
+  fetchAuthState: typeof fetchAuthState;
+  saveServerUrl: typeof saveServerUrl;
+  loginAccount: typeof loginAccount;
+  registerAccount: typeof registerAccount;
+  logoutAccount: typeof logoutAccount;
+  createQrLogin: typeof createQrLogin;
+  pollQrLogin: typeof pollQrLogin;
+  confirmQrLogin: typeof confirmQrLogin;
+  fetchDevices: typeof fetchDevices;
+  refreshDevices: typeof refreshDevices;
+  fetchLocalHostState: typeof fetchLocalHostState;
+  updateAllowRemote: typeof updateAllowRemote;
+  fetchHostStatus: typeof fetchHostStatus;
+  recheckHost: typeof recheckHost;
+  listTrustedClients: typeof listTrustedClients;
+  updateClientPermission: typeof updateClientPermission;
+  revokeClient: typeof revokeClient;
+  disconnectHostSession: typeof disconnectHostSession;
+  sendHostSas: typeof sendHostSas;
+  openPermissionSettings: typeof openPermissionSettings;
+  fetchAuthPolicy: typeof fetchAuthPolicy;
+  updateAuthPolicy: typeof updateAuthPolicy;
+  listTrustedHosts: typeof listTrustedHosts;
+  removeTrustedHost: typeof removeTrustedHost;
+  createLanPairCode: typeof createLanPairCode;
+  redeemLanPairCode: typeof redeemLanPairCode;
+  respondLanPair: typeof respondLanPair;
+  fetchQualityPreset: typeof fetchQualityPreset;
+  updateQualityPreset: typeof updateQualityPreset;
+  getActiveSession: typeof getActiveSession;
+  startRemoteSession: typeof startRemoteSession;
+  stopRemoteSession: typeof stopRemoteSession;
+  sendWakeOnLan: typeof sendWakeOnLan;
+  terminalOpen: typeof terminalOpen;
+  terminalWrite: typeof terminalWrite;
+  terminalResize: typeof terminalResize;
+  terminalClose: typeof terminalClose;
+  portForwardList: typeof portForwardList;
+  portForwardUpsert: typeof portForwardUpsert;
+  portForwardRemove: typeof portForwardRemove;
+  clipboardGetState: typeof clipboardGetState;
+  clipboardSyncText: typeof clipboardSyncText;
+  clipboardOfferFiles: typeof clipboardOfferFiles;
+  clipboardRequestFiles: typeof clipboardRequestFiles;
+  fileTransferListDir: typeof fileTransferListDir;
+  fileTransferListQueue: typeof fileTransferListQueue;
+  fileTransferStart: typeof fileTransferStart;
+  fileTransferPause: typeof fileTransferPause;
+  fileTransferResume: typeof fileTransferResume;
+  fileTransferCancel: typeof fileTransferCancel;
+  assistGetIdentity: typeof assistGetIdentity;
+  assistSetConfig: typeof assistSetConfig;
+  assistCreateTicket: typeof assistCreateTicket;
+  assistRedeem: typeof assistRedeem;
+  assistRevokeTicket: typeof assistRevokeTicket;
+  favoriteList: typeof favoriteList;
+  favoriteAdd: typeof favoriteAdd;
+  favoriteRemove: typeof favoriteRemove;
+  deviceRemarkList: typeof deviceRemarkList;
+  deviceRemarkSet: typeof deviceRemarkSet;
+  deviceRemarkRemove: typeof deviceRemarkRemove;
+  desktopPrefsGet: typeof desktopPrefsGet;
+  desktopPrefsUpdate: typeof desktopPrefsUpdate;
+  clientLockStatus: typeof clientLockStatus;
+  clientLockSetPassword: typeof clientLockSetPassword;
+  clientLockVerify: typeof clientLockVerify;
+  clientLockClear: typeof clientLockClear;
+  clientLockNow: typeof clientLockNow;
+  subscribeEngineEvents: typeof subscribeEngineEvents;
+}
+
+export const tauriBridge: DesktopBridge = {
+  isTauriRuntime,
+  fetchAuthState,
+  saveServerUrl,
+  loginAccount,
+  registerAccount,
+  logoutAccount,
+  createQrLogin,
+  pollQrLogin,
+  confirmQrLogin,
+  fetchDevices,
+  refreshDevices,
+  fetchLocalHostState,
+  updateAllowRemote,
+  fetchHostStatus,
+  recheckHost,
+  listTrustedClients,
+  updateClientPermission,
+  revokeClient,
+  disconnectHostSession,
+  sendHostSas,
+  openPermissionSettings,
+  fetchAuthPolicy,
+  updateAuthPolicy,
+  listTrustedHosts,
+  removeTrustedHost,
+  createLanPairCode,
+  redeemLanPairCode,
+  respondLanPair,
+  fetchQualityPreset,
+  updateQualityPreset,
+  getActiveSession,
+  startRemoteSession,
+  stopRemoteSession,
+  sendWakeOnLan,
+  terminalOpen,
+  terminalWrite,
+  terminalResize,
+  terminalClose,
+  portForwardList,
+  portForwardUpsert,
+  portForwardRemove,
+  clipboardGetState,
+  clipboardSyncText,
+  clipboardOfferFiles,
+  clipboardRequestFiles,
+  fileTransferListDir,
+  fileTransferListQueue,
+  fileTransferStart,
+  fileTransferPause,
+  fileTransferResume,
+  fileTransferCancel,
+  assistGetIdentity,
+  assistSetConfig,
+  assistCreateTicket,
+  assistRedeem,
+  assistRevokeTicket,
+  favoriteList,
+  favoriteAdd,
+  favoriteRemove,
+  deviceRemarkList,
+  deviceRemarkSet,
+  deviceRemarkRemove,
+  desktopPrefsGet,
+  desktopPrefsUpdate,
+  clientLockStatus,
+  clientLockSetPassword,
+  clientLockVerify,
+  clientLockClear,
+  clientLockNow,
+  subscribeEngineEvents,
+};

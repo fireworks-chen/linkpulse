@@ -1,3 +1,26 @@
+import type {
+  AssistCodeTicket,
+  AssistDeviceIdentity,
+  AuthSessionState,
+  ClientLockStatus,
+  DesktopPreferences,
+  DeviceInfo,
+  DiagnosticNotice,
+  HostRuntimeStatus,
+  LanPairIncomingEvent,
+  LocalHostState,
+  NativeSessionDescriptor,
+  PairedEngineClient,
+  PartnerFavorite,
+  PortForwardRule,
+  QualityPreset,
+  RemoteAuthPolicy,
+  SessionGrant,
+  TransferItem,
+  TrustedHostRecord,
+  WolExecutedEvent,
+} from "../types";
+
 export type UiRoute =
   | { kind: "device"; deviceId: string }
   | { kind: "all-devices" }
@@ -148,4 +171,109 @@ export interface AppNavActions {
   removeFavorite: (id: string) => void;
   clearRecentAssist: () => void;
   removeRecentAssist: (code: string) => void;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Frozen Reactive Store & Capabilities Gate Contracts (Additive Only)
+// ---------------------------------------------------------------------------
+
+export interface FeatureGate {
+  enabled: boolean;
+  reason: string | null;
+}
+
+export type CapabilityFeatureKey =
+  | "remoteDesktop"
+  | "viewOnly"
+  | "virtualDisplay"
+  | "sendSas"
+  | "audio"
+  | "terminal"
+  | "portMapping"
+  | "fileTransfer"
+  | "fileUpload"
+  | "fileDownload"
+  | "dragDrop"
+  | "hostSendFloat"
+  | "clipboardRead"
+  | "clipboardWrite"
+  | "clipboardFiles";
+
+export type CapabilitiesGateMap = Record<CapabilityFeatureKey, FeatureGate>;
+
+export type SessionGrantLike = Pick<
+  SessionGrant,
+  "allowed_permissions" | "revoked" | "expires_at"
+>;
+
+export type SessionConnectionStage =
+  | "idle"
+  | "connecting"
+  | "pairing"
+  | "launching"
+  | "streaming"
+  | "presented"
+  | "recovering"
+  | "failed"
+  | "ended";
+
+export interface ActiveConnectionAttempt {
+  attemptId: string;
+  backendAttemptId: string | null;
+  targetDeviceId: string;
+  viewOnly: boolean;
+  virtualDisplay: boolean;
+  sessionId: string | null;
+  stage: SessionConnectionStage;
+  message: string;
+  lastSeq: number;
+  firstFramePresented: boolean;
+  overlayVisible: boolean;
+  error: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export type SessionEventDropReason =
+  | "stale_attempt"
+  | "mismatched_attempt"
+  | "stale_session"
+  | "mismatched_session"
+  | "duplicate_seq"
+  | "out_of_order_seq"
+  | "unsequenced_after_sequenced"
+  | "no_active_session";
+
+export type SessionEventApplyResult =
+  | { accepted: true }
+  | { accepted: false; reason: SessionEventDropReason };
+
+export interface DesktopStoreSnapshot {
+  runtime: "tauri" | "browser_preview";
+  hydrated: boolean;
+  loading: boolean;
+  auth: AuthSessionState;
+  authPolicy: RemoteAuthPolicy;
+  qualityPreset: QualityPreset;
+  devices: DeviceInfo[];
+  localHost: LocalHostState;
+  hostRuntimeStatus: HostRuntimeStatus | null;
+  trustedHosts: TrustedHostRecord[];
+  trustedClients: PairedEngineClient[];
+  activeSession: NativeSessionDescriptor | null;
+  activeGrant: SessionGrant | null;
+  connection: ActiveConnectionAttempt | null;
+  incomingLanPair: LanPairIncomingEvent | null;
+  lastWolEvent: WolExecutedEvent | null;
+  notices: DiagnosticNotice[];
+  favorites: PartnerFavorite[];
+  deviceRemarks: Record<string, string>;
+  assistIdentity: AssistDeviceIdentity | null;
+  assistTicket: AssistCodeTicket | null;
+  desktopPrefs: DesktopPreferences | null;
+  clientLock: ClientLockStatus | null;
+  portForwardRules: Record<string, PortForwardRule[]>;
+  transfers: TransferItem[];
+  unavailableCommands: string[];
+  lastError: string | null;
 }

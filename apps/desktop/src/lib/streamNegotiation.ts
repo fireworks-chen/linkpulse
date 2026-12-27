@@ -1,4 +1,13 @@
-import { QUALITY_META, type DeviceInfo, type QualityPreset } from "../types";
+import {
+  QUALITY_META,
+  SESSION_PERMISSION_CONTROL_ONLY,
+  SESSION_PERMISSION_VIEW_ONLY,
+  type DeviceInfo,
+  type HostCapabilities,
+  type QualityPreset,
+  type SessionPermission,
+  type SessionRequest,
+} from "../types";
 
 export interface LocalDisplayMetrics {
   logicalWidth: number;
@@ -107,8 +116,70 @@ export function negotiateStreamConfig(
   };
 }
 
-export function deviceSupportsVirtualDisplay(device?: DeviceInfo | null): boolean {
+export function deviceSupportsVirtualDisplay(
+  device?: DeviceInfo | null,
+  hostCapabilities?: HostCapabilities | null
+): boolean {
+  if (hostCapabilities) {
+    return (
+      hostCapabilities.virtual_display === "ready" ||
+      hostCapabilities.virtual_display === "experimental_opt_in"
+    );
+  }
   return Boolean(device && device.os === "windows" && device.capabilities?.virtual_display);
+}
+
+export interface BuildSessionRequestOptions {
+  quality: QualityPreset;
+  viewOnly?: boolean;
+  virtualDisplay?: boolean;
+  hostCapabilities?: HostCapabilities | null;
+  display?: LocalDisplayMetrics;
+  requestedPermissions?: SessionPermission | null;
+}
+
+/**
+ * Builds a least-privilege `SessionRequest` with even-aligned display negotiation
+ * and capability-clamped virtual display preference.
+ */
+export function buildSessionRequest(
+  targetDevice: DeviceInfo,
+  options: BuildSessionRequestOptions
+): SessionRequest {
+  const viewOnly = Boolean(options.viewOnly);
+  const negotiated = negotiateStreamConfig(options.quality, targetDevice, options.display);
+  const canUseVirtualDisplay = deviceSupportsVirtualDisplay(
+    targetDevice,
+    options.hostCapabilities
+  );
+  const defaultPermissions: SessionPermission = viewOnly
+    ? {
+        ...SESSION_PERMISSION_VIEW_ONLY,
+        tools: { ...SESSION_PERMISSION_VIEW_ONLY.tools },
+      }
+    : {
+        ...SESSION_PERMISSION_CONTROL_ONLY,
+        tools: { ...SESSION_PERMISSION_CONTROL_ONLY.tools },
+      };
+
+  const requestedPermissions = options.requestedPermissions
+    ? {
+        view: options.requestedPermissions.view,
+        input: viewOnly ? false : options.requestedPermissions.input,
+        tools: { ...options.requestedPermissions.tools },
+      }
+    : defaultPermissions;
+
+  return {
+    target_device_id: targetDevice.device_id,
+    quality: options.quality,
+    view_only: viewOnly,
+    virtual_display: Boolean(options.virtualDisplay) && canUseVirtualDisplay,
+    client_width: negotiated.width,
+    client_height: negotiated.height,
+    client_fps: negotiated.fps,
+    requested_permissions: requestedPermissions,
+  };
 }
 
 export function loadVirtualDisplayPreference(): boolean {

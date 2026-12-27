@@ -44,7 +44,9 @@ export type HostDegradationCode =
   | "engine_not_running"
   | "virtual_display_driver_missing"
   | "firewall_blocked"
-  | "codec_fallback_hevc";
+  | "codec_fallback_hevc"
+  | "engine_upgrade_required"
+  | "engine_isolated_after_revoke_failure";
 
 export type PermissionKind =
   | "screen_recording"
@@ -147,6 +149,82 @@ export function classifyPermissionPreset(perm: LinkPulsePermission): PermissionP
   return "custom";
 }
 
+/** Advertised ordinary-user host tool capabilities negotiated over the `:48191` bus. */
+export interface ToolCapabilities {
+  bus_tls_h2: boolean;
+  terminal: boolean;
+  port_mapping: boolean;
+  clipboard_text: boolean;
+  clipboard_files: boolean;
+  file_transfer: boolean;
+  drag_drop: boolean;
+  host_send_float: boolean;
+}
+
+export const DEFAULT_TOOL_CAPABILITIES: ToolCapabilities = {
+  bus_tls_h2: false,
+  terminal: false,
+  port_mapping: false,
+  clipboard_text: false,
+  clipboard_files: false,
+  file_transfer: false,
+  drag_drop: false,
+  host_send_float: false,
+};
+
+/** Independent host-side tool permissions (least-privilege default: all false). */
+export interface ToolPermission {
+  clipboard_read: boolean;
+  clipboard_write: boolean;
+  file_upload: boolean;
+  file_download: boolean;
+  terminal: boolean;
+  port_mapping: boolean;
+}
+
+export const TOOL_PERMISSION_NONE: ToolPermission = {
+  clipboard_read: false,
+  clipboard_write: false,
+  file_upload: false,
+  file_download: false,
+  terminal: false,
+  port_mapping: false,
+};
+
+export const TOOL_PERMISSION_ALL: ToolPermission = {
+  clipboard_read: true,
+  clipboard_write: true,
+  file_upload: true,
+  file_download: true,
+  terminal: true,
+  port_mapping: true,
+};
+
+/** Unified Layer-4 LinkPulse session permission model separating media from host tools. */
+export interface SessionPermission {
+  view: boolean;
+  input: boolean;
+  tools: ToolPermission;
+}
+
+export const SESSION_PERMISSION_DENY_ALL: SessionPermission = {
+  view: false,
+  input: false,
+  tools: { ...TOOL_PERMISSION_NONE },
+};
+
+export const SESSION_PERMISSION_VIEW_ONLY: SessionPermission = {
+  view: true,
+  input: false,
+  tools: { ...TOOL_PERMISSION_NONE },
+};
+
+export const SESSION_PERMISSION_CONTROL_ONLY: SessionPermission = {
+  view: true,
+  input: true,
+  tools: { ...TOOL_PERMISSION_NONE },
+};
+
 export interface HostCapabilities {
   contract_version: number;
   support_level: HostSupportLevel;
@@ -166,6 +244,7 @@ export interface HostCapabilities {
   lan_ctrl_port: number;
   rtsp_port: number;
   gpu_adapter?: string | null;
+  tools?: ToolCapabilities;
 }
 
 export interface HostRuntimeStatus {
@@ -268,6 +347,8 @@ export interface DeviceInfo {
   last_seen?: string | null;
   probe_port?: number | null;
   is_self?: boolean;
+  apollo_http_port?: number | null;
+  apollo_https_port?: number | null;
   is_trusted?: boolean;
   trust_origin?: TrustOrigin | null;
   spki_sha256?: string | null;
@@ -316,6 +397,11 @@ export interface QrSessionStatusResponse {
   auth?: AuthResponse | null;
 }
 
+export interface QrSessionConfirmResponse {
+  qr_id: string;
+  status: QrSessionState;
+}
+
 export interface WakeDeviceResponse {
   target_device_id: string;
   mac_address?: string | null;
@@ -332,6 +418,83 @@ export interface SessionRequest {
   client_height: number;
   client_fps: number;
   client_cert_pem?: string | null;
+  client_unique_id?: string | null;
+  client_name?: string | null;
+  controller_spki_sha256?: string | null;
+  requested_permissions?: SessionPermission | null;
+}
+
+export interface SessionGrant {
+  session_id: string;
+  target_device_id: string;
+  token: string;
+  expires_at: string;
+  candidates: ConnectionCandidate[];
+  controller_spki_sha256?: string | null;
+  allowed_permissions: SessionPermission;
+  revoked?: boolean;
+}
+
+export interface ConsumeSessionRequest {
+  token: string;
+  controller_spki_sha256?: string | null;
+}
+
+export interface ConsumeSessionResponse {
+  valid: boolean;
+  session_id: string;
+  target_device_id: string;
+  controller_spki_sha256?: string | null;
+  allowed_permissions: SessionPermission;
+}
+
+/** Correlation metadata attached to desktop streaming/session lifecycle events. */
+export interface SessionEventMeta {
+  attempt_id?: string | null;
+  session_id?: string | null;
+  seq: number;
+}
+
+export type SessionStatusPhase =
+  | "connecting"
+  | "pairing"
+  | "launching"
+  | "streaming"
+  | "first_frame_presented"
+  | "view_only"
+  | "virtual_display_on"
+  | "virtual_display_off"
+  | "network_poor"
+  | "network_okay"
+  | "recovering"
+  | "decode_stall"
+  | "engine_restarting"
+  | "connection_timeout"
+  | "notice"
+  | (string & {});
+
+export interface SessionStatusEvent {
+  session_id: string;
+  target_device_id: string;
+  phase: SessionStatusPhase;
+  message: string;
+  attempt_id?: string | null;
+  seq?: number;
+  meta?: SessionEventMeta | null;
+}
+
+export interface SessionEndedEvent {
+  session_id: string;
+  target_device_id: string;
+  reason: string;
+  attempt_id?: string | null;
+  seq?: number;
+  meta?: SessionEventMeta | null;
+}
+
+export interface WolExecutedEvent {
+  target_device_id: string;
+  mac_address: string;
 }
 
 export interface NativeSessionDescriptor {
@@ -341,6 +504,239 @@ export interface NativeSessionDescriptor {
   backend: "macos_metal_video_toolbox" | "windows_d3d11_hardware" | "headless_prototype";
   view_only: boolean;
   virtual_display: boolean;
+}
+
+export interface StreamTelemetry {
+  rtt_ms: number;
+  fps: number;
+  width: number;
+  height: number;
+  bitrate_kbps: number;
+  codec: VideoCodec;
+  virtual_display: boolean;
+  audio_enabled: boolean;
+  view_only: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Frozen v3 `:48191` Host Business Bus & Feature DTOs (`linkpulse-proto` v3)
+// ---------------------------------------------------------------------------
+
+export type BusStreamKind =
+  | "control"
+  | "events"
+  | "terminal"
+  | "forward"
+  | "transfer"
+  | "clipboard";
+
+export interface PortForwardRule {
+  id: string;
+  name: string;
+  local_bind: string;
+  local_port: number;
+  remote_host: string;
+  remote_port: number;
+  enabled: boolean;
+  active_connections: number;
+  bytes_tx: number;
+  bytes_rx: number;
+}
+
+export interface ClipboardFileDescriptor {
+  id: string;
+  name: string;
+  size_bytes: number;
+  is_dir: boolean;
+  sha256?: string | null;
+}
+
+export interface ClipboardStateSnapshot {
+  enabled: boolean;
+  last_seq: number;
+  last_text_sha256?: string | null;
+  pending_files: ClipboardFileDescriptor[];
+}
+
+export type TransferDirection = "upload" | "download";
+
+export type TransferState =
+  | "pending"
+  | "active"
+  | "paused"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export type ConflictPolicy = "rename" | "overwrite" | "skip";
+
+export type TransferSourceKind =
+  | "file_manager"
+  | "window_drop"
+  | "host_send_float"
+  | "clipboard_file";
+
+export interface RemoteDirEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_at?: string | null;
+}
+
+export interface TransferItem {
+  transfer_id: string;
+  direction: TransferDirection;
+  source_kind: TransferSourceKind;
+  file_name: string;
+  local_path: string;
+  remote_path: string;
+  total_bytes: number;
+  transferred_bytes: number;
+  sha256?: string | null;
+  state: TransferState;
+  conflict_policy: ConflictPolicy;
+  error?: string | null;
+}
+
+export interface TransferRequest {
+  transfer_id: string;
+  direction: TransferDirection;
+  source_kind: TransferSourceKind;
+  local_path: string;
+  remote_dir: string;
+  conflict_policy: ConflictPolicy;
+}
+
+export type AssistCodeMode = "temporary" | "manual_only";
+
+export type AssistSessionState = "pending" | "active" | "expired" | "revoked";
+
+export interface AssistDeviceIdentity {
+  device_id: string;
+  nine_digit_code: string;
+  spki_sha256?: string | null;
+  allow_assist: boolean;
+  code_mode: AssistCodeMode;
+}
+
+export interface AssistCodeTicket {
+  assist_id: string;
+  device_id: string;
+  nine_digit_code: string;
+  temp_code: string;
+  expires_at: string;
+  allowed_permissions: SessionPermission;
+  max_duration_secs: number;
+}
+
+export interface AssistRedeemRequest {
+  nine_digit_code: string;
+  temp_code: string;
+  controller_device_id: string;
+  controller_spki_sha256: string;
+  controller_name: string;
+}
+
+export interface AssistRedeemResponse {
+  assist_id: string;
+  target_device_id: string;
+  target_spki_sha256?: string | null;
+  grant: SessionGrant;
+}
+
+export interface PartnerFavorite {
+  device_id: string;
+  nine_digit_code?: string | null;
+  name: string;
+  remark?: string | null;
+  os: DeviceOs;
+  spki_sha256?: string | null;
+  added_at: string;
+}
+
+export interface DeviceRemarkRequest {
+  remark: string;
+}
+
+export interface DeviceRemarkRecord {
+  device_id: string;
+  remark: string;
+  updated_at: string;
+}
+
+export type MediaRouteUnreachableReason =
+  | "no_direct_or_virtual_mesh_path"
+  | "relay_business_only";
+
+export interface RelayTicket {
+  ticket_id: string;
+  relay_url: string;
+  session_id: string;
+  target_device_id: string;
+  controller_spki_sha256: string;
+  token: string;
+  expires_at: string;
+  supports_business_bus: boolean;
+  supports_media_direct: boolean;
+}
+
+export interface TerminalOpenRequest {
+  target_device_id: string;
+  cols: number;
+  rows: number;
+  shell?: string | null;
+  cwd?: string | null;
+}
+
+export interface TerminalSessionInfo {
+  terminal_id: string;
+  target_device_id: string;
+  shell: string;
+  pid?: number | null;
+  cols: number;
+  rows: number;
+}
+
+export type CloseWindowAction = "hide_to_tray" | "exit";
+
+export type ProxyProtocol = "none" | "http" | "socks5";
+
+export interface DesktopShortcutBinding {
+  id: string;
+  label: string;
+  keys: string[];
+}
+
+export interface DesktopPreferences {
+  theme: "light" | "dark";
+  close_to_tray: boolean;
+  close_action: CloseWindowAction;
+  auto_start: boolean;
+  prevent_sleep_when_hosted: boolean;
+  allow_wol: boolean;
+  auto_update: boolean;
+  drag_file_send_float: boolean;
+  detect_clipboard_device_id: boolean;
+  receive_dir: string;
+  allow_assist: boolean;
+  allow_same_account: boolean;
+  allow_assist_file_transfer: boolean;
+  assist_code_mode: AssistCodeMode;
+  proxy_protocol: ProxyProtocol;
+  proxy_host: string;
+  proxy_port: number | null;
+  shortcuts: DesktopShortcutBinding[];
+  local_only_keys: DesktopShortcutBinding[];
+  win_key_map: "Command" | "Control" | "Option";
+  alt_key_map: "Option" | "Command" | "Control";
+}
+
+export interface ClientLockStatus {
+  enabled: boolean;
+  locked: boolean;
+  algorithm: "argon2id" | "none";
+  updated_at?: string | null;
 }
 
 export type AppScreen = "devices" | "login" | "session";
