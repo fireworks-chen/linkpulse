@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fmt::Write as _;
 use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -50,6 +51,12 @@ pub const DEFAULT_MAX_PENDING_TRANSFERS: usize = 256;
 /// Default upper bound on retained terminal transfer history (`Completed` / `Cancelled` / `Failed`).
 pub const DEFAULT_MAX_TERMINAL_HISTORY: usize = 512;
 
+/// Default upper bound on retained `Paused` transfer records before evicting oldest abandoned entries.
+pub const DEFAULT_MAX_PAUSED_TRANSFERS: usize = 64;
+
+/// Default retention TTL for abandoned `Paused` transfer records and staging files (30 minutes).
+pub const DEFAULT_PAUSED_RETENTION_TTL: Duration = Duration::from_secs(30 * 60);
+
 const MAX_RENAME_ATTEMPTS: usize = 10_000;
 
 /// Configuration for the unified [`TransferManager`] kernel.
@@ -69,6 +76,10 @@ pub struct TransferConfig {
     pub max_pending_transfers: usize,
     /// Upper bound on retained terminal transfer history entries (FIFO eviction of oldest).
     pub max_terminal_history: usize,
+    /// Upper bound on retained `Paused` transfer entries (FIFO eviction of oldest paused).
+    pub max_paused_transfers: usize,
+    /// Maximum age of a `Paused` transfer before its record and `.lp.part`/`.meta` files expire.
+    pub paused_retention_ttl: Duration,
 }
 
 impl Default for TransferConfig {
@@ -81,6 +92,8 @@ impl Default for TransferConfig {
             max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
             max_pending_transfers: DEFAULT_MAX_PENDING_TRANSFERS,
             max_terminal_history: DEFAULT_MAX_TERMINAL_HISTORY,
+            max_paused_transfers: DEFAULT_MAX_PAUSED_TRANSFERS,
+            paused_retention_ttl: DEFAULT_PAUSED_RETENTION_TTL,
         }
     }
 }
@@ -119,6 +132,16 @@ impl TransferConfig {
         self
     }
 
+    pub fn with_max_paused_transfers(mut self, max_paused_transfers: usize) -> Self {
+        self.max_paused_transfers = max_paused_transfers.max(1);
+        self
+    }
+
+    pub fn with_paused_retention_ttl(mut self, paused_retention_ttl: Duration) -> Self {
+        self.paused_retention_ttl = paused_retention_ttl;
+        self
+    }
+
     fn normalized(mut self) -> Self {
         self.rate_limit_bytes_per_sec = self.rate_limit_bytes_per_sec.max(1);
         self.burst_bytes = self.burst_bytes.max(1);
@@ -126,6 +149,7 @@ impl TransferConfig {
         self.max_concurrent_transfers = self.max_concurrent_transfers.max(1);
         self.max_pending_transfers = self.max_pending_transfers.max(1);
         self.max_terminal_history = self.max_terminal_history.max(1);
+        self.max_paused_transfers = self.max_paused_transfers.max(1);
         self
     }
 }
@@ -364,9 +388,11 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 ///
 /// Enforces:
 /// - No `..` components, no absolute/UNC/device paths, no Windows drive/ADS `:` injection, no NUL;
-/// - Segment-by-segment `symlink_metadata` check rejecting EVERY symlink, NTFS junction, mount
-///   point, or reparse point at every step along the path;
-/// - Canonicalization verifying every existing component stays strictly inside `canonicalize(root_dir)`.
+/// - Handle-anchored traversal (`openat(O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)` on Unix;
+///   `CreateFileW(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)` +
+///   `GetFinalPathNameByHandleW` on Windows) rejecting EVERY symlink, NTFS junction, mount point,
+///   or reparse point at every existing component along the path;
+/// - Strict confinement strictly inside `canonicalize(root_dir)`.
 pub fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, FoundationError> {
     let canonical_root = std::fs::canonicalize(root_dir).map_err(|err| {
         FoundationError::InvalidInput(format!(
@@ -382,11 +408,15 @@ pub fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, Fou
     }
 
     let segments = parse_clean_relative_segments(rel_path)?;
-    let mut current = canonical_root.clone();
-    let mut remaining_start = None;
+    if segments.is_empty() {
+        return Ok(canonical_root);
+    }
 
-    for (idx, seg) in segments.iter().enumerate() {
-        let candidate = current.join(seg);
+    // Walk all existing directory components with handle-anchored containment checks.
+    let mut existing_dir_count = 0usize;
+    let mut probe = canonical_root.clone();
+    for seg in &segments {
+        let candidate = probe.join(seg);
         match std::fs::symlink_metadata(&candidate) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
@@ -394,20 +424,14 @@ pub fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, Fou
                         "检测到符号链接或重解析点，已拒绝访问: {rel_path}"
                     )));
                 }
-                let resolved = std::fs::canonicalize(&candidate).map_err(|err| {
-                    FoundationError::Io(format!("规范化路径失败 ({rel_path}): {err}"))
-                })?;
-                if !resolved.starts_with(&canonical_root) {
-                    return Err(FoundationError::InvalidInput(format!(
-                        "检测到目录重解析点越界 root_dir: {rel_path}"
-                    )));
+                if meta.is_dir() {
+                    existing_dir_count += 1;
+                    probe = candidate;
+                } else {
+                    break;
                 }
-                current = resolved;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                remaining_start = Some(idx);
-                break;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
             Err(err) => {
                 return Err(FoundationError::Io(format!(
                     "读取路径元数据失败 ({rel_path}): {err}"
@@ -416,9 +440,32 @@ pub fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, Fou
         }
     }
 
-    if let Some(start) = remaining_start {
-        for seg in &segments[start..] {
-            current.push(seg);
+    let anchored = ConfinedDir::open_under_root(&canonical_root, &segments[..existing_dir_count], false)?;
+    let mut current = anchored.path().to_path_buf();
+
+    if existing_dir_count < segments.len() {
+        let leaf_seg = &segments[existing_dir_count];
+        // If this segment exists (must be a non-directory leaf or symlink), verify via anchored dir handle.
+        if existing_dir_count + 1 == segments.len() {
+            match anchored.check_existing_leaf_no_reparse(leaf_seg) {
+                Ok(Some(leaf_path)) => {
+                    current = leaf_path;
+                }
+                Ok(None) => {
+                    current.push(leaf_seg);
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            // Intermediate non-existent (or non-dir) segment: ensure it isn't a symlink/reparse point.
+            if anchored.check_existing_leaf_no_reparse(leaf_seg)?.is_some() {
+                return Err(FoundationError::InvalidInput(format!(
+                    "路径中间段不是有效目录: {rel_path}"
+                )));
+            }
+            for seg in &segments[existing_dir_count..] {
+                current.push(seg);
+            }
         }
     }
 
@@ -431,97 +478,25 @@ pub fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, Fou
     Ok(current)
 }
 
-/// Creates a relative directory path under `canonical_root` component-by-component while verifying
-/// at every step that no symlink, NTFS junction, or reparse point is traversed or created.
-fn ensure_safe_dir_under_root(
+/// Splits a path strictly under `canonical_root` into `(parent_segments, leaf_file_name)`.
+fn split_confined_target(
     canonical_root: &Path,
-    rel_dir: &str,
-) -> Result<PathBuf, FoundationError> {
-    let segments = parse_clean_relative_segments(rel_dir)?;
-    let mut current = canonical_root.to_path_buf();
-    for seg in segments {
-        let next = current.join(&seg);
-        match std::fs::symlink_metadata(&next) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
-                    return Err(FoundationError::InvalidInput(format!(
-                        "目录路径包含符号链接或重解析点，已拒绝: {rel_dir}"
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(FoundationError::InvalidInput(format!(
-                        "路径中间段不是目录: {rel_dir}"
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&next) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => {
-                        return Err(FoundationError::Io(format!("创建目标目录失败: {e}")));
-                    }
-                }
-                let meta = std::fs::symlink_metadata(&next)?;
-                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                    return Err(FoundationError::InvalidInput(format!(
-                        "创建目录后检测到非法符号链接或非目录节点: {rel_dir}"
-                    )));
-                }
-            }
-            Err(err) => {
-                return Err(FoundationError::Io(format!(
-                    "校验目录元数据失败 ({rel_dir}): {err}"
-                )));
-            }
-        }
-        let resolved = std::fs::canonicalize(&next).map_err(|err| {
-            FoundationError::Io(format!("规范化目标目录失败 ({rel_dir}): {err}"))
-        })?;
-        if !resolved.starts_with(canonical_root) {
-            return Err(FoundationError::InvalidInput(format!(
-                "目标目录规范化后越界 root_dir: {rel_dir}"
-            )));
-        }
-        current = resolved;
-    }
-    Ok(current)
-}
-
-/// Re-walks every existing path component of `path` relative to `canonical_root` to verify zero
-/// symlinks/reparse points exist along the chain.
-fn verify_components_no_reparse_under_root(
-    canonical_root: &Path,
-    path: &Path,
-) -> Result<(), FoundationError> {
-    let rel = path.strip_prefix(canonical_root).map_err(|_| {
+    target_path: &Path,
+) -> Result<(Vec<String>, String), FoundationError> {
+    let rel = target_path.strip_prefix(canonical_root).map_err(|_| {
         FoundationError::InvalidInput("目标路径未落在规范传输根目录内".to_string())
     })?;
-    let mut current = canonical_root.to_path_buf();
+    let mut segments = Vec::new();
     for comp in rel.components() {
         match comp {
             Component::Normal(seg) => {
-                current.push(seg);
-                match std::fs::symlink_metadata(&current) {
-                    Ok(meta) => {
-                        if is_symlink_or_reparse(&meta) {
-                            return Err(FoundationError::InvalidInput(format!(
-                                "检测到符号链接或重解析点，已拒绝操作: {}",
-                                current.display()
-                            )));
-                        }
-                        let resolved = std::fs::canonicalize(&current).map_err(|err| {
-                            FoundationError::Io(format!("规范化路径失败: {err}"))
-                        })?;
-                        if !resolved.starts_with(canonical_root) {
-                            return Err(FoundationError::InvalidInput(
-                                "路径规范化后越界传输根目录".to_string(),
-                            ));
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(err) => return Err(FoundationError::Io(err.to_string())),
+                let s = seg.to_str().ok_or_else(|| {
+                    FoundationError::InvalidInput("路径包含无效 UTF-8 字符".to_string())
+                })?;
+                if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') || s.contains('\0') {
+                    return Err(FoundationError::InvalidInput("检测到非法路径段".to_string()));
                 }
+                segments.push(s.to_string());
             }
             Component::CurDir => {}
             _ => {
@@ -530,6 +505,1059 @@ fn verify_components_no_reparse_under_root(
                 ));
             }
         }
+    }
+    let leaf = segments.pop().ok_or_else(|| {
+        FoundationError::InvalidInput("目标路径缺少有效文件名".to_string())
+    })?;
+    Ok((segments, leaf))
+}
+
+/// Handle-anchored directory reference confined strictly inside `canonical_root` (C09).
+///
+/// - On Unix: traverses component-by-component from `canonical_root` using
+///   `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` (and `mkdirat` when creating),
+///   holding a live directory `OwnedFd` so subsequent `openat` / `renameat` / `linkat` / `unlinkat`
+///   operations never re-traverse untrusted parent pathnames.
+/// - On Windows: opens and verifies every directory component from `canonical_root` down to the
+///   leaf directory using `CreateFileW(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)`
+///   WITHOUT `FILE_SHARE_DELETE` (pinning every ancestor directory against concurrent rename or
+///   junction replacement in the NTFS kernel) and verifies each live directory handle via
+///   `GetFinalPathNameByHandleW` to prove strict containment and direct parent-child lineage.
+struct ConfinedDir {
+    #[cfg(windows)]
+    canonical_root: PathBuf,
+    dir_path: PathBuf,
+    #[cfg(windows)]
+    _pinned_handles: Vec<std::fs::File>,
+    #[cfg(unix)]
+    dir_fd: std::os::unix::io::OwnedFd,
+}
+
+#[cfg(windows)]
+mod win_confined {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub const DELETE: u32 = 0x0001_0000;
+    pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+    pub const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    pub const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_RENAME_INFO_CLASS: u32 = 3;
+    const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *mut core::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+
+        fn SetFileInformationByHandle(
+            hFile: *mut core::ffi::c_void,
+            FileInformationClass: u32,
+            lpFileInformation: *const core::ffi::c_void,
+            dwBufferSize: u32,
+        ) -> i32;
+    }
+
+    fn encode_wide_nul(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Opens an existing directory handle with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`.
+    /// Omitting `FILE_SHARE_DELETE` pins the directory against concurrent deletion or junction swap
+    /// while the returned `std::fs::File` handle remains alive.
+    pub fn open_dir_handle_pinned(
+        path: &Path,
+        reject_reparse: bool,
+    ) -> Result<(std::fs::File, PathBuf), std::io::Error> {
+        let wide = encode_wide_nul(path);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer alive across `CreateFileW`.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid Win32 file/directory handle.
+        let handle = unsafe { std::fs::File::from_raw_handle(raw) };
+        let meta = handle.metadata()?;
+        if reject_reparse && is_symlink_or_reparse(&meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("检测到目录符号链接或重解析点，已拒绝: {}", path.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("目标路径不是目录: {}", path.display()),
+            ));
+        }
+        let final_path = final_path_by_handle(&handle)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        Ok((handle, final_path))
+    }
+
+    /// Opens an existing leaf node (file, directory, or reparse point) with
+    /// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` strictly to inspect its live
+    /// handle metadata and kernel final path without following reparse points.
+    pub fn open_existing_node_no_follow(path: &Path) -> Result<Option<std::fs::File>, std::io::Error> {
+        let wide = encode_wide_nul(path);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer alive across `CreateFileW`.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        // SAFETY: `raw` is a newly created valid Win32 handle.
+        Ok(Some(unsafe { std::fs::File::from_raw_handle(raw) }))
+    }
+
+    /// Atomically renames an ALREADY-OPEN, handle-verified `std::fs::File` (opened with `DELETE`
+    /// access) directly into `dst_path` using `SetFileInformationByHandle(FileRenameInfo = 3)`,
+    /// eliminating source pathname reopen TOCTOU.
+    pub fn rename_open_handle(
+        src_file: &std::fs::File,
+        dst_path: &Path,
+        replace_existing: bool,
+    ) -> std::io::Result<()> {
+        #[repr(C)]
+        struct FileRenameInfoLayout {
+            replace_if_exists: u32,
+            root_directory: *mut core::ffi::c_void,
+            file_name_length: u32,
+            file_name: [u16; 1],
+        }
+
+        let dst_wide: Vec<u16> = dst_path.as_os_str().encode_wide().collect();
+        let name_bytes = dst_wide.len().checked_mul(2).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "目标文件名过长")
+        })?;
+        let name_bytes_u32 = u32::try_from(name_bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "目标文件名超出长度限制")
+        })?;
+
+        let header_offset = core::mem::offset_of!(FileRenameInfoLayout, file_name);
+        // Include trailing NUL u16 and ensure buffer >= size_of::<FileRenameInfoLayout>().
+        let needed_bytes = (header_offset + name_bytes + 2)
+            .max(core::mem::size_of::<FileRenameInfoLayout>());
+        let word_count = needed_bytes.div_ceil(core::mem::size_of::<u64>());
+        let mut aligned_buf = vec![0u64; word_count];
+        let base_ptr = aligned_buf.as_mut_ptr() as *mut u8;
+
+        // SAFETY: `aligned_buf` is 8-byte aligned and large enough for `FileRenameInfoLayout`
+        // plus `dst_wide` + trailing NUL `u16`.
+        unsafe {
+            let info_ptr = base_ptr as *mut FileRenameInfoLayout;
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*info_ptr).replace_if_exists),
+                if replace_existing { 1 } else { 0 },
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*info_ptr).root_directory),
+                core::ptr::null_mut(),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*info_ptr).file_name_length),
+                name_bytes_u32,
+            );
+            let dst_u16_ptr = base_ptr.add(header_offset) as *mut u16;
+            core::ptr::copy_nonoverlapping(dst_wide.as_ptr(), dst_u16_ptr, dst_wide.len());
+            core::ptr::write(dst_u16_ptr.add(dst_wide.len()), 0u16);
+        }
+
+        let buf_size = u32::try_from(needed_bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "FileRenameInfo 缓冲区过大")
+        })?;
+        // SAFETY: `src_file` is an open handle and `aligned_buf` holds a valid `FILE_RENAME_INFO`
+        // structure of size `buf_size`.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                src_file.as_raw_handle(),
+                FILE_RENAME_INFO_CLASS,
+                base_ptr as *const core::ffi::c_void,
+                buf_size,
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn open_for_handle_rename(path: &Path) -> std::io::Result<std::fs::File> {
+        let wide = encode_wide_nul(path);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 slice alive across `CreateFileW`.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid Win32 file handle.
+        Ok(unsafe { std::fs::File::from_raw_handle(raw) })
+    }
+
+    pub fn verify_handle_in_dir(
+        file: &std::fs::File,
+        canonical_root: &Path,
+        parent_dir_path: &Path,
+        expected_name: &str,
+    ) -> Result<std::fs::Metadata, FoundationError> {
+        let meta = file.metadata()?;
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(FoundationError::InvalidInput(
+                "打开的文件句柄指向符号链接、重解析点或非普通文件，已拒绝操作".to_string(),
+            ));
+        }
+        let final_path = final_path_by_handle(file)?;
+        if !final_path.starts_with(canonical_root) {
+            return Err(FoundationError::InvalidInput(format!(
+                "打开句柄的真实路径越界传输根目录: {}",
+                final_path.display()
+            )));
+        }
+        if final_path.parent() != Some(parent_dir_path) {
+            return Err(FoundationError::InvalidInput(format!(
+                "打开句柄的父目录与已验证锚定目录不一致，疑似并发替换: {}",
+                final_path.display()
+            )));
+        }
+        if final_path.file_name() != Some(OsStr::new(expected_name)) {
+            return Err(FoundationError::InvalidInput(
+                "打开句柄对应的文件名与目标不一致，疑似并发替换".to_string(),
+            ));
+        }
+        Ok(meta)
+    }
+}
+
+#[cfg(unix)]
+mod unix_confined {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    type UnixModeT = u16;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    )))]
+    type UnixModeT = u32;
+
+    pub const O_RDONLY: c_int = 0;
+    pub const O_WRONLY: c_int = 1;
+    pub const O_RDWR: c_int = 2;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    pub const O_CREAT: c_int = 0x0200;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    pub const O_CREAT: c_int = 0o100;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    pub const O_EXCL: c_int = 0x0800;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    pub const O_EXCL: c_int = 0o200;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub const O_DIRECTORY: c_int = 0x0010_0000;
+    #[cfg(target_os = "freebsd")]
+    pub const O_DIRECTORY: c_int = 0x0002_0000;
+    #[cfg(target_os = "openbsd")]
+    pub const O_DIRECTORY: c_int = 0x0002_0000;
+    #[cfg(target_os = "netbsd")]
+    pub const O_DIRECTORY: c_int = 0x0020_0000;
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    pub const O_DIRECTORY: c_int = 0o40000;
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    pub const O_DIRECTORY: c_int = 0o200000;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub const O_CLOEXEC: c_int = 0x0100_0000;
+    #[cfg(target_os = "freebsd")]
+    pub const O_CLOEXEC: c_int = 0x0010_0000;
+    #[cfg(target_os = "openbsd")]
+    pub const O_CLOEXEC: c_int = 0x0001_0000;
+    #[cfg(target_os = "netbsd")]
+    pub const O_CLOEXEC: c_int = 0x0040_0000;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    pub const O_CLOEXEC: c_int = 0o2000000;
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    pub const ELOOP: i32 = 62;
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
+    pub const ELOOP: i32 = 40;
+
+    extern "C" {
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn mkdirat(dirfd: c_int, path: *const c_char, mode: UnixModeT) -> c_int;
+        fn renameat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+        ) -> c_int;
+        fn linkat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_int,
+        ) -> c_int;
+        fn unlinkat(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int;
+    }
+
+    fn path_to_cstring(path: &Path) -> Result<CString, FoundationError> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| FoundationError::InvalidInput("路径包含非法 NUL 字节".to_string()))
+    }
+
+    fn seg_to_cstring(seg: &str) -> Result<CString, FoundationError> {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\0') {
+            return Err(FoundationError::InvalidInput(format!("非法路径段: {seg}")));
+        }
+        CString::new(seg.as_bytes())
+            .map_err(|_| FoundationError::InvalidInput("路径段包含非法 NUL 字节".to_string()))
+    }
+
+    pub fn open_root_dirfd(canonical_root: &Path) -> Result<OwnedFd, FoundationError> {
+        let c_root = path_to_cstring(canonical_root)?;
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+        // SAFETY: `c_root` is a valid NUL-terminated C string.
+        let fd = unsafe { open(c_root.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(FoundationError::Io(format!(
+                "无法锚定打开传输根目录 ({}): {}",
+                canonical_root.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub fn open_child_dirfd(
+        parent: &OwnedFd,
+        seg: &str,
+        create: bool,
+    ) -> Result<OwnedFd, FoundationError> {
+        let c_seg = seg_to_cstring(seg)?;
+        if create {
+            // SAFETY: `parent` is a valid directory fd and `c_seg` is a single clean segment.
+            let rc = unsafe { mkdirat(parent.as_raw_fd(), c_seg.as_ptr(), 0o700 as UnixModeT) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(FoundationError::Io(format!("创建目标目录失败 ({seg}): {err}")));
+                }
+            }
+        }
+        let flags = O_RDONLY | O_DIRECTORY | unix_o_nofollow_flag() | O_CLOEXEC;
+        // SAFETY: `parent` is a valid directory fd and `c_seg` is a single clean segment.
+        let fd = unsafe { openat(parent.as_raw_fd(), c_seg.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ELOOP) {
+                return Err(FoundationError::InvalidInput(format!(
+                    "目录路径包含符号链接，已拒绝: {seg}"
+                )));
+            }
+            return Err(FoundationError::InvalidInput(format!(
+                "安全打开子目录失败 ({seg}): {err}"
+            )));
+        }
+        // SAFETY: `fd` is a newly opened valid directory file descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub fn open_file_at(
+        dir_fd: &OwnedFd,
+        file_name: &str,
+        read: bool,
+        write: bool,
+        create_new: bool,
+    ) -> Result<std::fs::File, std::io::Error> {
+        let c_name = seg_to_cstring(file_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let access = match (read, write) {
+            (true, true) => O_RDWR,
+            (false, true) => O_WRONLY,
+            _ => O_RDONLY,
+        };
+        let mut flags = access | unix_o_nofollow_flag() | O_CLOEXEC;
+        if create_new {
+            flags |= O_CREAT | O_EXCL;
+        }
+        // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a single validated filename.
+        let fd = unsafe {
+            if create_new {
+                openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags, 0o600 as c_uint)
+            } else {
+                openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags)
+            }
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    pub fn rename_file_at(
+        src_dir: &OwnedFd,
+        src_name: &str,
+        dst_dir: &OwnedFd,
+        dst_name: &str,
+        replace_existing: bool,
+    ) -> std::io::Result<()> {
+        let c_src = seg_to_cstring(src_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let c_dst = seg_to_cstring(dst_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+
+        if replace_existing {
+            // SAFETY: Both directory fds and C strings are valid.
+            let rc = unsafe {
+                renameat(
+                    src_dir.as_raw_fd(),
+                    c_src.as_ptr(),
+                    dst_dir.as_raw_fd(),
+                    c_dst.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+
+        // Non-clobbering atomic placement via `linkat` + `unlinkat`.
+        // SAFETY: Both directory fds and C strings are valid.
+        let rc = unsafe {
+            linkat(
+                src_dir.as_raw_fd(),
+                c_src.as_ptr(),
+                dst_dir.as_raw_fd(),
+                c_dst.as_ptr(),
+                0,
+            )
+        };
+        if rc == 0 {
+            let unlink_rc = unsafe { unlinkat(src_dir.as_raw_fd(), c_src.as_ptr(), 0) };
+            if unlink_rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+        if err.kind() == std::io::ErrorKind::Unsupported {
+            let rc = unsafe {
+                renameat(
+                    src_dir.as_raw_fd(),
+                    c_src.as_ptr(),
+                    dst_dir.as_raw_fd(),
+                    c_dst.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    pub fn unlink_file_at(dir_fd: &OwnedFd, file_name: &str) {
+        if let Ok(c_name) = seg_to_cstring(file_name) {
+            // SAFETY: `dir_fd` and `c_name` are valid.
+            let _ = unsafe { unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        }
+    }
+}
+
+impl ConfinedDir {
+    /// Opens (and optionally creates) every directory segment step-by-step from `canonical_root`
+    /// using handle-anchored OS calls, rejecting any symlink, junction, or reparse point.
+    fn open_under_root(
+        canonical_root: &Path,
+        segments: &[String],
+        create: bool,
+    ) -> Result<Self, FoundationError> {
+        #[cfg(windows)]
+        {
+            let (root_handle, root_final) =
+                win_confined::open_dir_handle_pinned(canonical_root, false).map_err(|err| {
+                    FoundationError::InvalidInput(format!(
+                        "无法锚定打开传输根目录 ({}): {err}",
+                        canonical_root.display()
+                    ))
+                })?;
+            if root_final != canonical_root {
+                return Err(FoundationError::InvalidInput(
+                    "传输根目录句柄规范路径不匹配".to_string(),
+                ));
+            }
+            let mut pinned = Vec::with_capacity(segments.len() + 1);
+            pinned.push(root_handle);
+            let mut current_path = root_final;
+
+            for seg in segments {
+                let next_path = current_path.join(seg);
+                let (child_handle, child_final) =
+                    match win_confined::open_dir_handle_pinned(&next_path, true) {
+                        Ok(pair) => pair,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && create => {
+                            match std::fs::create_dir(&next_path) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                                Err(e) => {
+                                    return Err(FoundationError::Io(format!(
+                                        "创建目标目录失败 ({seg}): {e}"
+                                    )));
+                                }
+                            }
+                            win_confined::open_dir_handle_pinned(&next_path, true).map_err(|e| {
+                                FoundationError::InvalidInput(format!(
+                                    "创建目录后锚定校验失败 ({seg}): {e}"
+                                ))
+                            })?
+                        }
+                        Err(err) => {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "锚定打开子目录失败 ({seg}): {err}"
+                            )));
+                        }
+                    };
+                if !child_final.starts_with(canonical_root)
+                    || child_final.parent() != Some(current_path.as_path())
+                {
+                    return Err(FoundationError::InvalidInput(format!(
+                        "子目录句柄规范路径越界或偏离锚定父目录: {seg}"
+                    )));
+                }
+                pinned.push(child_handle);
+                current_path = child_final;
+            }
+
+            Ok(Self {
+                canonical_root: canonical_root.to_path_buf(),
+                dir_path: current_path,
+                _pinned_handles: pinned,
+            })
+        }
+
+        #[cfg(unix)]
+        {
+            let mut current_fd = unix_confined::open_root_dirfd(canonical_root)?;
+            let mut current_path = canonical_root.to_path_buf();
+            for seg in segments {
+                current_fd = unix_confined::open_child_dirfd(&current_fd, seg, create)?;
+                current_path.push(seg);
+            }
+            Ok(Self {
+                dir_path: current_path,
+                dir_fd: current_fd,
+            })
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir_path
+    }
+
+    /// Checks whether an existing leaf entry in `self` is a valid non-symlink file or directory,
+    /// returning `Ok(None)` if not found and `Err` on any symlink/reparse point.
+    fn check_existing_leaf_no_reparse(
+        &self,
+        leaf_name: &str,
+    ) -> Result<Option<PathBuf>, FoundationError> {
+        #[cfg(windows)]
+        {
+            let candidate = self.dir_path.join(leaf_name);
+            let Some(handle) = win_confined::open_existing_node_no_follow(&candidate)
+                .map_err(|e| FoundationError::Io(format!("校验节点元数据失败: {e}")))?
+            else {
+                return Ok(None);
+            };
+            let meta = handle.metadata()?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(FoundationError::InvalidInput(format!(
+                    "检测到符号链接或重解析点，已拒绝访问: {}",
+                    candidate.display()
+                )));
+            }
+            let final_path = final_path_by_handle(&handle)?;
+            if !final_path.starts_with(&self.canonical_root)
+                || final_path.parent() != Some(self.dir_path.as_path())
+            {
+                return Err(FoundationError::InvalidInput(format!(
+                    "目标节点句柄规范路径越界 root_dir: {}",
+                    final_path.display()
+                )));
+            }
+            Ok(Some(final_path))
+        }
+
+        #[cfg(unix)]
+        {
+            match unix_confined::open_file_at(&self.dir_fd, leaf_name, true, false, false) {
+                Ok(file) => {
+                    let meta = file.metadata()?;
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "检测到符号链接，已拒绝访问: {leaf_name}"
+                        )));
+                    }
+                    Ok(Some(self.dir_path.join(leaf_name)))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) if err.raw_os_error() == Some(unix_confined::ELOOP) => {
+                    Err(FoundationError::InvalidInput(format!(
+                        "检测到符号链接，已拒绝访问: {leaf_name}"
+                    )))
+                }
+                Err(err) => Err(FoundationError::Io(format!(
+                    "校验节点元数据失败 ({leaf_name}): {err}"
+                ))),
+            }
+        }
+    }
+
+    /// Rejects any symlink, reparse point, or directory at `dst_name` inside `self` (and rejects
+    /// any existing regular file when `reject_existing == true`).
+    fn ensure_commit_target_safe(
+        &self,
+        dst_name: &str,
+        reject_existing: bool,
+    ) -> Result<(), FoundationError> {
+        #[cfg(windows)]
+        {
+            let candidate = self.dir_path.join(dst_name);
+            let Some(handle) = win_confined::open_existing_node_no_follow(&candidate)
+                .map_err(|e| FoundationError::Io(format!("校验落盘目标失败: {e}")))?
+            else {
+                return Ok(());
+            };
+            let meta = handle.metadata()?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(FoundationError::InvalidInput(format!(
+                    "拒绝替换符号链接或重解析点目标: {}",
+                    candidate.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(FoundationError::InvalidInput(format!(
+                    "落盘目标是目录，拒绝覆盖: {}",
+                    candidate.display()
+                )));
+            }
+            let final_path = final_path_by_handle(&handle)?;
+            if !final_path.starts_with(&self.canonical_root)
+                || final_path.parent() != Some(self.dir_path.as_path())
+            {
+                return Err(FoundationError::InvalidInput(format!(
+                    "落盘目标句柄越界传输根目录: {}",
+                    final_path.display()
+                )));
+            }
+            if reject_existing {
+                return Err(FoundationError::InvalidInput(format!(
+                    "落盘目标文件已存在，拒绝覆盖: {}",
+                    candidate.display()
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            match unix_confined::open_file_at(&self.dir_fd, dst_name, true, false, false) {
+                Ok(file) => {
+                    let meta = file.metadata()?;
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "拒绝替换符号链接目标: {dst_name}"
+                        )));
+                    }
+                    if meta.is_dir() {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "落盘目标是目录，拒绝覆盖: {dst_name}"
+                        )));
+                    }
+                    if reject_existing {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "落盘目标文件已存在，拒绝覆盖: {dst_name}"
+                        )));
+                    }
+                    Ok(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) if err.raw_os_error() == Some(unix_confined::ELOOP) => {
+                    Err(FoundationError::InvalidInput(format!(
+                        "拒绝替换符号链接目标: {dst_name}"
+                    )))
+                }
+                Err(err) => Err(FoundationError::Io(format!(
+                    "校验落盘目标失败 ({dst_name}): {err}"
+                ))),
+            }
+        }
+    }
+
+    /// Opens or exclusively creates a regular file strictly inside `self` with OS no-follow flags
+    /// and handle verification (NEVER passes `truncate(true)`!).
+    ///
+    /// On Windows, when `write == true`, requests `DELETE | FILE_READ_ATTRIBUTES` alongside
+    /// `GENERIC_WRITE` so the returned live handle can later be renamed atomically via
+    /// `SetFileInformationByHandle(FileRenameInfo)` without reopening by pathname.
+    fn open_file(
+        &self,
+        file_name: &str,
+        read: bool,
+        write: bool,
+        create_new: bool,
+    ) -> Result<(std::fs::File, std::fs::Metadata), FoundationError> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let target_path = self.dir_path.join(file_name);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(read).write(write).create_new(create_new);
+            let mut access = win_confined::FILE_READ_ATTRIBUTES;
+            if read {
+                access |= win_confined::GENERIC_READ;
+            }
+            if write {
+                access |= win_confined::GENERIC_WRITE | win_confined::DELETE;
+            }
+            opts.access_mode(access);
+            opts.custom_flags(win_confined::FILE_FLAG_OPEN_REPARSE_POINT);
+
+            let std_file = opts.open(&target_path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    FoundationError::InvalidInput(format!(
+                        "暂存文件已存在，拒绝覆盖或截断: {}",
+                        target_path.display()
+                    ))
+                } else {
+                    FoundationError::Io(format!("安全打开文件失败 ({}): {err}", target_path.display()))
+                }
+            })?;
+
+            let meta = match win_confined::verify_handle_in_dir(
+                &std_file,
+                &self.canonical_root,
+                &self.dir_path,
+                file_name,
+            ) {
+                Ok(m) => m,
+                Err(err) => {
+                    drop(std_file);
+                    return Err(err);
+                }
+            };
+            Ok((std_file, meta))
+        }
+
+        #[cfg(unix)]
+        {
+            let std_file =
+                unix_confined::open_file_at(&self.dir_fd, file_name, read, write, create_new)
+                    .map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::AlreadyExists {
+                            FoundationError::InvalidInput(format!(
+                                "暂存文件已存在，拒绝覆盖或截断: {file_name}"
+                            ))
+                        } else if err.raw_os_error() == Some(unix_confined::ELOOP) {
+                            FoundationError::InvalidInput(format!(
+                                "检测到符号链接，已拒绝打开文件: {file_name}"
+                            ))
+                        } else {
+                            FoundationError::Io(format!("安全打开文件失败 ({file_name}): {err}"))
+                        }
+                    })?;
+            let meta = std_file.metadata()?;
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                drop(std_file);
+                return Err(FoundationError::InvalidInput(
+                    "打开的文件句柄指向符号链接或非普通文件，已拒绝操作".to_string(),
+                ));
+            }
+            Ok((std_file, meta))
+        }
+    }
+
+    /// Atomically commits an ALREADY-OPEN, verified staging `std::fs::File` handle residing in
+    /// `self` to `dst_name` inside `dst_dir` without reopening `src` by pathname on Windows and
+    /// strictly via `renameat`/`linkat` on verified directory fds on Unix.
+    fn commit_open_file_to(
+        &self,
+        src_file: std::fs::File,
+        src_name: &str,
+        dst_dir: &ConfinedDir,
+        dst_name: &str,
+        replace_existing: bool,
+    ) -> Result<(), FoundationError> {
+        #[cfg(windows)]
+        {
+            // Verify live staging handle strictly against pinned source directory BEFORE rename.
+            win_confined::verify_handle_in_dir(
+                &src_file,
+                &self.canonical_root,
+                &self.dir_path,
+                src_name,
+            )?;
+            // Verify destination inside pinned target directory is not a reparse point or dir.
+            dst_dir.ensure_commit_target_safe(dst_name, !replace_existing)?;
+
+            let dst_full = dst_dir.dir_path.join(dst_name);
+            win_confined::rename_open_handle(&src_file, &dst_full, replace_existing)
+                .map_err(|err| FoundationError::Io(format!("句柄原子提交文件失败: {err}")))?;
+
+            // Post-rename handle containment proof on the still-open committed HANDLE.
+            let committed_path = final_path_by_handle(&src_file)?;
+            if !committed_path.starts_with(&dst_dir.canonical_root)
+                || committed_path.parent() != Some(dst_dir.dir_path.as_path())
+            {
+                return Err(FoundationError::InvalidInput(format!(
+                    "原子提交后句柄路径校验异常: {}",
+                    committed_path.display()
+                )));
+            }
+            drop(src_file);
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let src_meta = src_file.metadata()?;
+            if is_symlink_or_reparse(&src_meta) || !src_meta.is_file() {
+                return Err(FoundationError::InvalidInput(
+                    "暂存文件句柄类型非法，拒绝提交".to_string(),
+                ));
+            }
+            // Confirm `src_name` in anchored `self.dir_fd` still refers to the exact same inode.
+            let check_src = unix_confined::open_file_at(&self.dir_fd, src_name, true, false, false)
+                .map_err(|err| FoundationError::Io(format!("提交前核验暂存文件失败: {err}")))?;
+            let check_meta = check_src.metadata()?;
+            if is_symlink_or_reparse(&check_meta)
+                || !check_meta.is_file()
+                || check_meta.dev() != src_meta.dev()
+                || check_meta.ino() != src_meta.ino()
+            {
+                return Err(FoundationError::InvalidInput(
+                    "暂存文件句柄与锚定目录 inode 不一致，疑似并发替换".to_string(),
+                ));
+            }
+            drop(check_src);
+
+            dst_dir.ensure_commit_target_safe(dst_name, !replace_existing)?;
+            drop(src_file);
+
+            unix_confined::rename_file_at(
+                &self.dir_fd,
+                src_name,
+                &dst_dir.dir_fd,
+                dst_name,
+                replace_existing,
+            )
+            .map_err(|err| FoundationError::Io(format!("锚定目录原子提交文件失败: {err}")))
+        }
+    }
+
+    fn unlink_temp_no_follow(&self, file_name: &str) {
+        #[cfg(windows)]
+        {
+            let p = self.dir_path.join(file_name);
+            cleanup_single_file_no_follow_sync(&p);
+        }
+        #[cfg(unix)]
+        {
+            unix_confined::unlink_file_at(&self.dir_fd, file_name);
+        }
+    }
+}
+
+/// Creates a relative directory path under `canonical_root` component-by-component using
+/// handle-anchored OS directory operations (`ConfinedDir::open_under_root`), rejecting any
+/// symlink, NTFS junction, or reparse point at every step.
+fn ensure_safe_dir_under_root(
+    canonical_root: &Path,
+    rel_dir: &str,
+) -> Result<PathBuf, FoundationError> {
+    let segments = parse_clean_relative_segments(rel_dir)?;
+    let anchored = ConfinedDir::open_under_root(canonical_root, &segments, true)?;
+    Ok(anchored.path().to_path_buf())
+}
+
+/// Re-walks every existing path component of `path` relative to `canonical_root` via handle-anchored
+/// directory traversal to verify zero symlinks/reparse points exist along the chain.
+fn verify_components_no_reparse_under_root(
+    canonical_root: &Path,
+    path: &Path,
+) -> Result<(), FoundationError> {
+    let rel = path.strip_prefix(canonical_root).map_err(|_| {
+        FoundationError::InvalidInput("目标路径未落在规范传输根目录内".to_string())
+    })?;
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    FoundationError::InvalidInput("路径包含无效 UTF-8 字符".to_string())
+                })?;
+                segments.push(s.to_string());
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(FoundationError::InvalidInput(
+                    "检测到非法路径组件".to_string(),
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Ok(());
+    }
+
+    let mut existing_dirs = 0usize;
+    let mut probe = canonical_root.to_path_buf();
+    for seg in &segments {
+        let candidate = probe.join(seg);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(FoundationError::InvalidInput(format!(
+                        "检测到符号链接或重解析点，已拒绝操作: {}",
+                        candidate.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    existing_dirs += 1;
+                    probe = candidate;
+                } else {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(FoundationError::Io(err.to_string())),
+        }
+    }
+
+    let anchored = ConfinedDir::open_under_root(canonical_root, &segments[..existing_dirs], false)?;
+    if existing_dirs < segments.len() {
+        let _ = anchored.check_existing_leaf_no_reparse(&segments[existing_dirs])?;
     }
     Ok(())
 }
@@ -648,22 +1676,15 @@ fn verify_open_handle_confined(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        verify_components_no_reparse_under_root(canonical_root, expected_path)?;
-        let canonical = std::fs::canonicalize(expected_path).map_err(|err| {
-            FoundationError::InvalidInput(format!("打开后校验目标规范路径失败: {err}"))
-        })?;
-        if !canonical.starts_with(canonical_root) {
-            return Err(FoundationError::InvalidInput(
-                "打开后校验目标规范路径越界传输根目录".to_string(),
-            ));
-        }
-        let path_meta = std::fs::symlink_metadata(&canonical)?;
+        let (parent_segments, leaf_name) = split_confined_target(canonical_root, expected_path)?;
+        let parent_dir = ConfinedDir::open_under_root(canonical_root, &parent_segments, false)?;
+        let (_check_file, path_meta) = parent_dir.open_file(&leaf_name, true, false, false)?;
         if is_symlink_or_reparse(&path_meta)
             || path_meta.dev() != meta.dev()
             || path_meta.ino() != meta.ino()
         {
             return Err(FoundationError::InvalidInput(
-                "打开句柄与规范路径 inode 不一致，疑似 TOCTOU 替换".to_string(),
+                "打开句柄与锚定目录 inode 不一致，疑似 TOCTOU 替换".to_string(),
             ));
         }
     }
@@ -671,9 +1692,10 @@ fn verify_open_handle_confined(
     Ok(meta)
 }
 
-/// Opens a file strictly inside `canonical_root` with OS no-follow flags (`FILE_FLAG_OPEN_REPARSE_POINT`
-/// on Windows, `O_NOFOLLOW` on Unix) and verifies the opened handle stays strictly inside `canonical_root`
-/// BEFORE returning the handle for any read or write.
+/// Opens a file strictly inside `canonical_root` using handle-anchored parent directory traversal
+/// (`ConfinedDir::open_under_root`) and OS no-follow flags (`FILE_FLAG_OPEN_REPARSE_POINT` on
+/// Windows, `openat(O_NOFOLLOW | O_CLOEXEC)` on Unix), verifying the opened handle stays strictly
+/// inside the verified parent directory BEFORE returning it for any read or write.
 fn open_confined_file(
     canonical_root: &Path,
     target_path: &Path,
@@ -681,42 +1703,9 @@ fn open_confined_file(
     write: bool,
     create_new: bool,
 ) -> Result<(tokio::fs::File, std::fs::Metadata), FoundationError> {
-    verify_components_no_reparse_under_root(canonical_root, target_path)?;
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(read).write(write).create_new(create_new);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow_flag());
-    }
-
-    let std_file = opts.open(target_path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::AlreadyExists {
-            FoundationError::InvalidInput(format!(
-                "暂存文件已存在，拒绝覆盖或截断: {}",
-                target_path.display()
-            ))
-        } else {
-            FoundationError::Io(format!("安全打开文件失败 ({}): {err}", target_path.display()))
-        }
-    })?;
-
-    let meta = match verify_open_handle_confined(&std_file, canonical_root, target_path) {
-        Ok(m) => m,
-        Err(err) => {
-            drop(std_file);
-            return Err(err);
-        }
-    };
-
+    let (parent_segments, leaf_name) = split_confined_target(canonical_root, target_path)?;
+    let parent_dir = ConfinedDir::open_under_root(canonical_root, &parent_segments, false)?;
+    let (std_file, meta) = parent_dir.open_file(&leaf_name, read, write, create_new)?;
     Ok((tokio::fs::File::from_std(std_file), meta))
 }
 
@@ -731,64 +1720,60 @@ async fn verify_tokio_handle_confined(
     verify_open_handle_confined(&std_file, canonical_root, expected_path)
 }
 
-#[cfg(windows)]
-fn atomic_replace_file(src: &Path, dst: &Path, replace_existing: bool) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+/// Atomically commits an ALREADY-OPEN, verified staging `std::fs::File` handle from `part_path`
+/// to `final_path` strictly inside `canonical_root`:
+/// - Anchors parent directory handles via `ConfinedDir::open_under_root` (pinning every ancestor
+///   directory without `FILE_SHARE_DELETE` on Windows; holding verified `O_DIRECTORY | O_NOFOLLOW`
+///   dirfds on Unix);
+/// - Verifies the open staging handle directly and rejects symlinks/reparse points/directories at
+///   `final_path`;
+/// - On Windows, renames the live `HANDLE` directly via `SetFileInformationByHandle(FileRenameInfo)`
+///   without reopening the source by pathname and re-verifies post-rename handle confinement;
+/// - On Unix, commits strictly via `renameat` / `linkat`+`unlinkat` on the verified parent dirfds.
+fn commit_open_staging_handle_confined_sync(
+    canonical_root: &Path,
+    src_file: std::fs::File,
+    part_path: &Path,
+    final_path: &Path,
+    replace_existing: bool,
+) -> Result<(), FoundationError> {
+    let (src_parent_segs, src_name) = split_confined_target(canonical_root, part_path)?;
+    let (dst_parent_segs, dst_name) = split_confined_target(canonical_root, final_path)?;
 
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(
-            lpExistingFileName: *const u16,
-            lpNewFileName: *const u16,
-            dwFlags: u32,
-        ) -> i32;
-    }
-
-    let flags = if replace_existing {
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if src_parent_segs == dst_parent_segs {
+        let dir = ConfinedDir::open_under_root(canonical_root, &src_parent_segs, false)?;
+        dir.commit_open_file_to(src_file, &src_name, &dir, &dst_name, replace_existing)
     } else {
-        MOVEFILE_WRITE_THROUGH
-    };
-    let src_wide: Vec<u16> = src
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst_wide: Vec<u16> = dst
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // SAFETY: `src_wide` and `dst_wide` are valid null-terminated UTF-16 slices alive across the call.
-    let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), flags) };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+        let src_dir = ConfinedDir::open_under_root(canonical_root, &src_parent_segs, false)?;
+        let dst_dir = ConfinedDir::open_under_root(canonical_root, &dst_parent_segs, false)?;
+        src_dir.commit_open_file_to(src_file, &src_name, &dst_dir, &dst_name, replace_existing)
     }
 }
 
-#[cfg(not(windows))]
-fn atomic_replace_file(src: &Path, dst: &Path, replace_existing: bool) -> std::io::Result<()> {
-    if replace_existing {
-        std::fs::rename(src, dst)
-    } else {
-        match std::fs::hard_link(src, dst) {
-            Ok(()) => std::fs::remove_file(src),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => std::fs::rename(src, dst),
-            Err(err) => Err(err),
-        }
-    }
+/// Async wrapper committing an ALREADY-OPEN `tokio::fs::File` staging handle strictly inside
+/// `canonical_root`.
+async fn commit_open_staging_file_confined(
+    canonical_root: &Path,
+    staging_file: tokio::fs::File,
+    part_path: &Path,
+    final_path: &Path,
+    replace_existing: bool,
+) -> Result<(), FoundationError> {
+    let std_file = staging_file.into_std().await;
+    let root = canonical_root.to_path_buf();
+    let src = part_path.to_path_buf();
+    let dst = final_path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        commit_open_staging_handle_confined_sync(&root, std_file, &src, &dst, replace_existing)
+    })
+    .await
+    .map_err(|err| FoundationError::Internal(format!("句柄原子提交任务异常: {err}")))?
 }
 
-/// Atomically commits `part_path` to `final_path` strictly inside `canonical_root`, verifying that
-/// neither parent directories nor source/destination nodes are symlinks/reparse points immediately
-/// prior to the atomic move.
+/// Atomically commits `part_path` to `final_path` strictly inside `canonical_root` by opening
+/// anchored directory handles (`ConfinedDir`), opening `part_path` with OS no-follow + rename
+/// rights, and delegating to `commit_open_file_to`.
 async fn commit_staging_file_confined(
     canonical_root: &Path,
     part_path: &Path,
@@ -800,36 +1785,22 @@ async fn commit_staging_file_confined(
     let dst = final_path.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        verify_components_no_reparse_under_root(&root, &src)?;
-        verify_components_no_reparse_under_root(&root, &dst)?;
-        ensure_not_symlink(&src)?;
-        ensure_not_symlink(&dst)?;
+        let (src_parent_segs, src_name) = split_confined_target(&root, &src)?;
+        let (dst_parent_segs, dst_name) = split_confined_target(&root, &dst)?;
+        let src_dir = ConfinedDir::open_under_root(&root, &src_parent_segs, false)?;
 
-        let src_meta = std::fs::symlink_metadata(&src)?;
-        if is_symlink_or_reparse(&src_meta) || !src_meta.is_file() {
-            return Err(FoundationError::InvalidInput(
-                "暂存 .part 文件类型非法或为符号链接，拒绝提交".to_string(),
-            ));
-        }
-        let canonical_src = std::fs::canonicalize(&src)?;
-        if !canonical_src.starts_with(&root) {
-            return Err(FoundationError::InvalidInput(
-                "暂存 .part 规范路径越界传输根目录".to_string(),
-            ));
-        }
+        #[cfg(windows)]
+        let src_file = win_confined::open_for_handle_rename(&src_dir.path().join(&src_name))
+            .map_err(|err| FoundationError::Io(format!("打开暂存句柄准备提交失败: {err}")))?;
+        #[cfg(unix)]
+        let (src_file, _) = src_dir.open_file(&src_name, true, false, false)?;
 
-        let dst_parent = dst.parent().ok_or_else(|| {
-            FoundationError::InvalidInput("目标落盘路径缺少有效父目录".to_string())
-        })?;
-        let canonical_dst_parent = std::fs::canonicalize(dst_parent)?;
-        if !canonical_dst_parent.starts_with(&root) {
-            return Err(FoundationError::InvalidInput(
-                "目标落盘父目录越界传输根目录".to_string(),
-            ));
+        if src_parent_segs == dst_parent_segs {
+            src_dir.commit_open_file_to(src_file, &src_name, &src_dir, &dst_name, replace_existing)
+        } else {
+            let dst_dir = ConfinedDir::open_under_root(&root, &dst_parent_segs, false)?;
+            src_dir.commit_open_file_to(src_file, &src_name, &dst_dir, &dst_name, replace_existing)
         }
-
-        atomic_replace_file(&src, &dst, replace_existing)
-            .map_err(|err| FoundationError::Io(format!("原子提交文件失败: {err}")))
     })
     .await
     .map_err(|err| FoundationError::Internal(format!("原子提交任务异常: {err}")))?
@@ -883,6 +1854,8 @@ fn is_internal_staging_file_name(name: &str) -> bool {
     name.ends_with(".lp.part")
         || name.ends_with(".lp.part.meta")
         || name.ends_with(".lp.upload.meta")
+        || (name.ends_with(".tmp")
+            && (name.contains(".lp.part.meta.") || name.contains(".lp.upload.meta.")))
 }
 
 fn ensure_not_symlink(path: &Path) -> Result<(), FoundationError> {
@@ -1066,6 +2039,14 @@ struct PersistedStagingMeta {
     transfer_id: Uuid,
     owner_spki_sha256: String,
     session_id: Uuid,
+    /// Ephemeral runtime identifier of the live [`TransferManager`] instance that wrote this
+    /// metadata. Within the same live server instance (`manager_instance_id == Some(self.instance_id)`
+    /// or `None` fail-closed), disk-backed resume strictly enforces `session_id == caller.session_id`.
+    /// Across a server restart (different `manager_instance_id`), resume is permitted ONLY when
+    /// `owner_spki_sha256` AND the full `(direction, file_name, remote_dir, wire_rel_path,
+    /// total_bytes, conflict_policy)` tuple match.
+    #[serde(default)]
+    manager_instance_id: Option<Uuid>,
     direction: TransferDirection,
     file_name: String,
     remote_dir: String,
@@ -1099,35 +2080,46 @@ struct PersistedControllerDownloadMeta {
     conflict_policy: ConflictPolicy,
 }
 
+/// Atomically writes JSON metadata strictly inside `canonical_root` without EVER opening the
+/// predictable target `meta_path` with `.truncate(true)` (C08 + C09):
+/// 1. Anchors the parent directory via `ConfinedDir::open_under_root`;
+/// 2. Rejects any existing symlink, reparse point, or directory at `meta_path`;
+/// 3. Exclusively creates a unique sibling temp file (`<meta>.<uuid>.tmp`) with `create_new(true)`
+///    + OS no-follow + live handle verification;
+/// 4. Writes & `sync_all()`s the temp handle, then atomically replaces `<meta>` via handle-anchored
+///    commit (`SetFileInformationByHandle(FileRenameInfo)` on Windows / `renameat` on Unix);
+/// 5. Unlinks the sibling temp file on any error so zero residue or external truncation can occur.
 fn write_meta_json_confined<T: Serialize>(
     canonical_root: &Path,
     meta_path: &Path,
     value: &T,
 ) -> Result<(), FoundationError> {
     use std::io::Write as _;
-    verify_components_no_reparse_under_root(canonical_root, meta_path)?;
-    ensure_not_symlink(meta_path)?;
+
     let bytes = serde_json::to_vec(value)
         .map_err(|err| FoundationError::Internal(format!("序列化续传元数据失败: {err}")))?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let (parent_segments, meta_name) = split_confined_target(canonical_root, meta_path)?;
+    let parent_dir = ConfinedDir::open_under_root(canonical_root, &parent_segments, false)?;
+
+    // Reject symlinks/reparse points/directories at `<meta>` BEFORE creating any temp file.
+    parent_dir.ensure_commit_target_safe(&meta_name, false)?;
+
+    let tmp_name = format!("{meta_name}.{}.tmp", Uuid::new_v4());
+    let (mut tmp_file, _meta) = parent_dir.open_file(&tmp_name, false, true, true)?;
+
+    if let Err(err) = tmp_file.write_all(&bytes).and_then(|_| tmp_file.sync_all()) {
+        drop(tmp_file);
+        parent_dir.unlink_temp_no_follow(&tmp_name);
+        return Err(FoundationError::Io(format!("写入并同步续传元数据临时文件失败: {err}")));
     }
-    #[cfg(unix)]
+
+    if let Err(err) =
+        parent_dir.commit_open_file_to(tmp_file, &tmp_name, &parent_dir, &meta_name, true)
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow_flag());
+        parent_dir.unlink_temp_no_follow(&tmp_name);
+        return Err(err);
     }
-    let mut file = opts
-        .open(meta_path)
-        .map_err(|err| FoundationError::Io(format!("写入续传元数据失败: {err}")))?;
-    let _ = verify_open_handle_confined(&file, canonical_root, meta_path)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+
     Ok(())
 }
 
@@ -1136,34 +2128,23 @@ fn read_meta_json_confined<T: for<'de> Deserialize<'de>>(
     meta_path: &Path,
 ) -> Result<Option<T>, FoundationError> {
     use std::io::Read as _;
-    if std::fs::symlink_metadata(meta_path)
-        .map_err(|e| e.kind())
-        .err()
-        == Some(std::io::ErrorKind::NotFound)
-    {
+
+    let (parent_segments, meta_name) = split_confined_target(canonical_root, meta_path)?;
+    let parent_dir = match ConfinedDir::open_under_root(canonical_root, &parent_segments, false) {
+        Ok(dir) => dir,
+        Err(_) if std::fs::symlink_metadata(meta_path).is_err() => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    if parent_dir.check_existing_leaf_no_reparse(&meta_name)?.is_none() {
         return Ok(None);
     }
-    verify_components_no_reparse_under_root(canonical_root, meta_path)?;
-    ensure_not_symlink(meta_path)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow_flag());
-    }
-    let mut file = match opts.open(meta_path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(FoundationError::Io(format!("读取续传元数据失败: {err}"))),
+
+    let (mut file, _meta) = match parent_dir.open_file(&meta_name, true, false, false) {
+        Ok(pair) => pair,
+        Err(FoundationError::Io(msg)) if msg.contains("NotFound") => return Ok(None),
+        Err(err) => return Err(err),
     };
-    let _ = verify_open_handle_confined(&file, canonical_root, meta_path)?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
     let parsed = serde_json::from_slice::<T>(&buf)
@@ -1191,12 +2172,12 @@ fn resolve_conflict_destination(
     file_name: &str,
     transfer_id: Uuid,
     policy: ConflictPolicy,
-    claimed_paths: &HashSet<PathBuf>,
+    claimed_paths: &HashMap<PathBuf, Uuid>,
 ) -> Result<ConflictOutcome, FoundationError> {
     let initial = safe_dir.join(file_name);
     let initial_part = staging_part_path_for(&initial, transfer_id);
     let exists = std::fs::symlink_metadata(&initial).is_ok();
-    let claimed = claimed_paths.contains(&initial) || claimed_paths.contains(&initial_part);
+    let claimed = claimed_paths.contains_key(&initial) || claimed_paths.contains_key(&initial_part);
 
     match policy {
         ConflictPolicy::Skip => {
@@ -1245,8 +2226,8 @@ fn resolve_conflict_destination(
                 let candidate_part = staging_part_path_for(&candidate, transfer_id);
                 if std::fs::symlink_metadata(&candidate).is_err()
                     && std::fs::symlink_metadata(&candidate_part).is_err()
-                    && !claimed_paths.contains(&candidate)
-                    && !claimed_paths.contains(&candidate_part)
+                    && !claimed_paths.contains_key(&candidate)
+                    && !claimed_paths.contains_key(&candidate_part)
                 {
                     return Ok(ConflictOutcome::UsePath(candidate));
                 }
@@ -1258,78 +2239,76 @@ fn resolve_conflict_destination(
     }
 }
 
-/// Safely lists entries in `rel_path` under `root_dir`, skipping any symlink/reparse point and
-/// hiding internal `.lp.part` / `.lp.part.meta` staging artifacts.
+/// Safely lists entries in `rel_path` under `root_dir`, anchoring the directory via `ConfinedDir`,
+/// skipping any symlink/reparse point, and hiding internal `.lp.part` / `.lp.part.meta` artifacts.
 pub async fn list_safe_dir(
     root_dir: &Path,
     rel_path: &str,
 ) -> Result<(String, Vec<RemoteDirEntry>), FoundationError> {
-    let canonical_root = std::fs::canonicalize(root_dir).map_err(|err| {
-        FoundationError::InvalidInput(format!(
-            "传输根目录不可访问 ({}): {err}",
-            root_dir.display()
-        ))
-    })?;
-    let resolved_dir = resolve_safe_path(root_dir, rel_path)?;
-    let meta = std::fs::symlink_metadata(&resolved_dir).map_err(|err| {
-        FoundationError::InvalidInput(format!("目录不存在或不可访问 ({rel_path}): {err}"))
-    })?;
-    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return Err(FoundationError::InvalidInput(format!(
-            "目标路径不是有效目录: {rel_path}"
-        )));
-    }
+    let root_owned = root_dir.to_path_buf();
+    let rel_owned = rel_path.to_string();
 
-    let wire_dir = to_wire_relative_path(&canonical_root, &resolved_dir)?;
-    let mut reader = tokio::fs::read_dir(&resolved_dir).await?;
-    let mut entries = Vec::new();
+    tokio::task::spawn_blocking(move || {
+        let canonical_root = std::fs::canonicalize(&root_owned).map_err(|err| {
+            FoundationError::InvalidInput(format!(
+                "传输根目录不可访问 ({}): {err}",
+                root_owned.display()
+            ))
+        })?;
+        let segments = parse_clean_relative_segments(&rel_owned)?;
+        let anchored = ConfinedDir::open_under_root(&canonical_root, &segments, false)?;
+        let resolved_dir = anchored.path().to_path_buf();
+        let wire_dir = to_wire_relative_path(&canonical_root, &resolved_dir)?;
 
-    while let Some(entry) = reader.next_entry().await? {
-        let entry_path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_internal_staging_file_name(&name) {
-            continue;
-        }
-        // Filter out symlinks, NTFS junctions, and reparse points so directory listing never
-        // leaks outside metadata or exposes escape links.
-        let Ok(entry_lmeta) = std::fs::symlink_metadata(&entry_path) else {
-            continue;
-        };
-        if is_symlink_or_reparse(&entry_lmeta) {
-            continue;
-        }
-        let Ok(canonical_entry) = std::fs::canonicalize(&entry_path) else {
-            continue;
-        };
-        if !canonical_entry.starts_with(&canonical_root) {
-            continue;
-        }
-        let is_dir = entry_lmeta.is_dir();
-        let size_bytes = if is_dir { 0 } else { entry_lmeta.len() };
-        let modified_at = entry_lmeta.modified().ok().map(DateTime::<Utc>::from);
-        let wire_entry_path = if wire_dir.is_empty() {
-            name.clone()
-        } else {
-            format!("{wire_dir}/{name}")
-        };
+        let mut entries = Vec::new();
+        for entry_res in std::fs::read_dir(&resolved_dir)? {
+            let entry = entry_res?;
+            let entry_path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_internal_staging_file_name(&name) {
+                continue;
+            }
+            let Ok(entry_lmeta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&entry_lmeta) {
+                continue;
+            }
+            let Ok(canonical_entry) = std::fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if !canonical_entry.starts_with(&canonical_root) {
+                continue;
+            }
+            let is_dir = entry_lmeta.is_dir();
+            let size_bytes = if is_dir { 0 } else { entry_lmeta.len() };
+            let modified_at = entry_lmeta.modified().ok().map(DateTime::<Utc>::from);
+            let wire_entry_path = if wire_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{wire_dir}/{name}")
+            };
 
-        entries.push(RemoteDirEntry {
-            name,
-            path: wire_entry_path,
-            is_dir,
-            size_bytes,
-            modified_at,
+            entries.push(RemoteDirEntry {
+                name,
+                path: wire_entry_path,
+                is_dir,
+                size_bytes,
+                modified_at,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
         });
-    }
 
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    Ok((wire_dir, entries))
+        Ok((wire_dir, entries))
+    })
+    .await
+    .map_err(|err| FoundationError::Internal(format!("目录列举任务异常: {err}")))?
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1491,6 +2470,7 @@ struct ManagedEntry {
     final_path: Option<PathBuf>,
     part_path: Option<PathBuf>,
     expected_sha256: Option<String>,
+    paused_at: Option<Instant>,
     control_tx: watch::Sender<TransferControl>,
 }
 
@@ -1498,8 +2478,13 @@ struct ManagedEntry {
 struct ManagerState {
     order: Vec<Uuid>,
     entries: HashMap<Uuid, ManagedEntry>,
-    claimed_paths: HashSet<PathBuf>,
+    /// Maps each reserved target/staging path strictly to the `transfer_id` that owns the
+    /// reservation so evicting or cleaning up an older transfer can NEVER release a newer
+    /// active transfer's reservation (N03).
+    claimed_paths: HashMap<PathBuf, Uuid>,
     terminal_history: VecDeque<Uuid>,
+    /// FIFO retention queue of currently `Paused` transfer IDs for cap & TTL enforcement (I12).
+    paused_order: VecDeque<Uuid>,
 }
 
 impl ManagerState {
@@ -1510,19 +2495,153 @@ impl ManagerState {
             .count()
     }
 
+    fn paused_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.item.state == TransferState::Paused)
+            .count()
+    }
+
+    fn release_path_if_owned(&mut self, path: &Path, transfer_id: Uuid) {
+        if self.claimed_paths.get(path) == Some(&transfer_id) {
+            self.claimed_paths.remove(path);
+        }
+    }
+
     fn release_entry_paths(&mut self, transfer_id: Uuid) {
-        if let Some(paths) = self
+        if let Some((final_path, part_path)) = self
             .entries
             .get(&transfer_id)
             .map(|e| (e.final_path.clone(), e.part_path.clone()))
         {
-            if let Some(p) = paths.0 {
-                self.claimed_paths.remove(&p);
+            if let Some(p) = final_path {
+                self.release_path_if_owned(&p, transfer_id);
             }
-            if let Some(p) = paths.1 {
-                self.claimed_paths.remove(&p);
+            if let Some(p) = part_path {
+                self.release_path_if_owned(&p, transfer_id);
             }
         }
+    }
+
+    fn mark_entry_paused(&mut self, transfer_id: Uuid, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(&transfer_id) {
+            if entry.paused_at.is_none() {
+                entry.paused_at = Some(now);
+            }
+            if !self.paused_order.contains(&transfer_id) {
+                self.paused_order.push_back(transfer_id);
+            }
+        }
+    }
+
+    fn clear_entry_paused(&mut self, transfer_id: Uuid) {
+        if let Some(entry) = self.entries.get_mut(&transfer_id) {
+            entry.paused_at = None;
+        }
+        self.paused_order.retain(|id| *id != transfer_id);
+    }
+
+    fn evict_single_paused(
+        &mut self,
+        id: Uuid,
+        reason: &str,
+        parts_to_clean: &mut Vec<PathBuf>,
+        evicted_upload_ids: &mut Vec<Uuid>,
+    ) -> bool {
+        let Some(entry) = self.entries.get(&id) else {
+            self.paused_order.retain(|x| *x != id);
+            return false;
+        };
+        if entry.item.state != TransferState::Paused {
+            self.paused_order.retain(|x| *x != id);
+            return false;
+        }
+        entry
+            .control_tx
+            .send_replace(TransferControl::Cancelled(Some(reason.to_string())));
+        if let Some(ref part) = entry.part_path {
+            parts_to_clean.push(part.clone());
+        } else if entry.item.direction == TransferDirection::Upload {
+            evicted_upload_ids.push(id);
+        }
+        self.release_entry_paths(id);
+        self.entries.remove(&id);
+        self.order.retain(|x| *x != id);
+        self.paused_order.retain(|x| *x != id);
+        self.terminal_history.retain(|x| *x != id);
+        true
+    }
+
+    /// Expires paused entries older than `ttl` and enforces FIFO eviction whenever retained
+    /// `Paused` entries exceed `max_paused` (I12). Returns abandoned staging paths/IDs to clean
+    /// up on disk AFTER releasing the state mutex.
+    fn evict_paused_entries(
+        &mut self,
+        now: Instant,
+        max_paused: usize,
+        ttl: Duration,
+        protect_id: Option<Uuid>,
+    ) -> (Vec<PathBuf>, Vec<Uuid>, usize) {
+        let mut parts_to_clean = Vec::new();
+        let mut evicted_upload_ids = Vec::new();
+        let mut evicted_count = 0usize;
+
+        // Prune any stale IDs whose state is no longer Paused.
+        let entries_ref = &self.entries;
+        self.paused_order.retain(|id| {
+            entries_ref
+                .get(id)
+                .map(|e| e.item.state == TransferState::Paused)
+                .unwrap_or(false)
+        });
+
+        // 1. TTL expiration pass.
+        let expired_ids: Vec<Uuid> = self
+            .paused_order
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != protect_id)
+            .filter(|id| {
+                self.entries
+                    .get(id)
+                    .and_then(|e| e.paused_at)
+                    .map(|t| now.saturating_duration_since(t) >= ttl)
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        for id in expired_ids {
+            if self.evict_single_paused(
+                id,
+                "暂停传输任务已超时过期并清理",
+                &mut parts_to_clean,
+                &mut evicted_upload_ids,
+            ) {
+                evicted_count += 1;
+            }
+        }
+
+        // 2. Count cap FIFO eviction pass (oldest paused evicted first).
+        while self.paused_order.len() > max_paused {
+            let candidate = self
+                .paused_order
+                .iter()
+                .copied()
+                .find(|&id| Some(id) != protect_id);
+            let Some(oldest_id) = candidate else {
+                break;
+            };
+            if self.evict_single_paused(
+                oldest_id,
+                "暂停传输任务数量超出上限，已清理最旧暂停记录",
+                &mut parts_to_clean,
+                &mut evicted_upload_ids,
+            ) {
+                evicted_count += 1;
+            }
+        }
+
+        (parts_to_clean, evicted_upload_ids, evicted_count)
     }
 
     fn record_terminal_and_evict(&mut self, transfer_id: Uuid, max_terminal_history: usize) {
@@ -1550,6 +2669,7 @@ impl ManagerState {
 /// Single unified transfer kernel serving File Manager, GPU window drop, host send-float,
 /// and clipboard file paste.
 pub struct TransferManager {
+    instance_id: Uuid,
     config: TransferConfig,
     state: Mutex<ManagerState>,
     pacer: TransferRatePacer,
@@ -1560,6 +2680,7 @@ pub struct TransferManager {
 impl fmt::Debug for TransferManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransferManager")
+            .field("instance_id", &self.instance_id)
             .field("config", &self.config)
             .field("pacer", &self.pacer)
             .field("active_transfers", &self.active_transfer_count())
@@ -1578,6 +2699,7 @@ impl TransferManager {
         let normalized = config.normalized();
         let (control_version_tx, _) = watch::channel(0u64);
         Self {
+            instance_id: Uuid::new_v4(),
             pacer: TransferRatePacer::new(
                 normalized.rate_limit_bytes_per_sec,
                 normalized.burst_bytes,
@@ -1623,6 +2745,14 @@ impl TransferManager {
             .pending_count()
     }
 
+    /// Returns the current number of retained `Paused` transfers.
+    pub fn paused_transfer_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused_count()
+    }
+
     /// Returns the current number of retained terminal history records (`Completed`/`Cancelled`/`Failed`).
     pub fn terminal_history_count(&self) -> usize {
         self.state
@@ -1630,6 +2760,40 @@ impl TransferManager {
             .unwrap_or_else(|e| e.into_inner())
             .terminal_history
             .len()
+    }
+
+    /// Expires any `Paused` transfers exceeding `paused_retention_ttl` or `max_paused_transfers`,
+    /// cleaning up their abandoned `.lp.part` / `.lp.part.meta` / `.lp.upload.meta` files and
+    /// releasing their path reservations. Returns the number of evicted paused records.
+    pub fn expire_paused_transfers(&self) -> usize {
+        let (parts_to_clean, evicted_upload_ids, evicted_count) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.evict_paused_entries(
+                Instant::now(),
+                self.config.max_paused_transfers,
+                self.config.paused_retention_ttl,
+                None,
+            )
+        };
+        if evicted_count > 0 {
+            self.bump_control_version();
+            self.cleanup_abandoned_paths(parts_to_clean, evicted_upload_ids);
+        }
+        evicted_count
+    }
+
+    fn cleanup_abandoned_paths(&self, parts_to_clean: Vec<PathBuf>, evicted_upload_ids: Vec<Uuid>) {
+        for part_path in parts_to_clean {
+            cleanup_part_file_sync(&part_path);
+        }
+        if !evicted_upload_ids.is_empty() {
+            if let Ok(canonical_root) = std::fs::canonicalize(&self.config.root_dir) {
+                for id in evicted_upload_ids {
+                    let upload_meta = controller_upload_meta_path(&canonical_root, id);
+                    cleanup_single_file_no_follow_sync(&upload_meta);
+                }
+            }
+        }
     }
 
     /// Returns a snapshot of all queued, active, paused, completed, cancelled, or failed transfers
@@ -1727,31 +2891,46 @@ impl TransferManager {
         required_owner: Option<&TransferOwner>,
         transfer_id: Uuid,
     ) -> Result<TransferItem, FoundationError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entries.get_mut(&transfer_id).ok_or_else(|| {
-            FoundationError::InvalidInput(format!("未找到传输任务: {transfer_id}"))
-        })?;
-        if let Some(owner) = required_owner {
-            if entry.owner.as_ref() != Some(owner) {
-                return Err(FoundationError::Unauthorized(format!(
-                    "权限不足：无法暂停其他会话或对等端的传输任务 ({transfer_id})"
-                )));
-            }
-        }
-        match entry.item.state {
-            TransferState::Pending | TransferState::Active | TransferState::Paused => {
-                entry.item.state = TransferState::Paused;
-                entry.control_tx.send_replace(TransferControl::Paused);
-                let item = entry.item.clone();
-                drop(guard);
-                self.bump_control_version();
-                Ok(item)
-            }
-            other => Err(FoundationError::InvalidInput(format!(
-                "传输任务当前处于终态 {:?}，无法暂停",
-                other
-            ))),
-        }
+        let (item, parts_to_clean, evicted_upload_ids) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let item = {
+                let entry = guard.entries.get_mut(&transfer_id).ok_or_else(|| {
+                    FoundationError::InvalidInput(format!("未找到传输任务: {transfer_id}"))
+                })?;
+                if let Some(owner) = required_owner {
+                    if entry.owner.as_ref() != Some(owner) {
+                        return Err(FoundationError::Unauthorized(format!(
+                            "权限不足：无法暂停其他会话或对等端的传输任务 ({transfer_id})"
+                        )));
+                    }
+                }
+                match entry.item.state {
+                    TransferState::Pending | TransferState::Active | TransferState::Paused => {
+                        entry.item.state = TransferState::Paused;
+                        entry.control_tx.send_replace(TransferControl::Paused);
+                        entry.item.clone()
+                    }
+                    other => {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "传输任务当前处于终态 {:?}，无法暂停",
+                            other
+                        )));
+                    }
+                }
+            };
+            let now = Instant::now();
+            guard.mark_entry_paused(transfer_id, now);
+            let (parts, upload_ids, _) = guard.evict_paused_entries(
+                now,
+                self.config.max_paused_transfers,
+                self.config.paused_retention_ttl,
+                Some(transfer_id),
+            );
+            (item, parts, upload_ids)
+        };
+        self.bump_control_version();
+        self.cleanup_abandoned_paths(parts_to_clean, evicted_upload_ids);
+        Ok(item)
     }
 
     /// Resumes a paused transfer from its last recorded `transferred_bytes` offset.
@@ -1792,39 +2971,44 @@ impl TransferManager {
         offset: u64,
     ) -> Result<TransferItem, FoundationError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entries.get_mut(&transfer_id).ok_or_else(|| {
-            FoundationError::InvalidInput(format!("未找到传输任务: {transfer_id}"))
-        })?;
-        if let Some(owner) = required_owner {
-            if entry.owner.as_ref() != Some(owner) {
-                return Err(FoundationError::Unauthorized(format!(
-                    "权限不足：无法恢复其他会话或对等端的传输任务 ({transfer_id})"
+        let item = {
+            let entry = guard.entries.get_mut(&transfer_id).ok_or_else(|| {
+                FoundationError::InvalidInput(format!("未找到传输任务: {transfer_id}"))
+            })?;
+            if let Some(owner) = required_owner {
+                if entry.owner.as_ref() != Some(owner) {
+                    return Err(FoundationError::Unauthorized(format!(
+                        "权限不足：无法恢复其他会话或对等端的传输任务 ({transfer_id})"
+                    )));
+                }
+            }
+            if entry.item.total_bytes > 0 && offset > entry.item.total_bytes {
+                return Err(FoundationError::InvalidInput(format!(
+                    "续传偏移 {offset} 超过文件总大小 {}",
+                    entry.item.total_bytes
                 )));
             }
-        }
-        if entry.item.total_bytes > 0 && offset > entry.item.total_bytes {
-            return Err(FoundationError::InvalidInput(format!(
-                "续传偏移 {offset} 超过文件总大小 {}",
-                entry.item.total_bytes
-            )));
-        }
-        match entry.item.state {
-            TransferState::Paused | TransferState::Pending => {
-                entry.item.transferred_bytes = offset;
-                entry.item.state = TransferState::Active;
-                entry.item.error = None;
-                entry.control_tx.send_replace(TransferControl::ResumeAt(offset));
-                let item = entry.item.clone();
-                drop(guard);
-                self.bump_control_version();
-                Ok(item)
+            match entry.item.state {
+                TransferState::Paused | TransferState::Pending => {
+                    entry.item.transferred_bytes = offset;
+                    entry.item.state = TransferState::Active;
+                    entry.item.error = None;
+                    entry.control_tx.send_replace(TransferControl::ResumeAt(offset));
+                    entry.item.clone()
+                }
+                TransferState::Active => return Ok(entry.item.clone()),
+                other => {
+                    return Err(FoundationError::InvalidInput(format!(
+                        "传输任务当前处于 {:?}，无法恢复",
+                        other
+                    )));
+                }
             }
-            TransferState::Active => Ok(entry.item.clone()),
-            other => Err(FoundationError::InvalidInput(format!(
-                "传输任务当前处于 {:?}，无法恢复",
-                other
-            ))),
-        }
+        };
+        guard.clear_entry_paused(transfer_id);
+        drop(guard);
+        self.bump_control_version();
+        Ok(item)
     }
 
     /// Cancels a non-completed transfer, signals any running stream, and removes any idle `.lp.part`
@@ -1876,6 +3060,7 @@ impl TransferManager {
                 entry.control_tx.send_replace(TransferControl::Cancelled(reason));
                 (entry.item.clone(), entry.part_path.clone())
             };
+            guard.clear_entry_paused(transfer_id);
             guard.release_entry_paths(transfer_id);
             guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
             (item, part_path)
@@ -1923,120 +3108,142 @@ impl TransferManager {
         part_path: Option<PathBuf>,
         is_resume: bool,
     ) -> Result<(watch::Receiver<TransferControl>, Option<String>), FoundationError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = item.transfer_id;
+        let (result, parts_to_clean, evicted_upload_ids, evicted_count) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (parts_to_clean, evicted_upload_ids, evicted_count) = guard.evict_paused_entries(
+                Instant::now(),
+                self.config.max_paused_transfers,
+                self.config.paused_retention_ttl,
+                if is_resume { Some(id) } else { None },
+            );
 
-        if let Some(ref p) = final_path {
-            if guard.claimed_paths.contains(p) {
-                return Err(FoundationError::InvalidInput(
-                    "目标文件正被其他活动传输占用".to_string(),
-                ));
-            }
-        }
-        if let Some(ref p) = part_path {
-            if guard.claimed_paths.contains(p) {
-                return Err(FoundationError::InvalidInput(
-                    "目标 .part 暂存文件正被其他活动传输占用".to_string(),
-                ));
-            }
-        }
+            let res = (|| {
+                if let Some(ref p) = final_path {
+                    if guard.claimed_paths.contains_key(p) {
+                        return Err(FoundationError::InvalidInput(
+                            "目标文件正被其他活动传输占用".to_string(),
+                        ));
+                    }
+                }
+                if let Some(ref p) = part_path {
+                    if guard.claimed_paths.contains_key(p) {
+                        return Err(FoundationError::InvalidInput(
+                            "目标 .part 暂存文件正被其他活动传输占用".to_string(),
+                        ));
+                    }
+                }
 
-        if let Some(existing) = guard.entries.get(&id) {
-            if let Some(ref req_owner) = owner {
-                if let Some(ref existing_owner) = existing.owner {
-                    if existing_owner != req_owner {
-                        return Err(FoundationError::Unauthorized(format!(
-                            "权限不足：传输任务 {id} 归属于其他会话或对等端"
+                if let Some(existing) = guard.entries.get(&id) {
+                    if let Some(ref req_owner) = owner {
+                        if let Some(ref existing_owner) = existing.owner {
+                            if existing_owner != req_owner {
+                                return Err(FoundationError::Unauthorized(format!(
+                                    "权限不足：传输任务 {id} 归属于其他会话或对等端"
+                                )));
+                            }
+                        }
+                    }
+                    if existing.item.direction != item.direction {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "传输任务 {id} 方向不匹配"
+                        )));
+                    }
+                    if is_resume {
+                        if existing.item.state != TransferState::Paused {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "传输任务 {id} 当前状态 {:?} 不允许续传",
+                                existing.item.state
+                            )));
+                        }
+                        if existing.original_file_name != original_file_name
+                            || existing.original_remote_dir != original_remote_dir
+                            || existing.item.conflict_policy != item.conflict_policy
+                            || (existing.original_total_bytes > 0
+                                && original_total_bytes > 0
+                                && existing.original_total_bytes != original_total_bytes)
+                        {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "续传元数据或冲突策略与原始传输任务 {id} 不一致"
+                            )));
+                        }
+                    } else if existing.item.state != TransferState::Pending {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "传输任务 ID 已存在且不可重复启动: {id}"
                         )));
                     }
                 }
-            }
-            if existing.item.direction != item.direction {
-                return Err(FoundationError::InvalidInput(format!(
-                    "传输任务 {id} 方向不匹配"
-                )));
-            }
-            if is_resume {
-                if existing.item.state != TransferState::Paused {
-                    return Err(FoundationError::InvalidInput(format!(
-                        "传输任务 {id} 当前状态 {:?} 不允许续传",
-                        existing.item.state
-                    )));
-                }
-                if existing.original_file_name != original_file_name
-                    || existing.original_remote_dir != original_remote_dir
-                    || (existing.original_total_bytes > 0
-                        && original_total_bytes > 0
-                        && existing.original_total_bytes != original_total_bytes)
-                {
-                    return Err(FoundationError::InvalidInput(format!(
-                        "续传元数据与原始传输任务 {id} 不一致"
-                    )));
-                }
-            } else if existing.item.state != TransferState::Pending {
-                return Err(FoundationError::InvalidInput(format!(
-                    "传输任务 ID 已存在且不可重复启动: {id}"
-                )));
-            }
-        }
 
-        if let Some(ref p) = final_path {
-            guard.claimed_paths.insert(p.clone());
-        }
-        if let Some(ref p) = part_path {
-            guard.claimed_paths.insert(p.clone());
-        }
+                if let Some(ref p) = final_path {
+                    guard.claimed_paths.insert(p.clone(), id);
+                }
+                if let Some(ref p) = part_path {
+                    guard.claimed_paths.insert(p.clone(), id);
+                }
 
-        if let Some(existing) = guard.entries.get_mut(&id) {
-            if existing.owner.is_none() {
-                existing.owner = owner;
-            }
-            existing.item.direction = item.direction;
-            existing.item.source_kind = item.source_kind;
-            existing.item.file_name = item.file_name;
-            if !item.local_path.is_empty() && existing.item.local_path.is_empty() {
-                existing.item.local_path = item.local_path;
-            }
-            existing.item.remote_path = item.remote_path;
-            existing.item.total_bytes = item.total_bytes;
-            existing.item.transferred_bytes = item.transferred_bytes;
-            existing.item.state = item.state;
-            existing.item.conflict_policy = item.conflict_policy;
-            existing.item.error = item.error;
-            existing.original_file_name = original_file_name;
-            existing.original_remote_dir = original_remote_dir;
-            if original_total_bytes > 0 {
-                existing.original_total_bytes = original_total_bytes;
-            }
-            if final_path.is_some() {
-                existing.final_path = final_path;
-            }
-            if part_path.is_some() {
-                existing.part_path = part_path;
-            }
-            existing.control_tx.send_replace(TransferControl::Active);
-            let rx = existing.control_tx.subscribe();
-            let expected_sha = existing.expected_sha256.clone();
-            Ok((rx, expected_sha))
-        } else {
-            let (control_tx, control_rx) = watch::channel(TransferControl::Active);
-            guard.order.push(id);
-            guard.entries.insert(
-                id,
-                ManagedEntry {
-                    item,
-                    owner,
-                    original_file_name,
-                    original_remote_dir,
-                    original_total_bytes,
-                    final_path,
-                    part_path,
-                    expected_sha256: None,
-                    control_tx,
-                },
-            );
-            Ok((control_rx, None))
+                if let Some(existing) = guard.entries.get_mut(&id) {
+                    if existing.owner.is_none() {
+                        existing.owner = owner;
+                    }
+                    existing.item.direction = item.direction;
+                    existing.item.source_kind = item.source_kind;
+                    existing.item.file_name = item.file_name;
+                    if !item.local_path.is_empty() && existing.item.local_path.is_empty() {
+                        existing.item.local_path = item.local_path;
+                    }
+                    existing.item.remote_path = item.remote_path;
+                    existing.item.total_bytes = item.total_bytes;
+                    existing.item.transferred_bytes = item.transferred_bytes;
+                    existing.item.state = item.state;
+                    existing.item.conflict_policy = item.conflict_policy;
+                    existing.item.error = item.error;
+                    existing.original_file_name = original_file_name;
+                    existing.original_remote_dir = original_remote_dir;
+                    if original_total_bytes > 0 {
+                        existing.original_total_bytes = original_total_bytes;
+                    }
+                    if final_path.is_some() {
+                        existing.final_path = final_path;
+                    }
+                    if part_path.is_some() {
+                        existing.part_path = part_path;
+                    }
+                    existing.paused_at = None;
+                    existing.control_tx.send_replace(TransferControl::Active);
+                    let rx = existing.control_tx.subscribe();
+                    let expected_sha = existing.expected_sha256.clone();
+                    guard.paused_order.retain(|x| *x != id);
+                    Ok((rx, expected_sha))
+                } else {
+                    let (control_tx, control_rx) = watch::channel(TransferControl::Active);
+                    guard.order.push(id);
+                    guard.entries.insert(
+                        id,
+                        ManagedEntry {
+                            item,
+                            owner,
+                            original_file_name,
+                            original_remote_dir,
+                            original_total_bytes,
+                            final_path,
+                            part_path,
+                            expected_sha256: None,
+                            paused_at: None,
+                            control_tx,
+                        },
+                    );
+                    Ok((control_rx, None))
+                }
+            })();
+
+            (res, parts_to_clean, evicted_upload_ids, evicted_count)
+        };
+
+        if evicted_count > 0 {
+            self.bump_control_version();
+            self.cleanup_abandoned_paths(parts_to_clean, evicted_upload_ids);
         }
+        result
     }
 
     fn rollback_failed_reservation(
@@ -2047,24 +3254,40 @@ impl TransferManager {
         restore_paused: bool,
         reason: String,
     ) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = final_path {
-            guard.claimed_paths.remove(p);
-        }
-        if let Some(p) = part_path {
-            guard.claimed_paths.remove(p);
-        }
-        if restore_paused {
-            if let Some(entry) = guard.entries.get_mut(&transfer_id) {
-                entry.item.state = TransferState::Paused;
-                entry.item.error = Some(reason);
+        let (parts_to_clean, evicted_upload_ids, evicted_count) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = final_path {
+                guard.release_path_if_owned(p, transfer_id);
             }
-        } else {
-            if let Some(entry) = guard.entries.get_mut(&transfer_id) {
-                entry.item.state = TransferState::Failed;
-                entry.item.error = Some(reason);
+            if let Some(p) = part_path {
+                guard.release_path_if_owned(p, transfer_id);
             }
-            guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
+            if restore_paused {
+                if let Some(entry) = guard.entries.get_mut(&transfer_id) {
+                    entry.item.state = TransferState::Paused;
+                    entry.item.error = Some(reason);
+                }
+                let now = Instant::now();
+                guard.mark_entry_paused(transfer_id, now);
+                guard.evict_paused_entries(
+                    now,
+                    self.config.max_paused_transfers,
+                    self.config.paused_retention_ttl,
+                    Some(transfer_id),
+                )
+            } else {
+                if let Some(entry) = guard.entries.get_mut(&transfer_id) {
+                    entry.item.state = TransferState::Failed;
+                    entry.item.error = Some(reason);
+                }
+                guard.clear_entry_paused(transfer_id);
+                guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
+                (Vec::new(), Vec::new(), 0)
+            }
+        };
+        if evicted_count > 0 {
+            self.bump_control_version();
+            self.cleanup_abandoned_paths(parts_to_clean, evicted_upload_ids);
         }
     }
 
@@ -2096,6 +3319,7 @@ impl TransferManager {
             existing.item.state = state;
             existing.item.error = Some(reason);
             if is_terminal_state(state) {
+                guard.clear_entry_paused(transfer_id);
                 guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
             }
             return;
@@ -2126,6 +3350,7 @@ impl TransferManager {
                 final_path: None,
                 part_path: None,
                 expected_sha256: None,
+                paused_at: None,
                 control_tx,
             },
         );
@@ -2135,13 +3360,34 @@ impl TransferManager {
     }
 
     fn update_progress(&self, transfer_id: Uuid, transferred_bytes: u64, state: TransferState) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.entries.get_mut(&transfer_id) {
-            entry.item.transferred_bytes = transferred_bytes;
-            entry.item.state = state;
-            if state == TransferState::Active {
-                entry.item.error = None;
+        let (parts_to_clean, evicted_upload_ids, evicted_count) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.entries.get_mut(&transfer_id) {
+                entry.item.transferred_bytes = transferred_bytes;
+                entry.item.state = state;
+                if state == TransferState::Active {
+                    entry.item.error = None;
+                }
             }
+            if state == TransferState::Paused {
+                let now = Instant::now();
+                guard.mark_entry_paused(transfer_id, now);
+                guard.evict_paused_entries(
+                    now,
+                    self.config.max_paused_transfers,
+                    self.config.paused_retention_ttl,
+                    Some(transfer_id),
+                )
+            } else {
+                if state == TransferState::Active {
+                    guard.clear_entry_paused(transfer_id);
+                }
+                (Vec::new(), Vec::new(), 0)
+            }
+        };
+        if evicted_count > 0 {
+            self.bump_control_version();
+            self.cleanup_abandoned_paths(parts_to_clean, evicted_upload_ids);
         }
     }
 
@@ -2161,6 +3407,7 @@ impl TransferManager {
             entry.item.state = TransferState::Completed;
             entry.item.error = None;
         }
+        guard.clear_entry_paused(transfer_id);
         guard.release_entry_paths(transfer_id);
         guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
     }
@@ -2176,24 +3423,31 @@ impl TransferManager {
             entry.item.state = state;
             entry.item.error = reason;
         }
+        guard.clear_entry_paused(transfer_id);
         guard.release_entry_paths(transfer_id);
         if is_terminal_state(state) {
             guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
         }
     }
 
-    fn release_claimed_paths(&self, final_path: Option<&Path>, part_path: Option<&Path>) {
+    fn release_claimed_paths(
+        &self,
+        transfer_id: Uuid,
+        final_path: Option<&Path>,
+        part_path: Option<&Path>,
+    ) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = final_path {
-            guard.claimed_paths.remove(p);
+            guard.release_path_if_owned(p, transfer_id);
         }
         if let Some(p) = part_path {
-            guard.claimed_paths.remove(p);
+            guard.release_path_if_owned(p, transfer_id);
         }
     }
 
     /// Looks up in-memory resume metadata for `transfer_id`, strictly verifying authenticated
-    /// `owner` `(owner_spki_sha256, session_id)`, direction, file name, remote dir, and size.
+    /// `owner` `(owner_spki_sha256, session_id)`, direction, file name, remote dir, size, and
+    /// conflict policy (C10).
     fn lookup_owned_resume_upload(
         &self,
         owner: &TransferOwner,
@@ -2201,6 +3455,7 @@ impl TransferManager {
         clean_name: &str,
         normalized_remote_dir: &str,
         total_bytes: u64,
+        conflict_policy: ConflictPolicy,
     ) -> Result<Option<(PathBuf, PathBuf, Option<String>)>, FoundationError> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.entries.get(&transfer_id) else {
@@ -2224,10 +3479,11 @@ impl TransferManager {
         }
         if entry.original_file_name != clean_name
             || entry.original_remote_dir != normalized_remote_dir
+            || entry.item.conflict_policy != conflict_policy
             || (entry.original_total_bytes > 0 && entry.original_total_bytes != total_bytes)
         {
             return Err(FoundationError::InvalidInput(format!(
-                "续传目标或文件元数据与原传输任务 {transfer_id} 不一致"
+                "续传目标、冲突策略或文件元数据与原传输任务 {transfer_id} 不一致"
             )));
         }
         let (Some(final_path), Some(part_path)) =
@@ -2378,6 +3634,9 @@ impl TransferManager {
         }
         let total_bytes = meta.len();
 
+        // I12: Expire abandoned paused entries before inspecting or starting a transfer.
+        self.expire_paused_transfers();
+
         let canonical_root = std::fs::canonicalize(&self.config.root_dir).ok();
         let meta_file_path = canonical_root
             .as_deref()
@@ -2388,7 +3647,19 @@ impl TransferManager {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.entries.get(&req.transfer_id) {
                 match existing.item.state {
-                    TransferState::Paused => (true, existing.item.transferred_bytes),
+                    TransferState::Paused => {
+                        if existing.original_file_name != file_name
+                            || existing.original_remote_dir != clean_remote_dir
+                            || (existing.original_total_bytes > 0
+                                && existing.original_total_bytes != total_bytes)
+                            || existing.item.conflict_policy != req.conflict_policy
+                        {
+                            return Err(FoundationError::InvalidInput(
+                                "上传续传参数或冲突策略与原暂停任务不一致".to_string(),
+                            ));
+                        }
+                        (true, existing.item.transferred_bytes)
+                    }
                     TransferState::Pending => (false, 0),
                     other => {
                         return Err(FoundationError::InvalidInput(format!(
@@ -2417,9 +3688,10 @@ impl TransferManager {
                 || pm.file_name != file_name
                 || pm.remote_dir != clean_remote_dir
                 || pm.total_bytes != total_bytes
+                || pm.conflict_policy != req.conflict_policy
             {
                 return Err(FoundationError::InvalidInput(
-                    "持久化的上传续传元数据与当前请求文件不匹配".to_string(),
+                    "持久化的上传续传元数据或冲突策略与当前请求不匹配".to_string(),
                 ));
             }
             pm.transferred_bytes
@@ -2913,15 +4185,25 @@ impl TransferManager {
         let dest_file_name = validate_file_name(dest_file_name)?;
         let parent_rel = parent_segments.join("/");
 
+        // I12: Expire abandoned paused entries before inspecting or starting a download.
+        self.expire_paused_transfers();
+
         // Check existing entry state BEFORE touching disk.
         let existing_paused_paths = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.entries.get(&req.transfer_id) {
                 match existing.item.state {
-                    TransferState::Paused => Some((
-                        existing.final_path.clone(),
-                        existing.part_path.clone(),
-                    )),
+                    TransferState::Paused => {
+                        if existing.original_file_name != clean_remote_name
+                            || existing.original_remote_dir != clean_remote_dir
+                            || existing.item.conflict_policy != req.conflict_policy
+                        {
+                            return Err(FoundationError::InvalidInput(
+                                "下载续传参数或冲突策略与原暂停任务不一致".to_string(),
+                            ));
+                        }
+                        Some((existing.final_path.clone(), existing.part_path.clone()))
+                    }
                     TransferState::Pending => None,
                     other => {
                         return Err(FoundationError::InvalidInput(format!(
@@ -2971,9 +4253,11 @@ impl TransferManager {
                 if pm.transfer_id != req.transfer_id
                     || pm.remote_file_name != clean_remote_name
                     || pm.remote_dir != clean_remote_dir
+                    || pm.local_rel_path != dest_rel
+                    || pm.conflict_policy != req.conflict_policy
                 {
                     return Err(FoundationError::InvalidInput(
-                        "持久化下载续传元数据与请求参数不匹配".to_string(),
+                        "持久化下载续传元数据或冲突策略与请求参数不匹配".to_string(),
                     ));
                 }
                 let final_p = PathBuf::from(&pm.final_path);
@@ -3280,7 +4564,11 @@ impl TransferManager {
                                 }
                                 drop(f);
                             }
-                            self.release_claimed_paths(Some(&final_path), Some(&part_path));
+                            self.release_claimed_paths(
+                                req.transfer_id,
+                                Some(&final_path),
+                                Some(&part_path),
+                            );
                             self.update_progress(req.transfer_id, received_bytes, TransferState::Paused);
                             return self.get_item(req.transfer_id).ok_or_else(|| {
                                 FoundationError::Internal("暂停下载记录意外丢失".to_string())
@@ -3362,7 +4650,7 @@ impl TransferManager {
                     sha256,
                     saved_path,
                 })) if transfer_id == req.transfer_id => {
-                    if let Some(mut f) = part_file.take() {
+                    let verified_staging_file = if let Some(mut f) = part_file.take() {
                         // I11: NEVER ignore flush() or sync_all() errors before commit!
                         if let Err(err) = f.flush().await {
                             drop(f);
@@ -3386,9 +4674,9 @@ impl TransferManager {
                             );
                             return Err(FoundationError::Io(msg));
                         }
-                        // C09: Re-verify opened handle containment and exact length before dropping.
+                        // C09: Re-verify opened handle containment and exact length before commit.
                         match verify_tokio_handle_confined(&f, &canonical_root, &part_path).await {
-                            Ok(m) if m.len() == received_bytes => {}
+                            Ok(m) if m.len() == received_bytes => Some(f),
                             Ok(_) => {
                                 drop(f);
                                 cleanup_part_file(&part_path).await;
@@ -3411,10 +4699,12 @@ impl TransferManager {
                                 return Err(err);
                             }
                         }
-                        drop(f);
-                    }
+                    } else {
+                        None
+                    };
                     let computed = encode_hex(&hasher.finalize());
                     if !computed.eq_ignore_ascii_case(&sha256) {
+                        drop(verified_staging_file);
                         cleanup_part_file(&part_path).await;
                         let msg =
                             format!("下载 SHA-256 校验失败: 预期 {sha256}, 实际 {computed}");
@@ -3425,14 +4715,25 @@ impl TransferManager {
                         );
                         return Err(FoundationError::Protocol(msg));
                     }
-                    if let Err(err) = commit_staging_file_confined(
-                        &canonical_root,
-                        &part_path,
-                        &final_path,
-                        req.conflict_policy == ConflictPolicy::Overwrite,
-                    )
-                    .await
-                    {
+                    let commit_res = if let Some(staging_file) = verified_staging_file {
+                        commit_open_staging_file_confined(
+                            &canonical_root,
+                            staging_file,
+                            &part_path,
+                            &final_path,
+                            req.conflict_policy == ConflictPolicy::Overwrite,
+                        )
+                        .await
+                    } else {
+                        commit_staging_file_confined(
+                            &canonical_root,
+                            &part_path,
+                            &final_path,
+                            req.conflict_policy == ConflictPolicy::Overwrite,
+                        )
+                        .await
+                    };
+                    if let Err(err) = commit_res {
                         cleanup_part_file(&part_path).await;
                         self.mark_terminal_error(
                             req.transfer_id,
@@ -3534,6 +4835,9 @@ impl TransferSink for TransferManager {
             error: None,
         };
 
+        // I12: Expire abandoned paused entries before admitting new pending records.
+        self.expire_paused_transfers();
+
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.entries.contains_key(&req.transfer_id) {
             return Err(FoundationError::InvalidInput(format!(
@@ -3560,6 +4864,7 @@ impl TransferSink for TransferManager {
                 final_path: None,
                 part_path: None,
                 expected_sha256: None,
+                paused_at: None,
                 control_tx,
             },
         );
@@ -3730,6 +5035,9 @@ impl FileTransferModule {
             return;
         }
 
+        // I12: Expire abandoned paused entries & clean up their staging files before resume/start.
+        self.manager.expire_paused_transfers();
+
         // 2. C10: Validate ownership & metadata BEFORE touching capacity or disk!
         let in_memory_resume = if resume_offset > 0 {
             match self.manager.lookup_owned_resume_upload(
@@ -3738,6 +5046,7 @@ impl FileTransferModule {
                 &clean_name,
                 &normalized_remote_dir,
                 total_bytes,
+                conflict_policy,
             ) {
                 Ok(found) => found,
                 Err(err) => {
@@ -3816,9 +5125,18 @@ impl FileTransferModule {
             if let Some((existing_final, existing_part, existing_sha)) = in_memory_resume {
                 (existing_final, existing_part, existing_sha, true)
             } else {
-                // Server-restart resume path: require a valid persisted `.lp.part.meta` owned by
-                // this exact authenticated `peer_spki_sha256` with matching direction, destination,
-                // and original file metadata!
+                // Disk-backed resume path (fresh stream or post-restart): require a valid
+                // persisted `.lp.part.meta` and validate the COMPLETE ownership and destination
+                // tuple (C10):
+                // - Always validate: transfer_id, owner_spki_sha256, direction, file_name,
+                //   remote_dir, wire_rel_path, total_bytes, AND conflict_policy.
+                // - Same live server instance (`manager_instance_id == Some(self.manager.instance_id)`
+                //   or legacy metadata missing `manager_instance_id`, fail-closed): strictly enforce
+                //   `persisted.session_id == caller_owner.session_id`.
+                // - Cross-restart resume (different live `TransferManager` instance where `entries`
+                //   has no live session record): allow same `owner_spki_sha256` ONLY when the full
+                //   `(direction, file_name, remote_dir, wire_rel_path, total_bytes, conflict_policy)`
+                //   tuple matches identically.
                 let candidate_dest = canonical_dir.join(&clean_name);
                 let candidate_part = staging_part_path_for(&candidate_dest, transfer_id);
                 let meta_path = staging_meta_path_for(&candidate_part);
@@ -3845,12 +5163,30 @@ impl FileTransferModule {
                         return;
                     }
                 };
-                if persisted.transfer_id != transfer_id
-                    || persisted.owner_spki_sha256 != ctx.peer_spki_sha256
+                let candidate_wire_rel = match to_wire_relative_path(&canonical_root, &candidate_dest) {
+                    Ok(rel) => rel,
+                    Err(err) => {
+                        drop(permit);
+                        send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                        return;
+                    }
+                };
+                let same_instance_or_unknown = persisted.manager_instance_id.is_none()
+                    || persisted.manager_instance_id == Some(self.manager.instance_id);
+                let session_matches = if same_instance_or_unknown {
+                    persisted.session_id == caller_owner.session_id
+                } else {
+                    true
+                };
+                if !session_matches
+                    || persisted.transfer_id != transfer_id
+                    || persisted.owner_spki_sha256 != caller_owner.owner_spki_sha256
                     || persisted.direction != TransferDirection::Upload
                     || persisted.file_name != clean_name
                     || persisted.remote_dir != normalized_remote_dir
+                    || persisted.wire_rel_path != candidate_wire_rel
                     || persisted.total_bytes != total_bytes
+                    || persisted.conflict_policy != conflict_policy
                 {
                     drop(permit);
                     send_accept_rejected(
@@ -3858,7 +5194,8 @@ impl FileTransferModule {
                         transfer_id,
                         0,
                         None,
-                        "权限不足或续传元数据与原上传记录不匹配，已拒绝续传".to_string(),
+                        "权限不足或续传元数据（会话/所有权/目标/冲突策略）与原上传记录不匹配，已拒绝续传"
+                            .to_string(),
                     )
                     .await;
                     return;
@@ -4069,6 +5406,7 @@ impl FileTransferModule {
                 transfer_id,
                 owner_spki_sha256: caller_owner.owner_spki_sha256.clone(),
                 session_id: caller_owner.session_id,
+                manager_instance_id: Some(self.manager.instance_id),
                 direction: TransferDirection::Upload,
                 file_name: clean_name.clone(),
                 remote_dir: normalized_remote_dir.clone(),
@@ -4199,6 +5537,9 @@ impl FileTransferModule {
             }
         };
 
+        // I12: Expire abandoned paused entries before checking resume/start state.
+        self.manager.expire_paused_transfers();
+
         // Check ownership / duplicate / resume validity BEFORE acquiring permit or opening file.
         let resume_check: Result<bool, String> = {
             let guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4215,8 +5556,9 @@ impl FileTransferModule {
                             TransferState::Paused => {
                                 if existing.original_file_name != clean_name
                                     || existing.original_remote_dir != normalized_remote_dir
+                                    || existing.item.conflict_policy != conflict_policy
                                 {
-                                    Err("下载续传目标与原始任务不一致".to_string())
+                                    Err("下载续传目标或冲突策略与原始任务不一致".to_string())
                                 } else {
                                     Ok(true)
                                 }
@@ -4234,8 +5576,9 @@ impl FileTransferModule {
                         TransferState::Paused => {
                             if existing.original_file_name != clean_name
                                 || existing.original_remote_dir != normalized_remote_dir
+                                || existing.item.conflict_policy != conflict_policy
                             {
-                                Err("下载续传目标与原始任务不一致".to_string())
+                                Err("下载续传目标或冲突策略与原始任务不一致".to_string())
                             } else {
                                 Ok(true)
                             }
@@ -4556,6 +5899,7 @@ impl FileTransferModule {
         expected_sha256: String,
     ) {
         if !computed_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            drop(completed_upload.file.take());
             cleanup_part_file(&completed_upload.part_path).await;
             drop(completed_upload.permit.take());
             let msg = format!(
@@ -4575,14 +5919,26 @@ impl FileTransferModule {
             return;
         }
 
-        if let Err(err) = commit_staging_file_confined(
-            &completed_upload.canonical_root,
-            &completed_upload.part_path,
-            &completed_upload.final_path,
-            completed_upload.conflict_policy == ConflictPolicy::Overwrite,
-        )
-        .await
-        {
+        let commit_res = if let Some(staging_file) = completed_upload.file.take() {
+            commit_open_staging_file_confined(
+                &completed_upload.canonical_root,
+                staging_file,
+                &completed_upload.part_path,
+                &completed_upload.final_path,
+                completed_upload.conflict_policy == ConflictPolicy::Overwrite,
+            )
+            .await
+        } else {
+            commit_staging_file_confined(
+                &completed_upload.canonical_root,
+                &completed_upload.part_path,
+                &completed_upload.final_path,
+                completed_upload.conflict_policy == ConflictPolicy::Overwrite,
+            )
+            .await
+        };
+
+        if let Err(err) = commit_res {
             cleanup_part_file(&completed_upload.part_path).await;
             drop(completed_upload.permit.take());
             let msg = format!("原子 rename 落盘失败: {err}");
@@ -4800,6 +6156,29 @@ impl FileTransferModule {
                         .await;
                     return Ok(());
                 }
+                // Wait for tokio::fs::File's async blocking write syscall to complete before
+                // reporting `Progress` so bytes are actually written to the OS file and any
+                // write error is surfaced on this exact chunk (no fsync overhead).
+                if let Err(err) = file.flush().await {
+                    let removed = uploads.remove(&transfer_id);
+                    if let Some(mut u) = removed {
+                        drop(u.file.take());
+                        cleanup_part_file(&u.part_path).await;
+                    }
+                    let msg = format!("刷新 .part 写入缓冲失败: {err}");
+                    self.manager.mark_terminal_error(
+                        transfer_id,
+                        TransferState::Failed,
+                        Some(msg.clone()),
+                    );
+                    let _ = tx
+                        .send(BusFrame::Transfer(TransferMessage::Error {
+                            transfer_id,
+                            message: msg,
+                        }))
+                        .await;
+                    return Ok(());
+                }
             }
             if let Some(ref mut hasher) = upload.hasher {
                 hasher.update(&decoded);
@@ -4924,8 +6303,11 @@ impl FileTransferModule {
                         return Ok(());
                     }
                 }
-                // Explicitly drop handle BEFORE atomic rename (mandatory on Windows!).
-                drop(file);
+                // Keep the already-open verified staging `File` handle alive on `completed_upload`
+                // so `commit_verified_upload` renames the live `HANDLE` directly via
+                // `SetFileInformationByHandle(FileRenameInfo)` (Windows) / `renameat` (Unix)
+                // without reopening `part_path` by pathname (C09).
+                completed_upload.file = Some(file);
             }
 
             let computed_sha256 = completed_upload
@@ -5057,6 +6439,20 @@ impl FileTransferModule {
         offset: u64,
     ) {
         let caller_owner = TransferOwner::from_context(ctx);
+
+        if uploads.contains_key(&transfer_id) && self.manager.get_item(transfer_id).is_none() {
+            if let Some(mut stale) = uploads.remove(&transfer_id) {
+                drop(stale.file.take());
+                drop(stale.permit.take());
+            }
+            let _ = tx
+                .send(BusFrame::Transfer(TransferMessage::Error {
+                    transfer_id,
+                    message: format!("暂停的上传任务已过期或被清理，无法恢复: {transfer_id}"),
+                }))
+                .await;
+            return;
+        }
 
         if let Some(upload) = uploads.get_mut(&transfer_id) {
             if upload.owner != caller_owner {
@@ -5311,7 +6707,7 @@ impl FileTransferModule {
         let mut to_pause = Vec::new();
         for (&id, upload) in uploads.iter() {
             match self.manager.get_control_state(id) {
-                Some(TransferControl::Cancelled(_)) => to_cancel.push(id),
+                Some(TransferControl::Cancelled(_)) | None => to_cancel.push(id),
                 Some(TransferControl::Paused) if !upload.paused => to_pause.push(id),
                 _ => {}
             }
@@ -5416,6 +6812,7 @@ impl FileTransferModule {
                         transfer_id: id,
                         owner_spki_sha256: upload.owner.owner_spki_sha256.clone(),
                         session_id: upload.owner.session_id,
+                        manager_instance_id: Some(self.manager.instance_id),
                         direction: TransferDirection::Upload,
                         file_name: upload.file_name.clone(),
                         remote_dir: upload.remote_dir.clone(),
@@ -5425,8 +6822,11 @@ impl FileTransferModule {
                         expected_sha256: upload.expected_sha256.clone(),
                     },
                 );
-                self.manager
-                    .release_claimed_paths(Some(&upload.final_path), Some(&upload.part_path));
+                self.manager.release_claimed_paths(
+                    id,
+                    Some(&upload.final_path),
+                    Some(&upload.part_path),
+                );
                 self.manager
                     .update_progress(id, upload.transferred_bytes, TransferState::Paused);
             }
@@ -6244,5 +7644,429 @@ mod tests {
         }
         assert!(mgr.get_item(pending_ids[1]).is_some());
         assert!(mgr.get_item(pending_ids[2]).is_some());
+    }
+
+    fn create_dir_link_unit(link_path: &Path, target_dir: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target_dir, link_path).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target_dir, link_path).is_ok() {
+                return true;
+            }
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+    }
+
+    fn try_create_file_symlink_unit(link_path: &Path, target_file: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target_file, link_path).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target_file, link_path).is_ok()
+        }
+    }
+
+    #[test]
+    fn n03_terminal_eviction_never_releases_newer_active_transfer_path_reservation() {
+        let dir = UnitTempDir::new("n03-claimed-owner");
+        let canonical_root = std::fs::canonicalize(&dir.path).unwrap();
+        let path_p = canonical_root.join("shared_target.bin");
+
+        let cfg = TransferConfig::with_root(&dir.path).with_max_terminal_history(2);
+        let mgr = TransferManager::new(cfg);
+
+        // 1. Transfer 1 reserves path P and completes (entering terminal history).
+        let id1 = Uuid::new_v4();
+        let part1 = staging_part_path_for(&path_p, id1);
+        mgr.reserve_transfer_slot(
+            None,
+            TransferItem {
+                transfer_id: id1,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: "shared_target.bin".to_string(),
+                local_path: path_p.to_string_lossy().into_owned(),
+                remote_path: "shared_target.bin".to_string(),
+                total_bytes: 128,
+                transferred_bytes: 0,
+                sha256: None,
+                state: TransferState::Active,
+                conflict_policy: ConflictPolicy::Overwrite,
+                error: None,
+            },
+            "shared_target.bin".to_string(),
+            String::new(),
+            128,
+            Some(path_p.clone()),
+            Some(part1),
+            false,
+        )
+        .expect("transfer 1 reserves path P");
+        mgr.mark_completed(id1, 128, "a".repeat(64), "shared_target.bin".to_string());
+
+        // 2. Transfer 2 starts active on the SAME path P.
+        let id2 = Uuid::new_v4();
+        let part2 = staging_part_path_for(&path_p, id2);
+        mgr.reserve_transfer_slot(
+            None,
+            TransferItem {
+                transfer_id: id2,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: "shared_target.bin".to_string(),
+                local_path: path_p.to_string_lossy().into_owned(),
+                remote_path: "shared_target.bin".to_string(),
+                total_bytes: 256,
+                transferred_bytes: 0,
+                sha256: None,
+                state: TransferState::Active,
+                conflict_policy: ConflictPolicy::Overwrite,
+                error: None,
+            },
+            "shared_target.bin".to_string(),
+            String::new(),
+            256,
+            Some(path_p.clone()),
+            Some(part2.clone()),
+            false,
+        )
+        .expect("transfer 2 reserves path P after transfer 1 completed");
+
+        // 3. Push 2 unrelated terminal records so Transfer 1 is EVICTED by `max_terminal_history = 2`!
+        for idx in 0..2 {
+            mgr.record_rejected_start(
+                None,
+                Uuid::new_v4(),
+                TransferDirection::Upload,
+                TransferSourceKind::WindowDrop,
+                format!("evict_{idx}.bin"),
+                String::new(),
+                16,
+                ConflictPolicy::Overwrite,
+                TransferState::Failed,
+                format!("fill-{idx}"),
+            );
+        }
+        assert!(
+            mgr.get_item(id1).is_none(),
+            "transfer 1 MUST be evicted from terminal history"
+        );
+        assert!(
+            mgr.get_item(id2).is_some(),
+            "active transfer 2 MUST still be present"
+        );
+
+        // 4. Verify Transfer 2 STILL owns path P in `claimed_paths`, and Transfer 3 on P is REJECTED!
+        {
+            let guard = mgr.state.lock().unwrap();
+            assert_eq!(
+                guard.claimed_paths.get(&path_p),
+                Some(&id2),
+                "evicting transfer 1 MUST NEVER release transfer 2's claimed_paths ownership on P"
+            );
+        }
+        let id3 = Uuid::new_v4();
+        let part3 = staging_part_path_for(&path_p, id3);
+        let err3 = mgr.reserve_transfer_slot(
+            None,
+            TransferItem {
+                transfer_id: id3,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: "shared_target.bin".to_string(),
+                local_path: path_p.to_string_lossy().into_owned(),
+                remote_path: "shared_target.bin".to_string(),
+                total_bytes: 64,
+                transferred_bytes: 0,
+                sha256: None,
+                state: TransferState::Active,
+                conflict_policy: ConflictPolicy::Overwrite,
+                error: None,
+            },
+            "shared_target.bin".to_string(),
+            String::new(),
+            64,
+            Some(path_p.clone()),
+            Some(part3),
+            false,
+        );
+        assert!(
+            matches!(err3, Err(FoundationError::InvalidInput(_))),
+            "transfer 3 on path P MUST be rejected while transfer 2 is still active, got {err3:?}"
+        );
+
+        // Also verify rollback of an unrelated transfer NEVER releases Transfer 2's reservation.
+        mgr.rollback_failed_reservation(
+            id3,
+            Some(&path_p),
+            Some(&part2),
+            false,
+            "simulated rollback".to_string(),
+        );
+        {
+            let guard = mgr.state.lock().unwrap();
+            assert_eq!(guard.claimed_paths.get(&path_p), Some(&id2));
+            assert_eq!(guard.claimed_paths.get(&part2), Some(&id2));
+        }
+
+        // 5. Once Transfer 2 completes, path P is released cleanly and Transfer 4 succeeds!
+        mgr.mark_completed(id2, 256, "b".repeat(64), "shared_target.bin".to_string());
+        let id4 = Uuid::new_v4();
+        let part4 = staging_part_path_for(&path_p, id4);
+        mgr.reserve_transfer_slot(
+            None,
+            TransferItem {
+                transfer_id: id4,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: "shared_target.bin".to_string(),
+                local_path: path_p.to_string_lossy().into_owned(),
+                remote_path: "shared_target.bin".to_string(),
+                total_bytes: 32,
+                transferred_bytes: 0,
+                sha256: None,
+                state: TransferState::Active,
+                conflict_policy: ConflictPolicy::Overwrite,
+                error: None,
+            },
+            "shared_target.bin".to_string(),
+            String::new(),
+            32,
+            Some(path_p.clone()),
+            Some(part4),
+            false,
+        )
+        .expect("transfer 4 succeeds once transfer 2 releases path P");
+    }
+
+    #[test]
+    fn c08_write_meta_json_rejects_reparse_point_and_symlink_without_truncating_external_target() {
+        let dir = UnitTempDir::new("c08-meta-root");
+        let outside = UnitTempDir::new("c08-meta-outside");
+        let canonical_root = std::fs::canonicalize(&dir.path).unwrap();
+
+        let outside_secret = outside.path.join("external_secret.txt");
+        let secret_bytes = b"EXTERNAL_SECRET_MUST_NEVER_BE_TRUNCATED_BY_META_WRITE";
+        std::fs::write(&outside_secret, secret_bytes).unwrap();
+
+        let sample_meta = PersistedControllerUploadMeta {
+            transfer_id: Uuid::new_v4(),
+            local_path: "a.bin".to_string(),
+            file_name: "a.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 1024,
+            transferred_bytes: 512,
+            conflict_policy: ConflictPolicy::Overwrite,
+        };
+
+        // 1. Reparse point / NTFS junction (or Unix dir symlink) planted at `.meta` MUST be rejected!
+        let junction_meta = canonical_root.join(".evil_junc.lp.part.meta");
+        assert!(
+            create_dir_link_unit(&junction_meta, &outside.path),
+            "test environment should create directory symlink or NTFS junction"
+        );
+        let junc_err = write_meta_json_confined(&canonical_root, &junction_meta, &sample_meta);
+        assert!(
+            junc_err.is_err(),
+            "reparse point / junction at .meta MUST be rejected, got {junc_err:?}"
+        );
+        assert_eq!(std::fs::read(&outside_secret).unwrap(), secret_bytes);
+        let _ = std::fs::remove_dir(&junction_meta)
+            .or_else(|_| std::fs::remove_file(&junction_meta));
+
+        // 2. File symlink at `.meta` pointing directly to `outside_secret` MUST be rejected
+        //    WITHOUT truncating or modifying `outside_secret` (runs whenever OS permits file symlinks).
+        let file_link_meta = canonical_root.join(".evil_file.lp.part.meta");
+        if try_create_file_symlink_unit(&file_link_meta, &outside_secret) {
+            let link_err =
+                write_meta_json_confined(&canonical_root, &file_link_meta, &sample_meta);
+            assert!(
+                link_err.is_err(),
+                "file symlink at .meta MUST be rejected, got {link_err:?}"
+            );
+            assert_eq!(
+                std::fs::read(&outside_secret).unwrap(),
+                secret_bytes,
+                "external file symlink target MUST NOT be truncated or modified"
+            );
+            let _ = std::fs::remove_file(&file_link_meta);
+        }
+
+        // 3. Normal atomic sibling-temp write & subsequent atomic replacement succeeds with zero `.tmp` residue!
+        let valid_meta_path = canonical_root.join(".good.lp.part.meta");
+        write_meta_json_confined(&canonical_root, &valid_meta_path, &sample_meta)
+            .expect("initial atomic meta write");
+        let mut updated_meta = sample_meta.clone();
+        updated_meta.transferred_bytes = 768;
+        write_meta_json_confined(&canonical_root, &valid_meta_path, &updated_meta)
+            .expect("atomic replacement meta write");
+        let loaded: PersistedControllerUploadMeta =
+            read_meta_json_confined(&canonical_root, &valid_meta_path)
+                .unwrap()
+                .expect("meta readable");
+        assert_eq!(loaded, updated_meta);
+
+        // Ensure zero lingering `.tmp` sibling files remain in `canonical_root`.
+        for entry in std::fs::read_dir(&canonical_root).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "no lingering .tmp file should remain after atomic meta write, found {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn i12_paused_transfer_cap_and_ttl_evict_abandoned_part_and_meta_files() {
+        let dir = UnitTempDir::new("i12-paused-bounds");
+        let canonical_root = std::fs::canonicalize(&dir.path).unwrap();
+
+        // --- Part A: max_paused_transfers cap (FIFO eviction of oldest paused) ---
+        let cfg_cap = TransferConfig::with_root(&dir.path)
+            .with_max_paused_transfers(2)
+            .with_paused_retention_ttl(Duration::from_secs(60));
+        let mgr_cap = TransferManager::new(cfg_cap);
+
+        let mut ids = Vec::new();
+        let mut parts = Vec::new();
+        let mut metas = Vec::new();
+
+        for idx in 0..3 {
+            let id = Uuid::new_v4();
+            let final_p = canonical_root.join(format!("paused_{idx}.bin"));
+            let part_p = staging_part_path_for(&final_p, id);
+            let meta_p = staging_meta_path_for(&part_p);
+            std::fs::write(&part_p, format!("partial-data-{idx}")).unwrap();
+            std::fs::write(&meta_p, format!("{{\"idx\":{idx}}}")).unwrap();
+
+            mgr_cap
+                .reserve_transfer_slot(
+                    None,
+                    TransferItem {
+                        transfer_id: id,
+                        direction: TransferDirection::Upload,
+                        source_kind: TransferSourceKind::FileManager,
+                        file_name: format!("paused_{idx}.bin"),
+                        local_path: final_p.to_string_lossy().into_owned(),
+                        remote_path: format!("paused_{idx}.bin"),
+                        total_bytes: 1024,
+                        transferred_bytes: 128,
+                        sha256: None,
+                        state: TransferState::Active,
+                        conflict_policy: ConflictPolicy::Overwrite,
+                        error: None,
+                    },
+                    format!("paused_{idx}.bin"),
+                    String::new(),
+                    1024,
+                    Some(final_p.clone()),
+                    Some(part_p.clone()),
+                    false,
+                )
+                .unwrap();
+
+            // Simulate stream cleanup transitioning to Paused.
+            mgr_cap.release_claimed_paths(id, Some(&final_p), Some(&part_p));
+            mgr_cap.update_progress(id, 128, TransferState::Paused);
+
+            ids.push(id);
+            parts.push(part_p);
+            metas.push(meta_p);
+        }
+
+        assert_eq!(mgr_cap.paused_transfer_count(), 2);
+        assert!(
+            mgr_cap.get_item(ids[0]).is_none(),
+            "oldest paused transfer MUST be evicted when exceeding max_paused_transfers=2"
+        );
+        assert!(
+            !parts[0].exists(),
+            "evicted paused transfer's .lp.part MUST be removed"
+        );
+        assert!(
+            !metas[0].exists(),
+            "evicted paused transfer's .lp.part.meta MUST be removed"
+        );
+        assert!(mgr_cap.get_item(ids[1]).is_some());
+        assert!(mgr_cap.get_item(ids[2]).is_some());
+        assert!(parts[1].exists() && metas[1].exists());
+        assert!(parts[2].exists() && metas[2].exists());
+
+        // --- Part B: paused_retention_ttl expiration cleans up abandoned `.lp.part` & `.meta` ---
+        let cfg_ttl = TransferConfig::with_root(&dir.path)
+            .with_max_paused_transfers(8)
+            .with_paused_retention_ttl(Duration::from_millis(40));
+        let mgr_ttl = TransferManager::new(cfg_ttl);
+
+        let id_ttl = Uuid::new_v4();
+        let final_ttl = canonical_root.join("ttl_abandoned.bin");
+        let part_ttl = staging_part_path_for(&final_ttl, id_ttl);
+        let meta_ttl = staging_meta_path_for(&part_ttl);
+        std::fs::write(&part_ttl, b"abandoned-bytes").unwrap();
+        std::fs::write(&meta_ttl, b"{}").unwrap();
+
+        mgr_ttl
+            .reserve_transfer_slot(
+                None,
+                TransferItem {
+                    transfer_id: id_ttl,
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::WindowDrop,
+                    file_name: "ttl_abandoned.bin".to_string(),
+                    local_path: final_ttl.to_string_lossy().into_owned(),
+                    remote_path: "ttl_abandoned.bin".to_string(),
+                    total_bytes: 512,
+                    transferred_bytes: 64,
+                    sha256: None,
+                    state: TransferState::Active,
+                    conflict_policy: ConflictPolicy::Overwrite,
+                    error: None,
+                },
+                "ttl_abandoned.bin".to_string(),
+                String::new(),
+                512,
+                Some(final_ttl.clone()),
+                Some(part_ttl.clone()),
+                false,
+            )
+            .unwrap();
+        mgr_ttl.pause(id_ttl).unwrap();
+        assert_eq!(mgr_ttl.paused_transfer_count(), 1);
+        assert!(part_ttl.exists() && meta_ttl.exists());
+
+        std::thread::sleep(Duration::from_millis(70));
+
+        // Starting a new transfer (or calling expire_paused_transfers) expires the abandoned entry!
+        let evicted = mgr_ttl.expire_paused_transfers();
+        assert_eq!(evicted, 1);
+        assert_eq!(mgr_ttl.paused_transfer_count(), 0);
+        assert!(mgr_ttl.get_item(id_ttl).is_none());
+        assert!(
+            !part_ttl.exists(),
+            "TTL-expired paused .lp.part MUST be cleaned up"
+        );
+        assert!(
+            !meta_ttl.exists(),
+            "TTL-expired paused .lp.part.meta MUST be cleaned up"
+        );
+        assert!(
+            mgr_ttl.state.lock().unwrap().claimed_paths.is_empty(),
+            "TTL-expired paused path reservation MUST be released"
+        );
     }
 }
