@@ -1,9 +1,10 @@
-//! macOS Apple Silicon (M1+) & macOS 14.2+ / 15+ / 26+ Host Supervisor (`HOST_CONTRACT_VERSION = 1`, GPL-3.0).
+//! macOS Apple Silicon (M1+) & macOS 25/26+ Host Supervisor (`HOST_CONTRACT_VERSION = 1`, GPL-3.0).
 //!
 //! Architecture (Plan 00 & Plan 03):
-//! - Hardware/OS gate (`gate`): Apple Silicon `arm64` + macOS 15 Sequoia / 14.2+ Sonoma / 26+ Tahoe
-//!   (explicit override via `LINKPULSE_MAC_HOST_MIN_MAJOR`). Older/Intel Macs gracefully degrade to
-//!   `ControllerOnlyFallback` with zero prompts and zero child processes.
+//! - Hardware/OS gate (`gate`): Apple Silicon `arm64` + macOS 25/26+ (matching `tauri.macos.conf.json`
+//!   `"25.0"`, explicit dev override via `LINKPULSE_MAC_HOST_MIN_MAJOR=15`, plus `sysctl.proc_translated`
+//!   Rosetta 2 rejection). Older/Intel Macs gracefully degrade to `ControllerOnlyFallback` with zero
+//!   prompts and zero child processes.
 //! - Permissions (`permissions`): P2 blocks engine on missing Screen Recording; P1 launches
 //!   in `view_only_enforced = true` mode and hot-upgrades to P0 full control via 1.5s polling;
 //!   handles Sequoia/Tahoe SCK `-3801/-3817` recheck and A4 muted audio fallback.
@@ -35,7 +36,7 @@ pub use crate::gate::{
     effective_min_major, evaluate_current_host, evaluate_gate, normalize_display_refresh_hz,
     probe_current_main_display, HardwareOsInfo, HostGateDecision, MainDisplayMode,
     DEFAULT_FALLBACK_MAX_FPS, DEFAULT_FALLBACK_MAX_HEIGHT, DEFAULT_FALLBACK_MAX_WIDTH,
-    DEFAULT_MIN_MACOS_14_MINOR, DEFAULT_MIN_MACOS_MAJOR, MIN_MAJOR_ENV_VAR,
+    DEFAULT_MIN_MACOS_MAJOR, MIN_MAJOR_ENV_VAR,
 };
 pub use crate::host_control::{
     HostStatusCallback, MacHostConfig, MacHostController, DEFAULT_SCREEN_LOCK_POLL_INTERVAL,
@@ -62,7 +63,7 @@ pub use crate::virtual_display::{MacVirtualDisplayManager, ENABLE_VIRTUAL_DISPLA
 /// Legacy error type retained for backwards compatibility with earlier crate callers.
 #[derive(Debug, Error)]
 pub enum MacHostError {
-    #[error("macOS host daemon requires Apple Silicon (arm64) and macOS 14.2+ / 15+")]
+    #[error("macOS host daemon requires Apple Silicon (arm64) and macOS 25+")]
     UnsupportedPlatform,
     #[error("missing required macOS permission: {0}")]
     PermissionDenied(&'static str),

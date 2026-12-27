@@ -14,6 +14,7 @@
 #import <os/lock.h>
 #import <stdatomic.h>
 #import <stdio.h>
+#import <stdlib.h>
 #import <string.h>
 #import <time.h>
 
@@ -62,8 +63,10 @@
 #define LP_AUDIO_PCM_BYTES_PER_FRAME    4    // 16-bit stereo interleaved
 #define LP_AUDIO_BUFFER_BYTES (LP_AUDIO_MAX_PACKET_FRAMES * LP_AUDIO_PCM_BYTES_PER_FRAME)
 
-// Mouse move coalescing window (~250Hz max send rate; immediate leading edge + coalesced trailing edge).
-#define LP_MOUSE_MOVE_COALESCE_INTERVAL_NS (4ULL * 1000000ULL)
+// Absolute mouse move coalescing window (8ms = max 125Hz; immediate leading edge + trailing flush).
+#define LP_ABS_MOUSE_COALESCE_INTERVAL_NS (8ULL * 1000000ULL)
+// Relative pointer capture coalescing window (4ms = max 250Hz with subpixel accumulation).
+#define LP_REL_MOUSE_COALESCE_INTERVAL_NS (4ULL * 1000000ULL)
 
 // DisplayLink fallback threshold when CAMetalDisplayLink does not tick (headless / occluded / virtual display).
 #define LP_DISPLAY_LINK_FALLBACK_NS (100ULL * 1000000ULL)
@@ -1065,6 +1068,34 @@ static OSStatus lp_opus_input_data_proc(
 @class LPMetalStreamView;
 @class LPHudOverlayView;
 
+// Guarded VideoToolbox callback context preventing async callback UAF during session
+// recreation, kVTInvalidSessionErr teardown, close, or dealloc (P0-11).
+typedef struct LPVTCallbackContext {
+    os_unfair_lock lock;
+    __unsafe_unretained LPPlayerEngine *engine;
+    atomic_bool invalidated;
+} LPVTCallbackContext;
+
+static void lp_teardown_vt_session(
+    VTDecompressionSessionRef session,
+    LPVTCallbackContext *ctx
+) {
+    if (ctx != NULL) {
+        os_unfair_lock_lock(&ctx->lock);
+        atomic_store_explicit(&ctx->invalidated, true, memory_order_release);
+        ctx->engine = nil;
+        os_unfair_lock_unlock(&ctx->lock);
+    }
+    if (session != NULL) {
+        VTDecompressionSessionWaitForAsynchronousFrames(session);
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    if (ctx != NULL) {
+        free(ctx);
+    }
+}
+
 // ============================================================================
 // Non-focus-stealing HUD Button & Translucent Top-Center HUD Overlay
 // ============================================================================
@@ -1164,20 +1195,20 @@ static OSStatus lp_opus_input_data_proc(
 @property (nonatomic, weak) LPPlayerEngine *engine;
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL audioEnabled;
-@property (nonatomic, assign) BOOL virtualDisplayEnabled;
 @property (nonatomic, assign) BOOL viewOnly;
-@property (nonatomic, assign) NSUInteger qualityIndex; // 0=Smooth, 1=Balanced, 2=Original
+@property (nonatomic, assign) BOOL pointerCaptured;
 
 - (instancetype)initWithEngine:(LPPlayerEngine *)engine
                       viewOnly:(BOOL)viewOnly
-                virtualDisplay:(BOOL)virtualDisplay
                          width:(uint32_t)width
                         height:(uint32_t)height
                            fps:(uint32_t)fps;
+- (BOOL)isWindowPointOverInteractiveHud:(NSPoint)winPt;
 - (void)updateTelemetryRtt:(uint32_t)rttMs fps:(uint32_t)fps width:(uint32_t)width height:(uint32_t)height;
 - (void)setAudioEnabledUI:(BOOL)enabled;
 - (void)setViewOnlyUI:(BOOL)viewOnly;
 - (void)setFullscreenUI:(BOOL)isFullscreen;
+- (void)setPointerCapturedUI:(BOOL)captured;
 - (void)setExpandedUI:(BOOL)expanded animated:(BOOL)animated;
 @end
 
@@ -1191,6 +1222,9 @@ static OSStatus lp_opus_input_data_proc(
 - (instancetype)initWithFrame:(NSRect)frameRect
                        device:(id<MTLDevice>)device
                        engine:(LPPlayerEngine *)engine;
+- (void)syncDrawableSize;
+- (BOOL)isWindowPointOverHud:(NSPoint)winPt;
+- (void)updateCursorStateFromWindowPoint:(NSPoint)winPt;
 @end
 
 // ============================================================================
@@ -1248,6 +1282,7 @@ static OSStatus lp_opus_input_data_proc(
 
     // VideoToolbox hardware decoder:
     VTDecompressionSessionRef _vtSession;
+    LPVTCallbackContext *_vtCallbackCtx;
     CMVideoFormatDescriptionRef _formatDesc;
     uint32_t _cachedCodec;
     NSArray<NSData *> *_cachedVPS;
@@ -1279,6 +1314,10 @@ static OSStatus lp_opus_input_data_proc(
     LPHudOverlayView *_hudView;
     BOOL _pointerCaptured;
     BOOL _localCursorHidden;
+    BOOL _pointerInsideStreamView;
+    BOOL _pointerInVideoArea;
+    BOOL _pointerOverHud;
+    uint8_t _pressedMouseButtonsMask;
     double _relAccumX;
     double _relAccumY;
     double _scrollAccumX;
@@ -1305,22 +1344,28 @@ static OSStatus lp_opus_input_data_proc(
 - (void)emitInputEvent:(const LPRawInputEvent *)event;
 - (void)emitSyntheticKeyUpEvent:(const LPRawInputEvent *)event;
 - (void)recordPressedKeyCode:(uint16_t)keyCode pressed:(BOOL)pressed;
+- (BOOL)isKeyCodePressed:(uint16_t)keyCode;
 - (void)recordCmdComboKeyCode:(uint16_t)keyCode;
 - (void)clearCmdComboKeyCode:(uint16_t)keyCode;
 - (void)releaseCmdComboKeysOnMainThreadWithModifiers:(NSUInteger)modifiers;
 - (void)flushPendingCommandKeyOnMainThread;
 - (void)discardPendingCommandKeyOnMainThread;
+- (void)recordMouseButton:(uint8_t)button pressed:(BOOL)pressed;
+- (BOOL)isMouseButtonPressed:(uint8_t)button;
+- (void)releaseAllPressedMouseButtonsOnMainThread;
 - (void)releaseAllPressedKeysOnMainThread;
 - (void)emitControlEvent:(LPControlEventKind)kind boolValue:(BOOL)value;
 - (void)enqueueDecodedPixelBuffer:(CVPixelBufferRef)pixelBuffer;
 - (uint64_t)renderedFrameCount;
 - (void)updateDrawableSize:(CGSize)drawableSize forMetalLayer:(CAMetalLayer *)layer;
-- (void)setLocalCursorHidden:(BOOL)hidden;
-- (void)handleCursorEnteredHud;
-- (void)updateCursorVisibilityForWindowPoint:(NSPoint)windowPoint inView:(BOOL)inView;
+- (void)setLocalCursorHiddenOnMainThread:(BOOL)hidden;
+- (void)refreshLocalCursorVisibilityOnMainThread;
+- (void)updatePointerOverHudOnMainThread:(BOOL)overHud;
+- (void)refreshCursorFromCurrentWindowMouseLocationOnMainThread;
 - (void)resetPointerAccumulatorsOnMainThread;
 - (void)scheduleMouseMoveFlushAfterNs:(uint64_t)delayNs;
 - (void)flushPendingMouseMoveOnMainThread;
+- (void)flushAbsoluteMousePositionImmediateOnMainThread:(const LPRawInputEvent *)event;
 - (void)setPointerCaptured:(BOOL)captured;
 - (void)togglePointerCapture;
 - (void)releasePointerCapture;
@@ -1366,17 +1411,28 @@ static void lp_vt_decompression_callback(
     CMTime presentationDuration
 ) {
     static atomic_uint_fast32_t s_vtErrLogs = 0;
-    LPPlayerEngine *engine = (__bridge LPPlayerEngine *)decompressionOutputRefCon;
+    if (decompressionOutputRefCon == NULL) {
+        return;
+    }
+    LPVTCallbackContext *ctx = (LPVTCallbackContext *)decompressionOutputRefCon;
+    if (atomic_load_explicit(&ctx->invalidated, memory_order_acquire)) {
+        return;
+    }
+    os_unfair_lock_lock(&ctx->lock);
+    LPPlayerEngine *engine = (!atomic_load_explicit(&ctx->invalidated, memory_order_acquire))
+        ? ctx->engine
+        : nil;
+    os_unfair_lock_unlock(&ctx->lock);
+    if (engine == nil || atomic_load_explicit(&engine->_closed, memory_order_acquire)) {
+        return;
+    }
     if (status != noErr || imageBuffer == NULL || (infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
-        uint32_t failures = 0;
-        if (engine != nil && !atomic_load_explicit(&engine->_closed, memory_order_acquire)) {
-            atomic_store_explicit(&engine->_vtNeedsIdr, true, memory_order_release);
-            failures = (uint32_t)atomic_fetch_add_explicit(
-                &engine->_vtConsecutiveFailures,
-                1,
-                memory_order_acq_rel
-            ) + 1;
-        }
+        atomic_store_explicit(&engine->_vtNeedsIdr, true, memory_order_release);
+        uint32_t failures = (uint32_t)atomic_fetch_add_explicit(
+            &engine->_vtConsecutiveFailures,
+            1,
+            memory_order_acq_rel
+        ) + 1;
         uint32_t count = atomic_fetch_add_explicit(&s_vtErrLogs, 1, memory_order_relaxed);
         if (count < 10 || (count % 120) == 0) {
             fprintf(
@@ -1389,9 +1445,6 @@ static void lp_vt_decompression_callback(
                 count + 1
             );
         }
-        return;
-    }
-    if (engine == nil || atomic_load_explicit(&engine->_closed, memory_order_acquire)) {
         return;
     }
     atomic_store_explicit(&engine->_vtConsecutiveFailures, 0, memory_order_release);
@@ -1448,17 +1501,15 @@ static OSStatus lp_coreaudio_default_output_changed(
     NSVisualEffectView *_collapsedPill;
     NSTextField *_telemetryLabel;
     NSTextField *_collapsedTelemetryLabel;
-    LPHudButton *_qualityButton;
-    LPHudButton *_virtualDisplayButton;
+    LPHudButton *_audioButton;
     LPHudButton *_viewOnlyButton;
     LPHudButton *_cadButton;
-    LPHudButton *_audioButton;
     LPHudButton *_fullscreenButton;
     LPHudButton *_disconnectButton;
     LPHudButton *_chevronButton;
     NSLayoutConstraint *_chevronTopConstraint;
-    NSTrackingArea *_expandedPillTracking;
-    NSTrackingArea *_collapsedPillTracking;
+    NSTrackingArea *_hudTrackingArea;
+    NSUInteger _expandAnimationGeneration;
     uint32_t _lastRtt;
     uint32_t _lastFps;
     uint32_t _lastWidth;
@@ -1491,11 +1542,11 @@ static NSVisualEffectView *lp_make_pill_backdrop(CGFloat cornerRadius) {
     fx.wantsLayer = YES;
     fx.layer.cornerRadius = cornerRadius;
     fx.layer.masksToBounds = YES;
-    fx.layer.backgroundColor = [NSColor colorWithSRGBRed:0x1C / 255.0
-                                                   green:0x1C / 255.0
-                                                    blue:0x1E / 255.0
-                                                   alpha:0.84].CGColor;
-    fx.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.15].CGColor;
+    fx.layer.backgroundColor = [NSColor colorWithSRGBRed:0x16 / 255.0
+                                                   green:0x18 / 255.0
+                                                    blue:0x1D / 255.0
+                                                   alpha:0.92].CGColor;
+    fx.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.20].CGColor;
     fx.layer.borderWidth = 1.0;
     return fx;
 }
@@ -1512,7 +1563,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (instancetype)initWithEngine:(LPPlayerEngine *)engine
                       viewOnly:(BOOL)viewOnly
-                virtualDisplay:(BOOL)virtualDisplay
                          width:(uint32_t)width
                         height:(uint32_t)height
                            fps:(uint32_t)fps {
@@ -1522,17 +1572,18 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         _engine = engine;
         _expanded = YES;
         _audioEnabled = YES;
-        _virtualDisplayEnabled = virtualDisplay;
         _viewOnly = viewOnly;
-        _qualityIndex = 1; // Balanced default
+        _pointerCaptured = NO;
+        _expandAnimationGeneration = 0;
         _lastRtt = 0;
         _lastFps = fps;
         _lastWidth = width;
         _lastHeight = height;
         _hasTelemetry = NO;
 
-        // Expanded Pill
-        _expandedPill = lp_make_pill_backdrop(18.0);
+        // Streamlined high-contrast pill aligned with Windows native HUD:
+        // [dot · telemetry] | [声音] [控制/仅看] [Ctrl+Alt+Del] [全屏] [断开]
+        _expandedPill = lp_make_pill_backdrop(19.0);
         [self addSubview:_expandedPill];
 
         NSStackView *row = [[NSStackView alloc] initWithFrame:NSZeroRect];
@@ -1548,44 +1599,49 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         NSView *divider = [[NSView alloc] initWithFrame:NSZeroRect];
         divider.translatesAutoresizingMaskIntoConstraints = NO;
         divider.wantsLayer = YES;
-        divider.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        divider.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.22].CGColor;
         [NSLayoutConstraint activateConstraints:@[
             [divider.widthAnchor constraintEqualToConstant:1.0],
-            [divider.heightAnchor constraintEqualToConstant:16.0],
+            [divider.heightAnchor constraintEqualToConstant:18.0],
         ]];
 
-        _qualityButton = [[LPHudButton alloc] initWithTitle:@"画质"
-                                                     target:self
-                                                     action:@selector(onQualityClicked:)];
-        _qualityButton.toolTip = @"切换画质预设（流畅 / 均衡 / 原画）";
-
-        _virtualDisplayButton = [[LPHudButton alloc] initWithTitle:@"虚拟屏"
-                                                            target:self
-                                                            action:@selector(onVirtualDisplayClicked:)];
-        _virtualDisplayButton.lpHighlighted = virtualDisplay;
-        _virtualDisplayButton.toolTip = @"切换动态虚拟显示器";
-
-        _viewOnlyButton = [[LPHudButton alloc] initWithTitle:(viewOnly ? @"仅看" : @"控制")
-                                                      target:self
-                                                      action:@selector(onViewOnlyClicked:)];
-        _viewOnlyButton.lpHighlighted = viewOnly;
-        _viewOnlyButton.toolTip = @"切换仅观看 / 完整控制模式";
-
-        _cadButton = [[LPHudButton alloc] initWithTitle:@"CAD"
-                                                 target:self
-                                                 action:@selector(onSendCadClicked:)];
-        _cadButton.toolTip = @"向远程主机发送 Ctrl+Alt+Del";
-        _cadButton.enabled = !viewOnly;
+        NSColor *btnHover = [NSColor colorWithWhite:1.0 alpha:0.18];
+        NSColor *btnActive = [NSColor colorWithWhite:1.0 alpha:0.22];
+        NSColor *accentBlue = [NSColor colorWithSRGBRed:0x0A / 255.0
+                                                  green:0x84 / 255.0
+                                                   blue:0xFF / 255.0
+                                                  alpha:0.36];
 
         _audioButton = [[LPHudButton alloc] initWithTitle:@"声音"
                                                    target:self
                                                    action:@selector(onAudioClicked:)];
+        _audioButton.hoverBgColor = btnHover;
+        _audioButton.activeBgColor = btnActive;
         _audioButton.lpHighlighted = YES;
         _audioButton.toolTip = @"切换远程声音静音/取消静音";
+
+        _viewOnlyButton = [[LPHudButton alloc] initWithTitle:(viewOnly ? @"仅看" : @"控制")
+                                                      target:self
+                                                      action:@selector(onViewOnlyClicked:)];
+        _viewOnlyButton.hoverBgColor = btnHover;
+        _viewOnlyButton.activeBgColor = accentBlue;
+        _viewOnlyButton.lpHighlighted = viewOnly;
+        _viewOnlyButton.toolTip = @"切换仅观看 / 完整控制模式";
+
+        _cadButton = [[LPHudButton alloc] initWithTitle:@"Ctrl+Alt+Del"
+                                                 target:self
+                                                 action:@selector(onSendCadClicked:)];
+        _cadButton.hoverBgColor = btnHover;
+        _cadButton.activeBgColor = btnActive;
+        _cadButton.toolTip = @"向远程主机发送 Ctrl+Alt+Del";
+        _cadButton.enabled = !viewOnly;
+        _cadButton.alphaValue = viewOnly ? 0.45 : 1.0;
 
         _fullscreenButton = [[LPHudButton alloc] initWithTitle:@"全屏"
                                                         target:self
                                                         action:@selector(onFullscreenClicked:)];
+        _fullscreenButton.hoverBgColor = btnHover;
+        _fullscreenButton.activeBgColor = btnActive;
         _fullscreenButton.toolTip = @"进入或退出全屏";
 
         _disconnectButton = [[LPHudButton alloc] initWithTitle:@"断开"
@@ -1595,9 +1651,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                                                 green:0x00 / 255.0
                                                  blue:0x15 / 255.0
                                                 alpha:1.0];
-        NSColor *appleRedHover = [NSColor colorWithSRGBRed:0xE5 / 255.0
-                                                     green:0x1C / 255.0
-                                                      blue:0x2E / 255.0
+        NSColor *appleRedHover = [NSColor colorWithSRGBRed:0xEE / 255.0
+                                                     green:0x22 / 255.0
+                                                      blue:0x34 / 255.0
                                                      alpha:1.0];
         _disconnectButton.normalBgColor = appleRed;
         _disconnectButton.hoverBgColor = appleRedHover;
@@ -1606,34 +1662,34 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [_disconnectButton refreshBackground];
         _disconnectButton.toolTip = @"断开远程连接";
 
-        for (LPHudButton *btn in @[_qualityButton, _virtualDisplayButton, _viewOnlyButton, _cadButton, _audioButton, _fullscreenButton]) {
-            [NSLayoutConstraint activateConstraints:@[
-                [btn.heightAnchor constraintEqualToConstant:24.0],
-                [btn.widthAnchor constraintGreaterThanOrEqualToConstant:40.0],
-            ]];
-        }
         [NSLayoutConstraint activateConstraints:@[
-            [_disconnectButton.heightAnchor constraintEqualToConstant:24.0],
-            [_disconnectButton.widthAnchor constraintGreaterThanOrEqualToConstant:48.0],
+            [_audioButton.heightAnchor constraintEqualToConstant:26.0],
+            [_audioButton.widthAnchor constraintGreaterThanOrEqualToConstant:48.0],
+            [_viewOnlyButton.heightAnchor constraintEqualToConstant:26.0],
+            [_viewOnlyButton.widthAnchor constraintGreaterThanOrEqualToConstant:48.0],
+            [_cadButton.heightAnchor constraintEqualToConstant:26.0],
+            [_cadButton.widthAnchor constraintGreaterThanOrEqualToConstant:88.0],
+            [_fullscreenButton.heightAnchor constraintEqualToConstant:26.0],
+            [_fullscreenButton.widthAnchor constraintGreaterThanOrEqualToConstant:48.0],
+            [_disconnectButton.heightAnchor constraintEqualToConstant:26.0],
+            [_disconnectButton.widthAnchor constraintGreaterThanOrEqualToConstant:52.0],
         ]];
 
         [row addArrangedSubview:greenDot];
         [row addArrangedSubview:_telemetryLabel];
         [row addArrangedSubview:divider];
-        [row addArrangedSubview:_qualityButton];
-        [row addArrangedSubview:_virtualDisplayButton];
+        [row addArrangedSubview:_audioButton];
         [row addArrangedSubview:_viewOnlyButton];
         [row addArrangedSubview:_cadButton];
-        [row addArrangedSubview:_audioButton];
         [row addArrangedSubview:_fullscreenButton];
         [row addArrangedSubview:_disconnectButton];
 
         [NSLayoutConstraint activateConstraints:@[
-            [row.leadingAnchor constraintEqualToAnchor:_expandedPill.leadingAnchor constant:12.0],
-            [row.trailingAnchor constraintEqualToAnchor:_expandedPill.trailingAnchor constant:-8.0],
+            [row.leadingAnchor constraintEqualToAnchor:_expandedPill.leadingAnchor constant:14.0],
+            [row.trailingAnchor constraintEqualToAnchor:_expandedPill.trailingAnchor constant:-10.0],
             [row.topAnchor constraintEqualToAnchor:_expandedPill.topAnchor constant:6.0],
             [row.bottomAnchor constraintEqualToAnchor:_expandedPill.bottomAnchor constant:-6.0],
-            [_expandedPill.heightAnchor constraintEqualToConstant:36.0],
+            [_expandedPill.heightAnchor constraintEqualToConstant:38.0],
             [_expandedPill.topAnchor constraintEqualToAnchor:self.topAnchor],
             [_expandedPill.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
             [_expandedPill.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor],
@@ -1670,23 +1726,23 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         _chevronButton = [[LPHudButton alloc] initWithTitle:@"▴"
                                                      target:self
                                                      action:@selector(onChevronClicked:)];
-        _chevronButton.normalBgColor = [NSColor colorWithSRGBRed:0x1C / 255.0
-                                                           green:0x1C / 255.0
-                                                            blue:0x1E / 255.0
-                                                           alpha:0.76];
-        _chevronButton.hoverBgColor = [NSColor colorWithSRGBRed:0x2C / 255.0
-                                                          green:0x2C / 255.0
-                                                           blue:0x2E / 255.0
-                                                          alpha:0.90];
+        _chevronButton.normalBgColor = [NSColor colorWithSRGBRed:0x16 / 255.0
+                                                           green:0x18 / 255.0
+                                                            blue:0x1D / 255.0
+                                                           alpha:0.86];
+        _chevronButton.hoverBgColor = [NSColor colorWithSRGBRed:0x2A / 255.0
+                                                          green:0x2D / 255.0
+                                                           blue:0x36 / 255.0
+                                                          alpha:0.96];
         _chevronButton.layer.cornerRadius = 8.0;
-        _chevronButton.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
+        _chevronButton.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
         _chevronButton.layer.borderWidth = 1.0;
         [_chevronButton updateStyledTitle:@"▴" fontWeight:NSFontWeightRegular];
         [_chevronButton refreshBackground];
         _chevronButton.toolTip = @"收起或展开悬浮工具栏";
         [self addSubview:_chevronButton];
 
-        _chevronTopConstraint = [_chevronButton.topAnchor constraintEqualToAnchor:self.topAnchor constant:40.0];
+        _chevronTopConstraint = [_chevronButton.topAnchor constraintEqualToAnchor:self.topAnchor constant:42.0];
         [NSLayoutConstraint activateConstraints:@[
             [_chevronButton.widthAnchor constraintEqualToConstant:36.0],
             [_chevronButton.heightAnchor constraintEqualToConstant:16.0],
@@ -1699,10 +1755,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         void (^onHudHover)(void) = ^{
             LPPlayerEngine *strong = weakHudEngine;
             if (strong != nil) {
-                [strong handleCursorEnteredHud];
+                [strong updatePointerOverHudOnMainThread:YES];
             }
         };
-        for (LPHudButton *btn in @[_qualityButton, _virtualDisplayButton, _viewOnlyButton, _cadButton, _audioButton, _fullscreenButton, _disconnectButton, _chevronButton]) {
+        for (LPHudButton *btn in @[_audioButton, _viewOnlyButton, _cadButton, _fullscreenButton, _disconnectButton, _chevronButton]) {
             btn.onHoverEntered = onHudHover;
         }
 
@@ -1713,30 +1769,50 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
-    if (_expandedPillTracking != nil) {
-        [_expandedPill removeTrackingArea:_expandedPillTracking];
+    if (_hudTrackingArea != nil) {
+        [self removeTrackingArea:_hudTrackingArea];
     }
-    _expandedPillTracking = [[NSTrackingArea alloc]
-        initWithRect:_expandedPill.bounds
-             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect)
+    _hudTrackingArea = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:(NSTrackingMouseEnteredAndExited
+                      | NSTrackingMouseMoved
+                      | NSTrackingActiveInKeyWindow
+                      | NSTrackingInVisibleRect)
                owner:self
             userInfo:nil];
-    [_expandedPill addTrackingArea:_expandedPillTracking];
+    [self addTrackingArea:_hudTrackingArea];
+}
 
-    if (_collapsedPillTracking != nil) {
-        [_collapsedPill removeTrackingArea:_collapsedPillTracking];
+- (BOOL)isWindowPointOverInteractiveHud:(NSPoint)winPt {
+    if (self.hidden || self.superview == nil) {
+        return NO;
     }
-    _collapsedPillTracking = [[NSTrackingArea alloc]
-        initWithRect:_collapsedPill.bounds
-             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect)
-               owner:self
-            userInfo:nil];
-    [_collapsedPill addTrackingArea:_collapsedPillTracking];
+    // -[NSView hitTest:] expects coordinates in the view's SUPERVIEW coordinate space.
+    NSPoint ptInSuper = [self.superview convertPoint:winPt fromView:nil];
+    return ([self hitTest:ptInSuper] != nil);
 }
 
 - (void)mouseEntered:(NSEvent *)event {
-    [_engine handleCursorEnteredHud];
+    [_engine updatePointerOverHudOnMainThread:[self isWindowPointOverInteractiveHud:event.locationInWindow]];
 }
+
+- (void)mouseMoved:(NSEvent *)event {
+    [_engine updatePointerOverHudOnMainThread:[self isWindowPointOverInteractiveHud:event.locationInWindow]];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    [_engine updatePointerOverHudOnMainThread:NO];
+}
+
+// Swallow clicks and scrolls landing on the HUD pill chrome so they NEVER pass through
+// the responder chain to the remote desktop stream view.
+- (void)mouseDown:(NSEvent *)event {}
+- (void)mouseUp:(NSEvent *)event {}
+- (void)rightMouseDown:(NSEvent *)event {}
+- (void)rightMouseUp:(NSEvent *)event {}
+- (void)otherMouseDown:(NSEvent *)event {}
+- (void)otherMouseUp:(NSEvent *)event {}
+- (void)scrollWheel:(NSEvent *)event {}
 
 - (NSView *)hitTest:(NSPoint)point {
     NSView *hit = [super hitTest:point];
@@ -1750,7 +1826,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 - (void)refreshTelemetryLabels {
     NSString *rttText = _hasTelemetry ? [NSString stringWithFormat:@"%ums", _lastRtt] : @"--ms";
     NSString *resText = [NSString stringWithFormat:@"%u×%u", _lastWidth, _lastHeight];
-    NSString *suffix = _viewOnly ? @" · 观看" : @"";
+    NSString *suffix = @"";
+    if (_pointerCaptured) {
+        suffix = @" · 锁定(⌃⌥⌘)";
+    } else if (_viewOnly) {
+        suffix = @" · 仅观看";
+    }
     _telemetryLabel.stringValue = [NSString stringWithFormat:@"%@ · %u FPS · %@%@",
                                    rttText, _lastFps, resText, suffix];
     _collapsedTelemetryLabel.stringValue = rttText;
@@ -1780,6 +1861,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _viewOnlyButton.lpHighlighted = viewOnly;
     [_viewOnlyButton updateStyledTitle:(viewOnly ? @"仅看" : @"控制") fontWeight:NSFontWeightMedium];
     _cadButton.enabled = !viewOnly;
+    _cadButton.alphaValue = viewOnly ? 0.45 : 1.0;
+    [self refreshTelemetryLabels];
+}
+
+- (void)setPointerCapturedUI:(BOOL)captured {
+    _pointerCaptured = captured;
     [self refreshTelemetryLabels];
 }
 
@@ -1790,20 +1877,27 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (void)setExpandedUI:(BOOL)expanded animated:(BOOL)animated {
     _expanded = expanded;
+    _expandAnimationGeneration += 1;
+    NSUInteger gen = _expandAnimationGeneration;
     [_chevronButton updateStyledTitle:(expanded ? @"▴" : @"▾") fontWeight:NSFontWeightRegular];
-    CGFloat chevronTop = expanded ? 40.0 : 32.0;
+    CGFloat chevronTop = expanded ? 42.0 : 32.0;
 
     if (animated) {
         _expandedPill.hidden = NO;
         _collapsedPill.hidden = NO;
+        __weak LPHudOverlayView *weakSelf = self;
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
             context.duration = 0.18;
             self->_expandedPill.animator.alphaValue = expanded ? 1.0 : 0.0;
             self->_collapsedPill.animator.alphaValue = expanded ? 0.0 : 1.0;
             self->_chevronTopConstraint.animator.constant = chevronTop;
         } completionHandler:^{
-            self->_expandedPill.hidden = !expanded;
-            self->_collapsedPill.hidden = expanded;
+            LPHudOverlayView *strong = weakSelf;
+            if (strong == nil || strong->_expandAnimationGeneration != gen) {
+                return;
+            }
+            strong->_expandedPill.hidden = !expanded;
+            strong->_collapsedPill.hidden = expanded;
         }];
     } else {
         _expandedPill.hidden = !expanded;
@@ -1812,19 +1906,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         _collapsedPill.alphaValue = expanded ? 0.0 : 1.0;
         _chevronTopConstraint.constant = chevronTop;
     }
-}
-
-- (void)onQualityClicked:(id)sender {
-    static NSString *const kQualityLabels[3] = {@"流畅", @"均衡", @"原画"};
-    _qualityIndex = (_qualityIndex + 1) % 3;
-    _qualityButton.toolTip = [NSString stringWithFormat:@"当前画质：%@（点击切换）", kQualityLabels[_qualityIndex]];
-    [_engine handleHudCycleQuality];
-}
-
-- (void)onVirtualDisplayClicked:(id)sender {
-    _virtualDisplayEnabled = !_virtualDisplayEnabled;
-    _virtualDisplayButton.lpHighlighted = _virtualDisplayEnabled;
-    [_engine handleHudToggleVirtualDisplay:_virtualDisplayEnabled];
 }
 
 - (void)onViewOnlyClicked:(id)sender {
@@ -2004,15 +2085,104 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [self addTrackingArea:_trackingArea];
 }
 
+- (BOOL)isWindowPointOverHud:(NSPoint)winPt {
+    LPPlayerEngine *engine = _engine;
+    LPHudOverlayView *hud = engine ? engine->_hudView : nil;
+    if (hud == nil) {
+        return NO;
+    }
+    return [hud isWindowPointOverInteractiveHud:winPt];
+}
+
+- (BOOL)buildAbsoluteMouseEventFromWindowPoint:(NSPoint)winPt
+                                      outEvent:(LPRawInputEvent *)outRaw
+                                   outInBounds:(BOOL *)outInBounds
+                                    outInVideo:(BOOL *)outInVideo
+                                     outVideoX:(int32_t *)outVideoX
+                                     outVideoY:(int32_t *)outVideoY {
+    LPPlayerEngine *engine = _engine;
+    if (engine == nil) {
+        return NO;
+    }
+    NSPoint pt = [self convertPoint:winPt fromView:nil];
+    NSSize sz = self.bounds.size;
+    if (sz.width <= 0.0 || sz.height <= 0.0) {
+        return NO;
+    }
+
+    os_unfair_lock_lock(&engine->_renderLock);
+    uint32_t videoW = engine->_videoWidth;
+    uint32_t videoH = engine->_videoHeight;
+    os_unfair_lock_unlock(&engine->_renderLock);
+
+    BOOL inBounds = NSPointInRect(pt, self.bounds);
+    double viewX = pt.x;
+    double viewY = sz.height - pt.y; // Convert AppKit bottom-left to top-left origin
+    bool insideVideo = lp_point_inside_video(
+        viewX,
+        viewY,
+        sz.width,
+        sz.height,
+        videoW,
+        videoH,
+        outVideoX,
+        outVideoY
+    );
+    BOOL inVideo = inBounds && (insideVideo ? YES : NO);
+
+    if (outInBounds != NULL) {
+        *outInBounds = inBounds;
+    }
+    if (outInVideo != NULL) {
+        *outInVideo = inVideo;
+    }
+
+    if (outRaw != NULL) {
+        memset(outRaw, 0, sizeof(*outRaw));
+        outRaw->kind = LP_INPUT_MOUSE_POSITION;
+        outRaw->view_x = viewX;
+        outRaw->view_y = viewY;
+        outRaw->view_width = sz.width;
+        outRaw->view_height = sz.height;
+        outRaw->video_width = videoW;
+        outRaw->video_height = videoH;
+    }
+    return YES;
+}
+
+- (void)updateCursorStateFromWindowPoint:(NSPoint)winPt {
+    LPPlayerEngine *engine = _engine;
+    if (engine == nil) {
+        return;
+    }
+    BOOL overHud = [self isWindowPointOverHud:winPt];
+    BOOL inBounds = NO;
+    BOOL inVideo = NO;
+    [self buildAbsoluteMouseEventFromWindowPoint:winPt
+                                        outEvent:NULL
+                                     outInBounds:&inBounds
+                                      outInVideo:&inVideo
+                                       outVideoX:NULL
+                                       outVideoY:NULL];
+    engine->_pointerInsideStreamView = inBounds;
+    engine->_pointerInVideoArea = inVideo;
+    engine->_pointerOverHud = overHud;
+    [engine refreshLocalCursorVisibilityOnMainThread];
+}
+
 - (void)mouseEntered:(NSEvent *)event {
-    [_engine updateCursorVisibilityForWindowPoint:event.locationInWindow inView:YES];
+    [self updateCursorStateFromWindowPoint:event.locationInWindow];
 }
 
 - (void)mouseExited:(NSEvent *)event {
     LPPlayerEngine *engine = _engine;
-    if (engine != nil && !engine->_pointerCaptured) {
-        [engine setLocalCursorHidden:NO];
+    if (engine == nil) {
+        return;
     }
+    engine->_pointerInsideStreamView = NO;
+    engine->_pointerInVideoArea = NO;
+    engine->_pointerOverHud = NO;
+    [engine refreshLocalCursorVisibilityOnMainThread];
 }
 
 - (void)emitMousePositionFromEvent:(NSEvent *)event {
@@ -2020,12 +2190,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (engine == nil) {
         return;
     }
-    if (atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
-        [engine setLocalCursorHidden:NO];
-        return;
-    }
 
     if (engine->_pointerCaptured) {
+        if (atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
+            [engine setLocalCursorHiddenOnMainThread:NO];
+            return;
+        }
         engine->_relAccumX += event.deltaX;
         engine->_relAccumY += event.deltaY;
         if (trunc(engine->_relAccumX) == 0.0 && trunc(engine->_relAccumY) == 0.0) {
@@ -2034,112 +2204,134 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         uint64_t nowNs = lp_monotonic_ns();
         uint64_t elapsedNs = (nowNs >= engine->_lastMouseMoveEmitNs)
             ? (nowNs - engine->_lastMouseMoveEmitNs)
-            : LP_MOUSE_MOVE_COALESCE_INTERVAL_NS;
-        if (elapsedNs >= LP_MOUSE_MOVE_COALESCE_INTERVAL_NS) {
+            : LP_REL_MOUSE_COALESCE_INTERVAL_NS;
+        if (elapsedNs >= LP_REL_MOUSE_COALESCE_INTERVAL_NS) {
             [engine flushPendingMouseMoveOnMainThread];
         } else {
-            [engine scheduleMouseMoveFlushAfterNs:(LP_MOUSE_MOVE_COALESCE_INTERVAL_NS - elapsedNs)];
+            [engine scheduleMouseMoveFlushAfterNs:(LP_REL_MOUSE_COALESCE_INTERVAL_NS - elapsedNs)];
         }
         return;
     }
 
-    [engine updateCursorVisibilityForWindowPoint:event.locationInWindow inView:YES];
-
-    if (engine->_hudView != nil) {
-        NSPoint hudPt = [engine->_hudView convertPoint:event.locationInWindow fromView:nil];
-        if ([engine->_hudView hitTest:hudPt] != nil) {
-            return;
-        }
-    }
-
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    NSSize sz = self.bounds.size;
-    if (sz.width <= 0.0 || sz.height <= 0.0) {
-        return;
-    }
-
-    os_unfair_lock_lock(&engine->_renderLock);
-    uint32_t videoW = engine->_videoWidth;
-    uint32_t videoH = engine->_videoHeight;
-    os_unfair_lock_unlock(&engine->_renderLock);
-
-    double viewX = pt.x;
-    double viewY = sz.height - pt.y; // Convert AppKit bottom-left to top-left origin
+    BOOL overHud = [self isWindowPointOverHud:event.locationInWindow];
+    LPRawInputEvent raw;
+    BOOL inBounds = NO;
+    BOOL inVideo = NO;
     int32_t mappedX = 0;
     int32_t mappedY = 0;
-    (void)lp_point_inside_video(viewX, viewY, sz.width, sz.height, videoW, videoH, &mappedX, &mappedY);
+    BOOL built = [self buildAbsoluteMouseEventFromWindowPoint:event.locationInWindow
+                                                     outEvent:&raw
+                                                  outInBounds:&inBounds
+                                                   outInVideo:&inVideo
+                                                    outVideoX:&mappedX
+                                                    outVideoY:&mappedY];
+    engine->_pointerInsideStreamView = inBounds;
+    engine->_pointerInVideoArea = inVideo;
+    engine->_pointerOverHud = overHud;
+    [engine refreshLocalCursorVisibilityOnMainThread];
+
+    if (overHud || !built || atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
+        return;
+    }
 
     if (!engine->_hasPendingAbsMove &&
         engine->_hasLastEmittedAbsMove &&
         mappedX == engine->_lastEmittedAbsVideoX &&
         mappedY == engine->_lastEmittedAbsVideoY &&
-        videoW == engine->_lastEmittedAbsVideoW &&
-        videoH == engine->_lastEmittedAbsVideoH) {
+        raw.video_width == engine->_lastEmittedAbsVideoW &&
+        raw.video_height == engine->_lastEmittedAbsVideoH) {
         return;
     }
 
-    LPRawInputEvent raw;
-    memset(&raw, 0, sizeof(raw));
-    raw.kind = LP_INPUT_MOUSE_POSITION;
-    raw.view_x = viewX;
-    raw.view_y = viewY;
-    raw.view_width = sz.width;
-    raw.view_height = sz.height;
-    raw.video_width = videoW;
-    raw.video_height = videoH;
-
+    // Coalesce high-polling-rate absolute mouse moves to 8ms (125Hz) to avoid flooding ENet.
     engine->_pendingAbsMoveEvent = raw;
     engine->_hasPendingAbsMove = YES;
 
     uint64_t nowNs = lp_monotonic_ns();
     uint64_t elapsedNs = (nowNs >= engine->_lastMouseMoveEmitNs)
         ? (nowNs - engine->_lastMouseMoveEmitNs)
-        : LP_MOUSE_MOVE_COALESCE_INTERVAL_NS;
-    if (elapsedNs >= LP_MOUSE_MOVE_COALESCE_INTERVAL_NS) {
+        : LP_ABS_MOUSE_COALESCE_INTERVAL_NS;
+    if (elapsedNs >= LP_ABS_MOUSE_COALESCE_INTERVAL_NS) {
         [engine flushPendingMouseMoveOnMainThread];
     } else {
-        [engine scheduleMouseMoveFlushAfterNs:(LP_MOUSE_MOVE_COALESCE_INTERVAL_NS - elapsedNs)];
+        [engine scheduleMouseMoveFlushAfterNs:(LP_ABS_MOUSE_COALESCE_INTERVAL_NS - elapsedNs)];
     }
 }
 
 - (void)emitMouseButton:(uint8_t)button pressed:(BOOL)pressed event:(NSEvent *)event {
     LPPlayerEngine *engine = _engine;
-    if (engine == nil || atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
+    if (engine == nil) {
         return;
     }
+
+    BOOL overHud = [self isWindowPointOverHud:event.locationInWindow];
     if (pressed) {
+        if (overHud || atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
+            [self updateCursorStateFromWindowPoint:event.locationInWindow];
+            return;
+        }
         [self.window makeFirstResponder:self];
         if (!engine->_pointerCaptured) {
-            if (engine->_hudView != nil) {
-                NSPoint hudPt = [engine->_hudView convertPoint:event.locationInWindow fromView:nil];
-                if ([engine->_hudView hitTest:hudPt] != nil) {
-                    [engine setLocalCursorHidden:NO];
-                    return;
-                }
-            }
-            NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-            NSSize sz = self.bounds.size;
-            os_unfair_lock_lock(&engine->_renderLock);
-            uint32_t videoW = engine->_videoWidth;
-            uint32_t videoH = engine->_videoHeight;
-            os_unfair_lock_unlock(&engine->_renderLock);
+            LPRawInputEvent posRaw;
+            BOOL inBounds = NO;
+            BOOL inVideo = NO;
+            BOOL built = [self buildAbsoluteMouseEventFromWindowPoint:event.locationInWindow
+                                                             outEvent:&posRaw
+                                                          outInBounds:&inBounds
+                                                           outInVideo:&inVideo
+                                                            outVideoX:NULL
+                                                            outVideoY:NULL];
+            engine->_pointerInsideStreamView = inBounds;
+            engine->_pointerInVideoArea = inVideo;
+            engine->_pointerOverHud = overHud;
+            [engine refreshLocalCursorVisibilityOnMainThread];
 
-            // Intercept mouseDown clicks on letterbox/pillarbox black bars (mouseUp still passes through).
-            if (!lp_point_inside_video(pt.x, sz.height - pt.y, sz.width, sz.height, videoW, videoH, NULL, NULL)) {
-                [engine setLocalCursorHidden:NO];
+            // Intercept mouseDown clicks on letterbox/pillarbox black bars.
+            if (!built || !inVideo) {
                 return;
             }
-            [self emitMousePositionFromEvent:event];
+            // Immediately flush latest cursor coordinates before sending button press.
+            [engine flushAbsoluteMousePositionImmediateOnMainThread:&posRaw];
+        } else {
+            [engine flushPendingMouseMoveOnMainThread];
         }
+        [engine recordMouseButton:button pressed:YES];
+        LPRawInputEvent raw;
+        memset(&raw, 0, sizeof(raw));
+        raw.kind = LP_INPUT_MOUSE_BUTTON;
+        raw.button = button;
+        raw.pressed = true;
+        [engine emitInputEvent:&raw];
+    } else {
+        // Only forward button release if this button was pressed on the remote canvas.
+        if (![engine isMouseButtonPressed:button]) {
+            return;
+        }
+        [engine recordMouseButton:button pressed:NO];
+        if (!engine->_pointerCaptured) {
+            LPRawInputEvent posRaw;
+            if (!overHud &&
+                [self buildAbsoluteMouseEventFromWindowPoint:event.locationInWindow
+                                                    outEvent:&posRaw
+                                                 outInBounds:NULL
+                                                  outInVideo:NULL
+                                                   outVideoX:NULL
+                                                   outVideoY:NULL]) {
+                // Immediately flush latest cursor coordinates before sending button release.
+                [engine flushAbsoluteMousePositionImmediateOnMainThread:&posRaw];
+            } else {
+                [engine flushPendingMouseMoveOnMainThread];
+            }
+        } else {
+            [engine flushPendingMouseMoveOnMainThread];
+        }
+        LPRawInputEvent raw;
+        memset(&raw, 0, sizeof(raw));
+        raw.kind = LP_INPUT_MOUSE_BUTTON;
+        raw.button = button;
+        raw.pressed = false;
+        [engine emitSyntheticKeyUpEvent:&raw];
     }
-    [engine flushPendingMouseMoveOnMainThread];
-
-    LPRawInputEvent raw;
-    memset(&raw, 0, sizeof(raw));
-    raw.kind = LP_INPUT_MOUSE_BUTTON;
-    raw.button = button;
-    raw.pressed = pressed ? true : false;
-    [engine emitInputEvent:&raw];
 }
 
 - (void)mouseMoved:(NSEvent *)event {
@@ -2197,6 +2389,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 - (void)scrollWheel:(NSEvent *)event {
     LPPlayerEngine *engine = _engine;
     if (engine == nil || atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
+        return;
+    }
+    if (!engine->_pointerCaptured && [self isWindowPointOverHud:event.locationInWindow]) {
         return;
     }
 
@@ -2322,6 +2517,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             if (strong == nil) {
                 return;
             }
+            [strong releaseAllPressedKeysOnMainThread];
             if (strong->_pointerCaptured) {
                 [strong releasePointerCapture];
             } else if (strong->_window != nil &&
@@ -2367,12 +2563,22 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         engine->_escHoldTimer = nil;
     }
 
-    if (atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
-        return;
-    }
-
+    BOOL wasPressed = [engine isKeyCodePressed:event.keyCode];
     [engine clearCmdComboKeyCode:event.keyCode];
     [engine recordPressedKeyCode:event.keyCode pressed:NO];
+
+    if (atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
+        if (wasPressed) {
+            LPRawInputEvent raw;
+            memset(&raw, 0, sizeof(raw));
+            raw.kind = LP_INPUT_KEY;
+            raw.mac_keycode = event.keyCode;
+            raw.mac_modifiers = (uint64_t)event.modifierFlags;
+            raw.pressed = false;
+            [engine emitSyntheticKeyUpEvent:&raw];
+        }
+        return;
+    }
 
     LPRawInputEvent raw;
     memset(&raw, 0, sizeof(raw));
@@ -2389,11 +2595,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
+    NSUInteger prevFlags = engine->_lastModifierFlags;
     NSUInteger flags = event.modifierFlags;
     const NSEventModifierFlags escapeChord =
         NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
     BOOL chordNow = ((flags & escapeChord) == escapeChord);
-    BOOL chordBefore = ((engine->_lastModifierFlags & escapeChord) == escapeChord);
+    BOOL chordBefore = ((prevFlags & escapeChord) == escapeChord);
 
     // Bug 3: Cmd+Ctrl+Opt escape chord releases held modifiers/keys, toggles pointer capture,
     // and returns immediately so the escape chord itself never leaks to the remote host.
@@ -2448,32 +2655,40 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         return;
     }
 
+    BOOL cmdWasDown = ((prevFlags & NSEventModifierFlagCommand) != 0);
+    BOOL cmdIsDown = ((flags & NSEventModifierFlagCommand) != 0);
+    if (cmdWasDown && !cmdIsDown) {
+        // Synthesize keyUp for any non-modifier keys pressed while Command was held
+        // before releasing the Command modifier itself (handles both Left/Right Command).
+        [engine releaseCmdComboKeysOnMainThreadWithModifiers:flags];
+    }
+
     BOOL pressed = NO;
     switch (event.keyCode) {
         case LP_KVK_SHIFT:
             pressed = ((flags & LP_NX_DEVICELSHIFTKEYMASK) != 0) ||
-                      ((flags & NSEventModifierFlagShift) != 0 && (engine->_lastModifierFlags & NSEventModifierFlagShift) == 0);
+                      ((flags & NSEventModifierFlagShift) != 0 && (prevFlags & NSEventModifierFlagShift) == 0);
             break;
         case LP_KVK_RIGHT_SHIFT:
             pressed = ((flags & LP_NX_DEVICERSHIFTKEYMASK) != 0);
             break;
         case LP_KVK_CONTROL:
             pressed = ((flags & LP_NX_DEVICELCTLKEYMASK) != 0) ||
-                      ((flags & NSEventModifierFlagControl) != 0 && (engine->_lastModifierFlags & NSEventModifierFlagControl) == 0);
+                      ((flags & NSEventModifierFlagControl) != 0 && (prevFlags & NSEventModifierFlagControl) == 0);
             break;
         case LP_KVK_RIGHT_CONTROL:
             pressed = ((flags & LP_NX_DEVICERCTLKEYMASK) != 0);
             break;
         case LP_KVK_OPTION:
             pressed = ((flags & LP_NX_DEVICELALTKEYMASK) != 0) ||
-                      ((flags & NSEventModifierFlagOption) != 0 && (engine->_lastModifierFlags & NSEventModifierFlagOption) == 0);
+                      ((flags & NSEventModifierFlagOption) != 0 && (prevFlags & NSEventModifierFlagOption) == 0);
             break;
         case LP_KVK_RIGHT_OPTION:
             pressed = ((flags & LP_NX_DEVICERALTKEYMASK) != 0);
             break;
         case LP_KVK_COMMAND:
             pressed = ((flags & LP_NX_DEVICELCMDKEYMASK) != 0) ||
-                      ((flags & NSEventModifierFlagCommand) != 0 && (engine->_lastModifierFlags & NSEventModifierFlagCommand) == 0);
+                      ((flags & NSEventModifierFlagCommand) != 0 && (prevFlags & NSEventModifierFlagCommand) == 0);
             break;
         case LP_KVK_RIGHT_COMMAND:
             pressed = ((flags & LP_NX_DEVICERCMDKEYMASK) != 0);
@@ -2486,6 +2701,19 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     engine->_lastModifierFlags = flags;
 
     if (atomic_load_explicit(&engine->_viewOnly, memory_order_acquire)) {
+        if (!pressed) {
+            BOOL wasTracked = [engine isKeyCodePressed:event.keyCode];
+            [engine recordPressedKeyCode:event.keyCode pressed:NO];
+            if (wasTracked) {
+                LPRawInputEvent raw;
+                memset(&raw, 0, sizeof(raw));
+                raw.kind = LP_INPUT_KEY;
+                raw.mac_keycode = event.keyCode;
+                raw.mac_modifiers = (uint64_t)flags;
+                raw.pressed = false;
+                [engine emitSyntheticKeyUpEvent:&raw];
+            }
+        }
         return;
     }
 
@@ -2501,10 +2729,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 return;
             }
         } else {
-            // Bug 1: Automatically emit synthetic KEY_UP for any Cmd+Key combos before Command releases.
-            if ((flags & NSEventModifierFlagCommand) == 0) {
-                [engine releaseCmdComboKeysOnMainThreadWithModifiers:flags];
-            }
             if (engine->_pendingCommandKey && engine->_pendingCommandKeyCode == event.keyCode) {
                 engine->_pendingCommandKey = NO;
                 return;
@@ -2553,6 +2777,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         memset(_pressedKeysBitmap, 0, sizeof(_pressedKeysBitmap));
         memset(_cmdComboPressedKeysBitmap, 0, sizeof(_cmdComboPressedKeysBitmap));
         memset(&_pendingAbsMoveEvent, 0, sizeof(_pendingAbsMoveEvent));
+        _pressedMouseButtonsMask = 0;
+        _localCursorHidden = NO;
+        _pointerInsideStreamView = NO;
+        _pointerInVideoArea = NO;
+        _pointerOverHud = NO;
+        _vtCallbackCtx = NULL;
 
         dispatch_queue_attr_t renderAttr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL,
@@ -2694,7 +2924,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     LPHudOverlayView *hudView = [[LPHudOverlayView alloc]
         initWithEngine:self
               viewOnly:atomic_load_explicit(&_viewOnly, memory_order_acquire) ? YES : NO
-        virtualDisplay:_virtualDisplay
                  width:_videoWidth
                 height:_videoHeight
                    fps:_initialFps];
@@ -2791,6 +3020,14 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     }
 }
 
+- (BOOL)isKeyCodePressed:(uint16_t)keyCode {
+    if (keyCode >= 256) {
+        return NO;
+    }
+    uint64_t mask = 1ULL << (keyCode & 63U);
+    return (_pressedKeysBitmap[keyCode >> 6] & mask) != 0;
+}
+
 - (void)recordCmdComboKeyCode:(uint16_t)keyCode {
     if (keyCode >= 256) {
         return;
@@ -2852,6 +3089,40 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _pendingCommandKey = NO;
 }
 
+- (void)recordMouseButton:(uint8_t)button pressed:(BOOL)pressed {
+    if (button == 0 || button > 7) {
+        return;
+    }
+    uint8_t mask = (uint8_t)(1U << button);
+    if (pressed) {
+        _pressedMouseButtonsMask |= mask;
+    } else {
+        _pressedMouseButtonsMask &= (uint8_t)(~mask);
+    }
+}
+
+- (BOOL)isMouseButtonPressed:(uint8_t)button {
+    if (button == 0 || button > 7) {
+        return NO;
+    }
+    return (_pressedMouseButtonsMask & (uint8_t)(1U << button)) != 0;
+}
+
+- (void)releaseAllPressedMouseButtonsOnMainThread {
+    uint8_t mask = _pressedMouseButtonsMask;
+    _pressedMouseButtonsMask = 0;
+    for (uint8_t btn = 1; btn <= 5; btn++) {
+        if ((mask & (uint8_t)(1U << btn)) != 0) {
+            LPRawInputEvent raw;
+            memset(&raw, 0, sizeof(raw));
+            raw.kind = LP_INPUT_MOUSE_BUTTON;
+            raw.button = btn;
+            raw.pressed = false;
+            [self emitSyntheticKeyUpEvent:&raw];
+        }
+    }
+}
+
 - (void)releaseAllPressedKeysOnMainThread {
     _pendingCommandKey = NO;
     _escapeChordActive = NO;
@@ -2872,72 +3143,49 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         }
     }
     _lastModifierFlags = 0;
+    [self releaseAllPressedMouseButtonsOnMainThread];
 }
 
-- (void)setLocalCursorHidden:(BOOL)hidden {
+- (void)setLocalCursorHiddenOnMainThread:(BOOL)hidden {
     if (hidden == _localCursorHidden) {
         return;
     }
-    _localCursorHidden = hidden;
     if (hidden) {
         [NSCursor hide];
+        _localCursorHidden = YES;
     } else {
+        _localCursorHidden = NO;
         [NSCursor unhide];
     }
 }
 
-- (void)handleCursorEnteredHud {
-    if (!_pointerCaptured) {
-        [self setLocalCursorHidden:NO];
-    }
-}
-
-- (void)updateCursorVisibilityForWindowPoint:(NSPoint)windowPoint inView:(BOOL)inView {
-    if (_pointerCaptured) {
-        [self setLocalCursorHidden:YES];
-        return;
-    }
-    if (!inView ||
-        atomic_load_explicit(&_closed, memory_order_acquire) ||
-        atomic_load_explicit(&_viewOnly, memory_order_acquire) ||
-        _window == nil ||
-        !_window.isKeyWindow ||
-        _streamView == nil) {
-        [self setLocalCursorHidden:NO];
-        return;
-    }
-
-    if (_hudView != nil) {
-        NSPoint hudPt = [_hudView convertPoint:windowPoint fromView:nil];
-        if ([_hudView hitTest:hudPt] != nil) {
-            [self setLocalCursorHidden:NO];
-            return;
+- (void)refreshLocalCursorVisibilityOnMainThread {
+    BOOL shouldHide = NO;
+    if (!atomic_load_explicit(&_closed, memory_order_acquire) &&
+        _window != nil &&
+        _window.isKeyWindow &&
+        !atomic_load_explicit(&_viewOnly, memory_order_acquire)) {
+        if (_pointerCaptured) {
+            shouldHide = YES;
+        } else if (_pointerInsideStreamView && _pointerInVideoArea && !_pointerOverHud) {
+            shouldHide = YES;
         }
     }
+    [self setLocalCursorHiddenOnMainThread:shouldHide];
+}
 
-    NSPoint viewPt = [_streamView convertPoint:windowPoint fromView:nil];
-    NSSize sz = _streamView.bounds.size;
-    if (viewPt.x < 0.0 || viewPt.y < 0.0 || viewPt.x > sz.width || viewPt.y > sz.height) {
-        [self setLocalCursorHidden:NO];
+- (void)updatePointerOverHudOnMainThread:(BOOL)overHud {
+    _pointerOverHud = overHud;
+    [self refreshLocalCursorVisibilityOnMainThread];
+}
+
+- (void)refreshCursorFromCurrentWindowMouseLocationOnMainThread {
+    if (_window == nil || _streamView == nil) {
+        [self setLocalCursorHiddenOnMainThread:NO];
         return;
     }
-
-    os_unfair_lock_lock(&_renderLock);
-    uint32_t videoW = _videoWidth;
-    uint32_t videoH = _videoHeight;
-    os_unfair_lock_unlock(&_renderLock);
-
-    bool inside = lp_point_inside_video(
-        viewPt.x,
-        sz.height - viewPt.y,
-        sz.width,
-        sz.height,
-        videoW,
-        videoH,
-        NULL,
-        NULL
-    );
-    [self setLocalCursorHidden:(inside ? YES : NO)];
+    NSPoint winPt = [_window mouseLocationOutsideOfEventStream];
+    [_streamView updateCursorStateFromWindowPoint:winPt];
 }
 
 - (void)resetPointerAccumulatorsOnMainThread {
@@ -2969,6 +3217,36 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     }];
     _mouseMoveFlushTimer = timer;
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)flushAbsoluteMousePositionImmediateOnMainThread:(const LPRawInputEvent *)event {
+    [_mouseMoveFlushTimer invalidate];
+    _mouseMoveFlushTimer = nil;
+    _hasPendingAbsMove = NO;
+    if (event == NULL ||
+        atomic_load_explicit(&_closed, memory_order_acquire) ||
+        atomic_load_explicit(&_viewOnly, memory_order_acquire)) {
+        return;
+    }
+    int32_t mappedX = 0;
+    int32_t mappedY = 0;
+    (void)lp_point_inside_video(
+        event->view_x,
+        event->view_y,
+        event->view_width,
+        event->view_height,
+        event->video_width,
+        event->video_height,
+        &mappedX,
+        &mappedY
+    );
+    _hasLastEmittedAbsMove = YES;
+    _lastEmittedAbsVideoX = mappedX;
+    _lastEmittedAbsVideoY = mappedY;
+    _lastEmittedAbsVideoW = event->video_width;
+    _lastEmittedAbsVideoH = event->video_height;
+    _lastMouseMoveEmitNs = lp_monotonic_ns();
+    [self emitInputEvent:event];
 }
 
 - (void)flushPendingMouseMoveOnMainThread {
@@ -3004,26 +3282,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
     if (_hasPendingAbsMove) {
         LPRawInputEvent raw = _pendingAbsMoveEvent;
-        _hasPendingAbsMove = NO;
-        int32_t mappedX = 0;
-        int32_t mappedY = 0;
-        (void)lp_point_inside_video(
-            raw.view_x,
-            raw.view_y,
-            raw.view_width,
-            raw.view_height,
-            raw.video_width,
-            raw.video_height,
-            &mappedX,
-            &mappedY
-        );
-        _hasLastEmittedAbsMove = YES;
-        _lastEmittedAbsVideoX = mappedX;
-        _lastEmittedAbsVideoY = mappedY;
-        _lastEmittedAbsVideoW = raw.video_width;
-        _lastEmittedAbsVideoH = raw.video_height;
-        _lastMouseMoveEmitNs = lp_monotonic_ns();
-        [self emitInputEvent:&raw];
+        [self flushAbsoluteMousePositionImmediateOnMainThread:&raw];
     }
 }
 
@@ -3065,11 +3324,16 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         CGWarpMouseCursorPosition(center);
         CGAssociateMouseAndMouseCursorPosition(false);
         _pointerCaptured = YES;
-        [self setLocalCursorHidden:YES];
+        [_hudView setPointerCapturedUI:YES];
+        [self refreshLocalCursorVisibilityOnMainThread];
     } else {
         _pointerCaptured = NO;
         CGAssociateMouseAndMouseCursorPosition(true);
-        [self setLocalCursorHidden:NO];
+        [_hudView setPointerCapturedUI:NO];
+        // Immediately show local cursor when escaping relative pointer capture until the user
+        // actively moves back into the remote video canvas.
+        _pointerInVideoArea = NO;
+        [self setLocalCursorHiddenOnMainThread:NO];
     }
 }
 
@@ -3113,8 +3377,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 }
 
 - (void)handleHudDisconnect {
+    [self resetPointerAccumulatorsOnMainThread];
     [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
+    [self setLocalCursorHiddenOnMainThread:NO];
     [self emitControlEvent:LP_CONTROL_DISCONNECT boolValue:NO];
 }
 
@@ -3123,17 +3389,17 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 // ============================================================================
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
-    if (_window != nil) {
-        NSPoint loc = [_window mouseLocationOutsideOfEventStream];
-        [self updateCursorVisibilityForWindowPoint:loc inView:YES];
-    }
+    [self refreshCursorFromCurrentWindowMouseLocationOnMainThread];
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {
     [self resetPointerAccumulatorsOnMainThread];
     [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
-    [self setLocalCursorHidden:NO];
+    _pointerInsideStreamView = NO;
+    _pointerInVideoArea = NO;
+    _pointerOverHud = NO;
+    [self setLocalCursorHiddenOnMainThread:NO];
     [_escHoldTimer invalidate];
     _escHoldTimer = nil;
 }
@@ -3152,7 +3418,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [self resetPointerAccumulatorsOnMainThread];
     [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
-    [self setLocalCursorHidden:NO];
+    _pointerInsideStreamView = NO;
+    _pointerInVideoArea = NO;
+    _pointerOverHud = NO;
+    [self setLocalCursorHiddenOnMainThread:NO];
     [_escHoldTimer invalidate];
     _escHoldTimer = nil;
     [self emitControlEvent:LP_CONTROL_WINDOW_CLOSED boolValue:NO];
@@ -3347,6 +3616,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     }
     layer = _metalLayer;
     texCache = _textureCache;
+    if (texCache != NULL) {
+        CFRetain(texCache);
+    }
     drawW = _drawableWidth;
     drawH = _drawableHeight;
     os_unfair_lock_unlock(&_renderLock);
@@ -3365,6 +3637,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                            drawableHeight:drawH];
     }
 
+    if (texCache != NULL) {
+        CFRelease(texCache);
+    }
     if (frameToRender != NULL) {
         CVPixelBufferRelease(frameToRender);
     }
@@ -3498,7 +3773,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
         id<MTLTexture> texY = CVMetalTextureGetTexture(cvTexY);
         id<MTLTexture> texUV = CVMetalTextureGetTexture(cvTexUV);
-        if (texY == nil || texUV == nil) {
+        if (texY == nil || texUV == nil || drawable.texture == nil) {
             CFRelease(cvTexY);
             CFRelease(cvTexUV);
             return;
@@ -3587,10 +3862,23 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             1.0
         );
 
+        // Guard cmdBuf == nil and encoder == nil before retaining pixelBuffer so error paths
+        // never leak cvTexY, cvTexUV, or retainedBuffer (P0-12).
+        id<MTLCommandBuffer> cmdBuf = [_mtlCommandQueue commandBuffer];
+        if (cmdBuf == nil) {
+            CFRelease(cvTexY);
+            CFRelease(cvTexUV);
+            return;
+        }
+        id<MTLRenderCommandEncoder> encoder = [cmdBuf renderCommandEncoderWithDescriptor:pass];
+        if (encoder == nil) {
+            CFRelease(cvTexY);
+            CFRelease(cvTexUV);
+            return;
+        }
+
         // Keep CVPixelBuffer and CVMetalTexture references alive until GPU finishes sampling.
         CVPixelBufferRef retainedBuffer = CVPixelBufferRetain(pixelBuffer);
-        id<MTLCommandBuffer> cmdBuf = [_mtlCommandQueue commandBuffer];
-        id<MTLRenderCommandEncoder> encoder = [cmdBuf renderCommandEncoderWithDescriptor:pass];
         [encoder setRenderPipelineState:_mtlPipeline];
         [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
         [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
@@ -3634,10 +3922,15 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (OSStatus)recreateVideoToolboxSessionLocked:(CMVideoFormatDescriptionRef)formatDesc {
     VTDecompressionSessionRef oldSession = _vtSession;
+    LPVTCallbackContext *oldCtx = _vtCallbackCtx;
     _vtSession = NULL;
-    if (oldSession != NULL) {
-        VTDecompressionSessionInvalidate(oldSession);
-        CFRelease(oldSession);
+    _vtCallbackCtx = NULL;
+    // Always drain all asynchronous decode callbacks BEFORE invalidating/releasing the old session
+    // and freeing its callback context (P0-11: eliminates async callback UAF).
+    lp_teardown_vt_session(oldSession, oldCtx);
+
+    if (atomic_load_explicit(&_closed, memory_order_acquire)) {
+        return kVTInvalidSessionErr;
     }
 
     if (_formatDesc != formatDesc) {
@@ -3670,9 +3963,17 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
 
+    LPVTCallbackContext *newCtx = (LPVTCallbackContext *)calloc(1, sizeof(LPVTCallbackContext));
+    if (newCtx == NULL) {
+        return memFullErr;
+    }
+    newCtx->lock = OS_UNFAIR_LOCK_INIT;
+    newCtx->engine = self;
+    atomic_init(&newCtx->invalidated, false);
+
     VTDecompressionOutputCallbackRecord cbRecord;
     cbRecord.decompressionOutputCallback = lp_vt_decompression_callback;
-    cbRecord.decompressionOutputRefCon = (__bridge void *)self;
+    cbRecord.decompressionOutputRefCon = (void *)newCtx;
 
     VTDecompressionSessionRef newSession = NULL;
     OSStatus status = VTDecompressionSessionCreate(
@@ -3725,6 +4026,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         }
     }
     if (status != noErr || newSession == NULL) {
+        free(newCtx);
         fprintf(
             stderr,
             "[linkpulse-player-macos] VTDecompressionSessionCreate failed: status=%d is10Bit=%d fullRange=%d codec=%u\n",
@@ -3739,6 +4041,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     VTSessionSetProperty(newSession, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(newSession, kVTDecompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse);
     _vtSession = newSession;
+    _vtCallbackCtx = newCtx;
 
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(formatDesc);
     fprintf(
@@ -3929,19 +4232,25 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                     c + 1
                 );
             }
+            VTDecompressionSessionRef badSession = NULL;
+            LPVTCallbackContext *badCtx = NULL;
             if (status == kVTInvalidSessionErr ||
                 status == kVTVideoDecoderMalfunctionErr ||
                 failures >= LP_VT_REBUILD_FAILURE_THRESHOLD) {
                 if (_formatDesc != NULL &&
                     [self recreateVideoToolboxSessionLocked:_formatDesc] == noErr) {
                     atomic_store_explicit(&_vtConsecutiveFailures, 0, memory_order_release);
-                } else if (_vtSession != NULL) {
-                    VTDecompressionSessionInvalidate(_vtSession);
-                    CFRelease(_vtSession);
+                } else if (_vtSession != NULL || _vtCallbackCtx != NULL) {
+                    badSession = _vtSession;
+                    badCtx = _vtCallbackCtx;
                     _vtSession = NULL;
+                    _vtCallbackCtx = NULL;
                 }
             }
             os_unfair_lock_unlock(&_videoLock);
+            if (badSession != NULL || badCtx != NULL) {
+                lp_teardown_vt_session(badSession, badCtx);
+            }
             return LP_SUBMIT_NEED_IDR;
         }
 
@@ -4179,19 +4488,25 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                     c + 1
                 );
             }
+            VTDecompressionSessionRef badSession = NULL;
+            LPVTCallbackContext *badCtx = NULL;
             if (status == kVTInvalidSessionErr ||
                 status == kVTVideoDecoderMalfunctionErr ||
                 failures >= LP_VT_REBUILD_FAILURE_THRESHOLD) {
                 if (_formatDesc != NULL &&
                     [self recreateVideoToolboxSessionLocked:_formatDesc] == noErr) {
                     atomic_store_explicit(&_vtConsecutiveFailures, 0, memory_order_release);
-                } else if (_vtSession != NULL) {
-                    VTDecompressionSessionInvalidate(_vtSession);
-                    CFRelease(_vtSession);
+                } else if (_vtSession != NULL || _vtCallbackCtx != NULL) {
+                    badSession = _vtSession;
+                    badCtx = _vtCallbackCtx;
                     _vtSession = NULL;
+                    _vtCallbackCtx = NULL;
                 }
             }
             os_unfair_lock_unlock(&_videoLock);
+            if (badSession != NULL || badCtx != NULL) {
+                lp_teardown_vt_session(badSession, badCtx);
+            }
             return LP_SUBMIT_NEED_IDR;
         }
 
@@ -4293,11 +4608,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (enqStatus == noErr) {
         _consecutiveAudioDrops = 0;
         int inFlightNow = 0;
+        bool startedNow = false;
         os_unfair_lock_lock(&_audioLock);
         _inFlightAudioBuffers += 1;
         inFlightNow = _inFlightAudioBuffers;
+        startedNow = _audioQueueStarted;
         os_unfair_lock_unlock(&_audioLock);
-        if (!_audioQueueStarted && inFlightNow >= LP_AUDIO_QUEUE_PRIME_BUFFERS) {
+        if (!startedNow && inFlightNow >= LP_AUDIO_QUEUE_PRIME_BUFFERS) {
             OSStatus primeStatus = AudioQueuePrime(_audioQueue, 0, NULL);
             OSStatus startStatus = AudioQueueStart(_audioQueue, NULL);
             fprintf(
@@ -4308,7 +4625,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 inFlightNow
             );
             if (startStatus == noErr) {
+                os_unfair_lock_lock(&_audioLock);
                 _audioQueueStarted = true;
+                os_unfair_lock_unlock(&_audioLock);
+            } else {
+                // Schedule clean AudioQueue rebuild on next packet instead of letting
+                // buffers pile up silently to LP_AUDIO_QUEUE_MAX_INFLIGHT.
+                atomic_store_explicit(&_audioQueueNeedsRebuild, true, memory_order_release);
             }
         }
         return LP_SUBMIT_OK;
@@ -4385,17 +4708,28 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (aqBuf == NULL) {
         _consecutiveAudioDrops += 1;
         if (_consecutiveAudioDrops >= LP_AUDIO_MAX_CONSECUTIVE_DROPS && _audioQueue != NULL) {
-            // CoreAudio route stalled while holding buffers; reset cleanly to recover.
+            // CoreAudio route stalled while holding buffers; stop synchronously before resetting
+            // so AudioQueuePrime/AudioQueueStart succeed cleanly on the next buffers.
             fprintf(
                 stderr,
                 "[linkpulse-player-macos] AudioQueue stalled (%u consecutive drops); resetting queue\n",
                 _consecutiveAudioDrops
             );
+            AudioQueueStop(_audioQueue, true);
             AudioQueueReset(_audioQueue);
             if (_audioConverter != NULL) {
                 AudioConverterReset(_audioConverter);
             }
+            os_unfair_lock_lock(&_audioLock);
             _audioQueueStarted = false;
+            _inFlightAudioBuffers = 0;
+            _freeAudioBufferCount = 0;
+            for (int i = 0; i < LP_AUDIO_QUEUE_BUFFER_COUNT; i++) {
+                if (_allAudioBuffers[i] != NULL) {
+                    _freeAudioBuffers[_freeAudioBufferCount++] = _allAudioBuffers[i];
+                }
+            }
+            os_unfair_lock_unlock(&_audioLock);
             _lastAudioSampleL = 0;
             _lastAudioSampleR = 0;
             _consecutiveAudioDrops = 0;
@@ -4479,6 +4813,10 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 int32_t v = samples[i] < 0 ? -(int32_t)samples[i] : (int32_t)samples[i];
                 if (v > peak) peak = v;
             }
+            int dbgInFlight = 0;
+            os_unfair_lock_lock(&_audioLock);
+            dbgInFlight = _inFlightAudioBuffers;
+            os_unfair_lock_unlock(&_audioLock);
             fprintf(
                 stderr,
                 "[linkpulse-player-macos] Audio pkt #%llu: inLen=%zu toc=0x%02x expectedFrames=%u outFrames=%u peak=%d inFlight=%d\n",
@@ -4488,7 +4826,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 expectedFrames,
                 (unsigned int)outFrames,
                 peak,
-                _inFlightAudioBuffers
+                dbgInFlight
             );
         }
 
@@ -4547,10 +4885,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             [self resetPointerAccumulatorsOnMainThread];
             [self releaseAllPressedKeysOnMainThread];
             [self releasePointerCapture];
-            [self setLocalCursorHidden:NO];
-        } else if (self->_window != nil && self->_window.isKeyWindow) {
-            NSPoint loc = [self->_window mouseLocationOutsideOfEventStream];
-            [self updateCursorVisibilityForWindowPoint:loc inView:YES];
+            [self setLocalCursorHiddenOnMainThread:NO];
+        } else {
+            [self refreshCursorFromCurrentWindowMouseLocationOnMainThread];
         }
         [self->_hudView setViewOnlyUI:(viewOnly ? YES : NO)];
     });
@@ -4562,13 +4899,24 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     os_unfair_lock_lock(&_audioLifecycleLock);
     if (_audioQueue != NULL) {
         if (enabled && !wasEnabled) {
-            // Flush stale queued audio and reset Opus decoder before unmuting to prevent pops.
+            // Stop synchronously BEFORE resetting so the AudioQueue is guaranteed stopped
+            // (AudioQueueReset alone leaves the queue running and makes AudioQueuePrime fail).
             AudioQueueSetParameter(_audioQueue, kAudioQueueParam_Volume, 0.0f);
+            AudioQueueStop(_audioQueue, true);
             AudioQueueReset(_audioQueue);
             if (_audioConverter != NULL) {
                 AudioConverterReset(_audioConverter);
             }
+            os_unfair_lock_lock(&_audioLock);
             _audioQueueStarted = false;
+            _inFlightAudioBuffers = 0;
+            _freeAudioBufferCount = 0;
+            for (int i = 0; i < LP_AUDIO_QUEUE_BUFFER_COUNT; i++) {
+                if (_allAudioBuffers[i] != NULL) {
+                    _freeAudioBuffers[_freeAudioBufferCount++] = _allAudioBuffers[i];
+                }
+            }
+            os_unfair_lock_unlock(&_audioLock);
             _audioDropUntilNs = 0;
             _lastAudioSampleL = 0;
             _lastAudioSampleR = 0;
@@ -4609,12 +4957,15 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     // 0. Unregister CoreAudio output device hot-swap listener before teardown.
     [self removeCoreAudioDeviceListener];
 
-    // 1. Tear down VideoToolbox session outside the video lock to avoid callback deadlocks.
+    // 1. Tear down VideoToolbox session outside the video lock to avoid callback deadlocks (P0-11).
     VTDecompressionSessionRef sessionToFree = NULL;
+    LPVTCallbackContext *ctxToFree = NULL;
     CMVideoFormatDescriptionRef formatToFree = NULL;
     os_unfair_lock_lock(&_videoLock);
     sessionToFree = _vtSession;
     _vtSession = NULL;
+    ctxToFree = _vtCallbackCtx;
+    _vtCallbackCtx = NULL;
     formatToFree = _formatDesc;
     _formatDesc = NULL;
     _cachedVPS = nil;
@@ -4623,11 +4974,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _cachedAv1Config = nil;
     os_unfair_lock_unlock(&_videoLock);
 
-    if (sessionToFree != NULL) {
-        VTDecompressionSessionWaitForAsynchronousFrames(sessionToFree);
-        VTDecompressionSessionInvalidate(sessionToFree);
-        CFRelease(sessionToFree);
-    }
+    lp_teardown_vt_session(sessionToFree, ctxToFree);
     if (formatToFree != NULL) {
         CFRelease(formatToFree);
     }
@@ -4671,8 +5018,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 }
             }
             [self resetPointerAccumulatorsOnMainThread];
+            [self releaseAllPressedKeysOnMainThread];
             [self releasePointerCapture];
-            [self setLocalCursorHidden:NO];
+            self->_pointerInsideStreamView = NO;
+            self->_pointerInVideoArea = NO;
+            self->_pointerOverHud = NO;
+            [self setLocalCursorHiddenOnMainThread:NO];
             [self->_escHoldTimer invalidate];
             self->_escHoldTimer = nil;
             if (self->_window != nil) {
@@ -4702,11 +5053,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         }
     }
 
-    if (_vtSession != NULL) {
-        VTDecompressionSessionWaitForAsynchronousFrames(_vtSession);
-        VTDecompressionSessionInvalidate(_vtSession);
-        CFRelease(_vtSession);
+    if (_vtSession != NULL || _vtCallbackCtx != NULL) {
+        VTDecompressionSessionRef sessionToFree = _vtSession;
+        LPVTCallbackContext *ctxToFree = _vtCallbackCtx;
         _vtSession = NULL;
+        _vtCallbackCtx = NULL;
+        lp_teardown_vt_session(sessionToFree, ctxToFree);
     }
     if (_formatDesc != NULL) {
         CFRelease(_formatDesc);

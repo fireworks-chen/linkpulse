@@ -167,9 +167,10 @@ extern "C" fn on_input_trampoline(user_data: *mut c_void, raw_ptr: *const LPRawI
             return;
         }
         let raw = unsafe { &*raw_ptr };
-        // Allow synthetic KEY_UP events to flush held keys even right as view_only engages.
-        let is_key_up = raw.kind == LP_INPUT_KEY && !raw.pressed;
-        if bridge.view_only.load(Ordering::Acquire) && !is_key_up {
+        // Allow synthetic KEY_UP / MOUSE_BUTTON_UP events to flush held inputs even right as view_only engages.
+        let is_synthetic_release =
+            (raw.kind == LP_INPUT_KEY || raw.kind == LP_INPUT_MOUSE_BUTTON) && !raw.pressed;
+        if bridge.view_only.load(Ordering::Acquire) && !is_synthetic_release {
             return;
         }
         let mapped = match raw.kind {

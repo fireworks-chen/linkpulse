@@ -17,6 +17,12 @@ typedef struct LPMacSystemInfo {
     char chip_brand[128];
 } LPMacSystemInfo;
 
+typedef struct LPMacDisplayModeInfo {
+    uint32_t pixel_width;
+    uint32_t pixel_height;
+    double refresh_rate;
+} LPMacDisplayModeInfo;
+
 typedef enum LPMacPrivacyPane {
     LP_MAC_PRIVACY_SCREEN_CAPTURE = 0,
     LP_MAC_PRIVACY_ACCESSIBILITY = 1,
@@ -25,9 +31,14 @@ typedef enum LPMacPrivacyPane {
 } LPMacPrivacyPane;
 
 typedef struct LPMacVirtualDisplayHandle LPMacVirtualDisplayHandle;
+typedef struct LPMacScreenLockObserverHandle LPMacScreenLockObserverHandle;
+typedef void (*LPMacScreenLockCallback)(bool is_locked, void *context);
 
 // Hardware / OS baseline probe (sysctlbyname("sysctl.proc_translated" + "hw.optional.arm64") + NSProcessInfo).
 void lp_mac_probe_system_info(LPMacSystemInfo *out_info);
+
+// Main physical display pixel resolution and refresh rate probe.
+bool lp_mac_probe_main_display_mode(LPMacDisplayModeInfo *out_info);
 
 // TCC permission preflight, interactive request, and System Settings deep-links.
 bool lp_mac_preflight_screen_capture(void);
@@ -36,10 +47,16 @@ bool lp_mac_preflight_accessibility(void);
 bool lp_mac_request_accessibility(void);
 bool lp_mac_open_privacy_settings(uint32_t pane);
 
-// Screen lock detection, active display count, wake & display sleep prevention.
+// Screen lock detection, lock/unlock observer, active display count, wake & display sleep prevention.
 bool lp_mac_is_screen_locked(void);
 uint32_t lp_mac_active_display_count(void);
 bool lp_mac_wake_display(void);
+void lp_mac_release_wake_assertion(void);
+LPMacScreenLockObserverHandle *lp_mac_screen_lock_observer_create(
+    LPMacScreenLockCallback callback,
+    void *context
+);
+void lp_mac_screen_lock_observer_destroy(LPMacScreenLockObserverHandle *handle);
 uint32_t lp_mac_create_display_sleep_assertion(const char *reason);
 void lp_mac_release_power_assertion(uint32_t assertion_id);
 

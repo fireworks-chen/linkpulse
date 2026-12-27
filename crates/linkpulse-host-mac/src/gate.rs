@@ -1,8 +1,9 @@
-//! Apple Silicon (M1+, `arm64`) + macOS 15 Sequoia / 14.2+ Sonoma / 26+ Tahoe baseline gate.
+//! Apple Silicon (M1+, `arm64`) + macOS 25/26+ baseline gate.
 //!
-//! Machines below baseline (Intel `x86_64` Macs or macOS < 14.2 / < 15 unless explicitly overridden
-//! via `LINKPULSE_MAC_HOST_MIN_MAJOR`) automatically degrade to `ControllerOnlyFallback`
-//! with `HostDegradationCode::UnsupportedHardwareOrOs`: zero prompts, zero engine child process.
+//! Machines below baseline (Intel `x86_64` Macs, Rosetta 2 translated processes, or macOS < 25
+//! unless dev-overridden via `LINKPULSE_MAC_HOST_MIN_MAJOR=15`) automatically degrade to
+//! `ControllerOnlyFallback` with `HostDegradationCode::UnsupportedHardwareOrOs`: zero prompts,
+//! zero engine child process.
 
 use chrono::Utc;
 use linkpulse_proto::{
@@ -15,15 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter};
 
-/// Production macOS major version threshold (covers macOS 15 Sequoia and macOS 26/27+).
-/// Under the default baseline, macOS 14.2+ Sonoma (Core Audio Process Tap) is also accepted.
-pub const DEFAULT_MIN_MACOS_MAJOR: u32 = 15;
+/// Production macOS major version threshold (matches `tauri.macos.conf.json` `"25.0"`,
+/// covering macOS 26 Tahoe and newer under Apple's 2025+ numbering).
+pub const DEFAULT_MIN_MACOS_MAJOR: u32 = 25;
 
-/// Minimum macOS 14 Sonoma minor version accepted under the default baseline
-/// (`AudioHardwareCreateProcessTap` was introduced in macOS 14.2).
-pub const DEFAULT_MIN_MACOS_14_MINOR: u32 = 2;
-
-/// Development override environment variable (e.g. `LINKPULSE_MAC_HOST_MIN_MAJOR=26`).
+/// Development override environment variable (e.g. `LINKPULSE_MAC_HOST_MIN_MAJOR=15` for Sequoia 15).
 pub const MIN_MAJOR_ENV_VAR: &str = "LINKPULSE_MAC_HOST_MIN_MAJOR";
 
 /// Safe fallback display dimensions and refresh rate when no active main display mode can be probed.
@@ -80,7 +77,7 @@ impl HardwareOsInfo {
     }
 }
 
-/// Result of evaluating the M1+ & macOS 14.2+ / 15+ host eligibility gate.
+/// Result of evaluating the M1+ & macOS 25/26+ host eligibility gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostGateDecision {
     Eligible {
@@ -188,28 +185,14 @@ pub fn evaluate_gate(
         };
     }
 
-    let os_ok = if info.os_major >= min_major {
-        true
-    } else {
-        !dev_override_active
-            && min_major == DEFAULT_MIN_MACOS_MAJOR
-            && info.os_major == 14
-            && info.os_minor >= DEFAULT_MIN_MACOS_14_MINOR
-    };
-
-    if !os_ok {
-        let requirement = if !dev_override_active && min_major == DEFAULT_MIN_MACOS_MAJOR {
-            format!("macOS 14.{}+ / {}+", DEFAULT_MIN_MACOS_14_MINOR, min_major)
-        } else {
-            format!("macOS {}+", min_major)
-        };
+    if info.os_major < min_major {
         return HostGateDecision::ControllerOnlyFallback {
             info: info.clone(),
             min_major_required: min_major,
             reason: format!(
-                "当前 macOS 版本为 {}（被控需要 {}），已自动降级为仅主控模式",
+                "当前 macOS 版本为 {}（被控需要 macOS {}+），已自动降级为仅主控模式",
                 info.os_version_string(),
-                requirement
+                min_major
             ),
         };
     }
@@ -337,8 +320,8 @@ mod tests {
     }
 
     #[test]
-    fn apple_silicon_macos_26_and_27_pass_default_gate() {
-        for major in [26, 27] {
+    fn apple_silicon_macos_25_26_and_27_pass_default_gate() {
+        for major in [25, 26, 27] {
             let hw = info("arm64", true, major, Some("Apple M4 Pro"));
             let decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
             assert!(decision.is_eligible(), "macOS {major} must pass default gate");
@@ -372,27 +355,13 @@ mod tests {
     }
 
     #[test]
-    fn apple_silicon_macos_15_and_14_2_pass_default_gate() {
-        assert_eq!(DEFAULT_MIN_MACOS_MAJOR, 15);
-
-        let sequoia = info_ver("arm64", true, 15, 0, Some("Apple M3"));
-        assert!(evaluate_gate(&sequoia, DEFAULT_MIN_MACOS_MAJOR, false).is_eligible());
-
-        let sonoma_14_2 = info_ver("arm64", true, 14, 2, Some("Apple M2"));
-        assert!(evaluate_gate(&sonoma_14_2, DEFAULT_MIN_MACOS_MAJOR, false).is_eligible());
-
-        let sonoma_14_7 = info_ver("arm64", true, 14, 7, Some("Apple M1"));
-        assert!(evaluate_gate(&sonoma_14_7, DEFAULT_MIN_MACOS_MAJOR, false).is_eligible());
-    }
-
-    #[test]
-    fn apple_silicon_macos_14_0_and_13_rejected_by_default_and_dev_override_honored() {
-        for (major, minor) in [(14, 0), (14, 1), (13, 6)] {
-            let hw = info_ver("arm64", true, major, minor, Some("Apple M1"));
+    fn apple_silicon_macos_15_and_14_rejected_by_default_but_allowed_with_dev_override() {
+        for (major, minor) in [(15, 0), (14, 7), (14, 0), (13, 6)] {
+            let hw = info_ver("arm64", true, major, minor, Some("Apple M3"));
             let default_decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
             assert!(
                 !default_decision.is_eligible(),
-                "macOS {major}.{minor} should fall back under default gate"
+                "macOS {major}.{minor} should fall back under default 25+ gate"
             );
             let status = default_decision.to_fallback_status();
             assert_eq!(status.support_level, HostSupportLevel::ControllerOnlyFallback);
@@ -404,21 +373,21 @@ mod tests {
             assert!(!status.engine_running);
         }
 
-        // Explicit downward override allows macOS 14.0.
-        let hw_14_0 = info_ver("arm64", true, 14, 0, Some("Apple M2"));
-        let override_down = evaluate_gate(&hw_14_0, 14, true);
+        // Explicit downward dev override allows macOS 15 Sequoia.
+        let hw_15 = info("arm64", true, 15, Some("Apple M3"));
+        let override_15 = evaluate_gate(&hw_15, 15, true);
         assert!(matches!(
-            override_down,
+            override_15,
             HostGateDecision::Eligible {
-                min_major_required: 14,
+                min_major_required: 15,
                 dev_override_active: true,
                 ..
             }
         ));
 
-        // Explicit upward override (e.g. 26) rejects macOS 15.
-        let hw_15 = info("arm64", true, 15, Some("Apple M3"));
-        assert!(!evaluate_gate(&hw_15, 26, true).is_eligible());
+        // Explicit upward override (e.g. 26) rejects macOS 25.
+        let hw_25 = info("arm64", true, 25, Some("Apple M2"));
+        assert!(!evaluate_gate(&hw_25, 26, true).is_eligible());
     }
 
     #[test]
@@ -520,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn default_min_macos_major_is_15() {
-        assert_eq!(DEFAULT_MIN_MACOS_MAJOR, 15);
+    fn default_min_macos_major_is_25() {
+        assert_eq!(DEFAULT_MIN_MACOS_MAJOR, 25);
     }
 }

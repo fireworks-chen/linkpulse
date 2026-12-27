@@ -129,15 +129,12 @@ impl DisplayGuard {
         DisplayGuardState::NoActiveDisplay
     }
 
-    /// Active guard invoked when starting or maintaining remote host streaming:
-    /// 1. Rejects immediately if screen is locked (`ScreenLocked`).
-    /// 2. If 0 active displays (clamshell / display asleep), declares user activity to wake
-    ///    and polls up to 1.5s (`15 × 100ms`) for displays to come online (returning early
-    ///    as soon as an active display is detected).
-    /// 3. If still 0 displays and virtual display is opted-in, attempts soft-reflected `CGVirtualDisplay`.
-    /// 4. If still 0 displays, returns `NoActiveDisplay`.
-    /// 5. Acquires display-sleep prevention assertion while ready.
-    pub fn ensure_display_ready(&self) -> DisplayGuardState {
+    /// Prepares display readiness (lock check, wake-on-demand with up to 1.5s poll, optional
+    /// virtual display) WITHOUT acquiring the `PreventUserIdleDisplaySleep` power assertion yet.
+    ///
+    /// Call [`acquire_sleep_assertion`](Self::acquire_sleep_assertion) once the streaming
+    /// engine has started and configured cleanly, or [`release`](Self::release) on failure.
+    pub fn prepare_display_ready(&self) -> DisplayGuardState {
         if let Some(early) = self.check_initial_ready_or_locked() {
             return early;
         }
@@ -163,9 +160,10 @@ impl DisplayGuard {
         self.finalize_after_wake(woke, after_wake_count)
     }
 
-    /// Async variant of [`Self::ensure_display_ready`] using non-blocking `tokio::time::sleep`
-    /// during the post-wake display-readiness poll window.
-    pub async fn ensure_display_ready_async(&self) -> DisplayGuardState {
+    /// Async variant of [`Self::prepare_display_ready`] using non-blocking `tokio::time::sleep`
+    /// during the post-wake display-readiness poll window, WITHOUT acquiring the
+    /// `PreventUserIdleDisplaySleep` assertion yet.
+    pub async fn prepare_display_ready_async(&self) -> DisplayGuardState {
         if let Some(early) = self.check_initial_ready_or_locked() {
             return early;
         }
@@ -191,6 +189,37 @@ impl DisplayGuard {
         self.finalize_after_wake(woke, after_wake_count)
     }
 
+    /// Acquires the `PreventUserIdleDisplaySleep` IOKit assertion (idempotent).
+    pub fn acquire_sleep_assertion(&self) {
+        self.ensure_sleep_assertion();
+    }
+
+    /// Active guard invoked when starting or maintaining remote host streaming:
+    /// 1. Rejects immediately if screen is locked (`ScreenLocked`).
+    /// 2. If 0 active displays (clamshell / display asleep), declares user activity to wake
+    ///    and polls up to 1.5s (`15 × 100ms`) for displays to come online (returning early
+    ///    as soon as an active display is detected).
+    /// 3. If still 0 displays and virtual display is opted-in, attempts soft-reflected `CGVirtualDisplay`.
+    /// 4. If still 0 displays, returns `NoActiveDisplay`.
+    /// 5. Acquires display-sleep prevention assertion while ready.
+    pub fn ensure_display_ready(&self) -> DisplayGuardState {
+        let state = self.prepare_display_ready();
+        if state.is_ready() {
+            self.ensure_sleep_assertion();
+        }
+        state
+    }
+
+    /// Async variant of [`Self::ensure_display_ready`] using non-blocking `tokio::time::sleep`
+    /// during the post-wake display-readiness poll window.
+    pub async fn ensure_display_ready_async(&self) -> DisplayGuardState {
+        let state = self.prepare_display_ready_async().await;
+        if state.is_ready() {
+            self.ensure_sleep_assertion();
+        }
+        state
+    }
+
     fn check_initial_ready_or_locked(&self) -> Option<DisplayGuardState> {
         if self.adapter.is_screen_locked() {
             return Some(DisplayGuardState::ScreenLocked);
@@ -198,7 +227,6 @@ impl DisplayGuard {
 
         let initial_count = self.adapter.active_display_count();
         if initial_count > 0 {
-            self.ensure_sleep_assertion();
             return Some(DisplayGuardState::Ready {
                 active_displays: initial_count,
                 woke_display: false,
@@ -215,7 +243,6 @@ impl DisplayGuard {
         }
 
         if after_wake_count > 0 {
-            self.ensure_sleep_assertion();
             return DisplayGuardState::Ready {
                 active_displays: after_wake_count,
                 woke_display: woke,
@@ -231,7 +258,6 @@ impl DisplayGuard {
             DEFAULT_FALLBACK_VD_FPS,
             false,
         ) {
-            self.ensure_sleep_assertion();
             return DisplayGuardState::Ready {
                 active_displays: 1,
                 woke_display: woke,
@@ -540,5 +566,30 @@ mod tests {
         assert_eq!(adapter.wake_calls.load(Ordering::SeqCst), 1);
         // 1 initial + 1 immediate post-wake + 3 polls = 5 total checks.
         assert_eq!(adapter.display_count_calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn prepare_display_ready_defers_sleep_assertion_until_explicit_acquire() {
+        let raw = FakeDisplayAdapter::new(false, 0);
+        raw.wake_ready_after_polls.store(3, Ordering::Release);
+        let adapter = Arc::new(raw);
+        let guard = DisplayGuard::with_wake_poll(
+            adapter.clone(),
+            false,
+            DEFAULT_WAKE_POLL_ATTEMPTS,
+            Duration::from_millis(5),
+        );
+
+        let state = guard.prepare_display_ready_async().await;
+        assert!(state.is_ready());
+        assert_eq!(adapter.assertions_created.load(Ordering::SeqCst), 0);
+
+        guard.acquire_sleep_assertion();
+        guard.acquire_sleep_assertion(); // idempotent
+        assert_eq!(adapter.assertions_created.load(Ordering::SeqCst), 1);
+
+        guard.release();
+        assert_eq!(adapter.assertions_released.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter.wake_releases.load(Ordering::SeqCst), 1);
     }
 }
