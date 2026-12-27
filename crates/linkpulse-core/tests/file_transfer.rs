@@ -3205,3 +3205,947 @@ async fn c09_reparse_point_and_junction_blocked_for_upload_download_and_commit()
     drop(client_stream);
     server_task.await.unwrap().unwrap();
 }
+
+// ============================================================================
+// Wave 5 Final Polish Regression Tests: N03, C08, C09, C10, I12
+// ============================================================================
+
+#[tokio::test]
+async fn n03_evicting_completed_transfer_preserves_active_transfer_path_reservation_wire() {
+    let host_root = TempTestDir::new("n03-wire");
+    let cfg = TransferConfig::with_root(host_root.path())
+        .with_max_concurrent_transfers(4)
+        .with_max_terminal_history(2);
+    let module = Arc::new(FileTransferModule::with_config(cfg));
+    let (ctx, _cancel) = build_test_context(
+        Arc::clone(&module.manager),
+        ToolPermission {
+            file_upload: true,
+            ..ToolPermission::none()
+        },
+    );
+    let (mut client_stream, server_stream) = BusStream::pair(BusStreamKind::Transfer, 64);
+    let server_task = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx, server_stream).await }
+    });
+
+    // 1. Transfer 1 completes on `shared.bin`.
+    let id1 = Uuid::new_v4();
+    let body1 = b"FIRST_COMPLETED_UPLOAD";
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id1,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "shared.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: body1.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: id1,
+            expected_sha256: sha256_hex(body1),
+        }))
+        .await
+        .unwrap();
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: id1,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(body1),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Complete { transfer_id, .. } if transfer_id == id1
+    ));
+
+    // 2. Transfer 2 starts ACTIVE on the exact same `shared.bin` and holds the reservation.
+    let id2 = Uuid::new_v4();
+    let body2 = b"SECOND_ACTIVE_UPLOAD_CONTENT";
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id2,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "shared.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: body2.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: id2,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&body2[..10]),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+
+    // 3. Complete 2 unrelated uploads so Transfer 1 is EVICTED from `terminal_history` (cap = 2).
+    for name in ["evict_a.bin", "evict_b.bin"] {
+        let fid = Uuid::new_v4();
+        let fbody = b"filler";
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: fid,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                file_name: name.to_string(),
+                remote_dir: String::new(),
+                total_bytes: fbody.len() as u64,
+                resume_offset: 0,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut client_stream).await,
+            TransferMessage::Accept { accepted: true, .. }
+        ));
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+                transfer_id: fid,
+                expected_sha256: sha256_hex(fbody),
+            }))
+            .await
+            .unwrap();
+        client_stream
+            .send(BusFrame::Transfer(TransferMessage::Chunk {
+                transfer_id: fid,
+                offset: 0,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(fbody),
+                eof: true,
+            }))
+            .await
+            .unwrap();
+        let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+        assert!(matches!(
+            recv_transfer_msg(&mut client_stream).await,
+            TransferMessage::Complete { transfer_id, .. } if transfer_id == fid
+        ));
+    }
+    assert!(
+        module.manager.get_item(id1).is_none(),
+        "Transfer 1 must have been evicted by max_terminal_history=2"
+    );
+
+    // 4. Transfer 3 targeting `shared.bin` MUST STILL be rejected because Transfer 2 owns P!
+    let id3 = Uuid::new_v4();
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id3,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "shared.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 16,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == id3
+    ));
+
+    // 5. Transfer 2 completes cleanly -> path reservation is released.
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: id2,
+            expected_sha256: sha256_hex(body2),
+        }))
+        .await
+        .unwrap();
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: id2,
+            offset: 10,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&body2[10..]),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Complete { transfer_id, .. } if transfer_id == id2
+    ));
+    assert_eq!(std::fs::read(host_root.path().join("shared.bin")).unwrap(), body2);
+
+    drop(client_stream);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn c09_handle_anchored_dir_creation_confined_commit_and_reparse_at_parent_and_target_rejected() {
+    let host_root = TempTestDir::new("c09-anchored-root");
+    let outside = TempTestDir::new("c09-anchored-outside");
+    let outside_secret = outside.path().join("secret.txt");
+    std::fs::write(&outside_secret, b"OUTSIDE_UNTOUCHED_SECRET").unwrap();
+
+    // Create an intermediate parent directory containing a nested junction/symlink to `outside`.
+    let parent_wrap = host_root.path().join("parent_wrap");
+    std::fs::create_dir_all(&parent_wrap).unwrap();
+    let mid_reparse = parent_wrap.join("mid_link");
+    assert!(create_dir_link_for_test(&mid_reparse, outside.path()));
+
+    let module = Arc::new(FileTransferModule::with_root(host_root.path()));
+    let (ctx, _cancel) = build_test_context(
+        Arc::clone(&module.manager),
+        ToolPermission {
+            file_upload: true,
+            file_download: true,
+            ..ToolPermission::none()
+        },
+    );
+    let (mut client_stream, server_stream) = BusStream::pair(BusStreamKind::Transfer, 64);
+    let server_task = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx, server_stream).await }
+    });
+
+    // 1. Handle-anchored nested directory creation + non-overwrite commit (`ConflictPolicy::Rename`)
+    //    followed by overwrite handle commit (`ConflictPolicy::Overwrite`) into the same nested path.
+    let nested_id1 = Uuid::new_v4();
+    let payload_v1 = b"ANCHORED_NESTED_PAYLOAD_V1";
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: nested_id1,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "nested.bin".to_string(),
+            remote_dir: "deep/lvl1/lvl2".to_string(),
+            total_bytes: payload_v1.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: nested_id1,
+            expected_sha256: sha256_hex(payload_v1),
+        }))
+        .await
+        .unwrap();
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: nested_id1,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(payload_v1),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Complete { transfer_id, ref saved_path, .. }
+            if transfer_id == nested_id1 && saved_path == "deep/lvl1/lvl2/nested.bin"
+    ));
+
+    let nested_file = host_root
+        .path()
+        .join("deep")
+        .join("lvl1")
+        .join("lvl2")
+        .join("nested.bin");
+    assert_eq!(std::fs::read(&nested_file).unwrap(), payload_v1);
+
+    // Overwrite same file via open-handle confined commit.
+    let nested_id2 = Uuid::new_v4();
+    let payload_v2 = b"ANCHORED_NESTED_OVERWRITE_V2_LONGER";
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: nested_id2,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "nested.bin".to_string(),
+            remote_dir: "deep/lvl1/lvl2".to_string(),
+            total_bytes: payload_v2.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: nested_id2,
+            expected_sha256: sha256_hex(payload_v2),
+        }))
+        .await
+        .unwrap();
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: nested_id2,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(payload_v2),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Complete { transfer_id, .. } if transfer_id == nested_id2
+    ));
+    assert_eq!(std::fs::read(&nested_file).unwrap(), payload_v2);
+
+    // 2. Intermediate parent directory reparse point (`parent_wrap/mid_link/sub/pwn.txt`) MUST be rejected!
+    let mid_up_id = Uuid::new_v4();
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: mid_up_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "pwn.txt".to_string(),
+            remote_dir: "parent_wrap/mid_link/sub".to_string(),
+            total_bytes: 16,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == mid_up_id
+    ));
+    assert!(!outside.path().join("sub").exists());
+
+    // 3. Reparse point planted at the FINAL target path AFTER Start accepted and BEFORE commit
+    //    (simulating commit-time TOCTOU swap!) MUST be rejected at commit time without modifying
+    //    the external target, and `.lp.part` must be cleaned up!
+    let swap_id = Uuid::new_v4();
+    let swap_payload = b"ATTEMPT_COMMIT_INTO_REPARSE";
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: swap_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "swapped_target.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: swap_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut client_stream).await,
+        TransferMessage::Accept { accepted: true, .. }
+    ));
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: swap_id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(swap_payload),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+    let _ = recv_transfer_msg(&mut client_stream).await; // Progress (waiting for VerifyUpload)
+
+    // Now plant a reparse point / junction right at `swapped_target.bin` before VerifyUpload triggers commit!
+    let swapped_target = host_root.path().join("swapped_target.bin");
+    assert!(create_dir_link_for_test(&swapped_target, outside.path()));
+
+    client_stream
+        .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: swap_id,
+            expected_sha256: sha256_hex(swap_payload),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            recv_transfer_msg(&mut client_stream).await,
+            TransferMessage::Error { transfer_id, .. } if transfer_id == swap_id
+        ),
+        "commit MUST reject reparse point swapped at final target path"
+    );
+    assert_eq!(
+        std::fs::read(&outside_secret).unwrap(),
+        b"OUTSIDE_UNTOUCHED_SECRET"
+    );
+    assert!(!has_any_part_files(host_root.path()));
+
+    let _ = std::fs::remove_dir(&swapped_target).or_else(|_| std::fs::remove_file(&swapped_target));
+    let _ = std::fs::remove_dir(&mid_reparse).or_else(|_| std::fs::remove_file(&mid_reparse));
+    drop(client_stream);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn c10_disk_backed_resume_enforces_conflict_policy_and_same_instance_session_id() {
+    let host_root = TempTestDir::new("c10-disk-resume");
+    let full_payload = make_deterministic_payload(128 * 1024 + 23, 67);
+    let expected_sha = sha256_hex(&full_payload);
+    let half = 64 * 1024;
+
+    let all_xfer = ToolPermission {
+        file_upload: true,
+        file_download: true,
+        ..ToolPermission::none()
+    };
+    let spki_a = "a".repeat(64);
+    let spki_b = "b".repeat(64);
+    let sid_1 = Uuid::new_v4();
+    let sid_2 = Uuid::new_v4();
+    let sid_restarted = Uuid::new_v4();
+
+    // Use `max_terminal_history = 1` on `module1` so we can cleanly test SAME-INSTANCE disk-backed
+    // resume when the in-memory `entries` map no longer holds the record!
+    let cfg1 = TransferConfig::with_root(host_root.path()).with_max_terminal_history(1);
+    let module1 = Arc::new(FileTransferModule::with_config(cfg1));
+
+    // --- Part 1: Upload first half on (spki_a, sid_1) with Overwrite, then pause & close stream ---
+    let tid_main = Uuid::new_v4();
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module1.manager),
+            "peer-a",
+            &spki_a,
+            sid_1,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module1);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, .. }
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: tid_main,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[..half]),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await; // Progress
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    let final_dest = host_root.path().join("vault").join("persisted.bin");
+    let part_path = staging_part_path_for(&final_dest, tid_main);
+    let meta_path = staging_meta_path_for(&part_path);
+    assert!(part_path.exists() && meta_path.exists());
+    let saved_part_bytes = std::fs::read(&part_path).unwrap();
+    let saved_meta_bytes = std::fs::read(&meta_path).unwrap();
+
+    // In-memory resume with MISMATCHED `conflict_policy` (`Rename` instead of `Overwrite`) MUST fail!
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module1.manager),
+            "peer-a",
+            &spki_a,
+            sid_1,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module1);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: false,
+                resume_offset: 0,
+                ..
+            } if transfer_id == tid_main
+        ));
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- Part 2: Disk-backed resume on the SAME live server instance `module1` ---
+    // Evict `tid_main` from `module1`'s in-memory map (cancel + push 1 terminal filler), then
+    // restore the exact `.lp.part` + `.lp.part.meta` written by `module1` so `handle_start_upload`
+    // hits the disk-backed resume path inside the SAME live instance!
+    module1
+        .manager
+        .cancel_for_owner(&TransferOwner::new(&spki_a, sid_1), tid_main, None)
+        .unwrap();
+    let filler_id = Uuid::new_v4();
+    module1
+        .manager
+        .enqueue(TransferRequest {
+            transfer_id: filler_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            local_path: "filler.bin".to_string(),
+            remote_dir: String::new(),
+            conflict_policy: ConflictPolicy::Overwrite,
+        })
+        .await
+        .unwrap();
+    module1.manager.cancel(filler_id, None).unwrap();
+    assert!(
+        module1.manager.get_item(tid_main).is_none(),
+        "tid_main must be absent from in-memory map to exercise disk-backed same-instance resume"
+    );
+    std::fs::write(&part_path, &saved_part_bytes).unwrap();
+    std::fs::write(&meta_path, &saved_meta_bytes).unwrap();
+
+    // 2a. Same live instance `module1`, SAME `spki_a`, DIFFERENT `session_id = sid_2` -> REJECTED!
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module1.manager),
+            "peer-a",
+            &spki_a,
+            sid_2,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module1);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                recv_transfer_msg(&mut s).await,
+                TransferMessage::Accept {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    ..
+                } if transfer_id == tid_main
+            ),
+            "same-instance disk-backed resume with mismatched session_id MUST be rejected"
+        );
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- Part 3: Cross-restart disk-backed resume on a BRAND-NEW server instance `module2` ---
+    let module2 = Arc::new(FileTransferModule::with_root(host_root.path()));
+
+    // 3a. Different peer SPKI (`spki_b`) -> REJECTED!
+    // 3b. Same peer SPKI (`spki_a`), new post-restart `sid_restarted`, MISMATCHED `conflict_policy` -> REJECTED!
+    for (spki, sid, policy, remote_dir, total_len) in [
+        (&spki_b, sid_restarted, ConflictPolicy::Overwrite, "vault", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Rename, "vault", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Skip, "vault", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Overwrite, "other_dir", full_payload.len() as u64),
+        (&spki_a, sid_restarted, ConflictPolicy::Overwrite, "vault", (full_payload.len() + 1) as u64),
+    ] {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module2.manager),
+            "peer-check",
+            spki,
+            sid,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module2);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: remote_dir.to_string(),
+            total_bytes: total_len,
+            resume_offset: half as u64,
+            conflict_policy: policy,
+        }))
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                recv_transfer_msg(&mut s).await,
+                TransferMessage::Accept {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    ..
+                } if transfer_id == tid_main
+            ),
+            "cross-restart resume with mismatched tuple ({policy:?}, {remote_dir}, {total_len}) MUST be rejected"
+        );
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // 3c. Legacy metadata missing `manager_instance_id` fails closed on mismatched `session_id`!
+    {
+        let mut legacy_json: serde_json::Value =
+            serde_json::from_slice(&saved_meta_bytes).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("manager_instance_id");
+        std::fs::write(&meta_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module2.manager),
+            "peer-a",
+            &spki_a,
+            sid_restarted,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module2);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: false,
+                resume_offset: 0,
+                ..
+            } if transfer_id == tid_main
+        ));
+        drop(s);
+        task.await.unwrap().unwrap();
+
+        // Restore real metadata written by `module1`.
+        std::fs::write(&meta_path, &saved_meta_bytes).unwrap();
+    }
+
+    // 3d. Legitimate cross-restart resume on `module2` with same `spki_a`, new `sid_restarted`,
+    //     and matching FULL `(direction, file_name, remote_dir, total_bytes, conflict_policy)` SUCCEEDS!
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module2.manager),
+            "peer-a",
+            &spki_a,
+            sid_restarted,
+            all_xfer,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module2);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_main,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "persisted.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: half as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: true,
+                resume_offset,
+                ..
+            } if transfer_id == tid_main && resume_offset == half as u64
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: tid_main,
+            expected_sha256: expected_sha.clone(),
+        }))
+        .await
+        .unwrap();
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: tid_main,
+            offset: half as u64,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[half..]),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await; // Progress
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Complete { transfer_id, ref sha256, .. }
+                if transfer_id == tid_main && sha256 == &expected_sha
+        ));
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    assert_eq!(std::fs::read(&final_dest).unwrap(), full_payload);
+    assert!(!has_any_part_files(host_root.path()));
+}
+
+#[tokio::test]
+async fn i12_stream_cleanup_paused_records_bounded_by_cap_and_ttl_with_staging_cleanup() {
+    let host_root = TempTestDir::new("i12-stream-cleanup");
+    let spki = "c".repeat(64);
+    let sid = Uuid::new_v4();
+    let perms = ToolPermission {
+        file_upload: true,
+        ..ToolPermission::none()
+    };
+
+    // --- Part A: Paused cap (max_paused_transfers = 2) under generous TTL ---
+    let cfg_cap = TransferConfig::with_root(host_root.path())
+        .with_max_paused_transfers(2)
+        .with_paused_retention_ttl(Duration::from_secs(60));
+    let module_cap = Arc::new(FileTransferModule::with_config(cfg_cap));
+
+    let mut ids = Vec::new();
+    let mut parts = Vec::new();
+    let mut metas = Vec::new();
+
+    // Open and abruptly close 3 streams mid-upload so `cleanup_on_stream_end` marks each Paused.
+    for idx in 0..3 {
+        let id = Uuid::new_v4();
+        let name = format!("abandoned_{idx}.bin");
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module_cap.manager),
+            "ctrl-i12",
+            &spki,
+            sid,
+            perms,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module_cap);
+            async move { m.handle(ctx, srv).await }
+        });
+
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::WindowDrop,
+            file_name: name.clone(),
+            remote_dir: String::new(),
+            total_bytes: 16 * 1024,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, .. }
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(b"partial-chunk-bytes"),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await; // Progress
+
+        // Closing stream triggers `cleanup_on_stream_end` -> Paused + I12 cap enforcement!
+        drop(s);
+        task.await.unwrap().unwrap();
+
+        let part = staging_part_path_for(&host_root.path().join(&name), id);
+        let meta = staging_meta_path_for(&part);
+        ids.push(id);
+        parts.push(part);
+        metas.push(meta);
+    }
+
+    // Cap = 2: oldest paused entry (idx 0) MUST be evicted and its `.lp.part` + `.meta` deleted!
+    assert_eq!(module_cap.manager.paused_transfer_count(), 2);
+    assert!(module_cap.manager.get_item(ids[0]).is_none());
+    assert!(!parts[0].exists(), "evicted stream-cleanup .lp.part must be deleted");
+    assert!(!metas[0].exists(), "evicted stream-cleanup .lp.part.meta must be deleted");
+    assert!(module_cap.manager.get_item(ids[1]).is_some());
+    assert!(module_cap.manager.get_item(ids[2]).is_some());
+    assert!(parts[1].exists() && metas[1].exists());
+    assert!(parts[2].exists() && metas[2].exists());
+
+    // --- Part B: Paused TTL expiration cleans up stream-cleanup `.lp.part` + `.meta` ---
+    let ttl_root = TempTestDir::new("i12-stream-ttl");
+    let cfg_ttl = TransferConfig::with_root(ttl_root.path())
+        .with_max_paused_transfers(8)
+        .with_paused_retention_ttl(Duration::from_millis(60));
+    let module_ttl = Arc::new(FileTransferModule::with_config(cfg_ttl));
+
+    let ttl_id = Uuid::new_v4();
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&module_ttl.manager),
+            "ctrl-i12-ttl",
+            &spki,
+            sid,
+            perms,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+        let task = tokio::spawn({
+            let m = Arc::clone(&module_ttl);
+            async move { m.handle(ctx, srv).await }
+        });
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: ttl_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::WindowDrop,
+            file_name: "ttl_stream.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 16 * 1024,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, .. }
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: ttl_id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(b"partial-chunk-bytes"),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await; // Progress
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    let ttl_part = staging_part_path_for(&ttl_root.path().join("ttl_stream.bin"), ttl_id);
+    let ttl_meta = staging_meta_path_for(&ttl_part);
+    assert_eq!(module_ttl.manager.paused_transfer_count(), 1);
+    assert!(ttl_part.exists() && ttl_meta.exists());
+
+    // Wait past `paused_retention_ttl` (60ms) and trigger resume attempt on a new stream.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (ctx, _cancel) = build_test_context_with_identity(
+        Arc::clone(&module_ttl.manager),
+        "ctrl-i12-ttl",
+        &spki,
+        sid,
+        perms,
+    );
+    let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 16);
+    let task = tokio::spawn({
+        let m = Arc::clone(&module_ttl);
+        async move { m.handle(ctx, srv).await }
+    });
+
+    // Trying to resume expired `ttl_id` triggers TTL sweep and MUST be rejected with files cleaned up!
+    s.send(BusFrame::Transfer(TransferMessage::Start {
+        transfer_id: ttl_id,
+        direction: TransferDirection::Upload,
+        source_kind: TransferSourceKind::WindowDrop,
+        file_name: "ttl_stream.bin".to_string(),
+        remote_dir: String::new(),
+        total_bytes: 16 * 1024,
+        resume_offset: 19,
+        conflict_policy: ConflictPolicy::Overwrite,
+    }))
+    .await
+    .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut s).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == ttl_id
+    ));
+
+    assert_eq!(module_ttl.manager.paused_transfer_count(), 0);
+    assert!(module_ttl.manager.get_item(ttl_id).is_none());
+    assert!(!ttl_part.exists() && !ttl_meta.exists());
+    assert!(!has_any_part_files(ttl_root.path()));
+
+    drop(s);
+    task.await.unwrap().unwrap();
+}
