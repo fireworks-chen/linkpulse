@@ -295,8 +295,7 @@ pub struct TrustAssertionRequest {
 #[serde(deny_unknown_fields)]
 pub struct VerifyTrustAssertionRequest {
     pub assertion: AccountTrustAssertion,
-    #[serde(default)]
-    pub expected_client_spki_sha256: Option<String>,
+    pub expected_client_spki_sha256: String,
     #[serde(default)]
     pub expected_target_device_id: Option<String>,
 }
@@ -348,11 +347,16 @@ pub async fn issue_trust_assertion(
 pub async fn verify_trust_assertion(
     State(state): State<AppState>,
     AuthenticatedUser(_user): AuthenticatedUser,
-    Json(req): Json<VerifyTrustAssertionRequest>,
+    body: Bytes,
 ) -> Result<Json<VerifyTrustAssertionResponse>, ApiError> {
+    let req: VerifyTrustAssertionRequest = serde_json::from_slice(&body).map_err(|err| {
+        ApiError::BadRequest(format!(
+            "账号信任背书验签请求格式无效或缺少 expected_client_spki_sha256: {err}"
+        ))
+    })?;
     state.auth.verify_trust_assertion(
         &req.assertion,
-        req.expected_client_spki_sha256.as_deref(),
+        &req.expected_client_spki_sha256,
         Utc::now(),
     )?;
     if let (Some(bound_target), Some(expected_target)) = (
@@ -717,10 +721,22 @@ pub async fn revoke_session(
         ));
     };
 
+    let notified = state
+        .hub
+        .notify_session_grant_revoked(
+            &user.user_id,
+            &target_device_id,
+            session_id,
+            None,
+            req.reason.clone(),
+        )
+        .await;
+
     tracing::info!(
         user_id = %user.user_id,
         %session_id,
         %target_device_id,
+        notified,
         reason = ?req.reason,
         "Revoked session grant"
     );

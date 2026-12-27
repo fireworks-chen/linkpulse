@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{ct_eq_bytes, validate_spki_sha256, AuthenticatedUser},
+    db::SessionGrantRecord,
     error::ApiError,
     AppState,
 };
@@ -105,6 +106,7 @@ impl RelayStore {
                 relay_url TEXT NOT NULL,
                 supports_business_bus INTEGER NOT NULL DEFAULT 1,
                 supports_media_direct INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0,
                 issued_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             );
@@ -114,6 +116,19 @@ impl RelayStore {
             ",
         )
         .map_err(|err| ApiError::Database(format!("relay schema init failed: {err}")))?;
+
+        // Idempotent migration for pre-existing relay_tickets tables lacking `revoked`.
+        if let Err(err) = conn.execute(
+            "ALTER TABLE relay_tickets ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+            [],
+        ) {
+            let msg = err.to_string();
+            if !msg.contains("duplicate column name") {
+                return Err(ApiError::Database(format!(
+                    "relay schema migration failed: {msg}"
+                )));
+            }
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -150,6 +165,36 @@ impl RelayStore {
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
         Ok(())
+    }
+
+    pub fn is_ticket_revoked(&self, ticket_id: Uuid) -> Result<bool, ApiError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("relay mutex poisoned".to_string()))?;
+        let revoked: Option<i64> = conn
+            .query_row(
+                "SELECT revoked FROM relay_tickets WHERE ticket_id = ?1",
+                params![ticket_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        Ok(revoked.is_some_and(|v| v != 0))
+    }
+
+    pub fn revoke_tickets_for_session(&self, session_id: Uuid) -> Result<usize, ApiError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("relay mutex poisoned".to_string()))?;
+        let updated = conn
+            .execute(
+                "UPDATE relay_tickets SET revoked = 1 WHERE session_id = ?1",
+                params![session_id.to_string()],
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        Ok(updated)
     }
 
     pub fn upsert_candidates(
@@ -297,7 +342,14 @@ async fn issue_relay_ticket(
     }
 
     let now = Utc::now();
-    authorize_relay_target(&state, &user.user_id, &target_device_id, &controller_spki_sha256, req.session_id, now)?;
+    let grant = authorize_relay_target(
+        &state,
+        &user.user_id,
+        &target_device_id,
+        &controller_spki_sha256,
+        req.session_id,
+        now,
+    )?;
 
     let signing_key = derive_server_relay_signing_key(&state)?;
     let ttl_secs = state
@@ -307,7 +359,14 @@ async fn issue_relay_ticket(
     let issued_at =
         DateTime::from_timestamp(now.timestamp(), now.timestamp_subsec_millis() * 1_000_000)
             .unwrap_or(now);
-    let expires_at = issued_at + Duration::seconds(ttl_secs);
+    let requested_expires_at = issued_at + Duration::seconds(ttl_secs);
+    // Security invariant (I15): relay ticket lifetime MUST NEVER exceed its associated SessionGrant.
+    let expires_at = requested_expires_at.min(grant.expires_at);
+    if expires_at <= now {
+        return Err(ApiError::Forbidden(
+            "关联会话授权已过期，拒绝签发中转票据".to_string(),
+        ));
+    }
     let relay_url = std::env::var("LINKPULSE_RELAY_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -336,6 +395,7 @@ async fn issue_relay_ticket(
 
 async fn verify_relay_ticket(
     State(state): State<AppState>,
+    Extension(store): Extension<RelayStore>,
     AuthenticatedUser(_user): AuthenticatedUser,
     Json(req): Json<VerifyRelayTicketRequest>,
 ) -> Result<Json<VerifyRelayTicketResponse>, ApiError> {
@@ -373,6 +433,9 @@ async fn verify_relay_ticket(
     if ticket.expires_at <= now {
         return Err(ApiError::Unauthorized("中转票据已过期".to_string()));
     }
+    if store.is_ticket_revoked(ticket.ticket_id)? {
+        return Err(ApiError::Forbidden("中转票据已被撤销".to_string()));
+    }
 
     if let Some(expected_spki) = req.expected_controller_spki_sha256.as_deref() {
         let trimmed = expected_spki.trim();
@@ -402,22 +465,47 @@ async fn verify_relay_ticket(
         }
     }
 
-    // If a persisted SessionGrant exists for this session_id and was revoked, reject immediately.
-    if let Some(grant) = state.db.get_session_grant(ticket.session_id)? {
-        if grant.revoked {
-            return Err(ApiError::Forbidden(
-                "关联会话授权已被撤销，中转票据失效".to_string(),
-            ));
-        }
+    // Security invariant (I15): live associated SessionGrant MUST exist, be non-revoked,
+    // unexpired (`now < grant.expires_at`), and match target device + bound SPKI.
+    let Some(grant) = state.db.get_session_grant(ticket.session_id)? else {
+        return Err(ApiError::Unauthorized(
+            "关联会话授权不存在或已过期，中转票据失效".to_string(),
+        ));
+    };
+    if grant.revoked {
+        return Err(ApiError::Forbidden(
+            "关联会话授权已被撤销，中转票据失效".to_string(),
+        ));
+    }
+    if grant.expires_at <= now {
+        return Err(ApiError::Unauthorized(
+            "关联会话授权已过期，中转票据失效".to_string(),
+        ));
+    }
+    if grant.target_device_id != ticket.target_device_id {
+        return Err(ApiError::Forbidden(
+            "关联会话授权与中转票据目标设备不匹配".to_string(),
+        ));
+    }
+    let Some(ref bound_spki) = grant.controller_spki_sha256 else {
+        return Err(ApiError::Forbidden(
+            "关联会话授权未绑定主控端 SPKI 指纹，中转票据失效".to_string(),
+        ));
+    };
+    if !ct_eq_bytes(bound_spki.as_bytes(), ticket.controller_spki_sha256.as_bytes()) {
+        return Err(ApiError::Forbidden(
+            "关联会话授权与中转票据主控端 SPKI 指纹不匹配".to_string(),
+        ));
     }
 
+    let effective_expires_at = ticket.expires_at.min(grant.expires_at);
     Ok(Json(VerifyRelayTicketResponse {
         valid: true,
         ticket_id: ticket.ticket_id,
         session_id: ticket.session_id,
         target_device_id: ticket.target_device_id.clone(),
         controller_spki_sha256: ticket.controller_spki_sha256.clone(),
-        expires_at: ticket.expires_at,
+        expires_at: effective_expires_at,
         supports_business_bus: ticket.supports_business_bus,
         supports_media_direct: ticket.supports_media_direct,
     }))
@@ -496,17 +584,57 @@ fn authorize_relay_target(
     controller_spki_sha256: &str,
     session_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<(), ApiError> {
+) -> Result<SessionGrantRecord, ApiError> {
     if let Some(device) = state.db.get_device_for_user(user_id, target_device_id)? {
         if !device.allow_remote {
             return Err(ApiError::Forbidden(
                 "目标设备已关闭「允许本机被远程」开关".to_string(),
             ));
         }
-        if let Some(grant) = state.db.get_session_grant(session_id)? {
-            if grant.user_id != user_id || grant.target_device_id != target_device_id {
+        let Some(grant) = state.db.get_session_grant(session_id)? else {
+            return Err(ApiError::Forbidden(
+                "缺少有效的关联会话授权，拒绝签发中转票据".to_string(),
+            ));
+        };
+        if grant.user_id != user_id || grant.target_device_id != target_device_id {
+            return Err(ApiError::Forbidden(
+                "会话授权与目标设备或当前账号不匹配".to_string(),
+            ));
+        }
+        if grant.revoked || grant.expires_at <= now {
+            return Err(ApiError::Forbidden(
+                "会话授权已撤销或已过期，拒绝签发中转票据".to_string(),
+            ));
+        }
+        let Some(ref bound_spki) = grant.controller_spki_sha256 else {
+            return Err(ApiError::Forbidden(
+                "会话授权未绑定主控端 SPKI 指纹，拒绝签发中转票据".to_string(),
+            ));
+        };
+        if !ct_eq_bytes(bound_spki.as_bytes(), controller_spki_sha256.as_bytes()) {
+            return Err(ApiError::Forbidden(
+                "请求 SPKI 与会话授权绑定的主控端 SPKI 不一致".to_string(),
+            ));
+        }
+        return Ok(grant);
+    }
+
+    // Cross-account remote assist path: allow issuing a relay ticket ONLY when a valid,
+    // unexpired, non-revoked SessionGrant exists targeting `target_device_id` and explicitly
+    // bound to `controller_spki_sha256`, and the host device still has `allow_remote = true`.
+    if let Some(grant) = state.db.get_session_grant(session_id)? {
+        if grant.target_device_id == target_device_id {
+            let Some(host_device) = state
+                .db
+                .get_device_for_user(&grant.user_id, target_device_id)?
+            else {
+                return Err(ApiError::NotFound(
+                    "目标设备不存在或不属于当前账号".to_string(),
+                ));
+            };
+            if !host_device.allow_remote {
                 return Err(ApiError::Forbidden(
-                    "会话授权与目标设备或当前账号不匹配".to_string(),
+                    "目标设备已关闭「允许本机被远程」开关".to_string(),
                 ));
             }
             if grant.revoked || grant.expires_at <= now {
@@ -514,41 +642,15 @@ fn authorize_relay_target(
                     "会话授权已撤销或已过期，拒绝签发中转票据".to_string(),
                 ));
             }
-            if let Some(ref bound_spki) = grant.controller_spki_sha256 {
-                if !ct_eq_bytes(bound_spki.as_bytes(), controller_spki_sha256.as_bytes()) {
-                    return Err(ApiError::Forbidden(
-                        "请求 SPKI 与会话授权绑定的主控端 SPKI 不一致".to_string(),
-                    ));
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    // Cross-account remote assist path: allow issuing a relay ticket ONLY when a valid,
-    // unexpired, non-revoked SessionGrant exists targeting `target_device_id` and explicitly
-    // bound to `controller_spki_sha256`, and the host device still has `allow_remote = true`.
-    if let Some(grant) = state.db.get_session_grant(session_id)? {
-        let spki_matches = grant
-            .controller_spki_sha256
-            .as_deref()
-            .is_some_and(|bound| ct_eq_bytes(bound.as_bytes(), controller_spki_sha256.as_bytes()));
-        if grant.target_device_id == target_device_id
-            && !grant.revoked
-            && grant.expires_at > now
-            && spki_matches
-        {
-            if let Some(host_device) = state
-                .db
-                .get_device_for_user(&grant.user_id, target_device_id)?
-            {
-                if host_device.allow_remote {
-                    return Ok(());
-                }
+            let spki_matches = grant.controller_spki_sha256.as_deref().is_some_and(|bound| {
+                ct_eq_bytes(bound.as_bytes(), controller_spki_sha256.as_bytes())
+            });
+            if !spki_matches {
                 return Err(ApiError::Forbidden(
-                    "目标设备已关闭「允许本机被远程」开关".to_string(),
+                    "请求 SPKI 与会话授权绑定的主控端 SPKI 不一致".to_string(),
                 ));
             }
+            return Ok(grant);
         }
     }
 
@@ -813,5 +915,128 @@ mod tests {
         assert_eq!(cleaned[0].addr, "192.168.1.50:48189");
         assert_eq!(cleaned[1].addr, "100.64.12.34:48189");
         assert_eq!(cleaned[1].priority, 95);
+    }
+
+    #[tokio::test]
+    async fn verify_relay_ticket_enforces_live_grant_expiry_and_revocation_independently_of_ticket_ttl()
+    {
+        use linkpulse_proto::{SessionPermission, UserProfile};
+
+        let db = crate::db::Database::open_in_memory().expect("in-memory db");
+        let user = db
+            .create_user("i15-unit@example.com", "Unit", "hash")
+            .expect("create user");
+        let state = AppState::new(db.clone(), "i15-unit-secret-0123456789".to_string());
+        let store = RelayStore::open_in_memory().expect("in-memory relay store");
+        let signing_key = derive_server_relay_signing_key(&state).expect("signing key");
+        let spki = "spki-1111111111111111111111111111111111111111111111111111111111111111";
+        let now = Utc::now();
+
+        let make_signed_ticket = |session_id: Uuid, ticket_expires_at: DateTime<Utc>| {
+            let mut ticket = RelayTicket {
+                ticket_id: Uuid::new_v4(),
+                relay_url: DEFAULT_RELAY_URL.to_string(),
+                session_id,
+                target_device_id: "dev-unit-1".to_string(),
+                controller_spki_sha256: spki.to_string(),
+                token: String::new(),
+                expires_at: ticket_expires_at,
+                supports_business_bus: true,
+                supports_media_direct: false,
+            };
+            ticket.token = sign_relay_ticket(&signing_key, &ticket);
+            ticket
+        };
+
+        // 1. Ticket itself is unexpired (+120s), but associated session_grant expired (-5s) -> Unauthorized.
+        let expired_grant_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            expired_grant_sid,
+            &user.user_id,
+            "dev-unit-1",
+            "tok-exp-grant",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now - Duration::seconds(60),
+            now - Duration::seconds(5),
+        )
+        .expect("insert expired grant");
+        let unexpired_ticket_for_expired_grant =
+            make_signed_ticket(expired_grant_sid, now + Duration::seconds(120));
+        let err = verify_relay_ticket(
+            State(state.clone()),
+            Extension(store.clone()),
+            AuthenticatedUser(UserProfile {
+                user_id: user.user_id.clone(),
+                account: user.account.clone(),
+                display_name: user.display_name.clone(),
+            }),
+            Json(VerifyRelayTicketRequest {
+                ticket: unexpired_ticket_for_expired_grant,
+                expected_controller_spki_sha256: Some(spki.to_string()),
+                expected_target_device_id: Some("dev-unit-1".to_string()),
+                expected_session_id: Some(expired_grant_sid),
+            }),
+        )
+        .await
+        .expect_err("ticket with expired associated session_grant MUST be rejected");
+        assert!(matches!(err, ApiError::Unauthorized(_)));
+
+        // 2. Live unexpired grant passes, and effective expires_at is capped to grant.expires_at.
+        let live_sid = Uuid::new_v4();
+        let grant_exp = now + Duration::seconds(20);
+        db.insert_session_grant(
+            live_sid,
+            &user.user_id,
+            "dev-unit-1",
+            "tok-live-grant",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now,
+            grant_exp,
+        )
+        .expect("insert live grant");
+        let live_ticket = make_signed_ticket(live_sid, now + Duration::seconds(120));
+        store
+            .record_ticket(&user.user_id, &live_ticket, now)
+            .expect("record ticket");
+        let ok = verify_relay_ticket(
+            State(state.clone()),
+            Extension(store.clone()),
+            AuthenticatedUser(UserProfile {
+                user_id: user.user_id.clone(),
+                account: user.account.clone(),
+                display_name: user.display_name.clone(),
+            }),
+            Json(VerifyRelayTicketRequest {
+                ticket: live_ticket.clone(),
+                expected_controller_spki_sha256: Some(spki.to_string()),
+                expected_target_device_id: Some("dev-unit-1".to_string()),
+                expected_session_id: Some(live_sid),
+            }),
+        )
+        .await
+        .expect("valid ticket with live grant must verify");
+        assert!(ok.0.valid);
+        assert!(ok.0.expires_at <= grant_exp);
+
+        // 3. Revoking the relay ticket itself in RelayStore rejects verification -> Forbidden.
+        assert_eq!(store.revoke_tickets_for_session(live_sid).unwrap(), 1);
+        let rev_ticket_err = verify_relay_ticket(
+            State(state),
+            Extension(store),
+            AuthenticatedUser(user),
+            Json(VerifyRelayTicketRequest {
+                ticket: live_ticket,
+                expected_controller_spki_sha256: Some(spki.to_string()),
+                expected_target_device_id: Some("dev-unit-1".to_string()),
+                expected_session_id: Some(live_sid),
+            }),
+        )
+        .await
+        .expect_err("revoked relay ticket MUST be rejected");
+        assert!(matches!(rev_ticket_err, ApiError::Forbidden(_)));
     }
 }

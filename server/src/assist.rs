@@ -17,7 +17,7 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use linkpulse_proto::{
     AssistCodeMode, AssistCodeTicket, AssistDeviceIdentity, AssistRedeemRequest,
-    AssistRedeemResponse, AssistSessionState, SessionGrant, SessionPermission,
+    AssistRedeemResponse, AssistSessionState, ConnectionCandidate, SessionGrant, SessionPermission,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -200,23 +200,15 @@ struct TicketRow {
     allowed_permissions: SessionPermission,
     max_duration_secs: u64,
     state: AssistSessionState,
+    revoked: bool,
     expires_at: DateTime<Utc>,
-}
-
-struct ClaimedAssistTicket {
-    assist_id: Uuid,
-    owner_user_id: String,
-    target_device_id: String,
-    target_spki_sha256: Option<String>,
-    allowed_permissions: SessionPermission,
-    max_duration_secs: u64,
-    grant_session_id: Uuid,
 }
 
 enum ClaimAssistError {
     InvalidCredentials,
     AssistDisabled,
     ManualOnlyMode,
+    TargetRemoteDisabled,
     Revoked,
     AlreadyRedeemed,
     Expired,
@@ -291,6 +283,7 @@ impl AssistStore {
                 allowed_permissions_json TEXT NOT NULL,
                 max_duration_secs INTEGER NOT NULL,
                 state TEXT NOT NULL DEFAULT 'pending',
+                revoked INTEGER NOT NULL DEFAULT 0,
                 grant_session_id TEXT,
                 redeemed_by_user_id TEXT,
                 controller_device_id TEXT,
@@ -309,6 +302,24 @@ impl AssistStore {
             ",
         )
         .map_err(|err| ApiError::Database(format!("assist schema init failed: {err}")))?;
+
+        // Idempotent migration for pre-existing assist_tickets tables lacking `revoked`.
+        if let Err(err) = conn.execute(
+            "ALTER TABLE assist_tickets ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+            [],
+        ) {
+            let msg = err.to_string();
+            if !msg.contains("duplicate column name") {
+                return Err(ApiError::Database(format!(
+                    "assist schema migration failed: {msg}"
+                )));
+            }
+        }
+        conn.execute(
+            "UPDATE assist_tickets SET revoked = 1 WHERE state = 'revoked' AND revoked = 0",
+            [],
+        )
+        .map_err(|err| ApiError::Database(format!("assist revoked backfill failed: {err}")))?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -515,8 +526,9 @@ impl AssistStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn claim_ticket_for_redeem(
+    fn redeem_ticket_atomic(
         &self,
+        db: &crate::db::Database,
         nine_digit_code: &str,
         temp_code_hash: &str,
         redeemed_by_user_id: &str,
@@ -524,7 +536,7 @@ impl AssistStore {
         controller_spki_sha256: &str,
         controller_name: &str,
         now: DateTime<Utc>,
-    ) -> Result<Result<ClaimedAssistTicket, ClaimAssistError>, ApiError> {
+    ) -> Result<Result<AssistRedeemResponse, ClaimAssistError>, ApiError> {
         let mut conn = self
             .conn
             .lock()
@@ -555,6 +567,9 @@ impl AssistStore {
             return Ok(Err(ClaimAssistError::InvalidCredentials));
         };
 
+        if ticket.revoked || ticket.state == AssistSessionState::Revoked {
+            return Ok(Err(ClaimAssistError::Revoked));
+        }
         match ticket.state {
             AssistSessionState::Revoked => return Ok(Err(ClaimAssistError::Revoked)),
             AssistSessionState::Active => return Ok(Err(ClaimAssistError::AlreadyRedeemed)),
@@ -565,7 +580,7 @@ impl AssistStore {
         if now >= ticket.expires_at {
             let _ = tx.execute(
                 "UPDATE assist_tickets SET state = 'expired'
-                 WHERE assist_id = ?1 AND state = 'pending'",
+                 WHERE assist_id = ?1 AND state = 'pending' AND revoked = 0",
                 params![ticket.assist_id.to_string()],
             );
             tx.commit().map_err(|err| {
@@ -574,7 +589,49 @@ impl AssistStore {
             return Ok(Err(ClaimAssistError::Expired));
         }
 
+        let shared_db = has_shared_core_tables_tx(&tx, &identity.user_id)?;
+        let candidates = if shared_db {
+            let device_row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT allow_remote, candidates_json
+                     FROM devices
+                     WHERE user_id = ?1 AND device_id = ?2",
+                    params![identity.user_id, identity.device_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            match device_row {
+                Some((allow_remote, candidates_json)) => {
+                    if allow_remote == 0 {
+                        return Ok(Err(ClaimAssistError::TargetRemoteDisabled));
+                    }
+                    serde_json::from_str::<Vec<ConnectionCandidate>>(&candidates_json)
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            }
+        } else {
+            let target_device = db.get_device_for_user(&identity.user_id, &identity.device_id)?;
+            match target_device {
+                Some(dev) => {
+                    if !dev.allow_remote {
+                        return Ok(Err(ClaimAssistError::TargetRemoteDisabled));
+                    }
+                    dev.candidates
+                }
+                None => Vec::new(),
+            }
+        };
+
         let grant_session_id = Uuid::new_v4();
+        let grant_token = format!("lpa_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let grant_token_hash = hash_grant_token(&grant_token);
+        let grant_ttl = (ticket.max_duration_secs as i64)
+            .min(MAX_ASSIST_DURATION_SECS as i64)
+            .max(1);
+        let grant_expires_at = now + Duration::seconds(grant_ttl);
+
         let updated = tx
             .execute(
                 "UPDATE assist_tickets
@@ -585,7 +642,7 @@ impl AssistStore {
                      controller_spki_sha256 = ?4,
                      controller_name = ?5,
                      redeemed_at = ?6
-                 WHERE assist_id = ?7 AND state = 'pending'",
+                 WHERE assist_id = ?7 AND state = 'pending' AND revoked = 0 AND revoked_at IS NULL",
                 params![
                     grant_session_id.to_string(),
                     redeemed_by_user_id,
@@ -602,35 +659,161 @@ impl AssistStore {
             return Ok(Err(ClaimAssistError::AlreadyRedeemed));
         }
 
-        tx.commit()
-            .map_err(|err| ApiError::Database(format!("commit assist redeem tx failed: {err}")))?;
+        if shared_db {
+            let allowed_permissions_json = serde_json::to_string(&ticket.allowed_permissions)
+                .map_err(|err| ApiError::Internal(err.to_string()))?;
+            tx.execute(
+                "INSERT INTO session_grants (
+                    session_id, user_id, target_device_id, token_hash, controller_spki_sha256,
+                    allowed_permissions_json, client_unique_id, consumed, revoked, pin_pair_claimed,
+                    expires_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9)",
+                params![
+                    grant_session_id.to_string(),
+                    identity.user_id,
+                    identity.device_id,
+                    grant_token_hash,
+                    controller_spki_sha256,
+                    allowed_permissions_json,
+                    controller_device_id,
+                    grant_expires_at.to_rfc3339(),
+                    now.to_rfc3339(),
+                ],
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
 
-        Ok(Ok(ClaimedAssistTicket {
+            tx.commit().map_err(|err| {
+                ApiError::Database(format!("commit assist redeem tx failed: {err}"))
+            })?;
+        } else {
+            db.insert_session_grant(
+                grant_session_id,
+                &identity.user_id,
+                &identity.device_id,
+                &grant_token_hash,
+                Some(controller_spki_sha256),
+                &ticket.allowed_permissions,
+                Some(controller_device_id),
+                now,
+                grant_expires_at,
+            )?;
+            if let Err(err) = tx.commit() {
+                let _ = db.revoke_session_grant(grant_session_id, &identity.user_id);
+                return Err(ApiError::Database(format!(
+                    "commit assist redeem tx failed: {err}"
+                )));
+            }
+        }
+
+        let grant = SessionGrant {
+            session_id: grant_session_id,
+            target_device_id: identity.device_id.clone(),
+            token: grant_token,
+            expires_at: grant_expires_at,
+            candidates,
+            controller_spki_sha256: Some(controller_spki_sha256.to_string()),
+            allowed_permissions: ticket.allowed_permissions,
+            revoked: false,
+        };
+
+        Ok(Ok(AssistRedeemResponse {
             assist_id: ticket.assist_id,
-            owner_user_id: identity.user_id,
             target_device_id: identity.device_id,
             target_spki_sha256: identity.spki_sha256,
-            allowed_permissions: ticket.allowed_permissions,
-            max_duration_secs: ticket.max_duration_secs,
-            grant_session_id,
+            grant,
         }))
     }
 
-    fn revert_claimed_ticket(&self, assist_id: Uuid, grant_session_id: Uuid) {
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
-                "UPDATE assist_tickets
-                 SET state = 'pending',
-                     grant_session_id = NULL,
-                     redeemed_by_user_id = NULL,
-                     controller_device_id = NULL,
-                     controller_spki_sha256 = NULL,
-                     controller_name = NULL,
-                     redeemed_at = NULL
-                 WHERE assist_id = ?1 AND grant_session_id = ?2 AND state = 'active'",
-                params![assist_id.to_string(), grant_session_id.to_string()],
-            );
-        }
+    pub fn revoke_ticket_with_db(
+        &self,
+        db: &crate::db::Database,
+        assist_id: Uuid,
+        owner_user_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(String, Option<Uuid>, bool)>, ApiError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("assist mutex poisoned".to_string()))?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| ApiError::Database(format!("begin assist revoke tx failed: {err}")))?;
+
+        let existing: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT device_id, grant_session_id
+                 FROM assist_tickets
+                 WHERE assist_id = ?1 AND owner_user_id = ?2",
+                params![assist_id.to_string(), owner_user_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let Some((device_id, grant_raw)) = existing else {
+            return Ok(None);
+        };
+
+        tx.execute(
+            "UPDATE assist_tickets
+             SET state = 'revoked', revoked = 1, revoked_at = COALESCE(revoked_at, ?1)
+             WHERE assist_id = ?2 AND owner_user_id = ?3",
+            params![now.to_rfc3339(), assist_id.to_string(), owner_user_id],
+        )
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let grant_session_id = grant_raw.and_then(|s| Uuid::parse_str(&s).ok());
+        let shared_db = has_shared_core_tables_tx(&tx, owner_user_id)?;
+        let grant_revoked = if let Some(session_id) = grant_session_id {
+            if shared_db {
+                let rows = tx
+                    .execute(
+                        "UPDATE session_grants
+                         SET revoked = 1
+                         WHERE session_id = ?1 AND user_id = ?2",
+                        params![session_id.to_string(), owner_user_id],
+                    )
+                    .map_err(|err| ApiError::Database(err.to_string()))?;
+                rows > 0
+            } else {
+                db.revoke_session_grant(session_id, owner_user_id)?.is_some()
+            }
+        } else {
+            false
+        };
+
+        tx.commit()
+            .map_err(|err| ApiError::Database(format!("commit assist revoke tx failed: {err}")))?;
+
+        Ok(Some((device_id, grant_session_id, grant_revoked)))
+    }
+
+    pub fn get_ticket_state(
+        &self,
+        assist_id: Uuid,
+    ) -> Result<Option<(AssistSessionState, bool, Option<Uuid>)>, ApiError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("assist mutex poisoned".to_string()))?;
+        let row: Option<(String, i64, Option<String>)> = conn
+            .query_row(
+                "SELECT state, revoked, grant_session_id
+                 FROM assist_tickets
+                 WHERE assist_id = ?1",
+                params![assist_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        Ok(row.map(|(state_raw, revoked, grant_raw)| {
+            (
+                deserialize_session_state(&state_raw),
+                revoked != 0,
+                grant_raw.and_then(|s| Uuid::parse_str(&s).ok()),
+            )
+        }))
     }
 
     pub fn revoke_ticket(
@@ -665,16 +848,28 @@ impl AssistStore {
 
         tx.execute(
             "UPDATE assist_tickets
-             SET state = 'revoked', revoked_at = COALESCE(revoked_at, ?1)
+             SET state = 'revoked', revoked = 1, revoked_at = COALESCE(revoked_at, ?1)
              WHERE assist_id = ?2 AND owner_user_id = ?3",
             params![now.to_rfc3339(), assist_id.to_string(), owner_user_id],
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
 
+        let grant_session_id = grant_raw.and_then(|s| Uuid::parse_str(&s).ok());
+        if let Some(session_id) = grant_session_id {
+            if has_shared_core_tables_tx(&tx, owner_user_id)? {
+                tx.execute(
+                    "UPDATE session_grants
+                     SET revoked = 1
+                     WHERE session_id = ?1 AND user_id = ?2",
+                    params![session_id.to_string(), owner_user_id],
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            }
+        }
+
         tx.commit()
             .map_err(|err| ApiError::Database(format!("commit assist revoke tx failed: {err}")))?;
 
-        let grant_session_id = grant_raw.and_then(|s| Uuid::parse_str(&s).ok());
         Ok(Some((device_id, grant_session_id)))
     }
 
@@ -946,7 +1141,8 @@ async fn redeem_ticket(
     store.check_redeem_rate_limit(&nine_digit_code, &caller.user_id, peer_ip, now)?;
 
     let temp_code_hash = hash_grant_token(&normalized_temp_code);
-    let claimed = match store.claim_ticket_for_redeem(
+    let redeemed = match store.redeem_ticket_atomic(
+        &state.db,
         &nine_digit_code,
         &temp_code_hash,
         &caller.user_id,
@@ -955,7 +1151,7 @@ async fn redeem_ticket(
         &controller_name,
         now,
     )? {
-        Ok(claimed) => claimed,
+        Ok(redeemed) => redeemed,
         Err(ClaimAssistError::InvalidCredentials) => {
             store.record_redeem_failure(&nine_digit_code, &caller.user_id, peer_ip, now);
             return Err(ApiError::Unauthorized(
@@ -968,6 +1164,11 @@ async fn redeem_ticket(
         Err(ClaimAssistError::ManualOnlyMode) => {
             return Err(ApiError::Forbidden(
                 "目标设备为仅手动确认模式，拒绝使用临时协助码兑换".to_string(),
+            ));
+        }
+        Err(ClaimAssistError::TargetRemoteDisabled) => {
+            return Err(ApiError::Forbidden(
+                "目标设备已关闭「允许本机被远程」开关".to_string(),
             ));
         }
         Err(ClaimAssistError::Revoked) => {
@@ -985,58 +1186,7 @@ async fn redeem_ticket(
         }
     };
 
-    let target_device = state
-        .db
-        .get_device_for_user(&claimed.owner_user_id, &claimed.target_device_id)?;
-    if let Some(ref dev) = target_device {
-        if !dev.allow_remote {
-            store.revert_claimed_ticket(claimed.assist_id, claimed.grant_session_id);
-            return Err(ApiError::Forbidden(
-                "目标设备已关闭「允许本机被远程」开关".to_string(),
-            ));
-        }
-    }
-
-    let grant_token = format!("lpa_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let grant_token_hash = hash_grant_token(&grant_token);
-    let grant_ttl = (claimed.max_duration_secs as i64)
-        .min(MAX_ASSIST_DURATION_SECS as i64)
-        .max(1);
-    let grant_expires_at = now + Duration::seconds(grant_ttl);
-
-    if let Err(err) = state.db.insert_session_grant(
-        claimed.grant_session_id,
-        &claimed.owner_user_id,
-        &claimed.target_device_id,
-        &grant_token_hash,
-        Some(&controller_spki_sha256),
-        &claimed.allowed_permissions,
-        Some(&controller_device_id),
-        now,
-        grant_expires_at,
-    ) {
-        store.revert_claimed_ticket(claimed.assist_id, claimed.grant_session_id);
-        return Err(err);
-    }
-
-    let candidates = target_device.map(|d| d.candidates).unwrap_or_default();
-    let grant = SessionGrant {
-        session_id: claimed.grant_session_id,
-        target_device_id: claimed.target_device_id.clone(),
-        token: grant_token,
-        expires_at: grant_expires_at,
-        candidates,
-        controller_spki_sha256: Some(controller_spki_sha256),
-        allowed_permissions: claimed.allowed_permissions,
-        revoked: false,
-    };
-
-    Ok(Json(AssistRedeemResponse {
-        assist_id: claimed.assist_id,
-        target_device_id: claimed.target_device_id,
-        target_spki_sha256: claimed.target_spki_sha256,
-        grant,
-    }))
+    Ok(Json(redeemed))
 }
 
 async fn revoke_ticket(
@@ -1053,21 +1203,27 @@ async fn revoke_ticket(
             .map_err(|err| ApiError::BadRequest(format!("撤权请求格式无效: {err}")))?
     };
 
-    let Some((device_id, grant_session_id)) =
-        store.revoke_ticket(assist_id, &user.user_id, Utc::now())?
+    let Some((device_id, grant_session_id, grant_revoked)) =
+        store.revoke_ticket_with_db(&state.db, assist_id, &user.user_id, Utc::now())?
     else {
         return Err(ApiError::NotFound(
             "远程协助票据不存在或不属于当前账号".to_string(),
         ));
     };
 
-    let grant_revoked = if let Some(session_id) = grant_session_id {
+    let notified = if let Some(session_id) = grant_session_id {
         state
-            .db
-            .revoke_session_grant(session_id, &user.user_id)?
-            .is_some()
+            .hub
+            .notify_session_grant_revoked(
+                &user.user_id,
+                &device_id,
+                session_id,
+                Some(assist_id),
+                req.reason.clone(),
+            )
+            .await
     } else {
-        false
+        0
     };
 
     tracing::info!(
@@ -1076,6 +1232,7 @@ async fn revoke_ticket(
         %device_id,
         ?grant_session_id,
         grant_revoked,
+        notified,
         reason = ?req.reason,
         "Revoked remote assist ticket"
     );
@@ -1340,6 +1497,32 @@ fn query_identity_by_code_tx(
     .map_err(|err| ApiError::Database(err.to_string()))
 }
 
+fn has_shared_core_tables_tx(
+    tx: &rusqlite::Transaction<'_>,
+    owner_user_id: &str,
+) -> Result<bool, ApiError> {
+    let core_tables: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name IN ('users', 'devices', 'session_grants')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    if core_tables != 3 {
+        return Ok(false);
+    }
+    let owner_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM users WHERE id = ?1",
+            params![owner_user_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    Ok(owner_exists.is_some())
+}
+
 fn list_tickets_for_owner_device_tx(
     tx: &rusqlite::Transaction<'_>,
     owner_user_id: &str,
@@ -1348,7 +1531,7 @@ fn list_tickets_for_owner_device_tx(
     let mut stmt = tx
         .prepare(
             "SELECT assist_id, temp_code_hash, allowed_permissions_json,
-                    max_duration_secs, state, expires_at
+                    max_duration_secs, state, revoked, expires_at
              FROM assist_tickets
              WHERE owner_user_id = ?1 AND device_id = ?2
              ORDER BY created_at DESC",
@@ -1360,7 +1543,8 @@ fn list_tickets_for_owner_device_tx(
             let assist_id_raw: String = row.get(0)?;
             let perms_raw: String = row.get(2)?;
             let state_raw: String = row.get(4)?;
-            let expires_raw: String = row.get(5)?;
+            let revoked = row.get::<_, i64>(5)? != 0;
+            let expires_raw: String = row.get(6)?;
             let assist_id = Uuid::parse_str(&assist_id_raw).unwrap_or_else(|_| Uuid::nil());
             let allowed_permissions = serde_json::from_str::<SessionPermission>(&perms_raw)
                 .unwrap_or_else(|_| SessionPermission::view_only());
@@ -1375,6 +1559,7 @@ fn list_tickets_for_owner_device_tx(
                 allowed_permissions,
                 max_duration_secs: row.get::<_, i64>(3)?.max(0) as u64,
                 state: deserialize_session_state(&state_raw),
+                revoked,
                 expires_at,
             })
         })

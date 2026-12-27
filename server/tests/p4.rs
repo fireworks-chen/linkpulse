@@ -1,13 +1,13 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use futures_util::{future::join_all, SinkExt, StreamExt};
 use linkpulse_proto::{
     AssistCodeMode, AssistCodeTicket, AssistDeviceIdentity, AssistRedeemRequest,
     AssistRedeemResponse, AssistSessionState, AuthResponse, CandidateType, ConnectionCandidate,
     ConsumeSessionRequest, ConsumeSessionResponse, DeviceCapabilities, DeviceOs,
-    DeviceRegisterPayload, DeviceRemarkRequest, PartnerFavorite, RegisterRequest, RelayTicket,
-    RelayTicketRequest, SessionPermission, SignalingMessage, VideoCodec,
-    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
+    DeviceRegisterPayload, DeviceRemarkRequest, PartnerFavorite, QualityPreset, RegisterRequest,
+    RelayTicket, RelayTicketRequest, SessionGrant, SessionPermission, SessionRequest,
+    SignalingMessage, VideoCodec, DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use linkpulse_server::{
     assist::{
@@ -965,7 +965,7 @@ async fn relay_ticket_sign_verify_tamper_spki_mismatch_honest_boundary_and_candi
 
     let spki_a = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let spki_b = "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let session_id = Uuid::new_v4();
+    let missing_session_id = Uuid::new_v4();
 
     // 1. Cross-account Bob without an assist grant CANNOT mint a relay ticket for Alice's device.
     let cross_ticket = client
@@ -974,12 +974,26 @@ async fn relay_ticket_sign_verify_tamper_spki_mismatch_honest_boundary_and_candi
         .json(&RelayTicketRequest {
             target_device_id: "dev-relay-ok".to_string(),
             controller_spki_sha256: spki_b.to_string(),
-            session_id,
+            session_id: missing_session_id,
         })
         .send()
         .await
         .unwrap();
     assert_eq!(cross_ticket.status(), StatusCode::NOT_FOUND);
+
+    // 1b. Same-account Alice with a missing/unissued session_id MUST be rejected (I15).
+    let missing_grant_ticket = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&alice.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-relay-ok".to_string(),
+            controller_spki_sha256: spki_a.to_string(),
+            session_id: missing_session_id,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_grant_ticket.status(), StatusCode::FORBIDDEN);
 
     // 2. Target device with allow_remote=false MUST be rejected (403 Forbidden).
     let disabled_ticket = client
@@ -988,12 +1002,40 @@ async fn relay_ticket_sign_verify_tamper_spki_mismatch_honest_boundary_and_candi
         .json(&RelayTicketRequest {
             target_device_id: "dev-relay-disabled".to_string(),
             controller_spki_sha256: spki_a.to_string(),
-            session_id,
+            session_id: missing_session_id,
         })
         .send()
         .await
         .unwrap();
     assert_eq!(disabled_ticket.status(), StatusCode::FORBIDDEN);
+
+    // Create a real persisted SPKI-bound SessionGrant for Alice -> dev-relay-ok.
+    let alice_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-relay-ok".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: Some("uid-alice-relay".to_string()),
+            client_name: Some("Alice Relay Ctrl".to_string()),
+            controller_spki_sha256: Some(spki_a.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = alice_grant.session_id;
 
     // 3. Invalid SPKI rejected with 400 BadRequest.
     let bad_spki = client
@@ -1029,6 +1071,10 @@ async fn relay_ticket_sign_verify_tamper_spki_mismatch_honest_boundary_and_candi
     assert_eq!(ticket.target_device_id, "dev-relay-ok");
     assert_eq!(ticket.controller_spki_sha256, spki_a);
     assert_eq!(ticket.session_id, session_id);
+    assert!(
+        ticket.expires_at <= alice_grant.expires_at,
+        "relay ticket expiry must never exceed its associated session grant"
+    );
     assert!(ticket.supports_business_bus, "relay ticket must enable :48191 business bus");
     assert!(
         !ticket.supports_media_direct,
@@ -1326,7 +1372,32 @@ async fn relay_ticket_expiry_rejection() {
     .await;
 
     let spki = "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    let session_id = Uuid::new_v4();
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-relay-exp".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = grant.session_id;
 
     let ticket: RelayTicket = client
         .post(format!("{http_base}/api/v1/relay/ticket"))
@@ -1344,6 +1415,7 @@ async fn relay_ticket_expiry_rejection() {
         .json()
         .await
         .unwrap();
+    assert!(ticket.expires_at <= grant.expires_at);
 
     // Report short-lived relay candidates (1s TTL) alongside the 1s relay ticket.
     client
@@ -1482,4 +1554,692 @@ fn p4_sqlite_stores_coexist_with_core_database_and_migrate_idempotently() {
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+async fn assert_no_signal<S>(ws: &mut S, wait: Duration)
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let result = tokio::time::timeout(wait, async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Message::Text(text) = frame {
+                if let Ok(msg) = serde_json::from_str::<SignalingMessage>(&text) {
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    })
+    .await;
+
+    if let Ok(Some(unexpected)) = result {
+        panic!("expected no signaling message, but received {unexpected:?}");
+    }
+}
+
+/// C14 regression: simultaneous redeem + revoke on both shared file-backed SQLite (single
+/// `BEGIN IMMEDIATE` transaction) and separate in-memory stores must NEVER leave
+/// `(ticket == revoked && grant.revoked == false)`.
+#[tokio::test]
+async fn assist_concurrent_redeem_and_revoke_never_leaves_unrevoked_grant() {
+    use axum::{routing::{get, post}, Router};
+
+    let db_path = std::env::temp_dir().join(format!("lp-c14-race-{}.db", Uuid::new_v4()));
+    let db = Database::open(&db_path).expect("open shared sqlite db");
+    let assist_store = AssistStore::open(&db_path).expect("open shared assist store");
+    let state = AppState::new(db.clone(), "c14-race-jwt-secret-0123456789".to_string());
+
+    let app = Router::new()
+        .route("/api/v1/auth/register", post(linkpulse_server::routes::register))
+        .route(
+            "/api/v1/sessions/{session_id}/consume",
+            post(linkpulse_server::routes::consume_session),
+        )
+        .route("/ws/v1/signal", get(linkpulse_server::ws::ws_signal_handler))
+        .merge(linkpulse_server::assist::routes_with_store(
+            assist_store.clone(),
+        ))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    let http_base = format!("http://{addr}");
+    let ws_base = format!("ws://{addr}");
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve c14 app");
+    });
+
+    let client = reqwest::Client::new();
+    let alice = register_user(&client, &http_base, "c14-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "c14-bob@example.com", "Bob").await;
+
+    let _ws_alice = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c14-host", "C14 Host", true),
+    )
+    .await;
+
+    let helper_spki = "spki-1414141414141414141414141414141414141414141414141414141414141414";
+
+    for round in 0..25usize {
+        let ticket: AssistCodeTicket = client
+            .post(format!("{http_base}/api/v1/assist/tickets"))
+            .bearer_auth(&alice.access_token)
+            .json(&CreateAssistTicketRequest {
+                device_id: Some("dev-c14-host".to_string()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let c1 = client.clone();
+        let c2 = client.clone();
+        let redeem_url = format!("{http_base}/api/v1/assist/redeem");
+        let revoke_url = format!("{http_base}/api/v1/assist/tickets/{}/revoke", ticket.assist_id);
+        let bob_tok = bob.access_token.clone();
+        let alice_tok = alice.access_token.clone();
+        let redeem_req = AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code.clone(),
+            temp_code: ticket.temp_code.clone(),
+            controller_device_id: format!("dev-bob-c14-{round}"),
+            controller_spki_sha256: helper_spki.to_string(),
+            controller_name: format!("Bob-{round}"),
+        };
+
+        let redeem_fut = async move {
+            b1.wait().await;
+            let resp = c1
+                .post(redeem_url)
+                .bearer_auth(bob_tok)
+                .json(&redeem_req)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = if status == StatusCode::OK {
+                Some(resp.json::<AssistRedeemResponse>().await.unwrap())
+            } else {
+                None
+            };
+            (status, body)
+        };
+
+        let revoke_fut = async move {
+            b2.wait().await;
+            let resp = c2
+                .post(revoke_url)
+                .bearer_auth(alice_tok)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.json::<RevokeAssistTicketResponse>().await.unwrap();
+            (status, body)
+        };
+
+        let ((redeem_status, redeem_body), (revoke_status, revoke_body)) =
+            tokio::join!(redeem_fut, revoke_fut);
+
+        assert_eq!(revoke_status, StatusCode::OK);
+        assert!(revoke_body.revoked);
+        assert_eq!(revoke_body.state, AssistSessionState::Revoked);
+
+        let (ticket_state, ticket_revoked, stored_grant_sid) = assist_store
+            .get_ticket_state(ticket.assist_id)
+            .expect("query ticket state")
+            .expect("ticket must exist");
+        assert_eq!(ticket_state, AssistSessionState::Revoked);
+        assert!(ticket_revoked);
+
+        match (redeem_status, redeem_body) {
+            (StatusCode::OK, Some(redeemed)) => {
+                // Redeem committed before revoke: revoke MUST have revoked the inserted grant.
+                assert_eq!(stored_grant_sid, Some(redeemed.grant.session_id));
+                let grant_row = db
+                    .get_session_grant(redeemed.grant.session_id)
+                    .expect("query session_grants")
+                    .expect("grant row must exist");
+                assert!(
+                    !(ticket_state == AssistSessionState::Revoked && !grant_row.revoked),
+                    "C14 invariant violated on round {round}: revoked ticket has unrevoked grant!"
+                );
+                assert!(grant_row.revoked);
+
+                // Consuming that grant over HTTP MUST fail with 403 Forbidden.
+                let consume_resp = client
+                    .post(format!(
+                        "{http_base}/api/v1/sessions/{}/consume",
+                        redeemed.grant.session_id
+                    ))
+                    .bearer_auth(&alice.access_token)
+                    .json(&ConsumeSessionRequest {
+                        token: redeemed.grant.token,
+                        controller_spki_sha256: Some(helper_spki.to_string()),
+                    })
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(consume_resp.status(), StatusCode::FORBIDDEN);
+            }
+            (StatusCode::FORBIDDEN, None) => {
+                // Revoke committed before redeem: no grant may have been created.
+                assert_eq!(stored_grant_sid, None);
+            }
+            (other, _) => {
+                panic!("unexpected redeem status on round {round}: {other}");
+            }
+        }
+    }
+
+    server_task.abort();
+    drop(db);
+    drop(assist_store);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+
+    // Also exercise the in-memory separate-store path (default build_router test configuration).
+    let (mem_http, mem_ws) = spawn_p4_server().await;
+    let mem_alice = register_user(&client, &mem_http, "c14-mem-alice@example.com", "Alice").await;
+    let mem_bob = register_user(&client, &mem_http, "c14-mem-bob@example.com", "Bob").await;
+    let _ws_mem = register_device_via_ws(
+        &mem_ws,
+        &mem_alice.access_token,
+        sample_device("dev-c14-mem", "C14 Mem Host", true),
+    )
+    .await;
+
+    for round in 0..15usize {
+        let ticket: AssistCodeTicket = client
+            .post(format!("{mem_http}/api/v1/assist/tickets"))
+            .bearer_auth(&mem_alice.access_token)
+            .json(&CreateAssistTicketRequest {
+                device_id: Some("dev-c14-mem".to_string()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let c1 = client.clone();
+        let c2 = client.clone();
+        let redeem_url = format!("{mem_http}/api/v1/assist/redeem");
+        let revoke_url = format!("{mem_http}/api/v1/assist/tickets/{}/revoke", ticket.assist_id);
+        let bob_tok = mem_bob.access_token.clone();
+        let alice_tok = mem_alice.access_token.clone();
+        let redeem_req = AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code.clone(),
+            temp_code: ticket.temp_code.clone(),
+            controller_device_id: format!("dev-bob-mem-{round}"),
+            controller_spki_sha256: helper_spki.to_string(),
+            controller_name: format!("MemBob-{round}"),
+        };
+
+        let redeem_fut = async move {
+            b1.wait().await;
+            let resp = c1
+                .post(redeem_url)
+                .bearer_auth(bob_tok)
+                .json(&redeem_req)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = if status == StatusCode::OK {
+                Some(resp.json::<AssistRedeemResponse>().await.unwrap())
+            } else {
+                None
+            };
+            (status, body)
+        };
+
+        let revoke_fut = async move {
+            b2.wait().await;
+            let resp = c2
+                .post(revoke_url)
+                .bearer_auth(alice_tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<RevokeAssistTicketResponse>().await.unwrap()
+        };
+
+        let ((redeem_status, redeem_body), revoke_body) = tokio::join!(redeem_fut, revoke_fut);
+        assert!(revoke_body.revoked);
+        if let (StatusCode::OK, Some(redeemed)) = (redeem_status, redeem_body) {
+            let consume_resp = client
+                .post(format!(
+                    "{mem_http}/api/v1/sessions/{}/consume",
+                    redeemed.grant.session_id
+                ))
+                .bearer_auth(&mem_alice.access_token)
+                .json(&ConsumeSessionRequest {
+                    token: redeemed.grant.token,
+                    controller_spki_sha256: Some(helper_spki.to_string()),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                consume_resp.status(),
+                StatusCode::FORBIDDEN,
+                "in-memory C14 round {round}: revoked ticket must never leave consumable grant"
+            );
+        } else {
+            assert_eq!(redeem_status, StatusCode::FORBIDDEN);
+        }
+    }
+}
+
+/// C13 regression: revoking an active assist session or regular session grant over HTTP
+/// immediately pushes `SignalingMessage::SessionGrantRevoked` to the connected target host WS.
+#[tokio::test]
+async fn assist_and_session_revoke_pushes_session_grant_revoked_to_host_ws() {
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "c13-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "c13-bob@example.com", "Bob").await;
+
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-host", "C13 Target Host", true),
+    )
+    .await;
+    let mut ws_other = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-other", "C13 Unrelated Host", true),
+    )
+    .await;
+    // Drain ws_host's DeviceStateUpdated for dev-c13-other coming online.
+    let _ = recv_signal(&mut ws_host).await;
+
+    let helper_spki = "spki-1313131313131313131313131313131313131313131313131313131313131313";
+
+    // 1. Active assist ticket revoke -> target host immediately receives SessionGrantRevoked with assist_id.
+    let ticket: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c13-host".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let redeemed: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code,
+            temp_code: ticket.temp_code,
+            controller_device_id: "dev-bob-c13".to_string(),
+            controller_spki_sha256: helper_spki.to_string(),
+            controller_name: "Bob Helper".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let revoke_resp: RevokeAssistTicketResponse = client
+        .post(format!(
+            "{http_base}/api/v1/assist/tickets/{}/revoke",
+            ticket.assist_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({ "reason": "host_ended_assist" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(revoke_resp.revoked);
+    assert!(revoke_resp.grant_revoked);
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            assist_id,
+            reason,
+        } => {
+            assert_eq!(session_id, redeemed.grant.session_id);
+            assert_eq!(target_device_id, "dev-c13-host");
+            assert_eq!(assist_id, Some(ticket.assist_id));
+            assert_eq!(reason.as_deref(), Some("host_ended_assist"));
+        }
+        other => panic!("expected SessionGrantRevoked on host WS, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_other, Duration::from_millis(200)).await;
+
+    // 2. Regular session grant revoke -> target host immediately receives SessionGrantRevoked (assist_id=None).
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-c13-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(helper_spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/revoke",
+            grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({ "reason": "manual_session_kick" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            assist_id,
+            reason,
+        } => {
+            assert_eq!(session_id, grant.session_id);
+            assert_eq!(target_device_id, "dev-c13-host");
+            assert_eq!(assist_id, None);
+            assert_eq!(reason.as_deref(), Some("manual_session_kick"));
+        }
+        other => panic!("expected SessionGrantRevoked after revoke_session, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_other, Duration::from_millis(200)).await;
+}
+
+/// I15 regression: proves (a) relay ticket `expires_at` is strictly capped to `grant.expires_at`
+/// even when server `grant_ttl_secs` is much longer, and (b) `verify_relay_ticket` and
+/// `issue_relay_ticket` reject tickets whose associated `session_grant` has expired, been
+/// revoked, is missing, or is SPKI-mismatched.
+#[tokio::test]
+async fn relay_ticket_caps_expiry_to_grant_and_rejects_expired_or_revoked_grant() {
+    // Server default grant TTL is 180s, much longer than the 2s assist grant we issue below.
+    let (http_base, ws_base) = spawn_p4_server_with_grant_ttl(180).await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "i15-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "i15-bob@example.com", "Bob").await;
+
+    let _ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-i15-host", "I15 Host", true),
+    )
+    .await;
+
+    let bob_spki = "spki-1515151515151515151515151515151515151515151515151515151515151515";
+    let rogue_spki = "spki-9898989898989898989898989898989898989898989898989898989898989898";
+
+    // (a) Short-lived 2-second assist grant on a 180s server -> relay ticket MUST cap to grant.expires_at.
+    let assist_ticket: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-i15-host".to_string()),
+            max_duration_secs: Some(2),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let redeemed: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: assist_ticket.nine_digit_code,
+            temp_code: assist_ticket.temp_code,
+            controller_device_id: "dev-bob-i15".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob I15".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // SPKI mismatch on issue_relay_ticket -> 403 Forbidden.
+    let wrong_spki_issue = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&bob.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i15-host".to_string(),
+            controller_spki_sha256: rogue_spki.to_string(),
+            session_id: redeemed.grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_spki_issue.status(), StatusCode::FORBIDDEN);
+
+    let capped_ticket: RelayTicket = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&bob.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i15-host".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            session_id: redeemed.grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(
+        capped_ticket.expires_at <= redeemed.grant.expires_at,
+        "relay ticket expires_at ({}) MUST be <= grant.expires_at ({})",
+        capped_ticket.expires_at,
+        redeemed.grant.expires_at
+    );
+    assert!(
+        capped_ticket.expires_at <= chrono::Utc::now() + chrono::Duration::seconds(5),
+        "relay ticket must be capped near the 2s grant TTL, not the 180s server TTL"
+    );
+
+    // Immediate verify succeeds while grant is live.
+    let verify_live: VerifyRelayTicketResponse = client
+        .post(format!("{http_base}/api/v1/relay/ticket/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&VerifyRelayTicketRequest {
+            ticket: capped_ticket.clone(),
+            expected_controller_spki_sha256: Some(bob_spki.to_string()),
+            expected_target_device_id: Some("dev-i15-host".to_string()),
+            expected_session_id: Some(redeemed.grant.session_id),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(verify_live.valid);
+    assert!(verify_live.expires_at <= redeemed.grant.expires_at);
+
+    // (b1) Once the 2s grant expires, BOTH verify_relay_ticket AND re-issuing MUST reject.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+
+    let verify_after_exp = client
+        .post(format!("{http_base}/api/v1/relay/ticket/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&VerifyRelayTicketRequest {
+            ticket: capped_ticket,
+            expected_controller_spki_sha256: Some(bob_spki.to_string()),
+            expected_target_device_id: Some("dev-i15-host".to_string()),
+            expected_session_id: Some(redeemed.grant.session_id),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_after_exp.status(), StatusCode::UNAUTHORIZED);
+
+    let issue_after_exp = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&bob.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i15-host".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            session_id: redeemed.grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issue_after_exp.status(), StatusCode::FORBIDDEN);
+
+    // (b2) Revoking a same-account SessionGrant immediately invalidates its relay ticket.
+    let alice_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-i15-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(bob_spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let alice_ticket: RelayTicket = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&alice.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i15-host".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            session_id: alice_grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(alice_ticket.expires_at <= alice_grant.expires_at);
+
+    client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/revoke",
+            alice_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let verify_revoked = client
+        .post(format!("{http_base}/api/v1/relay/ticket/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&VerifyRelayTicketRequest {
+            ticket: alice_ticket,
+            expected_controller_spki_sha256: Some(bob_spki.to_string()),
+            expected_target_device_id: Some("dev-i15-host".to_string()),
+            expected_session_id: Some(alice_grant.session_id),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_revoked.status(), StatusCode::FORBIDDEN);
+
+    let reissue_revoked = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&alice.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i15-host".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            session_id: alice_grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reissue_revoked.status(), StatusCode::FORBIDDEN);
 }

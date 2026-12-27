@@ -10,7 +10,10 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
-use linkpulse_proto::{AccountTrustAssertion, AuthResponse, UserProfile};
+use linkpulse_proto::{
+    canonical_trust_assertion_bytes, AccountTrustAssertion, AuthResponse, UserProfile,
+    TRUST_ASSERTION_SIG_PREFIX,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -22,7 +25,6 @@ pub const MIN_TRUST_ASSERTION_TTL_SECS: i64 = 30;
 pub const MAX_TRUST_ASSERTION_TTL_SECS: i64 = 900;
 
 const ASSERTION_CLOCK_SKEW_SECS: i64 = 30;
-const ASSERTION_SIG_PREFIX: &str = "hmac-sha256:";
 const MAX_CLIENT_CERT_PEM_BYTES: usize = 16 * 1024;
 const MAX_SPKI_LEN: usize = 128;
 const MAX_DEVICE_ID_LEN: usize = 128;
@@ -177,13 +179,15 @@ impl AuthConfig {
     }
 
     /// Cryptographically verifies an [`AccountTrustAssertion`] (issuer, account digest,
-    /// timestamp window, HMAC-SHA256 signature, and optional expected client SPKI).
+    /// timestamp window, HMAC-SHA256 signature, and mandatory expected client SPKI binding).
     pub fn verify_trust_assertion(
         &self,
         assertion: &AccountTrustAssertion,
-        expected_client_spki: Option<&str>,
+        expected_client_spki: &str,
         now: DateTime<Utc>,
     ) -> Result<(), ApiError> {
+        let expected_spki = validate_spki_sha256(expected_client_spki)?;
+
         if assertion.issuer != self.assertion_issuer {
             return Err(ApiError::Unauthorized("账号信任背书签发方无效".to_string()));
         }
@@ -215,15 +219,13 @@ impl AuthConfig {
             return Err(ApiError::Unauthorized("账号信任背书签名校验失败".to_string()));
         }
 
-        if let Some(expected_spki) = expected_client_spki {
-            let trimmed = expected_spki.trim();
-            if trimmed.is_empty()
-                || !ct_eq_bytes(assertion.client_spki_sha256.as_bytes(), trimmed.as_bytes())
-            {
-                return Err(ApiError::Forbidden(
-                    "账号信任背书与主控端 SPKI 指纹不匹配".to_string(),
-                ));
-            }
+        if !ct_eq_bytes(
+            assertion.client_spki_sha256.as_bytes(),
+            expected_spki.as_bytes(),
+        ) {
+            return Err(ApiError::Forbidden(
+                "账号信任背书与主控端 SPKI 指纹不匹配".to_string(),
+            ));
         }
 
         Ok(())
@@ -363,38 +365,10 @@ fn derive_assertion_signing_key(jwt_secret: &str) -> [u8; 32] {
     key
 }
 
-fn canonical_assertion_bytes(assertion: &AccountTrustAssertion) -> Vec<u8> {
-    fn push_len_str(buf: &mut Vec<u8>, s: &str) {
-        let bytes = s.as_bytes();
-        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        buf.extend_from_slice(bytes);
-    }
-
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(b"LP-ACCOUNT-TRUST-ASSERTION-V1\0");
-    push_len_str(&mut out, &assertion.issuer);
-    push_len_str(&mut out, &assertion.account_id);
-    push_len_str(&mut out, &assertion.account_hash);
-    push_len_str(&mut out, &assertion.client_device_id);
-    push_len_str(&mut out, &assertion.client_spki_sha256);
-    match assertion.target_device_id.as_deref() {
-        Some(target) => {
-            out.push(1);
-            push_len_str(&mut out, target);
-        }
-        None => out.push(0),
-    }
-    out.extend_from_slice(&assertion.issued_at.timestamp().to_be_bytes());
-    out.extend_from_slice(&assertion.issued_at.timestamp_subsec_nanos().to_be_bytes());
-    out.extend_from_slice(&assertion.expires_at.timestamp().to_be_bytes());
-    out.extend_from_slice(&assertion.expires_at.timestamp_subsec_nanos().to_be_bytes());
-    out
-}
-
 fn sign_trust_assertion(key: &[u8; 32], assertion: &AccountTrustAssertion) -> String {
-    let payload = canonical_assertion_bytes(assertion);
+    let payload = canonical_trust_assertion_bytes(assertion);
     let mac = hmac_sha256(key, &payload);
-    format!("{ASSERTION_SIG_PREFIX}{}", hex_encode(&mac))
+    format!("{TRUST_ASSERTION_SIG_PREFIX}{}", hex_encode(&mac))
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -637,24 +611,42 @@ mod tests {
         assert_eq!(assertion.target_device_id.as_deref(), Some("win-host-2"));
 
         // Valid within window
-        auth.verify_trust_assertion(&assertion, Some(spki), now + Duration::seconds(30))
+        auth.verify_trust_assertion(&assertion, spki, now + Duration::seconds(30))
             .expect("valid assertion must pass verification");
+
+        // Empty / whitespace / malformed expected SPKI -> BadRequest
+        assert!(matches!(
+            auth.verify_trust_assertion(&assertion, "", now + Duration::seconds(30)),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            auth.verify_trust_assertion(&assertion, "   ", now + Duration::seconds(30)),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            auth.verify_trust_assertion(&assertion, "spki-", now + Duration::seconds(30)),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            auth.verify_trust_assertion(&assertion, "bad spki!", now + Duration::seconds(30)),
+            Err(ApiError::BadRequest(_))
+        ));
 
         // Mismatched SPKI -> Forbidden
         let err = auth
-            .verify_trust_assertion(&assertion, Some("spki-other"), now + Duration::seconds(30))
+            .verify_trust_assertion(&assertion, "spki-other", now + Duration::seconds(30))
             .expect_err("mismatched SPKI must fail");
         assert!(matches!(err, ApiError::Forbidden(_)));
 
         // Expired -> Unauthorized
         let exp_err = auth
-            .verify_trust_assertion(&assertion, Some(spki), now + Duration::seconds(121))
+            .verify_trust_assertion(&assertion, spki, now + Duration::seconds(121))
             .expect_err("expired assertion must fail");
         assert!(matches!(exp_err, ApiError::Unauthorized(_)));
 
         // Different server signing key -> Unauthorized
         let key_err = other_auth
-            .verify_trust_assertion(&assertion, Some(spki), now + Duration::seconds(30))
+            .verify_trust_assertion(&assertion, spki, now + Duration::seconds(30))
             .expect_err("wrong signing key must fail");
         assert!(matches!(key_err, ApiError::Unauthorized(_)));
 
@@ -662,9 +654,44 @@ mod tests {
         let mut tampered = assertion.clone();
         tampered.target_device_id = Some("win-host-999".to_string());
         assert!(matches!(
-            auth.verify_trust_assertion(&tampered, Some(spki), now + Duration::seconds(30)),
+            auth.verify_trust_assertion(&tampered, spki, now + Duration::seconds(30)),
             Err(ApiError::Unauthorized(_))
         ));
+    }
+
+    #[test]
+    fn trust_assertion_signature_matches_proto_canonical_trust_assertion_bytes() {
+        let auth = AuthConfig::new("shared-canonical-secret-0123456789".to_string(), 24);
+        let user = UserProfile {
+            user_id: "uid-canonical-001".to_string(),
+            account: "canonical@example.com".to_string(),
+            display_name: "Canonical".to_string(),
+        };
+        let spki = "spki-1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let now = DateTime::from_timestamp(1_760_000_000, 0).expect("timestamp");
+
+        for target in [Some("win-host-42"), None] {
+            let assertion = auth
+                .issue_trust_assertion_at(&user, "mac-ctrl-9", spki, target, now, 180)
+                .expect("issue trust assertion");
+
+            let proto_canonical = linkpulse_proto::canonical_trust_assertion_bytes(&assertion);
+            let expected_mac = hmac_sha256(&auth.assertion_signing_key, &proto_canonical);
+            let expected_sig = format!(
+                "{}{}",
+                linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX,
+                hex_encode(&expected_mac)
+            );
+            assert_eq!(
+                assertion.signature, expected_sig,
+                "server signature must match linkpulse_proto::canonical_trust_assertion_bytes"
+            );
+            assert!(assertion
+                .signature
+                .starts_with(linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX));
+            auth.verify_trust_assertion(&assertion, spki, now + Duration::seconds(10))
+                .expect("assertion signed with proto canonical bytes must verify");
+        }
     }
 
     #[test]
