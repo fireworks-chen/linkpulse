@@ -5,8 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use linkpulse_core::business::build_default_registry;
 use linkpulse_core::business::clipboard::{
-    compute_text_sha256, ClipboardConfig, ClipboardModule, MemoryClipboardBackend,
-    DEFAULT_MAX_TEXT_BYTES,
+    compute_text_sha256, ClipboardConfig, ClipboardModule, ClipboardSessionKey,
+    MemoryClipboardBackend, DEFAULT_MAX_TEXT_BYTES,
 };
 use linkpulse_core::foundation::bus::{BusClient, BusServer, BusServerConfig};
 use linkpulse_core::foundation::context::{
@@ -57,18 +57,20 @@ impl TransferSink for RecordingTransferSink {
     }
 }
 
-fn build_context(
+fn build_context_with_identity(
     peer_device_id: &str,
+    peer_spki_sha256: &str,
+    session_id: Uuid,
     tools: ToolPermission,
     transfer_sink: Arc<dyn TransferSink>,
 ) -> (Arc<BusinessContext>, watch::Sender<bool>) {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (event_tx, _event_rx) = mpsc::channel(32);
     let ctx = Arc::new(BusinessContext {
-        session_id: Uuid::new_v4(),
+        session_id,
         attempt_id: None,
         peer_device_id: peer_device_id.to_string(),
-        peer_spki_sha256: "0".repeat(64),
+        peer_spki_sha256: peer_spki_sha256.to_string(),
         effective_permissions: SessionPermission {
             view: true,
             input: true,
@@ -80,6 +82,20 @@ fn build_context(
         transfer_sink,
     });
     (ctx, cancel_tx)
+}
+
+fn build_context(
+    peer_device_id: &str,
+    tools: ToolPermission,
+    transfer_sink: Arc<dyn TransferSink>,
+) -> (Arc<BusinessContext>, watch::Sender<bool>) {
+    build_context_with_identity(
+        peer_device_id,
+        &"0".repeat(64),
+        Uuid::new_v4(),
+        tools,
+        transfer_sink,
+    )
 }
 
 async fn wait_for_text(
@@ -754,10 +770,13 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
         };
         let (ctx1, _cancel1) =
             build_context("ctrl-files", no_upload_perms, Arc::clone(&sink) as _);
+        let ctx1_spki = ctx1.peer_spki_sha256.clone();
+        let ctx1_sid = ctx1.session_id;
         let (mut peer1, host_stream1) = BusStream::pair(BusStreamKind::Clipboard, 32);
         let task1 = tokio::spawn({
             let m = Arc::clone(&module);
-            async move { m.handle(ctx1, host_stream1).await }
+            let c = Arc::clone(&ctx1);
+            async move { m.handle(c, host_stream1).await }
         });
 
         // Reject unsafe path traversal descriptor name.
@@ -807,7 +826,7 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
             })) if r.contains("重复")
         ));
 
-        // Valid FileOffer records descriptors in module snapshot.
+        // Valid FileOffer records descriptors in session-scoped snapshot.
         peer1
             .send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
                 origin_device_id: "ctrl-files".to_string(),
@@ -826,7 +845,10 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
                 reason: None,
             }))
         ));
-        assert_eq!(module.pending_remote_files(), vec![desc1.clone(), desc2.clone()]);
+        assert_eq!(
+            module.pending_remote_files_for_session(&ctx1_spki, ctx1_sid),
+            vec![desc1.clone(), desc2.clone()]
+        );
         assert_eq!(module.snapshot().pending_files.len(), 2);
 
         // FileRequest for remote-offered descriptors requires file_upload -> denied here.
@@ -849,20 +871,12 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
         ));
         assert!(sink.recorded().is_empty());
 
-        // Local pull helper (`enqueue_remote_file_request`) with Download direction checks file_download -> allowed!
-        let pull_ctx_tools = ToolPermission {
-            clipboard_read: true,
-            clipboard_write: true,
-            file_download: true,
-            file_upload: false,
-            ..ToolPermission::none()
-        };
-        let (pull_ctx, _pull_cancel) =
-            build_context("ctrl-files", pull_ctx_tools, Arc::clone(&sink) as _);
+        // Local pull helper (`enqueue_remote_file_request`) with Download direction on the SAME
+        // authenticated session checks file_download -> allowed!
         let pull_tid = Uuid::new_v4();
         let pulled = module
             .enqueue_remote_file_request(
-                &pull_ctx,
+                &ctx1,
                 pull_tid,
                 &["clip-f1".to_string()],
                 Some("Downloads/Clipboard"),
@@ -878,8 +892,13 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
 
         drop(peer1);
         task1.await.unwrap().unwrap();
+        // Disconnect must immediately purge session 1's remote offers!
+        assert!(module
+            .pending_remote_files_for_session(&ctx1_spki, ctx1_sid)
+            .is_empty());
+        assert_eq!(module.active_session_count(), 0);
 
-        // Session 2: with file_upload=true, inbound FileRequest for offered files enqueues into TransferSink.
+        // Session 2: with file_upload=true, must re-offer in its own session (cannot reuse purged session 1 offers).
         let sink2 = Arc::new(RecordingTransferSink::default());
         let upload_perms = ToolPermission {
             clipboard_read: true,
@@ -894,6 +913,46 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
             let m = Arc::clone(&module);
             async move { m.handle(ctx2, host_stream2).await }
         });
+
+        // Session 2 CANNOT request session 1's purged `clip-f1` before offering its own!
+        peer2
+            .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+                transfer_id: Uuid::new_v4(),
+                descriptor_ids: vec!["clip-f1".to_string()],
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), peer2.recv())
+                .await
+                .unwrap(),
+            Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                accepted: false,
+                reason: Some(_),
+                ..
+            }))
+        ));
+        assert!(sink2.recorded().is_empty());
+
+        // Session 2 sends its own FileOffer.
+        peer2
+            .send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+                origin_device_id: "ctrl-files".to_string(),
+                seq: 2,
+                files: vec![desc1.clone(), desc2.clone()],
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), peer2.recv())
+                .await
+                .unwrap(),
+            Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 2,
+                accepted: true,
+                reason: None,
+            }))
+        ));
 
         // Unknown descriptor rejected atomically without enqueuing anything.
         peer2
@@ -991,7 +1050,7 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
         task2.await.unwrap().unwrap();
     }
 
-    // Part B: Host local file offer -> peer FileRequest requires file_download and enqueues Download.
+    // Part B: Host local file offer scoped per session -> peer FileRequest requires file_download and owner match.
     {
         let sink = Arc::new(RecordingTransferSink::default());
         let (module, _mem) = ClipboardModule::with_memory_backend("host-local-offer");
@@ -1004,23 +1063,8 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
             is_dir: false,
             sha256: Some("aa".repeat(32)),
         };
-        let offer_msg = module
-            .build_local_file_offer(vec![(
-                local_desc.clone(),
-                "/var/tmp/build-artifact.tar.gz".to_string(),
-            )])
-            .unwrap();
-        assert!(matches!(
-            offer_msg,
-            ClipboardMessage::FileOffer {
-                ref origin_device_id,
-                seq: 1,
-                ref files,
-            } if origin_device_id == "host-local-offer" && files.len() == 1
-        ));
-        assert_eq!(module.local_offered_files(), vec![local_desc]);
 
-        // Denied when file_download=false (even if file_upload=true).
+        // Denied when file_download=false (even if file_upload=true and owner matches).
         let (ctx_denied, _c1) = build_context(
             "ctrl-dl",
             ToolPermission {
@@ -1032,6 +1076,29 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
             },
             Arc::clone(&sink) as _,
         );
+        let owner_denied = ClipboardSessionKey::from_context(&ctx_denied);
+        let offer_msg = module
+            .build_local_file_offer(
+                &owner_denied,
+                vec![(local_desc.clone(), "/var/tmp/build-artifact.tar.gz".to_string())],
+            )
+            .unwrap();
+        assert!(matches!(
+            offer_msg,
+            ClipboardMessage::FileOffer {
+                ref origin_device_id,
+                seq: 1,
+                ref files,
+            } if origin_device_id == "host-local-offer" && files.len() == 1
+        ));
+        assert_eq!(
+            module.local_offered_files_for_session(
+                &owner_denied.peer_spki_sha256,
+                owner_denied.session_id
+            ),
+            vec![local_desc.clone()]
+        );
+
         let (mut peer_denied, host_denied) = BusStream::pair(BusStreamKind::Clipboard, 16);
         let task_denied = tokio::spawn({
             let m = Arc::clone(&module);
@@ -1058,7 +1125,7 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
         drop(peer_denied);
         task_denied.await.unwrap().unwrap();
 
-        // Allowed when file_download=true.
+        // Allowed when file_download=true and offer is scoped to that exact session.
         let (ctx_ok, _c2) = build_context(
             "ctrl-dl",
             ToolPermission {
@@ -1070,6 +1137,14 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
             },
             Arc::clone(&sink) as _,
         );
+        let owner_ok = ClipboardSessionKey::from_context(&ctx_ok);
+        module
+            .register_local_file_offer(
+                &owner_ok,
+                local_desc.clone(),
+                "/var/tmp/build-artifact.tar.gz",
+            )
+            .unwrap();
         let (mut peer_ok, host_ok) = BusStream::pair(BusStreamKind::Clipboard, 16);
         let task_ok = tokio::spawn({
             let m = Arc::clone(&module);
@@ -1365,4 +1440,273 @@ async fn bus_server_h2_end_to_end_and_default_registry_compatibility() {
     assert!(closed.is_none());
 
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn cross_peer_offer_and_anti_loop_isolation_plus_revocation_purge() {
+    let sink_a = Arc::new(RecordingTransferSink::default());
+    let sink_b = Arc::new(RecordingTransferSink::default());
+    let (module, mem) = ClipboardModule::with_memory_backend("host-isolated");
+    let module = Arc::new(module);
+
+    let all_tools = ToolPermission {
+        clipboard_read: true,
+        clipboard_write: true,
+        file_upload: true,
+        file_download: true,
+        ..ToolPermission::none()
+    };
+
+    let spki_a = "a".repeat(64);
+    let spki_b = "b".repeat(64);
+    let sid_a = Uuid::new_v4();
+    let sid_b = Uuid::new_v4();
+    let (ctx_a, cancel_a) =
+        build_context_with_identity("peer-a", &spki_a, sid_a, all_tools, Arc::clone(&sink_a) as _);
+    let (ctx_b, _cancel_b) =
+        build_context_with_identity("peer-b", &spki_b, sid_b, all_tools, Arc::clone(&sink_b) as _);
+
+    let owner_a = ClipboardSessionKey::from_context(&ctx_a);
+    let local_for_a = ClipboardFileDescriptor {
+        id: "host-secret-for-a".to_string(),
+        name: "peer_a_only.zip".to_string(),
+        size_bytes: 1024,
+        is_dir: false,
+        sha256: None,
+    };
+    module
+        .register_local_file_offer(&owner_a, local_for_a.clone(), "/tmp/peer_a_only.zip")
+        .unwrap();
+
+    let (mut peer_a, host_stream_a) = BusStream::pair(BusStreamKind::Clipboard, 32);
+    let (mut peer_b, host_stream_b) = BusStream::pair(BusStreamKind::Clipboard, 32);
+
+    let task_a = tokio::spawn({
+        let m = Arc::clone(&module);
+        let c = Arc::clone(&ctx_a);
+        async move { m.handle(c, host_stream_a).await }
+    });
+    let task_b = tokio::spawn({
+        let m = Arc::clone(&module);
+        let c = Arc::clone(&ctx_b);
+        async move { m.handle(c, host_stream_b).await }
+    });
+
+    // 1. Peer A offers a remote file descriptor `desc-from-a`.
+    let desc_a = ClipboardFileDescriptor {
+        id: "desc-from-a".to_string(),
+        name: "from_a.txt".to_string(),
+        size_bytes: 128,
+        is_dir: false,
+        sha256: None,
+    };
+    peer_a
+        .send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+            origin_device_id: "peer-a".to_string(),
+            seq: 1,
+            files: vec![desc_a.clone()],
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), peer_a.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq: 1,
+            accepted: true,
+            reason: None,
+        }))
+    ));
+    assert_eq!(module.active_session_count(), 2);
+    assert_eq!(
+        module.pending_remote_files_for_session(&spki_a, sid_a),
+        vec![desc_a.clone()]
+    );
+    assert!(module
+        .pending_remote_files_for_session(&spki_b, sid_b)
+        .is_empty());
+
+    // 2. Peer B CANNOT request Peer A's remote offer (`desc-from-a`) OR local offer (`host-secret-for-a`)!
+    for stolen_id in ["desc-from-a", "host-secret-for-a"] {
+        peer_b
+            .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+                transfer_id: Uuid::new_v4(),
+                descriptor_ids: vec![stolen_id.to_string()],
+            }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(1), peer_b.recv())
+                    .await
+                    .unwrap(),
+                Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                    accepted: false,
+                    reason: Some(_),
+                    ..
+                }))
+            ),
+            "Peer B must NOT access Peer A's clipboard descriptor `{stolen_id}`"
+        );
+    }
+    assert!(sink_b.recorded().is_empty());
+
+    // `enqueue_remote_file_request` with Peer B's context MUST also reject Peer A's descriptor.
+    let cross_enqueue = module
+        .enqueue_remote_file_request(
+            &ctx_b,
+            Uuid::new_v4(),
+            &["desc-from-a".to_string()],
+            None,
+            TransferDirection::Download,
+        )
+        .await;
+    assert!(cross_enqueue.is_err());
+
+    // Peer A CAN still legitimately request its own local offer.
+    let legit_tid = Uuid::new_v4();
+    peer_a
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id: legit_tid,
+            descriptor_ids: vec!["host-secret-for-a".to_string()],
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), peer_a.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            accepted: true,
+            reason: None,
+            ..
+        }))
+    ));
+    assert_eq!(sink_a.recorded().len(), 1);
+    assert_eq!(sink_a.recorded()[0].transfer_id, legit_tid);
+
+    // 3. Anti-loop state is scoped per session: Peer A writing `shared-text` must NOT suppress
+    //    Peer B's independent anti-loop guard from accepting or tracking its own state.
+    let shared_text = "isolated-anti-loop-payload";
+    let shared_hash = compute_text_sha256(shared_text);
+    peer_a
+        .send(BusFrame::Clipboard(ClipboardMessage::TextUpdate {
+            origin_device_id: "peer-a".to_string(),
+            seq: 10,
+            sha256: shared_hash.clone(),
+            text: shared_text.to_string(),
+        }))
+        .await
+        .unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(1), peer_a.recv())
+            .await
+            .unwrap()
+        {
+            Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 10,
+                accepted: true,
+                ..
+            })) => break,
+            Some(BusFrame::Clipboard(ClipboardMessage::TextUpdate { .. })) => continue,
+            other => panic!("expected Ack(seq=10) on peer_a, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        module
+            .snapshot_for_session(&spki_a, sid_a)
+            .last_text_sha256
+            .as_deref(),
+        Some(shared_hash.as_str())
+    );
+    // Peer B's own TextUpdate with the same content is evaluated against Peer B's own guard (not A's).
+    peer_b
+        .send(BusFrame::Clipboard(ClipboardMessage::TextUpdate {
+            origin_device_id: "peer-b".to_string(),
+            seq: 1,
+            sha256: shared_hash.clone(),
+            text: shared_text.to_string(),
+        }))
+        .await
+        .unwrap();
+    // Wait for Ack on peer_b (draining any outbound poll TextUpdate first).
+    let mut b_ack_accepted = None;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(1), peer_b.recv())
+            .await
+            .unwrap()
+        {
+            Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 1, accepted, ..
+            })) => {
+                b_ack_accepted = Some(accepted);
+                break;
+            }
+            Some(BusFrame::Clipboard(ClipboardMessage::TextUpdate { .. })) => continue,
+            other => panic!("unexpected frame on peer_b: {other:?}"),
+        }
+    }
+    assert!(b_ack_accepted.is_some());
+    assert_eq!(mem.current_text().as_deref(), Some(shared_text));
+
+    // 4. Revocation (`ctx.cancelled()`) IMMEDIATELY purges Peer A's offers & anti-loop state
+    //    while keeping Peer B's session intact!
+    cancel_a.send(true).unwrap();
+    assert!(matches!(
+        task_a.await.unwrap(),
+        Err(FoundationError::Revoked(_))
+    ));
+    assert!(module
+        .pending_remote_files_for_session(&spki_a, sid_a)
+        .is_empty());
+    assert!(module
+        .local_offered_files_for_session(&spki_a, sid_a)
+        .is_empty());
+    assert_eq!(
+        module.snapshot_for_session(&spki_a, sid_a).last_text_sha256,
+        None
+    );
+    assert_eq!(module.active_session_count(), 1);
+
+    // Same SPKI opening a new session_id must start with a clean slate (cannot access purged offers).
+    let sid_a2 = Uuid::new_v4();
+    let (ctx_a2, _cancel_a2) = build_context_with_identity(
+        "peer-a",
+        &spki_a,
+        sid_a2,
+        all_tools,
+        Arc::clone(&sink_a) as _,
+    );
+    let (mut peer_a2, host_stream_a2) = BusStream::pair(BusStreamKind::Clipboard, 16);
+    let task_a2 = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx_a2, host_stream_a2).await }
+    });
+    peer_a2
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id: Uuid::new_v4(),
+            descriptor_ids: vec!["desc-from-a".to_string()],
+        }))
+        .await
+        .unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(1), peer_a2.recv())
+            .await
+            .unwrap()
+        {
+            Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                accepted: false,
+                ..
+            })) => break,
+            Some(BusFrame::Clipboard(ClipboardMessage::TextUpdate { .. })) => continue,
+            other => panic!("expected rejected Ack for purged offer, got {other:?}"),
+        }
+    }
+
+    drop(peer_a2);
+    drop(peer_b);
+    task_a2.await.unwrap().unwrap();
+    task_b.await.unwrap().unwrap();
+    assert_eq!(module.active_session_count(), 0);
 }
