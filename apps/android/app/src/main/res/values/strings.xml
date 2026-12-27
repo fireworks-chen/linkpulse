@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">LinkPulse</string>
+    <string name="session_notification_channel">远程控制会话</string>
+    <string name="session_notification_title">LinkPulse 远程会话运行中</string>
+    <string name="session_notification_text">保持局域网/跨网主控连接活跃（纯主控模式）</string>
+</resources>
