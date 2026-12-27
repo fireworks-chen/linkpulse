@@ -142,6 +142,15 @@ pub(crate) fn emit_transfer_event(
 struct SendFloatInner {
     gate: SendFloatGateState,
     visible: bool,
+    session_expires_at: Option<DateTime<Utc>>,
+}
+
+fn evaluate_inner_gate(inner: &SendFloatInner, now: DateTime<Utc>) -> Result<(), String> {
+    evaluate_send_float_gate(&inner.gate)?;
+    if inner.session_expires_at.is_some_and(|exp| exp <= now) {
+        return Err("当前被控协助会话已过期，已自动禁用被控端发送浮窗".to_string());
+    }
+    Ok(())
 }
 
 /// Coordinates on-demand creation, visibility, and automatic teardown of the host send-float window.
@@ -158,6 +167,7 @@ impl SendFloatController {
                     ..SendFloatGateState::default()
                 },
                 visible: false,
+                session_expires_at: None,
             }),
         }
     }
@@ -179,7 +189,7 @@ impl SendFloatController {
 
     pub(crate) fn evaluate_gate(&self) -> Result<(), String> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        evaluate_send_float_gate(&guard.gate)
+        evaluate_inner_gate(&guard, Utc::now())
     }
 
     /// Authorizes a host-side drop submission strictly against the live hosted session's
@@ -192,7 +202,7 @@ impl SendFloatController {
             return Err("目标对端设备标识不能为空，已拒绝发送浮窗拖拽传输".to_string());
         }
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        evaluate_send_float_gate(&guard.gate)?;
+        evaluate_inner_gate(&guard, Utc::now())?;
         if guard.gate.active_peer_id.as_deref() != Some(peer) {
             return Err(format!(
                 "当前活跃被控会话的对端与请求目标（{peer}）不匹配，已拒绝发送浮窗拖拽传输"
@@ -217,7 +227,7 @@ impl SendFloatController {
             return Err("目标对端设备标识不能为空，已拒绝发送浮窗拖拽传输".to_string());
         }
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        evaluate_send_float_gate(&guard.gate)?;
+        evaluate_inner_gate(&guard, Utc::now())?;
         if guard.gate.session_id != Some(session_id) {
             return Err(
                 "当前活跃被控会话标识与请求目标会话不匹配，已拒绝发送浮窗拖拽传输".to_string(),
@@ -281,8 +291,9 @@ impl SendFloatController {
             guard.gate.file_permission_granted = effective_upload;
             guard.gate.file_upload_granted = effective_upload;
             guard.gate.revoked = revoked;
+            guard.session_expires_at = None;
 
-            let gate_ok = evaluate_send_float_gate(&guard.gate).is_ok();
+            let gate_ok = evaluate_inner_gate(&guard, Utc::now()).is_ok();
             let destroy = !gate_ok || session_or_peer_changed || direction_revoked;
             if destroy {
                 guard.visible = false;
@@ -297,6 +308,88 @@ impl SendFloatController {
             let _ = app.emit(SEND_FLOAT_STATE_EVENT_NAME, &snapshot);
         }
         self.is_visible()
+    }
+
+    /// Synchronizes a server-verified remote assist activation (`AssistSessionActivated`) with
+    /// exact non-nil `session_id`, verified `peer_device_id`, live directional `file_upload_granted`,
+    /// and authoritative `expires_at` (C13 + I18).
+    ///
+    /// - Rejects nil `session_id`, empty `peer_device_id`, or already-expired `expires_at` fail-closed.
+    /// - When `file_upload_granted == false`, tears down ONLY if `send-float` was bound to this
+    ///   exact `session_id` (preserving any unrelated active upload-authorized session).
+    pub(crate) fn sync_activated_assist_session(
+        &self,
+        session_id: Uuid,
+        peer_device_id: &str,
+        file_upload_granted: bool,
+        expires_at: DateTime<Utc>,
+        app_handle: Option<&AppHandle>,
+    ) -> bool {
+        let now = Utc::now();
+        let trimmed_peer = peer_device_id.trim();
+        if session_id.is_nil() || trimmed_peer.is_empty() || expires_at <= now {
+            return false;
+        }
+
+        if !file_upload_granted {
+            let (should_destroy, snapshot) = {
+                let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                if guard.gate.session_id != Some(session_id) {
+                    return guard.visible;
+                }
+                guard.gate.active_hosted_session = false;
+                guard.gate.session_id = None;
+                guard.gate.active_peer_id = None;
+                guard.gate.file_permission_granted = false;
+                guard.gate.file_upload_granted = false;
+                guard.gate.revoked = false;
+                guard.session_expires_at = None;
+                guard.visible = false;
+                (true, guard.gate.clone())
+            };
+            if should_destroy {
+                if let Some(app) = app_handle {
+                    destroy_send_float_window(app);
+                    let _ = app.emit(SEND_FLOAT_STATE_EVENT_NAME, &snapshot);
+                }
+            }
+            return false;
+        }
+
+        let peer_owned = Some(trimmed_peer.to_string());
+        let (should_destroy, snapshot) = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let session_or_peer_changed = guard.gate.active_peer_id != peer_owned
+                || guard.gate.session_id != Some(session_id);
+
+            guard.gate.active_hosted_session = true;
+            guard.gate.session_id = Some(session_id);
+            guard.gate.active_peer_id = peer_owned;
+            guard.gate.file_permission_granted = true;
+            guard.gate.file_upload_granted = true;
+            guard.gate.revoked = false;
+            guard.session_expires_at = Some(expires_at);
+
+            let gate_ok = evaluate_inner_gate(&guard, now).is_ok();
+            let destroy = !gate_ok || session_or_peer_changed;
+            if destroy {
+                guard.visible = false;
+            }
+            (destroy, guard.gate.clone())
+        };
+
+        if let Some(app) = app_handle {
+            if should_destroy {
+                destroy_send_float_window(app);
+            }
+            let _ = app.emit(SEND_FLOAT_STATE_EVENT_NAME, &snapshot);
+        }
+        self.is_visible()
+    }
+
+    /// Clears and destroys any active send-float overlay upon logout or account identity change (N06).
+    pub(crate) fn on_account_identity_changed(&self, app_handle: Option<&AppHandle>) {
+        self.on_session_ended_or_revoked(false, app_handle);
     }
 
     /// Legacy `session_id`-less wrapper retained strictly for call-site compatibility.
@@ -363,6 +456,7 @@ impl SendFloatController {
             guard.gate.file_permission_granted = false;
             guard.gate.file_upload_granted = false;
             guard.gate.revoked = true;
+            guard.session_expires_at = None;
             guard.visible = false;
             (true, guard.gate.clone())
         };
@@ -432,7 +526,7 @@ impl SendFloatController {
         // Fail-closed gate check before creating or showing the window.
         {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if let Err(reason) = evaluate_send_float_gate(&guard.gate) {
+            if let Err(reason) = evaluate_inner_gate(&guard, Utc::now()) {
                 drop(guard);
                 if let Some(app) = app_handle {
                     destroy_send_float_window(app);
@@ -447,7 +541,7 @@ impl SendFloatController {
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         // Re-check gate in case revocation raced with window creation.
-        if let Err(reason) = evaluate_send_float_gate(&guard.gate) {
+        if let Err(reason) = evaluate_inner_gate(&guard, Utc::now()) {
             guard.visible = false;
             drop(guard);
             if let Some(app) = app_handle {
@@ -1245,5 +1339,50 @@ mod tests {
         assert_eq!(val["item"]["source_kind"], "host_send_float");
         assert_eq!(val["message"], "已加入传输队列");
         assert!(val["timestamp"].as_str().is_some());
+    }
+
+    #[test]
+    fn send_float_activated_assist_session_enforces_expiry_directional_upload_and_account_change() {
+        let ctrl = SendFloatController::new(true);
+        let sid_upload = Uuid::new_v4();
+        let sid_no_upload = Uuid::new_v4();
+        let future_exp = Utc::now() + chrono::Duration::minutes(10);
+        let past_exp = Utc::now() - chrono::Duration::seconds(5);
+
+        // 1. Expired activation is rejected fail-closed.
+        ctrl.sync_activated_assist_session(sid_upload, "ctrl-1", true, past_exp, None);
+        assert!(!ctrl.gate_state().active_hosted_session);
+        assert!(ctrl.set_visible(true, None).is_err());
+
+        // 2. Valid activation with directional file_upload=true enables overlay for that exact session+peer.
+        ctrl.sync_activated_assist_session(sid_upload, "ctrl-1", true, future_exp, None);
+        assert_eq!(ctrl.set_visible(true, None).expect("show activated overlay"), true);
+        assert!(ctrl.authorize_drop_for_session_and_peer(sid_upload, "ctrl-1").is_ok());
+
+        // 3. Another unrelated session WITHOUT file_upload MUST NOT clobber sid_upload's active overlay.
+        ctrl.sync_activated_assist_session(sid_no_upload, "ctrl-2", false, future_exp, None);
+        assert!(ctrl.is_visible());
+        assert_eq!(ctrl.gate_state().session_id, Some(sid_upload));
+
+        // 4. Updating the SAME sid_upload to file_upload=false immediately tears down the overlay.
+        ctrl.sync_activated_assist_session(sid_upload, "ctrl-1", false, future_exp, None);
+        assert!(!ctrl.is_visible());
+        assert!(ctrl.set_visible(true, None).is_err());
+
+        // 5. Re-activating and then triggering account identity change immediately tears down overlay (N06).
+        ctrl.sync_activated_assist_session(sid_upload, "ctrl-1", true, future_exp, None);
+        assert_eq!(ctrl.set_visible(true, None).expect("re-show"), true);
+        ctrl.on_account_identity_changed(None);
+        assert!(!ctrl.is_visible());
+        assert!(!ctrl.gate_state().active_hosted_session);
+        assert!(ctrl.set_visible(true, None).is_err());
+
+        // 6. Expiry enforced directly inside evaluate_gate / set_visible / authorize_drop.
+        let near_exp = Utc::now() + chrono::Duration::milliseconds(40);
+        ctrl.sync_activated_assist_session(sid_upload, "ctrl-1", true, near_exp, None);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(ctrl.evaluate_gate().is_err());
+        assert!(ctrl.set_visible(true, None).is_err());
+        assert!(ctrl.authorize_drop_for_session_and_peer(sid_upload, "ctrl-1").is_err());
     }
 }
