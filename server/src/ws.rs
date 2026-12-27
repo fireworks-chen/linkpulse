@@ -194,6 +194,27 @@ impl SignalHub {
         delivered
     }
 
+    pub async fn notify_session_grant_revoked(
+        &self,
+        user_id: &str,
+        target_device_id: &str,
+        session_id: Uuid,
+        assist_id: Option<Uuid>,
+        reason: Option<String>,
+    ) -> usize {
+        self.send_to_device(
+            user_id,
+            target_device_id,
+            SignalingMessage::SessionGrantRevoked {
+                session_id,
+                target_device_id: target_device_id.to_string(),
+                assist_id,
+                reason,
+            },
+        )
+        .await
+    }
+
     pub async fn broadcast_wol_to_online_agents(
         &self,
         user_id: &str,
@@ -718,6 +739,22 @@ async fn handle_client_message(
                 },
             );
         }
+        SignalingMessage::SessionGrantRevoked { session_id, .. } => {
+            tracing::warn!(
+                %user_id,
+                %conn_id,
+                %session_id,
+                "Rejected client-originated SessionGrantRevoked over WebSocket"
+            );
+            let _ = try_enqueue_signal(
+                tx,
+                Some(conn_id),
+                SignalingMessage::Error {
+                    message: "禁止通过客户端信令直接发送 SessionGrantRevoked，必须由服务端在撤权接口下发"
+                        .to_string(),
+                },
+            );
+        }
         SignalingMessage::SilentPairPinRequested {
             session_id,
             target_device_id,
@@ -1092,6 +1129,55 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, WS_OUTBOUND_CHANNEL_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn notify_session_grant_revoked_targets_only_bound_host_device() {
+        let hub = SignalHub::default();
+        let host_conn = Uuid::new_v4();
+        let other_conn = Uuid::new_v4();
+        let (host_tx, mut host_rx) = mpsc::channel::<SignalingMessage>(16);
+        let (other_tx, mut other_rx) = mpsc::channel::<SignalingMessage>(16);
+
+        hub.register_connection("user-1", host_conn, host_tx).await;
+        hub.bind_device("user-1", host_conn, "host-a".to_string())
+            .await;
+        hub.register_connection("user-1", other_conn, other_tx)
+            .await;
+        hub.bind_device("user-1", other_conn, "host-b".to_string())
+            .await;
+
+        let session_id = Uuid::new_v4();
+        let assist_id = Uuid::new_v4();
+        let delivered = hub
+            .notify_session_grant_revoked(
+                "user-1",
+                "host-a",
+                session_id,
+                Some(assist_id),
+                Some("owner revoked".to_string()),
+            )
+            .await;
+        assert_eq!(delivered, 1);
+
+        match host_rx.try_recv().expect("host-a receives revocation") {
+            SignalingMessage::SessionGrantRevoked {
+                session_id: got_sid,
+                target_device_id,
+                assist_id: got_aid,
+                reason,
+            } => {
+                assert_eq!(got_sid, session_id);
+                assert_eq!(target_device_id, "host-a");
+                assert_eq!(got_aid, Some(assist_id));
+                assert_eq!(reason.as_deref(), Some("owner revoked"));
+            }
+            other => panic!("expected SessionGrantRevoked, got {other:?}"),
+        }
+        assert!(
+            other_rx.try_recv().is_err(),
+            "unrelated device host-b must not receive host-a revocation"
+        );
     }
 
     #[test]

@@ -1214,6 +1214,21 @@ async fn session_grant_spki_binding_least_privilege_replay_and_revoke() {
         serde_json::json!(ctrl_grant.session_id.to_string())
     );
 
+    // Host immediately receives SessionGrantRevoked over WS (C13).
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            assist_id,
+            ..
+        } => {
+            assert_eq!(session_id, ctrl_grant.session_id);
+            assert_eq!(target_device_id, "dev-host-p0");
+            assert_eq!(assist_id, None);
+        }
+        other => panic!("expected SessionGrantRevoked on ws_host, got {other:?}"),
+    }
+
     // Consuming a revoked grant with valid token + matching SPKI MUST fail with 403 Forbidden.
     let revoked_consume = client
         .post(format!(
@@ -1435,6 +1450,7 @@ async fn account_trust_assertion_issue_and_verify_flow() {
         .bearer_auth(&alice.access_token)
         .json(&serde_json::json!({
             "assertion": tampered_exp,
+            "expected_client_spki_sha256": spki_a,
         }))
         .send()
         .await
@@ -1449,11 +1465,155 @@ async fn account_trust_assertion_issue_and_verify_flow() {
         .bearer_auth(&alice.access_token)
         .json(&serde_json::json!({
             "assertion": tampered_sig,
+            "expected_client_spki_sha256": spki_a,
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(res_sig.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn verify_trust_assertion_requires_non_empty_expected_client_spki_sha256() {
+    let (http_base, _ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-i01@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice I01".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let spki_a = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let spki_b = "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let assertion: AccountTrustAssertion = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "client_device_id": "mac-i01-1",
+            "client_spki_sha256": spki_a,
+            "target_device_id": "win-i01-host",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1. Omitted expected_client_spki_sha256 -> 400 Bad Request (must NEVER skip SPKI check).
+    let omitted = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": assertion,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        omitted.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "omitted expected_client_spki_sha256 must fail with 400 Bad Request"
+    );
+
+    // 2. Explicit null value -> 400 Bad Request.
+    let null_spki = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": assertion,
+            "expected_client_spki_sha256": null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        null_spki.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "null expected_client_spki_sha256 must fail with 400 Bad Request"
+    );
+
+    // 3. Empty string & whitespace-only string -> 400 Bad Request.
+    for empty_val in ["", "   "] {
+        let resp = client
+            .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+            .bearer_auth(&alice.access_token)
+            .json(&serde_json::json!({
+                "assertion": assertion,
+                "expected_client_spki_sha256": empty_val,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "empty/whitespace expected_client_spki_sha256 ({empty_val:?}) must fail with 400"
+        );
+    }
+
+    // 4. Malformed SPKI -> 400 Bad Request.
+    for malformed in ["spki-", "bad spki!", "invalid/chars$"] {
+        let resp = client
+            .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+            .bearer_auth(&alice.access_token)
+            .json(&serde_json::json!({
+                "assertion": assertion,
+                "expected_client_spki_sha256": malformed,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "malformed expected_client_spki_sha256 ({malformed:?}) must fail with 400"
+        );
+    }
+
+    // 5. Valid format but mismatched SPKI -> 403 Forbidden.
+    let mismatched = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": assertion,
+            "expected_client_spki_sha256": spki_b,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatched.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "mismatched expected_client_spki_sha256 must fail with 403 Forbidden"
+    );
+
+    // 6. Exact matching SPKI -> 200 OK.
+    let ok = client
+        .post(format!("{http_base}/api/v1/auth/trust-assertion/verify"))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({
+            "assertion": assertion,
+            "expected_client_spki_sha256": spki_a,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1819,6 +1979,21 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
         .await
         .unwrap();
     assert_eq!(revoke_resp.status(), reqwest::StatusCode::OK);
+
+    // Host immediately receives SessionGrantRevoked push over WS (C13).
+    match recv_signal(&mut ws_a_host1).await {
+        SignalingMessage::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            assist_id,
+            ..
+        } => {
+            assert_eq!(session_id, rev_grant.session_id);
+            assert_eq!(target_device_id, "alice-host-1");
+            assert_eq!(assist_id, None);
+        }
+        other => panic!("expected SessionGrantRevoked on ws_a_host1, got {other:?}"),
+    }
 
     ws_a_ctrl
         .send(Message::Text(
