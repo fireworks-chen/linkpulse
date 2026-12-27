@@ -42,14 +42,3 @@ public struct LinkPulseRootView: View {
             }
     }
 }
-
-@main
-public struct LinkPulseApp: App {
-    public init() {}
-
-    public var body: some Scene {
-        WindowGroup {
-            LinkPulseRootView()
-        }
-    }
-}

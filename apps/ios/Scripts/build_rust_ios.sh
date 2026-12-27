@@ -21,6 +21,7 @@ HEADER_FILE="${HEADER_DIR}/linkpulse_ffi.h"
 OUT_DIR="${IOS_DIR}/Frameworks"
 XCFRAMEWORK_PATH="${OUT_DIR}/LinkPulseFFI.xcframework"
 SIM_FAT_DIR="${REPO_ROOT}/target/ios-sim-universal/release"
+STAGED_HEADERS_DIR="${REPO_ROOT}/target/ios-ffi-headers"
 
 if [[ ! -f "${HEADER_FILE}" ]]; then
   echo "error: missing frozen FFI header at ${HEADER_FILE}" >&2
@@ -70,13 +71,25 @@ SIM_UNIVERSAL_LIB="${SIM_FAT_DIR}/liblinkpulse_ffi.a"
 echo "==> Creating universal iOS simulator static library with lipo..."
 lipo -create "${SIM_ARM64_LIB}" "${SIM_X86_LIB}" -output "${SIM_UNIVERSAL_LIB}"
 
+echo "==> Staging frozen C header + CLinkPulseFFI modulemap for XCFramework..."
+rm -rf "${STAGED_HEADERS_DIR}"
+mkdir -p "${STAGED_HEADERS_DIR}"
+cp "${HEADER_FILE}" "${STAGED_HEADERS_DIR}/linkpulse_ffi.h"
+cat > "${STAGED_HEADERS_DIR}/module.modulemap" <<'EOF'
+module CLinkPulseFFI {
+    header "linkpulse_ffi.h"
+    export *
+}
+EOF
+
 echo "==> Packaging ${XCFRAMEWORK_PATH}..."
 rm -rf "${XCFRAMEWORK_PATH}"
 xcodebuild -create-xcframework \
-  -library "${DEVICE_LIB}" -headers "${HEADER_DIR}" \
-  -library "${SIM_UNIVERSAL_LIB}" -headers "${HEADER_DIR}" \
+  -library "${DEVICE_LIB}" -headers "${STAGED_HEADERS_DIR}" \
+  -library "${SIM_UNIVERSAL_LIB}" -headers "${STAGED_HEADERS_DIR}" \
   -output "${XCFRAMEWORK_PATH}"
 
 echo "==> Done: ${XCFRAMEWORK_PATH}"
-echo "Next verification command on macOS:"
-echo "  cd \"${IOS_DIR}\" && xcodebuild -scheme LinkPulse -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO"
+echo "Next verification commands on macOS:"
+echo "  cd \"${IOS_DIR}\" && xcodegen generate"
+echo "  cd \"${IOS_DIR}\" && xcodebuild -project LinkPulseiOS.xcodeproj -scheme LinkPulseiOS -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO"

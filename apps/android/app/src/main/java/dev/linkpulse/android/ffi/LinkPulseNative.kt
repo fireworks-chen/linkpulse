@@ -350,11 +350,12 @@ class LinkPulseNative internal constructor(
     }
 
     fun startSession(request: SessionRequest): NativeSessionDescriptor = withHandle { handle ->
+        request.attemptId?.takeIf { it.isNotBlank() }?.let { deduplicator.beginAttempt(it) }
         val payload = jsonCodec.encodeToString(request)
         val res = bindings.startSessionJson(handle, payload)
             ?: throw LinkPulseFfiException(LpFfiStatus.ERR_INTERNAL, "JNI returned null NativeJsonResult")
         val descriptor: NativeSessionDescriptor = requireJsonResult(res, "lp_ffi_start_session_json")
-        deduplicator.bindSession(descriptor.sessionId)
+        deduplicator.adoptSessionDescriptor(descriptor.attemptId, descriptor.sessionId)
         descriptor
     }
 

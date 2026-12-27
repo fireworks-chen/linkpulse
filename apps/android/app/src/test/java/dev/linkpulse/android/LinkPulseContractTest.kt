@@ -14,10 +14,12 @@ import dev.linkpulse.android.model.HostSupportLevel
 import dev.linkpulse.android.model.LpFfiStatus
 import dev.linkpulse.android.model.LpTouchAction
 import dev.linkpulse.android.model.NativeControllerEvent
+import dev.linkpulse.android.model.NativeSessionDescriptor
 import dev.linkpulse.android.model.RemoteAuthPolicy
 import dev.linkpulse.android.model.SessionEventDeduplicator
 import dev.linkpulse.android.model.SessionEventMeta
 import dev.linkpulse.android.model.SessionPermission
+import dev.linkpulse.android.model.SessionRequest
 import dev.linkpulse.android.model.SpkiValidator
 import dev.linkpulse.android.model.ToolCapabilities
 import dev.linkpulse.android.model.ToolPermission
@@ -408,7 +410,86 @@ class LinkPulseContractTest {
         assertEquals(LpFfiStatus.ERR_NOT_CONNECTED, client.sendTouch(0, LpTouchAction.UP, 0.5f, 0.5f, 0f))
     }
 
-    private class FakeNativeBindings(private val abi: Int) : LinkPulseNativeBindings {
+    @Test
+    fun startSession_propagatesAttemptIdAndAcceptsRealRustCallbacksAndVerifiesHostSpki() {
+        val attemptId = "11111111-2222-3333-4444-555555555555"
+        val sessionId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        val fake = FakeNativeBindings(
+            abi = LinkPulseNative.EXPECTED_ABI_VERSION,
+            onStartSession = { reqJson, dispatcher ->
+                // I21: Request JSON MUST carry caller-provided `attempt_id` and `host_spki_sha256`
+                assertTrue(reqJson.contains(""""attempt_id":"$attemptId""""))
+                assertTrue(reqJson.contains(""""host_spki_sha256":"$VALID_SPKI""""))
+                // Rust emits synchronous connecting + connected callbacks with the authoritative attempt_id
+                dispatcher?.onNativeEvent(
+                    """{"type":"session_status","attempt_id":"$attemptId","session_id":"$sessionId","seq":1,"phase":"connecting"}"""
+                )
+                dispatcher?.onNativeEvent(
+                    """{"type":"session_status","attempt_id":"$attemptId","session_id":"$sessionId","seq":2,"phase":"connected"}"""
+                )
+                NativeJsonResult(
+                    LpFfiStatus.OK.code,
+                    """{"session_id":"$sessionId","attempt_id":"$attemptId","target_device_id":"host-01","quality":"balanced","backend":"android_mediacodec_surface","view_only":false,"virtual_display":false,"host_spki_sha256":"$VALID_SPKI"}"""
+                )
+            }
+        )
+        val dedup = SessionEventDeduplicator()
+        val client = LinkPulseNative(fake, dedup)
+        client.initialize("/tmp/lp", "Pixel")
+        client.beginSessionAttempt(attemptId)
+
+        val descriptor = client.startSession(
+            SessionRequest(
+                targetDeviceId = "host-01",
+                attemptId = attemptId,
+                hostSpkiSha256 = VALID_SPKI
+            )
+        )
+        assertEquals(attemptId, descriptor.attemptId)
+        assertEquals(VALID_SPKI, descriptor.hostSpkiSha256)
+        assertEquals(VALID_SPKI, descriptor.requireVerifiedHostSpki(VALID_SPKI).getOrThrow())
+
+        // Subsequent callback with seq=3 for the SAME attempt_id MUST be accepted, while seq=2 replay is dropped!
+        assertFalse(
+            dedup.shouldAccept(
+                NativeControllerEvent(type = "session_status", attemptId = attemptId, sessionId = sessionId, seq = 2L)
+            )
+        )
+        assertTrue(
+            dedup.shouldAccept(
+                NativeControllerEvent(type = "session_status", attemptId = attemptId, sessionId = sessionId, seq = 3L)
+            )
+        )
+
+        // Adopting a different Rust-generated attempt_id resets sequence tracking and accepts its events
+        val rustAttemptId = "99999999-8888-7777-6666-555555555555"
+        dedup.adoptSessionDescriptor(rustAttemptId, "sess-new")
+        assertTrue(
+            dedup.shouldAccept(
+                NativeControllerEvent(type = "session_status", attemptId = rustAttemptId, sessionId = "sess-new", seq = 1L)
+            )
+        )
+
+        // C19: Missing, empty, malformed, or mismatched host_spki_sha256 MUST fail closed
+        assertTrue(NativeSessionDescriptor(sessionId = sessionId, targetDeviceId = "host-01", hostSpkiSha256 = null).requireVerifiedHostSpki(VALID_SPKI).isFailure)
+        assertTrue(NativeSessionDescriptor(sessionId = sessionId, targetDeviceId = "host-01", hostSpkiSha256 = "").requireVerifiedHostSpki(VALID_SPKI).isFailure)
+        assertTrue(NativeSessionDescriptor(sessionId = sessionId, targetDeviceId = "host-01", hostSpkiSha256 = "spki-short").requireVerifiedHostSpki(VALID_SPKI).isFailure)
+        assertTrue(
+            NativeSessionDescriptor(
+                sessionId = sessionId,
+                targetDeviceId = "host-01",
+                hostSpkiSha256 = "spki-${"f".repeat(64)}"
+            ).requireVerifiedHostSpki(VALID_SPKI).isFailure
+        )
+
+        client.close()
+    }
+
+    private class FakeNativeBindings(
+        private val abi: Int,
+        private val onStartSession: ((String, NativeCallbackDispatcher?) -> NativeJsonResult)? = null
+    ) : LinkPulseNativeBindings {
         var destroyed = false
         var redeemCalls = 0
         var lastTouchX = -1f
@@ -442,7 +523,8 @@ class LinkPulseContractTest {
 
         override fun revokeHost(ctxPtr: Long, deviceId: String): Int = LpFfiStatus.OK.code
         override fun startSessionJson(ctxPtr: Long, sessionRequestJson: String): NativeJsonResult =
-            NativeJsonResult(LpFfiStatus.OK.code, "{}")
+            onStartSession?.invoke(sessionRequestJson, dispatcher)
+                ?: NativeJsonResult(LpFfiStatus.OK.code, "{}")
 
         override fun stopSession(ctxPtr: Long): Int = LpFfiStatus.OK.code
 

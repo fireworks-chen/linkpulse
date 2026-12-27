@@ -1,0 +1,75 @@
+# XcodeGen specification for the runnable LinkPulse iOS / iPadOS pure-controller application target (I22).
+#
+# Prerequisites on macOS (Xcode 15+, Rust iOS targets, XcodeGen):
+#   1. ./apps/ios/Scripts/build_rust_ios.sh          # builds Frameworks/LinkPulseFFI.xcframework
+#   2. cd apps/ios && xcodegen generate               # generates LinkPulseiOS.xcodeproj
+#   3. xcodebuild -project LinkPulseiOS.xcodeproj -scheme LinkPulseiOS \
+#        -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO
+#
+# Compliance gate: review docs/compliance/ios_gplv3_review.md before any external distribution.
+
+name: LinkPulseiOS
+options:
+  bundleIdPrefix: dev.linkpulse
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+
+packages:
+  LinkPulse:
+    path: .
+
+targets:
+  LinkPulseiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App
+    info:
+      path: LinkPulse/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.linkpulse.ios
+        PRODUCT_NAME: LinkPulse
+        MARKETING_VERSION: 0.3.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+    dependencies:
+      - package: LinkPulse
+        product: LinkPulse
+      - framework: Frameworks/LinkPulseFFI.xcframework
+        embed: false
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: Network.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+schemes:
+  LinkPulseiOS:
+    build:
+      targets:
+        LinkPulseiOS: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

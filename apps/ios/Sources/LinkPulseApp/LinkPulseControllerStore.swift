@@ -294,6 +294,15 @@ public final class LinkPulseControllerStore: ObservableObject {
             tools: viewOnly ? .none : tools
         )
 
+        let attemptId = UUID().uuidString.lowercased()
+        let discoveredBusAddr: String? = discovery.hosts
+            .first(where: { $0.deviceId == device.deviceId })
+            .flatMap { lanHost -> String? in
+                guard let addr = lanHost.resolvedAddress, !addr.isEmpty else { return nil }
+                return addr.contains(":")
+                    ? "[\(addr)]:\(lanHost.lanCtrlPort)"
+                    : "\(addr):\(lanHost.lanCtrlPort)"
+            }
         let request = LinkPulseSessionRequest(
             targetDeviceId: device.deviceId,
             quality: quality,
@@ -304,20 +313,36 @@ public final class LinkPulseControllerStore: ObservableObject {
             clientFps: quality.targetFps,
             clientName: UIDevice.current.name,
             controllerSpkiSha256: authState.spkiSha256.isEmpty ? nil : authState.spkiSha256,
-            requestedPermissions: permission
+            requestedPermissions: permission,
+            attemptId: attemptId,
+            hostAddr: discoveredBusAddr,
+            hostSpkiSha256: canonicalSpki
         )
 
         do {
             metalRenderer.resetPresentationState()
+            dedupGuard.beginAttempt(attemptId: attemptId, sessionId: nil)
             let descriptor = try bridge.startSession(request: request)
-            dedupGuard.beginAttempt(attemptId: descriptor.attemptId, sessionId: descriptor.sessionId)
+            // C19: Fail closed if host_spki_sha256 is missing, empty, malformed, or mismatched.
+            let verifiedSpki: String
+            do {
+                verifiedSpki = try descriptor.verifiedHostSpkiSha256(matching: canonicalSpki)
+            } catch {
+                try? bridge.stopSession()
+                throw error
+            }
+
+            dedupGuard.beginAttempt(
+                attemptId: descriptor.attemptId ?? attemptId,
+                sessionId: descriptor.sessionId
+            )
             videoDecoder.configure(codec: descriptor.codec, prefer10BitP010: capabilities.supportsHevc10Bit)
             audioPlayer.start()
 
             let effectiveViewOnly = descriptor.viewOnly || !descriptor.effectivePermissions.input
             let anchor = try PinnedSessionAnchor(
                 targetDeviceId: device.deviceId,
-                pinnedHostSpkiSha256: canonicalSpki,
+                pinnedHostSpkiSha256: verifiedSpki,
                 request: request
             )
             lifecycleRecovery.registerActiveSession(anchor)
@@ -325,7 +350,7 @@ public final class LinkPulseControllerStore: ObservableObject {
             activeSession = ActiveRemoteSessionState(
                 device: device,
                 descriptor: descriptor,
-                pinnedSpkiSha256: canonicalSpki,
+                pinnedSpkiSha256: verifiedSpki,
                 phase: .awaitingFirstFrame,
                 firstFramePresented: false,
                 presentedMetrics: nil,
@@ -338,6 +363,7 @@ public final class LinkPulseControllerStore: ObservableObject {
             )
             lastErrorBanner = nil
         } catch {
+            dedupGuard.reset()
             audioPlayer.stop()
             lastErrorBanner = error.localizedDescription
         }
@@ -358,15 +384,27 @@ public final class LinkPulseControllerStore: ObservableObject {
         try? bridge.stopSession()
         metalRenderer.resetPresentationState()
 
-        let descriptor = try bridge.startSession(request: anchor.request)
-        if let returnedSpki = descriptor.targetSpkiSha256,
-           let normalizedReturned = try? SpkiValidator.normalize(returnedSpki),
-           normalizedReturned != verifiedPin {
+        let attemptId = UUID().uuidString.lowercased()
+        var reconnectRequest = anchor.request
+        reconnectRequest.attemptId = attemptId
+        reconnectRequest.hostSpkiSha256 = verifiedPin
+        dedupGuard.beginAttempt(attemptId: attemptId, sessionId: nil)
+
+        let descriptor = try bridge.startSession(request: reconnectRequest)
+        // C19: Fail closed whenever `host_spki_sha256` is missing, empty, malformed, or mismatched.
+        let confirmedPin: String
+        do {
+            confirmedPin = try descriptor.verifiedHostSpkiSha256(matching: verifiedPin)
+        } catch {
             try? bridge.stopSession()
-            throw LinkPulseFFIError.invalidSpki("Reconnected host SPKI mismatch; session aborted fail-closed.")
+            dedupGuard.reset()
+            throw error
         }
 
-        dedupGuard.beginAttempt(attemptId: descriptor.attemptId, sessionId: descriptor.sessionId)
+        dedupGuard.beginAttempt(
+            attemptId: descriptor.attemptId ?? attemptId,
+            sessionId: descriptor.sessionId
+        )
         videoDecoder.configure(codec: descriptor.codec, prefer10BitP010: capabilities.supportsHevc10Bit)
         audioPlayer.start()
 
@@ -374,7 +412,7 @@ public final class LinkPulseControllerStore: ObservableObject {
             current = ActiveRemoteSessionState(
                 device: current.device,
                 descriptor: descriptor,
-                pinnedSpkiSha256: verifiedPin,
+                pinnedSpkiSha256: confirmedPin,
                 phase: .awaitingFirstFrame,
                 firstFramePresented: false,
                 presentedMetrics: nil,
@@ -487,8 +525,14 @@ public final class LinkPulseControllerStore: ObservableObject {
 
     public func openTerminal(cols: UInt16 = 80, rows: UInt16 = 24) throws {
         guard let bridge else { throw LinkPulseFFIError.clientClosed }
-        guard activeSession != nil else { throw LinkPulseFFIError.notConnected }
-        let descriptor = try bridge.terminalOpen(request: TerminalOpenRequest(cols: cols, rows: rows))
+        guard let session = activeSession else { throw LinkPulseFFIError.notConnected }
+        let descriptor = try bridge.terminalOpen(
+            request: TerminalOpenRequest(
+                targetDeviceId: session.device.deviceId,
+                cols: cols,
+                rows: rows
+            )
+        )
         activeTerminal = RemoteTerminalState(
             descriptor: descriptor,
             outputLog: "Connected to remote shell (\(descriptor.shell)) [\(descriptor.cols)x\(descriptor.rows)]\n",
@@ -531,8 +575,12 @@ public final class LinkPulseControllerStore: ObservableObject {
         guard dedupGuard.shouldAccept(event) else { return }
 
         switch event.event {
-        case "session_state", "session_connected", "session_disconnected", "peer_disconnected":
-            if event.state == "disconnected" || event.event == "session_disconnected" || event.event == "peer_disconnected" {
+        case "session_status", "session_state", "session_connected", "session_disconnected", "session_ended", "peer_disconnected":
+            if event.state == "disconnected"
+                || event.state == "error"
+                || event.event == "session_disconnected"
+                || event.event == "session_ended"
+                || event.event == "peer_disconnected" {
                 if var session = activeSession {
                     session.phase = .disconnected(event.reason ?? event.message)
                     activeSession = session

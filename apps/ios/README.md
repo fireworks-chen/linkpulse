@@ -8,7 +8,8 @@
 ## 1. Role & Scope
 
 - **Role**: Strictly **Controller-Only** (`support_level: "controller_only_fallback"`). This iOS/iPadOS project **never** binds remote host ports, advertises mDNS host presence, or bundles any desktop capture engine or virtual display driver.
-- **Native Stack**: SwiftUI (iOS 16+) + `VideoToolbox` (`VTDecompressionSession` zero-copy `CVPixelBuffer`) + `Metal` (`MTKView` + `CVMetalTextureCache` NV12/P010 shaders + `MTLDrawable.addPresentedHandler`) + `AudioToolbox` (playback-only Opus) + `Network.framework` (`NWBrowser` / `NWPathMonitor`) + `UIDocumentPickerViewController` + frozen C-ABI `crates/linkpulse-ffi/include/linkpulse_ffi.h`.
+- **Native Stack**: SwiftUI (iOS 16+) + `VideoToolbox` (`VTDecompressionSession` zero-copy `CVPixelBuffer`) + `Metal` (`MTKView` + `CVMetalTextureCache` NV12/P010 shaders + `MTLDrawable.addPresentedHandler`) + `AudioToolbox` (playback-only Opus with `AudioQueueFreeBufferPool` callback-driven ownership) + `Network.framework` (`NWBrowser` / `NWPathMonitor`) + `UIDocumentPickerViewController` + frozen C-ABI `crates/linkpulse-ffi/include/linkpulse_ffi.h`.
+- **SPKI Pinning Contract (`host_spki_sha256`)**: Session activation and SPKI-pinned reconnection decode the canonical `host_spki_sha256` field emitted by Rust and fail closed whenever it is missing, empty, malformed, or mismatched with the pinned host trust anchor.
 - **Privacy & Permissions (`LinkPulse/Info.plist`)**:
   - `NSLocalNetworkUsageDescription` + `NSBonjourServices` (`_linkpulse._udp`) for LAN desktop discovery.
   - `UISupportedInterfaceOrientations` supporting portrait and landscape streaming.
@@ -22,27 +23,30 @@
 
 ```text
 apps/ios/
-├── Package.swift                                   # SwiftPM manifest (CLinkPulseFFI -> ../../crates/linkpulse-ffi/include)
+├── project.yml                                     # XcodeGen app target spec (`LinkPulseiOS` -> links LinkPulse + LinkPulseFFI.xcframework)
+├── Package.swift                                   # SwiftPM manifest (conditional .binaryTarget for Frameworks/LinkPulseFFI.xcframework)
+├── App/
+│   └── LinkPulseAppMain.swift                      # Concrete @main SwiftUI iOS application entry point for LinkPulseiOS target
 ├── CLinkPulseFFI/
-│   └── module.modulemap                            # Exposes crates/linkpulse-ffi/include/linkpulse_ffi.h to Swift
+│   └── module.modulemap                            # Source-only fallback exposing crates/linkpulse-ffi/include/linkpulse_ffi.h
 ├── LinkPulse/
 │   └── Info.plist                                  # Local network, _linkpulse._udp Bonjour, orientations, URL scheme
 ├── Scripts/
-│   └── build_rust_ios.sh                           # macOS script building LinkPulseFFI.xcframework from crates/linkpulse-ffi
+│   └── build_rust_ios.sh                           # macOS script building Frameworks/LinkPulseFFI.xcframework from crates/linkpulse-ffi
 ├── Sources/
 │   ├── LinkPulseCore/
-│   │   ├── LinkPulseModels.swift                   # Protocol DTOs, strict 64-hex SPKI validator, QR URI parser, seq dedup
+│   │   ├── LinkPulseModels.swift                   # Protocol DTOs (`host_spki_sha256`), 64-hex SPKI validator, QR URI parser, seq dedup
 │   │   ├── LinkPulseBridge.swift                   # 1:1 Swift wrapper over all 21 lp_ffi_* symbols (UAF-safe Unmanaged)
 │   │   ├── LocalNetworkDiscovery.swift             # NWBrowser browsing _linkpulse._udp.local. (controller-only filter)
 │   │   └── AppLifecycleRecovery.swift              # NWPathMonitor + scenePhase SPKI-pinned reconnect coordinator
 │   ├── LinkPulseStreaming/
 │   │   ├── VideoToolboxDecoder.swift               # Annex-B H.264/HEVC -> AVCC/HVCC + VTDecompressionSession + IDR recovery
 │   │   ├── MetalRendererView.swift                 # MTKView zero-copy CVMetalTextureCache NV12/P010 + actual presented callback
-│   │   ├── AudioToolboxOpusPlayer.swift            # Playback-only low-latency Opus AudioToolbox consumer
+│   │   ├── AudioToolboxOpusPlayer.swift            # Playback-only Opus AudioToolbox consumer with AudioQueueOutputCallback free-buffer pool
 │   │   └── TouchInputController.swift              # Multi-touch normalized mapping, absolute mouse, landscape shortcut bar
 │   └── LinkPulseApp/
-│       ├── LinkPulseApp.swift                      # @main SwiftUI app entry, scenePhase & linkpulse://pair deep-link handler
-│       ├── LinkPulseControllerStore.swift          # @MainActor state coordinator & media pipeline wiring
+│       ├── LinkPulseApp.swift                      # Public `LinkPulseRootView` root SwiftUI scene content
+│       ├── LinkPulseControllerStore.swift          # @MainActor state coordinator, fail-closed SPKI check & media pipeline wiring
 │       ├── DeviceListView.swift                    # Native NavigationSplitView trusted & LAN-discovered hosts
 │       ├── DeviceDetailView.swift                  # Host SPKI details, quality/view-only/tools config, trust revocation
 │       ├── LanPairingView.swift                    # QR URI / 6-digit trust code pairing with mandatory 64-hex SPKI check
@@ -52,7 +56,7 @@ apps/ios/
 │       └── RemoteTerminalView.swift                # Lightweight PTY terminal bound to lp_ffi_terminal_*
 └── Tests/
     └── LinkPulseCoreTests/
-        └── LinkPulseCoreTests.swift                # XCTest coverage for SPKI, QR URI, Annex-B, coordinates, recovery
+        └── LinkPulseCoreTests.swift                # XCTest coverage for SPKI, host_spki_sha256, AudioQueue pool, QR URI, Annex-B, recovery
 ```
 
 ---
@@ -69,17 +73,35 @@ apps/ios/
 
 ---
 
-## 4. macOS Native Build & Verification Commands
+## 4. Reproducible macOS Xcode Build & Verification Commands
 
-On a macOS host with Xcode 15+ and Rust iOS targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`):
+Xcode compilation and iOS simulator/device builds **MUST** be executed on a macOS host with Xcode 15+, Rust iOS targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`), and `xcodegen` (`brew install xcodegen`):
 
 ```bash
-# 1. Build Rust static libraries & package LinkPulseFFI.xcframework
-./apps/ios/Scripts/build_rust_ios.sh
+# 1. Build Rust static libraries for iOS device & simulators (or run ./apps/ios/Scripts/build_rust_ios.sh)
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+cargo build --locked -p linkpulse-ffi --target aarch64-apple-ios --release
+cargo build --locked -p linkpulse-ffi --target aarch64-apple-ios-sim --release
+cargo build --locked -p linkpulse-ffi --target x86_64-apple-ios --release
 
-# 2. Verify native iOS compilation via xcodebuild (mandatory macOS native gate)
+# 2. Package Frameworks/LinkPulseFFI.xcframework with frozen C header + modulemap
+./apps/ios/Scripts/build_rust_ios.sh
+# Equivalent direct xcodebuild command (after lipo on simulator libs and staging module.modulemap):
+# xcodebuild -create-xcframework \
+#   -library target/aarch64-apple-ios/release/liblinkpulse_ffi.a -headers target/ios-ffi-headers \
+#   -library target/ios-sim-universal/release/liblinkpulse_ffi.a -headers target/ios-ffi-headers \
+#   -output apps/ios/Frameworks/LinkPulseFFI.xcframework
+
+# 3. Generate LinkPulseiOS.xcodeproj from apps/ios/project.yml and build the runnable iOS app target
 cd apps/ios
-xcodebuild -scheme LinkPulse -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO
+xcodegen generate
+xcodebuild -project LinkPulseiOS.xcodeproj \
+  -scheme LinkPulseiOS \
+  -destination 'generic/platform=iOS' \
+  build CODE_SIGNING_ALLOWED=NO
+
+# 4. Run LinkPulseCoreTests on an iOS Simulator
+xcodebuild -scheme LinkPulse -destination 'platform=iOS Simulator,name=iPhone 16' test
 ```
 
 ---
@@ -87,9 +109,10 @@ xcodebuild -scheme LinkPulse -destination 'generic/platform=iOS' build CODE_SIGN
 ## 5. Honest Verification Scope Disclosure (Windows Host)
 
 - **Completed in this Windows development environment**:
-  - Full native SwiftUI, `VideoToolbox`, `Metal`, `Network.framework`, `UIDocumentPickerViewController`, and `CLinkPulseFFI` source architecture.
-  - Automated static verification confirming 100% 1:1 symbol alignment between every `lp_ffi_*` call in `apps/ios/` and the frozen header `crates/linkpulse-ffi/include/linkpulse_ffi.h`, zero microphone/unrelated permissions in `Info.plist`, and zero host-role or Windows driver references.
-- **NOT executed in this Windows environment (pending macOS Runner & physical iOS device gates)**:
-  - Native `xcodebuild -scheme LinkPulse -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO` compilation.
-  - Physical iPhone/iPad end-to-end tests for VideoToolbox hardware decode, Metal zero-copy presentation latency, multi-touch input, Files app transfer, and Wi-Fi/5G handover recovery.
+  - Concrete runnable iOS app specification (`apps/ios/project.yml` + `App/LinkPulseAppMain.swift`), conditional `.binaryTarget` XCFramework wiring in `Package.swift`, fail-closed `host_spki_sha256` verification, callback-owned `AudioQueueFreeBufferPool` fix, and full native SwiftUI/`VideoToolbox`/`Metal`/`Network.framework` source implementation.
+  - Automated Rust C-ABI integration suite (`cargo test -p linkpulse-ffi --locked`) proving real TLS 1.3 + HTTP/2 `:48191` session negotiation, SPKI pinning, persistent controller identity, and real host tool roundtrips.
+- **NOT executed in this Windows environment (MUST run on macOS Runner & physical iOS device)**:
+  - `cargo build --target aarch64-apple-ios` / `xcodebuild -create-xcframework` / `xcodegen generate` / `xcodebuild -project LinkPulseiOS.xcodeproj -scheme LinkPulseiOS ...` compilation (Xcode and the Apple iOS SDK only exist on macOS).
+  - XCTest execution of `LinkPulseCoreTests` on iOS Simulator.
+  - Physical iPhone/iPad end-to-end validation for VideoToolbox hardware decode, Metal zero-copy presentation latency, AudioToolbox playback under load, multi-touch input, Files app transfer, and Wi-Fi/5G handover recovery.
   - Pre-distribution GPLv3 legal review and sign-off required by [`docs/compliance/ios_gplv3_review.md`](../../docs/compliance/ios_gplv3_review.md).

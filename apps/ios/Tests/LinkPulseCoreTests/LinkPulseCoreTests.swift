@@ -183,4 +183,77 @@ final class LinkPulseCoreTests: XCTestCase {
         await fulfillment(of: [expectation], timeout: 2.0)
         XCTAssertEqual(observedSpki, "spki-\(validHex64)")
     }
+
+    func testNativeSessionDescriptorDecodesHostSpkiSha256AndFailsClosed() throws {
+        let validSpki = "spki-\(validHex64)"
+        let otherHex = String(repeating: "f", count: 64)
+        let otherSpki = "spki-\(otherHex)"
+
+        // Decodes exact Rust field `host_spki_sha256` and succeeds when matching pinned SPKI.
+        let validJson = """
+        {
+          "session_id": "11111111-1111-1111-1111-111111111111",
+          "attempt_id": "22222222-2222-2222-2222-222222222222",
+          "target_device_id": "host-01",
+          "host_spki_sha256": "\(validSpki)",
+          "view_only": false,
+          "quality": "balanced"
+        }
+        """.data(using: .utf8)!
+        let desc = try JSONDecoder().decode(NativeSessionDescriptor.self, from: validJson)
+        XCTAssertEqual(desc.hostSpkiSha256, validSpki)
+        XCTAssertEqual(try desc.verifiedHostSpkiSha256(matching: validSpki), validSpki)
+
+        // Legacy/wrong field name `target_spki_sha256` MUST NOT satisfy verification (fail closed).
+        let legacyJson = """
+        {
+          "session_id": "11111111-1111-1111-1111-111111111111",
+          "target_device_id": "host-01",
+          "target_spki_sha256": "\(validSpki)"
+        }
+        """.data(using: .utf8)!
+        let legacyDesc = try JSONDecoder().decode(NativeSessionDescriptor.self, from: legacyJson)
+        XCTAssertNil(legacyDesc.hostSpkiSha256)
+        XCTAssertThrowsError(try legacyDesc.verifiedHostSpkiSha256(matching: validSpki))
+
+        // Missing, empty, malformed, and mismatched `host_spki_sha256` MUST ALL fail closed.
+        for bad in [nil, "", "   ", "spki-deadbeef", otherSpki] as [String?] {
+            let badDesc = NativeSessionDescriptor(
+                sessionId: "sess-bad",
+                targetDeviceId: "host-01",
+                hostSpkiSha256: bad
+            )
+            XCTAssertThrowsError(try badDesc.verifiedHostSpkiSha256(matching: validSpki))
+        }
+    }
+
+    func testAudioQueueFreeBufferPoolPreventsInFlightReuseAndTracksOverruns() {
+        let pool = AudioQueueFreeBufferPool<Int>()
+        pool.install(buffers: [1, 2])
+        XCTAssertEqual(pool.availableCount, 2)
+        XCTAssertEqual(pool.overrunFrameCount, 0)
+
+        let b1 = pool.dequeueOrRecordOverrun()
+        let b2 = pool.dequeueOrRecordOverrun()
+        XCTAssertEqual(b1, 1)
+        XCTAssertEqual(b2, 2)
+        XCTAssertEqual(pool.availableCount, 0)
+
+        // All buffers in-flight -> MUST drop cleanly & increment overrun counter instead of reusing!
+        XCTAssertNil(pool.dequeueOrRecordOverrun())
+        XCTAssertEqual(pool.overrunFrameCount, 1)
+
+        // Returning buffer via completion callback restores availability; duplicates/unknowns rejected.
+        XCTAssertFalse(pool.returnBuffer(99))
+        XCTAssertTrue(pool.returnBuffer(1))
+        XCTAssertFalse(pool.returnBuffer(1))
+        XCTAssertEqual(pool.availableCount, 1)
+        XCTAssertEqual(pool.dequeueOrRecordOverrun(), 1)
+
+        // Invalidate empties pool and ignores late teardown callbacks.
+        pool.invalidate()
+        XCTAssertEqual(pool.availableCount, 0)
+        XCTAssertFalse(pool.returnBuffer(2))
+        XCTAssertNil(pool.dequeueOrRecordOverrun())
+    }
 }
