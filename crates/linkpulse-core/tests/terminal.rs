@@ -153,6 +153,39 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn is_process_in_any_job(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn IsProcessInJob(
+            process_handle: *mut c_void,
+            job_handle: *mut c_void,
+            result: *mut i32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut in_job: i32 = 0;
+        let ok = IsProcessInJob(handle, std::ptr::null_mut(), &mut in_job);
+        CloseHandle(handle);
+        ok != 0 && in_job != 0
+    }
+}
+
 #[cfg(unix)]
 fn is_process_alive(pid: u32) -> bool {
     extern "C" {
@@ -1053,4 +1086,181 @@ async fn bus_48191_e2e_terminal_runs_independently_of_video_and_blocks_ungranted
     );
 
     server_ok.shutdown();
+}
+
+#[tokio::test]
+async fn close_kills_child_and_grandchild_under_mandatory_job_confinement_with_resize() {
+    let module = Arc::new(TerminalModule::default());
+    let (ctx, _cancel_tx, _event_rx) = make_context(terminal_only_permissions());
+    let session_id = ctx.session_id;
+    let (mut client_stream, server_stream) = BusStream::pair(BusStreamKind::Terminal, 64);
+
+    let handle_task = tokio::spawn({
+        let module = Arc::clone(&module);
+        let ctx = Arc::clone(&ctx);
+        async move { module.handle(ctx, server_stream).await }
+    });
+
+    let terminal_id = Uuid::new_v4();
+    client_stream
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id,
+            cols: 96,
+            rows: 28,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .expect("send Open");
+
+    let (shell, pid) = match recv_terminal_msg(&mut client_stream, Duration::from_secs(10)).await {
+        TerminalMessage::Opened {
+            terminal_id: tid,
+            shell,
+            pid,
+        } => {
+            assert_eq!(tid, terminal_id);
+            (shell, pid.expect("spawned PTY shell must expose pid"))
+        }
+        other => panic!("expected Opened, got {other:?}"),
+    };
+
+    assert!(is_process_alive(pid));
+    #[cfg(windows)]
+    assert!(
+        is_process_in_any_job(pid),
+        "Windows ConPTY shell pid={pid} MUST be confined inside a Job Object before execution"
+    );
+
+    // Execute an evaluated command, resize cleanly, and execute another evaluated command.
+    let (cmd1, marker1) = evaluated_marker_command(&shell, 20_000, 4_321);
+    client_stream
+        .send(BusFrame::Terminal(TerminalMessage::Input {
+            terminal_id,
+            data_b64: b64_encode(&cmd1),
+        }))
+        .await
+        .expect("send first command");
+    let out1 =
+        wait_for_output_marker(&mut client_stream, terminal_id, &marker1, Duration::from_secs(15))
+            .await;
+    assert!(out1.contains(&marker1));
+
+    client_stream
+        .send(BusFrame::Terminal(TerminalMessage::Resize {
+            terminal_id,
+            cols: 140,
+            rows: 44,
+        }))
+        .await
+        .expect("send Resize");
+
+    let (cmd2, marker2) = evaluated_marker_command(&shell, 30_000, 5_678);
+    client_stream
+        .send(BusFrame::Terminal(TerminalMessage::Input {
+            terminal_id,
+            data_b64: b64_encode(&cmd2),
+        }))
+        .await
+        .expect("send command after Resize");
+    let out2 =
+        wait_for_output_marker(&mut client_stream, terminal_id, &marker2, Duration::from_secs(15))
+            .await;
+    assert!(out2.contains(&marker2));
+
+    // Spawn a long-lived grandchild process inside the confined ConPTY shell.
+    let spawn_grandchild_cmd = if cfg!(windows) {
+        if shell.to_ascii_lowercase().contains("powershell")
+            || shell.to_ascii_lowercase().contains("pwsh")
+        {
+            "$p=Start-Process cmd '/c ping -n 60 127.0.0.1' -PassThru -WindowStyle Hidden;Write-Output ('LP_C'+'PID_'+$p.Id+'_OK')\r\n"
+        } else {
+            "powershell -NoProfile -Command \"$p=Start-Process cmd '/c ping -n 60 127.0.0.1' -PassThru -WindowStyle Hidden;Write-Output ('LP_C'+'PID_'+$p.Id+'_OK')\"\r\n"
+        }
+    } else {
+        "sleep 60 & printf 'LP_C%s_%s_OK\\n' PID \"$!\"\n"
+    };
+    client_stream
+        .send(BusFrame::Terminal(TerminalMessage::Input {
+            terminal_id,
+            data_b64: b64_encode(spawn_grandchild_cmd),
+        }))
+        .await
+        .expect("send grandchild spawn cmd");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut raw_acc = Vec::new();
+    let grandchild_pid: u32 = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for grandchild pid; output: `{}`",
+            strip_ansi(&raw_acc)
+        );
+        match tokio::time::timeout(remaining, client_stream.recv()).await {
+            Ok(Some(BusFrame::Terminal(TerminalMessage::Output {
+                terminal_id: tid,
+                data_b64,
+            }))) if tid == terminal_id => {
+                raw_acc.extend_from_slice(&b64_decode(&data_b64));
+                let cleaned = strip_ansi(&raw_acc);
+                if let Some(gpid) = cleaned.split("LP_CPID_").skip(1).find_map(|rest| {
+                    let digits = rest.split("_OK").next()?;
+                    if rest.contains("_OK")
+                        && !digits.is_empty()
+                        && digits.chars().all(|c| c.is_ascii_digit())
+                    {
+                        digits.parse::<u32>().ok()
+                    } else {
+                        None
+                    }
+                }) {
+                    break gpid;
+                }
+            }
+            Ok(Some(BusFrame::Terminal(TerminalMessage::Error { message, .. }))) => {
+                panic!("unexpected Error: {message}");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("stream closed before grandchild pid appeared"),
+            Err(_) => panic!(
+                "timed out waiting for grandchild pid; output: `{}`",
+                strip_ansi(&raw_acc)
+            ),
+        }
+    };
+
+    assert!(is_process_alive(grandchild_pid));
+    #[cfg(windows)]
+    assert!(
+        is_process_in_any_job(grandchild_pid),
+        "grandchild process pid={grandchild_pid} MUST inherit mandatory Job Object confinement"
+    );
+
+    // Explicitly close the terminal and confirm BOTH child + grandchild are terminated cleanly.
+    client_stream
+        .send(BusFrame::Terminal(TerminalMessage::Close { terminal_id }))
+        .await
+        .expect("send Close");
+
+    let (_code, reason, _tail) =
+        wait_for_exited(&mut client_stream, terminal_id, Duration::from_secs(5)).await;
+    assert_eq!(reason.as_deref(), Some("closed_by_client"));
+
+    assert!(
+        wait_for_process_exit(pid, Duration::from_secs(3)).await,
+        "child PTY pid={pid} leaked after Close"
+    );
+    assert!(
+        wait_for_process_exit(grandchild_pid, Duration::from_secs(3)).await,
+        "grandchild pid={grandchild_pid} leaked after Close"
+    );
+    assert_eq!(module.active_terminals_for_session(session_id), 0);
+
+    drop(client_stream);
+    let res = tokio::time::timeout(Duration::from_secs(3), handle_task)
+        .await
+        .expect("handle must finish promptly")
+        .expect("join handle");
+    assert!(res.is_ok(), "expected clean Ok(()), got {res:?}");
 }

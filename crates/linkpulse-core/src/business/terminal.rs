@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::future::join_all;
 use linkpulse_proto::{BusFrame, BusStreamKind, TerminalMessage};
+#[cfg(unix)]
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -150,7 +151,25 @@ fn ensure_terminal_authorized(ctx: &BusinessContext) -> Result<(), FoundationErr
     Ok(())
 }
 
-fn validate_terminal_size(cols: u16, rows: u16) -> Result<PtySize, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSize {
+    cols: u16,
+    rows: u16,
+}
+
+trait TerminalMaster: Send {
+    fn resize(&self, size: TerminalSize) -> Result<(), String>;
+}
+
+trait TerminalChild: Send {
+    fn wait(&mut self) -> Result<Option<i32>, String>;
+}
+
+trait TerminalKiller: Send + Sync {
+    fn kill(&mut self);
+}
+
+fn validate_terminal_size(cols: u16, rows: u16) -> Result<TerminalSize, String> {
     if !(MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols)
         || !(MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows)
     {
@@ -158,12 +177,7 @@ fn validate_terminal_size(cols: u16, rows: u16) -> Result<PtySize, String> {
             "终端尺寸超出允许范围: cols={cols} (允许 {MIN_TERMINAL_COLS}..={MAX_TERMINAL_COLS}), rows={rows} (允许 {MIN_TERMINAL_ROWS}..={MAX_TERMINAL_ROWS})"
         ));
     }
-    Ok(PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    })
+    Ok(TerminalSize { cols, rows })
 }
 
 fn has_forbidden_control_chars(s: &str) -> bool {
@@ -525,23 +539,90 @@ fn resolve_safe_shell(requested: Option<&str>) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Platform process-tree isolation & forced termination
+// Platform process-tree isolation, ConPTY / PTY spawn & forced termination
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 mod process_tree {
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::fs::File;
+    use std::io::{self, Read, Write};
     use std::mem;
-    use std::os::windows::io::RawHandle;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::path::PathBuf;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::watch;
+
+    use super::{SpawnedPtyParts, TerminalChild, TerminalKiller, TerminalMaster, TerminalSize};
+
+    const S_OK: i32 = 0;
+    const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+    const RESUME_THREAD_FAILED: u32 = u32::MAX;
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: RawHandle,
+        h_std_output: RawHandle,
+        h_std_error: RawHandle,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: RawHandle,
+        h_thread: RawHandle,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
 
     #[repr(C)]
     struct IoCounters {
@@ -587,14 +668,128 @@ mod process_tree {
         ) -> i32;
         fn AssignProcessToJobObject(h_job: RawHandle, h_process: RawHandle) -> i32;
         fn TerminateJobObject(h_job: RawHandle, u_exit_code: u32) -> i32;
+        fn CreatePipe(
+            h_read_pipe: *mut RawHandle,
+            h_write_pipe: *mut RawHandle,
+            lp_pipe_attributes: *mut SecurityAttributes,
+            n_size: u32,
+        ) -> i32;
+        fn CreatePseudoConsole(
+            size: Coord,
+            h_input: RawHandle,
+            h_output: RawHandle,
+            dw_flags: u32,
+            ph_pc: *mut RawHandle,
+        ) -> i32;
+        fn ResizePseudoConsole(h_pc: RawHandle, size: Coord) -> i32;
+        fn ClosePseudoConsole(h_pc: RawHandle);
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *mut c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut SecurityAttributes,
+            lp_thread_attributes: *mut SecurityAttributes,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn ResumeThread(h_thread: RawHandle) -> u32;
+        fn TerminateProcess(h_process: RawHandle, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: RawHandle, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: RawHandle, lp_exit_code: *mut u32) -> i32;
         fn CloseHandle(h_object: RawHandle) -> i32;
+        #[cfg(test)]
+        fn IsProcessInJob(
+            process_handle: RawHandle,
+            job_handle: RawHandle,
+            result: *mut i32,
+        ) -> i32;
     }
 
-    struct OwnedJobHandle(RawHandle);
+    struct OwnedWinHandle(RawHandle);
+
+    unsafe impl Send for OwnedWinHandle {}
+    unsafe impl Sync for OwnedWinHandle {}
+
+    impl OwnedWinHandle {
+        fn raw(&self) -> RawHandle {
+            self.0
+        }
+
+        fn into_raw(mut self) -> RawHandle {
+            let h = self.0;
+            self.0 = ptr::null_mut();
+            h
+        }
+    }
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(crate) struct OwnedJobHandle(RawHandle);
 
     // Win32 kernel Job Object handles can safely be sent/synchronized across threads.
     unsafe impl Send for OwnedJobHandle {}
     unsafe impl Sync for OwnedJobHandle {}
+
+    impl OwnedJobHandle {
+        pub(crate) fn create_kill_on_close() -> Result<Self, String> {
+            unsafe {
+                let raw_job = CreateJobObjectW(ptr::null_mut(), ptr::null());
+                if raw_job.is_null() {
+                    return Err(format!(
+                        "创建 Windows Job Object 失败: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                let job = Self(raw_job);
+                let mut info: JobObjectExtendedLimitInformation = mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set_ok = SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const _ as *const c_void,
+                    mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if set_ok == 0 {
+                    return Err(format!(
+                        "配置 Windows Job Object (KILL_ON_JOB_CLOSE) 失败: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                Ok(job)
+            }
+        }
+
+        pub(crate) fn raw(&self) -> RawHandle {
+            self.0
+        }
+    }
 
     impl Drop for OwnedJobHandle {
         fn drop(&mut self) {
@@ -606,21 +801,19 @@ mod process_tree {
         }
     }
 
+    /// Mandatory Windows Job Object process-tree guard (zero silent fallback).
     pub struct ProcessTreeGuard {
-        pid: Option<u32>,
         job: Mutex<Option<OwnedJobHandle>>,
     }
 
     impl ProcessTreeGuard {
-        pub fn attach(pid: Option<u32>, proc_handle: Option<RawHandle>) -> Self {
-            let job = proc_handle.and_then(create_and_assign_job);
+        fn from_job(job: OwnedJobHandle) -> Self {
             Self {
-                pid,
-                job: Mutex::new(job),
+                job: Mutex::new(Some(job)),
             }
         }
 
-        /// Synchronously terminates the Job Object (non-blocking, fast) without spawning subprocesses.
+        /// Synchronously terminates the Job Object and closes its handle (KILL_ON_JOB_CLOSE).
         pub fn terminate_fast(&self) -> bool {
             let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(job) = job {
@@ -633,59 +826,506 @@ mod process_tree {
             false
         }
 
-        /// Blocking tree kill: prefers Win32 Job Object termination, falling back to `taskkill /T /F`.
-        pub fn terminate_blocking(&self, reaped: &AtomicBool) {
-            if self.terminate_fast() {
-                return;
+        /// Terminates the entire confined process tree via the mandatory Win32 Job Object.
+        pub fn terminate_blocking(&self, _reaped: &AtomicBool) {
+            let _ = self.terminate_fast();
+        }
+    }
+
+    struct ProcThreadAttrList {
+        buf: Vec<usize>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrList {
+        fn new_for_conpty(hpcon: RawHandle) -> Result<Self, String> {
+            let mut bytes_required: usize = 0;
+            unsafe {
+                let _ = InitializeProcThreadAttributeList(
+                    ptr::null_mut(),
+                    1,
+                    0,
+                    &mut bytes_required,
+                );
             }
-            if reaped.load(Ordering::Acquire) {
-                return;
+            if bytes_required == 0 {
+                return Err(format!(
+                    "查询 ConPTY ProcThreadAttributeList 大小失败: {}",
+                    io::Error::last_os_error()
+                ));
             }
-            if let Some(pid) = self.pid {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            let word_len = bytes_required.div_ceil(mem::size_of::<usize>());
+            let mut list = Self {
+                buf: vec![0usize; word_len],
+                initialized: false,
+            };
+            let init_ok = unsafe {
+                InitializeProcThreadAttributeList(
+                    list.buf.as_mut_ptr() as *mut c_void,
+                    1,
+                    0,
+                    &mut bytes_required,
+                )
+            };
+            if init_ok == 0 {
+                return Err(format!(
+                    "初始化 ConPTY ProcThreadAttributeList 失败: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            list.initialized = true;
+
+            let update_ok = unsafe {
+                UpdateProcThreadAttribute(
+                    list.buf.as_mut_ptr() as *mut c_void,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hpcon,
+                    mem::size_of::<RawHandle>(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if update_ok == 0 {
+                return Err(format!(
+                    "绑定 ConPTY 属性至 ProcThreadAttributeList 失败: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(list)
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut c_void {
+            self.buf.as_mut_ptr() as *mut c_void
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.buf.as_mut_ptr() as *mut c_void);
+                }
             }
         }
     }
 
-    fn create_and_assign_job(proc_handle: RawHandle) -> Option<OwnedJobHandle> {
-        if proc_handle.is_null() {
-            return None;
+    struct WinConPtyMaster {
+        hpcon: RawHandle,
+    }
+
+    unsafe impl Send for WinConPtyMaster {}
+
+    impl Drop for WinConPtyMaster {
+        fn drop(&mut self) {
+            if !self.hpcon.is_null() && self.hpcon != INVALID_HANDLE_VALUE {
+                unsafe {
+                    ClosePseudoConsole(self.hpcon);
+                }
+            }
         }
-        unsafe {
-            let raw_job = CreateJobObjectW(ptr::null_mut(), ptr::null());
-            if raw_job.is_null() {
-                return None;
+    }
+
+    impl TerminalMaster for WinConPtyMaster {
+        fn resize(&self, size: TerminalSize) -> Result<(), String> {
+            let coord = Coord {
+                x: size.cols as i16,
+                y: size.rows as i16,
+            };
+            let hr = unsafe { ResizePseudoConsole(self.hpcon, coord) };
+            if hr != S_OK {
+                return Err(format!(
+                    "ResizePseudoConsole 失败: HRESULT=0x{:08x}",
+                    hr as u32
+                ));
             }
-            let job = OwnedJobHandle(raw_job);
-            let mut info: JobObjectExtendedLimitInformation = mem::zeroed();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set_ok = SetInformationJobObject(
-                job.0,
-                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                &info as *const _ as *const c_void,
-                mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-            );
-            if set_ok == 0 {
-                return None;
-            }
-            let assign_ok = AssignProcessToJobObject(job.0, proc_handle);
-            if assign_ok == 0 {
-                return None;
-            }
-            Some(job)
+            Ok(())
         }
+    }
+
+    struct WinConPtyChild {
+        proc_handle: Arc<OwnedWinHandle>,
+    }
+
+    impl TerminalChild for WinConPtyChild {
+        fn wait(&mut self) -> Result<Option<i32>, String> {
+            let wait_res = unsafe { WaitForSingleObject(self.proc_handle.raw(), INFINITE) };
+            if wait_res != WAIT_OBJECT_0 {
+                return Err(format!(
+                    "等待终端进程退出失败 (status={wait_res}): {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let mut exit_code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(self.proc_handle.raw(), &mut exit_code) };
+            if ok == 0 {
+                return Ok(None);
+            }
+            Ok(Some(exit_code as i32))
+        }
+    }
+
+    struct WinConPtyKiller {
+        proc_handle: Arc<OwnedWinHandle>,
+    }
+
+    impl TerminalKiller for WinConPtyKiller {
+        fn kill(&mut self) {
+            unsafe {
+                let _ = TerminateProcess(self.proc_handle.raw(), 1);
+            }
+        }
+    }
+
+    fn create_anonymous_pipe() -> Result<(OwnedWinHandle, OwnedWinHandle), String> {
+        let mut sa = SecurityAttributes {
+            n_length: mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: ptr::null_mut(),
+            b_inherit_handle: 0,
+        };
+        let mut read_h: RawHandle = ptr::null_mut();
+        let mut write_h: RawHandle = ptr::null_mut();
+        let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, &mut sa, 0) };
+        if ok == 0 {
+            return Err(format!(
+                "创建 ConPTY 匿名管道失败: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok((OwnedWinHandle(read_h), OwnedWinHandle(write_h)))
+    }
+
+    fn encode_wide_nul(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn build_unicode_env_block() -> Vec<u16> {
+        let mut entries: Vec<(OsString, OsString)> = Vec::new();
+        let mut has_term = false;
+        for (k, v) in std::env::vars_os() {
+            if k.to_string_lossy().eq_ignore_ascii_case("TERM") {
+                if !has_term {
+                    entries.push((OsString::from("TERM"), OsString::from("xterm-256color")));
+                    has_term = true;
+                }
+            } else {
+                entries.push((k, v));
+            }
+        }
+        if !has_term {
+            entries.push((OsString::from("TERM"), OsString::from("xterm-256color")));
+        }
+
+        // Windows requires Unicode environment blocks to be sorted case-insensitively by name.
+        entries.sort_by(|(a, _), (b, _)| {
+            a.to_string_lossy()
+                .to_ascii_uppercase()
+                .cmp(&b.to_string_lossy().to_ascii_uppercase())
+        });
+
+        let mut block: Vec<u16> = Vec::new();
+        for (k, v) in entries {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    /// Assigns a `CREATE_SUSPENDED` process to `job_handle` BEFORE calling `ResumeThread`.
+    ///
+    /// Fail-closed: if `AssignProcessToJobObject`, pre-resume cancellation check, or
+    /// `ResumeThread` fails, the suspended process is immediately terminated and reaped and
+    /// `Err(...)` is returned with ZERO fallback without Job confinement.
+    pub(crate) fn assign_raw_job_and_resume_or_terminate(
+        job_handle: RawHandle,
+        proc_handle: RawHandle,
+        thread_handle: RawHandle,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let assign_ok = unsafe { AssignProcessToJobObject(job_handle, proc_handle) };
+        if assign_ok == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateProcess(proc_handle, 1);
+                let _ = WaitForSingleObject(proc_handle, 3_000);
+            }
+            return Err(format!(
+                "将挂起终端进程绑定至 Windows Job Object 失败，已强制中止启动: {err}"
+            ));
+        }
+
+        // Re-check cancellation BEFORE resuming any instruction in the child shell.
+        if *cancel_rx.borrow() {
+            unsafe {
+                let _ = TerminateJobObject(job_handle, 1);
+                let _ = TerminateProcess(proc_handle, 1);
+                let _ = WaitForSingleObject(proc_handle, 3_000);
+            }
+            return Err("会话在启动终端期间已取消或撤销".to_string());
+        }
+
+        let prev_suspend_count = unsafe { ResumeThread(thread_handle) };
+        if prev_suspend_count == RESUME_THREAD_FAILED {
+            let err = io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateJobObject(job_handle, 1);
+                let _ = TerminateProcess(proc_handle, 1);
+                let _ = WaitForSingleObject(proc_handle, 3_000);
+            }
+            return Err(format!(
+                "恢复已绑定 Job Object 的终端主线程失败，已强制中止: {err}"
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn spawn_local_pty_blocking(
+        size: TerminalSize,
+        shell: String,
+        cwd: PathBuf,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<SpawnedPtyParts, String> {
+        if *cancel_rx.borrow() {
+            return Err("会话已取消或撤销".to_string());
+        }
+
+        // 1. Create the Windows Job Object (KILL_ON_JOB_CLOSE) FIRST — fail-closed if unavailable.
+        let job = OwnedJobHandle::create_kill_on_close()?;
+
+        // 2. Create anonymous ConPTY I/O pipes and instantiate the PseudoConsole.
+        let (pty_in_read, pty_in_write) = create_anonymous_pipe()?;
+        let (pty_out_read, pty_out_write) = create_anonymous_pipe()?;
+
+        let mut hpcon: RawHandle = INVALID_HANDLE_VALUE;
+        let hr = unsafe {
+            CreatePseudoConsole(
+                Coord {
+                    x: size.cols as i16,
+                    y: size.rows as i16,
+                },
+                pty_in_read.raw(),
+                pty_out_write.raw(),
+                0,
+                &mut hpcon,
+            )
+        };
+        // CRITICAL: Close the ConPTY-side pipe ends in this process immediately after
+        // CreatePseudoConsole duplicates them so ClosePseudoConsole cleanly signals EOF.
+        drop(pty_in_read);
+        drop(pty_out_write);
+
+        if hr != S_OK || hpcon.is_null() || hpcon == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "创建 Windows ConPTY 失败: HRESULT=0x{:08x}",
+                hr as u32
+            ));
+        }
+        let master = WinConPtyMaster { hpcon };
+
+        // 3. Attach HPCON via ProcThreadAttributeList + STARTUPINFOEXW.
+        let mut attr_list = ProcThreadAttrList::new_for_conpty(master.hpcon)?;
+        let mut si: StartupInfoExW = unsafe { mem::zeroed() };
+        si.startup_info.cb = mem::size_of::<StartupInfoExW>() as u32;
+        si.startup_info.dw_flags = STARTF_USESTDHANDLES;
+        si.startup_info.h_std_input = INVALID_HANDLE_VALUE;
+        si.startup_info.h_std_output = INVALID_HANDLE_VALUE;
+        si.startup_info.h_std_error = INVALID_HANDLE_VALUE;
+        si.lp_attribute_list = attr_list.as_mut_ptr();
+
+        let app_wide = encode_wide_nul(OsStr::new(&shell));
+        let quoted_cmd = format!("\"{shell}\"");
+        let mut cmd_wide = encode_wide_nul(OsStr::new(&quoted_cmd));
+        let cwd_wide = encode_wide_nul(cwd.as_os_str());
+        let mut env_block = build_unicode_env_block();
+
+        let mut pi: ProcessInformation = unsafe { mem::zeroed() };
+
+        // 4. Spawn shell process SUSPENDED so zero user-mode instructions run before Job assignment.
+        let created = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                env_block.as_mut_ptr() as *mut c_void,
+                cwd_wide.as_ptr(),
+                &mut si.startup_info,
+                &mut pi,
+            )
+        };
+        // Attribute list is only required across CreateProcessW.
+        drop(attr_list);
+
+        if created == 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!("以挂起模式启动本地 Shell `{shell}` 失败: {err}"));
+        }
+
+        let proc_handle = Arc::new(OwnedWinHandle(pi.h_process));
+        let thread_handle = OwnedWinHandle(pi.h_thread);
+        let pid = Some(pi.dw_process_id);
+
+        // 5. Assign the suspended process to the Job Object BEFORE ResumeThread (fail-closed!).
+        if let Err(err) = assign_raw_job_and_resume_or_terminate(
+            job.raw(),
+            proc_handle.raw(),
+            thread_handle.raw(),
+            &cancel_rx,
+        ) {
+            drop(thread_handle);
+            drop(master);
+            drop(proc_handle);
+            drop(job);
+            return Err(err);
+        }
+        drop(thread_handle);
+
+        let process_tree = ProcessTreeGuard::from_job(job);
+
+        // Final post-resume cancellation check to close any cancel-vs-resume race window.
+        if *cancel_rx.borrow() {
+            let reaped = AtomicBool::new(false);
+            process_tree.terminate_blocking(&reaped);
+            unsafe {
+                let _ = TerminateProcess(proc_handle.raw(), 1);
+            }
+            drop(master);
+            unsafe {
+                let _ = WaitForSingleObject(proc_handle.raw(), 3_000);
+            }
+            return Err("会话在启动终端期间已取消或撤销".to_string());
+        }
+
+        let reader_file = unsafe { File::from_raw_handle(pty_out_read.into_raw()) };
+        let writer_file = unsafe { File::from_raw_handle(pty_in_write.into_raw()) };
+
+        Ok(SpawnedPtyParts {
+            shell,
+            pid,
+            master: Box::new(master),
+            reader: Box::new(reader_file) as Box<dyn Read + Send>,
+            writer: Box::new(writer_file) as Box<dyn Write + Send>,
+            child: Box::new(WinConPtyChild {
+                proc_handle: Arc::clone(&proc_handle),
+            }),
+            killer: Box::new(WinConPtyKiller { proc_handle }),
+            process_tree,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_helpers_verify_fail_closed_and_job_membership() {
+        // 1. Fail-closed verification: spawn a suspended cmd.exe and pass a NULL/invalid job handle.
+        //    `assign_raw_job_and_resume_or_terminate` MUST fail AND immediately terminate the
+        //    suspended process (never falling back to an unconfined process).
+        let cmd_path = super::resolve_safe_shell(Some("cmd.exe")).expect("resolve cmd.exe");
+        let app_wide = encode_wide_nul(OsStr::new(&cmd_path));
+        let mut cmd_wide = encode_wide_nul(OsStr::new(&format!("\"{cmd_path}\" /c exit 0")));
+        let mut si: StartupInfoW = unsafe { mem::zeroed() };
+        si.cb = mem::size_of::<StartupInfoW>() as u32;
+        let mut pi: ProcessInformation = unsafe { mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                CREATE_SUSPENDED,
+                ptr::null_mut(),
+                ptr::null(),
+                &mut si,
+                &mut pi,
+            )
+        };
+        assert_ne!(ok, 0, "CreateProcessW(CREATE_SUSPENDED) failed");
+        let proc_h = OwnedWinHandle(pi.h_process);
+        let thread_h = OwnedWinHandle(pi.h_thread);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let err = assign_raw_job_and_resume_or_terminate(
+            ptr::null_mut(),
+            proc_h.raw(),
+            thread_h.raw(),
+            &cancel_rx,
+        )
+        .expect_err("null/invalid Job Object MUST fail closed");
+        assert!(
+            err.contains("Job Object"),
+            "expected Job Object fail-closed diagnostic, got: {err}"
+        );
+        // Suspended process MUST already be terminated (wait succeeds immediately with code 1).
+        let wait_status = unsafe { WaitForSingleObject(proc_h.raw(), 2_000) };
+        assert_eq!(
+            wait_status, WAIT_OBJECT_0,
+            "failed job assignment MUST terminate the suspended process immediately"
+        );
+        let mut exit_code = 0u32;
+        assert_ne!(unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) }, 0);
+        assert_eq!(exit_code, 1);
+
+        // 2. Positive verification: valid Job Object binds suspended process BEFORE ResumeThread,
+        //    and `IsProcessInJob` confirms mandatory membership.
+        let job = OwnedJobHandle::create_kill_on_close().expect("create Job Object");
+        let mut cmd_wide2 = encode_wide_nul(OsStr::new(&format!("\"{cmd_path}\" /c exit 0")));
+        let mut pi2: ProcessInformation = unsafe { mem::zeroed() };
+        let ok2 = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmd_wide2.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                CREATE_SUSPENDED,
+                ptr::null_mut(),
+                ptr::null(),
+                &mut si,
+                &mut pi2,
+            )
+        };
+        assert_ne!(ok2, 0, "second CreateProcessW(CREATE_SUSPENDED) failed");
+        let proc_h2 = OwnedWinHandle(pi2.h_process);
+        let thread_h2 = OwnedWinHandle(pi2.h_thread);
+
+        assign_raw_job_and_resume_or_terminate(
+            job.raw(),
+            proc_h2.raw(),
+            thread_h2.raw(),
+            &cancel_rx,
+        )
+        .expect("valid Job Object assignment + ResumeThread must succeed");
+
+        let mut in_job: i32 = 0;
+        let query_ok = unsafe { IsProcessInJob(proc_h2.raw(), job.raw(), &mut in_job) };
+        assert_ne!(query_ok, 0, "IsProcessInJob query failed");
+        assert_ne!(in_job, 0, "spawned process MUST be confined in our Job Object");
+
+        let wait_status2 = unsafe { WaitForSingleObject(proc_h2.raw(), 5_000) };
+        assert_eq!(wait_status2, WAIT_OBJECT_0, "resumed cmd /c exit 0 must finish");
+        let mut exit_code2 = 99u32;
+        assert_ne!(unsafe { GetExitCodeProcess(proc_h2.raw(), &mut exit_code2) }, 0);
+        assert_eq!(exit_code2, 0);
     }
 }
 
 #[cfg(unix)]
 mod process_tree {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+    use tokio::sync::watch;
+
+    use super::{SpawnedPtyParts, TerminalChild, TerminalKiller, TerminalMaster, TerminalSize};
 
     const SIGHUP: i32 = 1;
     const SIGKILL: i32 = 9;
@@ -729,9 +1369,122 @@ mod process_tree {
             let _ = self.terminate_fast(reaped);
         }
     }
+
+    struct UnixPtyMaster(Box<dyn MasterPty + Send>);
+
+    impl TerminalMaster for UnixPtyMaster {
+        fn resize(&self, size: TerminalSize) -> Result<(), String> {
+            self.0
+                .resize(PtySize {
+                    rows: size.rows,
+                    cols: size.cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|err| format!("调整终端尺寸失败: {err}"))
+        }
+    }
+
+    struct UnixPtyChild(Box<dyn Child + Send + Sync>);
+
+    impl TerminalChild for UnixPtyChild {
+        fn wait(&mut self) -> Result<Option<i32>, String> {
+            self.0
+                .wait()
+                .map(|status| Some(status.exit_code() as i32))
+                .map_err(|err| format!("等待终端进程退出失败: {err}"))
+        }
+    }
+
+    struct UnixPtyKiller(Box<dyn ChildKiller + Send + Sync>);
+
+    impl TerminalKiller for UnixPtyKiller {
+        fn kill(&mut self) {
+            let _ = self.0.kill();
+        }
+    }
+
+    pub(crate) fn spawn_local_pty_blocking(
+        size: TerminalSize,
+        shell: String,
+        cwd: PathBuf,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<SpawnedPtyParts, String> {
+        if *cancel_rx.borrow() {
+            return Err("会话已取消或撤销".to_string());
+        }
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: size.rows,
+                cols: size.cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| format!("创建本地 PTY 失败: {err}"))?;
+
+        let mut cmd = CommandBuilder::new(&shell);
+        cmd.cwd(&cwd);
+        cmd.env("TERM", "xterm-256color");
+
+        let child_res = pair.slave.spawn_command(cmd);
+        // CRITICAL: Drop slave immediately after spawning so Unix EOF refcounts work cleanly.
+        drop(pair.slave);
+
+        let mut child = child_res.map_err(|err| format!("启动本地 Shell `{shell}` 失败: {err}"))?;
+        let pid = child.process_id();
+        let mut killer = child.clone_killer();
+        let process_tree = ProcessTreeGuard::attach(pid);
+
+        if *cancel_rx.borrow() {
+            let reaped = AtomicBool::new(false);
+            process_tree.terminate_blocking(&reaped);
+            let _ = killer.kill();
+            drop(pair.master);
+            let _ = child.wait();
+            return Err("会话在启动终端期间已取消或撤销".to_string());
+        }
+
+        let reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(err) => {
+                let reaped = AtomicBool::new(false);
+                process_tree.terminate_blocking(&reaped);
+                let _ = killer.kill();
+                drop(pair.master);
+                let _ = child.wait();
+                return Err(format!("获取 PTY 输出句柄失败: {err}"));
+            }
+        };
+
+        let writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(err) => {
+                let reaped = AtomicBool::new(false);
+                process_tree.terminate_blocking(&reaped);
+                let _ = killer.kill();
+                drop(reader);
+                drop(pair.master);
+                let _ = child.wait();
+                return Err(format!("获取 PTY 输入句柄失败: {err}"));
+            }
+        };
+
+        Ok(SpawnedPtyParts {
+            shell,
+            pid,
+            master: Box::new(UnixPtyMaster(pair.master)),
+            reader,
+            writer,
+            child: Box::new(UnixPtyChild(child)),
+            killer: Box::new(UnixPtyKiller(killer)),
+            process_tree,
+        })
+    }
 }
 
-use process_tree::ProcessTreeGuard;
+use process_tree::{spawn_local_pty_blocking, ProcessTreeGuard};
 
 // ---------------------------------------------------------------------------
 // Active PTY terminal instance & lifecycle teardown
@@ -740,9 +1493,9 @@ use process_tree::ProcessTreeGuard;
 struct ActiveTerminal {
     terminal_id: Uuid,
     pid: Option<u32>,
-    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    master: Arc<Mutex<Option<Box<dyn TerminalMaster>>>>,
     writer_tx: Option<mpsc::Sender<Vec<u8>>>,
-    killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
+    killer: Arc<Mutex<Option<Box<dyn TerminalKiller>>>>,
     process_tree: Arc<ProcessTreeGuard>,
     shutdown_flag: Arc<AtomicBool>,
     reaped: Arc<AtomicBool>,
@@ -812,9 +1565,7 @@ impl ActiveTerminal {
                 if let Some(mut child_killer) =
                     killer.lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
-                    // Note: portable-pty 0.8.1's WinChildKiller::kill() has an inverted status
-                    // check for TerminateProcess; always invoke and ignore spurious Err.
-                    let _ = child_killer.kill();
+                    child_killer.kill();
                 }
             }
             let taken_master = master.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -873,7 +1624,7 @@ impl Drop for ActiveTerminal {
             if let Some(mut child_killer) =
                 self.killer.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
-                let _ = child_killer.kill();
+                child_killer.kill();
             }
         }
         if let Some(taken_master) = self.master.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -888,91 +1639,12 @@ impl Drop for ActiveTerminal {
 struct SpawnedPtyParts {
     shell: String,
     pid: Option<u32>,
-    master: Box<dyn MasterPty + Send>,
+    master: Box<dyn TerminalMaster>,
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    child: Box<dyn TerminalChild>,
+    killer: Box<dyn TerminalKiller>,
     process_tree: ProcessTreeGuard,
-}
-
-fn spawn_local_pty_blocking(
-    size: PtySize,
-    shell: String,
-    cwd: PathBuf,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<SpawnedPtyParts, String> {
-    if *cancel_rx.borrow() {
-        return Err("会话已取消或撤销".to_string());
-    }
-
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(size)
-        .map_err(|err| format!("创建本地 PTY/ConPTY 失败: {err}"))?;
-
-    let mut cmd = CommandBuilder::new(&shell);
-    cmd.cwd(&cwd);
-    cmd.env("TERM", "xterm-256color");
-
-    let child_res = pair.slave.spawn_command(cmd);
-    // CRITICAL: Drop slave immediately after spawning so Unix EOF / Windows ConPTY refcounts work cleanly.
-    drop(pair.slave);
-
-    let mut child = child_res.map_err(|err| format!("启动本地 Shell `{shell}` 失败: {err}"))?;
-    let pid = child.process_id();
-    let mut killer = child.clone_killer();
-
-    #[cfg(windows)]
-    let process_tree = ProcessTreeGuard::attach(pid, child.as_raw_handle());
-    #[cfg(unix)]
-    let process_tree = ProcessTreeGuard::attach(pid);
-
-    // Re-check cancellation immediately after spawning to close any cancel-vs-spawn race window.
-    if *cancel_rx.borrow() {
-        let reaped = AtomicBool::new(false);
-        process_tree.terminate_blocking(&reaped);
-        let _ = killer.kill();
-        drop(pair.master);
-        let _ = child.wait();
-        return Err("会话在启动终端期间已取消或撤销".to_string());
-    }
-
-    let reader = match pair.master.try_clone_reader() {
-        Ok(r) => r,
-        Err(err) => {
-            let reaped = AtomicBool::new(false);
-            process_tree.terminate_blocking(&reaped);
-            let _ = killer.kill();
-            drop(pair.master);
-            let _ = child.wait();
-            return Err(format!("获取 PTY 输出句柄失败: {err}"));
-        }
-    };
-
-    let writer = match pair.master.take_writer() {
-        Ok(w) => w,
-        Err(err) => {
-            let reaped = AtomicBool::new(false);
-            process_tree.terminate_blocking(&reaped);
-            let _ = killer.kill();
-            drop(reader);
-            drop(pair.master);
-            let _ = child.wait();
-            return Err(format!("获取 PTY 输入句柄失败: {err}"));
-        }
-    };
-
-    Ok(SpawnedPtyParts {
-        shell,
-        pid,
-        master: pair.master,
-        reader,
-        writer,
-        child,
-        killer,
-        process_tree,
-    })
 }
 
 enum SendOutcome {
@@ -1327,7 +1999,7 @@ impl BusinessModule for TerminalModule {
                             let waiter_internal_tx = internal_tx.clone();
                             let waiter_join = tokio::task::spawn_blocking(move || {
                                 let exit_code = match child.wait() {
-                                    Ok(status) => Some(status.exit_code() as i32),
+                                    Ok(code) => code,
                                     Err(_) => None,
                                 };
                                 waiter_reaped.store(true, Ordering::Release);
@@ -1497,9 +2169,7 @@ impl BusinessModule for TerminalModule {
                                 let Some(master) = guard.as_ref() else {
                                     return Err("终端已关闭".to_string());
                                 };
-                                master
-                                    .resize(size)
-                                    .map_err(|err| format!("调整终端尺寸失败: {err}"))
+                                master.resize(size)
                             })
                             .await;
 
@@ -1643,5 +2313,11 @@ mod tests {
             assert!(resolve_safe_shell(Some("powershell.exe")).is_ok());
             assert!(resolve_safe_shell(Some(r"\\attacker\share\cmd.exe")).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_suspended_spawn_assigns_job_before_resume_and_fails_closed() {
+        process_tree::test_helpers_verify_fail_closed_and_job_membership();
     }
 }

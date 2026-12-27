@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use linkpulse_proto::bus::validate_forward_target_port;
 use linkpulse_proto::{
     BusEnvelope, BusEventMessage, BusFrame, BusStreamKind, ForwardMessage, PortForwardRule,
 };
@@ -49,14 +50,23 @@ pub struct AllowedForwardTarget {
     pub port: u16,
 }
 
+fn validate_target_port_policy(port: u16) -> Result<(), FoundationError> {
+    validate_forward_target_port(port).map_err(|msg| {
+        if port == 0 {
+            FoundationError::InvalidInput(msg)
+        } else {
+            FoundationError::Unauthorized(msg)
+        }
+    })
+}
+
 impl AllowedForwardTarget {
     /// Creates and normalizes an explicit allowlisted `(host, port)` target.
+    ///
+    /// Rejects port `0` and all reserved LinkPulse / media-engine ports (`47984..=48010`,
+    /// `48100..=48299`) unconditionally.
     pub fn new(host: impl AsRef<str>, port: u16) -> Result<Self, FoundationError> {
-        if port == 0 {
-            return Err(FoundationError::InvalidInput(
-                "端口映射白名单目标端口不能为 0".to_string(),
-            ));
-        }
+        validate_target_port_policy(port)?;
         let normalized = normalize_target_host(host.as_ref())?;
         Ok(Self {
             host: normalized.canonical,
@@ -227,17 +237,18 @@ impl PortForwardPolicy {
         Ok(ip)
     }
 
-    /// Validates a remote TCP dial target against loopback and explicit `(host, port)` allowlists.
+    /// Validates a remote TCP dial target against reserved LinkPulse/engine ports, explicit
+    /// `(host, port)` allowlists, and loopback rules.
+    ///
+    /// Reserved control, bus, and media ports (`0`, `47984..=48010`, `48100..=48299`) are ALWAYS
+    /// rejected before EVERY allowlist and loopback decision, even if manually inserted into
+    /// `allowed_targets`.
     pub fn validate_target(
         &self,
         host: &str,
         port: u16,
     ) -> Result<ValidatedTarget, FoundationError> {
-        if port == 0 {
-            return Err(FoundationError::InvalidInput(
-                "转发目标端口不能为 0".to_string(),
-            ));
-        }
+        validate_target_port_policy(port)?;
         let normalized = normalize_target_host(host)?;
 
         let explicit_key = AllowedForwardTarget {
@@ -273,6 +284,7 @@ impl PortForwardPolicy {
     /// Validates all security-relevant fields of a [`PortForwardRule`].
     pub fn validate_rule(&self, rule: &PortForwardRule) -> Result<(), FoundationError> {
         validate_rule_id(&rule.id)?;
+        validate_target_port_policy(rule.remote_port)?;
         self.validate_local_bind(&rule.local_bind)?;
         self.validate_target(&rule.remote_host, rule.remote_port)?;
         Ok(())
@@ -630,12 +642,44 @@ impl Drop for ConnectionPermit {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RuleOwner {
+    owner_spki_sha256: String,
+    session_id: Uuid,
+}
+
+impl RuleOwner {
+    fn from_ctx(ctx: &BusinessContext) -> Self {
+        Self {
+            owner_spki_sha256: ctx.peer_spki_sha256.clone(),
+            session_id: ctx.session_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OwnedRuleKey {
+    owner: RuleOwner,
+    rule_id: String,
+}
+
+#[derive(Debug)]
+struct OwnedRuleEntry {
+    rule: PortForwardRule,
+    counters: Arc<AtomicRuleCounters>,
+}
+
 #[derive(Debug)]
 struct ForwardRuntimeState {
     policy: PortForwardPolicy,
     active_total: Arc<AtomicUsize>,
-    rules: RwLock<HashMap<String, PortForwardRule>>,
-    rule_stats: RwLock<HashMap<String, Arc<AtomicRuleCounters>>>,
+    /// Rules and their per-rule atomic counters live together under one bounded owner-scoped map
+    /// so counters can NEVER leak or accumulate independently of the bounded rule table.
+    rules: RwLock<HashMap<OwnedRuleKey, OwnedRuleEntry>>,
+    /// Reference count of active `Forward` logical streams per authenticated `(spki, session_id)`
+    /// owner so a secondary stream closing does not wipe rules belonging to an active sibling
+    /// stream of the same session, while session end or revocation cleans up all owned rules.
+    active_owner_streams: Mutex<HashMap<RuleOwner, usize>>,
 }
 
 impl ForwardRuntimeState {
@@ -644,42 +688,76 @@ impl ForwardRuntimeState {
             policy,
             active_total: Arc::new(AtomicUsize::new(0)),
             rules: RwLock::new(HashMap::new()),
-            rule_stats: RwLock::new(HashMap::new()),
+            active_owner_streams: Mutex::new(HashMap::new()),
         }
     }
 
-    fn get_or_create_rule_counters(&self, rule_id: &str) -> Arc<AtomicRuleCounters> {
-        if let Some(existing) = self
-            .rule_stats
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(rule_id)
-            .cloned()
-        {
-            return existing;
+    fn register_owner_stream(&self, owner: &RuleOwner) {
+        let mut guard = self
+            .active_owner_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(owner.clone()).or_insert(0) += 1;
+    }
+
+    fn release_owner_stream(&self, owner: &RuleOwner, force_cleanup_rules: bool) {
+        let should_cleanup = {
+            let mut guard = self
+                .active_owner_streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let remaining = match guard.get_mut(owner) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    *count
+                }
+                Some(_) => {
+                    guard.remove(owner);
+                    0
+                }
+                None => 0,
+            };
+            force_cleanup_rules || remaining == 0
+        };
+        if should_cleanup {
+            self.remove_all_rules_for_owner(owner);
         }
-        let mut guard = self.rule_stats.write().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            guard
-                .entry(rule_id.to_string())
-                .or_insert_with(|| Arc::new(AtomicRuleCounters::default())),
-        )
     }
 
-    fn rule_stats_snapshot(&self, rule_id: &str) -> Option<PortForwardStats> {
-        let guard = self.rule_stats.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(rule_id).map(|c| c.snapshot(rule_id))
+    fn remove_all_rules_for_owner(&self, owner: &RuleOwner) -> usize {
+        let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|k, _| &k.owner != owner);
+        before.saturating_sub(guard.len())
     }
 
-    fn aggregate_stats_snapshot(&self) -> PortForwardStats {
-        let guard = self.rule_stats.read().unwrap_or_else(|e| e.into_inner());
+    fn tracked_rule_count(&self) -> usize {
+        self.rules.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn rule_stats_for_owner(&self, owner: &RuleOwner, rule_id: &str) -> Option<PortForwardStats> {
+        let key = OwnedRuleKey {
+            owner: owner.clone(),
+            rule_id: rule_id.trim().to_string(),
+        };
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).map(|entry| entry.counters.snapshot(&key.rule_id))
+    }
+
+    fn aggregate_stats_for_owner(&self, owner: &RuleOwner) -> PortForwardStats {
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
         let mut active: u64 = 0;
         let mut tx: u64 = 0;
         let mut rx: u64 = 0;
-        for c in guard.values() {
-            active = active.saturating_add(c.active_connections.load(Ordering::SeqCst) as u64);
-            tx = tx.saturating_add(c.bytes_tx.load(Ordering::SeqCst));
-            rx = rx.saturating_add(c.bytes_rx.load(Ordering::SeqCst));
+        for (key, entry) in guard.iter() {
+            if &key.owner != owner {
+                continue;
+            }
+            active = active.saturating_add(
+                entry.counters.active_connections.load(Ordering::SeqCst) as u64,
+            );
+            tx = tx.saturating_add(entry.counters.bytes_tx.load(Ordering::SeqCst));
+            rx = rx.saturating_add(entry.counters.bytes_rx.load(Ordering::SeqCst));
         }
         PortForwardStats {
             rule_id: String::new(),
@@ -689,23 +767,60 @@ impl ForwardRuntimeState {
         }
     }
 
-    fn rules_snapshot(&self) -> Vec<PortForwardRule> {
-        let rules_guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
-        let stats_guard = self.rule_stats.read().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<PortForwardRule> = rules_guard
+    fn rule_stats_snapshot_any_owner(&self, rule_id: &str) -> Option<PortForwardStats> {
+        let target_id = rule_id.trim();
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let mut found = false;
+        let mut active: u64 = 0;
+        let mut tx: u64 = 0;
+        let mut rx: u64 = 0;
+        for (key, entry) in guard.iter() {
+            if key.rule_id != target_id {
+                continue;
+            }
+            found = true;
+            active = active.saturating_add(
+                entry.counters.active_connections.load(Ordering::SeqCst) as u64,
+            );
+            tx = tx.saturating_add(entry.counters.bytes_tx.load(Ordering::SeqCst));
+            rx = rx.saturating_add(entry.counters.bytes_rx.load(Ordering::SeqCst));
+        }
+        found.then(|| PortForwardStats {
+            rule_id: target_id.to_string(),
+            active_connections: active.min(u32::MAX as u64) as u32,
+            bytes_tx: tx,
+            bytes_rx: rx,
+        })
+    }
+
+    fn rules_snapshot_for_owner(&self, owner: &RuleOwner) -> Vec<PortForwardRule> {
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<PortForwardRule> = guard
+            .iter()
+            .filter(|(k, _)| &k.owner == owner)
+            .map(|(_, entry)| {
+                let mut r = entry.rule.clone();
+                let snap = entry.counters.snapshot(&r.id);
+                r.active_connections = snap.active_connections;
+                r.bytes_tx = snap.bytes_tx;
+                r.bytes_rx = snap.bytes_rx;
+                r
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    fn rules_snapshot_all(&self) -> Vec<PortForwardRule> {
+        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<PortForwardRule> = guard
             .values()
-            .cloned()
-            .map(|mut r| {
-                if let Some(counters) = stats_guard.get(&r.id) {
-                    let snap = counters.snapshot(&r.id);
-                    r.active_connections = snap.active_connections;
-                    r.bytes_tx = snap.bytes_tx;
-                    r.bytes_rx = snap.bytes_rx;
-                } else {
-                    r.active_connections = 0;
-                    r.bytes_tx = 0;
-                    r.bytes_rx = 0;
-                }
+            .map(|entry| {
+                let mut r = entry.rule.clone();
+                let snap = entry.counters.snapshot(&r.id);
+                r.active_connections = snap.active_connections;
+                r.bytes_tx = snap.bytes_tx;
+                r.bytes_rx = snap.bytes_rx;
                 r
             })
             .collect();
@@ -716,20 +831,29 @@ impl ForwardRuntimeState {
 
 struct HostConnEntry {
     rule_id: String,
-    connected: Arc<AtomicBool>,
     write_queue: Option<BoundedWriteQueue>,
     cancel_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 struct HostSessionGuard {
+    state: Arc<ForwardRuntimeState>,
+    owner: RuleOwner,
+    owner_released: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     connections: Arc<Mutex<HashMap<Uuid, HostConnEntry>>>,
     writer_task: Option<JoinHandle<()>>,
 }
 
 impl HostSessionGuard {
-    async fn shutdown_and_await(mut self) {
+    fn release_owner_once(&self, force_cleanup_rules: bool) {
+        if !self.owner_released.swap(true, Ordering::SeqCst) {
+            self.state
+                .release_owner_stream(&self.owner, force_cleanup_rules);
+        }
+    }
+
+    async fn shutdown_and_await(mut self, force_cleanup_rules: bool) {
         let _ = self.shutdown_tx.send_replace(true);
         let entries: Vec<HostConnEntry> = {
             let mut guard = self.connections.lock().unwrap_or_else(|e| e.into_inner());
@@ -745,6 +869,7 @@ impl HostSessionGuard {
             writer.abort();
             let _ = writer.await;
         }
+        self.release_owner_once(force_cleanup_rules);
     }
 }
 
@@ -763,6 +888,7 @@ impl Drop for HostSessionGuard {
         if let Some(writer) = self.writer_task.take() {
             writer.abort();
         }
+        self.release_owner_once(false);
     }
 }
 
@@ -795,14 +921,33 @@ impl PortMappingModule {
         self.state.active_total.load(Ordering::SeqCst)
     }
 
-    /// Returns live atomic stats for a specific `rule_id`, if ever tracked.
-    pub fn rule_stats(&self, rule_id: &str) -> Option<PortForwardStats> {
-        self.state.rule_stats_snapshot(rule_id)
+    /// Returns the total number of currently tracked owned rules (and 1:1 scoped counters).
+    pub fn tracked_rule_count(&self) -> usize {
+        self.state.tracked_rule_count()
     }
 
-    /// Returns the current rules list populated with live atomic counters.
+    /// Returns live atomic stats for a specific `rule_id` if currently active in the rule table.
+    pub fn rule_stats(&self, rule_id: &str) -> Option<PortForwardStats> {
+        self.state.rule_stats_snapshot_any_owner(rule_id)
+    }
+
+    /// Returns live atomic stats for a specific `(owner_spki_sha256, session_id, rule_id)` tuple.
+    pub fn rule_stats_for_session(
+        &self,
+        owner_spki_sha256: &str,
+        session_id: Uuid,
+        rule_id: &str,
+    ) -> Option<PortForwardStats> {
+        let owner = RuleOwner {
+            owner_spki_sha256: owner_spki_sha256.to_string(),
+            session_id,
+        };
+        self.state.rule_stats_for_owner(&owner, rule_id)
+    }
+
+    /// Returns the current rules list across active sessions populated with live atomic counters.
     pub fn rules_snapshot(&self) -> Vec<PortForwardRule> {
-        self.state.rules_snapshot()
+        self.state.rules_snapshot_all()
     }
 
     fn emit_notice_best_effort(ctx: &BusinessContext, message: String) {
@@ -848,15 +993,21 @@ impl PortMappingModule {
     fn handle_upsert_rule(
         &self,
         ctx: &BusinessContext,
+        owner: &RuleOwner,
         connections: &Arc<Mutex<HashMap<Uuid, HostConnEntry>>>,
         outbound: &OutboundBusSender,
         mut rule: PortForwardRule,
     ) -> Result<(), FoundationError> {
         if let Err(err) = self.state.policy.validate_rule(&rule) {
-            tracing::warn!(rule_id = %rule.id, error = %err, "Rejected invalid port forward rule");
+            tracing::warn!(
+                session_id = %owner.session_id,
+                rule_id = %rule.id,
+                error = %err,
+                "Rejected invalid port forward rule"
+            );
             Self::emit_notice_best_effort(ctx, format!("拒绝端口映射规则 {}: {err}", rule.id));
             return outbound.try_send_control(ForwardMessage::RulesSnapshot {
-                rules: self.state.rules_snapshot(),
+                rules: self.state.rules_snapshot_for_owner(owner),
             });
         }
 
@@ -873,6 +1024,11 @@ impl PortMappingModule {
         rule.local_bind = normalized_bind;
         rule.remote_host = validated_target.host;
 
+        let key = OwnedRuleKey {
+            owner: owner.clone(),
+            rule_id: rule.id.clone(),
+        };
+
         let mut should_close_existing_reason: Option<&'static str> = None;
         {
             let mut guard = self
@@ -880,7 +1036,7 @@ impl PortMappingModule {
                 .rules
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if !guard.contains_key(&rule.id) && guard.len() >= self.state.policy.max_rules {
+            if !guard.contains_key(&key) && guard.len() >= self.state.policy.max_rules {
                 Self::emit_notice_best_effort(
                     ctx,
                     format!(
@@ -890,53 +1046,86 @@ impl PortMappingModule {
                 );
                 drop(guard);
                 return outbound.try_send_control(ForwardMessage::RulesSnapshot {
-                    rules: self.state.rules_snapshot(),
+                    rules: self.state.rules_snapshot_for_owner(owner),
                 });
             }
-            if let Some(prev) = guard.get(&rule.id) {
+            if let Some(existing) = guard.get_mut(&key) {
                 if !rule.enabled {
                     should_close_existing_reason = Some("转发规则已禁用");
-                } else if prev.remote_host != rule.remote_host
-                    || prev.remote_port != rule.remote_port
+                } else if existing.rule.remote_host != rule.remote_host
+                    || existing.rule.remote_port != rule.remote_port
                 {
                     should_close_existing_reason = Some("转发规则目标地址已变更");
                 }
+                existing.rule = rule.clone();
+            } else {
+                guard.insert(
+                    key,
+                    OwnedRuleEntry {
+                        rule: rule.clone(),
+                        counters: Arc::new(AtomicRuleCounters::default()),
+                    },
+                );
             }
-            guard.insert(rule.id.clone(), rule.clone());
         }
-        let _ = self.state.get_or_create_rule_counters(&rule.id);
 
         if let Some(reason) = should_close_existing_reason {
             Self::close_connections_for_rule(connections, outbound, &rule.id, reason);
         }
 
         outbound.try_send_control(ForwardMessage::RulesSnapshot {
-            rules: self.state.rules_snapshot(),
+            rules: self.state.rules_snapshot_for_owner(owner),
         })
     }
 
     fn handle_remove_rule(
         &self,
+        ctx: &BusinessContext,
+        owner: &RuleOwner,
         connections: &Arc<Mutex<HashMap<Uuid, HostConnEntry>>>,
         outbound: &OutboundBusSender,
         rule_id: &str,
     ) -> Result<(), FoundationError> {
-        {
+        let normalized_id = rule_id.trim();
+        let key = OwnedRuleKey {
+            owner: owner.clone(),
+            rule_id: normalized_id.to_string(),
+        };
+        let removed = {
             let mut guard = self
                 .state
                 .rules
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.remove(rule_id);
+            guard.remove(&key)
+        };
+        if removed.is_some() {
+            Self::close_connections_for_rule(
+                connections,
+                outbound,
+                normalized_id,
+                "转发规则已删除",
+            );
+        } else {
+            tracing::warn!(
+                session_id = %owner.session_id,
+                rule_id = %normalized_id,
+                "Rejected removal of missing or foreign-owned port forward rule"
+            );
+            Self::emit_notice_best_effort(
+                ctx,
+                format!("拒绝删除不存在或不属于当前会话的端口映射规则: {normalized_id}"),
+            );
         }
-        Self::close_connections_for_rule(connections, outbound, rule_id, "转发规则已删除");
         outbound.try_send_control(ForwardMessage::RulesSnapshot {
-            rules: self.state.rules_snapshot(),
+            rules: self.state.rules_snapshot_for_owner(owner),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_open_stream(
         &self,
+        owner: &RuleOwner,
         connections: &Arc<Mutex<HashMap<Uuid, HostConnEntry>>>,
         outbound: &OutboundBusSender,
         session_shutdown_rx: &watch::Receiver<bool>,
@@ -952,11 +1141,20 @@ impl PortMappingModule {
                 error: Some(err.to_string()),
             });
         }
+        let normalized_rule_id = rule_id.trim().to_string();
 
         let validated_target = match self.state.policy.validate_target(&target_host, target_port) {
             Ok(target) => target,
             Err(err) => {
-                tracing::warn!(%conn_id, %rule_id, %target_host, target_port, error = %err, "Denied disallowed forward target");
+                tracing::warn!(
+                    session_id = %owner.session_id,
+                    %conn_id,
+                    rule_id = %normalized_rule_id,
+                    %target_host,
+                    target_port,
+                    error = %err,
+                    "Denied disallowed forward target"
+                );
                 return outbound.try_send_control(ForwardMessage::StreamOpened {
                     conn_id,
                     ok: false,
@@ -965,35 +1163,54 @@ impl PortMappingModule {
             }
         };
 
-        // If a rule with this ID exists, enforce enabled flag and target binding consistency.
-        {
+        // Require an existing, enabled rule owned by the caller's `(peer_spki_sha256, session_id)`
+        // whose `remote_host` and `remote_port` strictly match the requested target.
+        let rule_counters = {
+            let key = OwnedRuleKey {
+                owner: owner.clone(),
+                rule_id: normalized_rule_id.clone(),
+            };
             let rules_guard = self.state.rules.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(rule) = rules_guard.get(&rule_id) {
-                if !rule.enabled {
-                    return outbound.try_send_control(ForwardMessage::StreamOpened {
-                        conn_id,
-                        ok: false,
-                        error: Some(format!("转发规则 {rule_id} 未启用")),
-                    });
-                }
-                if rule.remote_host != validated_target.host
-                    || rule.remote_port != validated_target.port
-                {
-                    return outbound.try_send_control(ForwardMessage::StreamOpened {
-                        conn_id,
-                        ok: false,
-                        error: Some(format!(
-                            "目标 {}:{} 与规则 {} 绑定的 {}:{} 不一致",
-                            validated_target.host,
-                            validated_target.port,
-                            rule_id,
-                            rule.remote_host,
-                            rule.remote_port
-                        )),
-                    });
-                }
+            let Some(entry) = rules_guard.get(&key) else {
+                tracing::warn!(
+                    session_id = %owner.session_id,
+                    %conn_id,
+                    rule_id = %normalized_rule_id,
+                    "Denied OpenStream for missing or foreign-owned port forward rule"
+                );
+                return outbound.try_send_control(ForwardMessage::StreamOpened {
+                    conn_id,
+                    ok: false,
+                    error: Some(format!(
+                        "转发规则 {normalized_rule_id} 不存在或不属于当前会话"
+                    )),
+                });
+            };
+            if !entry.rule.enabled {
+                return outbound.try_send_control(ForwardMessage::StreamOpened {
+                    conn_id,
+                    ok: false,
+                    error: Some(format!("转发规则 {normalized_rule_id} 未启用")),
+                });
             }
-        }
+            if entry.rule.remote_host != validated_target.host
+                || entry.rule.remote_port != validated_target.port
+            {
+                return outbound.try_send_control(ForwardMessage::StreamOpened {
+                    conn_id,
+                    ok: false,
+                    error: Some(format!(
+                        "目标 {}:{} 与规则 {} 绑定的 {}:{} 不一致",
+                        validated_target.host,
+                        validated_target.port,
+                        normalized_rule_id,
+                        entry.rule.remote_host,
+                        entry.rule.remote_port
+                    )),
+                });
+            }
+            Arc::clone(&entry.counters)
+        };
 
         // Reject duplicate connection IDs before acquiring permits.
         {
@@ -1007,7 +1224,6 @@ impl PortMappingModule {
             }
         }
 
-        let rule_counters = self.state.get_or_create_rule_counters(&rule_id);
         let Some(permit) = ConnectionPermit::try_acquire(
             &self.state.active_total,
             self.state.policy.max_concurrent_connections,
@@ -1030,8 +1246,6 @@ impl PortMappingModule {
             self.state.policy.per_conn_write_buffer_bytes,
         );
         let (conn_cancel_tx, conn_cancel_rx) = watch::channel(false);
-        let connected = Arc::new(AtomicBool::new(false));
-        let connected_task = Arc::clone(&connected);
 
         let outbound_task = outbound.clone();
         let connections_task = Arc::clone(connections);
@@ -1050,7 +1264,6 @@ impl PortMappingModule {
                     validated_target,
                     connect_timeout,
                     data_chunk_bytes,
-                    connected_task,
                     rule_counters,
                     write_rx,
                     outbound_task,
@@ -1065,8 +1278,7 @@ impl PortMappingModule {
             guard.insert(
                 conn_id,
                 HostConnEntry {
-                    rule_id,
-                    connected,
+                    rule_id: normalized_rule_id,
                     write_queue: Some(write_queue),
                     cancel_tx: conn_cancel_tx,
                     task,
@@ -1137,31 +1349,41 @@ impl PortMappingModule {
         }
     }
 
+    fn handle_peer_half_close(
+        connections: &Arc<Mutex<HashMap<Uuid, HostConnEntry>>>,
+        conn_id: Uuid,
+    ) {
+        // Drop write_queue so any already-queued bytes flush to the remote TCP target and then
+        // `write_half.shutdown().await` sends TCP FIN while keeping the reverse read half open.
+        let mut guard = connections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&conn_id) {
+            entry.write_queue.take();
+        }
+    }
+
     fn handle_peer_close_stream(
         connections: &Arc<Mutex<HashMap<Uuid, HostConnEntry>>>,
         conn_id: Uuid,
     ) {
-        // If still dialing, cancel immediately; once connected, drop write_queue so any
-        // already-queued bytes flush to the remote target before shutting down the TCP socket.
+        // Full/abortive close tears down both directions immediately.
         let mut guard = connections.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(&conn_id) {
             entry.write_queue.take();
-            if !entry.connected.load(Ordering::SeqCst) {
-                let _ = entry.cancel_tx.send_replace(true);
-            }
+            let _ = entry.cancel_tx.send_replace(true);
         }
     }
 
     fn handle_stats_query(
         &self,
+        owner: &RuleOwner,
         outbound: &OutboundBusSender,
         rule_id: &str,
     ) -> Result<(), FoundationError> {
         let stats = if rule_id.is_empty() {
-            self.state.aggregate_stats_snapshot()
+            self.state.aggregate_stats_for_owner(owner)
         } else {
             self.state
-                .rule_stats_snapshot(rule_id)
+                .rule_stats_for_owner(owner, rule_id)
                 .unwrap_or_else(|| PortForwardStats {
                     rule_id: rule_id.to_string(),
                     active_connections: 0,
@@ -1184,7 +1406,6 @@ async fn run_host_tcp_connection(
     target: ValidatedTarget,
     connect_timeout: Duration,
     data_chunk_bytes: usize,
-    connected: Arc<AtomicBool>,
     rule_counters: Arc<AtomicRuleCounters>,
     mut write_rx: BoundedWriteReceiver,
     outbound: OutboundBusSender,
@@ -1237,7 +1458,6 @@ async fn run_host_tcp_connection(
     };
 
     let _ = tcp_stream.set_nodelay(true);
-    connected.store(true, Ordering::SeqCst);
     if outbound
         .send_control(
             ForwardMessage::StreamOpened {
@@ -1254,12 +1474,15 @@ async fn run_host_tcp_connection(
     }
 
     let (mut read_half, mut write_half) = tcp_stream.into_split();
-    let (writer_done_tx, mut writer_done_rx) = watch::channel(false);
-    let (reader_done_tx, mut reader_done_rx) = watch::channel(false);
+    // Only abnormal I/O errors abort the opposite direction; clean EOF propagates directionally
+    // via `ForwardMessage::HalfClose` so half-closed protocols drain completely.
+    let (error_abort_tx, error_abort_rx) = watch::channel(false);
 
     let counters_tx = Arc::clone(&rule_counters);
     let mut writer_cancel_rx = conn_cancel_rx.clone();
     let mut writer_session_rx = session_shutdown_rx.clone();
+    let mut writer_err_rx = error_abort_rx.clone();
+    let writer_err_tx = error_abort_tx.clone();
     let outbound_writer = outbound.clone();
 
     let writer_fut = async move {
@@ -1268,7 +1491,7 @@ async fn run_host_tcp_connection(
                 biased;
                 _ = wait_watch_true(&mut writer_session_rx) => break,
                 _ = wait_watch_true(&mut writer_cancel_rx) => break,
-                _ = wait_watch_true(&mut reader_done_rx) => break,
+                _ = wait_watch_true(&mut writer_err_rx) => break,
                 chunk = write_rx.recv() => chunk,
             };
             let Some(chunk) = maybe_chunk else {
@@ -1279,6 +1502,7 @@ async fn run_host_tcp_connection(
                 biased;
                 _ = wait_watch_true(&mut writer_session_rx) => break,
                 _ = wait_watch_true(&mut writer_cancel_rx) => break,
+                _ = wait_watch_true(&mut writer_err_rx) => break,
                 res = write_half.write_all(&chunk) => res,
             };
             match write_res {
@@ -1288,6 +1512,7 @@ async fn run_host_tcp_connection(
                         .fetch_add(chunk.len() as u64, Ordering::SeqCst);
                 }
                 Err(err) => {
+                    let _ = writer_err_tx.send_replace(true);
                     let _ = outbound_writer
                         .send_data(
                             ForwardMessage::CloseStream {
@@ -1301,12 +1526,13 @@ async fn run_host_tcp_connection(
                 }
             }
         }
-        let _ = writer_done_tx.send_replace(true);
     };
 
     let counters_rx = Arc::clone(&rule_counters);
     let mut reader_cancel_rx = conn_cancel_rx.clone();
     let mut reader_session_rx = session_shutdown_rx.clone();
+    let mut reader_err_rx = error_abort_rx;
+    let reader_err_tx = error_abort_tx;
     let outbound_reader = outbound.clone();
 
     let reader_fut = async move {
@@ -1316,19 +1542,13 @@ async fn run_host_tcp_connection(
                 biased;
                 _ = wait_watch_true(&mut reader_session_rx) => break,
                 _ = wait_watch_true(&mut reader_cancel_rx) => break,
-                _ = wait_watch_true(&mut writer_done_rx) => break,
+                _ = wait_watch_true(&mut reader_err_rx) => break,
                 res = read_half.read(&mut buf) => res,
             };
             match read_res {
                 Ok(0) => {
                     let _ = outbound_reader
-                        .send_data(
-                            ForwardMessage::CloseStream {
-                                conn_id,
-                                reason: Some("远端目标 TCP 已关闭".to_string()),
-                            },
-                            &mut reader_session_rx,
-                        )
+                        .send_data(ForwardMessage::HalfClose { conn_id }, &mut reader_session_rx)
                         .await;
                     break;
                 }
@@ -1343,10 +1563,12 @@ async fn run_host_tcp_connection(
                         .await
                         .is_err()
                     {
+                        let _ = reader_err_tx.send_replace(true);
                         break;
                     }
                 }
                 Err(err) => {
+                    let _ = reader_err_tx.send_replace(true);
                     let _ = outbound_reader
                         .send_data(
                             ForwardMessage::CloseStream {
@@ -1360,7 +1582,6 @@ async fn run_host_tcp_connection(
                 }
             }
         }
-        let _ = reader_done_tx.send_replace(true);
     };
 
     tokio::join!(writer_fut, reader_fut);
@@ -1390,6 +1611,9 @@ impl BusinessModule for PortMappingModule {
             )));
         }
 
+        let owner = RuleOwner::from_ctx(&ctx);
+        self.state.register_owner_stream(&owner);
+
         let (_kind, bus_tx, mut bus_rx) = stream.split();
         let (session_shutdown_tx, session_shutdown_rx) = watch::channel(false);
         let (outbound, writer_task) =
@@ -1398,6 +1622,9 @@ impl BusinessModule for PortMappingModule {
             Arc::new(Mutex::new(HashMap::new()));
 
         let guard = HostSessionGuard {
+            state: Arc::clone(&self.state),
+            owner: owner.clone(),
+            owner_released: AtomicBool::new(false),
             shutdown_tx: session_shutdown_tx,
             connections: Arc::clone(&connections),
             writer_task: Some(writer_task),
@@ -1429,14 +1656,14 @@ impl BusinessModule for PortMappingModule {
                     let step_res = match msg {
                         ForwardMessage::ListRules => outbound.try_send_control(
                             ForwardMessage::RulesSnapshot {
-                                rules: self.state.rules_snapshot(),
+                                rules: self.state.rules_snapshot_for_owner(&owner),
                             },
                         ),
                         ForwardMessage::UpsertRule { rule } => {
-                            self.handle_upsert_rule(&ctx, &connections, &outbound, rule)
+                            self.handle_upsert_rule(&ctx, &owner, &connections, &outbound, rule)
                         }
                         ForwardMessage::RemoveRule { rule_id } => {
-                            self.handle_remove_rule(&connections, &outbound, &rule_id)
+                            self.handle_remove_rule(&ctx, &owner, &connections, &outbound, &rule_id)
                         }
                         ForwardMessage::OpenStream {
                             rule_id,
@@ -1444,6 +1671,7 @@ impl BusinessModule for PortMappingModule {
                             target_host,
                             target_port,
                         } => self.handle_open_stream(
+                            &owner,
                             &connections,
                             &outbound,
                             &session_shutdown_rx,
@@ -1456,13 +1684,16 @@ impl BusinessModule for PortMappingModule {
                             self.handle_inbound_data(&connections, &outbound, conn_id, data_b64);
                             Ok(())
                         }
-                        ForwardMessage::CloseStream { conn_id, .. }
-                        | ForwardMessage::HalfClose { conn_id } => {
+                        ForwardMessage::HalfClose { conn_id } => {
+                            Self::handle_peer_half_close(&connections, conn_id);
+                            Ok(())
+                        }
+                        ForwardMessage::CloseStream { conn_id, .. } => {
                             Self::handle_peer_close_stream(&connections, conn_id);
                             Ok(())
                         }
                         ForwardMessage::Stats { rule_id, .. } => {
-                            self.handle_stats_query(&outbound, &rule_id)
+                            self.handle_stats_query(&owner, &outbound, &rule_id)
                         }
                         ForwardMessage::RulesSnapshot { .. }
                         | ForwardMessage::StreamOpened { .. } => Ok(()),
@@ -1475,7 +1706,8 @@ impl BusinessModule for PortMappingModule {
             }
         };
 
-        guard.shutdown_and_await().await;
+        let force_cleanup_rules = ctx.is_cancelled() || matches!(result, Err(FoundationError::Revoked(_)));
+        guard.shutdown_and_await(force_cleanup_rules).await;
         result
     }
 }
@@ -1886,12 +2118,8 @@ impl PortForwardClient {
         mut rule: PortForwardRule,
     ) -> Result<Vec<PortForwardRule>, FoundationError> {
         validate_rule_id(&rule.id)?;
+        validate_target_port_policy(rule.remote_port)?;
         let bind_ip = self.inner.policy.validate_local_bind(&rule.local_bind)?;
-        if rule.remote_port == 0 {
-            return Err(FoundationError::InvalidInput(
-                "转发目标端口不能为 0".to_string(),
-            ));
-        }
         let target = normalize_target_host(&rule.remote_host)?;
         rule.id = rule.id.trim().to_string();
         rule.local_bind = bind_ip.to_string();
@@ -1900,15 +2128,26 @@ impl PortForwardClient {
         self.rules_rpc(ForwardMessage::UpsertRule { rule }).await
     }
 
-    /// Stops any local listener for `rule_id` and removes the rule on the remote host.
+    /// Stops any local listener for `rule_id`, removes its client-side counters, and removes the
+    /// rule on the remote host.
     pub async fn remove_rule(
         &self,
         rule_id: impl Into<String>,
     ) -> Result<Vec<PortForwardRule>, FoundationError> {
         let rule_id = rule_id.into();
         validate_rule_id(&rule_id)?;
-        let _ = self.inner.stop_listener_for_rule(&rule_id).await;
-        self.rules_rpc(ForwardMessage::RemoveRule { rule_id }).await
+        let trimmed = rule_id.trim().to_string();
+        let _ = self.inner.stop_listener_for_rule(&trimmed).await;
+        {
+            let mut guard = self
+                .inner
+                .rule_stats
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&trimmed);
+        }
+        self.rules_rpc(ForwardMessage::RemoveRule { rule_id: trimmed })
+            .await
     }
 
     /// Queries authoritative live atomic stats from the remote [`PortMappingModule`].
@@ -1995,8 +2234,8 @@ impl PortForwardClient {
         }
     }
 
-    /// Binds a local loopback TCP listener for `rule` and multiplexes accepted TCP connections
-    /// onto the underlying `Forward` [`BusStream`].
+    /// Binds a local loopback TCP listener for `rule`, registers the rule with the remote host,
+    /// and multiplexes accepted TCP connections onto the underlying `Forward` [`BusStream`].
     pub async fn start_listener(
         &self,
         rule: &PortForwardRule,
@@ -2005,12 +2244,8 @@ impl PortForwardClient {
             return Err(FoundationError::Revoked("端口转发客户端已关闭".to_string()));
         }
         validate_rule_id(&rule.id)?;
+        validate_target_port_policy(rule.remote_port)?;
         let bind_ip = self.inner.policy.validate_local_bind(&rule.local_bind)?;
-        if rule.remote_port == 0 {
-            return Err(FoundationError::InvalidInput(
-                "转发目标端口不能为 0".to_string(),
-            ));
-        }
         let target = normalize_target_host(&rule.remote_host)?;
         let rule_id = rule.id.trim().to_string();
 
@@ -2026,6 +2261,14 @@ impl PortForwardClient {
                 ))
             })?;
         let local_addr = listener.local_addr()?;
+
+        // Register the rule with the remote host so `OpenStream` finds the caller-owned rule.
+        let mut synced_rule = rule.clone();
+        synced_rule.id = rule_id.clone();
+        synced_rule.local_bind = bind_ip.to_string();
+        synced_rule.local_port = local_addr.port();
+        synced_rule.remote_host = target.canonical.clone();
+        let _ = self.upsert_rule(synced_rule).await?;
 
         let _ = self.inner.get_or_create_rule_counters(&rule_id);
         let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -2353,12 +2596,15 @@ async fn run_client_tcp_connection(
     }
 
     let (mut read_half, mut write_half) = tcp_stream.into_split();
-    let (writer_done_tx, mut writer_done_rx) = watch::channel(false);
-    let (reader_done_tx, mut reader_done_rx) = watch::channel(false);
+    // Only abnormal I/O errors abort the opposite direction; clean EOF propagates directionally
+    // via `ForwardMessage::HalfClose` so half-closed protocols drain completely.
+    let (error_abort_tx, error_abort_rx) = watch::channel(false);
 
     let counters_rx = Arc::clone(&rule_counters);
     let mut writer_cancel_rx = conn_cancel_rx.clone();
     let mut writer_shutdown_rx = shutdown_rx.clone();
+    let mut writer_err_rx = error_abort_rx.clone();
+    let writer_err_tx = error_abort_tx.clone();
     let outbound_writer = inner.outbound.clone();
 
     let writer_fut = async move {
@@ -2367,7 +2613,7 @@ async fn run_client_tcp_connection(
                 biased;
                 _ = wait_watch_true(&mut writer_shutdown_rx) => break,
                 _ = wait_watch_true(&mut writer_cancel_rx) => break,
-                _ = wait_watch_true(&mut reader_done_rx) => break,
+                _ = wait_watch_true(&mut writer_err_rx) => break,
                 chunk = write_rx.recv() => chunk,
             };
             let Some(chunk) = maybe_chunk else {
@@ -2378,6 +2624,7 @@ async fn run_client_tcp_connection(
                 biased;
                 _ = wait_watch_true(&mut writer_shutdown_rx) => break,
                 _ = wait_watch_true(&mut writer_cancel_rx) => break,
+                _ = wait_watch_true(&mut writer_err_rx) => break,
                 res = write_half.write_all(&chunk) => res,
             };
             match write_res {
@@ -2387,6 +2634,7 @@ async fn run_client_tcp_connection(
                         .fetch_add(chunk.len() as u64, Ordering::SeqCst);
                 }
                 Err(err) => {
+                    let _ = writer_err_tx.send_replace(true);
                     let _ = outbound_writer
                         .send_data(
                             ForwardMessage::CloseStream {
@@ -2400,12 +2648,13 @@ async fn run_client_tcp_connection(
                 }
             }
         }
-        let _ = writer_done_tx.send_replace(true);
     };
 
     let counters_tx = Arc::clone(&rule_counters);
     let mut reader_cancel_rx = conn_cancel_rx.clone();
     let mut reader_shutdown_rx = shutdown_rx.clone();
+    let mut reader_err_rx = error_abort_rx;
+    let reader_err_tx = error_abort_tx;
     let outbound_reader = inner.outbound.clone();
     let chunk_size = inner.policy.data_chunk_bytes;
 
@@ -2416,17 +2665,14 @@ async fn run_client_tcp_connection(
                 biased;
                 _ = wait_watch_true(&mut reader_shutdown_rx) => break,
                 _ = wait_watch_true(&mut reader_cancel_rx) => break,
-                _ = wait_watch_true(&mut writer_done_rx) => break,
+                _ = wait_watch_true(&mut reader_err_rx) => break,
                 res = read_half.read(&mut buf) => res,
             };
             match read_res {
                 Ok(0) => {
                     let _ = outbound_reader
                         .send_data(
-                            ForwardMessage::CloseStream {
-                                conn_id,
-                                reason: Some("本地 TCP 客户端已关闭".to_string()),
-                            },
+                            ForwardMessage::HalfClose { conn_id },
                             &mut reader_shutdown_rx,
                         )
                         .await;
@@ -2443,10 +2689,12 @@ async fn run_client_tcp_connection(
                         .await
                         .is_err()
                     {
+                        let _ = reader_err_tx.send_replace(true);
                         break;
                     }
                 }
                 Err(err) => {
+                    let _ = reader_err_tx.send_replace(true);
                     let _ = outbound_reader
                         .send_data(
                             ForwardMessage::CloseStream {
@@ -2460,7 +2708,6 @@ async fn run_client_tcp_connection(
                 }
             }
         }
-        let _ = reader_done_tx.send_replace(true);
     };
 
     tokio::join!(writer_fut, reader_fut);
@@ -2555,12 +2802,19 @@ async fn run_client_demux(
                     );
                 }
             }
-            ForwardMessage::CloseStream { conn_id, .. }
-            | ForwardMessage::HalfClose { conn_id } => {
+            ForwardMessage::HalfClose { conn_id } => {
                 let mut guard = inner.connections.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = guard.get_mut(&conn_id) {
-                    // Drop write queue so buffered Data drains to local TCP before closing.
+                    // Drop write queue so buffered Data drains to local TCP and write_half.shutdown()
+                    // sends TCP FIN while keeping the reverse read half open.
                     entry.write_queue.take();
+                }
+            }
+            ForwardMessage::CloseStream { conn_id, .. } => {
+                let mut guard = inner.connections.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&conn_id) {
+                    entry.write_queue.take();
+                    let _ = entry.cancel_tx.send_replace(true);
                 }
             }
             ForwardMessage::Stats {
@@ -2693,5 +2947,89 @@ mod tests {
         assert!(strict.validate_target("127.0.0.1", 9001).is_ok());
         assert!(strict.validate_target("127.0.0.1", 9002).is_err());
         assert!(strict.validate_target("::1", 9001).is_err());
+    }
+
+    #[test]
+    fn reserved_linkpulse_and_engine_ports_are_always_rejected_before_allowlist_and_loopback() {
+        let reserved_ports = [
+            0u16, 47984, 47989, 48010, 48100, 48150, 48191, 48192, 48210, 48299,
+        ];
+        let default_policy = PortForwardPolicy::default();
+
+        for port in reserved_ports {
+            // 1. Default loopback policy MUST reject reserved ports on IPv4 & IPv6 loopback.
+            assert!(
+                default_policy.validate_target("127.0.0.1", port).is_err(),
+                "loopback 127.0.0.1:{port} MUST be rejected"
+            );
+            assert!(
+                default_policy.validate_target("::1", port).is_err(),
+                "loopback [::1]:{port} MUST be rejected"
+            );
+
+            // 2. Explicit allowlist builders MUST reject reserved ports.
+            assert!(
+                AllowedForwardTarget::new("127.0.0.1", port).is_err(),
+                "AllowedForwardTarget::new(127.0.0.1, {port}) MUST fail"
+            );
+            assert!(
+                PortForwardPolicy::default()
+                    .with_allowed_target("127.0.0.1", port)
+                    .is_err(),
+                "with_allowed_target(127.0.0.1, {port}) MUST fail"
+            );
+            assert!(
+                PortForwardPolicy::strict_allowlist([("127.0.0.1", port)]).is_err(),
+                "strict_allowlist([(127.0.0.1, {port})]) MUST fail"
+            );
+
+            // 3. Even if a caller manually bypasses AllowedForwardTarget::new and injects a
+            //    reserved port directly into `allowed_targets`, validate_target and validate_rule
+            //    MUST STILL reject it before checking `allowed_targets` or loopback!
+            let mut bypassed = PortForwardPolicy::default();
+            bypassed.allowed_targets.insert(AllowedForwardTarget {
+                host: "127.0.0.1".to_string(),
+                port,
+            });
+            bypassed.allowed_targets.insert(AllowedForwardTarget {
+                host: "192.168.1.50".to_string(),
+                port,
+            });
+            assert!(
+                bypassed.validate_target("127.0.0.1", port).is_err(),
+                "manually allowlisted 127.0.0.1:{port} MUST still be rejected"
+            );
+            assert!(
+                bypassed.validate_target("192.168.1.50", port).is_err(),
+                "manually allowlisted 192.168.1.50:{port} MUST still be rejected"
+            );
+
+            let rule = PortForwardRule {
+                id: format!("r-{port}"),
+                name: format!("rule-{port}"),
+                local_bind: "127.0.0.1".to_string(),
+                local_port: 0,
+                remote_host: "127.0.0.1".to_string(),
+                remote_port: port,
+                enabled: true,
+                active_connections: 0,
+                bytes_tx: 0,
+                bytes_rx: 0,
+            };
+            assert!(
+                bypassed.validate_rule(&rule).is_err(),
+                "validate_rule for reserved port {port} MUST fail"
+            );
+        }
+
+        // Adjacent boundary ports outside reserved ranges remain permitted on loopback.
+        for allowed_port in [47983u16, 48011, 48099, 48300] {
+            assert!(
+                default_policy
+                    .validate_target("127.0.0.1", allowed_port)
+                    .is_ok(),
+                "boundary port {allowed_port} should remain allowed"
+            );
+        }
     }
 }
