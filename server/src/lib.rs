@@ -1,6 +1,9 @@
+pub mod assist;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod partners;
+pub mod relay;
 pub mod routes;
 pub mod ws;
 
@@ -111,7 +114,13 @@ pub fn build_router(state: AppState) -> Router {
         .allow_origin(AllowOrigin::predicate(move |origin, _| {
             is_allowed_cors_origin(origin, &extra_origins)
         }))
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([AUTHORIZATION, CONTENT_TYPE, qr_header.clone()])
         .expose_headers([qr_header]);
 
@@ -156,6 +165,9 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::revoke_session),
         )
         .route("/ws/v1/signal", get(ws::ws_signal_handler))
+        .merge(assist::routes())
+        .merge(partners::routes())
+        .merge(relay::routes())
         .layer(cors)
         .layer(trace_layer)
         .with_state(state)

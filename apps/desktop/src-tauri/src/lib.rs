@@ -317,6 +317,8 @@ pub(crate) struct DesktopState {
     pub(crate) secret_vault: Arc<dyn SecretVault>,
     #[allow(dead_code)]
     pub(crate) transfer_sink: Arc<dyn TransferSink>,
+    #[allow(dead_code)]
+    pub(crate) business: Arc<business_commands::BusinessRuntime>,
 }
 
 impl DesktopState {
@@ -1738,6 +1740,7 @@ fn parse_pair_input(target_addr: Option<&str>, raw_code: &str) -> Result<ParsedP
 /// - Keeps `DesktopState.transfer_sink` populated (`NoopTransferSink`) ready for Wave 2 activation;
 /// - Passes `None` to `LiveStreamingController` while the placeholder sink is active so
 ///   `NativePlayerConfig.on_file_drop` stays `None` and never exposes a broken drop target.
+#[allow(dead_code)]
 fn build_desktop_transfer_wiring() -> (Arc<dyn TransferSink>, Option<Arc<dyn TransferSink>>) {
     let state_sink: Arc<dyn TransferSink> = Arc::new(NoopTransferSink);
     (state_sink, None)
@@ -1813,7 +1816,8 @@ pub fn run() {
                 Arc::clone(&credential_store),
             ))
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
-            let (transfer_sink, active_file_drop_sink) = build_desktop_transfer_wiring();
+            let business = Arc::new(business_commands::BusinessRuntime::new(data_dir.clone()));
+            let (transfer_sink, active_file_drop_sink) = business.transfer_wiring();
             let streaming = Arc::new(LiveStreamingController::new(
                 client_identity,
                 credential_store,
@@ -2006,6 +2010,7 @@ pub fn run() {
                 trust_store,
                 secret_vault,
                 transfer_sink,
+                business,
             });
 
             tray_lifecycle::setup_tray(app)?;
@@ -2047,6 +2052,43 @@ pub fn run() {
             start_remote_session,
             stop_remote_session,
             wake_device,
+            business_commands::terminal_open,
+            business_commands::terminal_write,
+            business_commands::terminal_resize,
+            business_commands::terminal_close,
+            business_commands::port_forward_list,
+            business_commands::port_forward_upsert,
+            business_commands::port_forward_remove,
+            business_commands::clipboard_get_state,
+            business_commands::clipboard_sync_text,
+            business_commands::clipboard_offer_files,
+            business_commands::clipboard_request_files,
+            business_commands::file_transfer_list_dir,
+            business_commands::file_transfer_list_queue,
+            business_commands::file_transfer_start,
+            business_commands::file_transfer_pause,
+            business_commands::file_transfer_resume,
+            business_commands::file_transfer_cancel,
+            business_commands::send_float_set_visible,
+            business_commands::send_float_enqueue_drop,
+            business_commands::assist_get_identity,
+            business_commands::assist_set_config,
+            business_commands::assist_create_ticket,
+            business_commands::assist_redeem,
+            business_commands::assist_revoke_ticket,
+            business_commands::favorite_list,
+            business_commands::favorite_add,
+            business_commands::favorite_remove,
+            business_commands::device_remark_list,
+            business_commands::device_remark_set,
+            business_commands::device_remark_remove,
+            business_commands::desktop_prefs_get,
+            business_commands::desktop_prefs_update,
+            business_commands::client_lock_status,
+            business_commands::client_lock_set_password,
+            business_commands::client_lock_verify,
+            business_commands::client_lock_clear,
+            business_commands::client_lock_now,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LinkPulse desktop application");

@@ -439,13 +439,14 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
             .expect("start controller engine");
     let mut ctrl_rx = controller.subscribe();
 
-    controller
+    let ctrl_auth = controller
         .login(
             "workstation@linkpulse.dev".to_string(),
             "strong-pass-123".to_string(),
         )
         .await
         .expect("controller login");
+    let ctrl_access_token = ctrl_auth.access_token.clone();
 
     // Wait until controller sees Windows Host online
     wait_for_condition(
@@ -459,9 +460,12 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
     )
     .await;
 
-    // 3. Controller requests SessionGrant with client_cert_pem -> triggers SilentPairReceived on Host
-    let client_cert =
-        "-----BEGIN CERTIFICATE-----\nMACBOOK_CLIENT_CERT_PEM\n-----END CERTIFICATE-----\n";
+    // 3. Controller requests SessionGrant with a real X.509 client_cert_pem -> triggers SilentPairReceived on Host
+    let ctrl_tls_id =
+        linkpulse_core::foundation::tls::generate_self_signed_identity("macbook-pro", &["localhost"])
+            .expect("generate controller self-signed X.509 identity");
+    let client_cert = ctrl_tls_id.cert_pem.clone().expect("controller cert pem");
+    let client_spki = ctrl_tls_id.spki_sha256.clone();
     let (grant, _route) = controller
         .request_session_grant(&SessionRequest {
             target_device_id: host_device_id.clone(),
@@ -471,10 +475,10 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
             client_width: 2560,
             client_height: 1600,
             client_fps: 120,
-            client_cert_pem: Some(client_cert.to_string()),
+            client_cert_pem: Some(client_cert.clone()),
             client_unique_id: Some("0123456789abcdef".to_string()),
             client_name: Some("MacBook Pro".to_string()),
-            controller_spki_sha256: None,
+            controller_spki_sha256: Some(client_spki.clone()),
             requested_permissions: None,
         })
         .await
@@ -514,7 +518,20 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
     assert_eq!(state_doc["root"]["named_devices"][0]["uuid"], "0123456789abcdef");
     assert_eq!(state_doc["root"]["named_devices"][0]["name"], "MacBook Pro");
 
-    // 4. Controller triggers zero-PIN silent pairing via SilentPairPinRequested
+    // 4. Consume the SPKI-bound SessionGrant first (P0 security invariant), then trigger zero-PIN silent pairing
+    let http = reqwest::Client::new();
+    let consume1 = http
+        .post(format!("{server_url}/api/v1/sessions/{}/consume", grant.session_id))
+        .bearer_auth(&ctrl_access_token)
+        .json(&linkpulse_proto::ConsumeSessionRequest {
+            token: grant.token.clone(),
+            controller_spki_sha256: Some(client_spki.clone()),
+        })
+        .send()
+        .await
+        .expect("consume grant 1");
+    assert!(consume1.status().is_success(), "consume grant 1 should succeed");
+
     controller
         .send_signaling(SignalingMessage::SilentPairPinRequested {
             session_id: grant.session_id,
@@ -605,7 +622,7 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
     )
     .await;
 
-    // Trigger another PIN pairing on the zero-flag restarted host via an authorized SessionGrant
+    // Trigger another PIN pairing on the zero-flag restarted host via an authorized + consumed SessionGrant
     let (grant2, _route2) = controller
         .request_session_grant(&SessionRequest {
             target_device_id: host_device_id.clone(),
@@ -618,11 +635,22 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
             client_cert_pem: None,
             client_unique_id: Some("0123456789abcdef".to_string()),
             client_name: Some("MacBook Pro".to_string()),
-            controller_spki_sha256: None,
+            controller_spki_sha256: Some(client_spki.clone()),
             requested_permissions: None,
         })
         .await
         .expect("request second session grant");
+    let consume2 = http
+        .post(format!("{server_url}/api/v1/sessions/{}/consume", grant2.session_id))
+        .bearer_auth(&ctrl_access_token)
+        .json(&linkpulse_proto::ConsumeSessionRequest {
+            token: grant2.token.clone(),
+            controller_spki_sha256: Some(client_spki.clone()),
+        })
+        .send()
+        .await
+        .expect("consume grant 2");
+    assert!(consume2.status().is_success(), "consume grant 2 should succeed");
     let session2 = grant2.session_id;
     controller
         .send_signaling(SignalingMessage::SilentPairPinRequested {
@@ -700,7 +728,7 @@ async fn end_to_end_silent_pairing_reports_apollo_auth_failure_cleanly() {
     let host_device_id = host_runtime.local_host_state().device_id.clone();
 
     let mut ctrl_cfg = EngineConfig::new(temp_root.join("ctrl-data"));
-    ctrl_cfg.server_url_override = Some(server_url);
+    ctrl_cfg.server_url_override = Some(server_url.clone());
     ctrl_cfg.enable_mdns = false;
     ctrl_cfg.rtt_probe_interval = Duration::from_secs(10);
 
@@ -709,13 +737,14 @@ async fn end_to_end_silent_pairing_reports_apollo_auth_failure_cleanly() {
             .await
             .expect("start controller");
     let mut ctrl_rx = controller.subscribe();
-    controller
+    let ctrl_auth = controller
         .login(
             "authfail@linkpulse.dev".to_string(),
             "strong-pass-123".to_string(),
         )
         .await
         .expect("controller login");
+    let ctrl_access_token = ctrl_auth.access_token.clone();
 
     wait_for_condition(
         || {
@@ -728,6 +757,9 @@ async fn end_to_end_silent_pairing_reports_apollo_auth_failure_cleanly() {
     )
     .await;
 
+    let ctrl_tls_id =
+        linkpulse_core::foundation::tls::generate_self_signed_identity("macbook-401", &["localhost"])
+            .expect("generate controller self-signed identity");
     let (grant, _route) = controller
         .request_session_grant(&SessionRequest {
             target_device_id: host_device_id.clone(),
@@ -740,11 +772,22 @@ async fn end_to_end_silent_pairing_reports_apollo_auth_failure_cleanly() {
             client_cert_pem: None,
             client_unique_id: Some("fedcba9876543210".to_string()),
             client_name: Some("MacBook Pro".to_string()),
-            controller_spki_sha256: None,
+            controller_spki_sha256: Some(ctrl_tls_id.spki_sha256.clone()),
             requested_permissions: None,
         })
         .await
         .expect("request session grant before silent pair PIN");
+    let consume_res = reqwest::Client::new()
+        .post(format!("{server_url}/api/v1/sessions/{}/consume", grant.session_id))
+        .bearer_auth(&ctrl_access_token)
+        .json(&linkpulse_proto::ConsumeSessionRequest {
+            token: grant.token.clone(),
+            controller_spki_sha256: Some(ctrl_tls_id.spki_sha256.clone()),
+        })
+        .send()
+        .await
+        .expect("consume grant before silent pair PIN");
+    assert!(consume_res.status().is_success(), "consume grant should succeed");
     let session_id = grant.session_id;
     controller
         .send_signaling(SignalingMessage::SilentPairPinRequested {

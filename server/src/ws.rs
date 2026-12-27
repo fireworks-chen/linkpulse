@@ -820,9 +820,13 @@ async fn handle_client_message(
                 );
                 return;
             }
-            if let Err(reason) =
-                verify_active_grant_for_target(state, user_id, session_id, &target_device_id)
-            {
+            if let Err(reason) = verify_active_grant_for_target(
+                state,
+                user_id,
+                session_id,
+                &target_device_id,
+                &method,
+            ) {
                 tracing::warn!(
                     %user_id,
                     %conn_id,
@@ -947,6 +951,7 @@ fn verify_active_grant_for_target(
     user_id: &str,
     session_id: Uuid,
     target_device_id: &str,
+    method: &str,
 ) -> Result<crate::db::SessionGrantRecord, String> {
     let grant = state
         .db
@@ -966,7 +971,11 @@ fn verify_active_grant_for_target(
     if grant.expires_at <= Utc::now() {
         return Err("会话授权已过期，拒绝静默配对请求".to_string());
     }
-    if !grant.consumed || !grant.pin_pair_claimed {
+    if method == "apollo_state_json" {
+        if grant.controller_spki_sha256.is_none() {
+            return Err("会话授权未绑定客户端证书指纹，拒绝广播状态注入结果".to_string());
+        }
+    } else if !grant.consumed || !grant.pin_pair_claimed {
         return Err("会话授权尚未领取静默配对资格，拒绝广播配对结果".to_string());
     }
     Ok(grant)
