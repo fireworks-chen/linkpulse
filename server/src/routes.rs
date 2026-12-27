@@ -699,7 +699,7 @@ pub async fn consume_session(
         target_device_id: consumed.target_device_id,
         controller_spki_sha256: consumed.controller_spki_sha256,
         allowed_permissions: consumed.allowed_permissions,
-        expires_at: None,
+        expires_at: Some(consumed.expires_at),
     }))
 }
 
@@ -716,7 +716,10 @@ pub async fn revoke_session(
             .map_err(|err| ApiError::BadRequest(format!("撤权请求格式无效: {err}")))?
     };
 
-    let Some(target_device_id) = state.db.revoke_session_grant(session_id, &user.user_id)? else {
+    let Some((owner_user_id, target_device_id)) = state
+        .db
+        .revoke_session_grant_with_owner(session_id, &user.user_id)?
+    else {
         return Err(ApiError::NotFound(
             "会话授权不存在或不属于当前账号".to_string(),
         ));
@@ -725,7 +728,7 @@ pub async fn revoke_session(
     let notified = state
         .hub
         .notify_session_grant_revoked(
-            &user.user_id,
+            &owner_user_id,
             &target_device_id,
             session_id,
             None,
@@ -734,7 +737,8 @@ pub async fn revoke_session(
         .await;
 
     tracing::info!(
-        user_id = %user.user_id,
+        caller_user_id = %user.user_id,
+        owner_user_id = %owner_user_id,
         %session_id,
         %target_device_id,
         notified,
@@ -750,21 +754,8 @@ pub async fn revoke_session(
 }
 
 fn resolve_session_permissions(req: &SessionRequest) -> Result<SessionPermission, ApiError> {
-    if req.view_only {
-        return Ok(SessionPermission::view_only());
-    }
-    match req.requested_permissions {
-        None => Ok(SessionPermission::control_only()),
-        Some(mut requested) => {
-            if !requested.view {
-                requested.input = false;
-            }
-            if !requested.view && !requested.tools.has_any() {
-                return Err(ApiError::BadRequest("请求的会话权限不能为空".to_string()));
-            }
-            Ok(requested)
-        }
-    }
+    SessionPermission::resolve_requested(req.view_only, req.requested_permissions)
+        .ok_or_else(|| ApiError::BadRequest("请求的会话权限不能为空".to_string()))
 }
 
 pub async fn wake_device(

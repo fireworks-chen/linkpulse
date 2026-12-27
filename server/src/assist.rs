@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration as StdDuration,
 };
@@ -236,91 +236,29 @@ impl AssistStore {
         Self::init(conn)
     }
 
-    fn open_default() -> Self {
-        match resolve_sqlite_path() {
-            Some(path) => match Self::open(&path) {
-                Ok(store) => store,
-                Err(err) => {
-                    tracing::error!(error = %err, ?path, "Failed to open file-backed AssistStore; falling back to in-memory SQLite");
-                    Self::open_in_memory().expect("in-memory assist sqlite")
-                }
-            },
-            None => Self::open_in_memory().expect("in-memory assist sqlite"),
+    /// Creates an [`AssistStore`] sharing an existing core SQLite connection handle so assist
+    /// issuance, redemption, and revocation ALWAYS execute inside one atomic `BEGIN IMMEDIATE`
+    /// transaction alongside `users`, `devices`, and `session_grants`.
+    pub fn open_shared(conn: Arc<Mutex<Connection>>) -> Result<Self, ApiError> {
+        {
+            let guard = conn
+                .lock()
+                .map_err(|_| ApiError::Database("assist mutex poisoned".to_string()))?;
+            init_schema_on_conn(&guard)?;
         }
+        Ok(Self {
+            conn,
+            redeem_limiter: Arc::new(Mutex::new(RedeemRateLimiter::default())),
+        })
+    }
+
+    /// Creates an [`AssistStore`] sharing the transactional SQLite connection of [`crate::db::Database`].
+    pub fn from_database(db: &crate::db::Database) -> Result<Self, ApiError> {
+        Self::open_shared(db.shared_connection())
     }
 
     fn init(conn: Connection) -> Result<Self, ApiError> {
-        conn.busy_timeout(StdDuration::from_secs(5))
-            .map_err(|err| ApiError::Database(err.to_string()))?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
-
-            CREATE TABLE IF NOT EXISTS assist_identities (
-                user_id TEXT NOT NULL,
-                device_id TEXT NOT NULL,
-                nine_digit_code TEXT NOT NULL UNIQUE,
-                spki_sha256 TEXT,
-                allow_assist INTEGER NOT NULL DEFAULT 1,
-                code_mode TEXT NOT NULL DEFAULT 'temporary',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, device_id)
-            );
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_assist_identities_code
-                ON assist_identities(nine_digit_code);
-            CREATE INDEX IF NOT EXISTS idx_assist_identities_user
-                ON assist_identities(user_id, updated_at DESC);
-
-            CREATE TABLE IF NOT EXISTS assist_tickets (
-                assist_id TEXT PRIMARY KEY,
-                owner_user_id TEXT NOT NULL,
-                device_id TEXT NOT NULL,
-                nine_digit_code TEXT NOT NULL,
-                temp_code_hash TEXT NOT NULL,
-                allowed_permissions_json TEXT NOT NULL,
-                max_duration_secs INTEGER NOT NULL,
-                state TEXT NOT NULL DEFAULT 'pending',
-                revoked INTEGER NOT NULL DEFAULT 0,
-                grant_session_id TEXT,
-                redeemed_by_user_id TEXT,
-                controller_device_id TEXT,
-                controller_spki_sha256 TEXT,
-                controller_name TEXT,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                redeemed_at TEXT,
-                revoked_at TEXT
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_assist_tickets_owner_device
-                ON assist_tickets(owner_user_id, device_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_assist_tickets_code
-                ON assist_tickets(nine_digit_code);
-            ",
-        )
-        .map_err(|err| ApiError::Database(format!("assist schema init failed: {err}")))?;
-
-        // Idempotent migration for pre-existing assist_tickets tables lacking `revoked`.
-        if let Err(err) = conn.execute(
-            "ALTER TABLE assist_tickets ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
-            [],
-        ) {
-            let msg = err.to_string();
-            if !msg.contains("duplicate column name") {
-                return Err(ApiError::Database(format!(
-                    "assist schema migration failed: {msg}"
-                )));
-            }
-        }
-        conn.execute(
-            "UPDATE assist_tickets SET revoked = 1 WHERE state = 'revoked' AND revoked = 0",
-            [],
-        )
-        .map_err(|err| ApiError::Database(format!("assist revoked backfill failed: {err}")))?;
-
+        init_schema_on_conn(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             redeem_limiter: Arc::new(Mutex::new(RedeemRateLimiter::default())),
@@ -486,8 +424,9 @@ impl AssistStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn insert_ticket(
+    pub fn insert_ticket_with_db(
         &self,
+        db: &crate::db::Database,
         owner_user_id: &str,
         identity: &AssistDeviceIdentity,
         assist_id: Uuid,
@@ -499,12 +438,18 @@ impl AssistStore {
     ) -> Result<(), ApiError> {
         let perms_json = serde_json::to_string(allowed_permissions)
             .map_err(|err| ApiError::Internal(err.to_string()))?;
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| ApiError::Database("assist mutex poisoned".to_string()))?;
 
-        conn.execute(
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| ApiError::Database(format!("begin assist insert tx failed: {err}")))?;
+
+        require_shared_core_database_tx(&tx, db.instance_id(), owner_user_id)?;
+
+        tx.execute(
             "INSERT INTO assist_tickets (
                 assist_id, owner_user_id, device_id, nine_digit_code, temp_code_hash,
                 allowed_permissions_json, max_duration_secs, state, created_at, expires_at
@@ -522,6 +467,9 @@ impl AssistStore {
             ],
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        tx.commit()
+            .map_err(|err| ApiError::Database(format!("commit assist insert tx failed: {err}")))?;
         Ok(())
     }
 
@@ -550,6 +498,10 @@ impl AssistStore {
         let Some(identity) = identity else {
             return Ok(Err(ClaimAssistError::InvalidCredentials));
         };
+
+        // C14: Fail closed unless `AssistStore` shares the exact transactional SQLite database
+        // containing `users`, `devices`, and `session_grants`. Never commit grants outside this tx.
+        require_shared_core_database_tx(&tx, db.instance_id(), &identity.user_id)?;
 
         if !identity.allow_assist {
             return Ok(Err(ClaimAssistError::AssistDisabled));
@@ -589,39 +541,25 @@ impl AssistStore {
             return Ok(Err(ClaimAssistError::Expired));
         }
 
-        let shared_db = has_shared_core_tables_tx(&tx, &identity.user_id)?;
-        let candidates = if shared_db {
-            let device_row: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT allow_remote, candidates_json
-                     FROM devices
-                     WHERE user_id = ?1 AND device_id = ?2",
-                    params![identity.user_id, identity.device_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|err| ApiError::Database(err.to_string()))?;
-            match device_row {
-                Some((allow_remote, candidates_json)) => {
-                    if allow_remote == 0 {
-                        return Ok(Err(ClaimAssistError::TargetRemoteDisabled));
-                    }
-                    serde_json::from_str::<Vec<ConnectionCandidate>>(&candidates_json)
-                        .unwrap_or_default()
+        let device_row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT allow_remote, candidates_json
+                 FROM devices
+                 WHERE user_id = ?1 AND device_id = ?2",
+                params![identity.user_id, identity.device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        let candidates = match device_row {
+            Some((allow_remote, candidates_json)) => {
+                if allow_remote == 0 {
+                    return Ok(Err(ClaimAssistError::TargetRemoteDisabled));
                 }
-                None => Vec::new(),
+                serde_json::from_str::<Vec<ConnectionCandidate>>(&candidates_json)
+                    .unwrap_or_default()
             }
-        } else {
-            let target_device = db.get_device_for_user(&identity.user_id, &identity.device_id)?;
-            match target_device {
-                Some(dev) => {
-                    if !dev.allow_remote {
-                        return Ok(Err(ClaimAssistError::TargetRemoteDisabled));
-                    }
-                    dev.candidates
-                }
-                None => Vec::new(),
-            }
+            None => Vec::new(),
         };
 
         let grant_session_id = Uuid::new_v4();
@@ -659,51 +597,34 @@ impl AssistStore {
             return Ok(Err(ClaimAssistError::AlreadyRedeemed));
         }
 
-        if shared_db {
-            let allowed_permissions_json = serde_json::to_string(&ticket.allowed_permissions)
-                .map_err(|err| ApiError::Internal(err.to_string()))?;
-            tx.execute(
-                "INSERT INTO session_grants (
-                    session_id, user_id, target_device_id, token_hash, controller_spki_sha256,
-                    allowed_permissions_json, client_unique_id, consumed, revoked, pin_pair_claimed,
-                    expires_at, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9)",
-                params![
-                    grant_session_id.to_string(),
-                    identity.user_id,
-                    identity.device_id,
-                    grant_token_hash,
-                    controller_spki_sha256,
-                    allowed_permissions_json,
-                    controller_device_id,
-                    grant_expires_at.to_rfc3339(),
-                    now.to_rfc3339(),
-                ],
-            )
-            .map_err(|err| ApiError::Database(err.to_string()))?;
+        // C12 + C14: Persist `redeemer_user_id` alongside the host owner's `user_id` inside the
+        // exact same atomic `BEGIN IMMEDIATE` transaction so cross-account consumption is
+        // explicitly authorized and assist-ticket/session-grant state can never diverge.
+        let allowed_permissions_json = serde_json::to_string(&ticket.allowed_permissions)
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+        tx.execute(
+            "INSERT INTO session_grants (
+                session_id, user_id, redeemer_user_id, target_device_id, token_hash,
+                controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                consumed, revoked, pin_pair_claimed, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, ?9, ?10)",
+            params![
+                grant_session_id.to_string(),
+                identity.user_id,
+                redeemed_by_user_id,
+                identity.device_id,
+                grant_token_hash,
+                controller_spki_sha256,
+                allowed_permissions_json,
+                controller_device_id,
+                grant_expires_at.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )
+        .map_err(|err| ApiError::Database(err.to_string()))?;
 
-            tx.commit().map_err(|err| {
-                ApiError::Database(format!("commit assist redeem tx failed: {err}"))
-            })?;
-        } else {
-            db.insert_session_grant(
-                grant_session_id,
-                &identity.user_id,
-                &identity.device_id,
-                &grant_token_hash,
-                Some(controller_spki_sha256),
-                &ticket.allowed_permissions,
-                Some(controller_device_id),
-                now,
-                grant_expires_at,
-            )?;
-            if let Err(err) = tx.commit() {
-                let _ = db.revoke_session_grant(grant_session_id, &identity.user_id);
-                return Err(ApiError::Database(format!(
-                    "commit assist redeem tx failed: {err}"
-                )));
-            }
-        }
+        tx.commit()
+            .map_err(|err| ApiError::Database(format!("commit assist redeem tx failed: {err}")))?;
 
         let grant = SessionGrant {
             session_id: grant_session_id,
@@ -740,6 +661,9 @@ impl AssistStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| ApiError::Database(format!("begin assist revoke tx failed: {err}")))?;
 
+        // C14: Require shared transactional SQLite storage with core `session_grants`.
+        require_shared_core_database_tx(&tx, db.instance_id(), owner_user_id)?;
+
         let existing: Option<(String, Option<String>)> = tx
             .query_row(
                 "SELECT device_id, grant_session_id
@@ -764,27 +688,27 @@ impl AssistStore {
         .map_err(|err| ApiError::Database(err.to_string()))?;
 
         let grant_session_id = grant_raw.and_then(|s| Uuid::parse_str(&s).ok());
-        let shared_db = has_shared_core_tables_tx(&tx, owner_user_id)?;
         let grant_revoked = if let Some(session_id) = grant_session_id {
-            if shared_db {
-                let rows = tx
-                    .execute(
-                        "UPDATE session_grants
-                         SET revoked = 1
-                         WHERE session_id = ?1 AND user_id = ?2",
-                        params![session_id.to_string(), owner_user_id],
-                    )
-                    .map_err(|err| ApiError::Database(err.to_string()))?;
-                rows > 0
-            } else {
-                db.revoke_session_grant(session_id, owner_user_id)?.is_some()
-            }
+            let rows = tx
+                .execute(
+                    "UPDATE session_grants
+                     SET revoked = 1
+                     WHERE session_id = ?1 AND user_id = ?2",
+                    params![session_id.to_string(), owner_user_id],
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            rows > 0
         } else {
             false
         };
 
         tx.commit()
             .map_err(|err| ApiError::Database(format!("commit assist revoke tx failed: {err}")))?;
+
+        drop(conn);
+        if let Some(session_id) = grant_session_id {
+            db.notify_session_revoked(session_id);
+        }
 
         Ok(Some((device_id, grant_session_id, grant_revoked)))
     }
@@ -856,15 +780,19 @@ impl AssistStore {
 
         let grant_session_id = grant_raw.and_then(|s| Uuid::parse_str(&s).ok());
         if let Some(session_id) = grant_session_id {
-            if has_shared_core_tables_tx(&tx, owner_user_id)? {
-                tx.execute(
-                    "UPDATE session_grants
-                     SET revoked = 1
-                     WHERE session_id = ?1 AND user_id = ?2",
-                    params![session_id.to_string(), owner_user_id],
-                )
-                .map_err(|err| ApiError::Database(err.to_string()))?;
+            if !has_shared_core_tables_tx(&tx, owner_user_id)? {
+                return Err(ApiError::Database(
+                    "assist store must share transactional SQLite storage with core session_grants database"
+                        .to_string(),
+                ));
             }
+            tx.execute(
+                "UPDATE session_grants
+                 SET revoked = 1
+                 WHERE session_id = ?1 AND user_id = ?2",
+                params![session_id.to_string(), owner_user_id],
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
         }
 
         tx.commit()
@@ -952,13 +880,46 @@ pub struct RevokeAssistTicketResponse {
     pub grant_revoked: bool,
 }
 
-/// P4 remote-assist endpoints (9-digit identity, expiring assist tickets, redeem & revoke).
-pub fn routes() -> Router<AppState> {
-    routes_with_store(AssistStore::open_default())
+#[derive(Clone)]
+enum AssistStoreSlot {
+    Explicit(AssistStore),
+    SharedFromState {
+        redeem_limiter: Arc<Mutex<RedeemRateLimiter>>,
+        initialized_instance_id: Arc<Mutex<Option<String>>>,
+    },
 }
 
-/// Builds the remote-assist sub-router backed by an explicit [`AssistStore`].
-pub fn routes_with_store(store: AssistStore) -> Router<AppState> {
+impl AssistStoreSlot {
+    fn resolve(&self, db: &crate::db::Database) -> Result<AssistStore, ApiError> {
+        match self {
+            Self::Explicit(store) => Ok(store.clone()),
+            Self::SharedFromState {
+                redeem_limiter,
+                initialized_instance_id,
+            } => {
+                let conn = db.shared_connection();
+                let mut init_guard = initialized_instance_id
+                    .lock()
+                    .map_err(|_| ApiError::Database("assist init mutex poisoned".to_string()))?;
+                if init_guard.as_deref() != Some(db.instance_id()) {
+                    {
+                        let conn_guard = conn.lock().map_err(|_| {
+                            ApiError::Database("assist mutex poisoned".to_string())
+                        })?;
+                        init_schema_on_conn(&conn_guard)?;
+                    }
+                    *init_guard = Some(db.instance_id().to_string());
+                }
+                Ok(AssistStore {
+                    conn,
+                    redeem_limiter: Arc::clone(redeem_limiter),
+                })
+            }
+        }
+    }
+}
+
+fn routes_with_slot(slot: AssistStoreSlot) -> Router<AppState> {
     Router::new()
         .route("/api/v1/assist/identity", get(get_identity))
         .route("/api/v1/assist/config", put(update_config))
@@ -968,15 +929,36 @@ pub fn routes_with_store(store: AssistStore) -> Router<AppState> {
             "/api/v1/assist/tickets/{assist_id}/revoke",
             post(revoke_ticket),
         )
-        .layer(Extension(store))
+        .layer(Extension(slot))
+}
+
+/// P4 remote-assist endpoints (9-digit identity, expiring assist tickets, redeem & revoke).
+///
+/// Always shares the transactional SQLite connection of [`AppState::db`] so ticket issuance,
+/// redemption, grant insertion, and revocation execute inside one atomic `BEGIN IMMEDIATE`
+/// SQLite transaction with zero cross-store compensation fallback.
+pub fn routes() -> Router<AppState> {
+    routes_with_slot(AssistStoreSlot::SharedFromState {
+        redeem_limiter: Arc::new(Mutex::new(RedeemRateLimiter::default())),
+        initialized_instance_id: Arc::new(Mutex::new(None)),
+    })
+}
+
+/// Builds the remote-assist sub-router backed by an explicit [`AssistStore`].
+///
+/// Production issuance, redemption, and revocation still verify that `store` points at the exact
+/// same transactional SQLite database instance as [`AppState::db`] and fail closed otherwise.
+pub fn routes_with_store(store: AssistStore) -> Router<AppState> {
+    routes_with_slot(AssistStoreSlot::Explicit(store))
 }
 
 async fn get_identity(
     State(state): State<AppState>,
-    Extension(store): Extension<AssistStore>,
+    Extension(slot): Extension<AssistStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
     Query(query): Query<AssistIdentityQuery>,
 ) -> Result<Json<AssistDeviceIdentity>, ApiError> {
+    let store = slot.resolve(&state.db)?;
     let preferred_device_id = match query.device_id.as_deref() {
         Some(raw) => Some(validate_device_id(raw)?),
         None => None,
@@ -999,10 +981,11 @@ async fn get_identity(
 
 async fn update_config(
     State(state): State<AppState>,
-    Extension(store): Extension<AssistStore>,
+    Extension(slot): Extension<AssistStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
     Json(req): Json<UpdateAssistConfigRequest>,
 ) -> Result<Json<AssistDeviceIdentity>, ApiError> {
+    let store = slot.resolve(&state.db)?;
     let preferred_device_id = match req.device_id.as_deref() {
         Some(raw) => Some(validate_device_id(raw)?),
         None => None,
@@ -1027,10 +1010,11 @@ async fn update_config(
 
 async fn create_ticket(
     State(state): State<AppState>,
-    Extension(store): Extension<AssistStore>,
+    Extension(slot): Extension<AssistStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
     body: Bytes,
 ) -> Result<(StatusCode, Json<AssistCodeTicket>), ApiError> {
+    let store = slot.resolve(&state.db)?;
     let req: CreateAssistTicketRequest = if body.is_empty() {
         CreateAssistTicketRequest::default()
     } else {
@@ -1095,7 +1079,8 @@ async fn create_ticket(
     let temp_code_hash = hash_grant_token(&temp_code);
     let expires_at = now + Duration::seconds(ttl_secs);
 
-    store.insert_ticket(
+    store.insert_ticket_with_db(
+        &state.db,
         &user.user_id,
         &identity,
         assist_id,
@@ -1122,11 +1107,12 @@ async fn create_ticket(
 
 async fn redeem_ticket(
     State(state): State<AppState>,
-    Extension(store): Extension<AssistStore>,
+    Extension(slot): Extension<AssistStoreSlot>,
     AuthenticatedUser(caller): AuthenticatedUser,
     extensions: Extensions,
     Json(req): Json<AssistRedeemRequest>,
 ) -> Result<Json<AssistRedeemResponse>, ApiError> {
+    let store = slot.resolve(&state.db)?;
     let nine_digit_code = normalize_nine_digit_code(&req.nine_digit_code)?;
     let normalized_temp_code = normalize_temp_code(&req.temp_code)?;
     let controller_device_id = validate_device_id(&req.controller_device_id)?;
@@ -1191,11 +1177,12 @@ async fn redeem_ticket(
 
 async fn revoke_ticket(
     State(state): State<AppState>,
-    Extension(store): Extension<AssistStore>,
+    Extension(slot): Extension<AssistStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
     AxumPath(assist_id): AxumPath<Uuid>,
     body: Bytes,
 ) -> Result<Json<RevokeAssistTicketResponse>, ApiError> {
+    let store = slot.resolve(&state.db)?;
     let req: RevokeAssistTicketRequest = if body.is_empty() {
         RevokeAssistTicketRequest::default()
     } else {
@@ -1247,27 +1234,78 @@ async fn revoke_ticket(
     }))
 }
 
-fn resolve_sqlite_path() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("LINKPULSE_P4_DB_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return (trimmed != ":memory:").then(|| PathBuf::from(trimmed));
+fn init_schema_on_conn(conn: &Connection) -> Result<(), ApiError> {
+    conn.busy_timeout(StdDuration::from_secs(5))
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS assist_identities (
+            user_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            nine_digit_code TEXT NOT NULL UNIQUE,
+            spki_sha256 TEXT,
+            allow_assist INTEGER NOT NULL DEFAULT 1,
+            code_mode TEXT NOT NULL DEFAULT 'temporary',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, device_id)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_assist_identities_code
+            ON assist_identities(nine_digit_code);
+        CREATE INDEX IF NOT EXISTS idx_assist_identities_user
+            ON assist_identities(user_id, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS assist_tickets (
+            assist_id TEXT PRIMARY KEY,
+            owner_user_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            nine_digit_code TEXT NOT NULL,
+            temp_code_hash TEXT NOT NULL,
+            allowed_permissions_json TEXT NOT NULL,
+            max_duration_secs INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending',
+            revoked INTEGER NOT NULL DEFAULT 0,
+            grant_session_id TEXT,
+            redeemed_by_user_id TEXT,
+            controller_device_id TEXT,
+            controller_spki_sha256 TEXT,
+            controller_name TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            redeemed_at TEXT,
+            revoked_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_assist_tickets_owner_device
+            ON assist_tickets(owner_user_id, device_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_assist_tickets_code
+            ON assist_tickets(nine_digit_code);
+        ",
+    )
+    .map_err(|err| ApiError::Database(format!("assist schema init failed: {err}")))?;
+
+    // Idempotent migration for pre-existing assist_tickets tables lacking `revoked`.
+    if let Err(err) = conn.execute(
+        "ALTER TABLE assist_tickets ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+        [],
+    ) {
+        let msg = err.to_string();
+        if !msg.contains("duplicate column name") {
+            return Err(ApiError::Database(format!(
+                "assist schema migration failed: {msg}"
+            )));
         }
     }
-    if let Ok(raw) = std::env::var("LINKPULSE_DB_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return (trimmed != ":memory:").then(|| PathBuf::from(trimmed));
-        }
-    }
-    let is_server_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("linkpulse-server"));
-    if is_server_bin {
-        return Some(PathBuf::from("./data/linkpulse.db"));
-    }
-    None
+    conn.execute(
+        "UPDATE assist_tickets SET revoked = 1 WHERE state = 'revoked' AND revoked = 0",
+        [],
+    )
+    .map_err(|err| ApiError::Database(format!("assist revoked backfill failed: {err}")))?;
+    Ok(())
 }
 
 fn resolve_fallback_device_id(state: &AppState, user_id: &str) -> Result<String, ApiError> {
@@ -1495,6 +1533,57 @@ fn query_identity_by_code_tx(
     )
     .optional()
     .map_err(|err| ApiError::Database(err.to_string()))
+}
+
+fn require_shared_core_database_tx(
+    tx: &rusqlite::Transaction<'_>,
+    expected_db_instance_id: &str,
+    owner_user_id: &str,
+) -> Result<(), ApiError> {
+    let core_tables: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name IN ('users', 'devices', 'session_grants', 'server_meta')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    if core_tables != 4 {
+        return Err(ApiError::Database(
+            "assist store must share transactional SQLite storage with core session_grants database"
+                .to_string(),
+        ));
+    }
+
+    let stored_instance_id: Option<String> = tx
+        .query_row(
+            "SELECT value FROM server_meta WHERE key = 'db_instance_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    if stored_instance_id.as_deref() != Some(expected_db_instance_id) {
+        return Err(ApiError::Database(
+            "assist store SQLite database instance does not match core Database; refusing non-transactional operation"
+                .to_string(),
+        ));
+    }
+
+    let owner_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM users WHERE id = ?1",
+            params![owner_user_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    if owner_exists.is_none() {
+        return Err(ApiError::Database(
+            "assist owner user missing from shared transactional SQLite database".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn has_shared_core_tables_tx(

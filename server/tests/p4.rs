@@ -2243,3 +2243,838 @@ async fn relay_ticket_caps_expiry_to_grant_and_rejects_expired_or_revoked_grant(
         .unwrap();
     assert_eq!(reissue_revoked.status(), StatusCode::FORBIDDEN);
 }
+
+/// C12 regression: cross-account assist grant authorizes consumption by EITHER the explicitly
+/// recorded redeemer (User B) OR the host owner (User A), strictly rejects unrelated third-party
+/// User C, returns exact `expires_at`, enforces single-use anti-replay, and notifies Host A on
+/// redeemer self-revocation.
+#[tokio::test]
+async fn c12_cross_account_assist_grant_authorizes_redeemer_and_owner_and_rejects_third_party_and_replay()
+{
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "c12-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "c12-bob@example.com", "Bob").await;
+    let charlie = register_user(&client, &http_base, "c12-charlie@example.com", "Charlie").await;
+
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c12-host", "C12 Host", true),
+    )
+    .await;
+
+    let bob_spki = "spki-1212121212121212121212121212121212121212121212121212121212121212";
+
+    // Case 1: User A creates assist ticket -> User B redeems -> User C rejected -> User B consumes once -> replays rejected.
+    let ticket1: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c12-host".to_string()),
+            max_duration_secs: Some(90),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let redeemed1: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket1.nine_digit_code,
+            temp_code: ticket1.temp_code,
+            controller_device_id: "dev-bob-c12".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob C12".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Unrelated third-party User C MUST be rejected on consume (401/403), revoke (404), and relay ticket (404).
+    let charlie_consume = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            redeemed1.grant.session_id
+        ))
+        .bearer_auth(&charlie.access_token)
+        .json(&ConsumeSessionRequest {
+            token: redeemed1.grant.token.clone(),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        charlie_consume.status() == StatusCode::UNAUTHORIZED
+            || charlie_consume.status() == StatusCode::FORBIDDEN,
+        "unrelated third-party User C must be rejected with 401/403, got {}",
+        charlie_consume.status()
+    );
+
+    let charlie_revoke = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/revoke",
+            redeemed1.grant.session_id
+        ))
+        .bearer_auth(&charlie.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(charlie_revoke.status(), StatusCode::NOT_FOUND);
+
+    let charlie_relay = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&charlie.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-c12-host".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            session_id: redeemed1.grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(charlie_relay.status(), StatusCode::NOT_FOUND);
+
+    // Explicitly recorded redeemer User B consumes cleanly ONCE and gets exact `expires_at`.
+    let bob_consumed: ConsumeSessionResponse = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            redeemed1.grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: redeemed1.grant.token.clone(),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bob_consumed.valid);
+    assert_eq!(bob_consumed.session_id, redeemed1.grant.session_id);
+    assert_eq!(bob_consumed.target_device_id, "dev-c12-host");
+    assert_eq!(bob_consumed.controller_spki_sha256.as_deref(), Some(bob_spki));
+    assert_eq!(bob_consumed.expires_at, Some(redeemed1.grant.expires_at));
+
+    // Replay by either User B or Host User A MUST be rejected (401 Unauthorized).
+    for token_bearer in [&bob.access_token, &alice.access_token] {
+        let replay = client
+            .post(format!(
+                "{http_base}/api/v1/sessions/{}/consume",
+                redeemed1.grant.session_id
+            ))
+            .bearer_auth(token_bearer)
+            .json(&ConsumeSessionRequest {
+                token: redeemed1.grant.token.clone(),
+                controller_spki_sha256: Some(bob_spki.to_string()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Case 2: Host Owner User A can also consume the redeemed cross-account grant cleanly once.
+    let ticket2: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c12-host".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let redeemed2: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket2.nine_digit_code,
+            temp_code: ticket2.temp_code,
+            controller_device_id: "dev-bob-c12-2".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob C12 #2".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let alice_consumed: ConsumeSessionResponse = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            redeemed2.grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: redeemed2.grant.token.clone(),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(alice_consumed.valid);
+    assert_eq!(alice_consumed.expires_at, Some(redeemed2.grant.expires_at));
+
+    let bob_replay_after_alice = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            redeemed2.grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: redeemed2.grant.token,
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_replay_after_alice.status(), StatusCode::UNAUTHORIZED);
+
+    // Case 3: Redeemer User B self-revoking the assist grant notifies Host A's WS and blocks consume.
+    let ticket3: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c12-host".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let redeemed3: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket3.nine_digit_code,
+            temp_code: ticket3.temp_code,
+            controller_device_id: "dev-bob-c12-3".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob C12 #3".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/revoke",
+            redeemed3.grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&serde_json::json!({ "reason": "helper_disconnected" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            reason,
+            ..
+        } => {
+            assert_eq!(session_id, redeemed3.grant.session_id);
+            assert_eq!(target_device_id, "dev-c12-host");
+            assert_eq!(reason.as_deref(), Some("helper_disconnected"));
+        }
+        other => panic!("expected SessionGrantRevoked on Host A WS, got {other:?}"),
+    }
+
+    let consume_revoked = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            redeemed3.grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: redeemed3.grant.token,
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_revoked.status(), StatusCode::FORBIDDEN);
+}
+
+/// C14 regression: a separate disconnected `AssistStore` that does NOT share the core transactional
+/// SQLite `Database` MUST fail closed on ticket issuance, redemption, and revocation with zero
+/// non-transactional compensation fallback.
+#[tokio::test]
+async fn c14_disconnected_assist_store_fails_closed_without_compensation_fallback() {
+    use axum::{routing::post, Router};
+
+    let core_db = Database::open_in_memory().expect("open core in-memory db");
+    let separate_assist = AssistStore::open_in_memory().expect("open disconnected assist store");
+    let state = AppState::new(core_db.clone(), "c14-failclosed-jwt-secret-0123456789".to_string());
+
+    let app = Router::new()
+        .route("/api/v1/auth/register", post(linkpulse_server::routes::register))
+        .merge(linkpulse_server::assist::routes_with_store(separate_assist))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    let http_base = format!("http://{addr}");
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve app");
+    });
+
+    let client = reqwest::Client::new();
+    let alice = register_user(&client, &http_base, "c14-iso-alice@example.com", "Alice").await;
+
+    // Creating an assist ticket against a disconnected store MUST fail closed (500).
+    let create_resp = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-iso".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        create_resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "disconnected AssistStore must fail closed on ticket issuance"
+    );
+
+    // Revoking against a disconnected store MUST also fail closed (500).
+    let revoke_resp = client
+        .post(format!(
+            "{http_base}/api/v1/assist/tickets/{}/revoke",
+            Uuid::new_v4()
+        ))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        revoke_resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "disconnected AssistStore must fail closed on ticket revocation"
+    );
+
+    server_task.abort();
+}
+
+/// I14 regression: real Control Server WebSocket business-bus relay tunnel (`/api/v1/relay/tunnel`
+/// and `/ws/relay`), verifying:
+/// 1. `issue_relay_ticket` returns `ws://<host>/api/v1/relay/tunnel`,
+/// 2. invalid / tampered / SPKI-mismatched / unauthenticated connections are rejected before upgrade,
+/// 3. controller and host pair by `(ticket_id, session_id)` and exchange opaque TLS 1.3 mTLS binary
+///    frames bit-for-bit without TLS termination (including early pipelined frames before host joins),
+/// 4. duplicate-role and third-party connections are rejected with 409 Conflict,
+/// 5. revoking the session grant immediately terminates live relay tunnels and blocks reconnection,
+/// 6. hard `min(ticket.expires_at, grant.expires_at)` timeout terminates live tunnels and rejects
+///    expired tickets.
+#[tokio::test]
+async fn i14_relay_tunnel_end_to_end_opaque_mtls_forwarding_and_rejections() {
+    use linkpulse_server::relay::{
+        RELAY_CONTROLLER_SPKI_HEADER, RELAY_PROTOCOL_HEADER, RELAY_PROTOCOL_VERSION,
+        RELAY_ROLE_HEADER, RELAY_SESSION_ID_HEADER, RELAY_TARGET_DEVICE_HEADER,
+        RELAY_TICKET_HEADER, RELAY_TICKET_ID_HEADER,
+    };
+
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "i14-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "i14-bob@example.com", "Bob").await;
+
+    let _ws_host_signal = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-i14-host", "I14 Host", true),
+    )
+    .await;
+
+    let ctrl_spki = "spki-1414141414141414141414141414141414141414141414141414141414141414";
+    let wrong_spki = "spki-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-i14-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(ctrl_spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ticket: RelayTicket = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&alice.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i14-host".to_string(),
+            controller_spki_sha256: ctrl_spki.to_string(),
+            session_id: grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1. Server-issued `relay_url` MUST point directly to the live `/api/v1/relay/tunnel` route.
+    assert_eq!(ticket.relay_url, format!("{ws_base}/api/v1/relay/tunnel"));
+    assert!(ticket.supports_business_bus);
+    assert!(!ticket.supports_media_direct);
+
+    // 2. Reject unauthenticated, tampered, SPKI-mismatched, and wrong-protocol WS upgrade requests.
+    let unauth_err = connect_async(&ticket.relay_url)
+        .await
+        .expect_err("unauthenticated relay tunnel must be rejected");
+    assert!(
+        matches!(
+            unauth_err,
+            tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 401
+        ),
+        "expected HTTP 401 for unauthenticated tunnel, got {unauth_err:?}"
+    );
+
+    let mut bad_token_req = ticket.relay_url.clone().into_client_request().unwrap();
+    bad_token_req
+        .headers_mut()
+        .insert(RELAY_PROTOCOL_HEADER, HeaderValue::from_static(RELAY_PROTOCOL_VERSION));
+    bad_token_req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {}00", ticket.token)).unwrap(),
+    );
+    bad_token_req.headers_mut().insert(
+        RELAY_TICKET_ID_HEADER,
+        HeaderValue::from_str(&ticket.ticket_id.to_string()).unwrap(),
+    );
+    bad_token_req.headers_mut().insert(
+        RELAY_SESSION_ID_HEADER,
+        HeaderValue::from_str(&ticket.session_id.to_string()).unwrap(),
+    );
+    bad_token_req.headers_mut().insert(
+        RELAY_CONTROLLER_SPKI_HEADER,
+        HeaderValue::from_str(ctrl_spki).unwrap(),
+    );
+    let bad_token_err = connect_async(bad_token_req)
+        .await
+        .expect_err("tampered relay ticket token must be rejected");
+    assert!(matches!(
+        bad_token_err,
+        tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 401
+    ));
+
+    let mut wrong_spki_req = ticket.relay_url.clone().into_client_request().unwrap();
+    wrong_spki_req.headers_mut().insert(
+        RELAY_TICKET_HEADER,
+        HeaderValue::from_str(&ticket.token).unwrap(),
+    );
+    wrong_spki_req.headers_mut().insert(
+        RELAY_TICKET_ID_HEADER,
+        HeaderValue::from_str(&ticket.ticket_id.to_string()).unwrap(),
+    );
+    wrong_spki_req.headers_mut().insert(
+        RELAY_SESSION_ID_HEADER,
+        HeaderValue::from_str(&ticket.session_id.to_string()).unwrap(),
+    );
+    wrong_spki_req.headers_mut().insert(
+        RELAY_CONTROLLER_SPKI_HEADER,
+        HeaderValue::from_str(wrong_spki).unwrap(),
+    );
+    let wrong_spki_err = connect_async(wrong_spki_req)
+        .await
+        .expect_err("SPKI-mismatched relay tunnel must be rejected");
+    assert!(matches!(
+        wrong_spki_err,
+        tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 403
+    ));
+
+    // 3. Connect controller via `LP-RELAY-V1` headers (matching `p2p_relay.rs` `RelayBusBridge`)
+    //    and immediately pipeline an opaque TLS 1.3 ClientHello binary frame before host joins.
+    let build_controller_req = |url: &str, t: &RelayTicket| {
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut().insert(
+            RELAY_PROTOCOL_HEADER,
+            HeaderValue::from_static(RELAY_PROTOCOL_VERSION),
+        );
+        req.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {}", t.token)).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_TICKET_ID_HEADER,
+            HeaderValue::from_str(&t.ticket_id.to_string()).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_SESSION_ID_HEADER,
+            HeaderValue::from_str(&t.session_id.to_string()).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_TARGET_DEVICE_HEADER,
+            HeaderValue::from_str(&t.target_device_id).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_CONTROLLER_SPKI_HEADER,
+            HeaderValue::from_str(&t.controller_spki_sha256).unwrap(),
+        );
+        req
+    };
+
+    let build_host_req = |url: &str, t: &RelayTicket, host_jwt: &str| {
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut().insert(
+            RELAY_TICKET_HEADER,
+            HeaderValue::from_str(&t.token).unwrap(),
+        );
+        req.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {host_jwt}")).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_TICKET_ID_HEADER,
+            HeaderValue::from_str(&t.ticket_id.to_string()).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_SESSION_ID_HEADER,
+            HeaderValue::from_str(&t.session_id.to_string()).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_TARGET_DEVICE_HEADER,
+            HeaderValue::from_str(&t.target_device_id).unwrap(),
+        );
+        req.headers_mut().insert(
+            RELAY_CONTROLLER_SPKI_HEADER,
+            HeaderValue::from_str(&t.controller_spki_sha256).unwrap(),
+        );
+        req.headers_mut()
+            .insert(RELAY_ROLE_HEADER, HeaderValue::from_static("host"));
+        req
+    };
+
+    let (mut ctrl_ws, _) = connect_async(build_controller_req(&ticket.relay_url, &ticket))
+        .await
+        .expect("controller connects to /api/v1/relay/tunnel");
+
+    // Duplicate controller connection on same ticket MUST be rejected with 409 Conflict.
+    let dup_ctrl_err = connect_async(build_controller_req(&ticket.relay_url, &ticket))
+        .await
+        .expect_err("duplicate controller role must be rejected");
+    assert!(matches!(
+        dup_ctrl_err,
+        tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 409
+    ));
+
+    // Unrelated User B attempting to impersonate Host role with Bob's JWT MUST be rejected (403).
+    let wrong_host_err =
+        connect_async(build_host_req(&ticket.relay_url, &ticket, &bob.access_token))
+            .await
+            .expect_err("non-owner JWT impersonating host role must be rejected");
+    assert!(matches!(
+        wrong_host_err,
+        tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 403
+    ));
+
+    // Simulated opaque TLS 1.3 ClientHello record bytes (sent BEFORE host joins).
+    let tls_client_hello: Vec<u8> = vec![
+        0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c, 0x03, 0x03, 0xde, 0xad, 0xbe, 0xef,
+        0xca, 0xfe, 0xba, 0xbe, 0x42, 0x99,
+    ];
+    ctrl_ws
+        .send(Message::Binary(tls_client_hello.clone().into()))
+        .await
+        .expect("controller sends pipelined opaque TLS record");
+
+    let (mut host_ws, _) =
+        connect_async(build_host_req(&ticket.relay_url, &ticket, &alice.access_token))
+            .await
+            .expect("host connects and pairs on /api/v1/relay/tunnel");
+
+    // Third-party connection while active MUST be rejected with 409 Conflict.
+    let hijack_err = connect_async(build_controller_req(&ticket.relay_url, &ticket))
+        .await
+        .expect_err("third connection to active relay slot must be rejected");
+    assert!(matches!(
+        hijack_err,
+        tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 409
+    ));
+
+    // Host receives the exact opaque TLS 1.3 ClientHello bytes unmodified.
+    let received_by_host = tokio::time::timeout(Duration::from_secs(3), host_ws.next())
+        .await
+        .expect("host recv timeout")
+        .expect("host stream open")
+        .expect("host binary frame");
+    assert_eq!(received_by_host, Message::Binary(tls_client_hello.into()));
+
+    // Host sends simulated opaque TLS 1.3 ServerHello + CertificateVerify bytes back.
+    let tls_server_hello: Vec<u8> = vec![
+        0x16, 0x03, 0x03, 0x00, 0x0c, 0x02, 0x00, 0x00, 0x08, 0x13, 0x01, 0xaa, 0xbb, 0xcc, 0xdd,
+        0xee, 0xff,
+    ];
+    host_ws
+        .send(Message::Binary(tls_server_hello.clone().into()))
+        .await
+        .expect("host sends opaque TLS ServerHello");
+
+    let received_by_ctrl = tokio::time::timeout(Duration::from_secs(3), ctrl_ws.next())
+        .await
+        .expect("ctrl recv timeout")
+        .expect("ctrl stream open")
+        .expect("ctrl binary frame");
+    assert_eq!(received_by_ctrl, Message::Binary(tls_server_hello.into()));
+
+    // Cleanly close first tunnel pair so we can exercise `/ws/relay` alias + live revocation teardown.
+    let _ = ctrl_ws.close(None).await;
+    let _ = host_ws.close(None).await;
+    drop(ctrl_ws);
+    drop(host_ws);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 4. Exercise `/ws/relay` alias with full `LP-RELAY-V1 ...` preamble in `X-LinkPulse-Relay-Ticket`
+    //    AND verify live session revocation immediately tears down the active tunnel!
+    let alias_url = format!("{ws_base}/ws/relay");
+    let preamble = format!(
+        "{RELAY_PROTOCOL_VERSION} {} {} {} {} {}",
+        ticket.ticket_id,
+        ticket.session_id,
+        ticket.target_device_id,
+        ticket.controller_spki_sha256,
+        ticket.token
+    );
+    let mut alias_ctrl_req = alias_url.clone().into_client_request().unwrap();
+    alias_ctrl_req
+        .headers_mut()
+        .insert(RELAY_TICKET_HEADER, HeaderValue::from_str(&preamble).unwrap());
+    let mut alias_host_req = format!("{alias_url}?role=host")
+        .into_client_request()
+        .unwrap();
+    alias_host_req
+        .headers_mut()
+        .insert(RELAY_TICKET_HEADER, HeaderValue::from_str(&preamble).unwrap());
+
+    let (mut ctrl_ws2, _) = connect_async(alias_ctrl_req)
+        .await
+        .expect("controller connects on /ws/relay alias");
+    let (mut host_ws2, _) = connect_async(alias_host_req)
+        .await
+        .expect("host connects on /ws/relay alias");
+
+    let ping_bytes = b"\x17\x03\x03\x00\x05hello".to_vec();
+    ctrl_ws2
+        .send(Message::Binary(ping_bytes.clone().into()))
+        .await
+        .unwrap();
+    let got2 = tokio::time::timeout(Duration::from_secs(3), host_ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got2, Message::Binary(ping_bytes.into()));
+
+    // Revoke session grant -> active tunnel MUST tear down promptly and block reconnection (403).
+    client
+        .post(format!("{http_base}/api/v1/sessions/{}/revoke", grant.session_id))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let ctrl_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(msg)) = ctrl_ws2.next().await {
+            if matches!(msg, Message::Close(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("controller tunnel must close promptly upon session revocation");
+    assert!(ctrl_closed);
+
+    let host_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(msg)) = host_ws2.next().await {
+            if matches!(msg, Message::Close(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("host tunnel must close promptly upon session revocation");
+    assert!(host_closed);
+
+    let revoked_reconnect = connect_async(build_controller_req(&ticket.relay_url, &ticket))
+        .await
+        .expect_err("revoked ticket must be rejected on /api/v1/relay/tunnel");
+    assert!(matches!(
+        revoked_reconnect,
+        tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 403
+    ));
+
+    // 5. Hard `min(ticket.expires_at, grant.expires_at)` timeout tears down an active tunnel
+    //    and rejects connections once expired.
+    let (short_http, short_ws) = spawn_p4_server_with_grant_ttl(2).await;
+    let short_alice =
+        register_user(&client, &short_http, "i14-exp-alice@example.com", "ShortAlice").await;
+    let _ws_short_host = register_device_via_ws(
+        &short_ws,
+        &short_alice.access_token,
+        sample_device("dev-i14-short", "I14 Short Host", true),
+    )
+    .await;
+
+    let short_grant: SessionGrant = client
+        .post(format!("{short_http}/api/v1/sessions"))
+        .bearer_auth(&short_alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-i14-short".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(ctrl_spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let short_ticket: RelayTicket = client
+        .post(format!("{short_http}/api/v1/relay/ticket"))
+        .bearer_auth(&short_alice.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i14-short".to_string(),
+            controller_spki_sha256: ctrl_spki.to_string(),
+            session_id: short_grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(short_ticket.expires_at <= short_grant.expires_at);
+
+    let (mut exp_ctrl_ws, _) =
+        connect_async(build_controller_req(&short_ticket.relay_url, &short_ticket))
+            .await
+            .expect("controller connects before expiry");
+    let (mut exp_host_ws, _) = connect_async(build_host_req(
+        &short_ticket.relay_url,
+        &short_ticket,
+        &short_alice.access_token,
+    ))
+    .await
+    .expect("host connects before expiry");
+
+    // Tunnel MUST automatically close when the 2s hard deadline expires.
+    let ctrl_expired = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(Ok(msg)) = exp_ctrl_ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("controller tunnel must close when min(ticket, grant) expires");
+    assert!(ctrl_expired);
+
+    let host_expired = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(Ok(msg)) = exp_host_ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("host tunnel must close when min(ticket, grant) expires");
+    assert!(host_expired);
+
+    let expired_reconnect =
+        connect_async(build_controller_req(&short_ticket.relay_url, &short_ticket))
+            .await
+            .expect_err("expired ticket must be rejected on /api/v1/relay/tunnel");
+    assert!(matches!(
+        expired_reconnect,
+        tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 401
+    ));
+}

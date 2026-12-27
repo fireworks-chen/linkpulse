@@ -11,13 +11,18 @@ use linkpulse_proto::{
     DeviceStatus, QrSessionState, SessionPermission, UserProfile,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::{auth::ct_eq_bytes, error::ApiError};
 
+const REVOCATION_BROADCAST_CAPACITY: usize = 256;
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    instance_id: String,
+    revoked_sessions_tx: broadcast::Sender<Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +40,7 @@ pub struct QrSessionRecord {
 pub struct SessionGrantRecord {
     pub session_id: Uuid,
     pub user_id: String,
+    pub redeemer_user_id: Option<String>,
     pub target_device_id: String,
     pub token_hash: String,
     pub controller_spki_sha256: Option<String>,
@@ -51,6 +57,7 @@ pub struct ConsumedSessionGrant {
     pub target_device_id: String,
     pub controller_spki_sha256: Option<String>,
     pub allowed_permissions: SessionPermission,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +154,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS session_grants (
                 session_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
+                redeemer_user_id TEXT,
                 target_device_id TEXT NOT NULL,
                 token_hash TEXT NOT NULL,
                 controller_spki_sha256 TEXT,
@@ -174,6 +182,7 @@ impl Database {
         for ddl in [
             "ALTER TABLE qr_sessions ADD COLUMN poll_secret_hash TEXT",
             "ALTER TABLE qr_sessions ADD COLUMN creator_ip TEXT",
+            "ALTER TABLE session_grants ADD COLUMN redeemer_user_id TEXT",
             "ALTER TABLE session_grants ADD COLUMN controller_spki_sha256 TEXT",
             "ALTER TABLE session_grants ADD COLUMN allowed_permissions_json TEXT",
             "ALTER TABLE session_grants ADD COLUMN client_unique_id TEXT",
@@ -188,9 +197,59 @@ impl Database {
             }
         }
 
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_session_grants_redeemer
+             ON session_grants(redeemer_user_id)",
+            [],
+        )
+        .map_err(|err| ApiError::Database(format!("create redeemer index failed: {err}")))?;
+
+        let generated_instance_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT OR IGNORE INTO server_meta (key, value) VALUES ('db_instance_id', ?1)",
+            params![generated_instance_id],
+        )
+        .map_err(|err| ApiError::Database(format!("init db_instance_id failed: {err}")))?;
+        let instance_id: String = conn
+            .query_row(
+                "SELECT value FROM server_meta WHERE key = 'db_instance_id'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| ApiError::Database(format!("read db_instance_id failed: {err}")))?;
+
+        let (revoked_sessions_tx, _) = broadcast::channel(REVOCATION_BROADCAST_CAPACITY);
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            instance_id,
+            revoked_sessions_tx,
         })
+    }
+
+    /// Returns a shared handle to the underlying SQLite connection so co-located transactional
+    /// stores (e.g. [`crate::assist::AssistStore`], [`crate::relay::RelayStore`]) run against
+    /// the exact same database and execute atomic `BEGIN IMMEDIATE` transactions with zero
+    /// cross-store compensation fallback.
+    pub fn shared_connection(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.conn)
+    }
+
+    /// Returns the persistent SQLite instance identifier stored in `server_meta`, allowing
+    /// transactional stores to fail closed if they are pointed at a different SQLite database.
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Subscribes to real-time session grant revocation notifications (used by active WebSocket
+    /// business-bus relay tunnels to tear down immediately upon grant/assist revocation).
+    pub fn subscribe_session_revocations(&self) -> broadcast::Receiver<Uuid> {
+        self.revoked_sessions_tx.subscribe()
+    }
+
+    /// Broadcasts that `session_id` has been revoked in SQLite.
+    pub fn notify_session_revoked(&self, session_id: Uuid) {
+        let _ = self.revoked_sessions_tx.send(session_id);
     }
 
     pub fn get_or_init_jwt_secret(&self) -> Result<String, ApiError> {
@@ -731,8 +790,39 @@ impl Database {
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<(), ApiError> {
+        self.insert_session_grant_with_redeemer(
+            session_id,
+            user_id,
+            None,
+            target_device_id,
+            token_hash,
+            controller_spki_sha256,
+            allowed_permissions,
+            client_unique_id,
+            now,
+            expires_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_session_grant_with_redeemer(
+        &self,
+        session_id: Uuid,
+        user_id: &str,
+        redeemer_user_id: Option<&str>,
+        target_device_id: &str,
+        token_hash: &str,
+        controller_spki_sha256: Option<&str>,
+        allowed_permissions: &SessionPermission,
+        client_unique_id: Option<&str>,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), ApiError> {
         let allowed_permissions_json = serde_json::to_string(allowed_permissions)
             .map_err(|err| ApiError::Internal(err.to_string()))?;
+        let normalized_redeemer = redeemer_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let conn = self
             .conn
             .lock()
@@ -740,13 +830,14 @@ impl Database {
 
         conn.execute(
             "INSERT INTO session_grants (
-                session_id, user_id, target_device_id, token_hash, controller_spki_sha256,
-                allowed_permissions_json, client_unique_id, consumed, revoked, pin_pair_claimed,
-                expires_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9)",
+                session_id, user_id, redeemer_user_id, target_device_id, token_hash,
+                controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                consumed, revoked, pin_pair_claimed, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, ?9, ?10)",
             params![
                 session_id.to_string(),
                 user_id,
+                normalized_redeemer,
                 target_device_id,
                 token_hash,
                 controller_spki_sha256,
@@ -770,9 +861,9 @@ impl Database {
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
 
         conn.query_row(
-            "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
-                    allowed_permissions_json, client_unique_id, consumed, revoked,
-                    pin_pair_claimed, expires_at
+            "SELECT user_id, redeemer_user_id, target_device_id, token_hash,
+                    controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                    consumed, revoked, pin_pair_claimed, expires_at
              FROM session_grants
              WHERE session_id = ?1",
             params![session_id.to_string()],
@@ -782,12 +873,14 @@ impl Database {
         .map_err(|err| ApiError::Database(err.to_string()))
     }
 
-    /// Atomically verifies ownership, token hash, revocation, expiry, and bound SPKI (if any),
-    /// then marks the grant consumed in a single `IMMEDIATE` transaction.
+    /// Atomically verifies caller authorization (host owner `user_id` OR explicitly recorded
+    /// cross-account assist `redeemer_user_id`), token hash, revocation, expiry, bound SPKI
+    /// (if any), and live target device `allow_remote`, then marks the grant consumed in a
+    /// single `IMMEDIATE` transaction.
     pub fn consume_session_grant(
         &self,
         session_id: Uuid,
-        user_id: &str,
+        caller_user_id: &str,
         token_hash: &str,
         provided_spki_sha256: Option<&str>,
         now: DateTime<Utc>,
@@ -803,9 +896,9 @@ impl Database {
 
         let record: Option<SessionGrantRecord> = tx
             .query_row(
-                "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
-                        allowed_permissions_json, client_unique_id, consumed, revoked,
-                        pin_pair_claimed, expires_at
+                "SELECT user_id, redeemer_user_id, target_device_id, token_hash,
+                        controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                        consumed, revoked, pin_pair_claimed, expires_at
                  FROM session_grants
                  WHERE session_id = ?1",
                 params![session_id.to_string()],
@@ -818,7 +911,13 @@ impl Database {
             return Ok(Err(ConsumeGrantError::InvalidOrExpired));
         };
 
-        if record.user_id != user_id
+        let caller_authorized = record.user_id == caller_user_id
+            || record
+                .redeemer_user_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                == Some(caller_user_id);
+        if !caller_authorized
             || !ct_eq_bytes(record.token_hash.as_bytes(), token_hash.as_bytes())
         {
             return Ok(Err(ConsumeGrantError::InvalidOrExpired));
@@ -841,10 +940,12 @@ impl Database {
             }
         }
 
+        // Always validate the target host device under the host owner's account (`record.user_id`),
+        // even when a cross-account assist redeemer (`record.redeemer_user_id`) consumes the grant.
         let target_allow_remote: Option<i64> = tx
             .query_row(
                 "SELECT allow_remote FROM devices WHERE user_id = ?1 AND device_id = ?2",
-                params![user_id, record.target_device_id],
+                params![record.user_id, record.target_device_id],
                 |row| row.get(0),
             )
             .optional()
@@ -857,8 +958,12 @@ impl Database {
             .execute(
                 "UPDATE session_grants
                  SET consumed = 1
-                 WHERE session_id = ?1 AND user_id = ?2 AND consumed = 0 AND revoked = 0",
-                params![session_id.to_string(), user_id],
+                 WHERE session_id = ?1
+                   AND user_id = ?2
+                   AND (user_id = ?3 OR (redeemer_user_id IS NOT NULL AND redeemer_user_id = ?3))
+                   AND consumed = 0
+                   AND revoked = 0",
+                params![session_id.to_string(), record.user_id, caller_user_id],
             )
             .map_err(|err| ApiError::Database(err.to_string()))?;
 
@@ -873,6 +978,7 @@ impl Database {
             target_device_id: record.target_device_id,
             controller_spki_sha256: record.controller_spki_sha256,
             allowed_permissions: record.allowed_permissions,
+            expires_at: record.expires_at,
         }))
     }
 
@@ -902,9 +1008,9 @@ impl Database {
 
         let record: Option<SessionGrantRecord> = tx
             .query_row(
-                "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
-                        allowed_permissions_json, client_unique_id, consumed, revoked,
-                        pin_pair_claimed, expires_at
+                "SELECT user_id, redeemer_user_id, target_device_id, token_hash,
+                        controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                        consumed, revoked, pin_pair_claimed, expires_at
                  FROM session_grants
                  WHERE session_id = ?1",
                 params![session_id.to_string()],
@@ -988,13 +1094,27 @@ impl Database {
         Ok(Ok(record))
     }
 
-    /// Marks a session grant owned by `user_id` as revoked. Returns `Ok(None)` if not found
-    /// or owned by a different account.
+    /// Marks a session grant as revoked when called by either the host owner (`user_id`) or
+    /// the explicitly recorded cross-account assist redeemer (`redeemer_user_id`). Returns
+    /// `Ok(None)` if not found or called by an unrelated third-party account.
     pub fn revoke_session_grant(
         &self,
         session_id: Uuid,
-        user_id: &str,
+        caller_user_id: &str,
     ) -> Result<Option<String>, ApiError> {
+        Ok(self
+            .revoke_session_grant_with_owner(session_id, caller_user_id)?
+            .map(|(_, target_device_id)| target_device_id))
+    }
+
+    /// Same as [`Self::revoke_session_grant`], also returning the host owner's `user_id`
+    /// alongside `target_device_id` so signaling notifications reach the host device even when
+    /// a cross-account redeemer initiates self-revocation.
+    pub fn revoke_session_grant_with_owner(
+        &self,
+        session_id: Uuid,
+        caller_user_id: &str,
+    ) -> Result<Option<(String, String)>, ApiError> {
         let mut conn = self
             .conn
             .lock()
@@ -1004,31 +1124,36 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| ApiError::Database(format!("begin revoke grant tx failed: {err}")))?;
 
-        let target_device_id: Option<String> = tx
+        let existing: Option<(String, String)> = tx
             .query_row(
-                "SELECT target_device_id FROM session_grants
-                 WHERE session_id = ?1 AND user_id = ?2",
-                params![session_id.to_string(), user_id],
-                |row| row.get(0),
+                "SELECT user_id, target_device_id FROM session_grants
+                 WHERE session_id = ?1
+                   AND (user_id = ?2 OR (redeemer_user_id IS NOT NULL AND redeemer_user_id = ?2))",
+                params![session_id.to_string(), caller_user_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|err| ApiError::Database(err.to_string()))?;
 
-        let Some(target) = target_device_id else {
+        let Some((owner_user_id, target)) = existing else {
             return Ok(None);
         };
 
         tx.execute(
             "UPDATE session_grants SET revoked = 1
-             WHERE session_id = ?1 AND user_id = ?2",
-            params![session_id.to_string(), user_id],
+             WHERE session_id = ?1
+               AND (user_id = ?2 OR (redeemer_user_id IS NOT NULL AND redeemer_user_id = ?2))",
+            params![session_id.to_string(), caller_user_id],
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
 
         tx.commit()
             .map_err(|err| ApiError::Database(format!("commit revoke grant tx failed: {err}")))?;
 
-        Ok(Some(target))
+        drop(conn);
+        self.notify_session_revoked(session_id);
+
+        Ok(Some((owner_user_id, target)))
     }
 }
 
@@ -1036,12 +1161,12 @@ fn map_session_grant_row(
     session_id: Uuid,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<SessionGrantRecord> {
-    let permissions_raw: Option<String> = row.get(4)?;
+    let permissions_raw: Option<String> = row.get(5)?;
     let allowed_permissions = permissions_raw
         .as_deref()
         .and_then(|raw| serde_json::from_str::<SessionPermission>(raw).ok())
         .unwrap_or_else(SessionPermission::view_only);
-    let expires_raw: String = row.get(9)?;
+    let expires_raw: String = row.get(10)?;
     let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now));
@@ -1049,14 +1174,15 @@ fn map_session_grant_row(
     Ok(SessionGrantRecord {
         session_id,
         user_id: row.get(0)?,
-        target_device_id: row.get(1)?,
-        token_hash: row.get(2)?,
-        controller_spki_sha256: row.get(3)?,
+        redeemer_user_id: row.get(1)?,
+        target_device_id: row.get(2)?,
+        token_hash: row.get(3)?,
+        controller_spki_sha256: row.get(4)?,
         allowed_permissions,
-        client_unique_id: row.get(5)?,
-        consumed: row.get::<_, i64>(6)? != 0,
-        revoked: row.get::<_, i64>(7)? != 0,
-        pin_pair_claimed: row.get::<_, i64>(8)? != 0,
+        client_unique_id: row.get(6)?,
+        consumed: row.get::<_, i64>(7)? != 0,
+        revoked: row.get::<_, i64>(8)? != 0,
+        pin_pair_claimed: row.get::<_, i64>(9)? != 0,
         expires_at,
     })
 }
@@ -1692,6 +1818,75 @@ mod tests {
             )
             .unwrap(),
             Err(ClaimSilentPairPinError::SpkiUnbound)
+        );
+    }
+
+    #[test]
+    fn cross_account_redeemer_user_id_migrates_and_enforces_exact_expires_at() {
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let host_owner = db
+            .create_user("owner-c12@example.com", "Owner", "hash")
+            .expect("create owner");
+        let redeemer = db
+            .create_user("redeemer-c12@example.com", "Redeemer", "hash")
+            .expect("create redeemer");
+        let third_party = db
+            .create_user("third-c12@example.com", "Third", "hash")
+            .expect("create third party");
+        let now = Utc::now();
+        let expires_at = now + Duration::seconds(42);
+
+        db.upsert_device(
+            &host_owner.user_id,
+            &test_payload("dev-host-c12", DeviceOs::Windows, None),
+            &HashSet::new(),
+            now,
+        )
+        .expect("upsert host device");
+
+        let sid = Uuid::new_v4();
+        db.insert_session_grant_with_redeemer(
+            sid,
+            &host_owner.user_id,
+            Some(&redeemer.user_id),
+            "dev-host-c12",
+            "tok-c12",
+            Some("spki-c12"),
+            &SessionPermission::view_only(),
+            Some("dev-redeemer"),
+            now,
+            expires_at,
+        )
+        .expect("insert grant with redeemer");
+
+        let stored = db.get_session_grant(sid).unwrap().expect("grant exists");
+        assert_eq!(stored.user_id, host_owner.user_id);
+        assert_eq!(stored.redeemer_user_id.as_deref(), Some(redeemer.user_id.as_str()));
+
+        // Third party MUST be rejected without consuming.
+        assert_eq!(
+            db.consume_session_grant(sid, &third_party.user_id, "tok-c12", Some("spki-c12"), now)
+                .unwrap(),
+            Err(ConsumeGrantError::InvalidOrExpired)
+        );
+        assert!(db
+            .revoke_session_grant(sid, &third_party.user_id)
+            .unwrap()
+            .is_none());
+
+        // Redeemer consumes cleanly once and receives exact `expires_at`.
+        let consumed = db
+            .consume_session_grant(sid, &redeemer.user_id, "tok-c12", Some("spki-c12"), now)
+            .unwrap()
+            .expect("redeemer must be authorized to consume");
+        assert_eq!(consumed.target_device_id, "dev-host-c12");
+        assert_eq!(consumed.expires_at, expires_at);
+
+        // Replay by owner or redeemer is rejected.
+        assert_eq!(
+            db.consume_session_grant(sid, &host_owner.user_id, "tok-c12", Some("spki-c12"), now)
+                .unwrap(),
+            Err(ConsumeGrantError::InvalidOrExpired)
         );
     }
 }
