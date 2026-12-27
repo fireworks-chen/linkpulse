@@ -12,7 +12,9 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@pikoloo/darwin-ui": "^2.1.0",
     "@tauri-apps/api": "^2.2.0",
+    "lucide-react": "^1.96.0",
     "material-symbols": "^0.28.1",
     "motion": "^12.4.7",
     "react": "^19.0.0",
