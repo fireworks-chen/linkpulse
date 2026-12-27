@@ -18,11 +18,28 @@ use uuid::Uuid;
 #[cfg(target_os = "windows")]
 use std::sync::RwLock;
 #[cfg(target_os = "windows")]
-use linkpulse_host_win::WindowsHostControlClient;
+use linkpulse_host_win::{WindowsHostControlClient, WindowsHostControlConfig};
 #[cfg(target_os = "windows")]
 use linkpulse_proto::{HostRuntimeStatus, SignalingMessage};
 #[cfg(target_os = "windows")]
 use tauri::Emitter;
+
+/// Determines whether the Windows desktop client may fall back to spawning a local user-mode
+/// streaming engine when `LinkPulseService` is unreachable.
+///
+/// Security invariant (P1 split-brain prevention): Release builds MUST strictly return `false`
+/// so transient `LinkPulseService` restarts can never trigger a second competing engine process
+/// with conflicting ports or SPKI identity.
+fn resolve_allow_direct_dev_fallback(is_debug_build: bool) -> bool {
+    is_debug_build
+}
+
+#[cfg(target_os = "windows")]
+fn default_windows_host_control_config(data_dir: &Path) -> WindowsHostControlConfig {
+    let mut cfg = WindowsHostControlConfig::new(data_dir.to_path_buf());
+    cfg.allow_direct_dev_fallback = resolve_allow_direct_dev_fallback(cfg!(debug_assertions));
+    cfg
+}
 
 /// Frozen v1 Windows [`HostControlContract`] factory invoked by `host_bridge.rs`.
 ///
@@ -37,7 +54,9 @@ pub fn create_host_controller(
     let _ = app_handle;
     #[cfg(target_os = "windows")]
     {
-        Arc::new(WindowsHostControlClient::new(data_dir.to_path_buf()))
+        Arc::new(WindowsHostControlClient::with_config(
+            default_windows_host_control_config(data_dir),
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -126,7 +145,9 @@ impl WinHostController {
         {
             Self {
                 inner: Arc::new(WinHostInner {
-                    client: Arc::new(WindowsHostControlClient::new(data_dir.to_path_buf())),
+                    client: Arc::new(WindowsHostControlClient::with_config(
+                        default_windows_host_control_config(data_dir),
+                    )),
                     status: RwLock::new(WinHostStatus::initializing()),
                     probe_lock: tokio::sync::Mutex::new(()),
                 }),
@@ -341,6 +362,23 @@ impl WinHostController {
         }
         if let Some(handle) = app_handle {
             let _ = handle.emit("linkpulse://win-host-status", &status);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_direct_dev_fallback_disabled_in_release_builds() {
+        assert!(!resolve_allow_direct_dev_fallback(false));
+        assert!(resolve_allow_direct_dev_fallback(true));
+
+        #[cfg(target_os = "windows")]
+        {
+            let cfg = default_windows_host_control_config(Path::new("test-data"));
+            assert_eq!(cfg.allow_direct_dev_fallback, cfg!(debug_assertions));
         }
     }
 }

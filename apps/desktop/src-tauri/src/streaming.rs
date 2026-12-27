@@ -2,7 +2,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -11,8 +11,7 @@ use chrono::Utc;
 use linkpulse_core::{
     compute_sas_code, fetch_lan_host_banner, poll_lan_pair_status, request_lan_pair,
     sas_envelope_context, EngineEvent, LanDirectTransport, LinkPulseEngine, OtpEnvelopeCipher,
-    PreparedRoute, RouteRequest, Sha256StreamOtpCipher, TransportLayer, TrustOrigin, TrustStore,
-    TrustedHostRecord,
+    PreparedRoute, RouteRequest, TransportLayer, TrustOrigin, TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::{
     active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
@@ -29,17 +28,25 @@ use linkpulse_stream::{
         VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
     },
     ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
-    PairingCrypto, StreamConfig, VideoFrameSink, VideoFrameType, VideoSetupInfo, DR_NEED_IDR,
-    DR_OK,
+    PairingCrypto, ServerInfo, StreamConfig, StreamError, VideoFrameSink, VideoFrameType,
+    VideoSetupInfo, DR_NEED_IDR, DR_OK,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::otp_cipher::RsaOaepOtpCipher;
+
 const VK_CONTROL: i16 = 0x11;
 const VK_MENU: i16 = 0x12;
 const VK_DELETE: i16 = 0x2E;
+
+const MIN_STREAM_DIMENSION: u32 = 320;
+const MAX_STREAM_WIDTH: u32 = 7680;
+const MAX_STREAM_HEIGHT: u32 = 7680;
+const MIN_STREAM_FPS: u32 = 15;
+const MAX_STREAM_FPS: u32 = 240;
 
 #[derive(Clone, Serialize)]
 pub struct SessionStatusEvent {
@@ -58,19 +65,19 @@ pub struct SessionEndedEvent {
 
 struct ActiveStreamSession {
     descriptor: NativeSessionDescriptor,
+    moonlight_epoch: u64,
     player: Arc<NativePlayerWindow>,
     moonlight: Arc<Mutex<Option<MoonlightSession>>>,
     apollo: ApolloClient,
-    view_only: Arc<AtomicBool>,
+    /// Immutable ownership flag set at session creation (`!request.view_only`).
+    /// Runtime `ToggleViewOnly` only locks input & updates UI state and MUST NOT alter whether
+    /// disconnecting cancels the remote host desktop session.
+    owns_host_session: bool,
     _route: PreparedRoute,
     telemetry_task: JoinHandle<()>,
 }
 
 impl ActiveStreamSession {
-    fn is_view_only(&self) -> bool {
-        self.view_only.load(Ordering::Acquire)
-    }
-
     fn shutdown_sync(&self) {
         self.telemetry_task.abort();
         if let Ok(mut guard) = self.moonlight.lock() {
@@ -82,23 +89,88 @@ impl ActiveStreamSession {
     }
 }
 
+/// Runs `ActiveStreamSession::shutdown_sync()` (which may block on `LiStopConnection` / thread joins)
+/// on Tokio's blocking pool so async runtime worker threads are never blocked.
+async fn shutdown_active_session(sess: ActiveStreamSession, cancel_host_if_owned: bool) {
+    let session_id = sess.descriptor.session_id;
+    let moonlight_epoch = sess.moonlight_epoch;
+    let owns_host_session = sess.owns_host_session;
+
+    let apollo_opt = match tokio::task::spawn_blocking(move || {
+        sess.shutdown_sync();
+        sess.apollo
+    })
+    .await
+    {
+        Ok(apollo) => Some(apollo),
+        Err(err) => {
+            tracing::warn!(
+                %session_id,
+                moonlight_epoch,
+                error = %err,
+                "Blocking shutdown_sync task failed"
+            );
+            None
+        }
+    };
+
+    if cancel_host_if_owned {
+        if should_cancel_host_on_disconnect(owns_host_session) {
+            if let Some(apollo) = apollo_opt {
+                let _ = apollo.cancel_session().await;
+            }
+        } else {
+            tracing::info!(
+                %session_id,
+                moonlight_epoch,
+                "Non-owning (view-only) session disconnected; preserving active host desktop session"
+            );
+        }
+    }
+}
+
+struct HandshakeCancelGuard {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for HandshakeCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.token))
+            {
+                *guard = None;
+            }
+        }
+    }
+}
+
 pub struct LiveStreamingController {
-    identity: ClientIdentity,
+    identity: Arc<ClientIdentity>,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
+    pending_handshake_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl LiveStreamingController {
+    #[allow(dead_code)]
     pub fn init(data_dir: &Path) -> Result<Self, String> {
         let identity = ClientIdentity::load_or_generate(data_dir)
             .map_err(|err| format!("初始化客户端证书身份失败: {err}"))?;
-        Ok(Self {
-            identity,
-            active: Arc::new(Mutex::new(None)),
-        })
+        Ok(Self::from_identity(Arc::new(identity)))
     }
 
-    pub fn client_identity(&self) -> &ClientIdentity {
-        &self.identity
+    pub fn from_identity(identity: Arc<ClientIdentity>) -> Self {
+        Self {
+            identity,
+            active: Arc::new(Mutex::new(None)),
+            pending_handshake_cancel: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn client_identity(&self) -> Arc<ClientIdentity> {
+        Arc::clone(&self.identity)
     }
 
     pub fn active_descriptor(&self) -> Option<NativeSessionDescriptor> {
@@ -147,10 +219,13 @@ impl LiveStreamingController {
             .filter(|&p| p > 0)
             .or_else(|| trusted_host.as_ref().and_then(|h| h.lan_ctrl_port))
             .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
-        let mut pinned_spki_hint = trusted_host
+        // Security invariant (P1 first-trust poisoning guard):
+        // Only trust SPKI fingerprints already persisted in local `TrustStore`. NEVER treat
+        // unauthenticated LAN discovery or plaintext HTTP `:48191` banner SPKIs as verified trust.
+        let trusted_spki = trusted_host
             .as_ref()
             .map(|h| h.spki_sha256.clone())
-            .or_else(|| target_view.as_ref().and_then(|v| v.host_spki_sha256.clone()));
+            .filter(|s| is_valid_spki_pin(s));
 
         // Attach persistent client certificate identity for pairing & trust checks.
         request.client_cert_pem = Some(self.identity.cert_pem().to_string());
@@ -168,23 +243,11 @@ impl LiveStreamingController {
             http_port,
             https_port,
             lan_ctrl_port,
-            pinned_spki_hint.clone(),
+            trusted_spki.clone(),
         )
         .await?;
 
         let host_ip = prepared_route.dial_host.clone();
-        let allow_auto_trust = has_control_signaling || engine.auto_approve_lan_pair();
-
-        // If we do not yet have a valid SPKI hint (e.g. device discovered via Control Server only
-        // or upgraded from an older install), fetch the live host banner from `:48191` so
-        // same-account and dev auto-trust flows can pin the host fingerprint automatically.
-        if !pinned_spki_hint.as_deref().is_some_and(is_valid_spki_pin) && allow_auto_trust {
-            if let Ok(banner) = fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port).await {
-                if is_valid_spki_pin(&banner.host_spki_sha256) {
-                    pinned_spki_hint = Some(banner.host_spki_sha256);
-                }
-            }
-        }
 
         tracing::info!(
             %session_id,
@@ -196,7 +259,7 @@ impl LiveStreamingController {
             https_port = prepared_route.stream_https_port,
             mtu_packet_size = prepared_route.mtu_packet_size,
             has_control_signaling,
-            allow_auto_trust,
+            has_trusted_spki = trusted_spki.is_some(),
             "Prepared route for native GPU streaming"
         );
 
@@ -212,69 +275,76 @@ impl LiveStreamingController {
             &host_ip,
             prepared_route.stream_http_port,
             prepared_route.stream_https_port,
-            self.identity.clone(),
+            (*self.identity).clone(),
         )
         .map_err(|err| format!("初始化远程串流客户端失败: {err}"))?
         .with_device_name(&local_host.device_name);
 
-        if let Some(ref spki) = pinned_spki_hint {
-            if is_valid_spki_pin(spki) {
-                apollo = apollo.with_pinned_server_spki(spki.clone());
-            }
+        if let Some(ref spki) = trusted_spki {
+            apollo = apollo.with_pinned_server_spki(spki.clone());
         }
 
-        let mut server_info = match apollo.server_info().await {
-            Ok(info) => info,
-            Err(err) => {
-                let err_str = err.to_string();
-                let is_refused = err_str.contains("ConnectionRefused")
-                    || err_str.contains("10061")
-                    || err_str.contains("拒绝");
-                if fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port)
-                    .await
-                    .is_ok()
-                {
-                    if is_refused {
+        let (mut server_info, mut mtls_https_verified) =
+            match fetch_server_info_tracking_mtls(&apollo).await {
+                Ok(res) => res,
+                Err(err) => {
+                    let err_str = err.to_string();
+                    let is_refused = err_str.contains("ConnectionRefused")
+                        || err_str.contains("10061")
+                        || err_str.contains("拒绝");
+                    if fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port)
+                        .await
+                        .is_ok()
+                    {
+                        if is_refused {
+                            return Err(format!(
+                                "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流引擎端口 :{} 被拒绝连接（目标机器的内置串流引擎尚未安装或未启动；若对方是在源码 dev 模式运行，请先部署本机串流引擎二进制，并在对方「偏好设置」里查看本机被控状态/权限）。（原始错误: {err}）",
+                                prepared_route.lan_ctrl_port, prepared_route.stream_http_port
+                            ));
+                        }
+                        let target_is_windows = target_device
+                            .as_ref()
+                            .map(|d| d.os == DeviceOs::Windows)
+                            .unwrap_or(true);
+                        let fw_hint = if target_is_windows {
+                            "Windows 防火墙在「公用网络」下拦截了内置串流引擎端口 48189/48184。请在被控 Windows 上将当前网络改为「专用网络」，或以管理员 PowerShell 放行 TCP 48184,48189,48210 与 UDP 48198-48200,48210 后重试"
+                        } else {
+                            "目标主机防火墙可能拦截了串流端口 48189/48184，请检查对方系统防火墙设置后重试"
+                        };
                         return Err(format!(
-                            "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流引擎端口 :{} 被拒绝连接（目标机器的内置串流引擎尚未安装或未启动；若对方是在源码 dev 模式运行，请先部署本机串流引擎二进制，并在对方「偏好设置」里查看本机被控状态/权限）。（原始错误: {err}）",
+                            "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流口 :{} 连接超时（{fw_hint}）。（原始错误: {err}）",
                             prepared_route.lan_ctrl_port, prepared_route.stream_http_port
                         ));
                     }
-                    let target_is_windows = target_device
-                        .as_ref()
-                        .map(|d| d.os == DeviceOs::Windows)
-                        .unwrap_or(true);
-                    let fw_hint = if target_is_windows {
-                        "Windows 防火墙在「公用网络」下拦截了内置串流引擎端口 48189/48184。请在被控 Windows 上将当前网络改为「专用网络」，或以管理员 PowerShell 放行 TCP 48184,48189,48210 与 UDP 48198-48200,48210 后重试"
-                    } else {
-                        "目标主机防火墙可能拦截了串流端口 48189/48184，请检查对方系统防火墙设置后重试"
-                    };
                     return Err(format!(
-                        "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流口 :{} 连接超时（{fw_hint}）。（原始错误: {err}）",
-                        prepared_route.lan_ctrl_port, prepared_route.stream_http_port
+                        "无法连接目标主机的远程串流服务 ({host_ip}:{}): {err}",
+                        prepared_route.stream_http_port
                     ));
                 }
-                return Err(format!(
-                    "无法连接目标主机的远程串流服务 ({host_ip}:{}): {err}",
-                    prepared_route.stream_http_port
-                ));
-            }
-        };
+            };
 
         if server_info.https_port != 0 && server_info.https_port != apollo.https_port() {
             apollo.set_https_port(server_info.https_port);
             if apollo.pinned_server_spki().is_some() {
-                if let Ok(https_info) = apollo.server_info_https().await {
-                    server_info = https_info;
+                match apollo.server_info_https().await {
+                    Ok(https_info) => {
+                        server_info = https_info;
+                        mtls_https_verified = true;
+                    }
+                    Err(err @ StreamError::CertificatePinMismatch { .. }) => {
+                        return Err(format!("目标主机证书指纹校验失败: {err}"));
+                    }
+                    Err(_) => {}
                 }
             }
         }
 
-        // First-time connection when unpaired:
+        // First-time connection when unpaired or unverified over HTTPS mTLS:
         // - In pure LAN-first mode, execute Track A interactive SAS confirmation over `:48191`
         //   (automatically falling back to clear QR/6-digit code guidance if `:48191` is unavailable);
         // - If signed into Control Server, use zero-PIN signaling relay and persist verified SPKI.
-        if !server_info.pair_status {
+        let mut paired_this_session = false;
+        if !server_info.pair_status || !mtls_https_verified {
             if !has_control_signaling {
                 let pairing = run_lan_interactive_sas_pairing(
                     &apollo,
@@ -288,6 +358,13 @@ impl LiveStreamingController {
                     &app_handle,
                 )
                 .await?;
+
+                server_info = apollo
+                    .server_info_https()
+                    .await
+                    .map_err(|err| format!("局域网配对后校验主机信息失败: {err}"))?;
+                mtls_https_verified = true;
+                paired_this_session = true;
 
                 let host_os = target_device
                     .as_ref()
@@ -315,11 +392,6 @@ impl LiveStreamingController {
                     last_connected_at: Some(Utc::now()),
                 });
                 let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
-
-                server_info = apollo
-                    .server_info_https()
-                    .await
-                    .map_err(|err| format!("局域网配对后校验主机信息失败: {err}"))?;
             } else {
                 emit_status(
                     &app_handle,
@@ -379,6 +451,13 @@ impl LiveStreamingController {
                     .await
                     .map_err(|err| format!("自动配对失败: {err}"))?;
 
+                server_info = apollo
+                    .server_info_https()
+                    .await
+                    .map_err(|err| format!("配对后校验主机信息失败: {err}"))?;
+                mtls_https_verified = true;
+                paired_this_session = true;
+
                 let host_os = target_device
                     .as_ref()
                     .map(|d| d.os)
@@ -404,26 +483,25 @@ impl LiveStreamingController {
                     trusted_at: Utc::now(),
                     last_connected_at: Some(Utc::now()),
                 });
-
-                server_info = apollo
-                    .server_info_https()
-                    .await
-                    .map_err(|err| format!("配对后校验主机信息失败: {err}"))?;
+                let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
             }
         }
 
-        // If already paired on the engine and we have a verified SPKI pin (e.g. from mDNS/banner)
-        // that isn't persisted in local TrustStore yet, persist it automatically so subsequent
-        // connections & offline WOL treat the host as trusted without any manual pairing step.
-        if server_info.pair_status && trusted_host.is_none() {
+        // Persist only when real pairing or verified HTTPS mTLS actually succeeded — never from
+        // unauthenticated LAN discovery or plaintext HTTP banner hints.
+        if should_persist_verified_host_trust(
+            trusted_host.is_some(),
+            paired_this_session,
+            mtls_https_verified,
+            server_info.pair_status,
+        ) && !paired_this_session
+        {
             if let Some(spki) = apollo.pinned_server_spki() {
                 let host_os = target_device
                     .as_ref()
                     .map(|d| d.os)
                     .unwrap_or(DeviceOs::Windows);
-                let host_mac = target_device
-                    .as_ref()
-                    .and_then(|d| d.mac_address.clone());
+                let host_mac = target_device.as_ref().and_then(|d| d.mac_address.clone());
                 let _ = trust_store.upsert_host(TrustedHostRecord {
                     device_id: request.target_device_id.clone(),
                     name: device_name.clone(),
@@ -451,11 +529,10 @@ impl LiveStreamingController {
             }
         }
 
-        // Guard: if a paired host still has no stored SPKI pin (e.g. legacy host without `:48191`),
-        // fail clearly instead of silently skipping TLS verification.
-        if apollo.pinned_server_spki().is_none() {
+        // Guard: require a verified SPKI pin before launching any mTLS streaming session.
+        if apollo.pinned_server_spki().is_none() || !mtls_https_verified {
             return Err(format!(
-                "本地尚未保存 {device_name} 的证书指纹，请先确认双方已登录同一账号或通过局域网刷新主机状态后重试"
+                "尚未完成与 {device_name} 的 HTTPS mTLS 证书指纹验证，已中止本次连接"
             ));
         }
 
@@ -487,13 +564,13 @@ impl LiveStreamingController {
                 prepared_route.is_remote,
                 Some(prepared_route.mtu_packet_size as u32),
             );
-        if request.client_width > 0 && request.client_height > 0 {
-            stream_cfg.width = request.client_width;
-            stream_cfg.height = request.client_height;
-        }
-        if request.client_fps > 0 {
-            stream_cfg.fps = request.client_fps;
-        }
+        sanitize_stream_video_params(
+            &mut stream_cfg,
+            request.client_width,
+            request.client_height,
+            request.client_fps,
+            target_device.as_ref().map(|d| d.capabilities.max_fps),
+        );
         stream_cfg.virtual_display = request.virtual_display;
         stream_cfg.chroma_444 = false;
         stream_cfg.codec = negotiated_codec;
@@ -501,27 +578,33 @@ impl LiveStreamingController {
         let (rikey, rikey_id) = PairingCrypto::generate_rikey_and_id()
             .map_err(|err| format!("生成会话加密密钥失败: {err}"))?;
 
-        // When starting a fresh interactive control session, cancel any stale/orphaned host
-        // session first so Apollo applies the exact requested virtualDisplay / resolution / FPS
-        // instead of silently resuming an older virtual-display session.
-        if !request.view_only && server_info.current_game != 0 {
-            tracing::info!(
-                %session_id,
-                stale_app_id = server_info.current_game,
-                "Cancelling stale host session before launching fresh desktop stream"
-            );
-            let _ = apollo.cancel_session().await;
-            tokio::time::sleep(Duration::from_millis(350)).await;
-        }
+        let owns_host_session = !request.view_only;
+        let launch_plan = decide_host_session_launch(
+            request.view_only,
+            server_info.current_game,
+            app_id,
+            stream_cfg.virtual_display,
+            server_info.virtual_display_capable,
+        );
 
-        let launch = if request.view_only {
-            apollo
-                .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
-                .await
-        } else {
-            apollo
-                .launch(app_id, &stream_cfg, &rikey, rikey_id)
-                .await
+        let launch = match launch_plan {
+            HostLaunchPlan::CancelAndLaunch => {
+                tracing::info!(
+                    %session_id,
+                    stale_app_id = server_info.current_game,
+                    target_app_id = app_id,
+                    virtual_display = stream_cfg.virtual_display,
+                    "Cancelling incompatible host session before launching fresh desktop stream"
+                );
+                let _ = apollo.cancel_session().await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                apollo.launch(app_id, &stream_cfg, &rikey, rikey_id).await
+            }
+            HostLaunchPlan::LaunchOrResume => {
+                apollo
+                    .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
+                    .await
+            }
         }
         .map_err(|err| format!("启动远程桌面会话失败: {err}"))?;
 
@@ -534,12 +617,16 @@ impl LiveStreamingController {
             fps = stream_cfg.fps,
             codec = ?stream_cfg.codec,
             virtual_display = stream_cfg.virtual_display,
+            owns_host_session,
             rtsp_url = %launch.session_url,
             "Host accepted desktop launch/resume"
         );
 
         let moonlight_slot: Arc<Mutex<Option<MoonlightSession>>> = Arc::new(Mutex::new(None));
-        let player_slot: Arc<OnceLock<Arc<NativePlayerWindow>>> = Arc::new(OnceLock::new());
+        // Security/memory invariant (P0-7): store a Weak handle in `player_slot` so
+        // `player -> on_control -> player_slot` never forms a strong reference cycle.
+        let player_slot: Arc<OnceLock<Weak<NativePlayerWindow>>> = Arc::new(OnceLock::new());
+        let handshake_cancelled = Arc::new(AtomicBool::new(false));
         let view_only_flag = Arc::new(AtomicBool::new(request.view_only));
         let audio_enabled = Arc::new(AtomicBool::new(stream_cfg.audio_enabled));
         let frame_counter = Arc::new(AtomicU64::new(0));
@@ -601,54 +688,56 @@ impl LiveStreamingController {
         let view_only_for_ctrl = Arc::clone(&view_only_flag);
         let player_for_ctrl = Arc::clone(&player_slot);
         let moonlight_for_ctrl = Arc::clone(&moonlight_slot);
+        let handshake_cancelled_for_ctrl = Arc::clone(&handshake_cancelled);
         let handle_for_ctrl = app_handle.clone();
         let ctrl_target_id = request.target_device_id.clone();
 
         let on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync> = Arc::new(move |evt| {
             match evt {
                 PlayerControlEvent::Disconnect | PlayerControlEvent::WindowClosed => {
+                    // Signal immediately so an in-flight `MoonlightSession::start` tears down
+                    // cleanly on completion rather than leaking a zombie stream.
+                    handshake_cancelled_for_ctrl.store(true, Ordering::Release);
+
                     let active_ref = Arc::clone(&active_for_ctrl);
                     let handle = handle_for_ctrl.clone();
                     let target_id = ctrl_target_id.clone();
                     tauri::async_runtime::spawn(async move {
-                        let taken = active_ref.lock().ok().and_then(|mut g| g.take());
-                        if let Some(sess) = taken {
-                            let cancel_host =
-                                should_cancel_host_on_disconnect(sess.is_view_only());
-                            sess.shutdown_sync();
-                            if cancel_host {
-                                let _ = sess.apollo.cancel_session().await;
-                            } else {
-                                tracing::info!(
-                                    session_id = %sess.descriptor.session_id,
-                                    "View-only session disconnected; preserving active host desktop session"
-                                );
-                            }
-                        }
-                        let _ = handle.emit(
-                            "linkpulse://session-ended",
-                            SessionEndedEvent {
-                                session_id: session_id.to_string(),
-                                target_device_id: target_id,
-                                reason: "已断开远程会话".to_string(),
-                            },
+                        let taken = take_active_session_if_matching(
+                            &active_ref,
+                            session_id,
+                            |s| s.descriptor.session_id,
                         );
+                        if let Some(sess) = taken {
+                            shutdown_active_session(sess, true).await;
+                            let _ = handle.emit(
+                                "linkpulse://session-ended",
+                                SessionEndedEvent {
+                                    session_id: session_id.to_string(),
+                                    target_device_id: target_id,
+                                    reason: "已断开远程会话".to_string(),
+                                },
+                            );
+                        }
                     });
                 }
                 PlayerControlEvent::ToggleAudio(enabled) => {
                     audio_for_ctrl.store(enabled, Ordering::Release);
-                    if let Some(player) = player_for_ctrl.get() {
+                    if let Some(player) = player_for_ctrl.get().and_then(Weak::upgrade) {
                         player.set_audio_enabled(enabled);
                     }
                 }
                 PlayerControlEvent::ToggleViewOnly(enabled) => {
                     view_only_for_ctrl.store(enabled, Ordering::Release);
-                    if let Some(player) = player_for_ctrl.get() {
+                    if let Some(player) = player_for_ctrl.get().and_then(Weak::upgrade) {
                         player.set_view_only(enabled);
                     }
                     if let Ok(mut guard) = active_for_ctrl.lock() {
                         if let Some(sess) = guard.as_mut() {
-                            sess.descriptor.view_only = enabled;
+                            if sess.descriptor.session_id == session_id {
+                                // Only update UI descriptor; `sess.owns_host_session` stays immutable.
+                                sess.descriptor.view_only = enabled;
+                            }
                         }
                     }
                     let _ = handle_for_ctrl.emit(
@@ -734,7 +823,15 @@ impl LiveStreamingController {
                 other => format!("创建原生 GPU 串流窗口失败: {other}"),
             })?,
         );
-        let _ = player_slot.set(Arc::clone(&player));
+        let _ = player_slot.set(Arc::downgrade(&player));
+
+        if let Ok(mut pending) = self.pending_handshake_cancel.lock() {
+            *pending = Some(Arc::clone(&handshake_cancelled));
+        }
+        let _handshake_guard = HandshakeCancelGuard {
+            slot: Arc::clone(&self.pending_handshake_cancel),
+            token: Arc::clone(&handshake_cancelled),
+        };
 
         let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {
             player: Arc::clone(&player),
@@ -774,13 +871,36 @@ impl LiveStreamingController {
         let moonlight = match started {
             Ok(session) => session,
             Err(err) => {
-                player.close();
-                if should_cancel_host_on_disconnect(view_only_flag.load(Ordering::Acquire)) {
+                let player_for_close = Arc::clone(&player);
+                let _ = tokio::task::spawn_blocking(move || player_for_close.close()).await;
+                if should_cancel_host_on_disconnect(owns_host_session) {
                     let _ = apollo.cancel_session().await;
                 }
                 return Err(format!("建立远程串流连接失败: {err}"));
             }
         };
+
+        let moonlight_epoch = moonlight.epoch();
+
+        // If the user closed the window or requested stop while `MoonlightSession::start` was
+        // handshaking, tear down immediately off the Tokio worker thread to avoid zombie sessions.
+        if handshake_cancelled.load(Ordering::Acquire) || player.is_closed() {
+            tracing::info!(
+                %session_id,
+                moonlight_epoch,
+                "Handshake cancelled before stream activation; tearing down MoonlightSession"
+            );
+            let player_for_close = Arc::clone(&player);
+            let _ = tokio::task::spawn_blocking(move || {
+                moonlight.stop();
+                player_for_close.close();
+            })
+            .await;
+            if should_cancel_host_on_disconnect(owns_host_session) {
+                let _ = apollo.cancel_session().await;
+            }
+            return Err("远程会话在建立完成前已取消".to_string());
+        }
 
         if let Ok(mut guard) = moonlight_slot.lock() {
             *guard = Some(moonlight);
@@ -856,16 +976,36 @@ impl LiveStreamingController {
             virtual_display: request.virtual_display,
         };
 
-        if let Ok(mut guard) = self.active.lock() {
-            *guard = Some(ActiveStreamSession {
-                descriptor: descriptor.clone(),
-                player,
-                moonlight: moonlight_slot,
-                apollo,
-                view_only: view_only_flag,
-                _route: prepared_route,
-                telemetry_task,
-            });
+        let candidate_session = ActiveStreamSession {
+            descriptor: descriptor.clone(),
+            moonlight_epoch,
+            player,
+            moonlight: moonlight_slot,
+            apollo,
+            owns_host_session,
+            _route: prepared_route,
+            telemetry_task,
+        };
+
+        // Re-check cancellation under `self.active` lock so a disconnect racing right between
+        // handshake completion and slot insertion can never leave a zombie session behind.
+        let aborted_session = {
+            if let Ok(mut guard) = self.active.lock() {
+                if handshake_cancelled.load(Ordering::Acquire) || candidate_session.player.is_closed()
+                {
+                    Some(candidate_session)
+                } else {
+                    *guard = Some(candidate_session);
+                    None
+                }
+            } else {
+                Some(candidate_session)
+            }
+        };
+
+        if let Some(sess) = aborted_session {
+            shutdown_active_session(sess, true).await;
+            return Err("远程会话在建立完成前已取消".to_string());
         }
 
         emit_status(
@@ -880,18 +1020,15 @@ impl LiveStreamingController {
     }
 
     pub async fn stop_session(&self) {
+        if let Ok(guard) = self.pending_handshake_cancel.lock() {
+            if let Some(ref token) = *guard {
+                token.store(true, Ordering::Release);
+            }
+        }
+
         let taken = self.active.lock().ok().and_then(|mut g| g.take());
         if let Some(sess) = taken {
-            let cancel_host = should_cancel_host_on_disconnect(sess.is_view_only());
-            sess.shutdown_sync();
-            if cancel_host {
-                let _ = sess.apollo.cancel_session().await;
-            } else {
-                tracing::info!(
-                    session_id = %sess.descriptor.session_id,
-                    "Stopped view-only session without terminating remote desktop session"
-                );
-            }
+            shutdown_active_session(sess, true).await;
         }
     }
 }
@@ -1004,10 +1141,123 @@ fn local_device_os() -> DeviceOs {
     }
 }
 
+async fn fetch_server_info_tracking_mtls(
+    apollo: &ApolloClient,
+) -> Result<(ServerInfo, bool), StreamError> {
+    if apollo.pinned_server_spki().is_some() {
+        match apollo.server_info_https().await {
+            Ok(info) => return Ok((info, true)),
+            Err(
+                err @ (StreamError::CertificatePinMismatch { .. }
+                | StreamError::Crypto(_)
+                | StreamError::InvalidArgument(_)
+                | StreamError::Identity(_)),
+            ) => return Err(err),
+            Err(https_err) => {
+                tracing::debug!(
+                    host = %apollo.host(),
+                    https_port = apollo.https_port(),
+                    error = %https_err,
+                    "HTTPS /serverinfo unavailable; falling back to HTTP /serverinfo (unverified)"
+                );
+            }
+        }
+    }
+
+    let info = apollo.server_info_http().await?;
+    Ok((info, false))
+}
+
+fn should_persist_verified_host_trust(
+    already_trusted: bool,
+    paired_this_session: bool,
+    mtls_https_verified: bool,
+    server_pair_status: bool,
+) -> bool {
+    !already_trusted && (paired_this_session || (mtls_https_verified && server_pair_status))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostLaunchPlan {
+    LaunchOrResume,
+    CancelAndLaunch,
+}
+
+fn decide_host_session_launch(
+    view_only: bool,
+    current_game: u32,
+    target_app_id: i32,
+    request_virtual_display: bool,
+    host_virtual_display_capable: Option<bool>,
+) -> HostLaunchPlan {
+    if view_only || current_game == 0 {
+        return HostLaunchPlan::LaunchOrResume;
+    }
+
+    let app_mismatch = target_app_id <= 0 || current_game != (target_app_id as u32);
+    let requires_virtual_display_switch =
+        request_virtual_display && host_virtual_display_capable != Some(false);
+
+    if app_mismatch || requires_virtual_display_switch {
+        HostLaunchPlan::CancelAndLaunch
+    } else {
+        HostLaunchPlan::LaunchOrResume
+    }
+}
+
+fn clamp_even_dimension(value: u32, min_val: u32, max_val: u32) -> u32 {
+    let clamped = value.clamp(min_val, max_val);
+    let even = clamped & !1;
+    even.max(min_val + (min_val & 1))
+}
+
+fn sanitize_stream_video_params(
+    stream_cfg: &mut StreamConfig,
+    request_width: u32,
+    request_height: u32,
+    request_fps: u32,
+    target_max_fps: Option<u32>,
+) {
+    if request_width > 0 && request_height > 0 {
+        stream_cfg.width = request_width;
+        stream_cfg.height = request_height;
+    }
+    if request_fps > 0 {
+        stream_cfg.fps = request_fps;
+    }
+
+    stream_cfg.width =
+        clamp_even_dimension(stream_cfg.width, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH);
+    stream_cfg.height =
+        clamp_even_dimension(stream_cfg.height, MIN_STREAM_DIMENSION, MAX_STREAM_HEIGHT);
+
+    let mut effective_fps = stream_cfg.fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
+    if let Some(max_fps) = target_max_fps.filter(|&fps| fps > 0) {
+        effective_fps = effective_fps.min(max_fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS));
+    }
+    stream_cfg.fps = effective_fps;
+}
+
+fn take_active_session_if_matching<T>(
+    active: &Mutex<Option<T>>,
+    expected_session_id: Uuid,
+    session_id_of: impl Fn(&T) -> Uuid,
+) -> Option<T> {
+    let mut guard = active.lock().ok()?;
+    let matches = guard
+        .as_ref()
+        .is_some_and(|sess| session_id_of(sess) == expected_session_id);
+    if matches {
+        guard.take()
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_lan_interactive_sas_pairing(
     apollo: &ApolloClient,
-    identity: &ClientIdentity,
+    identity: &Arc<ClientIdentity>,
     local_host: &linkpulse_proto::LocalHostState,
     request: &SessionRequest,
     device_name: &str,
@@ -1118,11 +1368,11 @@ async fn run_lan_interactive_sas_pairing(
         &pair_resp.host_nonce,
         &pair_resp.host_spki_sha256,
     );
-    let otp = Sha256StreamOtpCipher::new()
+    let otp = RsaOaepOtpCipher::new(Arc::clone(identity))
         .open(&envelope, &client_spki, &ctx)
         .map_err(|err| format!("解密局域网配对凭据失败: {err}"))?;
 
-    if otp.fallback_pin_only || otp.passphrase.is_empty() {
+    if otp.fallback_pin_only || otp.passphrase.trim().is_empty() || otp.pin.trim().is_empty() {
         return Err(
             "目标主机当前未开启一次性 OTP 配对支持，请点击「添加设备」通过 6 位信任码配对"
                 .to_string(),
@@ -1142,8 +1392,8 @@ fn should_forward_input(view_only: &AtomicBool) -> bool {
     !view_only.load(Ordering::Acquire)
 }
 
-fn should_cancel_host_on_disconnect(view_only: bool) -> bool {
-    !view_only
+fn should_cancel_host_on_disconnect(owns_host_session: bool) -> bool {
+    owns_host_session
 }
 
 fn compute_hud_telemetry(
@@ -1368,22 +1618,29 @@ impl ConnectionEventListener for NativeConnectionBridge {
         let sid = self.session_id;
         let target_id = self.target_device_id.clone();
         tauri::async_runtime::spawn(async move {
-            let taken = active_ref.lock().ok().and_then(|mut g| g.take());
+            let taken =
+                take_active_session_if_matching(&active_ref, sid, |s| s.descriptor.session_id);
             if let Some(sess) = taken {
-                sess.shutdown_sync();
-            }
-            let _ = handle.emit(
-                "linkpulse://session-ended",
-                SessionEndedEvent {
-                    session_id: sid.to_string(),
-                    target_device_id: target_id,
-                    reason: if error_code == 0 {
-                        "远程会话已结束".to_string()
-                    } else {
-                        format!("远程连接中断 (code {error_code})")
+                shutdown_active_session(sess, false).await;
+                let _ = handle.emit(
+                    "linkpulse://session-ended",
+                    SessionEndedEvent {
+                        session_id: sid.to_string(),
+                        target_device_id: target_id,
+                        reason: if error_code == 0 {
+                            "远程会话已结束".to_string()
+                        } else {
+                            format!("远程连接中断 (code {error_code})")
+                        },
                     },
-                },
-            );
+                );
+            } else {
+                tracing::debug!(
+                    session_id = %sid,
+                    error_code,
+                    "Ignoring stale connection_terminated callback for non-active session"
+                );
+            }
         });
     }
 }
@@ -1414,14 +1671,167 @@ mod tests {
     fn streaming_view_only_blocks_all_input() {
         let view_only = AtomicBool::new(true);
         assert!(!should_forward_input(&view_only));
-        assert!(!should_cancel_host_on_disconnect(true));
+        assert!(!should_cancel_host_on_disconnect(false));
 
         view_only.store(false, Ordering::Release);
         assert!(should_forward_input(&view_only));
-        assert!(should_cancel_host_on_disconnect(false));
+        assert!(should_cancel_host_on_disconnect(true));
 
         view_only.store(true, Ordering::Release);
         assert!(!should_forward_input(&view_only));
+    }
+
+    #[test]
+    fn player_slot_weak_reference_breaks_strong_cycle_and_runs_drop() {
+        struct MockPlayer {
+            on_control: Arc<dyn Fn() -> bool + Send + Sync>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for MockPlayer {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let player_slot: Arc<OnceLock<Weak<MockPlayer>>> = Arc::new(OnceLock::new());
+        let slot_for_ctrl = Arc::clone(&player_slot);
+        let on_control: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || slot_for_ctrl.get().and_then(Weak::upgrade).is_some());
+
+        let player = Arc::new(MockPlayer {
+            on_control,
+            dropped: Arc::clone(&dropped),
+        });
+        assert!(player_slot.set(Arc::downgrade(&player)).is_ok());
+
+        // Strong count stays 1 (only our owner handle), proving no strong cycle exists.
+        assert_eq!(Arc::strong_count(&player), 1);
+        assert!((player.on_control)());
+
+        drop(player);
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "MockPlayer::drop must run once the last Arc is released"
+        );
+        assert!(
+            player_slot.get().and_then(Weak::upgrade).is_none(),
+            "Weak slot must no longer upgrade after player drop"
+        );
+    }
+
+    #[test]
+    fn owns_host_session_is_immutable_across_toggle_view_only() {
+        // Session started with full control (`view_only = false`) owns the host session.
+        let owns_when_full = true;
+        let runtime_view_only = AtomicBool::new(false);
+        assert!(should_forward_input(&runtime_view_only));
+        assert!(should_cancel_host_on_disconnect(owns_when_full));
+
+        // Toggling view-only on locks input, but MUST NOT strip host session ownership.
+        runtime_view_only.store(true, Ordering::Release);
+        assert!(!should_forward_input(&runtime_view_only));
+        assert!(should_cancel_host_on_disconnect(owns_when_full));
+
+        // Session started as view-only (`view_only = true`) NEVER owns the host session,
+        // even if runtime view_only state changes.
+        let owns_when_view_only = false;
+        let runtime_view_only_2 = AtomicBool::new(true);
+        runtime_view_only_2.store(false, Ordering::Release);
+        assert!(!should_cancel_host_on_disconnect(owns_when_view_only));
+    }
+
+    #[test]
+    fn session_id_matching_prevents_stale_disconnect_from_clearing_new_session() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct FakeSession {
+            id: Uuid,
+        }
+
+        let old_id = Uuid::new_v4();
+        let new_id = Uuid::new_v4();
+        let active = Mutex::new(Some(FakeSession { id: new_id }));
+
+        // Delayed disconnect callback from `old_id` must NOT clear `new_id`.
+        let stale = take_active_session_if_matching(&active, old_id, |s| s.id);
+        assert!(stale.is_none());
+        assert_eq!(
+            active.lock().unwrap().as_ref().map(|s| s.id),
+            Some(new_id)
+        );
+
+        // Matching disconnect callback from `new_id` takes and clears it cleanly.
+        let matched = take_active_session_if_matching(&active, new_id, |s| s.id);
+        assert_eq!(matched, Some(FakeSession { id: new_id }));
+        assert!(active.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn decide_host_session_launch_avoids_unconditional_kick_on_active_session() {
+        // View-only NEVER cancels an active host session.
+        assert_eq!(
+            decide_host_session_launch(true, 100, 200, true, Some(true)),
+            HostLaunchPlan::LaunchOrResume
+        );
+        // No running game -> standard launch_or_resume.
+        assert_eq!(
+            decide_host_session_launch(false, 0, 100, true, Some(true)),
+            HostLaunchPlan::LaunchOrResume
+        );
+        // Same app already running without virtual display switch -> prefer launch_or_resume.
+        assert_eq!(
+            decide_host_session_launch(false, 100, 100, false, Some(true)),
+            HostLaunchPlan::LaunchOrResume
+        );
+        // Same app already running and host lacks virtual display -> prefer launch_or_resume.
+        assert_eq!(
+            decide_host_session_launch(false, 100, 100, true, Some(false)),
+            HostLaunchPlan::LaunchOrResume
+        );
+        // App mismatch on interactive control -> cancel incompatible app and launch cleanly.
+        assert_eq!(
+            decide_host_session_launch(false, 999, 100, false, Some(true)),
+            HostLaunchPlan::CancelAndLaunch
+        );
+        // Virtual display switch requested on capable host -> cancel and relaunch cleanly.
+        assert_eq!(
+            decide_host_session_launch(false, 100, 100, true, Some(true)),
+            HostLaunchPlan::CancelAndLaunch
+        );
+    }
+
+    #[test]
+    fn sanitize_stream_video_params_clamps_fps_and_aligns_even_dimensions() {
+        let mut cfg = StreamConfig::from_preset(
+            "127.0.0.1".to_string(),
+            linkpulse_proto::QualityPreset::Original,
+        );
+        sanitize_stream_video_params(&mut cfg, 1921, 1081, 144, Some(60));
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.fps, 60);
+
+        // Extreme abnormal parameters are clamped to safe even bounds.
+        sanitize_stream_video_params(&mut cfg, 13, 99999, 9999, None);
+        assert_eq!(cfg.width, MIN_STREAM_DIMENSION);
+        assert_eq!(cfg.height, MAX_STREAM_HEIGHT);
+        assert_eq!(cfg.width % 2, 0);
+        assert_eq!(cfg.height % 2, 0);
+        assert_eq!(cfg.fps, MAX_STREAM_FPS);
+    }
+
+    #[test]
+    fn first_trust_guard_never_persists_unverified_lan_spki_without_mtls_or_pairing() {
+        // Plain HTTP / mDNS / banner without mTLS verification or real pairing MUST NOT persist.
+        assert!(!should_persist_verified_host_trust(false, false, false, true));
+        assert!(!should_persist_verified_host_trust(false, false, false, false));
+        // Already trusted host does not need first-trust persistence.
+        assert!(!should_persist_verified_host_trust(true, false, true, true));
+        // Real pairing OR verified HTTPS mTLS with paired status allows persistence.
+        assert!(should_persist_verified_host_trust(false, true, false, false));
+        assert!(should_persist_verified_host_trust(false, false, true, true));
     }
 
     #[test]
