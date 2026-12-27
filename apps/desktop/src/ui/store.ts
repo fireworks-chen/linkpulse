@@ -1,0 +1,1342 @@
+import { useEffect, useSyncExternalStore } from "react";
+import {
+  callWithGracefulDegradation,
+  DEFAULT_LOCAL_HOST,
+  DEFAULT_SERVER_URL,
+  tauriBridge,
+  type DesktopBridge,
+  type EngineEventHandlers,
+} from "../lib/tauriBridge";
+import {
+  DEFAULT_TOOL_CAPABILITIES,
+  type ConnectionState,
+  type DeviceInfo,
+  type DiagnosticNotice,
+  type HostCapabilities,
+  type HostRuntimeStatus,
+  type LanPairDecision,
+  type LanPairIncomingEvent,
+  type LocalHostState,
+  type NativeSessionDescriptor,
+  type NoticeTone,
+  type QrSessionConfirmResponse,
+  type SessionEndedEvent,
+  type SessionEventMeta,
+  type SessionGrant,
+  type SessionRequest,
+  type SessionStatusEvent,
+  type SessionStatusPhase,
+  type ToolCapabilities,
+  type WolExecutedEvent,
+} from "../types";
+import type {
+  ActiveConnectionAttempt,
+  CapabilitiesGateMap,
+  DesktopStoreSnapshot,
+  FeatureGate,
+  SessionConnectionStage,
+  SessionEventApplyResult,
+  SessionEventDropReason,
+  SessionGrantLike,
+} from "./types";
+
+const MAX_NOTICES = 20;
+const MAX_TRACKED_KEYS = 512;
+
+function allowGate(): FeatureGate {
+  return { enabled: true, reason: null };
+}
+
+function denyGate(reason: string): FeatureGate {
+  return { enabled: false, reason };
+}
+
+function allDeniedGates(reason: string): CapabilitiesGateMap {
+  const denied = denyGate(reason);
+  return {
+    remoteDesktop: denied,
+    viewOnly: denied,
+    virtualDisplay: denied,
+    sendSas: denied,
+    audio: denied,
+    terminal: denied,
+    portMapping: denied,
+    fileTransfer: denied,
+    fileUpload: denied,
+    fileDownload: denied,
+    dragDrop: denied,
+    hostSendFloat: denied,
+    clipboardRead: denied,
+    clipboardWrite: denied,
+    clipboardFiles: denied,
+  };
+}
+
+export interface CapabilitiesGateOptions {
+  nowMs?: number;
+}
+
+/**
+ * Computes fail-closed `{ enabled, reason }` capability gates for every media and
+ * host-tool action from live `HostCapabilities` intersected with `SessionGrant`.
+ *
+ * Unopened host capabilities and ungranted tools are explicitly disabled with a
+ * clear Chinese explanation and NEVER simulated as enabled.
+ */
+export function capabilitiesGate(
+  hostCaps: HostCapabilities | null | undefined,
+  grant: SessionGrantLike | null | undefined,
+  options?: CapabilitiesGateOptions
+): CapabilitiesGateMap {
+  if (!hostCaps) {
+    return allDeniedGates("尚未获取目标主机能力信息");
+  }
+
+  if (grant?.revoked) {
+    return allDeniedGates("当前会话授权已被撤销，请重新连接");
+  }
+
+  if (grant?.expires_at) {
+    const expiresMs = Date.parse(grant.expires_at);
+    const nowMs = options?.nowMs ?? Date.now();
+    if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+      return allDeniedGates("当前会话授权已过期，请重新连接");
+    }
+  }
+
+  const tools: ToolCapabilities = {
+    ...DEFAULT_TOOL_CAPABILITIES,
+    ...(hostCaps.tools ?? {}),
+  };
+  const perm = grant?.allowed_permissions ?? null;
+
+  const hostSupportsStreaming =
+    hostCaps.support_level === "full_host" || hostCaps.support_level === "view_only_host";
+  const hostSupportsInput = hostCaps.support_level === "full_host";
+
+  let viewOnly: FeatureGate;
+  if (!hostSupportsStreaming) {
+    viewOnly = denyGate("目标主机当前仅支持主控模式，未启用被控串流");
+  } else if (perm && !perm.view) {
+    viewOnly = denyGate("当前会话未授予画面观看权限");
+  } else {
+    viewOnly = allowGate();
+  }
+
+  let remoteDesktop: FeatureGate;
+  if (!hostSupportsStreaming) {
+    remoteDesktop = denyGate("目标主机当前仅支持主控模式，未启用被控串流");
+  } else if (!hostSupportsInput) {
+    remoteDesktop = denyGate("目标主机缺少系统输入控制权限，当前仅支持观看模式");
+  } else if (perm && !perm.view) {
+    remoteDesktop = denyGate("当前会话未授予画面观看权限");
+  } else if (perm && !perm.input) {
+    remoteDesktop = denyGate("当前会话仅授予观看权限，已锁定远程键鼠控制");
+  } else {
+    remoteDesktop = allowGate();
+  }
+
+  let virtualDisplay: FeatureGate;
+  if (!viewOnly.enabled) {
+    virtualDisplay = denyGate(viewOnly.reason ?? "当前会话不可用");
+  } else if (
+    hostCaps.virtual_display === "ready" ||
+    hostCaps.virtual_display === "experimental_opt_in"
+  ) {
+    virtualDisplay = allowGate();
+  } else if (hostCaps.virtual_display === "driver_missing") {
+    virtualDisplay = denyGate("目标主机未安装或未就绪 SudoVDA 虚拟显示驱动");
+  } else {
+    virtualDisplay = denyGate("目标主机不支持独立虚拟显示器");
+  }
+
+  let audio: FeatureGate;
+  if (!viewOnly.enabled) {
+    audio = denyGate(viewOnly.reason ?? "当前会话不可用");
+  } else if (
+    hostCaps.audio_capture === "wasapi_loopback" ||
+    hostCaps.audio_capture === "core_audio_process_tap"
+  ) {
+    audio = allowGate();
+  } else if (hostCaps.audio_capture === "unavailable_muted") {
+    audio = denyGate("目标主机系统音频采集受限，当前已静音保活");
+  } else {
+    audio = denyGate("目标主机未开启系统音频采集");
+  }
+
+  let sendSas: FeatureGate;
+  if (!hostSupportsStreaming) {
+    sendSas = denyGate("目标主机当前仅支持主控模式，不支持发送 Ctrl+Alt+Del");
+  } else if (!hostCaps.supports_sas) {
+    sendSas = denyGate("目标主机不支持发送安全注意序列 (Ctrl+Alt+Del)");
+  } else if (!hostSupportsInput) {
+    sendSas = denyGate("目标主机缺少系统输入控制权限，无法发送 Ctrl+Alt+Del");
+  } else if (!perm) {
+    sendSas = denyGate("请先建立已授权的可控会话后再发送 Ctrl+Alt+Del");
+  } else if (!perm.view || !perm.input) {
+    sendSas = denyGate("当前为仅观看模式，已禁用 Ctrl+Alt+Del");
+  } else {
+    sendSas = allowGate();
+  }
+
+  const gateTool = (
+    hostCapEnabled: boolean,
+    hostDisabledReason: string,
+    grantPermEnabled: boolean,
+    noGrantReason: string,
+    permDeniedReason: string
+  ): FeatureGate => {
+    if (!tools.bus_tls_h2) {
+      return denyGate("目标主机未启用 :48191 安全工具总线，无法使用该工具");
+    }
+    if (!hostCapEnabled) {
+      return denyGate(hostDisabledReason);
+    }
+    if (!perm) {
+      return denyGate(noGrantReason);
+    }
+    if (!grantPermEnabled) {
+      return denyGate(permDeniedReason);
+    }
+    return allowGate();
+  };
+
+  const terminal = gateTool(
+    tools.terminal,
+    "目标主机未开放远端终端功能",
+    Boolean(perm?.tools.terminal),
+    "当前尚未获得远端终端会话授权",
+    "当前会话未授予远端终端权限，请在被控端授权后再使用"
+  );
+
+  const portMapping = gateTool(
+    tools.port_mapping,
+    "目标主机未开放端口映射功能",
+    Boolean(perm?.tools.port_mapping),
+    "当前尚未获得端口映射会话授权",
+    "当前会话未授予端口映射权限，请在被控端授权后再使用"
+  );
+
+  const fileUpload = gateTool(
+    tools.file_transfer,
+    "目标主机未开放文件传输功能",
+    Boolean(perm?.tools.file_upload),
+    "当前尚未获得文件传输会话授权",
+    "当前会话未授予文件上传权限，请在被控端授权后再使用"
+  );
+
+  const fileDownload = gateTool(
+    tools.file_transfer,
+    "目标主机未开放文件传输功能",
+    Boolean(perm?.tools.file_download),
+    "当前尚未获得文件传输会话授权",
+    "当前会话未授予文件下载权限，请在被控端授权后再使用"
+  );
+
+  let fileTransfer: FeatureGate;
+  if (fileUpload.enabled || fileDownload.enabled) {
+    fileTransfer = allowGate();
+  } else if (!tools.bus_tls_h2) {
+    fileTransfer = denyGate("目标主机未启用 :48191 安全工具总线，无法使用文件传输");
+  } else if (!tools.file_transfer) {
+    fileTransfer = denyGate("目标主机未开放文件传输功能");
+  } else if (!perm) {
+    fileTransfer = denyGate("当前尚未获得文件传输会话授权");
+  } else {
+    fileTransfer = denyGate("当前会话未授予文件上传或下载权限，请在被控端授权后再使用");
+  }
+
+  const dragDrop = gateTool(
+    tools.file_transfer && tools.drag_drop,
+    !tools.file_transfer
+      ? "目标主机未开放文件传输功能"
+      : "目标主机未启用拖放上传功能",
+    Boolean(perm?.tools.file_upload),
+    "当前尚未获得文件上传会话授权",
+    "当前会话未授予文件上传权限，已禁用拖放上传"
+  );
+
+  const hostSendFloat = gateTool(
+    tools.file_transfer && tools.host_send_float,
+    !tools.file_transfer
+      ? "目标主机未开放文件传输功能"
+      : "目标主机未启用被控端发送浮窗",
+    Boolean(perm?.tools.file_download),
+    "当前尚未获得文件下载会话授权",
+    "当前会话未授予文件下载权限，已禁用被控端发送浮窗"
+  );
+
+  const clipboardRead = gateTool(
+    tools.clipboard_text,
+    "目标主机未开放剪贴板同步功能",
+    Boolean(perm?.tools.clipboard_read),
+    "当前尚未获得剪贴板同步会话授权",
+    "当前会话未授予剪贴板读取权限"
+  );
+
+  const clipboardWrite = gateTool(
+    tools.clipboard_text,
+    "目标主机未开放剪贴板同步功能",
+    Boolean(perm?.tools.clipboard_write),
+    "当前尚未获得剪贴板同步会话授权",
+    "当前会话未授予剪贴板写入权限"
+  );
+
+  let clipboardFiles: FeatureGate;
+  if (!tools.bus_tls_h2) {
+    clipboardFiles = denyGate("目标主机未启用 :48191 安全工具总线，无法使用剪贴板文件互传");
+  } else if (!tools.clipboard_files) {
+    clipboardFiles = denyGate("目标主机未开放剪贴板文件互传功能");
+  } else if (!perm) {
+    clipboardFiles = denyGate("当前尚未获得剪贴板文件同步会话授权");
+  } else if (!perm.tools.clipboard_read && !perm.tools.clipboard_write) {
+    clipboardFiles = denyGate("当前会话未授予剪贴板同步权限");
+  } else if (!perm.tools.file_upload && !perm.tools.file_download) {
+    clipboardFiles = denyGate("当前会话未授予文件传输权限，无法通过剪贴板互传文件");
+  } else {
+    clipboardFiles = allowGate();
+  }
+
+  return {
+    remoteDesktop,
+    viewOnly,
+    virtualDisplay,
+    sendSas,
+    audio,
+    terminal,
+    portMapping,
+    fileTransfer,
+    fileUpload,
+    fileDownload,
+    dragDrop,
+    hostSendFloat,
+    clipboardRead,
+    clipboardWrite,
+    clipboardFiles,
+  };
+}
+
+export interface ExtractedSessionEventMeta {
+  attemptId: string | null;
+  sessionId: string | null;
+  seq: number | null;
+}
+
+function cleanOptionalId(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeSeq(raw: number | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    return null;
+  }
+  return Math.floor(raw);
+}
+
+/**
+ * Extracts correlation metadata from either top-level flattened fields or nested `meta`.
+ */
+export function extractSessionEventMeta(payload: {
+  session_id?: string | null;
+  attempt_id?: string | null;
+  seq?: number;
+  meta?: SessionEventMeta | null;
+}): ExtractedSessionEventMeta {
+  const attemptId =
+    cleanOptionalId(payload.attempt_id) ?? cleanOptionalId(payload.meta?.attempt_id);
+  const sessionId =
+    cleanOptionalId(payload.session_id) ?? cleanOptionalId(payload.meta?.session_id);
+  const seq = normalizeSeq(payload.seq) ?? normalizeSeq(payload.meta?.seq);
+  return { attemptId, sessionId, seq };
+}
+
+function mapPhaseToStage(
+  phase: SessionStatusPhase,
+  prevStage: SessionConnectionStage,
+  alreadyPresented: boolean
+): SessionConnectionStage {
+  switch (phase) {
+    case "first_frame_presented":
+      return "presented";
+    case "connecting":
+      return alreadyPresented ? prevStage : "connecting";
+    case "pairing":
+      return alreadyPresented ? prevStage : "pairing";
+    case "launching":
+      return alreadyPresented ? prevStage : "launching";
+    case "streaming":
+      return alreadyPresented ? "presented" : "streaming";
+    case "recovering":
+    case "decode_stall":
+    case "engine_restarting":
+    case "connection_timeout":
+      return "recovering";
+    case "network_okay":
+      return alreadyPresented ? "presented" : prevStage === "recovering" ? "streaming" : prevStage;
+    default:
+      return prevStage;
+  }
+}
+
+function isRecoveryWarningPhase(phase: SessionStatusPhase): boolean {
+  return (
+    phase === "recovering" ||
+    phase === "network_poor" ||
+    phase === "decode_stall" ||
+    phase === "engine_restarting" ||
+    phase === "connection_timeout"
+  );
+}
+
+function addBounded(set: Set<string>, value: string, limit = MAX_TRACKED_KEYS): void {
+  if (set.has(value)) return;
+  if (set.size >= limit) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) {
+      set.delete(oldest);
+    }
+  }
+  set.add(value);
+}
+
+function setBounded(
+  map: Map<string, number>,
+  key: string,
+  value: number,
+  limit = MAX_TRACKED_KEYS
+): void {
+  if (!map.has(key) && map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.set(key, value);
+}
+
+function formatErrorMessage(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  return "操作失败，请稍后重试";
+}
+
+export interface DesktopStoreDeps {
+  bridge?: DesktopBridge;
+  now?: () => Date;
+  generateId?: () => string;
+}
+
+export interface StartConnectionOptions {
+  grant?: SessionGrant | null;
+  attemptId?: string;
+}
+
+export interface DesktopStore {
+  getSnapshot: () => DesktopStoreSnapshot;
+  getServerSnapshot: () => DesktopStoreSnapshot;
+  subscribe: (listener: () => void) => () => void;
+  start: () => Promise<() => void>;
+  hydrate: () => Promise<void>;
+  dispose: () => void;
+  startConnection: (
+    request: SessionRequest,
+    options?: StartConnectionOptions
+  ) => Promise<NativeSessionDescriptor | null>;
+  cancelConnection: () => Promise<void>;
+  stopSession: () => Promise<void>;
+  bindAttempt: (attemptId: string, sessionId?: string | null) => void;
+  setActiveGrant: (grant: SessionGrant | null) => void;
+  handleSessionStatus: (payload: SessionStatusEvent) => SessionEventApplyResult;
+  handleSessionEnded: (payload: SessionEndedEvent) => SessionEventApplyResult;
+  respondToIncomingLanPair: (requestId: string, decision: LanPairDecision) => Promise<void>;
+  setAllowRemote: (allow: boolean) => Promise<LocalHostState>;
+  refreshDevices: () => Promise<DeviceInfo[]>;
+  sendHostSas: () => Promise<void>;
+  confirmQrLogin: (qrId: string) => Promise<QrSessionConfirmResponse>;
+  dismissNotice: (id: number) => void;
+  getCapabilitiesGate: (
+    hostCaps?: HostCapabilities | null,
+    grant?: SessionGrantLike | null,
+    options?: CapabilitiesGateOptions
+  ) => CapabilitiesGateMap;
+}
+
+function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopStoreSnapshot {
+  return {
+    runtime,
+    hydrated: false,
+    loading: false,
+    auth: {
+      authenticated: false,
+      server_url: DEFAULT_SERVER_URL,
+      user: null,
+      connection_state: "disconnected",
+    },
+    authPolicy: "lan_local_trust",
+    qualityPreset: "original",
+    devices: [],
+    localHost: { ...DEFAULT_LOCAL_HOST },
+    hostRuntimeStatus: null,
+    trustedHosts: [],
+    trustedClients: [],
+    activeSession: null,
+    activeGrant: null,
+    connection: null,
+    incomingLanPair: null,
+    lastWolEvent: null,
+    notices: [],
+    favorites: [],
+    deviceRemarks: {},
+    assistIdentity: null,
+    assistTicket: null,
+    desktopPrefs: null,
+    clientLock: null,
+    portForwardRules: {},
+    transfers: [],
+    unavailableCommands: [],
+    lastError: null,
+  };
+}
+
+export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
+  const bridge: DesktopBridge = deps.bridge ?? tauriBridge;
+  const now = deps.now ?? (() => new Date());
+  let localAttemptCounter = 0;
+  const generateId =
+    deps.generateId ??
+    (() => {
+      localAttemptCounter += 1;
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+      }
+      return `attempt-${localAttemptCounter}-${now().getTime()}`;
+    });
+
+  const initialRuntime = bridge.isTauriRuntime() ? "tauri" : "browser_preview";
+  const serverSnapshot: DesktopStoreSnapshot = createInitialSnapshot(initialRuntime);
+  let snapshot: DesktopStoreSnapshot = serverSnapshot;
+
+  const listeners = new Set<() => void>();
+  let noticeSeq = 0;
+
+  // Event subscription lifecycle state
+  let disposed = false;
+  let subscribeEpoch = 0;
+  let unlistenEngine: (() => void) | null = null;
+
+  // Connection cancellation / re-entrancy protection
+  let connectEpoch = 0;
+  let activeConnectEpoch: number | null = null;
+
+  // Session event sequencing & deduplication state
+  let activeBackendAttemptId: string | null = null;
+  let activeSessionId: string | null = null;
+  const retiredAttemptIds = new Set<string>();
+  const retiredSessionIds = new Set<string>();
+  const cancelledUnboundTargets = new Set<string>();
+  const lastSeqByAttempt = new Map<string, number>();
+  const lastSeqBySession = new Map<string, number>();
+  const seenEventKeys = new Set<string>();
+
+  const emitChange = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  const setState = (updater: (prev: DesktopStoreSnapshot) => DesktopStoreSnapshot) => {
+    const next = updater(snapshot);
+    if (Object.is(next, snapshot)) return;
+    snapshot = next;
+    emitChange();
+  };
+
+  const appendNotice = (
+    notices: DiagnosticNotice[],
+    tone: NoticeTone,
+    title: string,
+    message: string
+  ): DiagnosticNotice[] => {
+    noticeSeq += 1;
+    const item: DiagnosticNotice = {
+      id: noticeSeq,
+      tone,
+      title,
+      message,
+      timestamp: now().toISOString(),
+    };
+    return [item, ...notices].slice(0, MAX_NOTICES);
+  };
+
+  const retireCurrentTracking = (targetToGuardIfUnbound: string | null) => {
+    if (activeBackendAttemptId) {
+      addBounded(retiredAttemptIds, activeBackendAttemptId);
+    } else if (targetToGuardIfUnbound) {
+      addBounded(cancelledUnboundTargets, targetToGuardIfUnbound);
+    }
+    if (activeSessionId) {
+      addBounded(retiredSessionIds, activeSessionId);
+    }
+    if (snapshot.activeSession?.session_id) {
+      addBounded(retiredSessionIds, snapshot.activeSession.session_id);
+    }
+    activeBackendAttemptId = null;
+    activeSessionId = null;
+  };
+
+  const evaluateAndCommitEvent = (
+    kind: "status" | "ended",
+    payload: SessionStatusEvent | SessionEndedEvent
+  ): { accepted: true; meta: ExtractedSessionEventMeta } | { accepted: false; reason: SessionEventDropReason } => {
+    const meta = extractSessionEventMeta(payload);
+    const { attemptId, sessionId, seq } = meta;
+
+    if (attemptId && retiredAttemptIds.has(attemptId)) {
+      return { accepted: false, reason: "stale_attempt" };
+    }
+    if (sessionId && retiredSessionIds.has(sessionId)) {
+      return { accepted: false, reason: "stale_session" };
+    }
+    if (sessionId && activeSessionId !== null && sessionId !== activeSessionId) {
+      return { accepted: false, reason: "mismatched_session" };
+    }
+
+    if (attemptId) {
+      if (activeBackendAttemptId !== null && attemptId !== activeBackendAttemptId) {
+        return { accepted: false, reason: "mismatched_attempt" };
+      }
+      if (activeBackendAttemptId === null) {
+        if (snapshot.connection !== null) {
+          if (
+            payload.target_device_id &&
+            snapshot.connection.targetDeviceId &&
+            payload.target_device_id !== snapshot.connection.targetDeviceId
+          ) {
+            return { accepted: false, reason: "mismatched_attempt" };
+          }
+        } else {
+          if (
+            payload.target_device_id &&
+            cancelledUnboundTargets.has(payload.target_device_id)
+          ) {
+            addBounded(retiredAttemptIds, attemptId);
+            if (sessionId) addBounded(retiredSessionIds, sessionId);
+            return { accepted: false, reason: "stale_attempt" };
+          }
+          if (
+            kind === "ended" &&
+            (snapshot.activeSession === null ||
+              (sessionId !== null && snapshot.activeSession.session_id !== sessionId))
+          ) {
+            return { accepted: false, reason: "no_active_session" };
+          }
+        }
+      }
+    } else if (sessionId) {
+      if (activeSessionId !== null && sessionId !== activeSessionId) {
+        return { accepted: false, reason: "mismatched_session" };
+      }
+      if (activeSessionId === null) {
+        if (
+          payload.target_device_id &&
+          cancelledUnboundTargets.has(payload.target_device_id)
+        ) {
+          addBounded(retiredSessionIds, sessionId);
+          return { accepted: false, reason: "stale_session" };
+        }
+        if (kind === "ended" && snapshot.connection === null && snapshot.activeSession === null) {
+          return { accepted: false, reason: "no_active_session" };
+        }
+      }
+    } else if (kind === "ended" && snapshot.connection === null && snapshot.activeSession === null) {
+      return { accepted: false, reason: "no_active_session" };
+    }
+
+    const prevAttemptSeq = attemptId ? (lastSeqByAttempt.get(attemptId) ?? 0) : 0;
+    const prevSessionSeq = sessionId ? (lastSeqBySession.get(sessionId) ?? 0) : 0;
+    const prevSeq = Math.max(prevAttemptSeq, prevSessionSeq);
+
+    if (seq !== null) {
+      const dedupeKey = `${kind}|${attemptId ?? ""}|${sessionId ?? ""}|${seq}`;
+      if (seenEventKeys.has(dedupeKey) || seq === prevSeq) {
+        return { accepted: false, reason: "duplicate_seq" };
+      }
+      if (seq < prevSeq) {
+        return { accepted: false, reason: "out_of_order_seq" };
+      }
+      addBounded(seenEventKeys, dedupeKey);
+    } else if (prevSeq > 0) {
+      return { accepted: false, reason: "unsequenced_after_sequenced" };
+    }
+
+    // Commit correlation & monotonic watermark.
+    if (attemptId) {
+      activeBackendAttemptId = attemptId;
+      if (seq !== null) {
+        setBounded(lastSeqByAttempt, attemptId, seq);
+      }
+    }
+    if (sessionId) {
+      activeSessionId = sessionId;
+      if (seq !== null) {
+        setBounded(lastSeqBySession, sessionId, seq);
+      }
+    }
+
+    if (kind === "ended") {
+      if (attemptId) addBounded(retiredAttemptIds, attemptId);
+      if (activeBackendAttemptId) addBounded(retiredAttemptIds, activeBackendAttemptId);
+      if (sessionId) addBounded(retiredSessionIds, sessionId);
+      if (activeSessionId) addBounded(retiredSessionIds, activeSessionId);
+      activeBackendAttemptId = null;
+      activeSessionId = null;
+    }
+
+    return { accepted: true, meta };
+  };
+
+  const handleSessionStatus = (payload: SessionStatusEvent): SessionEventApplyResult => {
+    const decision = evaluateAndCommitEvent("status", payload);
+    if (!decision.accepted) {
+      return decision;
+    }
+
+    const { attemptId, sessionId, seq } = decision.meta;
+    const timestamp = now().toISOString();
+
+    setState((prev) => {
+      const existing = prev.connection;
+      const alreadyPresented =
+        Boolean(existing?.firstFramePresented) || payload.phase === "first_frame_presented";
+      const nextStage = mapPhaseToStage(
+        payload.phase,
+        existing?.stage ?? "connecting",
+        alreadyPresented
+      );
+      const nextOverlayVisible = alreadyPresented
+        ? false
+        : existing
+          ? existing.overlayVisible
+          : true;
+
+      const nextConnection: ActiveConnectionAttempt = {
+        attemptId: existing?.attemptId ?? attemptId ?? generateId(),
+        backendAttemptId: attemptId ?? existing?.backendAttemptId ?? null,
+        targetDeviceId: payload.target_device_id || existing?.targetDeviceId || "",
+        viewOnly: existing?.viewOnly ?? prev.activeSession?.view_only ?? false,
+        virtualDisplay:
+          existing?.virtualDisplay ?? prev.activeSession?.virtual_display ?? false,
+        sessionId: sessionId ?? existing?.sessionId ?? prev.activeSession?.session_id ?? null,
+        stage: nextStage,
+        message: payload.message || existing?.message || "",
+        lastSeq: seq ?? existing?.lastSeq ?? 0,
+        firstFramePresented: alreadyPresented,
+        overlayVisible: nextOverlayVisible,
+        error: null,
+        startedAt: existing?.startedAt ?? timestamp,
+        updatedAt: timestamp,
+      };
+
+      let nextActiveSession = prev.activeSession;
+      if (nextActiveSession && payload.phase === "view_only") {
+        if (payload.message.includes("仅观看")) {
+          nextActiveSession = { ...nextActiveSession, view_only: true };
+        } else if (payload.message.includes("完整控制")) {
+          nextActiveSession = { ...nextActiveSession, view_only: false };
+        }
+      } else if (
+        nextActiveSession &&
+        (payload.phase === "virtual_display_on" || payload.phase === "virtual_display_off")
+      ) {
+        nextActiveSession = {
+          ...nextActiveSession,
+          virtual_display: payload.phase === "virtual_display_on",
+        };
+      }
+
+      let nextNotices = prev.notices;
+      if (isRecoveryWarningPhase(payload.phase)) {
+        nextNotices = appendNotice(
+          nextNotices,
+          "warning",
+          "连接恢复提示",
+          payload.message || "远端连接波动，正在尝试恢复画面"
+        );
+      } else if (payload.phase === "network_okay" || payload.phase === "notice") {
+        nextNotices = appendNotice(nextNotices, "info", "会话提示", payload.message);
+      }
+
+      return {
+        ...prev,
+        activeSession: nextActiveSession,
+        connection: nextConnection,
+        notices: nextNotices,
+      };
+    });
+
+    return { accepted: true };
+  };
+
+  const handleSessionEnded = (payload: SessionEndedEvent): SessionEventApplyResult => {
+    const decision = evaluateAndCommitEvent("ended", payload);
+    if (!decision.accepted) {
+      return decision;
+    }
+
+    const { attemptId, sessionId, seq } = decision.meta;
+    const timestamp = now().toISOString();
+    activeConnectEpoch = null;
+
+    setState((prev) => {
+      const matchesActive =
+        !prev.activeSession ||
+        !sessionId ||
+        prev.activeSession.session_id === sessionId;
+      const nextConnection: ActiveConnectionAttempt | null = prev.connection
+        ? {
+            ...prev.connection,
+            backendAttemptId: attemptId ?? prev.connection.backendAttemptId,
+            sessionId: sessionId ?? prev.connection.sessionId,
+            stage: "ended",
+            message: payload.reason || "远程会话已结束",
+            lastSeq: seq ?? prev.connection.lastSeq,
+            overlayVisible: false,
+            updatedAt: timestamp,
+          }
+        : null;
+
+      const isAbnormal =
+        Boolean(payload.reason) &&
+        !payload.reason.includes("已断开") &&
+        !payload.reason.includes("已结束");
+
+      return {
+        ...prev,
+        activeSession: matchesActive ? null : prev.activeSession,
+        activeGrant: matchesActive ? null : prev.activeGrant,
+        connection: nextConnection,
+        notices: payload.reason
+          ? appendNotice(
+              prev.notices,
+              isAbnormal ? "warning" : "info",
+              "远程会话结束",
+              payload.reason
+            )
+          : prev.notices,
+      };
+    });
+
+    return { accepted: true };
+  };
+
+  const eventHandlers: EngineEventHandlers = {
+    onDevicesUpdated: (devices: DeviceInfo[]) => {
+      setState((prev) => ({ ...prev, devices }));
+    },
+    onHostStateUpdated: (localHost: LocalHostState) => {
+      setState((prev) => ({ ...prev, localHost }));
+    },
+    onConnectionStateChanged: (connectionState: ConnectionState) => {
+      setState((prev) => ({
+        ...prev,
+        auth: { ...prev.auth, connection_state: connectionState },
+      }));
+    },
+    onWolExecuted: (wol: WolExecutedEvent) => {
+      setState((prev) => ({
+        ...prev,
+        lastWolEvent: wol,
+        notices: appendNotice(
+          prev.notices,
+          "info",
+          "远程唤醒已发送",
+          `已向 ${wol.target_device_id} (${wol.mac_address}) 发送局域网唤醒包`
+        ),
+      }));
+    },
+    onSessionStatus: (payload: SessionStatusEvent) => {
+      handleSessionStatus(payload);
+    },
+    onSessionEnded: (payload: SessionEndedEvent) => {
+      handleSessionEnded(payload);
+    },
+    onHostRuntimeStatus: (hostRuntimeStatus: HostRuntimeStatus) => {
+      setState((prev) => ({ ...prev, hostRuntimeStatus }));
+    },
+    onHostNotice: (message: string) => {
+      setState((prev) => ({
+        ...prev,
+        notices: appendNotice(prev.notices, "info", "本机被控通知", message),
+      }));
+    },
+    onLanPairIncoming: (incomingLanPair: LanPairIncomingEvent) => {
+      setState((prev) => ({ ...prev, incomingLanPair }));
+    },
+  };
+
+  const releaseEngineListeners = () => {
+    const fn = unlistenEngine;
+    unlistenEngine = null;
+    if (fn) {
+      try {
+        fn();
+      } catch {
+        // Ignore teardown errors from already-closed listeners.
+      }
+    }
+  };
+
+  const start = async (): Promise<() => void> => {
+    disposed = false;
+    subscribeEpoch += 1;
+    const mySubEpoch = subscribeEpoch;
+    releaseEngineListeners();
+
+    const unlisten = await bridge.subscribeEngineEvents(eventHandlers);
+
+    if (disposed || mySubEpoch !== subscribeEpoch) {
+      try {
+        unlisten();
+      } catch {
+        // Ignore teardown errors when unmounted during async subscription.
+      }
+      return () => {};
+    }
+
+    unlistenEngine = unlisten;
+    let stopped = false;
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      if (mySubEpoch === subscribeEpoch) {
+        releaseEngineListeners();
+      } else {
+        try {
+          unlisten();
+        } catch {
+          // Ignore already cleaned listener.
+        }
+      }
+    };
+  };
+
+  const hydrate = async (): Promise<void> => {
+    setState((prev) => ({
+      ...prev,
+      runtime: bridge.isTauriRuntime() ? "tauri" : "browser_preview",
+      loading: true,
+      lastError: null,
+    }));
+
+    try {
+      const [
+        auth,
+        authPolicy,
+        qualityPreset,
+        devices,
+        localHost,
+        hostRuntimeStatus,
+        trustedHosts,
+        trustedClients,
+        activeSession,
+      ] = await Promise.all([
+        bridge.fetchAuthState(),
+        bridge.fetchAuthPolicy(),
+        bridge.fetchQualityPreset(),
+        bridge.fetchDevices(),
+        bridge.fetchLocalHostState(),
+        bridge.fetchHostStatus().catch(() => null),
+        bridge.listTrustedHosts(),
+        bridge.listTrustedClients().catch(() => []),
+        bridge.getActiveSession().catch(() => null),
+      ]);
+
+      // Optional Wave 2 v3 queries degrade cleanly when not yet registered in native binary.
+      const [assistRes, favRes, remarkRes, prefsRes, lockRes] = await Promise.all([
+        callWithGracefulDegradation(
+          "assist_get_identity",
+          () => bridge.assistGetIdentity(),
+          null
+        ),
+        callWithGracefulDegradation("favorite_list", () => bridge.favoriteList(), []),
+        callWithGracefulDegradation(
+          "device_remark_list",
+          () => bridge.deviceRemarkList(),
+          {}
+        ),
+        callWithGracefulDegradation(
+          "desktop_prefs_get",
+          () => bridge.desktopPrefsGet(),
+          null
+        ),
+        callWithGracefulDegradation(
+          "client_lock_status",
+          () => bridge.clientLockStatus(),
+          null
+        ),
+      ]);
+
+      const unavailable = new Set<string>();
+      for (const res of [assistRes, favRes, remarkRes, prefsRes, lockRes]) {
+        if (!res.ok && res.unavailable) {
+          unavailable.add(res.error.command);
+        }
+      }
+
+      if (activeSession?.session_id) {
+        activeSessionId = activeSession.session_id;
+      }
+
+      setState((prev) => ({
+        ...prev,
+        runtime: bridge.isTauriRuntime() ? "tauri" : "browser_preview",
+        hydrated: true,
+        loading: false,
+        auth,
+        authPolicy,
+        qualityPreset,
+        devices,
+        localHost,
+        hostRuntimeStatus,
+        trustedHosts,
+        trustedClients,
+        activeSession,
+        assistIdentity: assistRes.ok ? assistRes.value : prev.assistIdentity,
+        favorites: favRes.ok ? favRes.value : prev.favorites,
+        deviceRemarks: remarkRes.ok ? remarkRes.value : prev.deviceRemarks,
+        desktopPrefs: prefsRes.ok ? prefsRes.value : prev.desktopPrefs,
+        clientLock: lockRes.ok ? lockRes.value : prev.clientLock,
+        unavailableCommands: Array.from(unavailable),
+      }));
+    } catch (err) {
+      const message = formatErrorMessage(err);
+      setState((prev) => ({
+        ...prev,
+        loading: false,
+        lastError: message,
+        notices: appendNotice(prev.notices, "error", "初始化桌面状态失败", message),
+      }));
+      throw err;
+    }
+  };
+
+  const dispose = (): void => {
+    disposed = true;
+    subscribeEpoch += 1;
+    connectEpoch += 1;
+    activeConnectEpoch = null;
+    releaseEngineListeners();
+  };
+
+  const bindAttempt = (attemptId: string, sessionId: string | null = null): void => {
+    const cleanAttempt = cleanOptionalId(attemptId);
+    if (!cleanAttempt) return;
+    if (activeBackendAttemptId && activeBackendAttemptId !== cleanAttempt) {
+      addBounded(retiredAttemptIds, activeBackendAttemptId);
+    }
+    if (activeSessionId && sessionId && activeSessionId !== sessionId) {
+      addBounded(retiredSessionIds, activeSessionId);
+    }
+    retiredAttemptIds.delete(cleanAttempt);
+    activeBackendAttemptId = cleanAttempt;
+    if (sessionId) {
+      retiredSessionIds.delete(sessionId);
+      activeSessionId = sessionId;
+    }
+    setState((prev) =>
+      prev.connection
+        ? {
+            ...prev,
+            connection: {
+              ...prev.connection,
+              backendAttemptId: cleanAttempt,
+              sessionId: sessionId ?? prev.connection.sessionId,
+            },
+          }
+        : prev
+    );
+  };
+
+  const setActiveGrant = (grant: SessionGrant | null): void => {
+    setState((prev) => ({ ...prev, activeGrant: grant }));
+  };
+
+  const startConnection = async (
+    request: SessionRequest,
+    options?: StartConnectionOptions
+  ): Promise<NativeSessionDescriptor | null> => {
+    connectEpoch += 1;
+    const myEpoch = connectEpoch;
+    const hadPreviousAttempt =
+      activeConnectEpoch !== null ||
+      snapshot.activeSession !== null ||
+      (snapshot.connection !== null &&
+        snapshot.connection.stage !== "ended" &&
+        snapshot.connection.stage !== "failed");
+
+    retireCurrentTracking(null);
+    cancelledUnboundTargets.delete(request.target_device_id);
+    activeConnectEpoch = myEpoch;
+
+    const clientAttemptId = cleanOptionalId(options?.attemptId) ?? generateId();
+    if (options?.attemptId) {
+      activeBackendAttemptId = clientAttemptId;
+    }
+
+    const startedAt = now().toISOString();
+    setState((prev) => ({
+      ...prev,
+      activeGrant: options?.grant !== undefined ? options.grant : prev.activeGrant,
+      lastError: null,
+      connection: {
+        attemptId: clientAttemptId,
+        backendAttemptId: options?.attemptId ? clientAttemptId : null,
+        targetDeviceId: request.target_device_id,
+        viewOnly: request.view_only,
+        virtualDisplay: request.virtual_display,
+        sessionId: null,
+        stage: "connecting",
+        message: "正在建立远程连接…",
+        lastSeq: 0,
+        firstFramePresented: false,
+        overlayVisible: true,
+        error: null,
+        startedAt,
+        updatedAt: startedAt,
+      },
+    }));
+
+    if (hadPreviousAttempt) {
+      try {
+        await bridge.stopRemoteSession();
+      } catch {
+        // Proceed with the newer attempt even if stopping the stale session failed.
+      }
+      if (myEpoch !== connectEpoch) {
+        return null;
+      }
+    }
+
+    try {
+      const descriptor = await bridge.startRemoteSession(request);
+
+      if (myEpoch !== connectEpoch) {
+        addBounded(retiredSessionIds, descriptor.session_id);
+        // Only tear down if no newer connection has superseded us.
+        if (activeConnectEpoch === null) {
+          await bridge.stopRemoteSession().catch(() => {});
+        }
+        return null;
+      }
+
+      activeSessionId = descriptor.session_id;
+      const updatedAt = now().toISOString();
+      setState((prev) => {
+        const currentConn = prev.connection;
+        const alreadyPresented = Boolean(currentConn?.firstFramePresented);
+        return {
+          ...prev,
+          activeSession: descriptor,
+          connection: currentConn
+            ? {
+                ...currentConn,
+                sessionId: descriptor.session_id,
+                stage: alreadyPresented ? "presented" : "streaming",
+                overlayVisible: alreadyPresented ? false : currentConn.overlayVisible,
+                updatedAt,
+              }
+            : null,
+        };
+      });
+
+      return descriptor;
+    } catch (err) {
+      if (myEpoch !== connectEpoch) {
+        // Stale rejection from a cancelled or superseded connection attempt.
+        return null;
+      }
+
+      const message = formatErrorMessage(err);
+      activeConnectEpoch = null;
+      retireCurrentTracking(null);
+      const updatedAt = now().toISOString();
+
+      setState((prev) => ({
+        ...prev,
+        activeSession: null,
+        lastError: message,
+        connection: prev.connection
+          ? {
+              ...prev.connection,
+              stage: "failed",
+              message,
+              error: message,
+              overlayVisible: true,
+              updatedAt,
+            }
+          : null,
+        notices: appendNotice(prev.notices, "error", "建立远程会话失败", message),
+      }));
+      throw err;
+    }
+  };
+
+  const cancelConnection = async (): Promise<void> => {
+    connectEpoch += 1;
+    const targetToGuard = snapshot.connection?.targetDeviceId ?? null;
+    activeConnectEpoch = null;
+    retireCurrentTracking(targetToGuard);
+
+    setState((prev) => ({
+      ...prev,
+      activeSession: null,
+      activeGrant: null,
+      connection: null,
+    }));
+
+    await bridge.stopRemoteSession().catch(() => {});
+  };
+
+  const stopSession = async (): Promise<void> => {
+    await cancelConnection();
+  };
+
+  const respondToIncomingLanPair = async (
+    requestId: string,
+    decision: LanPairDecision
+  ): Promise<void> => {
+    await bridge.respondLanPair(requestId, decision);
+    setState((prev) => ({
+      ...prev,
+      incomingLanPair:
+        prev.incomingLanPair?.request_id === requestId ? null : prev.incomingLanPair,
+    }));
+  };
+
+  const setAllowRemote = async (allow: boolean): Promise<LocalHostState> => {
+    const updated = await bridge.updateAllowRemote(allow);
+    setState((prev) => ({ ...prev, localHost: updated }));
+    return updated;
+  };
+
+  const refreshDevices = async (): Promise<DeviceInfo[]> => {
+    const devices = await bridge.refreshDevices();
+    setState((prev) => ({ ...prev, devices }));
+    return devices;
+  };
+
+  const sendHostSas = async (): Promise<void> => {
+    await bridge.sendHostSas();
+  };
+
+  const confirmQrLogin = async (qrId: string): Promise<QrSessionConfirmResponse> => {
+    return bridge.confirmQrLogin(qrId);
+  };
+
+  const dismissNotice = (id: number): void => {
+    setState((prev) => ({
+      ...prev,
+      notices: prev.notices.filter((item) => item.id !== id),
+    }));
+  };
+
+  const getCapabilitiesGate = (
+    hostCaps?: HostCapabilities | null,
+    grant?: SessionGrantLike | null,
+    options?: CapabilitiesGateOptions
+  ): CapabilitiesGateMap => {
+    const resolvedHostCaps =
+      hostCaps !== undefined ? hostCaps : snapshot.hostRuntimeStatus?.capabilities ?? null;
+    const resolvedGrant = grant !== undefined ? grant : snapshot.activeGrant;
+    return capabilitiesGate(resolvedHostCaps, resolvedGrant, options);
+  };
+
+  return {
+    getSnapshot: () => snapshot,
+    getServerSnapshot: () => serverSnapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    start,
+    hydrate,
+    dispose,
+    startConnection,
+    cancelConnection,
+    stopSession,
+    bindAttempt,
+    setActiveGrant,
+    handleSessionStatus,
+    handleSessionEnded,
+    respondToIncomingLanPair,
+    setAllowRemote,
+    refreshDevices,
+    sendHostSas,
+    confirmQrLogin,
+    dismissNotice,
+    getCapabilitiesGate,
+  };
+}
+
+/** Default singleton desktop store used by the React application shell. */
+export const desktopStore: DesktopStore = createDesktopStore();
+
+/**
+ * Subscribes a React component to the reactive desktop store via `useSyncExternalStore`.
+ */
+export function useDesktopStore(store: DesktopStore = desktopStore): DesktopStoreSnapshot {
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getServerSnapshot);
+}
+
+/**
+ * Subscribes a React component to a derived slice via `useSyncExternalStore`.
+ * Callers should return primitives or referentially stable values from `selector`.
+ */
+export function useDesktopSelector<T>(
+  selector: (snapshot: DesktopStoreSnapshot) => T,
+  store: DesktopStore = desktopStore
+): T {
+  return useSyncExternalStore(
+    store.subscribe,
+    () => selector(store.getSnapshot()),
+    () => selector(store.getServerSnapshot())
+  );
+}
+
+/**
+ * Mounts real Tauri event listeners + initial hydration and guarantees 100% listener cleanup on unmount.
+ */
+export function useDesktopStoreLifecycle(store: DesktopStore = desktopStore): void {
+  useEffect(() => {
+    let cancelled = false;
+    let stopEvents: (() => void) | null = null;
+
+    void store
+      .start()
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          stopEvents = unlisten;
+        }
+      })
+      .catch(() => {
+        // Subscription failures are surfaced cleanly without crashing mount.
+      });
+
+    void store.hydrate().catch(() => {
+      // Hydration failures are recorded in store.lastError / notices.
+    });
+
+    return () => {
+      cancelled = true;
+      stopEvents?.();
+      stopEvents = null;
+      store.dispose();
+    };
+  }, [store]);
+}
