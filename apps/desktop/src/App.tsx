@@ -372,7 +372,9 @@ export function App() {
         target_device_id: selectedDevice.device_id,
         quality,
         view_only: viewOnly,
-        virtual_display: selectedDevice.capabilities.virtual_display,
+        // Default to physical desktop capture so attached monitors never open onto a blank
+        // secondary SudoVDA virtual screen; virtual display can be toggled explicitly when needed.
+        virtual_display: false,
         client_width: quality === "smooth" ? 1920 : quality === "balanced" ? 2560 : 3840,
         client_height: quality === "smooth" ? 1080 : quality === "balanced" ? 1440 : 2160,
         client_fps: profile.fps,

@@ -226,12 +226,31 @@ impl LiveStreamingController {
         let mut server_info = match apollo.server_info().await {
             Ok(info) => info,
             Err(err) => {
+                let err_str = err.to_string();
+                let is_refused = err_str.contains("ConnectionRefused")
+                    || err_str.contains("10061")
+                    || err_str.contains("拒绝");
                 if fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port)
                     .await
                     .is_ok()
                 {
+                    if is_refused {
+                        return Err(format!(
+                            "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流引擎端口 :{} 被拒绝连接（目标机器的内置串流引擎尚未安装或未启动；若对方是在源码 dev 模式运行，请先部署本机串流引擎二进制，并在对方「偏好设置」里查看本机被控状态/权限）。（原始错误: {err}）",
+                            prepared_route.lan_ctrl_port, prepared_route.stream_http_port
+                        ));
+                    }
+                    let target_is_windows = target_device
+                        .as_ref()
+                        .map(|d| d.os == DeviceOs::Windows)
+                        .unwrap_or(true);
+                    let fw_hint = if target_is_windows {
+                        "Windows 防火墙在「公用网络」下拦截了内置串流引擎端口 48189/48184。请在被控 Windows 上将当前网络改为「专用网络」，或以管理员 PowerShell 放行 TCP 48184,48189,48210 与 UDP 48198-48200,48210 后重试"
+                    } else {
+                        "目标主机防火墙可能拦截了串流端口 48189/48184，请检查对方系统防火墙设置后重试"
+                    };
                     return Err(format!(
-                        "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流口 :{} 连接超时（Windows 防火墙在「公用网络」下拦截了内置串流引擎端口 48189/48184）。请在被控 Windows 上将当前网络改为「专用网络」，或以管理员 PowerShell 放行 TCP 48184,48189,48210 与 UDP 48198-48200,48210 后重试。（原始错误: {err}）",
+                        "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流口 :{} 连接超时（{fw_hint}）。（原始错误: {err}）",
                         prepared_route.lan_ctrl_port, prepared_route.stream_http_port
                     ));
                 }
@@ -482,10 +501,42 @@ impl LiveStreamingController {
         let (rikey, rikey_id) = PairingCrypto::generate_rikey_and_id()
             .map_err(|err| format!("生成会话加密密钥失败: {err}"))?;
 
-        let launch = apollo
-            .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
-            .await
-            .map_err(|err| format!("启动远程桌面会话失败: {err}"))?;
+        // When starting a fresh interactive control session, cancel any stale/orphaned host
+        // session first so Apollo applies the exact requested virtualDisplay / resolution / FPS
+        // instead of silently resuming an older virtual-display session.
+        if !request.view_only && server_info.current_game != 0 {
+            tracing::info!(
+                %session_id,
+                stale_app_id = server_info.current_game,
+                "Cancelling stale host session before launching fresh desktop stream"
+            );
+            let _ = apollo.cancel_session().await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+
+        let launch = if request.view_only {
+            apollo
+                .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
+                .await
+        } else {
+            apollo
+                .launch(app_id, &stream_cfg, &rikey, rikey_id)
+                .await
+        }
+        .map_err(|err| format!("启动远程桌面会话失败: {err}"))?;
+
+        tracing::info!(
+            %session_id,
+            app_id,
+            resumed = launch.resumed,
+            width = stream_cfg.width,
+            height = stream_cfg.height,
+            fps = stream_cfg.fps,
+            codec = ?stream_cfg.codec,
+            virtual_display = stream_cfg.virtual_display,
+            rtsp_url = %launch.session_url,
+            "Host accepted desktop launch/resume"
+        );
 
         let moonlight_slot: Arc<Mutex<Option<MoonlightSession>>> = Arc::new(Mutex::new(None));
         let player_slot: Arc<OnceLock<Arc<NativePlayerWindow>>> = Arc::new(OnceLock::new());
@@ -748,12 +799,14 @@ impl LiveStreamingController {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             let mut prev_rendered = player_for_hud.rendered_frame_count();
             let mut prev_submitted = frames_for_hud.load(Ordering::Relaxed);
+            let mut tick_count: u32 = 0;
             ticker.tick().await;
             loop {
                 ticker.tick().await;
                 if player_for_hud.is_closed() {
                     break;
                 }
+                tick_count = tick_count.saturating_add(1);
                 let current_rendered = player_for_hud.rendered_frame_count();
                 let current_submitted = frames_for_hud.load(Ordering::Relaxed);
                 let measured_rtt = moonlight_for_hud
@@ -768,6 +821,23 @@ impl LiveStreamingController {
                     current_submitted,
                     prev_submitted,
                 );
+                let submitted_delta = current_submitted.saturating_sub(prev_submitted);
+                let rendered_delta = match (current_rendered, prev_rendered) {
+                    (Some(c), Some(p)) => Some(c.saturating_sub(p)),
+                    _ => None,
+                };
+                if tick_count <= 5 || (tick_count % 15) == 0 {
+                    tracing::info!(
+                        tick = tick_count,
+                        rtt_ms = rtt,
+                        fps,
+                        submitted_delta,
+                        rendered_delta = ?rendered_delta,
+                        total_submitted = current_submitted,
+                        total_rendered = ?current_rendered,
+                        "Native GPU stream telemetry"
+                    );
+                }
                 prev_rendered = current_rendered;
                 prev_submitted = current_submitted;
 
@@ -1137,6 +1207,13 @@ struct NativeVideoBridge {
 
 impl VideoFrameSink for NativeVideoBridge {
     fn setup(&self, info: VideoSetupInfo) -> i32 {
+        tracing::info!(
+            video_format = format_args!("0x{:x}", info.video_format),
+            width = info.width,
+            height = info.height,
+            redraw_rate = info.redraw_rate,
+            "Moonlight video decoder setup"
+        );
         self.width.store(info.width, Ordering::Relaxed);
         self.height.store(info.height, Ordering::Relaxed);
         0
@@ -1156,19 +1233,56 @@ impl VideoFrameSink for NativeVideoBridge {
         } else if (video_format & VIDEO_FORMAT_MASK_H264) != 0 {
             NativeVideoCodec::H264
         } else {
+            tracing::warn!(
+                video_format = format_args!("0x{:x}", video_format),
+                "Unrecognized Moonlight video_format"
+            );
             return DR_OK;
         };
 
-        match self
+        let result = self
             .player
-            .submit_video_annex_b(codec, frame_type.is_idr(), payload, pts_us)
-        {
+            .submit_video_annex_b(codec, frame_type.is_idr(), payload, pts_us);
+        let prev = self.frame_counter.load(Ordering::Relaxed);
+        match result {
             Ok(()) => {
-                self.frame_counter.fetch_add(1, Ordering::Relaxed);
+                let n = self.frame_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 3 {
+                    tracing::info!(
+                        frame = n,
+                        ?codec,
+                        is_idr = frame_type.is_idr(),
+                        bytes = payload.len(),
+                        "Submitted video frame to native GPU decoder"
+                    );
+                }
                 DR_OK
             }
-            Err(NativePlayerError::NeedIdr) => DR_NEED_IDR,
-            Err(_) => DR_OK,
+            Err(NativePlayerError::NeedIdr) => {
+                if prev == 0 {
+                    tracing::info!(
+                        ?codec,
+                        is_idr = frame_type.is_idr(),
+                        bytes = payload.len(),
+                        "Decoder requested IDR keyframe"
+                    );
+                }
+                DR_NEED_IDR
+            }
+            Err(err) => {
+                static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
+                let c = ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                if c < 10 || (c % 120) == 0 {
+                    tracing::warn!(
+                        ?codec,
+                        is_idr = frame_type.is_idr(),
+                        bytes = payload.len(),
+                        error = %err,
+                        "Native GPU video frame submit failed"
+                    );
+                }
+                DR_OK
+            }
         }
     }
 }
@@ -1179,11 +1293,34 @@ struct NativeAudioBridge {
 }
 
 impl AudioSampleSink for NativeAudioBridge {
+    fn setup(&self, config: linkpulse_stream::OpusAudioConfig) -> i32 {
+        tracing::info!(
+            sample_rate = config.sample_rate,
+            channels = config.channel_count,
+            streams = config.streams,
+            coupled_streams = config.coupled_streams,
+            samples_per_frame = config.samples_per_frame,
+            "Moonlight Opus audio renderer setup"
+        );
+        0
+    }
+
     fn submit_opus_packet(&self, payload: &[u8]) {
         if !self.audio_enabled.load(Ordering::Relaxed) || payload.is_empty() {
             return;
         }
-        let _ = self.player.submit_opus_packet(payload);
+        static AUDIO_ERRS: AtomicU64 = AtomicU64::new(0);
+        if let Err(err) = self.player.submit_opus_packet(payload) {
+            let c = AUDIO_ERRS.fetch_add(1, Ordering::Relaxed);
+            if c < 10 || (c % 200) == 0 {
+                tracing::warn!(
+                    bytes = payload.len(),
+                    toc = format_args!("0x{:02x}", payload[0]),
+                    error = %err,
+                    "Native Opus audio packet playback failed"
+                );
+            }
+        }
     }
 }
 

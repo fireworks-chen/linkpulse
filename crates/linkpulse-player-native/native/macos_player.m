@@ -45,9 +45,10 @@
 #define LP_MOUSE_BUTTON_X1     0x04
 #define LP_MOUSE_BUTTON_X2     0x05
 
-// AudioToolbox low-latency AudioQueue pool sizing (~15-20ms max in-flight at 5ms/packet).
-#define LP_AUDIO_QUEUE_BUFFER_COUNT 6
-#define LP_AUDIO_QUEUE_MAX_INFLIGHT 4
+// AudioToolbox low-latency AudioQueue pool sizing (~15ms prime, ~50ms max in-flight at 5ms/packet).
+#define LP_AUDIO_QUEUE_BUFFER_COUNT 16
+#define LP_AUDIO_QUEUE_MAX_INFLIGHT 10
+#define LP_AUDIO_QUEUE_PRIME_BUFFERS 3
 #define LP_AUDIO_MAX_PACKET_FRAMES  5760 // 120ms max RFC 6716 Opus packet @ 48kHz
 #define LP_AUDIO_PCM_BYTES_PER_FRAME 4   // 16-bit stereo interleaved
 #define LP_AUDIO_BUFFER_BYTES (LP_AUDIO_MAX_PACKET_FRAMES * LP_AUDIO_PCM_BYTES_PER_FRAME)
@@ -1149,7 +1150,19 @@ static void lp_vt_decompression_callback(
     CMTime presentationTimeStamp,
     CMTime presentationDuration
 ) {
+    static atomic_uint_fast32_t s_vtErrLogs = 0;
     if (status != noErr || imageBuffer == NULL || (infoFlags & kVTDecodeInfo_FrameDropped) != 0) {
+        uint32_t count = atomic_fetch_add_explicit(&s_vtErrLogs, 1, memory_order_relaxed);
+        if (count < 10 || (count % 120) == 0) {
+            fprintf(
+                stderr,
+                "[linkpulse-player-macos] VT decode callback skipped: status=%d image=%p infoFlags=0x%x (count=%u)\n",
+                (int)status,
+                (void *)imageBuffer,
+                (unsigned int)infoFlags,
+                count + 1
+            );
+        }
         return;
     }
     LPPlayerEngine *engine = (__bridge LPPlayerEngine *)decompressionOutputRefCon;
@@ -1587,6 +1600,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 @implementation LPMetalStreamView {
     NSTrackingArea *_trackingArea;
     id<MTLDevice> _mtlDevice;
+    CAMetalLayer *_ownedMetalLayer;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -1596,27 +1610,39 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (self) {
         _mtlDevice = device;
         _engine = engine;
-        self.wantsLayer = YES;
         self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        // Layer-hosting pattern: explicitly assign CAMetalLayer BEFORE setting wantsLayer = YES
+        // so AppKit guarantees this view hosts our CAMetalLayer across all macOS versions.
+        _ownedMetalLayer = (CAMetalLayer *)[self makeBackingLayer];
+        self.layer = _ownedMetalLayer;
+        self.wantsLayer = YES;
         [self configureMetalLayer];
     }
     return self;
 }
 
+- (BOOL)wantsUpdateLayer {
+    return YES;
+}
+
 - (CALayer *)makeBackingLayer {
+    if (_ownedMetalLayer != nil) {
+        return _ownedMetalLayer;
+    }
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = _mtlDevice;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.displaySyncEnabled = NO;
-    layer.allowsNextDrawableTimeout = NO;
-    layer.maximumDrawableCount = 2;
+    layer.allowsNextDrawableTimeout = YES;
+    layer.maximumDrawableCount = 3;
     layer.opaque = YES;
     CGColorRef darkBg = CGColorCreateSRGB(0x1C / 255.0, 0x1C / 255.0, 0x1E / 255.0, 1.0);
     if (darkBg != NULL) {
         layer.backgroundColor = darkBg;
         CGColorRelease(darkBg);
     }
+    _ownedMetalLayer = layer;
     return layer;
 }
 
@@ -1624,7 +1650,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if ([self.layer isKindOfClass:[CAMetalLayer class]]) {
         return (CAMetalLayer *)self.layer;
     }
-    return nil;
+    return _ownedMetalLayer;
 }
 
 - (void)configureMetalLayer {
@@ -1632,14 +1658,17 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (layer == nil) {
         return;
     }
+    if (self.layer != layer) {
+        self.layer = layer;
+    }
     if (layer.device == nil && _mtlDevice != nil) {
         layer.device = _mtlDevice;
     }
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.displaySyncEnabled = NO;
-    layer.allowsNextDrawableTimeout = NO;
-    layer.maximumDrawableCount = 2;
+    layer.allowsNextDrawableTimeout = YES;
+    layer.maximumDrawableCount = 3;
     layer.opaque = YES;
     [self syncDrawableSize];
 }
@@ -2157,10 +2186,17 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     window.delegate = self;
     [window center];
 
-    LPMetalStreamView *streamView = [[LPMetalStreamView alloc] initWithFrame:window.contentView.bounds
+    // Host LPMetalStreamView (layer-hosting CAMetalLayer) and LPHudOverlayView (NSVisualEffectView)
+    // as siblings inside a plain container view so HUD vibrancy compositing never interferes with
+    // the CAMetalLayer backing surface.
+    NSView *containerView = [[NSView alloc] initWithFrame:window.contentView.bounds];
+    containerView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    containerView.wantsLayer = YES;
+
+    LPMetalStreamView *streamView = [[LPMetalStreamView alloc] initWithFrame:containerView.bounds
                                                                       device:_mtlDevice
                                                                       engine:self];
-    window.contentView = streamView;
+    [containerView addSubview:streamView];
 
     LPHudOverlayView *hudView = [[LPHudOverlayView alloc]
         initWithEngine:self
@@ -2169,11 +2205,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                  width:_videoWidth
                 height:_videoHeight
                    fps:_initialFps];
-    [streamView addSubview:hudView];
+    [containerView addSubview:hudView];
+    window.contentView = containerView;
 
     [NSLayoutConstraint activateConstraints:@[
-        [hudView.topAnchor constraintEqualToAnchor:streamView.topAnchor constant:12.0],
-        [hudView.centerXAnchor constraintEqualToAnchor:streamView.centerXAnchor],
+        [hudView.topAnchor constraintEqualToAnchor:containerView.topAnchor constant:12.0],
+        [hudView.centerXAnchor constraintEqualToAnchor:containerView.centerXAnchor],
     ]];
 
     _window = window;
@@ -2181,6 +2218,14 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _hudView = hudView;
 
     [streamView syncDrawableSize];
+    fprintf(
+        stderr,
+        "[linkpulse-player-macos] Window ready: layer=%s drawable=%.0fx%.0f scale=%.1f\n",
+        NSStringFromClass(streamView.layer.class).UTF8String ?: "nil",
+        streamView.metalLayer.drawableSize.width,
+        streamView.metalLayer.drawableSize.height,
+        streamView.metalLayer.contentsScale
+    );
     [window makeKeyAndOrderFront:nil];
     [window makeFirstResponder:streamView];
 }
@@ -2436,6 +2481,18 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
     if (layer == nil || texCache == NULL || drawW < 1.0 || drawH < 1.0 ||
         atomic_load_explicit(&_closed, memory_order_acquire)) {
+        static atomic_uint_fast32_t s_skipLogs = 0;
+        uint32_t c = atomic_fetch_add_explicit(&s_skipLogs, 1, memory_order_relaxed);
+        if (c < 5) {
+            fprintf(
+                stderr,
+                "[linkpulse-player-macos] renderPixelBuffer skipped: layer=%p texCache=%p draw=%.0fx%.0f\n",
+                (__bridge void *)layer,
+                (void *)texCache,
+                drawW,
+                drawH
+            );
+        }
         return;
     }
 
@@ -2445,6 +2502,11 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (drawable == nil || atomic_load_explicit(&_closed, memory_order_acquire)) {
+            static atomic_uint_fast32_t s_noDrawableLogs = 0;
+            uint32_t c = atomic_fetch_add_explicit(&s_noDrawableLogs, 1, memory_order_relaxed);
+            if (c < 5 || (c % 120) == 0) {
+                fprintf(stderr, "[linkpulse-player-macos] CAMetalLayer nextDrawable returned nil (count=%u)\n", c + 1);
+            }
             return;
         }
 
@@ -2474,6 +2536,17 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         );
 
         if (rY != kCVReturnSuccess || rUV != kCVReturnSuccess || cvTexY == NULL || cvTexUV == NULL) {
+            static atomic_uint_fast32_t s_texErrLogs = 0;
+            uint32_t c = atomic_fetch_add_explicit(&s_texErrLogs, 1, memory_order_relaxed);
+            if (c < 5) {
+                fprintf(
+                    stderr,
+                    "[linkpulse-player-macos] CVMetalTextureCacheCreateTextureFromImage failed: rY=%d rUV=%d pixFmt=0x%08x\n",
+                    (int)rY,
+                    (int)rUV,
+                    (unsigned int)pixFmt
+                );
+            }
             if (cvTexY != NULL) CFRelease(cvTexY);
             if (cvTexUV != NULL) CFRelease(cvTexUV);
             return;
@@ -2513,6 +2586,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             1.0
         );
 
+        // Keep CVPixelBuffer and CVMetalTexture references alive until GPU finishes sampling.
+        CVPixelBufferRef retainedBuffer = CVPixelBufferRetain(pixelBuffer);
         id<MTLCommandBuffer> cmdBuf = [_mtlCommandQueue commandBuffer];
         id<MTLRenderCommandEncoder> encoder = [cmdBuf renderCommandEncoderWithDescriptor:pass];
         [encoder setRenderPipelineState:_mtlPipeline];
@@ -2523,15 +2598,29 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [encoder endEncoding];
 
-        // Keep CVMetalTexture references alive until GPU finishes sampling the IOSurface.
         [cmdBuf addCompletedHandler:^(__unused id<MTLCommandBuffer> buffer) {
             CFRelease(cvTexY);
             CFRelease(cvTexUV);
+            CVPixelBufferRelease(retainedBuffer);
         }];
 
         [cmdBuf presentDrawable:drawable];
         [cmdBuf commit];
-        atomic_fetch_add_explicit(&_renderedFrameCount, 1, memory_order_relaxed);
+        uint64_t rendered = atomic_fetch_add_explicit(&_renderedFrameCount, 1, memory_order_relaxed) + 1;
+        if (rendered == 1) {
+            fprintf(
+                stderr,
+                "[linkpulse-player-macos] First Metal frame presented: video=%zux%zu drawable=%.0fx%.0f pixFmt=0x%08x 10bit=%d fullRange=%d matrix=%d\n",
+                yWidth,
+                yHeight,
+                drawW,
+                drawH,
+                (unsigned int)pixFmt,
+                is10Bit ? 1 : 0,
+                fullRange,
+                colorMatrix
+            );
+        }
         CVMetalTextureCacheFlush(texCache, 0);
     }
 }
@@ -2597,6 +2686,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         );
     }
     if (status != noErr || newSession == NULL) {
+        fprintf(
+            stderr,
+            "[linkpulse-player-macos] VTDecompressionSessionCreate failed: status=%d is10Bit=%d codec=%u\n",
+            (int)status,
+            is10Bit ? 1 : 0,
+            _cachedCodec
+        );
         return status != noErr ? status : -1;
     }
 
@@ -2605,6 +2701,15 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _vtSession = newSession;
 
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(formatDesc);
+    fprintf(
+        stderr,
+        "[linkpulse-player-macos] VTDecompressionSession created: codec=%u dims=%dx%d is10Bit=%d pixFmt=0x%08x\n",
+        _cachedCodec,
+        dims.width,
+        dims.height,
+        is10Bit ? 1 : 0,
+        (unsigned int)preferredPixFmt
+    );
     if (dims.width > 0 && dims.height > 0) {
         os_unfair_lock_lock(&_renderLock);
         _videoWidth = (uint32_t)dims.width;
@@ -2737,6 +2842,20 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         );
         CFRelease(sampleBuffer);
 
+        if (status != noErr) {
+            static atomic_uint_fast32_t s_decErrLogs = 0;
+            uint32_t c = atomic_fetch_add_explicit(&s_decErrLogs, 1, memory_order_relaxed);
+            if (c < 10 || (c % 120) == 0) {
+                fprintf(
+                    stderr,
+                    "[linkpulse-player-macos] VTDecompressionSessionDecodeFrame failed: status=%d isIdr=%d infoFlags=0x%x (count=%u)\n",
+                    (int)status,
+                    isIdr ? 1 : 0,
+                    (unsigned int)infoFlags,
+                    c + 1
+                );
+            }
+        }
         if (status == kVTInvalidSessionErr) {
             VTDecompressionSessionInvalidate(_vtSession);
             CFRelease(_vtSession);
@@ -2815,6 +2934,15 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 &newFormatDesc
             );
             if (fmtStatus != noErr || newFormatDesc == NULL) {
+                fprintf(
+                    stderr,
+                    "[linkpulse-player-macos] lp_create_format_description failed: status=%d codec=%u vps=%lu sps=%lu pps=%lu\n",
+                    (int)fmtStatus,
+                    codec,
+                    (unsigned long)_cachedVPS.count,
+                    (unsigned long)_cachedSPS.count,
+                    (unsigned long)_cachedPPS.count
+                );
                 os_unfair_lock_unlock(&_videoLock);
                 lp_parsed_annex_b_free(&parsed);
                 return LP_SUBMIT_DECODER_ERROR;
@@ -2923,6 +3051,20 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         );
         CFRelease(sampleBuffer);
 
+        if (status != noErr) {
+            static atomic_uint_fast32_t s_decErrLogs = 0;
+            uint32_t c = atomic_fetch_add_explicit(&s_decErrLogs, 1, memory_order_relaxed);
+            if (c < 10 || (c % 120) == 0) {
+                fprintf(
+                    stderr,
+                    "[linkpulse-player-macos] VTDecompressionSessionDecodeFrame failed: status=%d isIdr=%d infoFlags=0x%x (count=%u)\n",
+                    (int)status,
+                    isIdr ? 1 : 0,
+                    (unsigned int)infoFlags,
+                    c + 1
+                );
+            }
+        }
         if (status == kVTInvalidSessionErr) {
             VTDecompressionSessionInvalidate(_vtSession);
             CFRelease(_vtSession);
@@ -2979,6 +3121,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         &newQueue
     );
     if (status != noErr || newQueue == NULL) {
+        fprintf(stderr, "[linkpulse-player-macos] AudioQueueNewOutput failed: status=%d\n", (int)status);
         return NO;
     }
 
@@ -2988,6 +3131,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         AudioQueueBufferRef buf = NULL;
         status = AudioQueueAllocateBuffer(newQueue, LP_AUDIO_BUFFER_BYTES, &buf);
         if (status != noErr || buf == NULL) {
+            fprintf(stderr, "[linkpulse-player-macos] AudioQueueAllocateBuffer[%d] failed: status=%d\n", i, (int)status);
             AudioQueueDispose(newQueue, true);
             return NO;
         }
@@ -3006,7 +3150,14 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     os_unfair_lock_unlock(&_audioLock);
 
     float vol = atomic_load_explicit(&_audioEnabled, memory_order_acquire) ? 1.0f : 0.0f;
-    AudioQueueSetParameter(newQueue, kAudioQueueParam_Volume, vol);
+    OSStatus volStatus = AudioQueueSetParameter(newQueue, kAudioQueueParam_Volume, vol);
+    fprintf(
+        stderr,
+        "[linkpulse-player-macos] AudioQueue initialized: buffers=%d vol=%.2f volStatus=%d\n",
+        LP_AUDIO_QUEUE_BUFFER_COUNT,
+        vol,
+        (int)volStatus
+    );
     return YES;
 }
 
@@ -3089,18 +3240,53 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     );
 
     if ((status == noErr || status == LP_OPUS_INPUT_DONE) && outFrames > 0) {
+        static atomic_uint_fast64_t s_audioDecodedPkts = 0;
+        uint64_t decodedIdx = atomic_fetch_add_explicit(&s_audioDecodedPkts, 1, memory_order_relaxed) + 1;
+        if (decodedIdx <= 5 || (decodedIdx % 400) == 0) {
+            const int16_t *samples = (const int16_t *)aqBuf->mAudioData;
+            uint32_t sampleCount = outFrames * 2;
+            int32_t peak = 0;
+            for (uint32_t i = 0; i < sampleCount; i++) {
+                int32_t v = samples[i] < 0 ? -(int32_t)samples[i] : (int32_t)samples[i];
+                if (v > peak) peak = v;
+            }
+            fprintf(
+                stderr,
+                "[linkpulse-player-macos] Audio pkt #%llu: inLen=%zu toc=0x%02x expectedFrames=%u outFrames=%u peak=%d inFlight=%d\n",
+                (unsigned long long)decodedIdx,
+                len,
+                data[0],
+                expectedFrames,
+                (unsigned int)outFrames,
+                peak,
+                _inFlightAudioBuffers
+            );
+        }
+
         aqBuf->mAudioDataByteSize = outFrames * LP_AUDIO_PCM_BYTES_PER_FRAME;
         OSStatus enqStatus = AudioQueueEnqueueBuffer(_audioQueue, aqBuf, 0, NULL);
         if (enqStatus == noErr) {
+            int inFlightNow = 0;
             os_unfair_lock_lock(&_audioLock);
             _inFlightAudioBuffers += 1;
+            inFlightNow = _inFlightAudioBuffers;
             os_unfair_lock_unlock(&_audioLock);
-            if (!_audioQueueStarted) {
-                if (AudioQueueStart(_audioQueue, NULL) == noErr) {
+            if (!_audioQueueStarted && inFlightNow >= LP_AUDIO_QUEUE_PRIME_BUFFERS) {
+                OSStatus primeStatus = AudioQueuePrime(_audioQueue, 0, NULL);
+                OSStatus startStatus = AudioQueueStart(_audioQueue, NULL);
+                fprintf(
+                    stderr,
+                    "[linkpulse-player-macos] AudioQueueStart: primeStatus=%d startStatus=%d inFlight=%d\n",
+                    (int)primeStatus,
+                    (int)startStatus,
+                    inFlightNow
+                );
+                if (startStatus == noErr) {
                     _audioQueueStarted = true;
                 }
             }
         } else {
+            fprintf(stderr, "[linkpulse-player-macos] AudioQueueEnqueueBuffer failed: status=%d\n", (int)enqStatus);
             os_unfair_lock_lock(&_audioLock);
             if (_freeAudioBufferCount < LP_AUDIO_QUEUE_BUFFER_COUNT) {
                 _freeAudioBuffers[_freeAudioBufferCount++] = aqBuf;
@@ -3109,6 +3295,21 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         }
         os_unfair_lock_unlock(&_audioLifecycleLock);
         return enqStatus == noErr ? LP_SUBMIT_OK : LP_SUBMIT_DECODER_ERROR;
+    }
+
+    static atomic_uint_fast32_t s_audioErrLogs = 0;
+    uint32_t errIdx = atomic_fetch_add_explicit(&s_audioErrLogs, 1, memory_order_relaxed);
+    if (errIdx < 10 || (errIdx % 200) == 0) {
+        fprintf(
+            stderr,
+            "[linkpulse-player-macos] AudioConverterFillComplexBuffer failed: status=%d inLen=%zu toc=0x%02x expectedFrames=%u outFrames=%u (count=%u)\n",
+            (int)status,
+            len,
+            data[0],
+            expectedFrames,
+            (unsigned int)outFrames,
+            errIdx + 1
+        );
     }
 
     os_unfair_lock_lock(&_audioLock);
