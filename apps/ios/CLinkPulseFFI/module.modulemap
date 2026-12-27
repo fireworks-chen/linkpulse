@@ -1,0 +1,5 @@
+module CLinkPulseFFI [system] {
+    header "../../../crates/linkpulse-ffi/include/linkpulse_ffi.h"
+    link "linkpulse_ffi"
+    export *
+}
