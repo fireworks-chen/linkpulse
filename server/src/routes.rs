@@ -5,6 +5,7 @@ use std::{
 };
 
 use axum::{
+    body::Bytes,
     extract::{connect_info::ConnectInfo, Path, State},
     http::{
         header::{COOKIE, SET_COOKIE},
@@ -14,17 +15,20 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use linkpulse_proto::{
-    AuthResponse, ConsumeSessionRequest, ConsumeSessionResponse, DeviceInfo, LoginRequest,
-    QrSessionConfirmResponse, QrSessionCreateResponse, QrSessionState, QrSessionStatusResponse,
-    RegisterRequest, SessionGrant, SessionRequest, SignalingMessage, UserProfile,
-    WakeDeviceResponse,
+    AccountTrustAssertion, AuthResponse, ConsumeSessionRequest, ConsumeSessionResponse, DeviceInfo,
+    LoginRequest, QrSessionConfirmResponse, QrSessionCreateResponse, QrSessionState,
+    QrSessionStatusResponse, RegisterRequest, SessionGrant, SessionPermission, SessionRequest,
+    SignalingMessage, UserProfile, WakeDeviceResponse,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    auth::{hash_grant_token, hash_password, verify_password, AuthenticatedUser},
-    db::normalize_account,
+    auth::{
+        ct_eq_bytes, extract_cert_spki_sha256_if_valid_x509, hash_grant_token, hash_password,
+        validate_client_cert_pem, validate_spki_sha256, verify_password, AuthenticatedUser,
+    },
+    db::{normalize_account, ConsumeGrantError},
     error::ApiError,
     ws::apply_online_status,
     AppState,
@@ -277,8 +281,101 @@ pub async fn login(
     Ok(Json(auth))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustAssertionRequest {
+    pub client_device_id: String,
+    pub client_spki_sha256: String,
+    #[serde(default)]
+    pub target_device_id: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyTrustAssertionRequest {
+    pub assertion: AccountTrustAssertion,
+    #[serde(default)]
+    pub expected_client_spki_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_target_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyTrustAssertionResponse {
+    pub valid: bool,
+    pub account_id: String,
+    pub account_hash: String,
+    pub client_device_id: String,
+    pub client_spki_sha256: String,
+    #[serde(default)]
+    pub target_device_id: Option<String>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RevokeSessionRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeSessionResponse {
+    pub session_id: Uuid,
+    pub target_device_id: String,
+    pub revoked: bool,
+}
+
 pub async fn me(AuthenticatedUser(user): AuthenticatedUser) -> Json<UserProfile> {
     Json(user)
+}
+
+pub async fn issue_trust_assertion(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    Json(req): Json<TrustAssertionRequest>,
+) -> Result<Json<AccountTrustAssertion>, ApiError> {
+    let assertion = state.auth.issue_trust_assertion(
+        &user,
+        &req.client_device_id,
+        &req.client_spki_sha256,
+        req.target_device_id.as_deref(),
+        req.ttl_secs,
+    )?;
+    Ok(Json(assertion))
+}
+
+pub async fn verify_trust_assertion(
+    State(state): State<AppState>,
+    AuthenticatedUser(_user): AuthenticatedUser,
+    Json(req): Json<VerifyTrustAssertionRequest>,
+) -> Result<Json<VerifyTrustAssertionResponse>, ApiError> {
+    state.auth.verify_trust_assertion(
+        &req.assertion,
+        req.expected_client_spki_sha256.as_deref(),
+        Utc::now(),
+    )?;
+    if let (Some(bound_target), Some(expected_target)) = (
+        req.assertion.target_device_id.as_deref(),
+        req.expected_target_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if bound_target != expected_target {
+            return Err(ApiError::Forbidden(
+                "账号信任背书的目标设备作用域不匹配".to_string(),
+            ));
+        }
+    }
+    Ok(Json(VerifyTrustAssertionResponse {
+        valid: true,
+        account_id: req.assertion.account_id,
+        account_hash: req.assertion.account_hash,
+        client_device_id: req.assertion.client_device_id,
+        client_spki_sha256: req.assertion.client_spki_sha256,
+        target_device_id: req.assertion.target_device_id,
+        expires_at: req.assertion.expires_at,
+    }))
 }
 
 pub async fn create_qr_session(
@@ -445,8 +542,39 @@ pub async fn create_session(
         ));
     }
 
+    let controller_spki_sha256 = match req.controller_spki_sha256.as_deref() {
+        Some(raw) => Some(validate_spki_sha256(raw)?),
+        None => None,
+    };
+
+    let validated_cert_pem = match req.client_cert_pem.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let pem = validate_client_cert_pem(raw)?;
+            if let (Some(claimed_spki), Some(cert_spki)) = (
+                controller_spki_sha256.as_deref(),
+                extract_cert_spki_sha256_if_valid_x509(pem),
+            ) {
+                if !ct_eq_bytes(claimed_spki.as_bytes(), cert_spki.as_bytes()) {
+                    return Err(ApiError::Forbidden(
+                        "客户端证书公钥指纹与 controller_spki_sha256 不一致".to_string(),
+                    ));
+                }
+            }
+            Some(pem.to_string())
+        }
+        _ => None,
+    };
+
+    let allowed_permissions = resolve_session_permissions(&req)?;
+    let client_unique_id = req
+        .client_unique_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let now = Utc::now();
-    let expires_at = now + Duration::seconds(state.grant_ttl_secs);
+    let expires_at = now + Duration::seconds(state.grant_ttl_secs.max(1));
     let session_id = Uuid::new_v4();
     let token = format!("lpg_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let token_hash = hash_grant_token(&token);
@@ -456,17 +584,15 @@ pub async fn create_session(
         &user.user_id,
         &device.device_id,
         &token_hash,
+        controller_spki_sha256.as_deref(),
+        &allowed_permissions,
+        client_unique_id.as_deref(),
         now,
         expires_at,
     )?;
 
-    // If the controller supplied a client certificate, push a silent pairing directive over WS.
-    if let Some(client_cert_pem) = req
-        .client_cert_pem
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    // Push SilentPairCertificate ONLY after persisting an unexpired, account- and device-bound grant.
+    if let Some(client_cert_pem) = validated_cert_pem {
         let _ = state
             .hub
             .send_to_device(
@@ -474,8 +600,8 @@ pub async fn create_session(
                 &device.device_id,
                 SignalingMessage::SilentPairCertificate {
                     session_id,
-                    client_cert_pem: client_cert_pem.to_string(),
-                    client_unique_id: req.client_unique_id.clone(),
+                    client_cert_pem,
+                    client_unique_id: client_unique_id.clone(),
                     client_name: req.client_name.clone(),
                     expires_at,
                 },
@@ -489,14 +615,8 @@ pub async fn create_session(
         token,
         expires_at,
         candidates: device.candidates,
-        controller_spki_sha256: req.controller_spki_sha256.clone(),
-        allowed_permissions: req.requested_permissions.unwrap_or_else(|| {
-            if req.view_only {
-                linkpulse_proto::SessionPermission::view_only()
-            } else {
-                linkpulse_proto::SessionPermission::control_only()
-            }
-        }),
+        controller_spki_sha256,
+        allowed_permissions,
         revoked: false,
     }))
 }
@@ -507,24 +627,112 @@ pub async fn consume_session(
     Path(session_id): Path<Uuid>,
     Json(req): Json<ConsumeSessionRequest>,
 ) -> Result<Json<ConsumeSessionResponse>, ApiError> {
-    let token_hash = hash_grant_token(req.token.trim());
-    let Some(target_device_id) =
-        state
-            .db
-            .consume_session_grant(session_id, &user.user_id, &token_hash, Utc::now())?
-    else {
+    let trimmed_token = req.token.trim();
+    if trimmed_token.is_empty() {
         return Err(ApiError::Unauthorized(
             "会话令牌无效、已过期或已被使用".to_string(),
         ));
+    }
+
+    let token_hash = hash_grant_token(trimmed_token);
+    let provided_spki = req
+        .controller_spki_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let consumed = match state.db.consume_session_grant(
+        session_id,
+        &user.user_id,
+        &token_hash,
+        provided_spki,
+        Utc::now(),
+    )? {
+        Ok(consumed) => consumed,
+        Err(ConsumeGrantError::InvalidOrExpired) => {
+            return Err(ApiError::Unauthorized(
+                "会话令牌无效、已过期或已被使用".to_string(),
+            ));
+        }
+        Err(ConsumeGrantError::Revoked) => {
+            return Err(ApiError::Forbidden("会话授权已被撤销".to_string()));
+        }
+        Err(ConsumeGrantError::SpkiMissing) => {
+            return Err(ApiError::Forbidden(
+                "缺少主控端 SPKI 指纹，拒绝消费受绑定的会话授权".to_string(),
+            ));
+        }
+        Err(ConsumeGrantError::SpkiMismatch) => {
+            return Err(ApiError::Forbidden(
+                "主控端 SPKI 指纹与会话授权不匹配".to_string(),
+            ));
+        }
+        Err(ConsumeGrantError::TargetRemoteDisabled) => {
+            return Err(ApiError::Forbidden(
+                "目标设备已关闭「允许本机被远程」开关".to_string(),
+            ));
+        }
     };
 
     Ok(Json(ConsumeSessionResponse {
         valid: true,
         session_id,
-        target_device_id,
-        controller_spki_sha256: req.controller_spki_sha256,
-        allowed_permissions: linkpulse_proto::SessionPermission::view_only(),
+        target_device_id: consumed.target_device_id,
+        controller_spki_sha256: consumed.controller_spki_sha256,
+        allowed_permissions: consumed.allowed_permissions,
     }))
+}
+
+pub async fn revoke_session(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    Path(session_id): Path<Uuid>,
+    body: Bytes,
+) -> Result<Json<RevokeSessionResponse>, ApiError> {
+    let req: RevokeSessionRequest = if body.is_empty() {
+        RevokeSessionRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|err| ApiError::BadRequest(format!("撤权请求格式无效: {err}")))?
+    };
+
+    let Some(target_device_id) = state.db.revoke_session_grant(session_id, &user.user_id)? else {
+        return Err(ApiError::NotFound(
+            "会话授权不存在或不属于当前账号".to_string(),
+        ));
+    };
+
+    tracing::info!(
+        user_id = %user.user_id,
+        %session_id,
+        %target_device_id,
+        reason = ?req.reason,
+        "Revoked session grant"
+    );
+
+    Ok(Json(RevokeSessionResponse {
+        session_id,
+        target_device_id,
+        revoked: true,
+    }))
+}
+
+fn resolve_session_permissions(req: &SessionRequest) -> Result<SessionPermission, ApiError> {
+    if req.view_only {
+        return Ok(SessionPermission::view_only());
+    }
+    match req.requested_permissions {
+        None => Ok(SessionPermission::control_only()),
+        Some(mut requested) => {
+            if !requested.view {
+                requested.input = false;
+            }
+            if !requested.view && !requested.tools.has_any() {
+                return Err(ApiError::BadRequest("请求的会话权限不能为空".to_string()));
+            }
+            Ok(requested)
+        }
+    }
 }
 
 pub async fn wake_device(
@@ -585,17 +793,6 @@ fn extract_qr_poll_token(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
-}
-
-fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn derive_display_name(account: &str) -> String {
