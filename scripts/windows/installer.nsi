@@ -223,10 +223,10 @@ Section "注册内置微软签名 SudoVDA 虚拟显示器驱动（推荐）" SEC
 SectionEnd
 
 ; ============================================================================
-; Section 3: LAN Firewall Rules (Private/Domain) & Background Autostart
+; Section 3: LAN Firewall Rules (Private/Domain + Public LocalSubnet) & Autostart
 ; ============================================================================
 Section "配置完整局域网防火墙与开机静默托盘自启" SEC_NET_AUTOSTART
-  DetailPrint "正在配置 Windows 防火墙放行规则（Private/Domain：TCP 48184,48189,48191,48210；UDP 48198-48200,48210,5353）..."
+  DetailPrint "正在配置 Windows 防火墙放行规则（专用/域网络及公用网络同子网：TCP 48184,48189,48191,48210；UDP 48192,48198-48200,48210,5353）..."
 
   ; Clean up legacy pre-v1 firewall rule names if upgrading
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Apollo TCP"'
@@ -238,20 +238,36 @@ Section "配置完整局域网防火墙与开机静默托盘自启" SEC_NET_AUTO
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Desktop" dir=in action=allow program="$INSTDIR\${APP_EXE}" enable=yes profile=private,domain'
   Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Desktop (Public LAN)" dir=in action=allow program="$INSTDIR\${APP_EXE}" remoteip=localsubnet enable=yes profile=public'
+  Pop $0
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Streaming Engine" dir=in action=allow program="$INSTDIR\core\linkpulse-engine.exe" enable=yes profile=private,domain'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Streaming Engine (Public LAN)" dir=in action=allow program="$INSTDIR\core\linkpulse-engine.exe" remoteip=localsubnet enable=yes profile=public'
   Pop $0
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream TCP" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 enable=yes profile=private,domain'
   Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream TCP (Public LAN)" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 remoteip=localsubnet enable=yes profile=public'
+  Pop $0
 
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 enable=yes profile=private,domain'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP (Public LAN)"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LinkPulse Stream UDP (Public LAN)" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 remoteip=localsubnet enable=yes profile=public'
   Pop $0
 
   DetailPrint "正在配置开机自动在系统托盘后台运行瞬连..."
@@ -296,11 +312,19 @@ Section "Uninstall"
   DetailPrint "正在清理瞬连防火墙规则与开机自启..."
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop"'
   Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Desktop (Public LAN)"'
+  Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Streaming Engine (Public LAN)"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP"'
   Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream TCP (Public LAN)"'
+  Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Stream UDP (Public LAN)"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LinkPulse Apollo TCP"'
   Pop $0

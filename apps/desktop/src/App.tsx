@@ -334,18 +334,6 @@ export function App() {
     }
   };
 
-  const handlePairedHost = (record: TrustedHostRecord) => {
-    setTrustedHosts((prev) => [
-      ...prev.filter((item) => item.device_id !== record.device_id),
-      record,
-    ]);
-    void fetchDevices().then((latest) => {
-      setDevices(latest);
-      setSelectedDeviceId(record.device_id);
-    });
-    showNotice(`已信任局域网设备：${record.name}`);
-  };
-
   const handleRespondLanPair = async (requestId: string, decision: LanPairDecision) => {
     try {
       await respondLanPair(requestId, decision);
@@ -452,7 +440,6 @@ export function App() {
           onOpenPermissionSettings={handleOpenPermissionSettings}
           onSaveServerUrl={handleSaveServerUrl}
           onRefreshDevices={handleRefreshDevices}
-          onPairedHost={handlePairedHost}
           onEnterDesktop={(viewOnly) => void handleEnterDesktop(viewOnly)}
           onWakeDevice={handleWakeDevice}
           onOpenLogin={() => setScreen("login")}

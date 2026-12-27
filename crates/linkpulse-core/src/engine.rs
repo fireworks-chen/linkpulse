@@ -68,6 +68,9 @@ pub struct EngineConfig {
     pub udp_discovery_port: u16,
     /// Starts the embedded LAN pairing HTTP server when `role == HostAndController`.
     pub enable_lan_pair_server: bool,
+    /// Dev / auto-trust toggle: when `true`, incoming LAN `/lp/v1/pair/request` calls under
+    /// `LanLocalTrust` or `SameAccountPreferred` are approved automatically without manual SAS.
+    pub auto_approve_lan_pair: bool,
     /// Optional custom [`LanBrowserBackend`] (e.g. mobile native bridge or `InMemoryDiscoveryBackend`).
     pub discovery_backend: Option<Arc<dyn LanBrowserBackend>>,
     /// Optional custom [`OtpEnvelopeCipher`] (e.g. OpenSSL RSA-OAEP from `linkpulse-stream`).
@@ -92,6 +95,7 @@ impl fmt::Debug for EngineConfig {
             .field("enable_udp_discovery", &self.enable_udp_discovery)
             .field("udp_discovery_port", &self.udp_discovery_port)
             .field("enable_lan_pair_server", &self.enable_lan_pair_server)
+            .field("auto_approve_lan_pair", &self.auto_approve_lan_pair)
             .field("has_custom_discovery_backend", &self.discovery_backend.is_some())
             .field("has_custom_otp_cipher", &self.otp_cipher.is_some())
             .field("has_account_provider", &self.account_provider.is_some())
@@ -116,6 +120,7 @@ impl EngineConfig {
             enable_udp_discovery: true,
             udp_discovery_port: DEFAULT_UDP_DISCOVERY_PORT,
             enable_lan_pair_server: true,
+            auto_approve_lan_pair: false,
             discovery_backend: None,
             otp_cipher: None,
             account_provider: None,
@@ -210,6 +215,7 @@ struct SharedState {
     profile: LocalMachineProfile,
     role: DeviceRole,
     auth_policy: RemoteAuthPolicy,
+    auto_approve_lan_pair: bool,
     host_spki_sha256: String,
     lan_ctrl_port: u16,
     connection_state: ConnectionState,
@@ -362,6 +368,7 @@ impl LinkPulseEngine {
             meta.stream_https_port = profile.host_port.saturating_sub(5);
             meta.lan_ctrl_port = config.lan_ctrl_port;
             meta.auth_policy = effective_policy;
+            meta.auto_approve_lan_pair = config.auto_approve_lan_pair;
             meta.account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
             meta.account_hash = persisted
                 .user
@@ -404,6 +411,7 @@ impl LinkPulseEngine {
             profile,
             role: config.role,
             auth_policy: effective_policy,
+            auto_approve_lan_pair: config.auto_approve_lan_pair,
             host_spki_sha256,
             lan_ctrl_port: bound_lan_ctrl_port,
             connection_state: ConnectionState::Disconnected,
@@ -520,6 +528,13 @@ impl LinkPulseEngine {
             .read()
             .expect("shared state poisoned")
             .auth_policy
+    }
+
+    pub fn auto_approve_lan_pair(&self) -> bool {
+        self.shared
+            .read()
+            .expect("shared state poisoned")
+            .auto_approve_lan_pair
     }
 
     pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) -> Result<RemoteAuthPolicy, CoreError> {
@@ -1540,10 +1555,32 @@ struct MergeSlot {
     lan_peer_id: Option<String>,
 }
 
+/// Normalizes a hardware MAC address for deduplication, returning `None` for empty,
+/// all-zero, or placeholder locally-administered MACs (e.g. `02:00:00:00:00:00`).
+fn normalize_real_mac(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.replace('-', ":").to_ascii_uppercase();
+    if upper == "00:00:00:00:00:00" || upper == "02:00:00:00:00:00" || upper == "FF:FF:FF:FF:FF:FF" {
+        return None;
+    }
+    Some(upper)
+}
+
+fn trust_origin_wire_name(origin: TrustOrigin) -> &'static str {
+    match origin {
+        TrustOrigin::LanInteractive => "lan_interactive",
+        TrustOrigin::LanOtpQr => "lan_otp_qr",
+        TrustOrigin::SameAccount => "same_account",
+    }
+}
+
 /// Pure three-source device registry merge (`TrustStore ∪ LanDiscovery ∪ Option<ServerDevices>`).
 ///
-/// Deduplicates by `device_id` and `spki_sha256`, preserves offline trusted hosts for direct WOL,
-/// and works with zero account login and zero Control Server.
+/// Deduplicates by `device_id`, `spki_sha256`, and hardware `(os, mac_address)` so reinstalling
+/// a host or mixing LAN discovery with an older Control Server row never shows duplicate entries.
 pub fn merge_device_registry(
     trusted_hosts: &[TrustedHostRecord],
     lan_peers: &HashMap<String, DiscoveredPeer>,
@@ -1554,6 +1591,7 @@ pub fn merge_device_registry(
 ) -> Vec<MergedDeviceView> {
     let mut slots: HashMap<String, MergeSlot> = HashMap::new();
     let mut spki_index: HashMap<String, String> = HashMap::new();
+    let mut mac_index: HashMap<(DeviceOs, String), String> = HashMap::new();
 
     // 1. Seed from local TrustStore (offline by default until confirmed on LAN or Server).
     for host in trusted_hosts {
@@ -1594,9 +1632,17 @@ pub fn merge_device_registry(
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),
+            is_trusted: true,
+            trust_origin: Some(trust_origin_wire_name(host.origin).to_string()),
+            spki_sha256: Some(host.spki_sha256.clone()),
         };
 
         spki_index.insert(host.spki_sha256.clone(), host.device_id.clone());
+        if let Some(mac) = normalize_real_mac(host.mac_address.as_deref()) {
+            mac_index
+                .entry((host.os, mac))
+                .or_insert_with(|| host.device_id.clone());
+        }
         slots.insert(
             host.device_id.clone(),
             MergeSlot {
@@ -1638,6 +1684,11 @@ pub fn merge_device_registry(
             spki_index
                 .entry(fp.clone())
                 .or_insert_with(|| canonical_id.clone());
+        }
+        if let Some(mac) = normalize_real_mac(peer.mac_address.as_deref()) {
+            // Prefer mapping hardware MAC to the active LAN peer so stale offline server rows
+            // collapse into this live device instead of appearing as a duplicate entry.
+            mac_index.insert((peer.os, mac), canonical_id.clone());
         }
 
         if let Some(slot) = slots.get_mut(&canonical_id) {
@@ -1685,7 +1736,7 @@ pub fn merge_device_registry(
                 os_version: os_display_version(peer.os).to_string(),
                 status: DeviceStatus::Online,
                 latency_ms: peer.rtt_ms,
-                connection_label: "局域网附近 · 未配对".to_string(),
+                connection_label: "局域网直连 · 就绪".to_string(),
                 display_label: default_display_label(peer.os).to_string(),
                 codec_label: codec_label_from_list(&caps.codecs).to_string(),
                 capabilities: caps,
@@ -1697,6 +1748,9 @@ pub fn merge_device_registry(
                 is_self: false,
                 apollo_http_port: Some(peer.host_port),
                 apollo_https_port: Some(peer.https_port),
+                is_trusted: false,
+                trust_origin: None,
+                spki_sha256: peer.host_spki_sha256.clone(),
             };
             slots.insert(
                 canonical_id,
@@ -1719,75 +1773,124 @@ pub fn merge_device_registry(
     }
 
     // 3. Union with optional Control Server / AccountDirectory devices.
+    //    Deduplicate by device_id first, then by hardware (os, mac_address) so an older
+    //    offline Control Server record from a prior install collapses into the live LAN device.
     for sdev in server_devices.values() {
         let srv_ts = server_updated_at.get(&sdev.device_id).copied();
-        if let Some(slot) = slots.get_mut(&sdev.device_id) {
-            slot.view.from_account_directory = true;
-            let server_is_newer = match (srv_ts, slot.lan_last_seen) {
-                (Some(st), Some(lt)) => st >= lt,
-                (Some(_), None) => true,
-                _ => false,
-            };
-
-            let dev = &mut slot.view.device;
-            if !sdev.os_version.trim().is_empty() {
-                dev.os_version = sdev.os_version.clone();
-            }
-            if !sdev.display_label.trim().is_empty() {
-                dev.display_label = sdev.display_label.clone();
-            }
-            if dev.mac_address.is_none() {
-                dev.mac_address = sdev.mac_address.clone();
-            }
-            if dev.probe_port.is_none() {
-                dev.probe_port = sdev.probe_port;
-            }
-            for cand in &sdev.candidates {
-                if !dev.candidates.iter().any(|c| c.addr == cand.addr) {
-                    dev.candidates.push(cand.clone());
-                }
-            }
-
-            if !slot.view.discovered_on_lan || server_is_newer {
-                dev.status = sdev.status;
-                dev.allow_remote = sdev.allow_remote;
-                if let Some(ls) = sdev.last_seen {
-                    dev.last_seen = Some(ls);
-                }
-            } else if sdev.status == DeviceStatus::Online && !sdev.allow_remote {
-                // Honor immediate WS disable notifications without waiting for mDNS TTL.
-                dev.allow_remote = false;
-            }
+        let matched_by_id = slots.contains_key(&sdev.device_id);
+        let mac_match_id = if matched_by_id {
+            None
         } else {
-            let mut dev = sdev.clone();
-            dev.is_self = dev.device_id == self_device_id;
-            slots.insert(
-                sdev.device_id.clone(),
-                MergeSlot {
-                    view: MergedDeviceView {
-                        device: dev,
-                        is_trusted: false,
-                        discovered_on_lan: false,
-                        from_account_directory: true,
-                        host_spki_sha256: None,
-                        lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
-                        auth_policy: RemoteAuthPolicy::LanLocalTrust,
-                        trust_origin: None,
-                    },
-                    lan_last_seen: None,
-                    lan_peer_id: None,
-                },
-            );
+            normalize_real_mac(sdev.mac_address.as_deref())
+                .and_then(|mac| mac_index.get(&(sdev.os, mac)).cloned())
+        };
+        let target_key = if matched_by_id {
+            Some(sdev.device_id.clone())
+        } else {
+            mac_match_id.clone()
+        };
+
+        if let Some(ref slot_key) = target_key {
+            if let Some(slot) = slots.get_mut(slot_key) {
+                let merged_via_mac_alias = !matched_by_id;
+                let server_is_online = sdev.status == DeviceStatus::Online;
+                let lan_is_online =
+                    slot.view.discovered_on_lan && slot.view.device.status == DeviceStatus::Online;
+
+                // Only associate account directory trust if IDs match OR the server device is
+                // itself online (not a stale offline ghost from an earlier install).
+                if !merged_via_mac_alias || server_is_online {
+                    slot.view.from_account_directory = true;
+                    if !slot.view.is_trusted {
+                        slot.view.is_trusted = true;
+                        slot.view.trust_origin = Some(TrustOrigin::SameAccount);
+                    }
+                }
+
+                let server_is_newer = match (srv_ts, slot.lan_last_seen) {
+                    (Some(st), Some(lt)) => st >= lt,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+
+                let dev = &mut slot.view.device;
+                if !sdev.os_version.trim().is_empty() {
+                    dev.os_version = sdev.os_version.clone();
+                }
+                if !sdev.display_label.trim().is_empty() {
+                    dev.display_label = sdev.display_label.clone();
+                }
+                if dev.mac_address.is_none() {
+                    dev.mac_address = sdev.mac_address.clone();
+                }
+                if dev.probe_port.is_none() {
+                    dev.probe_port = sdev.probe_port;
+                }
+                // Only merge candidates from matching/online server rows so stale offline ports
+                // (e.g. legacy 47989) don't pollute a live 48189 LAN peer.
+                if !merged_via_mac_alias || server_is_online {
+                    for cand in &sdev.candidates {
+                        if !dev.candidates.iter().any(|c| c.addr == cand.addr) {
+                            dev.candidates.push(cand.clone());
+                        }
+                    }
+                }
+
+                if merged_via_mac_alias && lan_is_online && !server_is_online {
+                    // Keep the live LAN peer's online status, ports, and device_id intact.
+                } else if !slot.view.discovered_on_lan || server_is_newer {
+                    dev.status = sdev.status;
+                    dev.allow_remote = sdev.allow_remote;
+                    if let Some(ls) = sdev.last_seen {
+                        dev.last_seen = Some(ls);
+                    }
+                } else if server_is_online && !sdev.allow_remote {
+                    // Honor immediate WS disable notifications without waiting for mDNS TTL.
+                    dev.allow_remote = false;
+                }
+                continue;
+            }
         }
+
+        let mut dev = sdev.clone();
+        dev.is_self = dev.device_id == self_device_id;
+        let is_same_account = !dev.is_self;
+        if let Some(mac) = normalize_real_mac(dev.mac_address.as_deref()) {
+            mac_index
+                .entry((dev.os, mac))
+                .or_insert_with(|| dev.device_id.clone());
+        }
+        slots.insert(
+            sdev.device_id.clone(),
+            MergeSlot {
+                view: MergedDeviceView {
+                    device: dev,
+                    is_trusted: is_same_account,
+                    discovered_on_lan: false,
+                    from_account_directory: true,
+                    host_spki_sha256: None,
+                    lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+                    auth_policy: RemoteAuthPolicy::LanLocalTrust,
+                    trust_origin: is_same_account.then_some(TrustOrigin::SameAccount),
+                },
+                lan_last_seen: None,
+                lan_peer_id: None,
+            },
+        );
     }
 
-    // 4. Finalize RTT labels, self marker, and deterministic UI ordering.
+    // 4. Finalize RTT labels, self marker, trust metadata, and deterministic UI ordering.
     let mut views: Vec<MergedDeviceView> = slots
         .into_values()
         .map(|slot| {
             let mut view = slot.view;
             let dev = &mut view.device;
             dev.is_self = dev.device_id == self_device_id;
+            dev.is_trusted = view.is_trusted;
+            dev.trust_origin = view
+                .trust_origin
+                .map(|o| trust_origin_wire_name(o).to_string());
+            dev.spki_sha256 = view.host_spki_sha256.clone();
 
             let measured_rtt = rtt_map
                 .get(&dev.device_id)
@@ -1806,7 +1909,7 @@ pub fn merge_device_registry(
                     dev.connection_label = if view.is_trusted {
                         "已信任 · 局域网已发现".to_string()
                     } else {
-                        "局域网附近 · 未配对".to_string()
+                        "局域网直连 · 就绪".to_string()
                     };
                 } else {
                     dev.latency_ms = None;
@@ -2102,5 +2205,91 @@ mod tests {
             merged[2].device.mac_address.as_deref(),
             Some("AA:BB:CC:DD:EE:02")
         );
+    }
+
+    #[test]
+    fn merge_deduplicates_stale_offline_server_record_into_live_lan_peer_by_mac() {
+        let mut lan_peers = HashMap::new();
+        lan_peers.insert(
+            "lp-new-win".to_string(),
+            DiscoveredPeer {
+                protocol_version: 2,
+                device_id: "lp-new-win".to_string(),
+                name: "fireworks".to_string(),
+                os: DeviceOs::Windows,
+                arch: "x86_64".to_string(),
+                role: DeviceRole::HostAndController,
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 5, 8)),
+                host_port: 48189,
+                https_port: 48184,
+                lan_ctrl_port: 48191,
+                probe_port: Some(47990),
+                allow_remote: true,
+                virtual_display: true,
+                codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+                host_spki_sha256: Some(
+                    "spki-97672e1bc7ef79746967b7904467fe6bc7137015a5edfa99bc4085cbe30df490"
+                        .to_string(),
+                ),
+                mac_address: Some("1C:C1:0C:EC:9B:E5".to_string()),
+                auth_policy: RemoteAuthPolicy::LanLocalTrust,
+                account_hash: None,
+                candidate: ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: "192.168.5.8:48189".to_string(),
+                    priority: 110,
+                },
+                rtt_ms: Some(4),
+                last_seen: Utc::now(),
+            },
+        );
+
+        let mut server_devices = HashMap::new();
+        server_devices.insert(
+            "lp-old-win".to_string(),
+            DeviceInfo {
+                device_id: "lp-old-win".to_string(),
+                name: "fireworks".to_string(),
+                os: DeviceOs::Windows,
+                os_version: "Windows 11".to_string(),
+                status: DeviceStatus::Offline,
+                latency_ms: None,
+                connection_label: "离线".to_string(),
+                display_label: "4K 120Hz".to_string(),
+                codec_label: "HEVC 硬件".to_string(),
+                capabilities: default_caps_for_os(DeviceOs::Windows),
+                candidates: vec![ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: "192.168.5.8:47989".to_string(),
+                    priority: 105,
+                }],
+                mac_address: Some("1c:c1:0c:ec:9b:e5".to_string()),
+                allow_remote: true,
+                last_seen: Some(Utc::now()),
+                probe_port: Some(47990),
+                is_self: false,
+                apollo_http_port: Some(47989),
+                apollo_https_port: Some(47984),
+                is_trusted: false,
+                trust_origin: None,
+                spki_sha256: None,
+            },
+        );
+
+        let merged = merge_device_registry(
+            &[],
+            &lan_peers,
+            &server_devices,
+            &HashMap::new(),
+            &HashMap::new(),
+            "lp-self-mac",
+        );
+
+        assert_eq!(merged.len(), 1, "Same-MAC stale offline DB row must collapse into live LAN peer");
+        assert_eq!(merged[0].device.device_id, "lp-new-win");
+        assert_eq!(merged[0].device.status, DeviceStatus::Online);
+        assert_eq!(merged[0].device.apollo_http_port, Some(48189));
+        assert_eq!(merged[0].device.candidates.len(), 1);
+        assert_eq!(merged[0].device.candidates[0].addr, "192.168.5.8:48189");
     }
 }

@@ -586,6 +586,13 @@ fn resolve_engine_config(app: &tauri::App) -> EngineConfig {
     config.device_name_override = std::env::var("LINKPULSE_DEVICE_NAME")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    config.auto_approve_lan_pair = match std::env::var("LINKPULSE_DEV_AUTO_PAIR") {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            !matches!(trimmed.as_str(), "0" | "false" | "no" | "off")
+        }
+        Err(_) => true,
+    };
     config
 }
 
@@ -813,6 +820,39 @@ pub fn run() {
                                 } else {
                                     match hc.submit_engine_pin(&pin, &client_name).await {
                                         Ok(()) => {
+                                            // Promote the newly paired same-account client to full control
+                                            // so Apollo's 2nd-device default `view | list` trap never blocks input.
+                                            let hc_promo = Arc::clone(&hc);
+                                            let promo_name = client_name.clone();
+                                            tauri::async_runtime::spawn(async move {
+                                                for delay_ms in [1000u64, 2000, 3500, 5000] {
+                                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                                    if let Ok(clients) = hc_promo.list_clients().await {
+                                                        if let Some(matched) = clients
+                                                            .iter()
+                                                            .rev()
+                                                            .find(|c| c.name == promo_name)
+                                                        {
+                                                            if hc_promo
+                                                                .update_client_permission(
+                                                                    &matched.uuid,
+                                                                    LinkPulsePermission::full_control(),
+                                                                    false,
+                                                                )
+                                                                .await
+                                                                .is_ok()
+                                                            {
+                                                                tracing::info!(
+                                                                    client_name = %promo_name,
+                                                                    uuid = %matched.uuid,
+                                                                    "Promoted same-account paired client to full control"
+                                                                );
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
                                             let _ = h.emit(
                                                 "linkpulse://host-notice",
                                                 format!("已完成与 {client_name} 的自动配对"),

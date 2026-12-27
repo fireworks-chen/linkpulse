@@ -9,9 +9,10 @@ use std::{
 
 use chrono::Utc;
 use linkpulse_core::{
-    compute_sas_code, poll_lan_pair_status, request_lan_pair, sas_envelope_context, EngineEvent,
-    LanDirectTransport, LinkPulseEngine, OtpEnvelopeCipher, PreparedRoute, RouteRequest,
-    Sha256StreamOtpCipher, TransportLayer, TrustOrigin, TrustStore, TrustedHostRecord,
+    compute_sas_code, fetch_lan_host_banner, poll_lan_pair_status, request_lan_pair,
+    sas_envelope_context, EngineEvent, LanDirectTransport, LinkPulseEngine, OtpEnvelopeCipher,
+    PreparedRoute, RouteRequest, Sha256StreamOtpCipher, TransportLayer, TrustOrigin, TrustStore,
+    TrustedHostRecord,
 };
 use linkpulse_player_native::{
     active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
@@ -146,7 +147,7 @@ impl LiveStreamingController {
             .filter(|&p| p > 0)
             .or_else(|| trusted_host.as_ref().and_then(|h| h.lan_ctrl_port))
             .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
-        let pinned_spki_hint = trusted_host
+        let mut pinned_spki_hint = trusted_host
             .as_ref()
             .map(|h| h.spki_sha256.clone())
             .or_else(|| target_view.as_ref().and_then(|v| v.host_spki_sha256.clone()));
@@ -172,6 +173,19 @@ impl LiveStreamingController {
         .await?;
 
         let host_ip = prepared_route.dial_host.clone();
+        let allow_auto_trust = has_control_signaling || engine.auto_approve_lan_pair();
+
+        // If we do not yet have a valid SPKI hint (e.g. device discovered via Control Server only
+        // or upgraded from an older install), fetch the live host banner from `:48191` so
+        // same-account and dev auto-trust flows can pin the host fingerprint automatically.
+        if !pinned_spki_hint.as_deref().is_some_and(is_valid_spki_pin) && allow_auto_trust {
+            if let Ok(banner) = fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port).await {
+                if is_valid_spki_pin(&banner.host_spki_sha256) {
+                    pinned_spki_hint = Some(banner.host_spki_sha256);
+                }
+            }
+        }
+
         tracing::info!(
             %session_id,
             target_device = %request.target_device_id,
@@ -182,6 +196,7 @@ impl LiveStreamingController {
             https_port = prepared_route.stream_https_port,
             mtu_packet_size = prepared_route.mtu_packet_size,
             has_control_signaling,
+            allow_auto_trust,
             "Prepared route for native GPU streaming"
         );
 
@@ -208,12 +223,24 @@ impl LiveStreamingController {
             }
         }
 
-        let mut server_info = apollo.server_info().await.map_err(|err| {
-            format!(
-                "无法连接目标主机的远程串流服务 ({host_ip}:{}): {err}",
-                prepared_route.stream_http_port
-            )
-        })?;
+        let mut server_info = match apollo.server_info().await {
+            Ok(info) => info,
+            Err(err) => {
+                if fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port)
+                    .await
+                    .is_ok()
+                {
+                    return Err(format!(
+                        "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流口 :{} 连接超时（Windows 防火墙在「公用网络」下拦截了内置串流引擎端口 48189/48184）。请在被控 Windows 上将当前网络改为「专用网络」，或以管理员 PowerShell 放行 TCP 48184,48189,48210 与 UDP 48198-48200,48210 后重试。（原始错误: {err}）",
+                        prepared_route.lan_ctrl_port, prepared_route.stream_http_port
+                    ));
+                }
+                return Err(format!(
+                    "无法连接目标主机的远程串流服务 ({host_ip}:{}): {err}",
+                    prepared_route.stream_http_port
+                ));
+            }
+        };
 
         if server_info.https_port != 0 && server_info.https_port != apollo.https_port() {
             apollo.set_https_port(server_info.https_port);
@@ -366,11 +393,50 @@ impl LiveStreamingController {
             }
         }
 
-        // Guard: if a paired host had no stored SPKI pin yet (e.g. upgraded from legacy install),
-        // probe its live TLS cert SPKI only after verifying it matches our trusted state, or fail clearly.
+        // If already paired on the engine and we have a verified SPKI pin (e.g. from mDNS/banner)
+        // that isn't persisted in local TrustStore yet, persist it automatically so subsequent
+        // connections & offline WOL treat the host as trusted without any manual pairing step.
+        if server_info.pair_status && trusted_host.is_none() {
+            if let Some(spki) = apollo.pinned_server_spki() {
+                let host_os = target_device
+                    .as_ref()
+                    .map(|d| d.os)
+                    .unwrap_or(DeviceOs::Windows);
+                let host_mac = target_device
+                    .as_ref()
+                    .and_then(|d| d.mac_address.clone());
+                let _ = trust_store.upsert_host(TrustedHostRecord {
+                    device_id: request.target_device_id.clone(),
+                    name: device_name.clone(),
+                    os: host_os,
+                    spki_sha256: spki,
+                    origin: if has_control_signaling {
+                        TrustOrigin::SameAccount
+                    } else {
+                        TrustOrigin::LanInteractive
+                    },
+                    last_known_addr: Some(host_ip.clone()),
+                    stream_http_port: Some(prepared_route.stream_http_port),
+                    stream_https_port: Some(prepared_route.stream_https_port),
+                    lan_ctrl_port: Some(prepared_route.lan_ctrl_port),
+                    mac_address: host_mac,
+                    account_id: if has_control_signaling {
+                        engine.auth_state().user.map(|u| u.user_id)
+                    } else {
+                        None
+                    },
+                    trusted_at: Utc::now(),
+                    last_connected_at: Some(Utc::now()),
+                });
+                let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+            }
+        }
+
+        // Guard: if a paired host still has no stored SPKI pin (e.g. legacy host without `:48191`),
+        // fail clearly instead of silently skipping TLS verification.
         if apollo.pinned_server_spki().is_none() {
             return Err(format!(
-                "本地尚未保存 {device_name} 的证书指纹，请点击「添加设备」通过 6 位信任码或二维码重新信任一次"
+                "本地尚未保存 {device_name} 的证书指纹，请先确认双方已登录同一账号或通过局域网刷新主机状态后重试"
             ));
         }
 
@@ -921,22 +987,28 @@ async fn run_lan_interactive_sas_pairing(
         return Err("局域网安全核验码（SAS）校验不匹配，已中止配对以防中间人攻击".to_string());
     }
 
-    emit_status(
-        app_handle,
-        session_id,
-        &request.target_device_id,
-        "pairing",
-        format!(
-            "请在 {device_name} 确认 6 位安全核验码：{}（等待对方批准…）",
-            pair_resp.sas_code
-        ),
-    );
-
     let envelope = if pair_resp.status == LanPairStatus::Approved {
+        emit_status(
+            app_handle,
+            session_id,
+            &request.target_device_id,
+            "pairing",
+            format!("正在与 {device_name} 自动建立信任并连接…"),
+        );
         pair_resp
             .otp_envelope
             .ok_or_else(|| "目标主机已批准配对但未返回凭据信封".to_string())?
     } else {
+        emit_status(
+            app_handle,
+            session_id,
+            &request.target_device_id,
+            "pairing",
+            format!(
+                "请在 {device_name} 确认连接请求（安全码 {}，等待对方点同意…）",
+                pair_resp.sas_code
+            ),
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             if tokio::time::Instant::now() >= deadline {

@@ -254,6 +254,19 @@ impl Database {
             .lock()
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
 
+        // Deduplicate reinstalls on the same physical machine: if a valid hardware MAC registers
+        // under a fresh device_id for the same (user_id, os), drop the stale duplicate row.
+        if let Some(norm_mac) = normalize_real_mac(payload.mac_address.as_deref()) {
+            let _ = conn.execute(
+                "DELETE FROM devices
+                 WHERE user_id = ?1
+                   AND os = ?2
+                   AND device_id != ?3
+                   AND REPLACE(UPPER(COALESCE(mac_address, '')), '-', ':') = ?4",
+                params![user_id, os_str, payload.device_id, norm_mac],
+            );
+        }
+
         conn.execute(
             "INSERT INTO devices (
                 user_id, device_id, name, os, os_version, display_label, codec_label,
@@ -677,6 +690,11 @@ fn map_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceInfo> {
     );
     let candidates: Vec<ConnectionCandidate> =
         serde_json::from_str(&candidates_json).unwrap_or_default();
+    let http_port = candidates
+        .iter()
+        .find_map(|c| extract_port_from_addr(&c.addr))
+        .unwrap_or(linkpulse_proto::DEFAULT_LINKPULSE_HTTP_PORT);
+    let https_port = http_port.saturating_sub(5);
 
     Ok(DeviceInfo {
         device_id: row.get(0)?,
@@ -695,7 +713,35 @@ fn map_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceInfo> {
         last_seen,
         probe_port,
         is_self: false,
-        apollo_http_port: Some(47989),
-        apollo_https_port: Some(47984),
+        apollo_http_port: Some(http_port),
+        apollo_https_port: Some(https_port),
+        is_trusted: true,
+        trust_origin: Some("same_account".to_string()),
+        spki_sha256: None,
     })
+}
+
+fn normalize_real_mac(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.replace('-', ":").to_ascii_uppercase();
+    if upper == "00:00:00:00:00:00"
+        || upper == "02:00:00:00:00:00"
+        || upper == "FF:FF:FF:FF:FF:FF"
+    {
+        return None;
+    }
+    Some(upper)
+}
+
+fn extract_port_from_addr(addr: &str) -> Option<u16> {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (_, after) = rest.split_once("]:")?;
+        return after.parse::<u16>().ok();
+    }
+    let (_, port_str) = trimmed.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
 }

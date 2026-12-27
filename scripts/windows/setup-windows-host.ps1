@@ -130,9 +130,13 @@ $fwAns = Read-Host "是否自动添加局域网专用网络防火墙放行规则
 if ([string]::IsNullOrWhiteSpace($fwAns) -or $fwAns -match "^[Yy]") {
     $fwCmd = @"
 netsh advfirewall firewall delete rule name="LinkPulse Stream TCP" >`$null 2>&1
+netsh advfirewall firewall delete rule name="LinkPulse Stream TCP (Public LAN)" >`$null 2>&1
 netsh advfirewall firewall delete rule name="LinkPulse Stream UDP" >`$null 2>&1
+netsh advfirewall firewall delete rule name="LinkPulse Stream UDP (Public LAN)" >`$null 2>&1
 netsh advfirewall firewall add rule name="LinkPulse Stream TCP" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 profile=private,domain | Out-Null
-netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48198-48200,48210,5353 profile=private,domain | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream TCP (Public LAN)" dir=in action=allow protocol=TCP localport=48184,48189,48191,48210 remoteip=localsubnet profile=public | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream UDP" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 profile=private,domain | Out-Null
+netsh advfirewall firewall add rule name="LinkPulse Stream UDP (Public LAN)" dir=in action=allow protocol=UDP localport=48192,48198-48200,48210,5353 remoteip=localsubnet profile=public | Out-Null
 "@
     try {
         Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $fwCmd

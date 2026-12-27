@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import userAvatar from "../assets/user_avatar.jpg";
 import win11Wallpaper from "../assets/win11_bloom_wallpaper.jpg";
@@ -17,7 +17,6 @@ import {
   type UserProfile,
 } from "../types";
 import { BrandMark, DeviceOsIcon } from "./BrandMark";
-import { LanPairAddDialog } from "./LanPairAddDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import { TrafficLights } from "./TrafficLights";
 
@@ -49,7 +48,6 @@ interface DesktopDevicesProps {
   onOpenPermissionSettings: (kind: PermissionKind) => Promise<void>;
   onSaveServerUrl: (url: string) => Promise<void>;
   onRefreshDevices: () => Promise<void>;
-  onPairedHost: (record: TrustedHostRecord) => void;
   onEnterDesktop: (viewOnly?: boolean) => void;
   onWakeDevice: (device: DeviceInfo) => Promise<void>;
   onOpenLogin: () => void;
@@ -59,17 +57,6 @@ interface DesktopDevicesProps {
 }
 
 const QUALITY_ORDER: QualityPreset[] = ["smooth", "balanced", "original"];
-
-function extractIpFromDevice(device: DeviceInfo | undefined): string {
-  const addr = device?.candidates[0]?.addr ?? "";
-  if (!addr) return "";
-  if (addr.startsWith("[")) {
-    const end = addr.indexOf("]");
-    return end > 1 ? addr.slice(1, end) : addr;
-  }
-  const colon = addr.lastIndexOf(":");
-  return colon > 0 ? addr.slice(0, colon) : addr;
-}
 
 export function DesktopDevices({
   devices,
@@ -95,7 +82,6 @@ export function DesktopDevices({
   onOpenPermissionSettings,
   onSaveServerUrl,
   onRefreshDevices,
-  onPairedHost,
   onEnterDesktop,
   onWakeDevice,
   onOpenLogin,
@@ -104,59 +90,23 @@ export function DesktopDevices({
   onNotify,
 }: DesktopDevicesProps) {
   const [groupExpanded, setGroupExpanded] = useState(true);
-  const [nearbyExpanded, setNearbyExpanded] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [pairAddOpen, setPairAddOpen] = useState(false);
-  const [pairInitialAddr, setPairInitialAddr] = useState<string | undefined>(undefined);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
-
-  const trustedHostIdSet = useMemo(
-    () => new Set(trustedHosts.map((h) => h.device_id)),
-    [trustedHosts]
-  );
-
-  const { trustedDevices, nearbyDevices } = useMemo(() => {
-    const trusted: DeviceInfo[] = [];
-    const nearby: DeviceInfo[] = [];
-    for (const dev of devices) {
-      const isTrusted =
-        Boolean(dev.is_trusted) ||
-        trustedHostIdSet.has(dev.device_id) ||
-        Boolean(user && !dev.is_self && dev.trust_origin === "same_account");
-      if (isTrusted || dev.is_self) {
-        trusted.push(dev);
-      } else {
-        nearby.push(dev);
-      }
-    }
-    return { trustedDevices: trusted, nearbyDevices: nearby };
-  }, [devices, trustedHostIdSet, user]);
 
   const selectedDevice: DeviceInfo | undefined =
     devices.find((d) => d.device_id === selectedDeviceId) ?? devices[0];
   const isOnline = selectedDevice?.status === "online";
-  const selectedIsTrusted = Boolean(
-    selectedDevice &&
-      (selectedDevice.is_trusted ||
-        trustedHostIdSet.has(selectedDevice.device_id) ||
-        selectedDevice.is_self)
-  );
   const qualityIndex = QUALITY_META[quality].index;
   const userName = user?.display_name || user?.account || "";
 
   const discoveryStatusLabel =
     user && connectionState === "connected"
-      ? "局域网直连 · 账号已同步"
+      ? "同账号直连 · 免配对就绪"
       : user && (connectionState === "connecting" || connectionState === "reconnecting")
         ? "正在同步账号设备…"
-        : "局域网本地信任模式 · 免账号直连";
+        : "局域网直连 · 免配对就绪";
 
-  const openPairModal = (addr?: string) => {
-    setPairInitialAddr(addr);
-    setPairAddOpen(true);
-  };
-
-  const renderDeviceRow = (device: DeviceInfo, badge: "trusted" | "nearby" | "self") => {
+  const renderDeviceRow = (device: DeviceInfo) => {
     const active = device.device_id === selectedDevice?.device_id;
     const deviceOnline = device.status === "online";
     return (
@@ -194,14 +144,9 @@ export function DesktopDevices({
             </span>
           </span>
           <span className="flex items-center gap-1.5 shrink-0">
-            {badge === "self" && (
+            {device.is_self && (
               <span className="px-1 py-0.2 rounded bg-surface-container-low text-on-surface-variant font-label text-[10px]">
                 本机
-              </span>
-            )}
-            {badge === "nearby" && (
-              <span className="px-1 py-0.2 rounded bg-secondary text-on-secondary font-label text-[10px]">
-                附近
               </span>
             )}
             <span
@@ -231,16 +176,16 @@ export function DesktopDevices({
             <BrandMark />
           </div>
 
-          {/* Trusted Devices Section */}
+          {/* Unified Device List Section */}
           <div className="px-2.5 pt-2">
-            <div className="flex items-center justify-between px-1">
-              <button
-                type="button"
-                aria-expanded={groupExpanded}
-                aria-controls="trusted-device-list"
-                onClick={() => setGroupExpanded((prev) => !prev)}
-                className="flex-1 flex items-center gap-1 px-1 py-1.5 rounded text-on-surface-variant hover:text-on-surface transition-colors duration-state-change ease-state-change"
-              >
+            <button
+              type="button"
+              aria-expanded={groupExpanded}
+              aria-controls="my-device-list"
+              onClick={() => setGroupExpanded((prev) => !prev)}
+              className="w-full flex items-center justify-between px-2 py-1.5 rounded text-on-surface-variant hover:text-on-surface transition-colors duration-state-change ease-state-change"
+            >
+              <span className="flex items-center gap-1">
                 <span
                   className="material-symbols-outlined text-[15px] transition-transform duration-state-change ease-state-change"
                   style={{ transform: groupExpanded ? "rotate(0deg)" : "rotate(-90deg)" }}
@@ -248,93 +193,31 @@ export function DesktopDevices({
                 >
                   expand_more
                 </span>
-                <span className="font-label text-label-sm">已信任设备</span>
-                <span className="font-mono text-[11px] text-outline tabular-nums">
-                  {trustedDevices.length}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => openPairModal()}
-                title="扫码或输入 6 位信任码添加设备"
-                aria-label="添加设备"
-                className="inline-flex items-center justify-center w-6 h-6 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-primary transition-colors duration-state-change"
-              >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  add
-                </span>
-              </button>
-            </div>
-
-            <AnimatePresence initial={false}>
-              {groupExpanded && (
-                <motion.nav
-                  id="trusted-device-list"
-                  aria-label="已信任设备"
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: "auto", opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={{ duration: 0.22, ease: [0.32, 0.72, 0, 1] }}
-                  className="mt-0.5 overflow-hidden"
-                >
-                  {trustedDevices.length > 0 ? (
-                    <ul className="flex flex-col gap-0.5">
-                      {trustedDevices.map((dev) =>
-                        renderDeviceRow(dev, dev.is_self ? "self" : "trusted")
-                      )}
-                    </ul>
-                  ) : (
-                    <p className="px-2.5 py-2 font-body text-body-sm text-on-surface-variant">
-                      暂无已信任设备
-                    </p>
-                  )}
-                </motion.nav>
-              )}
-            </AnimatePresence>
-          </div>
-
-          {/* Nearby LAN Devices Section */}
-          <div className="px-2.5 pt-3">
-            <button
-              type="button"
-              aria-expanded={nearbyExpanded}
-              aria-controls="nearby-device-list"
-              onClick={() => setNearbyExpanded((prev) => !prev)}
-              className="w-full flex items-center justify-between px-2 py-1.5 rounded text-on-surface-variant hover:text-on-surface transition-colors duration-state-change ease-state-change"
-            >
-              <span className="flex items-center gap-1">
-                <span
-                  className="material-symbols-outlined text-[15px] transition-transform duration-state-change ease-state-change"
-                  style={{ transform: nearbyExpanded ? "rotate(0deg)" : "rotate(-90deg)" }}
-                  aria-hidden="true"
-                >
-                  expand_more
-                </span>
-                <span className="font-label text-label-sm">局域网附近设备</span>
+                <span className="font-label text-label-sm">我的设备</span>
               </span>
               <span className="font-mono text-[11px] text-outline tabular-nums">
-                {nearbyDevices.length}
+                {devices.length}
               </span>
             </button>
 
             <AnimatePresence initial={false}>
-              {nearbyExpanded && (
+              {groupExpanded && (
                 <motion.nav
-                  id="nearby-device-list"
-                  aria-label="局域网附近设备"
+                  id="my-device-list"
+                  aria-label="我的设备"
                   initial={{ height: 0, opacity: 0 }}
                   animate={{ height: "auto", opacity: 1 }}
                   exit={{ height: 0, opacity: 0 }}
                   transition={{ duration: 0.22, ease: [0.32, 0.72, 0, 1] }}
                   className="mt-0.5 overflow-hidden"
                 >
-                  {nearbyDevices.length > 0 ? (
+                  {devices.length > 0 ? (
                     <ul className="flex flex-col gap-0.5">
-                      {nearbyDevices.map((dev) => renderDeviceRow(dev, "nearby"))}
+                      {devices.map((dev) => renderDeviceRow(dev))}
                     </ul>
                   ) : (
-                    <p className="px-2.5 py-2 font-body text-body-sm text-on-surface-variant/80">
-                      正在监听同局域网设备…
+                    <p className="px-2.5 py-2 font-body text-body-sm text-on-surface-variant">
+                      正在发现同账号及局域网设备…
                     </p>
                   )}
                 </motion.nav>
@@ -376,18 +259,6 @@ export function DesktopDevices({
               />
             </button>
           </div>
-
-          {/* 扫码 / 信任码配对 */}
-          <button
-            type="button"
-            onClick={() => openPairModal()}
-            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded text-on-surface-variant hover:bg-surface-container-high/60 hover:text-on-surface transition-colors duration-state-change ease-state-change"
-          >
-            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-              qr_code_2
-            </span>
-            <span className="font-body text-body-sm">配对码 / 添加设备</span>
-          </button>
 
           {/* 设置 */}
           <button
@@ -532,30 +403,12 @@ export function DesktopDevices({
             <h1 className="font-headline text-headline-md text-on-surface truncate">
               {selectedDevice ? selectedDevice.name : "我的设备"}
             </h1>
-            {selectedDevice && (
-              <span
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-label text-label-sm shrink-0 ${
-                  selectedDevice.is_self
-                    ? "bg-surface-container-low text-on-surface-variant"
-                    : selectedIsTrusted
-                      ? "bg-tertiary-container text-tertiary"
-                      : "bg-secondary text-on-secondary"
-                }`}
-              >
+            {selectedDevice?.is_self && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-label text-label-sm shrink-0 bg-surface-container-low text-on-surface-variant">
                 <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
-                  {selectedDevice.is_self
-                    ? "laptop_mac"
-                    : selectedIsTrusted
-                      ? "verified_user"
-                      : "wifi_tethering"}
+                  laptop_mac
                 </span>
-                <span>
-                  {selectedDevice.is_self
-                    ? "本机"
-                    : selectedIsTrusted
-                      ? "已信任设备"
-                      : "局域网附近"}
-                </span>
+                <span>本机</span>
               </span>
             )}
             {selectedDevice && (
@@ -590,16 +443,6 @@ export function DesktopDevices({
             )}
             <button
               type="button"
-              onClick={() => openPairModal()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-outline-variant bg-surface text-on-surface hover:bg-surface-container-low font-label text-label-sm transition-colors duration-state-change"
-            >
-              <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">
-                qr_code_2
-              </span>
-              <span>添加设备</span>
-            </button>
-            <button
-              type="button"
               aria-label="刷新设备列表"
               title={discoveryStatusLabel}
               onClick={() => void onRefreshDevices()}
@@ -621,19 +464,15 @@ export function DesktopDevices({
               <button
                 type="button"
                 onClick={() => {
-                  if (!isOnline) {
-                    void onWakeDevice(selectedDevice);
-                  } else if (!selectedIsTrusted && !selectedDevice.is_self) {
-                    openPairModal(extractIpFromDevice(selectedDevice));
-                  } else {
+                  if (isOnline) {
                     onEnterDesktop(false);
+                  } else {
+                    void onWakeDevice(selectedDevice);
                   }
                 }}
                 aria-label={
                   isOnline
-                    ? selectedIsTrusted || selectedDevice.is_self
-                      ? `进入 ${selectedDevice.name} 桌面`
-                      : `配对并连接 ${selectedDevice.name}`
+                    ? `进入 ${selectedDevice.name} 桌面`
                     : `唤醒 ${selectedDevice.name}`
                 }
                 className="relative block w-full h-[460px] overflow-hidden group cursor-pointer bg-background text-left"
@@ -650,18 +489,10 @@ export function DesktopDevices({
                 <div className="absolute inset-0 bg-inverse-surface/10 group-hover:bg-inverse-surface/25 transition-colors duration-surface-enter ease-surface-enter flex items-center justify-center">
                   <span className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-surface/95 text-on-surface shadow-sm border border-outline-variant transition-transform duration-surface-enter ease-surface-enter group-hover:scale-105">
                     <span className="font-label text-label-md">
-                      {!isOnline
-                        ? "局域网唤醒设备"
-                        : !selectedIsTrusted && !selectedDevice.is_self
-                          ? "输入信任码完成首次配对"
-                          : "进入桌面"}
+                      {isOnline ? "进入桌面" : "局域网唤醒设备"}
                     </span>
                     <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                      {!isOnline
-                        ? "power_settings_new"
-                        : !selectedIsTrusted && !selectedDevice.is_self
-                          ? "verified_user"
-                          : "arrow_forward"}
+                      {isOnline ? "arrow_forward" : "power_settings_new"}
                     </span>
                   </span>
                 </div>
@@ -671,16 +502,24 @@ export function DesktopDevices({
               <div className="grid grid-cols-2 md:grid-cols-4 divide-x divide-y md:divide-y-0 divide-outline-variant border-t border-outline-variant bg-surface">
                 <button
                   type="button"
-                  onClick={() => openPairModal(extractIpFromDevice(selectedDevice))}
+                  onClick={() => {
+                    if (isOnline) {
+                      onEnterDesktop(false);
+                    } else {
+                      void onWakeDevice(selectedDevice);
+                    }
+                  }}
                   className="flex items-center justify-center gap-2 py-3 px-3 text-on-surface hover:bg-surface-container-low transition-colors duration-state-change ease-state-change"
                 >
                   <span
-                    className="material-symbols-outlined text-[18px] text-on-surface-variant"
+                    className="material-symbols-outlined text-[18px] text-primary"
                     aria-hidden="true"
                   >
-                    qr_code_2
+                    {isOnline ? "desktop_windows" : "power_settings_new"}
                   </span>
-                  <span className="font-label text-label-md">配对信任</span>
+                  <span className="font-label text-label-md">
+                    {isOnline ? "进入桌面" : "唤醒开机"}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -814,19 +653,21 @@ export function DesktopDevices({
             </div>
             <p className="font-title text-title-md text-on-surface">{discoveryStatusLabel}</p>
             <p className="font-body text-body-sm text-on-surface-variant max-w-md">
-              无需登录账号或部署服务器。同一局域网内运行瞬连的电脑会自动出现在左侧列表，或直接通过扫码 / 6 位信任码完成首次配对。
+              登录同一瞬连账号或在同一局域网内运行瞬连，设备会自动出现在左侧列表，点击即可免配对直接进入桌面。
             </p>
             <div className="mt-2 flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => openPairModal()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-primary text-on-primary font-label text-label-md hover:opacity-90 active:scale-[0.98] transition-all duration-state-change"
-              >
-                <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
-                  qr_code_2
-                </span>
-                <span>扫码 / 6 位信任码添加</span>
-              </button>
+              {!user && (
+                <button
+                  type="button"
+                  onClick={onOpenLogin}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-primary text-on-primary font-label text-label-md hover:opacity-90 active:scale-[0.98] transition-all duration-state-change"
+                >
+                  <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
+                    cloud_sync
+                  </span>
+                  <span>登录瞬连账号</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void onRefreshDevices()}
@@ -838,16 +679,6 @@ export function DesktopDevices({
           </div>
         )}
       </main>
-
-      <LanPairAddDialog
-        open={pairAddOpen}
-        hostState={hostState}
-        initialTargetAddr={pairInitialAddr}
-        onToggleAllowRemote={onToggleAllowRemote}
-        onPairedHost={onPairedHost}
-        onNotify={onNotify}
-        onClose={() => setPairAddOpen(false)}
-      />
 
       <SettingsDialog
         open={settingsOpen}

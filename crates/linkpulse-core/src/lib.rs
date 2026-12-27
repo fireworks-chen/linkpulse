@@ -117,6 +117,9 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),
+            is_trusted: true,
+            trust_origin: Some("same_account".to_string()),
+            spki_sha256: None,
         },
         DeviceInfo {
             device_id: "macbook".to_string(),
@@ -148,6 +151,9 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),
+            is_trusted: true,
+            trust_origin: Some("same_account".to_string()),
+            spki_sha256: None,
         },
         DeviceInfo {
             device_id: "homepc".to_string(),
@@ -179,6 +185,9 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),
+            is_trusted: true,
+            trust_origin: Some("same_account".to_string()),
+            spki_sha256: None,
         },
     ]
 }

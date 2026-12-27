@@ -32,7 +32,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceOs {
     Windows,
@@ -131,6 +131,12 @@ pub struct DeviceInfo {
     pub apollo_http_port: Option<u16>,
     #[serde(default)]
     pub apollo_https_port: Option<u16>,
+    #[serde(default)]
+    pub is_trusted: bool,
+    #[serde(default)]
+    pub trust_origin: Option<String>,
+    #[serde(default)]
+    pub spki_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
