@@ -255,13 +255,15 @@ impl Database {
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
 
         // Deduplicate reinstalls on the same physical machine: if a valid hardware MAC registers
-        // under a fresh device_id for the same (user_id, os), drop the stale duplicate row.
+        // under a fresh device_id for the same (user_id, os), drop stale OFFLINE duplicate rows
+        // (preserving any concurrently online sibling instance on the same host).
         if let Some(norm_mac) = normalize_real_mac(payload.mac_address.as_deref()) {
             let _ = conn.execute(
                 "DELETE FROM devices
                  WHERE user_id = ?1
                    AND os = ?2
                    AND device_id != ?3
+                   AND status != 'online'
                    AND REPLACE(UPPER(COALESCE(mac_address, '')), '-', ':') = ?4",
                 params![user_id, os_str, payload.device_id, norm_mac],
             );

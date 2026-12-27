@@ -1778,11 +1778,33 @@ pub fn merge_device_registry(
     for sdev in server_devices.values() {
         let srv_ts = server_updated_at.get(&sdev.device_id).copied();
         let matched_by_id = slots.contains_key(&sdev.device_id);
-        let mac_match_id = if matched_by_id {
+        let mac_match_id = if matched_by_id || sdev.device_id == self_device_id {
             None
         } else {
             normalize_real_mac(sdev.mac_address.as_deref())
                 .and_then(|mac| mac_index.get(&(sdev.os, mac)).cloned())
+                .filter(|slot_id| {
+                    if slot_id == self_device_id {
+                        return false;
+                    }
+                    // Never collapse two simultaneously-online distinct device IDs (e.g. dual
+                    // instances or tests on the same machine) into one slot; only fold stale
+                    // offline duplicates into a live peer (with matching host name when another
+                    // live instance shares the same NIC) or vice versa.
+                    if sdev.status != DeviceStatus::Online {
+                        return slots
+                            .get(slot_id)
+                            .map(|slot| {
+                                slot.view.device.status != DeviceStatus::Online
+                                    || slot.view.device.name.eq_ignore_ascii_case(&sdev.name)
+                            })
+                            .unwrap_or(false);
+                    }
+                    slots
+                        .get(slot_id)
+                        .map(|slot| slot.view.device.status != DeviceStatus::Online)
+                        .unwrap_or(false)
+                })
         };
         let target_key = if matched_by_id {
             Some(sdev.device_id.clone())
@@ -1855,10 +1877,12 @@ pub fn merge_device_registry(
         let mut dev = sdev.clone();
         dev.is_self = dev.device_id == self_device_id;
         let is_same_account = !dev.is_self;
-        if let Some(mac) = normalize_real_mac(dev.mac_address.as_deref()) {
-            mac_index
-                .entry((dev.os, mac))
-                .or_insert_with(|| dev.device_id.clone());
+        if !dev.is_self {
+            if let Some(mac) = normalize_real_mac(dev.mac_address.as_deref()) {
+                mac_index
+                    .entry((dev.os, mac))
+                    .or_insert_with(|| dev.device_id.clone());
+            }
         }
         slots.insert(
             sdev.device_id.clone(),
