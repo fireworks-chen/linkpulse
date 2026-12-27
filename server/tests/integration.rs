@@ -3110,3 +3110,231 @@ async fn c04_consume_session_grant_returns_exact_original_expires_at() {
         "expires_at ({returned_exp}) must reflect the 17s grant TTL, not a fabricated 5-minute TTL"
     );
 }
+
+/// N07 regression: tool-only `POST /api/v1/sessions` grants (`view == false && input == false`)
+/// MUST NEVER push `SignalingMessage::SilentPairCertificate` (even when `client_cert_pem` is
+/// supplied for SPKI binding), nor permit `SilentPairPinRequested` over WS, whereas media-capable
+/// sessions (`view == true`) WITH `client_cert_pem` MUST push `SilentPairCertificate`.
+#[tokio::test]
+async fn n07_tool_only_session_grant_never_pushes_silent_pair_certificate_while_media_session_does()
+{
+    let (http_base, ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-n07@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice N07".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws_host = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_host,
+        "dev-n07-host",
+        "N07 Host",
+        Some("AA:BB:CC:DD:07:01"),
+    )
+    .await;
+
+    let mut ws_ctrl = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_ctrl,
+        "dev-n07-ctrl",
+        "N07 Controller",
+        Some("AA:BB:CC:DD:07:02"),
+    )
+    .await;
+    // Drain host's DeviceStateUpdated for dev-n07-ctrl coming online.
+    let _ = recv_signal(&mut ws_host).await;
+
+    let cert_pem = make_test_x509_cert_pem(77);
+    let expected_spki =
+        linkpulse_server::auth::extract_cert_spki_sha256_if_valid_x509(&cert_pem)
+            .expect("valid test X.509 cert");
+
+    // 1. Tool-only grant (terminal only, view=false, input=false) WITH client_cert_pem:
+    //    must still bind controller_spki_sha256 from cert, but push ZERO SilentPairCertificate frames.
+    let terminal_only = SessionPermission {
+        view: false,
+        input: false,
+        tools: ToolPermission {
+            terminal: true,
+            ..ToolPermission::none()
+        },
+    };
+    let tool_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n07-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(cert_pem.clone()),
+            client_unique_id: Some("uid-n07-ctrl".to_string()),
+            client_name: Some("N07 Tool Controller".to_string()),
+            controller_spki_sha256: None,
+            requested_permissions: Some(terminal_only),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(tool_grant.allowed_permissions, terminal_only);
+    assert_eq!(
+        tool_grant.controller_spki_sha256.as_deref(),
+        Some(expected_spki.as_str()),
+        "tool-only grant with client_cert_pem must still bind SPKI"
+    );
+    assert_no_signal(&mut ws_host, Duration::from_millis(250)).await;
+
+    // Defense-in-depth: even after consuming the tool-only grant, SilentPairPinRequested MUST be rejected.
+    let consumed_tool: ConsumeSessionResponse = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            tool_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: tool_grant.token.clone(),
+            controller_spki_sha256: Some(expected_spki.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(consumed_tool.valid);
+    assert_eq!(consumed_tool.allowed_permissions, terminal_only);
+
+    ws_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: tool_grant.session_id,
+                target_device_id: "dev-n07-host".to_string(),
+                pin: "1357".to_string(),
+                client_name: "N07 Tool Controller".to_string(),
+                client_unique_id: "uid-n07-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_ctrl).await {
+        SignalingMessage::SilentPairResult {
+            session_id,
+            success,
+            error: Some(_),
+            ..
+        } => {
+            assert_eq!(session_id, tool_grant.session_id);
+            assert!(!success);
+        }
+        other => panic!("expected failed SilentPairResult for tool-only grant, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 2. Multi-tool grant (port_mapping + clipboard + file_transfer, view=false) WITH client_cert_pem:
+    //    must ALSO push ZERO SilentPairCertificate frames.
+    let all_tools_no_media = SessionPermission::tools_only(ToolPermission {
+        terminal: true,
+        port_mapping: true,
+        file_upload: true,
+        file_download: true,
+        clipboard_read: true,
+        clipboard_write: true,
+    });
+    let _multi_tool_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n07-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(cert_pem.clone()),
+            client_unique_id: Some("uid-n07-ctrl".to_string()),
+            client_name: Some("N07 Multi-Tool".to_string()),
+            controller_spki_sha256: Some(expected_spki.clone()),
+            requested_permissions: Some(all_tools_no_media),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_no_signal(&mut ws_host, Duration::from_millis(250)).await;
+
+    // 3. Media session grant (`view: true`) WITH client_cert_pem MUST push SilentPairCertificate.
+    let media_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n07-host".to_string(),
+            quality: QualityPreset::Original,
+            view_only: true,
+            virtual_display: false,
+            client_width: 2560,
+            client_height: 1440,
+            client_fps: 60,
+            client_cert_pem: Some(cert_pem.clone()),
+            client_unique_id: Some("uid-n07-ctrl".to_string()),
+            client_name: Some("N07 Media Controller".to_string()),
+            controller_spki_sha256: Some(expected_spki),
+            requested_permissions: Some(SessionPermission::view_only()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(media_grant.allowed_permissions.view);
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SilentPairCertificate {
+            session_id,
+            client_cert_pem,
+            client_unique_id,
+            client_name,
+            expires_at,
+        } => {
+            assert_eq!(session_id, media_grant.session_id);
+            assert_eq!(client_cert_pem, cert_pem.trim());
+            assert_eq!(client_unique_id.as_deref(), Some("uid-n07-ctrl"));
+            assert_eq!(client_name.as_deref(), Some("N07 Media Controller"));
+            assert_eq!(expires_at, media_grant.expires_at);
+        }
+        other => panic!("expected SilentPairCertificate for media grant, got {other:?}"),
+    }
+}

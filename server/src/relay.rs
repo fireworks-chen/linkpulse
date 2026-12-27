@@ -674,6 +674,25 @@ async fn issue_relay_ticket(
     ticket.token = sign_relay_ticket(&signing_key, &ticket);
 
     store.record_ticket(&user.user_id, &ticket, issued_at)?;
+
+    // I14: Push RelayTunnelRequested to the target host's live signaling WebSocket under
+    // the host owner's account (`grant.user_id`, supporting both same-account and cross-account
+    // assist sessions) so the host launches `RelayHostTunnel` automatically.
+    let target_owner_user_id = grant.user_id;
+    let notified = state
+        .hub
+        .notify_relay_tunnel_requested(&target_owner_user_id, ticket.clone())
+        .await;
+    tracing::info!(
+        caller_user_id = %user.user_id,
+        %target_owner_user_id,
+        ticket_id = %ticket.ticket_id,
+        session_id = %ticket.session_id,
+        target_device_id = %ticket.target_device_id,
+        notified,
+        "Issued relay ticket and pushed RelayTunnelRequested to target host"
+    );
+
     Ok((StatusCode::CREATED, Json(ticket)))
 }
 

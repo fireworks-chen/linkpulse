@@ -1915,6 +1915,29 @@ async fn assist_and_session_revoke_pushes_session_grant_revoked_to_host_ws() {
         .await
         .unwrap();
 
+    // Target host immediately learns the live session via AssistSessionActivated (C13/I18).
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated {
+            assist_id,
+            session_id,
+            target_device_id,
+            controller_device_id,
+            controller_spki_sha256,
+            allowed_permissions,
+            expires_at,
+        } => {
+            assert_eq!(assist_id, ticket.assist_id);
+            assert_eq!(session_id, redeemed.grant.session_id);
+            assert_eq!(target_device_id, "dev-c13-host");
+            assert_eq!(controller_device_id, "dev-bob-c13");
+            assert_eq!(controller_spki_sha256, helper_spki);
+            assert_eq!(allowed_permissions, redeemed.grant.allowed_permissions);
+            assert_eq!(expires_at, redeemed.grant.expires_at);
+        }
+        other => panic!("expected AssistSessionActivated on host WS, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_other, Duration::from_millis(150)).await;
+
     let revoke_resp: RevokeAssistTicketResponse = client
         .post(format!(
             "{http_base}/api/v1/assist/tickets/{}/revoke",
@@ -2303,6 +2326,12 @@ async fn c12_cross_account_assist_grant_authorizes_redeemer_and_owner_and_reject
         .json()
         .await
         .unwrap();
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated { session_id, .. } => {
+            assert_eq!(session_id, redeemed1.grant.session_id);
+        }
+        other => panic!("expected AssistSessionActivated for redeemed1 on Host A WS, got {other:?}"),
+    }
 
     // Unrelated third-party User C MUST be rejected on consume (401/403), revoke (404), and relay ticket (404).
     let charlie_consume = client
@@ -2426,6 +2455,12 @@ async fn c12_cross_account_assist_grant_authorizes_redeemer_and_owner_and_reject
         .json()
         .await
         .unwrap();
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated { session_id, .. } => {
+            assert_eq!(session_id, redeemed2.grant.session_id);
+        }
+        other => panic!("expected AssistSessionActivated for redeemed2 on Host A WS, got {other:?}"),
+    }
 
     let alice_consumed: ConsumeSessionResponse = client
         .post(format!(
@@ -2497,6 +2532,12 @@ async fn c12_cross_account_assist_grant_authorizes_redeemer_and_owner_and_reject
         .json()
         .await
         .unwrap();
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated { session_id, .. } => {
+            assert_eq!(session_id, redeemed3.grant.session_id);
+        }
+        other => panic!("expected AssistSessionActivated for redeemed3 on Host A WS, got {other:?}"),
+    }
 
     client
         .post(format!(
@@ -3077,4 +3118,384 @@ async fn i14_relay_tunnel_end_to_end_opaque_mtls_forwarding_and_rejections() {
         expired_reconnect,
         tokio_tungstenite::tungstenite::Error::Http(ref resp) if resp.status() == 401
     ));
+}
+
+/// I14 regression: `POST /api/v1/relay/ticket` immediately pushes `SignalingMessage::RelayTunnelRequested`
+/// to the connected target host's live WebSocket (for both same-account and cross-account assist grants),
+/// isolates unrelated devices, and rejects any client-spoofed inbound `RelayTunnelRequested` WS frame.
+#[tokio::test]
+async fn i14_issue_relay_ticket_pushes_relay_tunnel_requested_to_host_ws_and_rejects_client_spoof() {
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "i14-push-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "i14-push-bob@example.com", "Bob").await;
+
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-i14-push-host", "I14 Push Host", true),
+    )
+    .await;
+    let mut ws_other = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-i14-push-other", "I14 Push Other", true),
+    )
+    .await;
+    // Drain ws_host's DeviceStateUpdated for dev-i14-push-other coming online.
+    let _ = recv_signal(&mut ws_host).await;
+
+    let mut ws_ctrl = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-i14-push-ctrl", "I14 Push Ctrl", true),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await;
+    let _ = recv_signal(&mut ws_other).await;
+
+    let ctrl_spki = "spki-14a414a414a414a414a414a414a414a414a414a414a414a414a414a414a414a4";
+    let bob_spki = "spki-14b414b414b414b414b414b414b414b414b414b414b414b414b414b414b414b4";
+
+    // 1. Same-account POST /api/v1/relay/ticket pushes RelayTunnelRequested to target host only.
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-i14-push-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(ctrl_spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ticket: RelayTicket = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&alice.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i14-push-host".to_string(),
+            controller_spki_sha256: ctrl_spki.to_string(),
+            session_id: grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::RelayTunnelRequested { ticket: pushed } => {
+            assert_eq!(pushed, ticket);
+        }
+        other => panic!("expected RelayTunnelRequested on target host WS, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_other, Duration::from_millis(200)).await;
+    assert_no_signal(&mut ws_ctrl, Duration::from_millis(100)).await;
+
+    // 2. Cross-account assist POST /api/v1/relay/ticket by Bob routes RelayTunnelRequested to
+    //    Alice's target host WS (`grant.user_id`), NOT Bob's account.
+    let assist_ticket: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-i14-push-host".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let redeemed: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: assist_ticket.nine_digit_code,
+            temp_code: assist_ticket.temp_code,
+            controller_device_id: "dev-bob-i14".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob Relay Helper".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Drain AssistSessionActivated on Alice's host WS.
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated { session_id, .. } => {
+            assert_eq!(session_id, redeemed.grant.session_id);
+        }
+        other => panic!("expected AssistSessionActivated before cross-account relay, got {other:?}"),
+    }
+
+    let assist_relay_ticket: RelayTicket = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&bob.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-i14-push-host".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            session_id: redeemed.grant.session_id,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::RelayTunnelRequested { ticket: pushed } => {
+            assert_eq!(pushed, assist_relay_ticket);
+        }
+        other => {
+            panic!("expected cross-account RelayTunnelRequested on Alice host WS, got {other:?}")
+        }
+    }
+    assert_no_signal(&mut ws_other, Duration::from_millis(200)).await;
+
+    // 3. Client-spoofed inbound RelayTunnelRequested over WS MUST be rejected with Error and never forwarded.
+    let spoofed_ticket = RelayTicket {
+        ticket_id: Uuid::new_v4(),
+        relay_url: format!("{ws_base}/api/v1/relay/tunnel"),
+        session_id: Uuid::new_v4(),
+        target_device_id: "dev-i14-push-host".to_string(),
+        controller_spki_sha256: ctrl_spki.to_string(),
+        token: "lpr1.forged".to_string(),
+        expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+        supports_business_bus: true,
+        supports_media_direct: false,
+    };
+    ws_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::RelayTunnelRequested {
+                ticket: spoofed_ticket,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    match recv_signal(&mut ws_ctrl).await {
+        SignalingMessage::Error { message } => {
+            assert!(
+                message.contains("RelayTunnelRequested"),
+                "expected RelayTunnelRequested rejection message, got: {message}"
+            );
+        }
+        other => panic!("expected Error rejecting spoofed RelayTunnelRequested, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+}
+
+/// C13 + I18 regression: `POST /api/v1/assist/redeem` immediately pushes
+/// `SignalingMessage::AssistSessionActivated` with exact `assist_id`, `session_id`,
+/// `target_device_id`, `controller_device_id`, `controller_spki_sha256`, directional
+/// `allowed_permissions`, and `expires_at` to the connected target host's WebSocket,
+/// sends nothing on failed/replayed redeems, and rejects client-spoofed inbound frames.
+#[tokio::test]
+async fn c13_i18_assist_redeem_pushes_assist_session_activated_to_host_ws_and_rejects_client_spoof()
+{
+    use linkpulse_proto::ToolPermission;
+
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "c13-i18-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "c13-i18-bob@example.com", "Bob").await;
+
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-i18-host", "C13 I18 Target Host", true),
+    )
+    .await;
+    let mut ws_other = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-i18-other", "C13 I18 Other Host", true),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await;
+
+    let mut ws_ctrl = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-i18-ctrl", "C13 I18 Ctrl", true),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await;
+    let _ = recv_signal(&mut ws_other).await;
+
+    let bob_spki = "spki-1818181818181818181818181818181818181818181818181818181818181818";
+    let directional_perms = SessionPermission {
+        view: true,
+        input: false,
+        tools: ToolPermission {
+            file_upload: true,
+            file_download: false,
+            clipboard_read: true,
+            clipboard_write: false,
+            terminal: false,
+            port_mapping: false,
+        },
+    };
+
+    let ticket: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c13-i18-host".to_string()),
+            allowed_permissions: Some(directional_perms),
+            max_duration_secs: Some(600),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Failed redeem (wrong temp_code) MUST NOT push AssistSessionActivated.
+    let bad_redeem = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code.clone(),
+            temp_code: "WRONG1".to_string(),
+            controller_device_id: "dev-bob-i18".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob I18".to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_redeem.status(), StatusCode::UNAUTHORIZED);
+    assert_no_signal(&mut ws_host, Duration::from_millis(150)).await;
+
+    // Valid redeem pushes AssistSessionActivated with exact grant fields to target host WS.
+    let redeemed: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code.clone(),
+            temp_code: ticket.temp_code.clone(),
+            controller_device_id: "dev-bob-i18".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob I18".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated {
+            assist_id,
+            session_id,
+            target_device_id,
+            controller_device_id,
+            controller_spki_sha256,
+            allowed_permissions,
+            expires_at,
+        } => {
+            assert_eq!(assist_id, ticket.assist_id);
+            assert_eq!(session_id, redeemed.grant.session_id);
+            assert_eq!(target_device_id, "dev-c13-i18-host");
+            assert_eq!(controller_device_id, "dev-bob-i18");
+            assert_eq!(controller_spki_sha256, bob_spki);
+            assert_eq!(allowed_permissions, directional_perms);
+            assert_eq!(allowed_permissions, redeemed.grant.allowed_permissions);
+            assert_eq!(expires_at, redeemed.grant.expires_at);
+        }
+        other => panic!("expected AssistSessionActivated on target host WS, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_other, Duration::from_millis(200)).await;
+
+    // Replay of already-redeemed ticket fails with 409 Conflict and pushes ZERO frames.
+    let replay = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code,
+            temp_code: ticket.temp_code,
+            controller_device_id: "dev-bob-i18".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob I18".to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert_no_signal(&mut ws_host, Duration::from_millis(150)).await;
+
+    // Client-spoofed inbound AssistSessionActivated over WS MUST be rejected with Error and never forwarded.
+    ws_ctrl
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::AssistSessionActivated {
+                assist_id: Uuid::new_v4(),
+                session_id: Uuid::new_v4(),
+                target_device_id: "dev-c13-i18-host".to_string(),
+                controller_device_id: "dev-spoof".to_string(),
+                controller_spki_sha256: bob_spki.to_string(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission::all_enabled(),
+                },
+                expires_at: chrono::Utc::now() + chrono::Duration::seconds(600),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    match recv_signal(&mut ws_ctrl).await {
+        SignalingMessage::Error { message } => {
+            assert!(
+                message.contains("AssistSessionActivated"),
+                "expected AssistSessionActivated rejection message, got: {message}"
+            );
+        }
+        other => panic!("expected Error rejecting spoofed AssistSessionActivated, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
 }
