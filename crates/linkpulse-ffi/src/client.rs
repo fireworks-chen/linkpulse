@@ -1,6 +1,6 @@
 //! Core `ControllerOnly` mobile FFI client runtime, callback registry, pairing, and session engine.
 //!
-//! Security & architectural invariants (Wave 4 — C17, C18, C19, I20, I21):
+//! Security & architectural invariants (Wave 4 & Wave 5 — C17, C18, C19, I20, I21, N04):
 //! - Strictly `DeviceRole::ControllerOnly`: NEVER opens host/listening ports (`:48184`, `:48189`,
 //!   `:48191`, `:48192`, `:48198`, `:48199`, `:48200`, `:48210`) or advertises host presence.
 //! - Controller X.509 identity (`controller_cert.pem` + `controller_key.pem` with `0600` mode on
@@ -9,13 +9,25 @@
 //!   exclusively through `linkpulse_core::lan_pair::redeem_lan_trust_code_pinned` (TLS 1.3 + ALPN h2).
 //! - `start_session_json` NEVER fabricates a local connected session: it requires a verified pinned
 //!   `host_spki_sha256` (from persisted `TrustStore` or explicit pinned `host_addr` +
-//!   `host_spki_sha256`), dials a real TLS 1.3 + HTTP/2 `:48191` `BusClient::connect_pinned`
+//!   `host_spki_sha256`), enforces N04 (`grant_token` requires a matching non-nil `session_id` or
+//!   `grant_session_id`), dials a real TLS 1.3 + HTTP/2 `:48191` `BusClient::connect_pinned`
 //!   connection, performs `ControlMessage::Hello` + `ControlMessage::AuthorizeSession`, and adopts
 //!   ONLY the intersected `effective_permissions` returned by `AuthorizeResult { allowed: true }`.
+//! - Honest media negotiation & connectivity state (C17):
+//!   - Tools-only sessions (`view == false && input == false && tools.has_any()`) connect cleanly
+//!     over `:48191` with `phase: "connected"`, `bus_connected: true`, `media_connected: false`,
+//!     `view_only: true`, and execute host-authorized ordinary-user tools while denying media input.
+//!   - Media-requested sessions (`view == true || input == true`) NEVER falsely report
+//!     `phase: "connected"` or `media_connected: true` when no Apollo/Moonlight media transport is
+//!     negotiated and attached: by default they fail closed with `ErrUnsupported` and emit
+//!     `session_status { phase: "error", reason: "media_negotiation_failed" }`, or when the caller
+//!     explicitly sets `allow_business_bus_only_fallback: true` they degrade honestly to
+//!     `phase: "bus_only"`, `bus_connected: true`, `media_connected: false`,
+//!     `effective_permissions.view = false`, `effective_permissions.input = false`.
 //! - Hot-path input (`send_touch` / `send_mouse_abs` / `send_key`) NEVER fabricates local success
 //!   counters: it returns `ErrNotConnected` when disconnected, `ErrUnauthorized` when view-only or
-//!   denied by host permissions, and `ErrUnsupported` when connected over the `:48191` business bus
-//!   without an attached Moonlight/ENet media-input transport handle.
+//!   denied by host permissions (including tools-only and `bus_only` sessions), and `ErrUnsupported`
+//!   if media input transport is not attached.
 //! - Callbacks are stopped atomically before teardown (`seal_and_clear`) and never invoked while
 //!   holding internal state mutexes (zero UAF, zero lock-order deadlocks).
 
@@ -225,9 +237,14 @@ impl MobileLifecycleTracker {
     }
 }
 
+fn default_connected_phase() -> String {
+    "connected".to_string()
+}
+
 /// Extended mobile session connect request JSON extending `linkpulse_proto::SessionRequest` with
-/// optional caller-provided `attempt_id` (I21), direct pinned `host_addr` / `host_spki_sha256`
-/// (C17/C19), and `grant_token` for `:48191` `ControlMessage::AuthorizeSession`.
+/// optional caller-provided `attempt_id` (I21), bound `session_id` / `grant_session_id` (N04),
+/// direct pinned `host_addr` / `host_spki_sha256` (C17/C19), `grant_token` for `:48191`
+/// `ControlMessage::AuthorizeSession`, and explicit `allow_business_bus_only_fallback` opt-in (C17).
 #[derive(Debug, Clone, Deserialize)]
 struct MobileSessionRequest {
     #[serde(flatten)]
@@ -235,17 +252,24 @@ struct MobileSessionRequest {
     #[serde(default)]
     attempt_id: Option<Uuid>,
     #[serde(default)]
+    session_id: Option<Uuid>,
+    #[serde(default)]
+    grant_session_id: Option<Uuid>,
+    #[serde(default)]
     host_addr: Option<String>,
     #[serde(default)]
     host_spki_sha256: Option<String>,
     #[serde(default)]
     grant_token: Option<String>,
+    #[serde(default)]
+    allow_business_bus_only_fallback: bool,
 }
 
 /// Mobile `NativeSessionDescriptor` JSON returned by `lp_ffi_start_session_json`.
 ///
-/// Freezes exact field name `host_spki_sha256` across Rust, Swift, and Android (C19) and
-/// preserves the authoritative `attempt_id` (I21) and host-negotiated `effective_permissions` (C17).
+/// Freezes exact field name `host_spki_sha256` across Rust, Swift, and Android (C19),
+/// preserves the authoritative `attempt_id` (I21) and `session_id` (N04), and honestly reports
+/// `phase`, `state`, `bus_connected`, `media_connected`, and `effective_permissions` (C17).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileSessionDescriptor {
     pub session_id: Uuid,
@@ -260,6 +284,19 @@ pub struct MobileSessionDescriptor {
     pub client_fps: u32,
     pub effective_permissions: SessionPermission,
     pub host_spki_sha256: String,
+    #[serde(default = "default_connected_phase")]
+    pub phase: String,
+    #[serde(default = "default_connected_phase")]
+    pub state: String,
+    #[serde(default)]
+    pub bus_connected: bool,
+    #[serde(default)]
+    pub media_connected: bool,
+}
+
+struct MediaNegotiationError {
+    reason: &'static str,
+    message: String,
 }
 
 struct ActiveSession {
@@ -267,7 +304,16 @@ struct ActiveSession {
     attempt_id: Uuid,
     target_device_id: String,
     host_spki_sha256: String,
+    /// Media/descriptor read-only flag (`true` whenever media input is unavailable, including
+    /// tools-only sessions, `bus_only` degraded sessions, and explicit `view_only` requests).
     view_only: bool,
+    /// Tool-layer read-only gate passed to `MobileToolsBridge`: `false` for tools-only sessions
+    /// and non-`view_only` `bus_only` sessions so host-authorized tools operate independently of
+    /// media input availability, and `true` only when the caller requested media `view_only: true`.
+    tools_read_only: bool,
+    phase: String,
+    bus_connected: bool,
+    media_connected: bool,
     effective_permissions: SessionPermission,
     tracker: Arc<MobileLifecycleTracker>,
     bus_client: Arc<BusClient>,
@@ -276,9 +322,7 @@ struct ActiveSession {
     cancel_rx: watch::Receiver<bool>,
     disconnected: AtomicBool,
     ended_emitted: AtomicBool,
-    /// `true` ONLY when a real Moonlight/ENet media-input channel is attached to this session.
-    /// A `:48191` business-bus-only session keeps this `false` so hot-path input calls return
-    /// explicit `ErrUnsupported` rather than silently incrementing fake local counters (C17).
+    /// `true` ONLY when a real Moonlight/ENet media-input channel is negotiated and attached.
     media_input_attached: AtomicBool,
     events_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -293,7 +337,7 @@ impl ActiveSession {
             session_id: self.session_id,
             attempt_id: self.attempt_id,
             target_device_id: self.target_device_id.clone(),
-            view_only: self.view_only,
+            view_only: self.tools_read_only,
             effective_permissions: self.effective_permissions,
             bus_client: Arc::clone(&self.bus_client),
             cancel_rx: self.cancel_rx.clone(),
@@ -478,13 +522,13 @@ impl MobileClient {
         let empty_server_ts = HashMap::new();
         let empty_rtt = HashMap::new();
 
-        let active_target = self
+        let active_meta = self
             .active_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .filter(|s| s.is_live())
-            .map(|s| s.target_device_id.clone());
+            .map(|s| (s.target_device_id.clone(), s.phase.clone()));
 
         let mut devices: Vec<DeviceInfo> = merge_device_registry(
             &trusted_hosts,
@@ -498,11 +542,15 @@ impl MobileClient {
         .map(|view| view.device)
         .collect();
 
-        if let Some(ref target_id) = active_target {
+        if let Some((ref target_id, ref phase)) = active_meta {
             for dev in &mut devices {
                 if &dev.device_id == target_id {
                     dev.status = DeviceStatus::InSession;
-                    dev.connection_label = "会话连接中".to_string();
+                    dev.connection_label = if phase == "bus_only" {
+                        "仅业务总线连接中".to_string()
+                    } else {
+                        "会话连接中".to_string()
+                    };
                 }
             }
         }
@@ -512,27 +560,35 @@ impl MobileClient {
 
     pub(crate) fn get_auth_state_json(&self) -> Result<String, LpFfiStatus> {
         let persisted = self.credential_store.load().unwrap_or_default();
-        let is_connected = self
+        let live_state = self
             .active_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|s| s.is_live());
+            .filter(|s| s.is_live())
+            .map(|s| (s.bus_connected, s.media_connected, s.phase.clone()));
 
-        let connection_state = if is_connected {
-            ConnectionState::Connected
-        } else {
-            ConnectionState::Disconnected
+        let (connection_state, bus_connected, media_connected, session_phase) = match live_state {
+            Some((bus, media, phase)) => (ConnectionState::Connected, bus, media, phase),
+            None => (
+                ConnectionState::Disconnected,
+                false,
+                false,
+                "disconnected".to_string(),
+            ),
         };
         let authenticated = persisted.access_token.is_some() && persisted.user.is_some();
 
         // Superset of `linkpulse_core::AuthSessionState` (compatible with Rust, Kotlin, and Swift
-        // decoders) while exposing the persisted controller SPKI identity for diagnostics/pinning.
+        // decoders) while exposing the persisted controller SPKI identity and honest connectivity.
         let payload = json!({
             "authenticated": authenticated,
             "server_url": persisted.server_url,
             "user": persisted.user,
             "connection_state": connection_state,
+            "bus_connected": bus_connected,
+            "media_connected": media_connected,
+            "session_phase": session_phase,
             "device_id": self.device_id,
             "device_name": self.device_name,
             "spki_sha256": self.identity.spki_sha256,
@@ -732,10 +788,15 @@ impl MobileClient {
             serde_json::from_str(session_request_json).map_err(|_| LpFfiStatus::ErrInvalidArg)?;
         validate_session_request(&req.base)?;
 
-        let requested_permissions = resolve_requested_permissions(&req.base)?;
+        // N04: Require a matching non-nil `session_id` / `grant_session_id` whenever
+        // `grant_token` is supplied so server-issued SessionGrants always bind to their exact ID.
+        let (session_id, grant_token) = resolve_session_id_and_grant_token(&req)?;
+
+        // C17: Distinguish tools-only bus sessions (`view == false && input == false && tools.has_any()`)
+        // from media-requested sessions (`view == true || input == true`).
+        let (requested_permissions, requested_media) = resolve_requested_permissions(&req.base)?;
         let target_device_id = req.base.target_device_id.trim().to_string();
         let attempt_id = req.attempt_id.unwrap_or_else(Uuid::new_v4);
-        let session_id = Uuid::new_v4();
         let tracker = Arc::new(MobileLifecycleTracker::new(attempt_id, session_id));
 
         // C17 / C19: Require a verified pinned `host_spki_sha256` from persisted `TrustStore` or
@@ -773,7 +834,7 @@ impl MobileClient {
         }
 
         // Emit `connecting` BEFORE network negotiation (C17), using the exact authoritative
-        // `attempt_id` (I21).
+        // `attempt_id` (I21) and bound `session_id` (N04).
         let connecting_seq = tracker.next_seq();
         let connecting_event = json!({
             "type": "session_status",
@@ -783,7 +844,9 @@ impl MobileClient {
             "target_device_id": target_device_id,
             "phase": "connecting",
             "state": "connecting",
-            "view_only": req.base.view_only || !requested_permissions.input,
+            "bus_connected": false,
+            "media_connected": false,
+            "view_only": !requested_media || req.base.view_only || !requested_permissions.input,
             "message": "正在建立 TLS 1.3 SPKI 固定加密总线会话"
         })
         .to_string();
@@ -794,7 +857,6 @@ impl MobileClient {
         let identity = self.identity.clone();
         let local_caps = self.build_controller_capabilities();
         let pinned_for_connect = pinned_spki.clone();
-        let grant_token = req.grant_token.clone();
         let route = PreparedRoute {
             dial_host: dial_host.clone(),
             stream_http_port,
@@ -839,16 +901,107 @@ impl MobileClient {
             };
 
         // Adopt ONLY the strict intersection of requested permissions and host-granted
-        // `effective_permissions` (plus caller `view_only` enforcement).
+        // `effective_permissions` (keeping tools-only scope independent of media `view_only`).
         let mut effective_permissions = requested_permissions.intersect(&host_effective_permissions);
-        if req.base.view_only {
+        if requested_media && req.base.view_only {
             effective_permissions.input = false;
             effective_permissions.tools.clipboard_write = false;
             effective_permissions.tools.file_upload = false;
             effective_permissions.tools.terminal = false;
             effective_permissions.tools.port_mapping = false;
         }
-        let effective_view_only = req.base.view_only || !effective_permissions.input;
+        if !effective_permissions.view
+            && !effective_permissions.input
+            && !effective_permissions.tools.has_any()
+        {
+            self.disconnect_uninstalled_bus(
+                bus_client,
+                control_stream,
+                "empty_effective_permissions",
+            );
+            drop(events_stream);
+            self.emit_session_failure(
+                &tracker,
+                &target_device_id,
+                "empty_effective_permissions",
+                "主机授权的有效权限交集为空，已拒绝连接",
+            );
+            return Err(LpFfiStatus::ErrUnauthorized);
+        }
+
+        // C17: Never falsely report `phase: "connected"` or `media_connected: true` when media
+        // was requested (`view || input`) but no Apollo/Moonlight media transport was negotiated.
+        let (
+            phase,
+            bus_connected,
+            media_connected,
+            media_input_attached,
+            effective_view_only,
+            tools_read_only,
+            status_reason,
+            status_message,
+        ) = if !requested_media {
+            // Pure `:48191` tools-only bus session: no media requested, bus is authenticated and live.
+            effective_permissions.view = false;
+            effective_permissions.input = false;
+            (
+                "connected".to_string(),
+                true,
+                false,
+                false,
+                true,
+                false,
+                None,
+                "移动端业务总线工具会话已完成鉴权并连接".to_string(),
+            )
+        } else {
+            match negotiate_media_transport(&effective_permissions) {
+                Ok(()) => (
+                    "connected".to_string(),
+                    true,
+                    true,
+                    effective_permissions.input && !req.base.view_only,
+                    req.base.view_only || !effective_permissions.input,
+                    req.base.view_only,
+                    None,
+                    "移动端主控媒体与业务总线会话已完成鉴权并连接".to_string(),
+                ),
+                Err(media_err) => {
+                    if !req.allow_business_bus_only_fallback {
+                        // Fail closed when media was required and no media transport is attached.
+                        self.disconnect_uninstalled_bus(
+                            bus_client,
+                            control_stream,
+                            media_err.reason,
+                        );
+                        drop(events_stream);
+                        self.emit_media_negotiation_failure(
+                            &tracker,
+                            &target_device_id,
+                            media_err.reason,
+                            &media_err.message,
+                        );
+                        return Err(LpFfiStatus::ErrUnsupported);
+                    }
+
+                    // Caller explicitly opted into `allow_business_bus_only_fallback: true`:
+                    // degrade honestly to `phase: "bus_only"` and strip media view/input perms.
+                    effective_permissions.view = false;
+                    effective_permissions.input = false;
+                    (
+                        "bus_only".to_string(),
+                        true,
+                        false,
+                        false,
+                        true,
+                        req.base.view_only,
+                        Some(media_err.reason),
+                        "媒体通道未协商建立，已按显式回退策略降级为仅 :48191 业务总线模式"
+                            .to_string(),
+                    )
+                }
+            }
+        };
 
         let descriptor = MobileSessionDescriptor {
             session_id,
@@ -863,6 +1016,10 @@ impl MobileClient {
             client_fps: req.base.client_fps,
             effective_permissions,
             host_spki_sha256: verified_spki.clone(),
+            phase: phase.clone(),
+            state: phase.clone(),
+            bus_connected,
+            media_connected,
         };
 
         let descriptor_json =
@@ -875,6 +1032,10 @@ impl MobileClient {
             target_device_id: target_device_id.clone(),
             host_spki_sha256: verified_spki,
             view_only: effective_view_only,
+            tools_read_only,
+            phase: phase.clone(),
+            bus_connected,
+            media_connected,
             effective_permissions,
             tracker: Arc::clone(&tracker),
             bus_client: Arc::new(bus_client),
@@ -883,7 +1044,7 @@ impl MobileClient {
             cancel_rx,
             disconnected: AtomicBool::new(false),
             ended_emitted: AtomicBool::new(false),
-            media_input_attached: AtomicBool::new(false),
+            media_input_attached: AtomicBool::new(media_input_attached),
             events_task: Mutex::new(None),
         });
 
@@ -907,23 +1068,30 @@ impl MobileClient {
             *guard = Some(new_session);
         }
 
-        // Emit `connected` ONLY AFTER real TLS 1.3 handshake + host authorization succeeded (C17).
+        // Emit honest post-negotiation `session_status` (`connected` for tools-only / negotiated
+        // media, or `bus_only` for explicit degraded business-bus fallback).
         let connected_seq = tracker.next_seq();
-        let connected_event = json!({
+        let mut status_payload = json!({
             "type": "session_status",
             "attempt_id": attempt_id.to_string(),
             "session_id": session_id.to_string(),
             "seq": connected_seq,
             "target_device_id": descriptor.target_device_id,
-            "phase": "connected",
-            "state": "connected",
+            "phase": phase,
+            "state": descriptor.state,
+            "bus_connected": bus_connected,
+            "media_connected": media_connected,
             "view_only": descriptor.view_only,
             "host_spki_sha256": descriptor.host_spki_sha256,
             "effective_permissions": descriptor.effective_permissions,
-            "message": "移动端主控会话已完成鉴权并连接"
-        })
-        .to_string();
-        self.callbacks.emit_event_json(&connected_event);
+            "message": status_message
+        });
+        if let Some(reason) = status_reason {
+            if let Some(obj) = status_payload.as_object_mut() {
+                obj.insert("reason".to_string(), json!(reason));
+            }
+        }
+        self.callbacks.emit_event_json(&status_payload.to_string());
 
         Ok(descriptor_json)
     }
@@ -1004,12 +1172,31 @@ impl MobileClient {
         if sess.view_only || !sess.effective_permissions.input {
             return LpFfiStatus::ErrUnauthorized;
         }
-        if !sess.media_input_attached.load(Ordering::Acquire) {
-            // Bus-only `:48191` sessions have no Moonlight/ENet media-input transport handle;
-            // fail explicitly instead of pretending input was delivered.
+        if !sess.media_connected || !sess.media_input_attached.load(Ordering::Acquire) {
+            // Defensive guard: never report Ok when no real Moonlight/ENet media-input transport
+            // handle is negotiated and attached (C17).
             return LpFfiStatus::ErrUnsupported;
         }
         LpFfiStatus::Ok
+    }
+
+    fn disconnect_uninstalled_bus(
+        &self,
+        bus_client: BusClient,
+        mut control_stream: BusStream,
+        reason: &str,
+    ) {
+        if self.runtime.is_some() {
+            let reason_owned = reason.to_string();
+            let _ = self.block_on_future(async move {
+                let _ = tokio::time::timeout(BUS_DISCONNECT_TIMEOUT, async move {
+                    let _ = bus_client
+                        .disconnect(&mut control_stream, Some(reason_owned))
+                        .await;
+                })
+                .await;
+            });
+        }
     }
 
     fn active_session_context(&self) -> Option<ActiveSessionContext> {
@@ -1019,6 +1206,33 @@ impl MobileClient {
             return None;
         }
         Some(sess.to_tool_context(&self.callbacks))
+    }
+
+    fn emit_media_negotiation_failure(
+        &self,
+        tracker: &MobileLifecycleTracker,
+        target_device_id: &str,
+        reason: &str,
+        message: &str,
+    ) {
+        let status_err_seq = tracker.next_seq();
+        let status_err_event = json!({
+            "type": "session_status",
+            "attempt_id": tracker.attempt_id().to_string(),
+            "session_id": tracker.session_id().to_string(),
+            "seq": status_err_seq,
+            "target_device_id": target_device_id,
+            "phase": "error",
+            "state": "error",
+            "bus_connected": false,
+            "media_connected": false,
+            "reason": reason,
+            "message": message
+        })
+        .to_string();
+        self.callbacks.emit_event_json(&status_err_event);
+
+        self.emit_session_failure(tracker, target_device_id, reason, message);
     }
 
     fn emit_session_failure(
@@ -1037,6 +1251,8 @@ impl MobileClient {
             "target_device_id": target_device_id,
             "phase": "error",
             "state": "disconnected",
+            "bus_connected": false,
+            "media_connected": false,
             "reason": reason,
             "message": message
         })
@@ -1052,6 +1268,8 @@ impl MobileClient {
             "target_device_id": target_device_id,
             "phase": "disconnected",
             "state": "disconnected",
+            "bus_connected": false,
+            "media_connected": false,
             "reason": reason,
             "message": message
         })
@@ -1821,28 +2039,88 @@ fn validate_session_request(req: &SessionRequest) -> Result<(), LpFfiStatus> {
     Ok(())
 }
 
-fn resolve_requested_permissions(req: &SessionRequest) -> Result<SessionPermission, LpFfiStatus> {
-    let mut perm = match req.requested_permissions {
-        Some(requested) => {
-            if !requested.view {
-                return Err(LpFfiStatus::ErrUnauthorized);
-            }
-            SessionPermission {
-                view: true,
-                input: requested.input,
-                tools: requested.tools,
-            }
-        }
-        None => {
-            if req.view_only {
-                SessionPermission::view_only()
-            } else {
-                SessionPermission::control_only()
-            }
-        }
+fn resolve_session_id_and_grant_token(
+    req: &MobileSessionRequest,
+) -> Result<(Uuid, Option<String>), LpFfiStatus> {
+    if req.attempt_id.is_some_and(|id| id.is_nil()) {
+        return Err(LpFfiStatus::ErrInvalidArg);
+    }
+    if req.session_id.is_some_and(|id| id.is_nil())
+        || req.grant_session_id.is_some_and(|id| id.is_nil())
+    {
+        return Err(LpFfiStatus::ErrInvalidArg);
+    }
+    let explicit_session_id = match (req.session_id, req.grant_session_id) {
+        (Some(a), Some(b)) if a != b => return Err(LpFfiStatus::ErrInvalidArg),
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     };
 
-    if req.view_only {
+    let normalized_grant_token = match req.grant_token.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed
+                    .chars()
+                    .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
+            {
+                return Err(LpFfiStatus::ErrInvalidArg);
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let session_id = match (normalized_grant_token.as_ref(), explicit_session_id) {
+        // N04: Server-issued SessionGrants bind to their exact grant session_id;
+        // fail closed if `grant_token` is provided without a non-nil bound session_id.
+        (Some(_), None) => return Err(LpFfiStatus::ErrInvalidArg),
+        (_, Some(bound_id)) => bound_id,
+        (None, None) => Uuid::new_v4(),
+    };
+
+    Ok((session_id, normalized_grant_token))
+}
+
+/// Attempts to negotiate an Apollo/Moonlight media session for a media-requested mobile session.
+///
+/// The pure-Rust `linkpulse-ffi` crate does not link `linkpulse-stream` (`moonlight-common-c`),
+/// so media transport negotiation honestly fails closed instead of falsely claiming media
+/// connectivity over a `:48191` business-bus-only connection (C17).
+fn negotiate_media_transport(
+    effective_permissions: &SessionPermission,
+) -> Result<(), MediaNegotiationError> {
+    if !effective_permissions.view {
+        return Err(MediaNegotiationError {
+            reason: "media_negotiation_failed",
+            message: "主机未授予媒体观看权限，无法建立 Apollo/Moonlight 媒体会话".to_string(),
+        });
+    }
+    Err(MediaNegotiationError {
+        reason: "media_negotiation_failed",
+        message: "移动端 FFI 未协商建立 Apollo/Moonlight 媒体传输通道，拒绝虚假上报媒体已连接"
+            .to_string(),
+    })
+}
+
+fn resolve_requested_permissions(
+    req: &SessionRequest,
+) -> Result<(SessionPermission, bool), LpFfiStatus> {
+    let requested_media = match req.requested_permissions {
+        Some(requested) => {
+            if !requested.view && requested.input {
+                return Err(LpFfiStatus::ErrInvalidArg);
+            }
+            requested.view || requested.input
+        }
+        None => true,
+    };
+
+    let mut perm = SessionPermission::resolve_requested(req.view_only, req.requested_permissions)
+        .ok_or(LpFfiStatus::ErrUnauthorized)?;
+
+    if requested_media && req.view_only {
         perm.input = false;
         perm.tools.clipboard_write = false;
         perm.tools.file_upload = false;
@@ -1850,7 +2128,7 @@ fn resolve_requested_permissions(req: &SessionRequest) -> Result<SessionPermissi
         perm.tools.port_mapping = false;
     }
 
-    Ok(perm)
+    Ok((perm, requested_media))
 }
 
 fn parse_target_addr(raw: &str) -> Result<(String, u16), LpFfiStatus> {
@@ -2046,5 +2324,125 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n04_grant_token_requires_non_nil_bound_session_id() {
+        let base = SessionRequest {
+            target_device_id: "host-1".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: None,
+            requested_permissions: Some(SessionPermission::tools_only(
+                linkpulse_proto::ToolPermission::all_enabled(),
+            )),
+        };
+
+        // grant_token without session_id -> ErrInvalidArg
+        let missing_sid = MobileSessionRequest {
+            base: base.clone(),
+            attempt_id: None,
+            session_id: None,
+            grant_session_id: None,
+            host_addr: None,
+            host_spki_sha256: None,
+            grant_token: Some("tok-123".to_string()),
+            allow_business_bus_only_fallback: false,
+        };
+        assert_eq!(
+            resolve_session_id_and_grant_token(&missing_sid),
+            Err(LpFfiStatus::ErrInvalidArg)
+        );
+
+        // grant_token with nil session_id -> ErrInvalidArg
+        let nil_sid = MobileSessionRequest {
+            session_id: Some(Uuid::nil()),
+            ..missing_sid.clone()
+        };
+        assert_eq!(
+            resolve_session_id_and_grant_token(&nil_sid),
+            Err(LpFfiStatus::ErrInvalidArg)
+        );
+
+        // Conflicting session_id and grant_session_id -> ErrInvalidArg
+        let conflict = MobileSessionRequest {
+            session_id: Some(Uuid::new_v4()),
+            grant_session_id: Some(Uuid::new_v4()),
+            ..missing_sid.clone()
+        };
+        assert_eq!(
+            resolve_session_id_and_grant_token(&conflict),
+            Err(LpFfiStatus::ErrInvalidArg)
+        );
+
+        // Matching grant_session_id -> accepted with exact UUID
+        let expected_id = Uuid::new_v4();
+        let valid = MobileSessionRequest {
+            grant_session_id: Some(expected_id),
+            ..missing_sid
+        };
+        assert_eq!(
+            resolve_session_id_and_grant_token(&valid),
+            Ok((expected_id, Some("tok-123".to_string())))
+        );
+    }
+
+    #[test]
+    fn c17_resolve_requested_permissions_separates_tools_only_from_media() {
+        let mut tools = linkpulse_proto::ToolPermission::none();
+        tools.terminal = true;
+
+        let tools_only_req = SessionRequest {
+            target_device_id: "host-1".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: true,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: None,
+            requested_permissions: Some(SessionPermission::tools_only(tools)),
+        };
+        let (perm, requested_media) =
+            resolve_requested_permissions(&tools_only_req).expect("tools-only must be valid");
+        assert!(!requested_media);
+        assert!(!perm.view);
+        assert!(!perm.input);
+        assert!(perm.tools.terminal);
+
+        // Media default request -> requested_media == true
+        let media_req = SessionRequest {
+            requested_permissions: None,
+            view_only: false,
+            ..tools_only_req.clone()
+        };
+        let (mperm, media_flag) =
+            resolve_requested_permissions(&media_req).expect("media request valid");
+        assert!(media_flag);
+        assert!(mperm.view && mperm.input);
+
+        // input without view -> ErrInvalidArg
+        let bad_media = SessionRequest {
+            requested_permissions: Some(SessionPermission {
+                view: false,
+                input: true,
+                tools,
+            }),
+            ..tools_only_req
+        };
+        assert_eq!(
+            resolve_requested_permissions(&bad_media),
+            Err(LpFfiStatus::ErrInvalidArg)
+        );
     }
 }

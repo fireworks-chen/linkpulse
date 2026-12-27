@@ -39,9 +39,9 @@ use linkpulse_ffi::{
 use linkpulse_proto::{
     AudioCaptureMode, ConflictPolicy, ConnectionState, DeviceInfo, DeviceOs, DeviceStatus,
     EngineOtpTicket, HostCapabilities, HostRuntimeStatus, HostSupportLevel, LinkPulsePermission,
-    PairedEngineClient, PermissionKind, PermissionPreset, QualityPreset, SessionPermission,
-    SessionRequest, ToolPermission, TransferDirection, TransferItem, TransferRequest,
-    TransferSourceKind, TransferState, VirtualDisplayCapability,
+    PairedEngineClient, PermissionKind, PermissionPreset, QualityPreset, SessionGrant,
+    SessionPermission, SessionRequest, ToolPermission, TransferDirection, TransferItem,
+    TransferRequest, TransferSourceKind, TransferState, VirtualDisplayCapability,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -289,6 +289,7 @@ struct TestHostBus {
     host_device_id: String,
     host_identity: DeviceIdentityRef,
     host_trust: Arc<TrustStore>,
+    authority: Arc<DefaultSessionAuthority>,
     terminal_module: Arc<TerminalModule>,
     clipboard_backend: Arc<MemoryClipboardBackend>,
     server: BusServerHandle,
@@ -336,7 +337,7 @@ impl TestHostBus {
         let server = rt
             .block_on(async {
                 BusServer::new(cfg, Arc::new(registry))
-                    .with_authority(authority)
+                    .with_authority(Arc::clone(&authority) as _)
                     .start()
                     .await
             })
@@ -349,6 +350,7 @@ impl TestHostBus {
             host_device_id: host_device_id.to_string(),
             host_identity,
             host_trust,
+            authority,
             terminal_module,
             clipboard_backend,
             server,
@@ -430,13 +432,22 @@ unsafe fn read_controller_identity(handle: *const LpClientHandle) -> (String, St
     (device_id, spki)
 }
 
-fn make_session_request_json(
+#[derive(Default)]
+struct MobileSessionRequestExtras<'a> {
+    attempt_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    grant_session_id: Option<Uuid>,
+    grant_token: Option<&'a str>,
+    host_addr: Option<&'a str>,
+    host_spki_sha256: Option<&'a str>,
+    allow_business_bus_only_fallback: Option<bool>,
+}
+
+fn make_mobile_session_request_json(
     target_device_id: &str,
     view_only: bool,
     requested_permissions: Option<SessionPermission>,
-    attempt_id: Option<Uuid>,
-    host_addr: Option<&str>,
-    host_spki_sha256: Option<&str>,
+    extras: MobileSessionRequestExtras<'_>,
 ) -> CString {
     let mut obj = serde_json::to_value(SessionRequest {
         target_device_id: target_device_id.to_string(),
@@ -454,16 +465,52 @@ fn make_session_request_json(
     })
     .unwrap();
     let map = obj.as_object_mut().unwrap();
-    if let Some(aid) = attempt_id {
+    if let Some(aid) = extras.attempt_id {
         map.insert("attempt_id".to_string(), json!(aid.to_string()));
     }
-    if let Some(addr) = host_addr {
+    if let Some(sid) = extras.session_id {
+        map.insert("session_id".to_string(), json!(sid.to_string()));
+    }
+    if let Some(gsid) = extras.grant_session_id {
+        map.insert("grant_session_id".to_string(), json!(gsid.to_string()));
+    }
+    if let Some(tok) = extras.grant_token {
+        map.insert("grant_token".to_string(), json!(tok));
+    }
+    if let Some(addr) = extras.host_addr {
         map.insert("host_addr".to_string(), json!(addr));
     }
-    if let Some(spki) = host_spki_sha256 {
+    if let Some(spki) = extras.host_spki_sha256 {
         map.insert("host_spki_sha256".to_string(), json!(spki));
     }
+    if let Some(fallback) = extras.allow_business_bus_only_fallback {
+        map.insert(
+            "allow_business_bus_only_fallback".to_string(),
+            json!(fallback),
+        );
+    }
     CString::new(serde_json::to_string(&obj).unwrap()).unwrap()
+}
+
+fn make_session_request_json(
+    target_device_id: &str,
+    view_only: bool,
+    requested_permissions: Option<SessionPermission>,
+    attempt_id: Option<Uuid>,
+    host_addr: Option<&str>,
+    host_spki_sha256: Option<&str>,
+) -> CString {
+    make_mobile_session_request_json(
+        target_device_id,
+        view_only,
+        requested_permissions,
+        MobileSessionRequestExtras {
+            attempt_id,
+            host_addr,
+            host_spki_sha256,
+            ..Default::default()
+        },
+    )
 }
 
 fn wait_until<F: Fn() -> bool>(timeout: Duration, predicate: F) -> bool {
@@ -757,11 +804,13 @@ fn persistent_controller_identity_survives_recreate_and_authenticates_real_bus()
     assert_eq!(spki_1.len(), 69);
 
     // Trust ONLY the first launch's SPKI on the host bus.
+    let mut host_tools = ToolPermission::none();
+    host_tools.clipboard_read = true;
     host_bus.trust_controller(
         &device_id_1,
         &spki_1,
         LinkPulsePermission::full_control(),
-        ToolPermission::none(),
+        host_tools,
     );
 
     // Second launch using the same `data_dir` MUST reload the exact same identity and authenticate!
@@ -775,7 +824,14 @@ fn persistent_controller_identity_survives_recreate_and_authenticates_real_bus()
             "recreating client on same data_dir MUST preserve identical controller SPKI"
         );
 
-        let req = make_session_request_json(&host_bus.host_device_id, false, None, None, None, None);
+        let req = make_session_request_json(
+            &host_bus.host_device_id,
+            false,
+            Some(SessionPermission::tools_only(host_tools)),
+            None,
+            None,
+            None,
+        );
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
             lp_ffi_start_session_json(h2, req.as_ptr(), &mut desc_ptr),
@@ -784,6 +840,9 @@ fn persistent_controller_identity_survives_recreate_and_authenticates_real_bus()
         let desc: MobileSessionDescriptor =
             serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
         assert_eq!(desc.host_spki_sha256, host_bus.spki());
+        assert_eq!(desc.phase, "connected");
+        assert!(desc.bus_connected);
+        assert!(!desc.media_connected);
         lp_ffi_client_destroy(h2);
     }
 }
@@ -954,9 +1013,9 @@ fn real_bus_session_negotiates_effective_permissions_attempt_id_and_gates_media_
             LpFfiStatus::ErrNotConnected
         );
 
-        // Request ALL tools with explicit caller-provided `attempt_id` (I21).
+        // Request ALL tools + media WITHOUT bus-only fallback -> C17 MUST fail closed!
         let caller_attempt_id = Uuid::new_v4();
-        let req_all = make_session_request_json(
+        let req_media_required = make_session_request_json(
             &host_bus.host_device_id,
             false,
             Some(SessionPermission {
@@ -970,7 +1029,41 @@ fn real_bus_session_negotiates_effective_permissions_attempt_id_and_gates_media_
         );
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
-            lp_ffi_start_session_json(handle, req_all.as_ptr(), &mut desc_ptr),
+            lp_ffi_start_session_json(handle, req_media_required.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::ErrUnsupported
+        );
+        assert!(desc_ptr.is_null());
+        let fail_events = collector.snapshot();
+        assert_eq!(fail_events[0]["phase"], "connecting");
+        assert_eq!(fail_events[0]["attempt_id"], caller_attempt_id.to_string());
+        assert!(fail_events.iter().any(|e| {
+            e["type"] == "session_status"
+                && e["phase"] == "error"
+                && e["reason"] == "media_negotiation_failed"
+                && e["media_connected"] == false
+        }));
+        assert!(!fail_events.iter().any(|e| e["phase"] == "connected"));
+
+        // Explicit `allow_business_bus_only_fallback: true` degrades honestly to `phase: "bus_only"`
+        // with `view = false`, `input = false`, `media_connected = false`, while keeping host-granted tools!
+        collector.clear();
+        let fallback_attempt_id = Uuid::new_v4();
+        let req_bus_fallback = make_mobile_session_request_json(
+            &host_bus.host_device_id,
+            false,
+            Some(SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission::all_enabled(),
+            }),
+            MobileSessionRequestExtras {
+                attempt_id: Some(fallback_attempt_id),
+                allow_business_bus_only_fallback: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_bus_fallback.as_ptr(), &mut desc_ptr),
             LpFfiStatus::Ok
         );
         let desc_json = take_owned_json(desc_ptr);
@@ -980,26 +1073,32 @@ fn real_bus_session_negotiates_effective_permissions_attempt_id_and_gates_media_
         assert!(desc_val.get("target_spki_sha256").is_none());
 
         let desc: MobileSessionDescriptor = serde_json::from_str(&desc_json).unwrap();
-        assert_eq!(desc.attempt_id, caller_attempt_id);
+        assert_eq!(desc.attempt_id, fallback_attempt_id);
         assert_eq!(desc.host_spki_sha256, host_bus.spki());
-        assert!(!desc.view_only);
-        // C17: Host intersected permissions — ONLY clipboard_write allowed, terminal/upload MUST be false!
-        assert!(desc.effective_permissions.view);
-        assert!(desc.effective_permissions.input);
+        assert_eq!(desc.phase, "bus_only");
+        assert_eq!(desc.state, "bus_only");
+        assert!(desc.bus_connected);
+        assert!(!desc.media_connected);
+        assert!(desc.view_only);
+        // C17: Media permissions stripped honestly; ONLY host-granted clipboard_write remains!
+        assert!(!desc.effective_permissions.view);
+        assert!(!desc.effective_permissions.input);
         assert!(desc.effective_permissions.tools.clipboard_write);
         assert!(!desc.effective_permissions.tools.terminal);
         assert!(!desc.effective_permissions.tools.file_upload);
         assert!(!desc.effective_permissions.tools.file_download);
 
-        // Verify `connecting` and `connected` events used the EXACT caller-provided `attempt_id`
+        // Verify `connecting` and `bus_only` events used the EXACT caller-provided `attempt_id`
         let events = collector.snapshot();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["phase"], "connecting");
-        assert_eq!(events[0]["attempt_id"], caller_attempt_id.to_string());
+        assert_eq!(events[0]["attempt_id"], fallback_attempt_id.to_string());
         assert_eq!(events[0]["session_id"], desc.session_id.to_string());
         assert_eq!(events[0]["seq"], 1);
-        assert_eq!(events[1]["phase"], "connected");
-        assert_eq!(events[1]["attempt_id"], caller_attempt_id.to_string());
+        assert_eq!(events[1]["phase"], "bus_only");
+        assert_eq!(events[1]["bus_connected"], true);
+        assert_eq!(events[1]["media_connected"], false);
+        assert_eq!(events[1]["attempt_id"], fallback_attempt_id.to_string());
         assert_eq!(events[1]["session_id"], desc.session_id.to_string());
         assert_eq!(events[1]["seq"], 2);
 
@@ -1021,41 +1120,48 @@ fn real_bus_session_negotiates_effective_permissions_attempt_id_and_gates_media_
             LpFfiStatus::ErrInvalidArg
         );
 
-        // C17: Valid hot-path inputs on a `:48191` bus-only session without an attached
-        // Moonlight/ENet media transport MUST return ErrUnsupported (NEVER fake Ok!).
+        // C17: Hot-path inputs on a degraded `bus_only` session MUST return ErrUnauthorized
+        // (view = false, input = false, media_connected = false — NEVER fake Ok!).
         assert_eq!(
             lp_ffi_send_touch(handle, 0, LpTouchAction::LP_TOUCH_DOWN, 0.5, 0.5, 0.5),
-            LpFfiStatus::ErrUnsupported
+            LpFfiStatus::ErrUnauthorized
         );
         assert_eq!(
             lp_ffi_send_mouse_abs(handle, 960, 540, 1920, 1080),
-            LpFfiStatus::ErrUnsupported
+            LpFfiStatus::ErrUnauthorized
         );
         assert_eq!(
             lp_ffi_send_key(handle, 0x41, true, 0x02),
-            LpFfiStatus::ErrUnsupported
+            LpFfiStatus::ErrUnauthorized
         );
 
-        // Switch to view_only session -> input MUST return ErrUnauthorized
+        // Switch to pure tools-only session -> connects cleanly to `phase: "connected"` with
+        // `bus_connected: true`, `media_connected: false`, `view_only: true`, and input denied!
         collector.clear();
-        let vo_attempt = Uuid::new_v4();
-        let req_vo = make_session_request_json(
+        let tools_attempt = Uuid::new_v4();
+        let req_tools_only = make_session_request_json(
             &host_bus.host_device_id,
-            true,
-            None,
-            Some(vo_attempt),
+            false,
+            Some(SessionPermission::tools_only(ToolPermission::all_enabled())),
+            Some(tools_attempt),
             None,
             None,
         );
-        let mut vo_ptr: *mut c_char = ptr::null_mut();
+        let mut tools_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
-            lp_ffi_start_session_json(handle, req_vo.as_ptr(), &mut vo_ptr),
+            lp_ffi_start_session_json(handle, req_tools_only.as_ptr(), &mut tools_ptr),
             LpFfiStatus::Ok
         );
-        let vo_desc: MobileSessionDescriptor =
-            serde_json::from_str(&take_owned_json(vo_ptr)).unwrap();
-        assert!(vo_desc.view_only);
-        assert_eq!(vo_desc.attempt_id, vo_attempt);
+        let tools_desc: MobileSessionDescriptor =
+            serde_json::from_str(&take_owned_json(tools_ptr)).unwrap();
+        assert!(tools_desc.view_only);
+        assert_eq!(tools_desc.phase, "connected");
+        assert!(tools_desc.bus_connected);
+        assert!(!tools_desc.media_connected);
+        assert!(!tools_desc.effective_permissions.view);
+        assert!(!tools_desc.effective_permissions.input);
+        assert!(tools_desc.effective_permissions.tools.clipboard_write);
+        assert_eq!(tools_desc.attempt_id, tools_attempt);
         assert_eq!(
             lp_ffi_send_touch(handle, 0, LpTouchAction::LP_TOUCH_DOWN, 0.5, 0.5, 0.5),
             LpFfiStatus::ErrUnauthorized
@@ -1073,9 +1179,9 @@ fn real_bus_session_negotiates_effective_permissions_attempt_id_and_gates_media_
         collector.clear();
         assert_eq!(lp_ffi_stop_session(handle), LpFfiStatus::Ok);
         let ended = collector.snapshot();
-        assert!(ended
-            .iter()
-            .any(|e| e["type"] == "session_ended" && e["session_id"] == vo_desc.session_id.to_string()));
+        assert!(ended.iter().any(|e| {
+            e["type"] == "session_ended" && e["session_id"] == tools_desc.session_id.to_string()
+        }));
         assert_eq!(
             lp_ffi_send_touch(handle, 0, LpTouchAction::LP_TOUCH_DOWN, 0.5, 0.5, 0.5),
             LpFfiStatus::ErrNotConnected
@@ -1257,14 +1363,16 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
         assert_eq!(record.spki_sha256, host_id.spki_sha256);
 
         // 5. Connect to the real TLS 1.3 BusServer using the newly paired TrustStore record
-        //    (pointing host_addr to the BusServer listener; SPKI comes from TrustStore!)
-        let req = make_session_request_json(
+        //    (explicitly opting into bus-only fallback since only `:48191` bus is running; SPKI comes from TrustStore!)
+        let req = make_mobile_session_request_json(
             "host-win-pinned",
             false,
             None,
-            None,
-            Some(&bus_addr),
-            None,
+            MobileSessionRequestExtras {
+                host_addr: Some(&bus_addr),
+                allow_business_bus_only_fallback: Some(true),
+                ..Default::default()
+            },
         );
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
@@ -1274,6 +1382,9 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
         let desc: MobileSessionDescriptor =
             serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
         assert_eq!(desc.host_spki_sha256, host_id.spki_sha256);
+        assert_eq!(desc.phase, "bus_only");
+        assert!(desc.bus_connected);
+        assert!(!desc.media_connected);
 
         let devices_in_session: Vec<DeviceInfo> =
             serde_json::from_str(&take_owned_json(lp_ffi_list_devices_json(handle))).unwrap();
@@ -1337,7 +1448,7 @@ fn clipboard_sync_roundtrips_over_real_bus_and_enforces_1mib_and_permissions() {
         );
         let mut tools_clip = ToolPermission::none();
         tools_clip.clipboard_write = true;
-        let req_clip = make_session_request_json(
+        let req_clip_fallback = make_mobile_session_request_json(
             "host-clip",
             false,
             Some(SessionPermission {
@@ -1345,13 +1456,14 @@ fn clipboard_sync_roundtrips_over_real_bus_and_enforces_1mib_and_permissions() {
                 input: true,
                 tools: tools_clip,
             }),
-            None,
-            None,
-            None,
+            MobileSessionRequestExtras {
+                allow_business_bus_only_fallback: Some(true),
+                ..Default::default()
+            },
         );
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
-            lp_ffi_start_session_json(handle, req_clip.as_ptr(), &mut desc_ptr),
+            lp_ffi_start_session_json(handle, req_clip_fallback.as_ptr(), &mut desc_ptr),
             LpFfiStatus::Ok
         );
         let desc_no_perm: MobileSessionDescriptor =
@@ -1363,19 +1475,30 @@ fn clipboard_sync_roundtrips_over_real_bus_and_enforces_1mib_and_permissions() {
         );
         assert_eq!(host_bus.clipboard_backend.write_count(), 0);
 
-        // 3. Grant clipboard_write on host, reconnect, and prove REAL bus delivery!
+        // 3. Grant clipboard_write on host, reconnect as tools-only, and prove REAL bus delivery!
         host_bus.trust_controller(
             &ctrl_dev_id,
             &ctrl_spki,
             LinkPulsePermission::full_control(),
             tools_clip,
         );
+        let req_clip_tools = make_session_request_json(
+            "host-clip",
+            false,
+            Some(SessionPermission::tools_only(tools_clip)),
+            None,
+            None,
+            None,
+        );
         assert_eq!(
-            lp_ffi_start_session_json(handle, req_clip.as_ptr(), &mut desc_ptr),
+            lp_ffi_start_session_json(handle, req_clip_tools.as_ptr(), &mut desc_ptr),
             LpFfiStatus::Ok
         );
         let desc_ok: MobileSessionDescriptor =
             serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
+        assert_eq!(desc_ok.phase, "connected");
+        assert!(desc_ok.bus_connected);
+        assert!(!desc_ok.media_connected);
         assert!(desc_ok.effective_permissions.tools.clipboard_write);
 
         assert_eq!(
@@ -1476,7 +1599,15 @@ fn file_transfer_roundtrips_over_real_bus_and_rejects_disconnected_or_unauthoriz
             LinkPulsePermission::full_control(),
             ToolPermission::none(),
         );
-        let req_no_ft = make_session_request_json("host-ft", false, None, None, None, None);
+        let req_no_ft = make_mobile_session_request_json(
+            "host-ft",
+            false,
+            None,
+            MobileSessionRequestExtras {
+                allow_business_bus_only_fallback: Some(true),
+                ..Default::default()
+            },
+        );
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
             lp_ffi_start_session_json(handle, req_no_ft.as_ptr(), &mut desc_ptr),
@@ -1488,7 +1619,7 @@ fn file_transfer_roundtrips_over_real_bus_and_rejects_disconnected_or_unauthoriz
             LpFfiStatus::ErrUnauthorized
         );
 
-        // Grant file_upload + file_download on host, reconnect, and execute REAL bus upload!
+        // Grant file_upload + file_download on host, reconnect as tools-only, and execute REAL bus upload!
         let mut tools_ft = ToolPermission::none();
         tools_ft.file_upload = true;
         tools_ft.file_download = true;
@@ -1501,11 +1632,7 @@ fn file_transfer_roundtrips_over_real_bus_and_rejects_disconnected_or_unauthoriz
         let req_with_ft = make_session_request_json(
             "host-ft",
             false,
-            Some(SessionPermission {
-                view: true,
-                input: true,
-                tools: tools_ft,
-            }),
+            Some(SessionPermission::tools_only(tools_ft)),
             None,
             None,
             None,
@@ -1636,7 +1763,15 @@ fn terminal_bridge_executes_real_pty_over_bus_and_tears_down_on_stop_replace_and
             LinkPulsePermission::full_control(),
             ToolPermission::none(),
         );
-        let req_no_term = make_session_request_json("host-term", false, None, None, None, None);
+        let req_no_term = make_mobile_session_request_json(
+            "host-term",
+            false,
+            None,
+            MobileSessionRequestExtras {
+                allow_business_bus_only_fallback: Some(true),
+                ..Default::default()
+            },
+        );
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
             lp_ffi_start_session_json(handle, req_no_term.as_ptr(), &mut desc_ptr),
@@ -1648,7 +1783,7 @@ fn terminal_bridge_executes_real_pty_over_bus_and_tears_down_on_stop_replace_and
             LpFfiStatus::ErrUnauthorized
         );
 
-        // 3. Grant terminal permission and reconnect
+        // 3. Grant terminal permission and reconnect as tools-only
         let mut tools_term = ToolPermission::none();
         tools_term.terminal = true;
         host_bus.trust_controller(
@@ -1660,11 +1795,7 @@ fn terminal_bridge_executes_real_pty_over_bus_and_tears_down_on_stop_replace_and
         let req_term = make_session_request_json(
             "host-term",
             false,
-            Some(SessionPermission {
-                view: true,
-                input: true,
-                tools: tools_term,
-            }),
+            Some(SessionPermission::tools_only(tools_term)),
             None,
             None,
             None,
@@ -1875,7 +2006,15 @@ fn concurrent_handle_access_and_safe_destroy() {
             LpFfiStatus::Ok
         );
 
-        let req = make_session_request_json("host-mt", false, None, None, None, None);
+        let req = make_mobile_session_request_json(
+            "host-mt",
+            false,
+            None,
+            MobileSessionRequestExtras {
+                allow_business_bus_only_fallback: Some(true),
+                ..Default::default()
+            },
+        );
         let mut desc_ptr: *mut c_char = ptr::null_mut();
         assert_eq!(
             lp_ffi_start_session_json(handle, req.as_ptr(), &mut desc_ptr),
@@ -1892,7 +2031,7 @@ fn concurrent_handle_access_and_safe_destroy() {
                     let frac = (i as f32) / 25.0;
                     assert_eq!(
                         lp_ffi_send_touch(h, tid, LpTouchAction::LP_TOUCH_MOVE, frac, frac, 0.5),
-                        LpFfiStatus::ErrUnsupported
+                        LpFfiStatus::ErrUnauthorized
                     );
                     let caps = take_owned_json(lp_ffi_get_capabilities_json(h));
                     assert!(caps.contains("controller_only_fallback"));
@@ -1959,5 +2098,494 @@ fn controller_only_allows_multiple_instances_and_header_declares_all_exports() {
 
         lp_ffi_client_destroy(h1);
         lp_ffi_client_destroy(h2);
+    }
+}
+
+/// N04: Verifies `grant_token` REQUIRES a matching non-nil `session_id` (or `grant_session_id`)
+/// — failing closed with `ErrInvalidArg` when omitted/nil/conflicting — and succeeds end-to-end
+/// against a real `DefaultSessionAuthority` holding a registered `SessionGrant` (carrying the
+/// exact bound `session_id` in `ControlMessage::AuthorizeSession`, descriptor, and events).
+#[test]
+fn n04_grant_token_requires_matching_session_id_and_authorizes_registered_grant() {
+    let client_dir = TempDirGuard::new("n04-grant");
+    let host_bus = TestHostBus::start("host-grant-n04");
+    host_bus.seed_client_trust(&client_dir.path);
+    // Require verified SessionGrant for all tool sessions on the host authority!
+    host_bus.authority.set_require_grant_for_tools(true);
+
+    let collector = Box::new(EventCollector::new());
+    let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+
+    unsafe {
+        let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+        assert!(!handle.is_null());
+        let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+        assert_eq!(
+            lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+            LpFfiStatus::Ok
+        );
+
+        // Trust controller with all tools so the SessionGrant scope strictly narrows permissions.
+        host_bus.trust_controller(
+            &ctrl_dev_id,
+            &ctrl_spki,
+            LinkPulsePermission::full_control(),
+            ToolPermission::all_enabled(),
+        );
+
+        let mut grant_tools = ToolPermission::none();
+        grant_tools.clipboard_write = true;
+        let grant_session_id = Uuid::new_v4();
+        let grant_token = "grant-token-n04-exact-match";
+        let grant: SessionGrant = serde_json::from_value(json!({
+            "session_id": grant_session_id.to_string(),
+            "target_device_id": "host-grant-n04",
+            "token": grant_token,
+            "expires_at": "2099-12-31T23:59:59Z",
+            "candidates": [],
+            "controller_spki_sha256": ctrl_spki,
+            "allowed_permissions": SessionPermission::tools_only(grant_tools),
+            "revoked": false
+        }))
+        .expect("construct SessionGrant");
+        host_bus.authority.register_grant(grant);
+
+        let mut desc_ptr: *mut c_char = ptr::null_mut();
+
+        // (a) `grant_token` WITHOUT `session_id` / `grant_session_id` -> fail closed with ErrInvalidArg!
+        let req_missing_sid = make_mobile_session_request_json(
+            "host-grant-n04",
+            false,
+            Some(SessionPermission::tools_only(ToolPermission::all_enabled())),
+            MobileSessionRequestExtras {
+                grant_token: Some(grant_token),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_missing_sid.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::ErrInvalidArg
+        );
+        assert!(desc_ptr.is_null());
+
+        // (b) `grant_token` with nil `session_id` -> fail closed with ErrInvalidArg!
+        let req_nil_sid = make_mobile_session_request_json(
+            "host-grant-n04",
+            false,
+            Some(SessionPermission::tools_only(ToolPermission::all_enabled())),
+            MobileSessionRequestExtras {
+                session_id: Some(Uuid::nil()),
+                grant_token: Some(grant_token),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_nil_sid.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::ErrInvalidArg
+        );
+        assert!(desc_ptr.is_null());
+
+        // (c) `grant_token` with conflicting `session_id` != `grant_session_id` -> ErrInvalidArg!
+        let req_conflict_sid = make_mobile_session_request_json(
+            "host-grant-n04",
+            false,
+            Some(SessionPermission::tools_only(ToolPermission::all_enabled())),
+            MobileSessionRequestExtras {
+                session_id: Some(grant_session_id),
+                grant_session_id: Some(Uuid::new_v4()),
+                grant_token: Some(grant_token),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_conflict_sid.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::ErrInvalidArg
+        );
+        assert!(desc_ptr.is_null());
+
+        // (d) `grant_token` with wrong (unrelated) non-nil `session_id` -> host rejects with ErrUnauthorized!
+        let req_wrong_sid = make_mobile_session_request_json(
+            "host-grant-n04",
+            false,
+            Some(SessionPermission::tools_only(ToolPermission::all_enabled())),
+            MobileSessionRequestExtras {
+                session_id: Some(Uuid::new_v4()),
+                grant_token: Some(grant_token),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_wrong_sid.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert!(desc_ptr.is_null());
+
+        // (e) `grant_token` + matching `session_id` -> SUCCEEDS against real DefaultSessionAuthority!
+        collector.clear();
+        let attempt_1 = Uuid::new_v4();
+        let req_valid = make_mobile_session_request_json(
+            "host-grant-n04",
+            false,
+            Some(SessionPermission::tools_only(ToolPermission::all_enabled())),
+            MobileSessionRequestExtras {
+                attempt_id: Some(attempt_1),
+                session_id: Some(grant_session_id),
+                grant_token: Some(grant_token),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_valid.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::Ok
+        );
+        let desc: MobileSessionDescriptor =
+            serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
+        assert_eq!(desc.session_id, grant_session_id);
+        assert_eq!(desc.attempt_id, attempt_1);
+        assert_eq!(desc.phase, "connected");
+        assert!(desc.bus_connected);
+        assert!(!desc.media_connected);
+        // Grant narrowed permissions strictly to clipboard_write (terminal denied!).
+        assert!(desc.effective_permissions.tools.clipboard_write);
+        assert!(!desc.effective_permissions.tools.terminal);
+        assert!(!desc.effective_permissions.tools.file_upload);
+
+        // Events MUST carry the exact bound grant `session_id`.
+        let evs = collector.snapshot();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["session_id"], grant_session_id.to_string());
+        assert_eq!(evs[1]["session_id"], grant_session_id.to_string());
+        assert_eq!(evs[1]["phase"], "connected");
+
+        // Real bus clipboard sync succeeds over the grant-authorized session!
+        let target_cstr = CString::new("host-grant-n04").unwrap();
+        let clip_text = CString::new("N04 grant-authorized clipboard sync").unwrap();
+        assert_eq!(
+            lp_ffi_clipboard_sync_text(handle, target_cstr.as_ptr(), clip_text.as_ptr()),
+            LpFfiStatus::Ok
+        );
+        assert_eq!(
+            host_bus.clipboard_backend.current_text().as_deref(),
+            Some("N04 grant-authorized clipboard sync")
+        );
+
+        // (f) Also verify `grant_session_id` JSON alias works end-to-end with a second grant.
+        let grant2_id = Uuid::new_v4();
+        let grant2_token = "grant-token-n04-alias";
+        let grant2: SessionGrant = serde_json::from_value(json!({
+            "session_id": grant2_id.to_string(),
+            "target_device_id": "host-grant-n04",
+            "token": grant2_token,
+            "expires_at": "2099-12-31T23:59:59Z",
+            "candidates": [],
+            "controller_spki_sha256": ctrl_spki,
+            "allowed_permissions": SessionPermission::tools_only(grant_tools),
+            "revoked": false
+        }))
+        .expect("construct second SessionGrant");
+        host_bus.authority.register_grant(grant2);
+
+        let req_alias = make_mobile_session_request_json(
+            "host-grant-n04",
+            false,
+            Some(SessionPermission::tools_only(grant_tools)),
+            MobileSessionRequestExtras {
+                grant_session_id: Some(grant2_id),
+                grant_token: Some(grant2_token),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_alias.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::Ok
+        );
+        let desc2: MobileSessionDescriptor =
+            serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
+        assert_eq!(desc2.session_id, grant2_id);
+
+        lp_ffi_client_destroy(handle);
+    }
+}
+
+/// C17: Proves 100% honest mobile media negotiation & connectivity state:
+/// 1. Tools-only session connects cleanly over `:48191` (`bus_connected: true, media_connected: false`)
+///    and executes real terminal, clipboard, and file transfer over the bus while denying media input.
+/// 2. Media-requested session WITHOUT a negotiated media endpoint fails closed (NEVER falsely reports
+///    `phase: "connected"` with unattached media input).
+/// 3. Explicit `allow_business_bus_only_fallback: true` degrades honestly to `phase: "bus_only"`
+///    with `view = false, input = false, media_connected = false, bus_connected = true`.
+#[test]
+fn c17_honest_media_negotiation_tools_only_fail_closed_and_bus_only_fallback() {
+    let client_dir = TempDirGuard::new("c17-honest");
+    let host_bus = TestHostBus::start("host-c17");
+    host_bus.seed_client_trust(&client_dir.path);
+
+    let upload_file = client_dir.path.join("c17_tools_only.txt");
+    let upload_bytes = b"C17 tools-only real bus transfer payload";
+    fs::write(&upload_file, upload_bytes).expect("write upload payload");
+
+    let collector = Box::new(EventCollector::new());
+    let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+
+    #[cfg(windows)]
+    let shell_name = "cmd.exe";
+    #[cfg(not(windows))]
+    let shell_name = "sh";
+
+    unsafe {
+        let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+        assert!(!handle.is_null());
+        let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+        assert_eq!(
+            lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+            LpFfiStatus::Ok
+        );
+
+        let mut all_mobile_tools = ToolPermission::none();
+        all_mobile_tools.clipboard_write = true;
+        all_mobile_tools.file_upload = true;
+        all_mobile_tools.file_download = true;
+        all_mobile_tools.terminal = true;
+        host_bus.trust_controller(
+            &ctrl_dev_id,
+            &ctrl_spki,
+            LinkPulsePermission::full_control(),
+            all_mobile_tools,
+        );
+
+        let mut desc_ptr: *mut c_char = ptr::null_mut();
+
+        // 1. Tools-only session connects cleanly over `:48191` (`bus_connected: true, media_connected: false`)
+        //    and runs real terminal, clipboard, and file transfer!
+        collector.clear();
+        let req_tools_only = make_session_request_json(
+            "host-c17",
+            false,
+            Some(SessionPermission::tools_only(all_mobile_tools)),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_tools_only.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::Ok
+        );
+        let tools_desc: MobileSessionDescriptor =
+            serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
+        assert_eq!(tools_desc.phase, "connected");
+        assert_eq!(tools_desc.state, "connected");
+        assert!(tools_desc.bus_connected);
+        assert!(!tools_desc.media_connected);
+        assert!(tools_desc.view_only);
+        assert!(!tools_desc.effective_permissions.view);
+        assert!(!tools_desc.effective_permissions.input);
+        assert!(tools_desc.effective_permissions.tools.terminal);
+        assert!(tools_desc.effective_permissions.tools.clipboard_write);
+        assert!(tools_desc.effective_permissions.tools.file_upload);
+
+        let tools_evs = collector.snapshot();
+        assert!(tools_evs.iter().any(|e| {
+            e["type"] == "session_status"
+                && e["phase"] == "connected"
+                && e["bus_connected"] == true
+                && e["media_connected"] == false
+        }));
+
+        // Media input is honestly rejected on a tools-only session.
+        assert_eq!(
+            lp_ffi_send_touch(handle, 0, LpTouchAction::LP_TOUCH_DOWN, 0.5, 0.5, 0.5),
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(
+            lp_ffi_send_mouse_abs(handle, 100, 100, 1920, 1080),
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(
+            lp_ffi_send_key(handle, 0x41, true, 0),
+            LpFfiStatus::ErrUnauthorized
+        );
+
+        // Real clipboard roundtrip over `:48191`
+        let target_cstr = CString::new("host-c17").unwrap();
+        let clip_cstr = CString::new("C17 tools-only clipboard").unwrap();
+        assert_eq!(
+            lp_ffi_clipboard_sync_text(handle, target_cstr.as_ptr(), clip_cstr.as_ptr()),
+            LpFfiStatus::Ok
+        );
+        assert_eq!(
+            host_bus.clipboard_backend.current_text().as_deref(),
+            Some("C17 tools-only clipboard")
+        );
+
+        // Real file transfer upload over `:48191`
+        let xfer_req = TransferRequest {
+            transfer_id: Uuid::new_v4(),
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            local_path: upload_file.to_string_lossy().into_owned(),
+            remote_dir: "C17".to_string(),
+            conflict_policy: ConflictPolicy::Overwrite,
+        };
+        let xfer_cstr = CString::new(serde_json::to_string(&xfer_req).unwrap()).unwrap();
+        let mut xfer_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            lp_ffi_file_transfer_enqueue_json(handle, xfer_cstr.as_ptr(), &mut xfer_out),
+            LpFfiStatus::Ok
+        );
+        let xfer_item: TransferItem = serde_json::from_str(&take_owned_json(xfer_out)).unwrap();
+        assert_eq!(xfer_item.state, TransferState::Completed);
+        assert_eq!(
+            fs::read(host_bus.transfer_root.join("C17").join("c17_tools_only.txt")).unwrap(),
+            upload_bytes
+        );
+
+        // Real host PTY execution over `:48191`
+        let open_term = CString::new(
+            json!({
+                "target_device_id": "host-c17",
+                "cols": 100,
+                "rows": 30,
+                "shell": shell_name
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut term_out: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            lp_ffi_terminal_open_json(handle, open_term.as_ptr(), &mut term_out),
+            LpFfiStatus::Ok
+        );
+        let term_val: Value = serde_json::from_str(&take_owned_json(term_out)).unwrap();
+        let term_id_cstr = CString::new(term_val["terminal_id"].as_str().unwrap()).unwrap();
+        let cmd_b64 = CString::new(encode_b64(b"echo C17_TOOLS_ONLY_PTY_OK\r\n")).unwrap();
+        assert_eq!(
+            lp_ffi_terminal_write_b64(handle, term_id_cstr.as_ptr(), cmd_b64.as_ptr()),
+            LpFfiStatus::Ok
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                collector.snapshot().iter().any(|ev| {
+                    ev["type"] == "terminal_output"
+                        && ev["data_b64"]
+                            .as_str()
+                            .is_some_and(|b64| decode_b64_utf8(b64).contains("C17_TOOLS_ONLY_PTY_OK"))
+                })
+            }),
+            "expected real PTY output on tools-only session"
+        );
+        assert_eq!(
+            lp_ffi_terminal_close(handle, term_id_cstr.as_ptr()),
+            LpFfiStatus::Ok
+        );
+        assert_eq!(lp_ffi_stop_session(handle), LpFfiStatus::Ok);
+
+        // 2. Media-requested session WITHOUT a negotiated media endpoint MUST fail closed!
+        collector.clear();
+        let req_media_fail = make_mobile_session_request_json(
+            "host-c17",
+            false,
+            Some(SessionPermission {
+                view: true,
+                input: true,
+                tools: all_mobile_tools,
+            }),
+            MobileSessionRequestExtras {
+                allow_business_bus_only_fallback: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_media_fail.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::ErrUnsupported
+        );
+        assert!(desc_ptr.is_null());
+        let media_fail_evs = collector.snapshot();
+        assert_eq!(media_fail_evs[0]["phase"], "connecting");
+        assert!(media_fail_evs.iter().any(|e| {
+            e["type"] == "session_status"
+                && e["phase"] == "error"
+                && e["reason"] == "media_negotiation_failed"
+                && e["bus_connected"] == false
+                && e["media_connected"] == false
+        }));
+        assert!(!media_fail_evs
+            .iter()
+            .any(|e| e["phase"] == "connected" || e["media_connected"] == true));
+        // Session MUST NOT be installed as connected after failing closed!
+        let auth_after_fail: Value =
+            serde_json::from_str(&take_owned_json(lp_ffi_get_auth_state_json(handle))).unwrap();
+        assert_eq!(auth_after_fail["connection_state"], "disconnected");
+        assert_eq!(auth_after_fail["media_connected"], false);
+        assert_eq!(
+            lp_ffi_send_touch(handle, 0, LpTouchAction::LP_TOUCH_DOWN, 0.5, 0.5, 0.5),
+            LpFfiStatus::ErrNotConnected
+        );
+
+        // 3. Explicit `allow_business_bus_only_fallback: true` degrades honestly to `phase: "bus_only"`
+        //    with `view = false`, `input = false`, `media_connected = false`, `bus_connected = true`!
+        collector.clear();
+        let req_fallback = make_mobile_session_request_json(
+            "host-c17",
+            false,
+            Some(SessionPermission {
+                view: true,
+                input: true,
+                tools: all_mobile_tools,
+            }),
+            MobileSessionRequestExtras {
+                allow_business_bus_only_fallback: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lp_ffi_start_session_json(handle, req_fallback.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::Ok
+        );
+        let bus_only_desc: MobileSessionDescriptor =
+            serde_json::from_str(&take_owned_json(desc_ptr)).unwrap();
+        assert_eq!(bus_only_desc.phase, "bus_only");
+        assert_eq!(bus_only_desc.state, "bus_only");
+        assert!(bus_only_desc.bus_connected);
+        assert!(!bus_only_desc.media_connected);
+        assert!(bus_only_desc.view_only);
+        assert!(!bus_only_desc.effective_permissions.view);
+        assert!(!bus_only_desc.effective_permissions.input);
+        assert!(bus_only_desc.effective_permissions.tools.clipboard_write);
+
+        let fallback_evs = collector.snapshot();
+        assert_eq!(fallback_evs[0]["phase"], "connecting");
+        assert!(fallback_evs.iter().any(|e| {
+            e["type"] == "session_status"
+                && e["phase"] == "bus_only"
+                && e["bus_connected"] == true
+                && e["media_connected"] == false
+                && e["reason"] == "media_negotiation_failed"
+        }));
+        assert!(!fallback_evs
+            .iter()
+            .any(|e| e["phase"] == "connected" || e["media_connected"] == true));
+
+        let auth_bus_only: Value =
+            serde_json::from_str(&take_owned_json(lp_ffi_get_auth_state_json(handle))).unwrap();
+        assert_eq!(auth_bus_only["bus_connected"], true);
+        assert_eq!(auth_bus_only["media_connected"], false);
+        assert_eq!(auth_bus_only["session_phase"], "bus_only");
+
+        // Bus-only degraded session denies media input honestly while tools still work over `:48191`.
+        assert_eq!(
+            lp_ffi_send_touch(handle, 0, LpTouchAction::LP_TOUCH_DOWN, 0.5, 0.5, 0.5),
+            LpFfiStatus::ErrUnauthorized
+        );
+        let clip_bus_only = CString::new("C17 bus_only fallback clipboard").unwrap();
+        assert_eq!(
+            lp_ffi_clipboard_sync_text(handle, target_cstr.as_ptr(), clip_bus_only.as_ptr()),
+            LpFfiStatus::Ok
+        );
+        assert_eq!(
+            host_bus.clipboard_backend.current_text().as_deref(),
+            Some("C17 bus_only fallback clipboard")
+        );
+
+        lp_ffi_client_destroy(handle);
     }
 }
