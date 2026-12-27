@@ -55,6 +55,7 @@ struct MockEngineInner {
     fail_disconnect: bool,
     fail_unpair: bool,
     lie_on_unpair: bool,
+    list_clients_override: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -183,6 +184,9 @@ async fn mock_clients_list(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "status": false })));
     }
     let inner = state.inner.lock().unwrap();
+    if let Some(ref override_payload) = inner.list_clients_override {
+        return (StatusCode::OK, Json(override_payload.clone()));
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -1169,5 +1173,348 @@ async fn direct_engine_launch_delivers_token_via_stdin_and_acl_file_without_env_
         Some(HostDegradationCode::EngineUpgradeRequired)
     );
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn clients_list_and_verify_permission_fail_closed_on_missing_named_certs_or_invalid_perm() {
+    let (ready, token, mock_state) = spawn_mock_core_engine().await;
+    let tmp = std::env::temp_dir().join(format!("lp-perm-strict-{}", Uuid::new_v4()));
+    let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+        binary_path: None,
+        data_dir: tmp.join("engine"),
+        log_dir: tmp.join("logs"),
+        run_in_session_0_service: false,
+        ..Default::default()
+    }));
+    manager.attach_external_engine(ready, token).await.unwrap();
+    let ctrl = ServiceHostController::new(Arc::clone(&manager));
+
+    let malformed_payloads = [
+        ("missing_named_certs", json!({ "status": true })),
+        ("null_named_certs", json!({ "status": true, "named_certs": null })),
+        ("object_named_certs", json!({ "status": true, "named_certs": {} })),
+        ("status_false", json!({ "status": false, "named_certs": [] })),
+        (
+            "non_object_entry",
+            json!({ "status": true, "named_certs": [null] }),
+        ),
+        (
+            "missing_uuid",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "name": "Primary MacBook",
+                    "perm": LinkPulsePermission::view_only().to_apollo_bits()
+                }]
+            }),
+        ),
+        (
+            "missing_perm_must_not_default_to_view_only",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-1",
+                    "name": "Primary MacBook",
+                    "always_use_virtual_display": true,
+                    "connected": true
+                }]
+            }),
+        ),
+        (
+            "string_perm",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-1",
+                    "name": "Primary MacBook",
+                    "perm": "view_only"
+                }]
+            }),
+        ),
+        (
+            "null_perm",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-1",
+                    "name": "Primary MacBook",
+                    "perm": null
+                }]
+            }),
+        ),
+        (
+            "negative_perm",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-1",
+                    "name": "Primary MacBook",
+                    "perm": -1
+                }]
+            }),
+        ),
+        (
+            "float_perm",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-1",
+                    "name": "Primary MacBook",
+                    "perm": 1.5
+                }]
+            }),
+        ),
+        (
+            "overflow_u32_perm",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-1",
+                    "name": "Primary MacBook",
+                    "perm": 4_294_967_296u64
+                }]
+            }),
+        ),
+    ];
+
+    for (label, payload) in malformed_payloads {
+        mock_state.inner.lock().unwrap().list_clients_override = Some(payload);
+
+        let list_err = ctrl
+            .list_clients()
+            .await
+            .expect_err(&format!("case={label}: list_clients MUST fail closed"));
+        assert!(
+            matches!(list_err, HostControlError::Internal(_)),
+            "case={label}: unexpected list_clients err={list_err:?}"
+        );
+
+        let verify_err = ctrl
+            .verify_client_permission("client-1", LinkPulsePermission::view_only())
+            .await
+            .expect_err(&format!(
+                "case={label}: verify_client_permission MUST fail closed (never false view_only success)"
+            ));
+        assert!(
+            matches!(verify_err, HostControlError::Internal(_)),
+            "case={label}: unexpected verify err={verify_err:?}"
+        );
+
+        let update_err = ctrl
+            .update_client_permission("client-1", LinkPulsePermission::view_only(), false)
+            .await
+            .expect_err(&format!(
+                "case={label}: update_client_permission read-back MUST fail closed"
+            ));
+        assert!(
+            matches!(update_err, HostControlError::Internal(_)),
+            "case={label}: unexpected update err={update_err:?}"
+        );
+    }
+
+    // Explicit empty `named_certs: []` remains valid when no clients are paired.
+    mock_state.inner.lock().unwrap().list_clients_override = Some(json!({
+        "status": true,
+        "named_certs": []
+    }));
+    assert!(ctrl.list_clients().await.expect("empty named_certs valid").is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn revoke_client_isolates_engine_on_malformed_clients_list_readback() {
+    let cases = [
+        ("missing_named_certs", json!({ "status": true })),
+        ("null_named_certs", json!({ "status": true, "named_certs": null })),
+        ("status_false", json!({ "status": false, "named_certs": [] })),
+        (
+            "entry_missing_perm",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-other",
+                    "name": "Other Device"
+                }]
+            }),
+        ),
+        (
+            "entry_non_int_perm",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "uuid": "client-other",
+                    "name": "Other Device",
+                    "perm": "bad"
+                }]
+            }),
+        ),
+        (
+            "entry_missing_uuid",
+            json!({
+                "status": true,
+                "named_certs": [{
+                    "name": "Unnamed",
+                    "perm": 0
+                }]
+            }),
+        ),
+    ];
+
+    for (label, malformed_list) in cases {
+        let (ready, token, mock_state) = spawn_mock_core_engine().await;
+        {
+            let mut inner = mock_state.inner.lock().unwrap();
+            inner.lie_on_unpair = true;
+            inner.list_clients_override = Some(malformed_list);
+        }
+
+        let tmp = std::env::temp_dir().join(format!("lp-revoke-badlist-{label}-{}", Uuid::new_v4()));
+        let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+            binary_path: None,
+            data_dir: tmp.join("engine"),
+            log_dir: tmp.join("logs"),
+            run_in_session_0_service: false,
+            ..Default::default()
+        }));
+        manager.attach_external_engine(ready, token).await.unwrap();
+        let ctrl = ServiceHostController::new(Arc::clone(&manager));
+
+        let err = ctrl
+            .revoke_client("client-1")
+            .await
+            .expect_err(&format!("case={label}: revoke MUST fail closed on malformed read-back"));
+        assert!(
+            matches!(err, HostControlError::Internal(_)),
+            "case={label}: unexpected err={err:?}"
+        );
+
+        let st = ctrl.status().await.expect("status after isolation");
+        assert!(!st.engine_running, "case={label}: engine must be stopped");
+        assert!(!st.allow_remote, "case={label}: allow_remote must be false");
+        assert_eq!(
+            st.degradation,
+            Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure),
+            "case={label}: must surface EngineIsolatedAfterRevokeFailure"
+        );
+        assert!(
+            mock_state.inner.lock().unwrap().quit_called,
+            "case={label}: /api/quit must be called during fail-closed isolation"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn real_windows_named_pipe_long_lived_connection_rejects_and_disconnects_on_session_switch() {
+    use linkpulse_host_win::pipe_ipc::{
+        resolve_runtime_pipe_auth_policy, serve_named_pipe_with_policy_provider, PipeAuthPolicy,
+    };
+    use linkpulse_host_win::{
+        PipeRpcClient, HOST_CTRL_PIPE_SDDL, MAX_CONCURRENT_PIPE_CONNECTIONS, MAX_RPC_FRAME_BYTES,
+    };
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::sync::watch;
+
+    let (ready, token, mock_state) = spawn_mock_core_engine().await;
+    let tmp = std::env::temp_dir().join(format!("lp-win-pipe-switch-{}", Uuid::new_v4()));
+    let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+        binary_path: None,
+        data_dir: tmp.join("engine"),
+        log_dir: tmp.join("logs"),
+        run_in_session_0_service: false,
+        ..Default::default()
+    }));
+    manager.attach_external_engine(ready, token).await.unwrap();
+    let handler: Arc<dyn HostControlContract> = Arc::new(ServiceHostController::new(manager));
+
+    let initial_policy = resolve_runtime_pipe_auth_policy();
+    let initial_session = initial_policy
+        .active_console_session_id
+        .expect("Windows test host must have an active console session");
+    let live_policy = Arc::new(Mutex::new(initial_policy.clone()));
+
+    let pipe_name = format!(r"\\.\pipe\LinkPulse.SwitchTest.{}", Uuid::new_v4().simple());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let pipe_for_server = pipe_name.clone();
+    let policy_for_server = Arc::clone(&live_policy);
+    let server_handle = tokio::spawn(async move {
+        serve_named_pipe_with_policy_provider(
+            pipe_for_server,
+            HOST_CTRL_PIPE_SDDL.to_string(),
+            handler,
+            shutdown_rx,
+            MAX_CONCURRENT_PIPE_CONNECTIONS,
+            MAX_RPC_FRAME_BYTES,
+            std::time::Duration::from_secs(5),
+            move || policy_for_server.lock().unwrap().clone(),
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Open a SINGLE long-lived Windows Named Pipe client connection.
+    let mut long_lived_pipe = ClientOptions::new()
+        .open(&pipe_name)
+        .expect("open long-lived Named Pipe client");
+
+    // 1. Before user switch, sensitive RPC (`host.clients.list`) succeeds on the long-lived pipe.
+    let clients: Vec<PairedEngineClient> =
+        call_rpc_stream(&mut long_lived_pipe, rpc_methods::LIST_CLIENTS, json!({}))
+            .await
+            .expect("initial list_clients must succeed on active console session");
+    assert_eq!(clients.len(), 1);
+
+    // 2. Simulate Fast User Switching: active console switches to a different session ID & user SID.
+    let switched_session = if initial_session == 1 { 2 } else { 1 };
+    *live_policy.lock().unwrap() = PipeAuthPolicy::production_default(
+        Some(switched_session),
+        Some("S-1-5-21-9999999999-8888888888-7777777777-1099".to_string()),
+    );
+
+    // 3. Subsequent sensitive RPC (`host.set_allow_remote(false)`) on the SAME pipe MUST be
+    //    rejected with PermissionDenied, MUST NOT stop the engine, and MUST disconnect the pipe!
+    let err = call_rpc_stream::<_, Value>(
+        &mut long_lived_pipe,
+        rpc_methods::SET_ALLOW_REMOTE,
+        json!({ "allow": false }),
+    )
+    .await
+    .expect_err("sensitive RPC after console session switch MUST be rejected");
+    assert!(
+        matches!(err, HostControlError::PermissionDenied(_)),
+        "expected PermissionDenied, got {err:?}"
+    );
+    assert!(
+        !mock_state.inner.lock().unwrap().quit_called,
+        "rejected set_allow_remote(false) MUST NOT stop the engine"
+    );
+
+    // 4. Even after the original console session becomes active again, the old long-lived pipe
+    //    handle MUST already be disconnected (cannot be reused for subsequent RPCs).
+    *live_policy.lock().unwrap() = initial_policy;
+    let reuse_err =
+        call_rpc_stream::<_, Value>(&mut long_lived_pipe, rpc_methods::GET_STATUS, json!({}))
+            .await
+            .expect_err("disconnected Named Pipe MUST fail on subsequent reuse");
+    assert!(
+        matches!(reuse_err, HostControlError::Ipc(_)),
+        "expected Ipc disconnect error on dead pipe, got {reuse_err:?}"
+    );
+
+    // 5. A fresh connection from the active console session succeeds cleanly (server healthy).
+    let fresh_client = PipeRpcClient::new(&pipe_name);
+    let st: HostRuntimeStatus = fresh_client
+        .call(rpc_methods::GET_STATUS, json!({}))
+        .await
+        .expect("fresh connection after session returns must succeed");
+    assert!(st.engine_running);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_handle).await;
     let _ = std::fs::remove_dir_all(&tmp);
 }

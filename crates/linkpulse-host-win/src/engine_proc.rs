@@ -1014,75 +1014,7 @@ impl CoreLoopbackClient {
         let body = resp.text().await.unwrap_or_default();
         check_bearer_http_status("/api/clients/list", status, &body)?;
 
-        let doc: Value = serde_json::from_str(&body).map_err(|err| {
-            WinHostError::ApolloApiError(format!("解析 /api/clients/list JSON 失败: {err}"))
-        })?;
-
-        let arr = doc
-            .get("named_certs")
-            .or_else(|| doc.get("clients"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        let mut clients = Vec::with_capacity(arr.len());
-        for entry in arr {
-            let Some(obj) = entry.as_object() else {
-                continue;
-            };
-            let uuid = obj
-                .get("uuid")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_string();
-            if uuid.is_empty() {
-                continue;
-            }
-            let name = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_CLIENT_NAME)
-                .to_string();
-            let perm_bits = obj
-                .get("perm")
-                .and_then(Value::as_u64)
-                .map(|v| v as u32)
-                .unwrap_or_else(|| LinkPulsePermission::view_only().to_apollo_bits());
-            let always_use_virtual_display = obj
-                .get("always_use_virtual_display")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let connected = obj
-                .get("connected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let spki_sha256 = obj
-                .get("spki_sha256")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let paired_at = obj
-                .get("paired_at")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-
-            clients.push(PairedEngineClient {
-                uuid,
-                name,
-                permission: LinkPulsePermission::from_apollo_bits(perm_bits),
-                always_use_virtual_display,
-                connected,
-                spki_sha256,
-                paired_at,
-            });
-        }
-
-        Ok(clients)
+        parse_clients_list_json(&body)
     }
 
     /// `POST /api/clients/update` — writes exact Apollo `crypto::PERM` bits and per-client
@@ -3314,6 +3246,179 @@ fn normalize_client_name(name: &str) -> &str {
     }
 }
 
+/// Strictly parses the JSON payload returned by `GET /api/clients/list`.
+///
+/// Fail-closed invariants:
+/// - Root JSON value MUST be an object and MUST NOT report `"status": false` (or non-bool status).
+/// - Root MUST contain an explicit `"named_certs"` JSON array (never silently defaulting a missing
+///   or non-array field to an empty list).
+/// - Every element in `"named_certs"` MUST be a JSON object carrying a non-empty string `"uuid"`
+///   and an explicit non-negative `u32` integer `"perm"` bitmask (never silently skipping
+///   malformed entries or defaulting missing/non-integer `"perm"` to `view_only`).
+/// - Optional metadata fields (`name`, `always_use_virtual_display`, `connected`, `spki_sha256`,
+///   `paired_at`), when present and non-null, MUST match their expected JSON types.
+pub fn parse_clients_list_json(body: &str) -> Result<Vec<PairedEngineClient>, WinHostError> {
+    let doc: Value = serde_json::from_str(body).map_err(|err| {
+        WinHostError::ApolloApiError(format!("解析 /api/clients/list JSON 失败: {err}"))
+    })?;
+
+    let root = doc.as_object().ok_or_else(|| {
+        WinHostError::ApolloApiError(format!(
+            "引擎 /api/clients/list 响应必须是 JSON 对象: {}",
+            body.trim()
+        ))
+    })?;
+
+    if let Some(status_val) = root.get("status") {
+        let status_ok = match status_val {
+            Value::Bool(b) => Some(*b),
+            Value::String(s) if s.trim().eq_ignore_ascii_case("true") => Some(true),
+            Value::String(s) if s.trim().eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        };
+        match status_ok {
+            Some(true) => {}
+            Some(false) => {
+                let detail = extract_error_detail(&doc, body);
+                return Err(WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 返回失败状态: {detail}"
+                )));
+            }
+            None => {
+                return Err(WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 响应的 status 字段类型无效: {status_val}"
+                )));
+            }
+        }
+    }
+
+    let arr = root
+        .get("named_certs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            WinHostError::ApolloApiError(format!(
+                "引擎 /api/clients/list 响应缺少合法的 named_certs 数组: {}",
+                body.trim()
+            ))
+        })?;
+
+    let mut clients = Vec::with_capacity(arr.len());
+    let mut seen_uuids = std::collections::HashSet::with_capacity(arr.len());
+    for (idx, entry) in arr.iter().enumerate() {
+        let obj = entry.as_object().ok_or_else(|| {
+            WinHostError::ApolloApiError(format!(
+                "引擎 /api/clients/list 的 named_certs[{idx}] 不是 JSON 对象"
+            ))
+        })?;
+
+        let uuid = obj
+            .get("uuid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 的 named_certs[{idx}] 缺少非空字符串 uuid 字段"
+                ))
+            })?
+            .to_string();
+
+        if !seen_uuids.insert(uuid.to_ascii_lowercase()) {
+            return Err(WinHostError::ApolloApiError(format!(
+                "引擎 /api/clients/list 的 named_certs[{idx}] 存在重复 uuid: {uuid}"
+            )));
+        }
+
+        let perm_bits = obj
+            .get("perm")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 的 named_certs[{idx}] (uuid={uuid}) 缺少合法的 u32 整数 perm 字段"
+                ))
+            })?;
+
+        let name = match obj.get("name") {
+            None | Some(Value::Null) => DEFAULT_CLIENT_NAME.to_string(),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_CLIENT_NAME.to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }
+            Some(other) => {
+                return Err(WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 的 named_certs[{idx}] (uuid={uuid}) name 字段类型无效: {other}"
+                )));
+            }
+        };
+
+        let always_use_virtual_display = match obj.get("always_use_virtual_display") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 的 named_certs[{idx}] (uuid={uuid}) always_use_virtual_display 字段类型无效: {other}"
+                )));
+            }
+        };
+
+        let connected = match obj.get("connected") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 的 named_certs[{idx}] (uuid={uuid}) connected 字段类型无效: {other}"
+                )));
+            }
+        };
+
+        let spki_sha256 = match obj.get("spki_sha256") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(other) => {
+                return Err(WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 的 named_certs[{idx}] (uuid={uuid}) spki_sha256 字段类型无效: {other}"
+                )));
+            }
+        };
+
+        let paired_at = match obj.get("paired_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc)),
+            Some(other) => {
+                return Err(WinHostError::ApolloApiError(format!(
+                    "引擎 /api/clients/list 的 named_certs[{idx}] (uuid={uuid}) paired_at 字段类型无效: {other}"
+                )));
+            }
+        };
+
+        clients.push(PairedEngineClient {
+            uuid,
+            name,
+            permission: LinkPulsePermission::from_apollo_bits(perm_bits),
+            always_use_virtual_display,
+            connected,
+            spki_sha256,
+            paired_at,
+        });
+    }
+
+    Ok(clients)
+}
+
 fn check_bearer_http_status(
     route: &str,
     status: reqwest::StatusCode,
@@ -4006,5 +4111,85 @@ mod tests {
         file.cleanup();
         assert!(!path.exists(), "token file must be deleted after cleanup");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_clients_list_json_rejects_missing_array_and_missing_or_invalid_perm() {
+        // Valid payloads: empty array, parked perm=0, full_control perm, optional metadata omitted.
+        assert!(parse_clients_list_json(r#"{"status":true,"named_certs":[]}"#)
+            .expect("explicit empty named_certs array must succeed")
+            .is_empty());
+
+        let valid_body = serde_json::json!({
+            "status": true,
+            "named_certs": [
+                {
+                    "uuid": "client-parked",
+                    "perm": 0
+                },
+                {
+                    "uuid": "client-full",
+                    "name": "Studio Mac",
+                    "perm": LinkPulsePermission::full_control().to_apollo_bits(),
+                    "always_use_virtual_display": true,
+                    "connected": true,
+                    "spki_sha256": "spki-abc"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_clients_list_json(&valid_body).expect("valid clients list");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].uuid, "client-parked");
+        assert_eq!(parsed[0].name, DEFAULT_CLIENT_NAME);
+        assert_eq!(parsed[0].permission.to_apollo_bits(), 0);
+        assert_eq!(parsed[1].uuid, "client-full");
+        assert_eq!(parsed[1].permission, LinkPulsePermission::full_control());
+        assert!(parsed[1].always_use_virtual_display);
+        assert!(parsed[1].connected);
+
+        // Every malformed structure MUST fail closed with Err.
+        let invalid_cases = [
+            "",
+            "[]",
+            "null",
+            r#"{}"#,
+            r#"{"status":true}"#,
+            r#"{"status":true,"clients":[]}"#,
+            r#"{"status":true,"named_certs":null}"#,
+            r#"{"status":true,"named_certs":{}}"#,
+            r#"{"status":true,"named_certs":"[]"}"#,
+            r#"{"status":false,"named_certs":[]}"#,
+            r#"{"status":0,"named_certs":[]}"#,
+            r#"{"status":true,"named_certs":[null]}"#,
+            r#"{"status":true,"named_certs":[123]}"#,
+            r#"{"status":true,"named_certs":[{"perm":1}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"","perm":1}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"   ","perm":1}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":123,"perm":1}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1"}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":null}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":"65536"}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":-1}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1.5}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1.0}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":true}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":4294967296}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1,"name":99}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1,"connected":"yes"}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1,"always_use_virtual_display":1}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1,"spki_sha256":123}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1,"paired_at":123}]}"#,
+            r#"{"status":true,"named_certs":[{"uuid":"c1","perm":1},{"uuid":"C1","perm":2}]}"#,
+        ];
+
+        for raw in invalid_cases {
+            let err = parse_clients_list_json(raw)
+                .expect_err(&format!("malformed payload MUST return Err: {raw}"));
+            assert!(
+                matches!(err, WinHostError::ApolloApiError(_)),
+                "unexpected error variant for {raw}: {err:?}"
+            );
+        }
     }
 }

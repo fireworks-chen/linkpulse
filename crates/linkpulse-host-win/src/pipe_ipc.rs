@@ -14,7 +14,9 @@
 //!   - `TokenUser` actual Windows **SID** extracted and validated (rejecting Anonymous, Guest,
 //!     LocalService, NetworkService, AppPackage, and mismatched user SIDs)
 //!   - `TokenSessionId` cross-checked against both `GetNamedPipeClientSessionId` and the live
-//!     active physical console session ID (`WTSGetActiveConsoleSessionId`)
+//!     active physical console session ID (`WTSGetActiveConsoleSessionId`) at connection accept
+//!     AND refreshed live before every RPC request on long-lived pipe connections (immediately
+//!     rejecting the RPC and disconnecting the pipe upon Fast User Switching or session mismatch)
 //!   - Per-RPC method privilege policy enforced on every request (e.g. `host.shutdown` requires
 //!     LocalSystem or elevated High+ Administrator; `host.input.send_sas` requires active console
 //!     user or LocalSystem/Admin)
@@ -482,16 +484,28 @@ pub fn verify_client_identity_policy(
     Ok(())
 }
 
-/// Enforces per-RPC-method privilege policy for an authenticated Named Pipe caller.
-pub fn verify_rpc_method_policy(
+#[derive(Debug)]
+enum RpcAuthOutcome {
+    Allowed,
+    /// Caller's session/identity still matches the active console, but this specific RPC method
+    /// is denied by privilege tier or denylist (e.g. non-admin calling `host.shutdown`).
+    MethodDenied(HostControlError),
+    /// Caller's session or user identity no longer matches the live active console session/policy
+    /// (e.g. Fast User Switching or console detach). Reject the RPC AND disconnect immediately.
+    SessionMismatchDisconnect(HostControlError),
+}
+
+fn evaluate_rpc_auth(
     method: &str,
     caller: &PipeClientIdentity,
     policy: &PipeAuthPolicy,
-) -> Result<(), HostControlError> {
-    verify_client_identity_policy(caller, policy)?;
+) -> RpcAuthOutcome {
+    if let Err(err) = verify_client_identity_policy(caller, policy) {
+        return RpcAuthOutcome::SessionMismatchDisconnect(err);
+    }
 
     if policy.denied_methods.iter().any(|m| m == method) {
-        return Err(HostControlError::PermissionDenied(format!(
+        return RpcAuthOutcome::MethodDenied(HostControlError::PermissionDenied(format!(
             "策略明确禁止调用 RPC 方法 {method} (sid={}, session={})",
             caller.user_sid, caller.session_id
         )));
@@ -499,19 +513,19 @@ pub fn verify_rpc_method_policy(
 
     let Some(tier) = classify_rpc_method(method) else {
         // Unknown methods pass auth check so dispatcher returns standard JSON-RPC MethodNotFound (-32601).
-        return Ok(());
+        return RpcAuthOutcome::Allowed;
     };
 
     match tier {
-        RpcMethodPrivilege::ReadOnly => Ok(()),
+        RpcMethodPrivilege::ReadOnly => RpcAuthOutcome::Allowed,
         RpcMethodPrivilege::InteractiveControl => {
             // Interactive control is allowed for verified LocalSystem, elevated Administrators,
             // or the verified active-console user (already validated by verify_client_identity_policy).
-            Ok(())
+            RpcAuthOutcome::Allowed
         }
         RpcMethodPrivilege::SecureAttention => {
             if caller.is_verified_local_system() || caller.is_elevated_administrator() {
-                return Ok(());
+                return RpcAuthOutcome::Allowed;
             }
             // Non-admin caller invoking SendSAS MUST strictly match the active console session & user SID.
             let active_match = policy
@@ -522,9 +536,16 @@ pub fn verify_rpc_method_policy(
                 .as_deref()
                 .is_some_and(|exp| exp.eq_ignore_ascii_case(&caller.user_sid));
             if active_match && sid_match {
-                Ok(())
+                RpcAuthOutcome::Allowed
+            } else if !active_match {
+                RpcAuthOutcome::SessionMismatchDisconnect(HostControlError::PermissionDenied(
+                    format!(
+                        "拒绝非活动控制台会话调用 {method} (sid={}, session={}, active_console={:?})",
+                        caller.user_sid, caller.session_id, policy.active_console_session_id
+                    ),
+                ))
             } else {
-                Err(HostControlError::PermissionDenied(format!(
+                RpcAuthOutcome::MethodDenied(HostControlError::PermissionDenied(format!(
                     "拒绝非活动控制台主用户调用 {method} (sid={}, session={})",
                     caller.user_sid, caller.session_id
                 )))
@@ -535,9 +556,9 @@ pub fn verify_rpc_method_policy(
                 || caller.is_verified_local_system()
                 || caller.is_elevated_administrator()
             {
-                Ok(())
+                RpcAuthOutcome::Allowed
             } else {
-                Err(HostControlError::PermissionDenied(format!(
+                RpcAuthOutcome::MethodDenied(HostControlError::PermissionDenied(format!(
                     "RPC 方法 {method} 需要 LocalSystem 或提权管理员权限 (caller_sid={}, IL=0x{:04x}, admin={})",
                     caller.user_sid, caller.integrity_rid, caller.is_administrator
                 )))
@@ -546,12 +567,25 @@ pub fn verify_rpc_method_policy(
     }
 }
 
+/// Enforces per-RPC-method privilege policy for an authenticated Named Pipe caller.
+pub fn verify_rpc_method_policy(
+    method: &str,
+    caller: &PipeClientIdentity,
+    policy: &PipeAuthPolicy,
+) -> Result<(), HostControlError> {
+    match evaluate_rpc_auth(method, caller, policy) {
+        RpcAuthOutcome::Allowed => Ok(()),
+        RpcAuthOutcome::MethodDenied(err)
+        | RpcAuthOutcome::SessionMismatchDisconnect(err) => Err(err),
+    }
+}
+
 /// Dispatches a JSON-RPC 2.0 request across all `HOST_CONTRACT_VERSION = 1` methods.
 pub async fn dispatch_rpc_request(
     handler: &dyn HostControlContract,
     req: JsonRpcRequest,
 ) -> JsonRpcResponse {
-    dispatch_rpc_request_inner(handler, req, None).await
+    dispatch_rpc_request_inner(handler, req, None).await.0
 }
 
 /// Dispatches a JSON-RPC 2.0 request after verifying the per-RPC-method policy against
@@ -562,34 +596,56 @@ pub async fn dispatch_rpc_request_with_policy(
     caller: &PipeClientIdentity,
     policy: &PipeAuthPolicy,
 ) -> JsonRpcResponse {
-    dispatch_rpc_request_inner(handler, req, Some((caller, policy))).await
+    dispatch_rpc_request_inner(handler, req, Some((caller, policy)))
+        .await
+        .0
 }
 
 async fn dispatch_rpc_request_inner(
     handler: &dyn HostControlContract,
     req: JsonRpcRequest,
     auth: Option<(&PipeClientIdentity, &PipeAuthPolicy)>,
-) -> JsonRpcResponse {
+) -> (JsonRpcResponse, bool) {
     let id = req.id;
-    if req.jsonrpc != JSONRPC_VERSION {
-        return JsonRpcResponse::error(id, RPC_ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\"");
-    }
 
     if let Some((caller, policy)) = auth {
-        if let Err(err) = verify_rpc_method_policy(req.method.as_str(), caller, policy) {
-            tracing::warn!(
-                method = %req.method,
-                pid = caller.pid,
-                sid = %caller.user_sid,
-                session_id = caller.session_id,
-                error = %err,
-                "Blocked Named Pipe JSON-RPC request by per-method authorization policy"
-            );
-            return JsonRpcResponse::from_host_error(id, err);
+        match evaluate_rpc_auth(req.method.as_str(), caller, policy) {
+            RpcAuthOutcome::Allowed => {}
+            RpcAuthOutcome::MethodDenied(err) => {
+                tracing::warn!(
+                    method = %req.method,
+                    pid = caller.pid,
+                    sid = %caller.user_sid,
+                    session_id = caller.session_id,
+                    error = %err,
+                    "Blocked Named Pipe JSON-RPC request by per-method authorization policy"
+                );
+                return (JsonRpcResponse::from_host_error(id, err), false);
+            }
+            RpcAuthOutcome::SessionMismatchDisconnect(err) => {
+                tracing::warn!(
+                    method = %req.method,
+                    pid = caller.pid,
+                    sid = %caller.user_sid,
+                    session_id = caller.session_id,
+                    active_console_session_id = ?policy.active_console_session_id,
+                    expected_user_sid = ?policy.expected_user_sid,
+                    error = %err,
+                    "Disconnecting Named Pipe client after live console session/user mismatch"
+                );
+                return (JsonRpcResponse::from_host_error(id, err), true);
+            }
         }
     }
 
-    match req.method.as_str() {
+    if req.jsonrpc != JSONRPC_VERSION {
+        return (
+            JsonRpcResponse::error(id, RPC_ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\""),
+            false,
+        );
+    }
+
+    let resp = match req.method.as_str() {
         rpc_methods::GET_STATUS => encode_rpc_result(id, handler.status().await),
         rpc_methods::PROBE => match serde_json::from_value::<ProbeParams>(req.params) {
             Ok(p) => encode_rpc_result(id, handler.probe(p.allow_remote).await),
@@ -677,7 +733,8 @@ async fn dispatch_rpc_request_inner(
             RPC_ERR_METHOD_NOT_FOUND,
             format!("unknown host control method: {unknown}"),
         ),
-    }
+    };
+    (resp, false)
 }
 
 fn encode_rpc_result<T: Serialize>(
@@ -837,7 +894,14 @@ pub async fn serve_rpc_stream_with_limits<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    serve_rpc_stream_inner(stream, handler, max_frame_bytes, read_timeout, None).await;
+    serve_rpc_stream_inner::<S, fn() -> PipeAuthPolicy>(
+        stream,
+        handler,
+        max_frame_bytes,
+        read_timeout,
+        None,
+    )
+    .await;
 }
 
 /// Serves newline-delimited JSON-RPC 2.0 requests enforcing per-RPC-method authorization against
@@ -852,24 +916,53 @@ pub async fn serve_rpc_stream_with_caller<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    serve_rpc_stream_with_live_policy(
+        stream,
+        handler,
+        caller,
+        move || policy.clone(),
+        max_frame_bytes,
+        read_timeout,
+    )
+    .await;
+}
+
+/// Serves newline-delimited JSON-RPC 2.0 requests while refreshing the live active console
+/// session and authorization policy via `policy_provider` before every RPC request.
+///
+/// Whenever `policy_provider()` reveals a user switch, console detach, or session mismatch
+/// against the connected `caller`, the server immediately rejects that RPC with
+/// `PermissionDenied` and closes/disconnects the pipe stream.
+pub async fn serve_rpc_stream_with_live_policy<S, F>(
+    stream: S,
+    handler: Arc<dyn HostControlContract>,
+    caller: PipeClientIdentity,
+    policy_provider: F,
+    max_frame_bytes: usize,
+    read_timeout: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: FnMut() -> PipeAuthPolicy + Send,
+{
     serve_rpc_stream_inner(
         stream,
         handler,
         max_frame_bytes,
         read_timeout,
-        Some((caller, policy)),
+        Some((caller, policy_provider)),
     )
     .await;
 }
 
-async fn serve_rpc_stream_inner<S>(
+async fn serve_rpc_stream_inner<S, F>(
     stream: S,
     handler: Arc<dyn HostControlContract>,
     max_frame_bytes: usize,
     read_timeout: Duration,
-    auth: Option<(PipeClientIdentity, PipeAuthPolicy)>,
+    mut auth: Option<(PipeClientIdentity, F)>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: FnMut() -> PipeAuthPolicy + Send,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
@@ -882,21 +975,40 @@ async fn serve_rpc_stream_inner<S>(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let resp = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-                    Ok(req) => match auth.as_ref() {
-                        Some((caller, policy)) => {
-                            dispatch_rpc_request_with_policy(handler.as_ref(), req, caller, policy)
+                let (resp, should_disconnect) =
+                    match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+                        Ok(req) => match auth.as_mut() {
+                            Some((caller, policy_provider)) => {
+                                let live_policy = policy_provider();
+                                dispatch_rpc_request_inner(
+                                    handler.as_ref(),
+                                    req,
+                                    Some((caller, &live_policy)),
+                                )
                                 .await
+                            }
+                            None => (dispatch_rpc_request(handler.as_ref(), req).await, false),
+                        },
+                        Err(err) => {
+                            let disconnect =
+                                auth.as_mut().is_some_and(|(caller, policy_provider)| {
+                                    let live_policy = policy_provider();
+                                    verify_client_identity_policy(caller, &live_policy).is_err()
+                                });
+                            (
+                                JsonRpcResponse::error(
+                                    Value::Null,
+                                    RPC_ERR_PARSE,
+                                    format!("invalid JSON-RPC 2.0 request: {err}"),
+                                ),
+                                disconnect,
+                            )
                         }
-                        None => dispatch_rpc_request(handler.as_ref(), req).await,
-                    },
-                    Err(err) => JsonRpcResponse::error(
-                        Value::Null,
-                        RPC_ERR_PARSE,
-                        format!("invalid JSON-RPC 2.0 request: {err}"),
-                    ),
-                };
+                    };
                 if write_json_line(&mut write_half, &resp).await.is_err() {
+                    break;
+                }
+                if should_disconnect {
                     break;
                 }
             }
@@ -1020,8 +1132,38 @@ pub async fn serve_named_pipe_with_sddl(
 
 /// Starts the Windows Named Pipe JSON-RPC 2.0 server with explicit SDDL, concurrency limit,
 /// maximum frame size, and per-request read timeout.
+///
+/// Every accepted connection refreshes the live active console session & user SID via
+/// `WTSGetActiveConsoleSessionId()` / `WTSQueryUserToken()` at accept time AND before every
+/// subsequent RPC request on that pipe connection, immediately disconnecting on session switch.
 #[cfg(target_os = "windows")]
 pub async fn serve_named_pipe_with_options(
+    pipe_name: String,
+    sddl: String,
+    handler: Arc<dyn HostControlContract>,
+    shutdown: watch::Receiver<bool>,
+    max_concurrent_connections: usize,
+    max_frame_bytes: usize,
+    read_timeout: Duration,
+) -> Result<(), HostControlError> {
+    serve_named_pipe_with_policy_provider(
+        pipe_name,
+        sddl,
+        handler,
+        shutdown,
+        max_concurrent_connections,
+        max_frame_bytes,
+        read_timeout,
+        resolve_runtime_pipe_auth_policy,
+    )
+    .await
+}
+
+/// Starts the Windows Named Pipe JSON-RPC 2.0 server using a live `policy_provider` invoked both
+/// when accepting a peer and before every RPC request on that long-lived connection.
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_named_pipe_with_policy_provider<F>(
     pipe_name: String,
     sddl: String,
     handler: Arc<dyn HostControlContract>,
@@ -1029,7 +1171,12 @@ pub async fn serve_named_pipe_with_options(
     max_concurrent_connections: usize,
     max_frame_bytes: usize,
     read_timeout: Duration,
-) -> Result<(), HostControlError> {
+    policy_provider: F,
+) -> Result<(), HostControlError>
+where
+    F: Fn() -> PipeAuthPolicy + Send + Sync + 'static,
+{
+    let policy_provider = Arc::new(policy_provider);
     let conn_semaphore = Arc::new(Semaphore::new(max_concurrent_connections.max(1)));
     let mut server = create_pipe_server_instance(&pipe_name, &sddl, true)?;
     tracing::info!(
@@ -1077,11 +1224,13 @@ pub async fn serve_named_pipe_with_options(
                         server = create_pipe_server_instance(&pipe_name, &sddl, false)?;
                         let conn_handler = Arc::clone(&handler);
                         let pipe_label = pipe_name.clone();
+                        let conn_policy_provider = Arc::clone(&policy_provider);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let (caller_identity, auth_policy) =
-                                match verify_named_pipe_client(&connected) {
-                                    Ok((identity, policy)) => {
+                            let initial_policy = conn_policy_provider();
+                            let caller_identity =
+                                match verify_named_pipe_client_with_policy(&connected, &initial_policy) {
+                                    Ok(identity) => {
                                         tracing::debug!(
                                             pipe = %pipe_label,
                                             client_pid = identity.pid,
@@ -1091,7 +1240,7 @@ pub async fn serve_named_pipe_with_options(
                                             admin = identity.is_administrator,
                                             "Accepted verified Named Pipe client"
                                         );
-                                        (identity, policy)
+                                        identity
                                     }
                                     Err(err) => {
                                         tracing::warn!(
@@ -1103,11 +1252,11 @@ pub async fn serve_named_pipe_with_options(
                                         return;
                                     }
                                 };
-                            serve_rpc_stream_with_caller(
+                            serve_rpc_stream_with_live_policy(
                                 connected,
                                 conn_handler,
                                 caller_identity,
-                                auth_policy,
+                                move || conn_policy_provider(),
                                 max_frame_bytes,
                                 read_timeout,
                             )
@@ -1139,6 +1288,24 @@ pub async fn serve_named_pipe_with_options(
     _max_frame_bytes: usize,
     _read_timeout: Duration,
 ) -> Result<(), HostControlError> {
+    Err(HostControlError::Unsupported)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_named_pipe_with_policy_provider<F>(
+    _pipe_name: String,
+    _sddl: String,
+    _handler: Arc<dyn HostControlContract>,
+    _shutdown: watch::Receiver<bool>,
+    _max_concurrent_connections: usize,
+    _max_frame_bytes: usize,
+    _read_timeout: Duration,
+    _policy_provider: F,
+) -> Result<(), HostControlError>
+where
+    F: Fn() -> PipeAuthPolicy + Send + Sync + 'static,
+{
     Err(HostControlError::Unsupported)
 }
 
@@ -1440,8 +1607,11 @@ pub fn current_process_user_sid() -> Result<String, HostControlError> {
     Ok(identity.user_sid)
 }
 
+/// Queries the live Windows active physical console session (`WTSGetActiveConsoleSessionId`)
+/// and active console user SID (`WTSQueryUserToken`, falling back to the current process's own
+/// SID only in non-SYSTEM dev/test mode when running in that active console session).
 #[cfg(target_os = "windows")]
-fn resolve_runtime_pipe_auth_policy() -> PipeAuthPolicy {
+pub fn resolve_runtime_pipe_auth_policy() -> PipeAuthPolicy {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -1474,7 +1644,10 @@ fn resolve_runtime_pipe_auth_policy() -> PipeAuthPolicy {
         if let Ok(self_id) =
             inspect_process_token_identity(unsafe { GetCurrentProcess() }, std::process::id())
         {
-            if !self_id.is_local_system && !is_disallowed_user_sid(&self_id.user_sid) {
+            if !self_id.is_local_system
+                && !is_disallowed_user_sid(&self_id.user_sid)
+                && active_console_session_id == Some(self_id.session_id)
+            {
                 expected_user_sid = Some(self_id.user_sid);
             }
         }
@@ -1484,9 +1657,10 @@ fn resolve_runtime_pipe_auth_policy() -> PipeAuthPolicy {
 }
 
 #[cfg(target_os = "windows")]
-fn verify_named_pipe_client(
+fn verify_named_pipe_client_with_policy(
     pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
-) -> Result<(PipeClientIdentity, PipeAuthPolicy), HostControlError> {
+    policy: &PipeAuthPolicy,
+) -> Result<PipeClientIdentity, HostControlError> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Pipes::{
@@ -1532,9 +1706,8 @@ fn verify_named_pipe_client(
         )));
     }
 
-    let policy = resolve_runtime_pipe_auth_policy();
-    verify_client_identity_policy(&identity, &policy)?;
-    Ok((identity, policy))
+    verify_client_identity_policy(&identity, policy)?;
+    Ok(identity)
 }
 
 #[cfg(target_os = "windows")]
@@ -2112,6 +2285,414 @@ mod tests {
 
         drop(client_io);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_stream_disconnects_immediately_when_caller_session_mismatches_policy() {
+        let handler: Arc<dyn HostControlContract> =
+            Arc::new(linkpulse_core::NoopHostControl::default());
+        let user = sample_console_user(); // session 1
+        // Active console has switched to session 2!
+        let switched_policy = PipeAuthPolicy::production_default(
+            Some(2),
+            Some("S-1-5-21-1111111111-2222222222-3333333333-1002".to_string()),
+        );
+
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(serve_rpc_stream_with_caller(
+            server_io,
+            handler,
+            user,
+            switched_policy,
+            MAX_RPC_FRAME_BYTES,
+            Duration::from_secs(5),
+        ));
+
+        let err = call_rpc_stream::<_, Value>(&mut client_io, rpc_methods::SEND_SAS, json!({}))
+            .await
+            .expect_err("mismatched session must be rejected");
+        assert!(matches!(err, HostControlError::PermissionDenied(_)));
+
+        // Server MUST disconnect immediately without waiting for client drop or read timeout!
+        tokio::time::timeout(Duration::from_millis(500), server_task)
+            .await
+            .expect("server MUST disconnect stream immediately on session mismatch")
+            .unwrap();
+    }
+
+    struct SpyHostControl {
+        sensitive_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SpyHostControl {
+        fn new() -> Self {
+            Self {
+                sensitive_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn sensitive_call_count(&self) -> usize {
+            self.sensitive_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostControlContract for SpyHostControl {
+        async fn status(&self) -> Result<linkpulse_proto::HostRuntimeStatus, HostControlError> {
+            Ok(linkpulse_proto::HostRuntimeStatus::default())
+        }
+
+        async fn probe(
+            &self,
+            _allow_remote: bool,
+        ) -> Result<linkpulse_proto::HostRuntimeStatus, HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(linkpulse_proto::HostRuntimeStatus::default())
+        }
+
+        async fn set_allow_remote(
+            &self,
+            _allow: bool,
+        ) -> Result<linkpulse_proto::HostRuntimeStatus, HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(linkpulse_proto::HostRuntimeStatus::default())
+        }
+
+        async fn issue_engine_otp(
+            &self,
+            _client_name: &str,
+        ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(HostControlError::Unsupported)
+        }
+
+        async fn submit_engine_pin(
+            &self,
+            _pin: &str,
+            _client_name: &str,
+        ) -> Result<(), HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn list_clients(
+            &self,
+        ) -> Result<Vec<linkpulse_proto::PairedEngineClient>, HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+
+        async fn update_client_permission(
+            &self,
+            _uuid: &str,
+            _perm: LinkPulsePermission,
+            _always_vdisp: bool,
+        ) -> Result<(), HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn send_sas(&self) -> Result<(), HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn open_permission_settings(
+            &self,
+            _kind: PermissionKind,
+        ) -> Result<(), HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn verify_client_permission(
+            &self,
+            _uuid: &str,
+            _expected: LinkPulsePermission,
+        ) -> Result<bool, HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
+
+        async fn isolate_engine(
+            &self,
+            _reason: &str,
+        ) -> Result<linkpulse_proto::HostRuntimeStatus, HostControlError> {
+            self.sensitive_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(linkpulse_proto::HostRuntimeStatus::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn long_lived_rpc_stream_rejects_sensitive_rpcs_and_disconnects_on_session_switch() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+
+        let sensitive_cases: [(&str, Value); 11] = [
+            (rpc_methods::SEND_SAS, json!({})),
+            (rpc_methods::SET_ALLOW_REMOTE, json!({ "allow": false })),
+            (rpc_methods::LIST_CLIENTS, json!({})),
+            (
+                rpc_methods::UPDATE_CLIENT_PERMISSION,
+                json!({
+                    "uuid": "client-1",
+                    "permission": LinkPulsePermission::view_only(),
+                    "always_use_virtual_display": false
+                }),
+            ),
+            (
+                RPC_METHOD_VERIFY_CLIENT_PERMISSION,
+                json!({
+                    "uuid": "client-1",
+                    "permission": LinkPulsePermission::view_only()
+                }),
+            ),
+            (rpc_methods::REVOKE_CLIENT, json!({ "uuid": "client-1" })),
+            (rpc_methods::ISSUE_OTP, json!({ "client_name": "Peer" })),
+            (
+                rpc_methods::SUBMIT_PIN,
+                json!({ "pin": "1234", "client_name": "Peer" }),
+            ),
+            (rpc_methods::SHUTDOWN, json!({})),
+            (rpc_methods::DISCONNECT_SESSION, json!({ "uuid": null })),
+            (RPC_METHOD_ISOLATE_ENGINE, json!({ "reason": "test" })),
+        ];
+
+        for (method, params) in sensitive_cases {
+            let spy = Arc::new(SpyHostControl::new());
+            let handler: Arc<dyn HostControlContract> = spy.clone();
+
+            // Even an elevated Administrator in Session 1 MUST be rejected and disconnected once
+            // Fast User Switching moves the active physical console to Session 2!
+            let mut caller = sample_console_user();
+            caller.integrity_rid = SECURITY_MANDATORY_HIGH_RID;
+            caller.is_administrator = true;
+
+            let initial_policy =
+                PipeAuthPolicy::production_default(Some(1), Some(caller.user_sid.clone()));
+            let live_policy = Arc::new(Mutex::new(initial_policy.clone()));
+            let refresh_count = Arc::new(AtomicUsize::new(0));
+
+            let policy_for_srv = Arc::clone(&live_policy);
+            let refreshes_for_srv = Arc::clone(&refresh_count);
+            let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+            let server_task = tokio::spawn(serve_rpc_stream_with_live_policy(
+                server_io,
+                handler,
+                caller,
+                move || {
+                    refreshes_for_srv.fetch_add(1, Ordering::SeqCst);
+                    policy_for_srv.lock().unwrap().clone()
+                },
+                MAX_RPC_FRAME_BYTES,
+                Duration::from_secs(5),
+            ));
+
+            // 1. While Session 1 is active, RPC on the long-lived stream succeeds.
+            let st: linkpulse_proto::HostRuntimeStatus =
+                call_rpc_stream(&mut client_io, rpc_methods::GET_STATUS, json!({}))
+                    .await
+                    .expect("initial get_status while session 1 active");
+            assert_eq!(st.contract_version, linkpulse_proto::HOST_CONTRACT_VERSION);
+            assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+
+            // 2. Simulate Fast User Switching: active console changes to Session 2 / User B.
+            *live_policy.lock().unwrap() = PipeAuthPolicy::production_default(
+                Some(2),
+                Some("S-1-5-21-1111111111-2222222222-3333333333-1002".to_string()),
+            );
+
+            // 3. Sensitive RPC on the SAME long-lived stream MUST be rejected with PermissionDenied
+            //    and MUST NEVER reach the underlying handler!
+            let err = call_rpc_stream::<_, Value>(&mut client_io, method, params)
+                .await
+                .expect_err(&format!("{method} MUST be rejected after console session switch"));
+            assert!(
+                matches!(err, HostControlError::PermissionDenied(_)),
+                "method={method}: expected PermissionDenied, got {err:?}"
+            );
+            assert_eq!(
+                spy.sensitive_call_count(),
+                0,
+                "method={method}: handler MUST NOT execute after session switch"
+            );
+            assert_eq!(
+                refresh_count.load(Ordering::SeqCst),
+                2,
+                "method={method}: policy provider MUST be refreshed before every RPC"
+            );
+
+            // 4. Server MUST close/disconnect the stream immediately (without client drop).
+            tokio::time::timeout(Duration::from_millis(500), server_task)
+                .await
+                .expect(&format!("{method}: server MUST disconnect immediately"))
+                .unwrap();
+
+            // 5. Even if console switches BACK to Session 1, the old connection is already dead.
+            *live_policy.lock().unwrap() = initial_policy;
+            let after_err =
+                call_rpc_stream::<_, Value>(&mut client_io, rpc_methods::GET_STATUS, json!({}))
+                    .await
+                    .expect_err("disconnected stream must not accept further RPCs");
+            assert!(
+                matches!(after_err, HostControlError::Ipc(_)),
+                "method={method}: expected Ipc disconnect error, got {after_err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn long_lived_rpc_stream_handles_same_session_user_switch_console_detach_and_localsystem() {
+        use std::sync::Mutex;
+
+        // A. Same session ID (1), but logged-in user SID switches from User A to User B -> disconnect.
+        {
+            let spy = Arc::new(SpyHostControl::new());
+            let handler: Arc<dyn HostControlContract> = spy.clone();
+            let user_a = sample_console_user();
+            let live_policy = Arc::new(Mutex::new(PipeAuthPolicy::production_default(
+                Some(1),
+                Some(user_a.user_sid.clone()),
+            )));
+            let policy_srv = Arc::clone(&live_policy);
+            let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+            let server_task = tokio::spawn(serve_rpc_stream_with_live_policy(
+                server_io,
+                handler,
+                user_a,
+                move || policy_srv.lock().unwrap().clone(),
+                MAX_RPC_FRAME_BYTES,
+                Duration::from_secs(5),
+            ));
+
+            let _: linkpulse_proto::HostRuntimeStatus =
+                call_rpc_stream(&mut client_io, rpc_methods::GET_STATUS, json!({}))
+                    .await
+                    .expect("initial call succeeds");
+
+            // User B logs into session 1
+            *live_policy.lock().unwrap() = PipeAuthPolicy::production_default(
+                Some(1),
+                Some("S-1-5-21-1111111111-2222222222-3333333333-1002".to_string()),
+            );
+
+            let err =
+                call_rpc_stream::<_, Value>(&mut client_io, rpc_methods::ISSUE_OTP, json!({ "client_name": "Peer" }))
+                    .await
+                    .expect_err("user SID switch must reject RPC");
+            assert!(matches!(err, HostControlError::PermissionDenied(_)));
+            assert_eq!(spy.sensitive_call_count(), 0);
+            tokio::time::timeout(Duration::from_millis(500), server_task)
+                .await
+                .expect("must disconnect on user SID switch")
+                .unwrap();
+        }
+
+        // B. Console detaches (active_console_session_id -> None) -> disconnect.
+        {
+            let spy = Arc::new(SpyHostControl::new());
+            let handler: Arc<dyn HostControlContract> = spy.clone();
+            let user_a = sample_console_user();
+            let live_policy = Arc::new(Mutex::new(PipeAuthPolicy::production_default(
+                Some(1),
+                Some(user_a.user_sid.clone()),
+            )));
+            let policy_srv = Arc::clone(&live_policy);
+            let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+            let server_task = tokio::spawn(serve_rpc_stream_with_live_policy(
+                server_io,
+                handler,
+                user_a,
+                move || policy_srv.lock().unwrap().clone(),
+                MAX_RPC_FRAME_BYTES,
+                Duration::from_secs(5),
+            ));
+
+            let _: linkpulse_proto::HostRuntimeStatus =
+                call_rpc_stream(&mut client_io, rpc_methods::GET_STATUS, json!({}))
+                    .await
+                    .expect("initial call succeeds");
+
+            *live_policy.lock().unwrap() = PipeAuthPolicy::production_default(None, None);
+
+            let err =
+                call_rpc_stream::<_, Value>(&mut client_io, rpc_methods::SEND_SAS, json!({}))
+                    .await
+                    .expect_err("console detach must reject RPC");
+            assert!(matches!(err, HostControlError::PermissionDenied(_)));
+            assert_eq!(spy.sensitive_call_count(), 0);
+            tokio::time::timeout(Duration::from_millis(500), server_task)
+                .await
+                .expect("must disconnect on console detach")
+                .unwrap();
+        }
+
+        // C. Verified LocalSystem caller continues operating cleanly across console switches.
+        {
+            let handler: Arc<dyn HostControlContract> = Arc::new(SpyHostControl::new());
+            let sys = sample_system_caller();
+            let live_policy = Arc::new(Mutex::new(PipeAuthPolicy::production_default(
+                Some(1),
+                Some("S-1-5-21-1111111111-2222222222-3333333333-1001".to_string()),
+            )));
+            let policy_srv = Arc::clone(&live_policy);
+            let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+            let server_task = tokio::spawn(serve_rpc_stream_with_live_policy(
+                server_io,
+                handler,
+                sys,
+                move || policy_srv.lock().unwrap().clone(),
+                MAX_RPC_FRAME_BYTES,
+                Duration::from_secs(5),
+            ));
+
+            let _: linkpulse_proto::HostRuntimeStatus =
+                call_rpc_stream(&mut client_io, rpc_methods::GET_STATUS, json!({}))
+                    .await
+                    .expect("LocalSystem initial call");
+            *live_policy.lock().unwrap() = PipeAuthPolicy::production_default(
+                Some(2),
+                Some("S-1-5-21-1111111111-2222222222-3333333333-1002".to_string()),
+            );
+            let _: Value =
+                call_rpc_stream(&mut client_io, rpc_methods::SEND_SAS, json!({}))
+                    .await
+                    .expect("LocalSystem remains authorized across user switch");
+
+            drop(client_io);
+            let _ = tokio::time::timeout(Duration::from_secs(1), server_task).await;
+        }
     }
 
     #[cfg(target_os = "windows")]
