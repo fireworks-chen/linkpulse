@@ -7,6 +7,8 @@ import {
   getLastRedeemedAssist,
   isClientLockCorruptedError,
   isClientLockedError,
+  normalizeControllerSpki,
+  normalizeToolPermission,
   onClientLockRejected,
   onClientLockStatusUpdated,
   tauriBridge,
@@ -16,12 +18,14 @@ import {
 } from "../lib/tauriBridge";
 import {
   DEFAULT_TOOL_CAPABILITIES,
+  TOOL_PERMISSION_NONE,
   type AssistRedeemRequest,
   type AssistRedeemResponse,
   type AuthResponse,
   type AuthSessionState,
   type ClientLockStatus,
   type ConnectionState,
+  type DesktopPreferences,
   type DeviceInfo,
   type DiagnosticNotice,
   type HostCapabilities,
@@ -41,6 +45,7 @@ import {
   type SessionStatusEvent,
   type SessionStatusPhase,
   type ToolCapabilities,
+  type ToolPermission,
   type WolExecutedEvent,
 } from "../types";
 import type {
@@ -465,6 +470,7 @@ export interface RedeemedAssistState {
 
 export interface DesktopStoreState extends DesktopStoreSnapshot {
   redeemedAssist: RedeemedAssistState | null;
+  controllerToolConsent: Record<string, ToolPermission>;
 }
 
 export interface DesktopStoreDeps {
@@ -524,7 +530,19 @@ export interface DesktopStore {
   setClientLockStatus: (status: ClientLockStatus | null) => void;
   handleSessionStatus: (payload: SessionStatusEvent) => SessionEventApplyResult;
   handleSessionEnded: (payload: SessionEndedEvent) => SessionEventApplyResult;
-  respondToIncomingLanPair: (requestId: string, decision: LanPairDecision) => Promise<void>;
+  respondToIncomingLanPair: (
+    requestId: string,
+    decision: LanPairDecision,
+    toolPermission?: ToolPermission | null
+  ) => Promise<void>;
+  updateControllerToolConsent: (
+    controllerSpkiSha256: string,
+    tools: ToolPermission
+  ) => Promise<DesktopPreferences>;
+  setControllerToolConsentLocal: (
+    controllerSpkiSha256: string,
+    tools: ToolPermission | null
+  ) => void;
   setAllowRemote: (allow: boolean) => Promise<LocalHostState>;
   refreshDevices: () => Promise<DeviceInfo[]>;
   refreshPartnerFavorites: () => Promise<PartnerFavorite[]>;
@@ -560,6 +578,7 @@ function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopSto
     activeSession: null,
     activeGrant: null,
     redeemedAssist: null,
+    controllerToolConsent: {},
     connection: null,
     incomingLanPair: null,
     lastWolEvent: null,
@@ -1771,21 +1790,92 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     await cancelConnection();
   };
 
-  const respondToIncomingLanPair = async (
-    requestId: string,
-    decision: LanPairDecision
-  ): Promise<void> => {
+  const setControllerToolConsentLocal = (
+    controllerSpkiSha256: string,
+    tools: ToolPermission | null
+  ): void => {
+    const key = normalizeControllerSpki(controllerSpkiSha256);
+    if (!key) return;
+    setState((prev) => {
+      const nextConsent = { ...prev.controllerToolConsent };
+      if (tools === null) {
+        delete nextConsent[key];
+      } else {
+        nextConsent[key] = normalizeToolPermission(tools);
+      }
+      return {
+        ...prev,
+        controllerToolConsent: nextConsent,
+      };
+    });
+  };
+
+  const updateControllerToolConsent = async (
+    controllerSpkiSha256: string,
+    tools: ToolPermission
+  ): Promise<DesktopPreferences> => {
+    const key = normalizeControllerSpki(controllerSpkiSha256);
+    if (!key) {
+      throw new Error("缺少有效的控制端 SPKI 证书指纹，无法更新工具权限");
+    }
+    const normalizedTools = normalizeToolPermission(tools);
     try {
-      await bridge.respondLanPair(requestId, decision);
+      const updatedPrefs = await bridge.desktopPrefsUpdate({
+        controller_tool_consent: {
+          controller_spki_sha256: key,
+          tools: normalizedTools,
+        },
+      });
+      setState((prev) => ({
+        ...prev,
+        desktopPrefs: updatedPrefs,
+        controllerToolConsent: {
+          ...prev.controllerToolConsent,
+          [key]: normalizedTools,
+        },
+      }));
+      return updatedPrefs;
     } catch (err) {
       reportClientLockRejection(err);
       throw err;
     }
-    setState((prev) => ({
-      ...prev,
-      incomingLanPair:
-        prev.incomingLanPair?.request_id === requestId ? null : prev.incomingLanPair,
-    }));
+  };
+
+  const respondToIncomingLanPair = async (
+    requestId: string,
+    decision: LanPairDecision,
+    toolPermission?: ToolPermission | null
+  ): Promise<void> => {
+    const effectiveTools: ToolPermission =
+      decision.action === "reject"
+        ? { ...TOOL_PERMISSION_NONE }
+        : normalizeToolPermission(toolPermission);
+    const matchingSpki =
+      snapshot.incomingLanPair?.request_id === requestId
+        ? normalizeControllerSpki(snapshot.incomingLanPair.client_spki_sha256)
+        : null;
+    try {
+      await bridge.respondLanPair(requestId, decision, effectiveTools);
+    } catch (err) {
+      reportClientLockRejection(err);
+      throw err;
+    }
+    setState((prev) => {
+      const nextConsent = { ...prev.controllerToolConsent };
+      if (matchingSpki) {
+        if (decision.action === "reject") {
+          delete nextConsent[matchingSpki];
+        } else {
+          nextConsent[matchingSpki] = { ...effectiveTools };
+        }
+      }
+      return {
+        ...prev,
+        controllerToolConsent: nextConsent,
+        incomingLanPair:
+          prev.incomingLanPair?.request_id === requestId ? null : prev.incomingLanPair,
+      };
+    });
   };
 
   const setAllowRemote = async (allow: boolean): Promise<LocalHostState> => {
@@ -2046,6 +2136,8 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     handleSessionStatus,
     handleSessionEnded,
     respondToIncomingLanPair,
+    updateControllerToolConsent,
+    setControllerToolConsentLocal,
     setAllowRemote,
     refreshDevices,
     refreshPartnerFavorites,

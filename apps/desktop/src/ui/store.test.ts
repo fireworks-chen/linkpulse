@@ -37,6 +37,7 @@ import {
   isTauriRuntime,
   portForwardList,
   resetBrowserPreviewState,
+  respondLanPair,
   sendHostSas,
   startRemoteSession,
   subscribeEngineEvents,
@@ -65,6 +66,7 @@ import {
   type PartnerFavorite,
   type SessionGrant,
   type SessionRequest,
+  type ToolPermission,
   type TrustedHostRecord,
 } from "../types";
 import {
@@ -1745,6 +1747,181 @@ describe("DesktopStore C15 account isolation, immediate clear on identity change
     expect(store.getSnapshot().favorites).toEqual([]);
     expect(store.getSnapshot().deviceRemarks).toEqual({});
     expect(store.getSnapshot().loading).toBe(false);
+
+    store.dispose();
+  });
+});
+
+describe("C03 host-side explicit tool consent (respond_lan_pair & desktop_prefs_update)", () => {
+  it("defaults respondLanPair toolPermission to TOOL_PERMISSION_NONE, forwards explicit toggled tools, and forces none on reject", async () => {
+    setTauriWindowMock(true);
+    invokeMock.mockResolvedValue(undefined);
+
+    // 1. Omitted toolPermission -> strictly TOOL_PERMISSION_NONE (least-privilege default).
+    await respondLanPair("req-default-1", { action: "approve_full_control" });
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "respond_lan_pair", {
+      requestId: "req-default-1",
+      decision: { action: "approve_full_control" },
+      toolPermission: TOOL_PERMISSION_NONE,
+      tool_permission: TOOL_PERMISSION_NONE,
+    });
+
+    // 2. Explicit toggled subset -> forwarded verbatim to respond_lan_pair.
+    const explicitTools: ToolPermission = {
+      ...TOOL_PERMISSION_NONE,
+      clipboard_read: true,
+      file_upload: true,
+      terminal: true,
+    };
+    await respondLanPair("req-explicit-2", { action: "approve_view_only" }, explicitTools);
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "respond_lan_pair", {
+      requestId: "req-explicit-2",
+      decision: { action: "approve_view_only" },
+      toolPermission: explicitTools,
+      tool_permission: explicitTools,
+    });
+
+    // 3. Reject decision -> always forces TOOL_PERMISSION_NONE even if caller passed enabled flags.
+    await respondLanPair("req-reject-3", { action: "reject" }, TOOL_PERMISSION_ALL);
+    expect(invokeMock).toHaveBeenNthCalledWith(3, "respond_lan_pair", {
+      requestId: "req-reject-3",
+      decision: { action: "reject" },
+      toolPermission: TOOL_PERMISSION_NONE,
+      tool_permission: TOOL_PERMISSION_NONE,
+    });
+  });
+
+  it("propagates explicit tool consent through DesktopStore.respondToIncomingLanPair and updates controllerToolConsent", async () => {
+    const respondSpy = vi.fn(async () => {});
+    const { bridge, getHandlers } = createMockBridge({
+      respondLanPair: respondSpy,
+    });
+    const store = createDesktopStore({ bridge });
+    await store.start();
+    const handlers = getHandlers();
+
+    const spki = "SPKI-AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+    handlers.onLanPairIncoming?.({
+      request_id: "pair-req-42",
+      client_device_id: "mac-ctrl-1",
+      client_name: "MacBook Pro",
+      client_os: "macos",
+      client_spki_sha256: spki,
+      sas_code: "619402",
+      requested_permission: "full_control",
+      expires_at: "2027-01-01T00:00:00.000Z",
+    });
+
+    const chosenTools: ToolPermission = {
+      ...TOOL_PERMISSION_NONE,
+      clipboard_write: true,
+      file_download: true,
+      port_mapping: true,
+    };
+    await store.respondToIncomingLanPair(
+      "pair-req-42",
+      { action: "approve_full_control" },
+      chosenTools
+    );
+
+    expect(respondSpy).toHaveBeenCalledWith(
+      "pair-req-42",
+      { action: "approve_full_control" },
+      chosenTools
+    );
+    expect(store.getSnapshot().incomingLanPair).toBeNull();
+    expect(store.getSnapshot().controllerToolConsent[spki.toLowerCase()]).toEqual(chosenTools);
+
+    // Rejecting a subsequent request clears cached consent and forces TOOL_PERMISSION_NONE.
+    handlers.onLanPairIncoming?.({
+      request_id: "pair-req-43",
+      client_device_id: "mac-ctrl-1",
+      client_name: "MacBook Pro",
+      client_os: "macos",
+      client_spki_sha256: spki,
+      sas_code: "837120",
+      requested_permission: "full_control",
+      expires_at: "2027-01-01T00:00:00.000Z",
+    });
+    await store.respondToIncomingLanPair("pair-req-43", { action: "reject" }, TOOL_PERMISSION_ALL);
+    expect(respondSpy).toHaveBeenLastCalledWith(
+      "pair-req-43",
+      { action: "reject" },
+      TOOL_PERMISSION_NONE
+    );
+    expect(store.getSnapshot().controllerToolConsent[spki.toLowerCase()]).toBeUndefined();
+
+    store.dispose();
+  });
+
+  it("updates controller_tool_consent via desktop_prefs_update matching Rust ControllerToolConsentPatch", async () => {
+    setTauriWindowMock(true);
+    const spki = "spki-11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+    const tools: ToolPermission = {
+      ...TOOL_PERMISSION_NONE,
+      clipboard_read: true,
+      file_upload: true,
+      port_mapping: true,
+    };
+    const fakePrefs = {
+      theme: "light" as const,
+      close_to_tray: true,
+      close_action: "hide_to_tray" as const,
+      auto_start: false,
+      prevent_sleep_when_hosted: true,
+      allow_wol: true,
+      auto_update: true,
+      drag_file_send_float: true,
+      detect_clipboard_device_id: false,
+      receive_dir: "~/Downloads/LinkPulse",
+      allow_assist: true,
+      allow_same_account: true,
+      allow_assist_file_transfer: false,
+      assist_code_mode: "temporary" as const,
+      proxy_protocol: "none" as const,
+      proxy_host: "127.0.0.1",
+      proxy_port: null,
+      shortcuts: [],
+      local_only_keys: [],
+      win_key_map: "Command" as const,
+      alt_key_map: "Option" as const,
+    };
+    invokeMock.mockResolvedValueOnce(fakePrefs);
+
+    await desktopPrefsUpdate({
+      controller_tool_consent: {
+        controller_spki_sha256: spki,
+        tools,
+      },
+    });
+    expect(invokeMock).toHaveBeenCalledWith("desktop_prefs_update", {
+      patch: {
+        controller_tool_consent: {
+          controller_spki_sha256: spki,
+          tools,
+        },
+      },
+    });
+
+    // Store helper normalizes SPKI, calls bridge.desktopPrefsUpdate, and stores consent.
+    const updatePrefsSpy = vi.fn(async () => fakePrefs);
+    const { bridge } = createMockBridge({
+      desktopPrefsUpdate: updatePrefsSpy,
+    });
+    const store = createDesktopStore({ bridge });
+
+    await store.updateControllerToolConsent(spki.toUpperCase(), tools);
+    expect(updatePrefsSpy).toHaveBeenCalledWith({
+      controller_tool_consent: {
+        controller_spki_sha256: spki,
+        tools,
+      },
+    });
+    expect(store.getSnapshot().controllerToolConsent[spki]).toEqual(tools);
+
+    // Rejects blank SPKI fail-closed without calling IPC.
+    await expect(store.updateControllerToolConsent("   ", tools)).rejects.toThrow("SPKI");
+    expect(updatePrefsSpy).toHaveBeenCalledTimes(1);
 
     store.dispose();
   });

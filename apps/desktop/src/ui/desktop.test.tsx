@@ -121,9 +121,12 @@ import { SettingsDialog } from "../components/SettingsDialog";
 import {
   DEFAULT_LOCAL_HOST,
   DEFAULT_SERVER_URL,
+  desktopPrefsUpdate,
   EXISTING_TAURI_COMMANDS,
+  HOST_TOOL_CONSENT_OPTIONS,
   isTauriRuntime,
   resetBrowserPreviewState,
+  respondLanPair,
   V3_TAURI_COMMANDS,
   type DesktopBridge,
   type EngineEventHandlers,
@@ -131,6 +134,7 @@ import {
 import {
   FULL_CONTROL_PERMISSION,
   TOOL_PERMISSION_ALL,
+  TOOL_PERMISSION_NONE,
   VIEW_ONLY_PERMISSION,
   type HostCapabilities,
   type HostDegradationCode,
@@ -139,6 +143,7 @@ import {
   type PairedEngineClient,
   type SessionGrant,
   type SessionRequest,
+  type ToolPermission,
   type TrustedHostRecord,
 } from "../types";
 import { AppShell } from "./AppShell";
@@ -163,13 +168,25 @@ import SendFloatDefault, {
 } from "./SendFloat";
 import { createDesktopStore } from "./store";
 import type { AppNavActions, MockDevice } from "./types";
-import { ConnectionOverlays, StartAssistPage } from "./pages/AssistConnectPages";
+import {
+  ConnectionOverlays,
+  createDefaultLanPairToolConsent,
+  StartAssistPage,
+  submitLanPairDecisionAction,
+  toggleLanPairToolConsent,
+} from "./pages/AssistConnectPages";
 import { DeviceDetailPage } from "./pages/DevicePages";
 import {
   RemoteSessionPage,
   shouldRenderWebViewSessionPreview,
 } from "./pages/SessionToolsPages";
-import { LoginAccountPage, SettingsPage } from "./pages/SettingsAuthMobilePages";
+import {
+  LoginAccountPage,
+  resolveTrustedClientToolConsent,
+  saveControllerToolConsentAction,
+  SettingsPage,
+  toggleTrustedClientToolConsent,
+} from "./pages/SettingsAuthMobilePages";
 
 // Static raw source snapshots evaluated by Vite/Vitest without needing @types/node.
 const PRODUCTION_DESKTOP_SOURCES = import.meta.glob<string>(
@@ -1420,5 +1437,246 @@ describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts
     expect(backendLockedHtml).toContain("客户端当前已锁定");
 
     lockStore.dispose();
+  });
+});
+
+// ===========================================================================
+// 5. C03 Explicit Host-Side Tool Consent (LAN Pairing Dialog & Settings UI)
+// ===========================================================================
+
+describe("C03 explicit host-side tool consent in LAN pairing dialog and settings trusted devices UI", () => {
+  it("renders all 6 least-privilege tool checkboxes unchecked by default in LAN pairing dialog and passes explicit toggled ToolPermission into respond_lan_pair", async () => {
+    setTauriWindowMock(true);
+    invokeMock.mockResolvedValue(undefined);
+
+    const { bridge, getHandlers } = createMockBridge({
+      respondLanPair,
+    });
+    const pairStore = createDesktopStore({ bridge });
+    await pairStore.start();
+
+    const incomingSpki =
+      "spki-99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa";
+    getHandlers().onLanPairIncoming?.({
+      request_id: "lan-pair-req-c03",
+      client_device_id: "mac-pro-ctrl",
+      client_name: "MacBook Pro (Controller)",
+      client_os: "macos",
+      client_spki_sha256: incomingSpki,
+      sas_code: "528419",
+      requested_permission: "full_control",
+      expires_at: "2027-01-01T00:00:00.000Z",
+    });
+
+    const html = renderWithProviders(
+      createElement(ConnectionOverlays, { nav: makeNav(), store: pairStore }),
+      makeUiContext()
+    );
+
+    expect(html).toContain('data-testid="lan-pair-tool-consent"');
+    expect(html).toContain("主机工具显式授权（默认全部关闭）");
+    expect(HOST_TOOL_CONSENT_OPTIONS).toHaveLength(6);
+
+    // Verify all 6 required checkboxes are rendered and ALL default to unchecked (TOOL_PERMISSION_NONE).
+    for (const opt of HOST_TOOL_CONSENT_OPTIONS) {
+      expect(html).toContain(opt.label);
+      const tagMatch = html.match(
+        new RegExp(`<input[^>]*data-testid="lan-pair-tool-${opt.key}"[^>]*>`)
+      );
+      expect(tagMatch, `missing checkbox for ${opt.key}`).not.toBeNull();
+      expect(tagMatch?.[0]).toContain('type="checkbox"');
+      expect(tagMatch?.[0]).not.toContain("checked");
+    }
+
+    // Default state helper strictly equals TOOL_PERMISSION_NONE.
+    let selected = createDefaultLanPairToolConsent();
+    expect(selected).toEqual(TOOL_PERMISSION_NONE);
+
+    // Host explicitly enables clipboard_read, file_upload, and terminal only.
+    selected = toggleLanPairToolConsent(selected, "clipboard_read", true);
+    selected = toggleLanPairToolConsent(selected, "file_upload", true);
+    selected = toggleLanPairToolConsent(selected, "terminal", true);
+    const expectedTools: ToolPermission = {
+      clipboard_read: true,
+      clipboard_write: false,
+      file_upload: true,
+      file_download: false,
+      terminal: true,
+      port_mapping: false,
+    };
+    expect(selected).toEqual(expectedTools);
+
+    // Submitting approval invokes real Tauri command "respond_lan_pair" with explicit ToolPermission.
+    await submitLanPairDecisionAction(
+      pairStore,
+      "lan-pair-req-c03",
+      { action: "approve_full_control" },
+      selected
+    );
+
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith("respond_lan_pair", {
+      requestId: "lan-pair-req-c03",
+      decision: { action: "approve_full_control" },
+      toolPermission: expectedTools,
+      tool_permission: expectedTools,
+    });
+    expect(pairStore.getSnapshot().controllerToolConsent[incomingSpki]).toEqual(expectedTools);
+    expect(pairStore.getSnapshot().incomingLanPair).toBeNull();
+
+    pairStore.dispose();
+  });
+
+  it("renders trusted-client tool consent checkboxes defaulting to TOOL_PERMISSION_NONE and invokes desktop_prefs_update with controller_tool_consent for the chosen controller SPKI", async () => {
+    setTauriWindowMock(true);
+    const returnedPrefs = {
+      theme: "light" as const,
+      close_to_tray: true,
+      close_action: "hide_to_tray" as const,
+      auto_start: false,
+      prevent_sleep_when_hosted: true,
+      allow_wol: true,
+      auto_update: true,
+      drag_file_send_float: true,
+      detect_clipboard_device_id: false,
+      receive_dir: "~/Downloads/LinkPulse",
+      allow_assist: true,
+      allow_same_account: true,
+      allow_assist_file_transfer: false,
+      assist_code_mode: "temporary" as const,
+      proxy_protocol: "none" as const,
+      proxy_host: "127.0.0.1",
+      proxy_port: null,
+      shortcuts: [],
+      local_only_keys: [],
+      win_key_map: "Command" as const,
+      alt_key_map: "Option" as const,
+    };
+    invokeMock.mockResolvedValue(returnedPrefs);
+
+    const { bridge } = createMockBridge({ desktopPrefsUpdate });
+    const settingsStore = createDesktopStore({ bridge });
+    const uiCtx = makeUiContext({
+      updateDesktopPrefs: vi.fn(async (patch) => {
+        await desktopPrefsUpdate(patch);
+      }),
+    });
+
+    const chosenClient = uiCtx.trustedClientsState[0];
+    const chosenSpki = chosenClient.spki_sha256!;
+
+    const securityHtml = renderWithProviders(
+      createElement(SettingsPage, {
+        nav: makeNav({ route: { kind: "settings", tab: "security" } }),
+        initialTab: "security",
+        store: settingsStore,
+      }),
+      uiCtx
+    );
+
+    expect(securityHtml).toContain(`data-testid="trusted-client-tool-consent-${chosenClient.uuid}"`);
+    expect(securityHtml).toContain("主机工具显式授权（:48191）");
+    expect(securityHtml).toContain("默认全部关闭");
+    expect(securityHtml).toContain("保存工具授权");
+
+    // All 6 tool checkboxes for the paired controller default to unchecked (TOOL_PERMISSION_NONE).
+    for (const opt of HOST_TOOL_CONSENT_OPTIONS) {
+      const tagMatch = securityHtml.match(
+        new RegExp(
+          `<input[^>]*data-testid="trusted-client-tool-${chosenClient.uuid}-${opt.key}"[^>]*>`
+        )
+      );
+      expect(tagMatch, `missing settings checkbox for ${opt.key}`).not.toBeNull();
+      expect(tagMatch?.[0]).toContain('type="checkbox"');
+      expect(tagMatch?.[0]).not.toContain("checked");
+    }
+
+    // Toggle explicit consent for chosen controller SPKI and save via updateDesktopPrefs -> desktop_prefs_update.
+    let draft = resolveTrustedClientToolConsent(
+      settingsStore.getSnapshot().controllerToolConsent,
+      chosenSpki
+    );
+    expect(draft).toEqual(TOOL_PERMISSION_NONE);
+
+    draft = toggleTrustedClientToolConsent(draft, "clipboard_write", true);
+    draft = toggleTrustedClientToolConsent(draft, "file_download", true);
+    draft = toggleTrustedClientToolConsent(draft, "port_mapping", true);
+
+    const expectedTools: ToolPermission = {
+      clipboard_read: false,
+      clipboard_write: true,
+      file_upload: false,
+      file_download: true,
+      terminal: false,
+      port_mapping: true,
+    };
+
+    await saveControllerToolConsentAction(
+      uiCtx.updateDesktopPrefs,
+      chosenSpki,
+      draft,
+      settingsStore
+    );
+
+    expect(uiCtx.updateDesktopPrefs).toHaveBeenCalledWith({
+      controller_tool_consent: {
+        controller_spki_sha256: chosenSpki,
+        tools: expectedTools,
+      },
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "desktop_prefs_update", {
+      patch: {
+        controller_tool_consent: {
+          controller_spki_sha256: chosenSpki,
+          tools: expectedTools,
+        },
+      },
+    });
+    expect(settingsStore.getSnapshot().controllerToolConsent[chosenSpki]).toEqual(expectedTools);
+
+    // Re-rendering SettingsPage reflects the persisted 3 enabled tools for that controller only.
+    const updatedHtml = renderWithProviders(
+      createElement(SettingsPage, {
+        nav: makeNav({ route: { kind: "settings", tab: "security" } }),
+        initialTab: "security",
+        store: settingsStore,
+      }),
+      uiCtx
+    );
+    expect(updatedHtml).toContain("已开放 3 项");
+    for (const opt of HOST_TOOL_CONSENT_OPTIONS) {
+      const tagMatch = updatedHtml.match(
+        new RegExp(
+          `<input[^>]*data-testid="trusted-client-tool-${chosenClient.uuid}-${opt.key}"[^>]*>`
+        )
+      );
+      expect(tagMatch).not.toBeNull();
+      if (expectedTools[opt.key]) {
+        expect(tagMatch?.[0]).toContain("checked");
+      } else {
+        expect(tagMatch?.[0]).not.toContain("checked");
+      }
+    }
+
+    // Resetting back to least-privilege sends TOOL_PERMISSION_NONE through desktop_prefs_update.
+    await saveControllerToolConsentAction(
+      uiCtx.updateDesktopPrefs,
+      chosenSpki,
+      { ...TOOL_PERMISSION_NONE },
+      settingsStore
+    );
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "desktop_prefs_update", {
+      patch: {
+        controller_tool_consent: {
+          controller_spki_sha256: chosenSpki,
+          tools: TOOL_PERMISSION_NONE,
+        },
+      },
+    });
+    expect(settingsStore.getSnapshot().controllerToolConsent[chosenSpki]).toEqual(
+      TOOL_PERMISSION_NONE
+    );
+
+    settingsStore.dispose();
   });
 });
