@@ -59,7 +59,20 @@ impl WindowsPlayerInner {
 
         let (hwnd_raw, d3d_device, ui_thread) = spawn_win32_ui_thread(Arc::clone(&shared))?;
         let decoder = VideoDecoder::new(d3d_device, width, height);
-        let audio = WasapiAudioPlayer::new(true)?;
+        let audio = match WasapiAudioPlayer::new(true) {
+            Ok(audio) => audio,
+            Err(err) => {
+                // Clean up the already-created Win32 window and UI thread before returning Err so
+                // startup failures never leak an orphan native window or D3D11 SwapChain.
+                drop(decoder);
+                shared.closed.store(true, Ordering::Release);
+                post_ui_message(hwnd_raw, WM_APP_CLOSE);
+                if thread::current().id() != ui_thread.thread().id() {
+                    let _ = ui_thread.join();
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             shared,
@@ -181,27 +194,55 @@ impl Drop for WindowsPlayerInner {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
+    #[cfg(target_pointer_width = "64")]
     use std::mem::{offset_of, size_of};
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, RECT, REGDB_E_CLASSNOTREG, S_FALSE, S_OK};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::CreateEventW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, WINDOW_EX_STYLE,
+        WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    };
 
     use super::audio_wasapi::{
-        probe_opus_decoder, OpusAudioDecoder, PcmRingBuffer, MAX_BUFFER_FRAMES,
+        probe_opus_decoder, OpusAudioDecoder, PcmRingBuffer, WakeupEventSlot, MAX_BUFFER_FRAMES,
         TARGET_BUFFER_FRAMES,
     };
-    use super::d3d11::probe_d3d11_pipeline;
-    use super::decoder_d3d11va::{
-        probe_mf_h264_mft, AvBufferRef, AvCodecContext71, AvD3d11VaDeviceContext, AvFrame71,
-        AvHwDeviceContext71, AvPacket71,
+    use super::d3d11::{
+        create_d3d11_device, probe_d3d11_pipeline, probe_shader_clamping_and_1to1_sharpness,
+        D3d11Renderer, PresentOutcome, SendD3d11Device,
     };
+    #[cfg(target_pointer_width = "64")]
+    use super::decoder_d3d11va::{
+        extract_audio_frame_to_stereo_f32, is_ffmpeg_d3d11va_available, run_eagain_resend_loop,
+        AvBufferRef, AvChannelLayout, AvCodecContext71, AvD3d11VaDeviceContext, AvFrame71,
+        AvHwDeviceContext71, AvPacket71, FfmpegOpusDecoder, AV_CHANNEL_ORDER_NATIVE,
+        AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P,
+    };
+    use super::decoder_d3d11va::{probe_mf_h264_mft, MfH264Decoder};
     use super::hud_d2d::{
-        probe_d2d_hud_resources, HudButton, HudHoverController, HudLayout, HUD_TRIGGER_ZONE_DIP,
+        probe_d2d_hud_resources, HudButton, HudHoverController, HudLayout, HudRenderState,
+        HUD_TRIGGER_ZONE_DIP,
     };
     use super::input_raw::{
-        normalize_win32_vk, KeyStateTracker, LockFreeKeyRing, RawHookKeyEvent, Win32InputManager,
+        normalize_win32_vk, HookKeyDecision, HookKeyFilter, KeyStateTracker, LockFreeKeyRing,
+        RawHookKeyEvent, Win32InputManager,
     };
-    use super::window::compute_initial_client_size;
+    use super::window::{
+        compute_initial_client_size, compute_initial_window_rect, decide_dpi_change_rect,
+        post_ui_message, spawn_win32_ui_thread, SharedWindowState, WM_APP_CLOSE,
+    };
     use crate::{
-        PlayerInputEvent, KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED,
-        KEY_MODIFIER_SHIFT,
+        NativePlayerConfig, NativePlayerError, NativeVideoCodec, PlayerInputEvent,
+        KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED, KEY_MODIFIER_SHIFT,
     };
 
     #[test]
@@ -356,33 +397,536 @@ mod tests {
     #[test]
     fn probe_ffmpeg_abi_layout_and_mf_h264_fallback() {
         // Verify x86_64 Windows LLP64 FFmpeg 7.1 struct offsets match upstream headers exactly.
-        assert_eq!(offset_of!(AvBufferRef, data), size_of::<usize>());
-        assert_eq!(offset_of!(AvHwDeviceContext71, hwctx), 16);
-        assert_eq!(offset_of!(AvD3d11VaDeviceContext, device), 0);
-        assert_eq!(offset_of!(AvPacket71, data), 24);
-        assert_eq!(offset_of!(AvPacket71, size), 32);
-        assert_eq!(offset_of!(AvPacket71, flags), 40);
-        assert_eq!(offset_of!(AvFrame71, data), 0);
-        assert_eq!(offset_of!(AvFrame71, linesize), 64);
-        assert_eq!(offset_of!(AvFrame71, width), 104);
-        assert_eq!(offset_of!(AvFrame71, height), 108);
-        assert_eq!(offset_of!(AvFrame71, nb_samples), 112);
-        assert_eq!(offset_of!(AvFrame71, format), 116);
-        assert_eq!(offset_of!(AvFrame71, color_range), 296);
-        assert_eq!(offset_of!(AvFrame71, colorspace), 308);
-        assert_eq!(offset_of!(AvCodecContext71, opaque), 48);
-        assert_eq!(offset_of!(AvCodecContext71, flags), 64);
-        assert_eq!(offset_of!(AvCodecContext71, get_format), 192);
-        assert_eq!(offset_of!(AvCodecContext71, sample_rate), 344);
-        assert_eq!(offset_of!(AvCodecContext71, sample_fmt), 348);
-        assert_eq!(offset_of!(AvCodecContext71, ch_layout), 352);
-        assert_eq!(offset_of!(AvCodecContext71, err_recognition), 528);
-        assert_eq!(offset_of!(AvCodecContext71, hw_frames_ctx), 552);
-        assert_eq!(offset_of!(AvCodecContext71, hw_device_ctx), 560);
-        assert_eq!(offset_of!(AvCodecContext71, thread_count), 656);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(offset_of!(AvBufferRef, data), size_of::<usize>());
+            assert_eq!(offset_of!(AvHwDeviceContext71, hwctx), 16);
+            assert_eq!(offset_of!(AvD3d11VaDeviceContext, device), 0);
+            assert_eq!(offset_of!(AvPacket71, data), 24);
+            assert_eq!(offset_of!(AvPacket71, size), 32);
+            assert_eq!(offset_of!(AvPacket71, flags), 40);
+            assert_eq!(offset_of!(AvFrame71, data), 0);
+            assert_eq!(offset_of!(AvFrame71, linesize), 64);
+            assert_eq!(offset_of!(AvFrame71, width), 104);
+            assert_eq!(offset_of!(AvFrame71, height), 108);
+            assert_eq!(offset_of!(AvFrame71, nb_samples), 112);
+            assert_eq!(offset_of!(AvFrame71, format), 116);
+            assert_eq!(offset_of!(AvFrame71, color_range), 296);
+            assert_eq!(offset_of!(AvFrame71, colorspace), 308);
+            assert_eq!(offset_of!(AvFrame71, ch_layout), 408);
+            assert_eq!(offset_of!(AvCodecContext71, opaque), 48);
+            assert_eq!(offset_of!(AvCodecContext71, flags), 64);
+            assert_eq!(offset_of!(AvCodecContext71, get_format), 192);
+            assert_eq!(offset_of!(AvCodecContext71, sample_rate), 344);
+            assert_eq!(offset_of!(AvCodecContext71, sample_fmt), 348);
+            assert_eq!(offset_of!(AvCodecContext71, ch_layout), 352);
+            assert_eq!(offset_of!(AvCodecContext71, err_recognition), 528);
+            assert_eq!(offset_of!(AvCodecContext71, hw_frames_ctx), 552);
+            assert_eq!(offset_of!(AvCodecContext71, hw_device_ctx), 560);
+            assert_eq!(offset_of!(AvCodecContext71, thread_count), 656);
+        }
 
         // Verify built-in Media Foundation H.264 MFT initializes and enforces NeedIdr gating.
         let _ =
             probe_mf_h264_mft().expect("Media Foundation H.264 MFT fallback probe should succeed");
+    }
+
+    #[test]
+    fn test_shader_rgss_clamping_and_1to1_sharpness() {
+        probe_shader_clamping_and_1to1_sharpness()
+            .expect("HLSL uv_scale RGSS clamping and 1:1 sharp single-tap sampling should pass");
+    }
+
+    #[test]
+    fn test_d3d11_tdr_rebuild_releases_old_swapchain_before_recreating() {
+        unsafe extern "system" fn test_wnd_proc(
+            hwnd: windows::Win32::Foundation::HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let hmod = GetModuleHandleW(PCWSTR::null()).expect("GetModuleHandleW");
+            let hinst = HINSTANCE(hmod.0);
+            let cls_name = w!("LinkPulseD3d11TdrTestWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                cls_name,
+                w!("LinkPulseTdrTest"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                256,
+                256,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW for TDR test");
+
+            let rendered = Arc::new(AtomicU64::new(0));
+            let mut renderer = D3d11Renderer::new(hwnd, 256, 256, 96.0, Arc::clone(&rendered))
+                .expect("initial D3d11Renderer::new should succeed");
+            let hud = HudRenderState::new("tdr-test".to_string(), 1920, 1080, 60, false);
+            assert_eq!(
+                renderer.render_and_present(None, &hud),
+                PresentOutcome::Presented
+            );
+
+            // Rebuilding twice on the exact same HWND MUST succeed (no DXGI_ERROR_INVALID_CALL).
+            let _dev1 = renderer
+                .rebuild_after_device_lost()
+                .expect("first TDR rebuild on same HWND should succeed");
+            assert_eq!(
+                renderer.render_and_present(None, &hud),
+                PresentOutcome::Presented
+            );
+            let _dev2 = renderer
+                .rebuild_after_device_lost()
+                .expect("second TDR rebuild on same HWND should succeed");
+            assert_eq!(
+                renderer.render_and_present(None, &hud),
+                PresentOutcome::Presented
+            );
+
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn test_mf_h264_cross_thread_create_decode_and_drop_preserves_caller_com() {
+        let (device, _ctx, _is_warp) = create_d3d11_device().expect("create D3D11 device");
+        let d3d_dev = SendD3d11Device::new(device);
+
+        // Create MF H.264 decoder on Thread A (simulating native video callback thread).
+        let create_thread = thread::spawn(move || {
+            let tid_a = thread::current().id();
+            let res = MfH264Decoder::new(1920, 1080, &d3d_dev);
+            (tid_a, res)
+        });
+        let (tid_a, mf_res) = create_thread.join().expect("Thread A join");
+        let mut mf = match mf_res {
+            Ok(m) => m,
+            Err(NativePlayerError::InitFailed(msg))
+                if msg.contains("0x80040154")
+                    || msg.contains(&format!("{:08X}", REGDB_E_CLASSNOTREG.0 as u32)) =>
+            {
+                // Minimal Windows Server CI lacking CLSID_CMSH264DecoderMFT.
+                return;
+            }
+            Err(err) => panic!("MfH264Decoder::new unexpectedly failed: {err}"),
+        };
+
+        let worker_tid = mf.worker_thread_id();
+        assert_ne!(worker_tid, tid_a, "MF worker must run on its own dedicated thread");
+
+        // Decode SPS+PPS and flush on Thread B.
+        let decode_thread = thread::spawn(move || {
+            let tid_b = thread::current().id();
+            assert_ne!(mf.worker_thread_id(), tid_b);
+            let h264_params: &[u8] = &[
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02,
+                0x27, 0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
+                0xF0, 0x3C, 0x60, 0xC6, 0x58, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB,
+                0x22, 0xC0,
+            ];
+            let _ = mf.decode(h264_params, 1000).expect("MF decode on Thread B");
+            mf.flush();
+            (tid_b, mf)
+        });
+        let (tid_b, mf) = decode_thread.join().expect("Thread B join");
+        assert_ne!(worker_tid, tid_b);
+
+        // Drop on Thread C which owns an STA COM apartment (simulating Tokio/UI thread).
+        // If MfH264Decoder::drop erroneously called CoUninitialize on Thread C, Thread C's STA
+        // refcount would be decremented to 0 and the subsequent CoInitializeEx would return S_OK
+        // instead of S_FALSE.
+        let drop_thread = thread::spawn(move || unsafe {
+            let tid_c = thread::current().id();
+            assert_ne!(mf.worker_thread_id(), tid_c);
+            let hr1 = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert_eq!(hr1, S_OK, "fresh Thread C STA init should return S_OK");
+
+            drop(mf);
+
+            let hr2 = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            assert_eq!(
+                hr2, S_FALSE,
+                "Thread C STA apartment must remain initialized after dropping MfH264Decoder"
+            );
+            CoUninitialize();
+            CoUninitialize();
+        });
+        drop_thread.join().expect("Thread C join");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_ffmpeg_opus_mono_stereo_and_multichannel_safe_extraction() {
+        unsafe {
+            let make_frame = |format: i32,
+                              nb_samples: i32,
+                              nb_channels: i32,
+                              d0: *mut u8,
+                              d1: *mut u8,
+                              ls0: i32|
+             -> AvFrame71 {
+                let mut f: AvFrame71 = std::mem::zeroed();
+                f.data[0] = d0;
+                f.data[1] = d1;
+                f.linesize[0] = ls0;
+                f.nb_samples = nb_samples;
+                f.format = format;
+                f.ch_layout = AvChannelLayout {
+                    order: AV_CHANNEL_ORDER_NATIVE,
+                    nb_channels,
+                    u_mask_or_map: 0,
+                    opaque: ptr::null_mut(),
+                };
+                f
+            };
+
+            // 1. Packed FLT mono (1 ch) -> safely duplicates to stereo without OOB read.
+            let mut mono_flt = [0.25f32, -0.5, 0.75];
+            let f_mono_flt = make_frame(
+                AV_SAMPLE_FMT_FLT,
+                3,
+                1,
+                mono_flt.as_mut_ptr() as *mut u8,
+                ptr::null_mut(),
+                (mono_flt.len() * size_of::<f32>()) as i32,
+            );
+            let mut out = Vec::new();
+            assert_eq!(extract_audio_frame_to_stereo_f32(&f_mono_flt, 2, &mut out), 3);
+            assert_eq!(out, vec![0.25, 0.25, -0.5, -0.5, 0.75, 0.75]);
+
+            // 2. Planar FLTP mono (1 ch, data[1] == NULL!) -> safely duplicates data[0].
+            let f_mono_fltp = make_frame(
+                AV_SAMPLE_FMT_FLTP,
+                3,
+                1,
+                mono_flt.as_mut_ptr() as *mut u8,
+                ptr::null_mut(),
+                (mono_flt.len() * size_of::<f32>()) as i32,
+            );
+            out.clear();
+            assert_eq!(extract_audio_frame_to_stereo_f32(&f_mono_fltp, 2, &mut out), 3);
+            assert_eq!(out, vec![0.25, 0.25, -0.5, -0.5, 0.75, 0.75]);
+
+            // 3. Packed FLT 6-channel (5.1) -> safely slices first 2 channels per frame.
+            let mut surround_flt = [
+                0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, // frame 0
+                -0.1, -0.2, 0.9, 0.9, 0.9, 0.9, // frame 1
+            ];
+            let f_51_flt = make_frame(
+                AV_SAMPLE_FMT_FLT,
+                2,
+                6,
+                surround_flt.as_mut_ptr() as *mut u8,
+                ptr::null_mut(),
+                (surround_flt.len() * size_of::<f32>()) as i32,
+            );
+            out.clear();
+            assert_eq!(extract_audio_frame_to_stereo_f32(&f_51_flt, 2, &mut out), 2);
+            assert_eq!(out, vec![0.1, 0.2, -0.1, -0.2]);
+
+            // 4. Packed S16 mono + Planar S16P mono + undersized linesize guard.
+            let mut mono_s16 = [16384i16, -16384i16];
+            let f_mono_s16 = make_frame(
+                AV_SAMPLE_FMT_S16,
+                2,
+                1,
+                mono_s16.as_mut_ptr() as *mut u8,
+                ptr::null_mut(),
+                4,
+            );
+            out.clear();
+            assert_eq!(extract_audio_frame_to_stereo_f32(&f_mono_s16, 2, &mut out), 2);
+            assert_eq!(out, vec![0.5, 0.5, -0.5, -0.5]);
+
+            let f_mono_s16p = make_frame(
+                AV_SAMPLE_FMT_S16P,
+                2,
+                1,
+                mono_s16.as_mut_ptr() as *mut u8,
+                ptr::null_mut(),
+                4,
+            );
+            out.clear();
+            assert_eq!(extract_audio_frame_to_stereo_f32(&f_mono_s16p, 2, &mut out), 2);
+            assert_eq!(out, vec![0.5, 0.5, -0.5, -0.5]);
+
+            let f_bad_ls = make_frame(
+                AV_SAMPLE_FMT_FLT,
+                3,
+                2,
+                mono_flt.as_mut_ptr() as *mut u8,
+                ptr::null_mut(),
+                4, // too small for 3 * 2 * 4 = 24 bytes
+            );
+            out.clear();
+            assert_eq!(extract_audio_frame_to_stereo_f32(&f_bad_ls, 2, &mut out), 0);
+            assert!(out.is_empty());
+        }
+
+        if std::env::var_os("LINKPULSE_FFMPEG_DIR").is_some() {
+            assert!(
+                is_ffmpeg_d3d11va_available(),
+                "LINKPULSE_FFMPEG_DIR is set so FFmpeg 7.1 D3D11VA/libopus DLLs must load"
+            );
+        }
+
+        // If real FFmpeg 7.1 DLLs are available, also decode a real mono Opus packet through a
+        // mono-configured FfmpegOpusDecoder and verify 960 stereo frames (L == R) with zero crash.
+        if is_ffmpeg_d3d11va_available() {
+            let dec_default = OpusAudioDecoder::new().expect("OpusAudioDecoder init");
+            assert!(
+                matches!(dec_default.backend_label(), "libopus" | "opus"),
+                "expected FFmpeg Opus backend when FFmpeg DLLs are loaded, got {}",
+                dec_default.backend_label()
+            );
+            let mut mono_dec = FfmpegOpusDecoder::try_new_with_channels(1)
+                .expect("mono FfmpegOpusDecoder init should succeed");
+            let opus_20ms_mono: &[u8] = &[0xF8, 0xFF, 0xFE];
+            let mut out = Vec::new();
+            let frames = mono_dec
+                .decode_packet_f32(opus_20ms_mono, &mut out)
+                .expect("mono Opus packet should decode safely");
+            assert_eq!(frames, 960);
+            assert_eq!(out.len(), 960 * 2);
+            for pair in out.chunks_exact(2) {
+                assert_eq!(pair[0], pair[1], "mono duplication must keep L == R");
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_ffmpeg_eagain_drains_and_resends_same_packet() {
+        // Case 1: send returns AVERROR(EAGAIN) (-11) twice while output queue drains, then accepts
+        // the exact same packet on attempt 3 (never dropping the IDR/video packet!).
+        let mut send_calls = 0usize;
+        let mut drain_calls = 0usize;
+        let res = run_eagain_resend_loop(
+            || {
+                send_calls += 1;
+                if send_calls <= 2 {
+                    -11
+                } else {
+                    0
+                }
+            },
+            || {
+                drain_calls += 1;
+                1
+            },
+            |e| e,
+        );
+        assert!(res.is_ok(), "EAGAIN retry loop must succeed after draining: {res:?}");
+        assert_eq!(send_calls, 3);
+        assert_eq!(drain_calls, 3);
+
+        // Case 2: decoder stuck returning EAGAIN with 0 drained frames fails immediately (no hang).
+        let mut stuck_sends = 0usize;
+        let res_stuck = run_eagain_resend_loop(
+            || {
+                stuck_sends += 1;
+                -11
+            },
+            || 0,
+            |e| e,
+        );
+        assert!(res_stuck.is_err());
+        assert_eq!(stuck_sends, 1);
+
+        // Case 3: decoder endlessly returns EAGAIN even while draining hits the bounded retry cap.
+        let mut cap_sends = 0usize;
+        let res_cap = run_eagain_resend_loop(
+            || {
+                cap_sends += 1;
+                -11
+            },
+            || 1,
+            |e| e,
+        );
+        assert!(res_cap.is_err());
+        assert_eq!(cap_sends, 9);
+    }
+
+    #[test]
+    fn test_hook_key_filter_alt_tab_chords_and_hud_mouse_lock_button() {
+        let filter = HookKeyFilter::new();
+
+        // 1. Alt+Tab into window: LAlt (0xA4) was already held before focus.
+        filter.reset_with_preexisting(&[0xA4]);
+        // Auto-repeat KEY_DOWN while still holding Alt must pass through (not consumed).
+        assert_eq!(filter.evaluate(0xA4, true), HookKeyDecision::PassThrough);
+        // Releasing Alt must pass through so local OS never gets stuck Alt!
+        assert_eq!(filter.evaluate(0xA4, false), HookKeyDecision::PassThrough);
+
+        // 2. Orphan KEY_UP without matching consumed KEY_DOWN must pass through.
+        assert_eq!(filter.evaluate(0xA2, false), HookKeyDecision::PassThrough);
+        assert_eq!(filter.evaluate(0x41, false), HookKeyDecision::PassThrough);
+
+        // 3. Normal key pressed & released while focused is forwarded and consumed.
+        assert_eq!(
+            filter.evaluate(0x41, true),
+            HookKeyDecision::ForwardAndConsume
+        );
+        assert_eq!(
+            filter.evaluate(0x41, false),
+            HookKeyDecision::ForwardAndConsume
+        );
+
+        // 4. Modifier pressed while focused: DOWN consumed, UP forwarded AND passed through so
+        // local modifier state can never stick.
+        assert_eq!(
+            filter.evaluate(0xA4, true),
+            HookKeyDecision::ForwardAndConsume
+        );
+        assert_eq!(
+            filter.evaluate(0xA4, false),
+            HookKeyDecision::ForwardAndPassThrough
+        );
+
+        // 5. Win key pressed while focused: both DOWN and UP consumed so Start menu won't open.
+        assert_eq!(
+            filter.evaluate(0x5B, true),
+            HookKeyDecision::ForwardAndConsume
+        );
+        assert_eq!(
+            filter.evaluate(0x5B, false),
+            HookKeyDecision::ForwardAndConsume
+        );
+
+        // 6. Ctrl+Alt+Shift+Z triggers mouse-lock chord; releasing modifiers flushes all 3.
+        let mut tracker = KeyStateTracker::new();
+        let _ = tracker.record_key(0xA2, false, true); // LCtrl
+        let _ = tracker.record_key(0xA4, false, true); // LAlt
+        let _ = tracker.record_key(0xA0, false, true); // LShift
+        assert!(tracker.is_mouse_lock_chord(0x5A, true)); // 'Z'
+        assert!(tracker.is_escape_chord(0x51, true)); // 'Q'
+        let ups = tracker.release_all_pressed();
+        assert_eq!(ups.len(), 3);
+        assert!(ups
+            .iter()
+            .all(|e| matches!(e, PlayerInputEvent::Key { pressed: false, .. })));
+
+        // 7. HUD layout includes MouseLockToggle button and hit-tests accurately.
+        let layout = HudLayout::compute(1280.0, false);
+        let mx = (layout.mouse_lock_btn.left + layout.mouse_lock_btn.right) * 0.5;
+        let my = (layout.mouse_lock_btn.top + layout.mouse_lock_btn.bottom) * 0.5;
+        assert_eq!(layout.hit_test_button(mx, my), Some(HudButton::MouseLockToggle));
+    }
+
+    #[test]
+    fn test_wasapi_wakeup_slot_concurrent_signal_and_close_is_race_free() {
+        let slot = Arc::new(WakeupEventSlot::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&slot);
+            let done = Arc::clone(&stop);
+            workers.push(thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    s.signal();
+                }
+            }));
+        }
+
+        for _ in 0..400 {
+            let ev = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+                .expect("CreateEventW");
+            slot.set_active(ev);
+            thread::yield_now();
+            slot.clear_and_close();
+        }
+
+        stop.store(true, Ordering::Release);
+        for w in workers {
+            w.join().expect("signal worker join");
+        }
+        slot.clear_and_close();
+    }
+
+    #[test]
+    fn test_window_dpi_sizing_fullscreen_dpi_change_and_safe_close_lifecycle() {
+        let work_4k = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2100,
+        };
+        let (x96, y96, w96, h96) = compute_initial_window_rect(work_4k, 3840, 2160, 96);
+        let (x192, y192, w192, h192) = compute_initial_window_rect(work_4k, 3840, 2160, 192);
+        // 200% DPI titlebar/borders are taller than 100% DPI so outer height must grow cleanly.
+        assert!(h192 > h96, "expected 192 DPI outer height ({h192}) > 96 DPI ({h96})");
+        assert!(w192 >= w96);
+        assert!(x96 >= work_4k.left && y96 >= work_4k.top);
+        assert!(x192 >= work_4k.left && y192 >= work_4k.top);
+        assert!(x192 + w192 <= work_4k.right && y192 + h192 <= work_4k.bottom);
+
+        // WM_DPICHANGED decision: windowed uses suggested rect; fullscreen ignores suggested rect.
+        let suggested = RECT {
+            left: 100,
+            top: 100,
+            right: 1700,
+            bottom: 1000,
+        };
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        assert_eq!(
+            decide_dpi_change_rect(false, Some(suggested), Some(mon), Some(mon)),
+            Some(suggested)
+        );
+        assert_eq!(
+            decide_dpi_change_rect(true, Some(suggested), Some(mon), Some(mon)),
+            None
+        );
+        assert_eq!(
+            decide_dpi_change_rect(true, Some(suggested), Some(mon), Some(suggested)),
+            Some(mon)
+        );
+
+        // End-to-end Win32 UI thread open + WM_APP_CLOSE teardown verifying PostAction::DestroyWindow
+        // and WM_NCDESTROY cleanup execute without aliasing or UAF.
+        let cfg = NativePlayerConfig {
+            session_id: uuid::Uuid::new_v4(),
+            device_name: "wndproc-lifecycle-test".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 60,
+            codec: NativeVideoCodec::H264,
+            view_only: true,
+            virtual_display: false,
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(|_| {}),
+        };
+        let shared = Arc::new(SharedWindowState::new(cfg));
+        let (hwnd_raw, _dev, ui_thread) =
+            spawn_win32_ui_thread(Arc::clone(&shared)).expect("spawn_win32_ui_thread");
+        assert_ne!(hwnd_raw, 0);
+        let _ = hwnd_raw as *mut c_void;
+        post_ui_message(hwnd_raw, WM_APP_CLOSE);
+        ui_thread.join().expect("Win32 UI thread should exit cleanly on WM_APP_CLOSE");
+        assert!(shared.closed.load(Ordering::Acquire));
     }
 }

@@ -45,6 +45,7 @@ pub const HUD_KEEP_OPEN_ZONE_DIP: f32 = 76.0;
 pub enum HudButton {
     AudioToggle,
     ViewOnlyToggle,
+    MouseLockToggle,
     SendCtrlAltDel,
     FullscreenToggle,
     Disconnect,
@@ -149,6 +150,7 @@ pub struct HudLayout {
     pub separator_x: f32,
     pub audio_btn: HudRect,
     pub view_only_btn: HudRect,
+    pub mouse_lock_btn: HudRect,
     pub cad_btn: HudRect,
     pub fullscreen_btn: HudRect,
     pub disconnect_btn: HudRect,
@@ -166,6 +168,7 @@ impl HudLayout {
         let telemetry_w: f32 = if mouse_locked { 300.0 } else { 196.0 };
         let audio_w: f32 = 64.0;
         let view_only_w: f32 = 70.0;
+        let mouse_lock_w: f32 = 64.0;
         let cad_w: f32 = 96.0;
         let fullscreen_w: f32 = 54.0;
         let disconnect_w: f32 = 58.0;
@@ -180,6 +183,8 @@ impl HudLayout {
             + audio_w
             + BTN_GAP
             + view_only_w
+            + BTN_GAP
+            + mouse_lock_w
             + BTN_GAP
             + cad_w
             + BTN_GAP
@@ -210,6 +215,9 @@ impl HudLayout {
         let view_only_btn = HudRect::new(cursor_x, btn_top, cursor_x + view_only_w, btn_bottom);
         cursor_x += view_only_w + BTN_GAP;
 
+        let mouse_lock_btn = HudRect::new(cursor_x, btn_top, cursor_x + mouse_lock_w, btn_bottom);
+        cursor_x += mouse_lock_w + BTN_GAP;
+
         let cad_btn = HudRect::new(cursor_x, btn_top, cursor_x + cad_w, btn_bottom);
         cursor_x += cad_w + BTN_GAP;
 
@@ -226,6 +234,7 @@ impl HudLayout {
             separator_x,
             audio_btn,
             view_only_btn,
+            mouse_lock_btn,
             cad_btn,
             fullscreen_btn,
             disconnect_btn,
@@ -240,6 +249,8 @@ impl HudLayout {
             Some(HudButton::AudioToggle)
         } else if self.view_only_btn.contains(dip_x, dip_y) {
             Some(HudButton::ViewOnlyToggle)
+        } else if self.mouse_lock_btn.contains(dip_x, dip_y) {
+            Some(HudButton::MouseLockToggle)
         } else if self.cad_btn.contains(dip_x, dip_y) {
             Some(HudButton::SendCtrlAltDel)
         } else if self.fullscreen_btn.contains(dip_x, dip_y) {
@@ -580,6 +591,16 @@ impl HudD2d {
                 view_label,
                 state.hovered_button == Some(HudButton::ViewOnlyToggle),
                 state.view_only,
+                false,
+                alpha,
+            );
+
+            let lock_label = if state.mouse_locked { "已锁定" } else { "锁鼠标" };
+            self.draw_pill_button(
+                layout.mouse_lock_btn,
+                lock_label,
+                state.hovered_button == Some(HudButton::MouseLockToggle),
+                state.mouse_locked,
                 false,
                 alpha,
             );

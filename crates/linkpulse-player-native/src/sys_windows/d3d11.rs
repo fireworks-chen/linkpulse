@@ -528,38 +528,31 @@ fn create_planar_srvs_array(
     }
 }
 
-/// Complete Direct3D 11 + Direct2D 1.1 SwapChain renderer bound to a native Win32 `HWND`.
-pub(crate) struct D3d11Renderer {
-    hwnd: HWND,
-    width: u32,
-    height: u32,
-    dpi: f32,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain1,
+/// Live GPU / DXGI / Direct2D resources owned by `D3d11Renderer`.
+///
+/// Field declaration order is intentional so Rust drops dependent views, cached textures, D2D
+/// backbuffer target, and shaders strictly BEFORE dropping `swap_chain`, `context`, and `device`.
+struct D3d11GpuState {
     rtv: Option<ID3D11RenderTargetView>,
-    pipeline: D3d11Pipeline,
+    vram_copy_cache: Option<VramCopyCache>,
+    cpu_upload_cache: Option<CpuUploadCache>,
     hud: HudD2d,
+    pipeline: D3d11Pipeline,
+    swap_chain: IDXGISwapChain1,
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
     allow_tearing: bool,
     swap_flags: DXGI_SWAP_CHAIN_FLAG,
     frame_latency_waitable: HANDLE,
-    vram_copy_cache: Option<VramCopyCache>,
-    cpu_upload_cache: Option<CpuUploadCache>,
-    rendered_frames: Arc<AtomicU64>,
 }
 
-impl D3d11Renderer {
-    pub(crate) fn new(
+impl D3d11GpuState {
+    fn new(
         hwnd: HWND,
-        width: u32,
-        height: u32,
-        dpi: f32,
-        rendered_frames: Arc<AtomicU64>,
+        safe_w: u32,
+        safe_h: u32,
+        safe_dpi: f32,
     ) -> Result<Self, NativePlayerError> {
-        let safe_w = width.max(1);
-        let safe_h = height.max(1);
-        let safe_dpi = dpi.max(96.0);
-
         let (device, context, _is_warp) = create_d3d11_device()?;
         let pipeline = create_pipeline(&device)?;
 
@@ -640,32 +633,90 @@ impl D3d11Renderer {
         };
 
         let mut hud = HudD2d::new(&dxgi_device)?;
-        let rtv = Self::create_backbuffer_rtv(&device, &swap_chain)?;
+        let rtv = D3d11Renderer::create_backbuffer_rtv(&device, &swap_chain)?;
         hud.attach_backbuffer(&swap_chain, safe_dpi)?;
+
+        Ok(Self {
+            rtv: Some(rtv),
+            vram_copy_cache: None,
+            cpu_upload_cache: None,
+            hud,
+            pipeline,
+            swap_chain,
+            context,
+            device,
+            allow_tearing,
+            swap_flags,
+            frame_latency_waitable,
+        })
+    }
+}
+
+impl Drop for D3d11GpuState {
+    fn drop(&mut self) {
+        // Explicitly release D2D backbuffer target, cached SRVs/textures, RTV, and clear context
+        // state + flush so DXGI detaches the old FLIP_DISCARD SwapChain from HWND immediately.
+        self.hud.release_target();
+        self.vram_copy_cache = None;
+        self.cpu_upload_cache = None;
+        self.rtv = None;
+        unsafe {
+            self.context
+                .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            self.context
+                .PSSetShaderResources(0, Some(&[None, None, None, None]));
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        if !self.frame_latency_waitable.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.frame_latency_waitable);
+            }
+            self.frame_latency_waitable = HANDLE::default();
+        }
+    }
+}
+
+/// Complete Direct3D 11 + Direct2D 1.1 SwapChain renderer bound to a native Win32 `HWND`.
+pub(crate) struct D3d11Renderer {
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    dpi: f32,
+    rendered_frames: Arc<AtomicU64>,
+    gpu: Option<D3d11GpuState>,
+}
+
+impl D3d11Renderer {
+    pub(crate) fn new(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        dpi: f32,
+        rendered_frames: Arc<AtomicU64>,
+    ) -> Result<Self, NativePlayerError> {
+        let safe_w = width.max(1);
+        let safe_h = height.max(1);
+        let safe_dpi = dpi.max(96.0);
+        let gpu = D3d11GpuState::new(hwnd, safe_w, safe_h, safe_dpi)?;
 
         Ok(Self {
             hwnd,
             width: safe_w,
             height: safe_h,
             dpi: safe_dpi,
-            device,
-            context,
-            swap_chain,
-            rtv: Some(rtv),
-            pipeline,
-            hud,
-            allow_tearing,
-            swap_flags,
-            frame_latency_waitable,
-            vram_copy_cache: None,
-            cpu_upload_cache: None,
             rendered_frames,
+            gpu: Some(gpu),
         })
     }
 
     /// Returns a thread-safe clone of the underlying `ID3D11Device` for zero-copy decoding.
     pub(crate) fn shared_device(&self) -> SendD3d11Device {
-        SendD3d11Device::new(self.device.clone())
+        let gpu = self
+            .gpu
+            .as_ref()
+            .expect("D3d11Renderer::shared_device called while GPU state is absent");
+        SendD3d11Device::new(gpu.device.clone())
     }
 
     pub(crate) fn set_dpi(&mut self, dpi: f32) {
@@ -676,19 +727,24 @@ impl D3d11Renderer {
     pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), NativePlayerError> {
         let safe_w = width.max(1);
         let safe_h = height.max(1);
-        if safe_w == self.width && safe_h == self.height && self.rtv.is_some() {
+        let Some(gpu) = self.gpu.as_mut() else {
+            self.width = safe_w;
+            self.height = safe_h;
+            return Ok(());
+        };
+        if safe_w == self.width && safe_h == self.height && gpu.rtv.is_some() {
             return Ok(());
         }
 
         unsafe {
-            self.hud.release_target();
-            self.context
+            gpu.hud.release_target();
+            gpu.context
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-            self.rtv = None;
-            self.context.Flush();
+            gpu.rtv = None;
+            gpu.context.Flush();
 
-            self.swap_chain
-                .ResizeBuffers(2, safe_w, safe_h, DXGI_FORMAT_B8G8R8A8_UNORM, self.swap_flags)
+            gpu.swap_chain
+                .ResizeBuffers(2, safe_w, safe_h, DXGI_FORMAT_B8G8R8A8_UNORM, gpu.swap_flags)
                 .map_err(|e| {
                     NativePlayerError::InitFailed(format!("SwapChain::ResizeBuffers failed: {e}"))
                 })?;
@@ -696,24 +752,23 @@ impl D3d11Renderer {
 
         self.width = safe_w;
         self.height = safe_h;
-        let rtv = Self::create_backbuffer_rtv(&self.device, &self.swap_chain)?;
-        self.rtv = Some(rtv);
-        self.hud.attach_backbuffer(&self.swap_chain, self.dpi)?;
+        let rtv = Self::create_backbuffer_rtv(&gpu.device, &gpu.swap_chain)?;
+        gpu.rtv = Some(rtv);
+        gpu.hud.attach_backbuffer(&gpu.swap_chain, self.dpi)?;
         Ok(())
     }
 
     /// Rebuilds the entire D3D11 device, SwapChain, shaders, and Direct2D HUD after GPU TDR / reset.
     pub(crate) fn rebuild_after_device_lost(&mut self) -> Result<SendD3d11Device, NativePlayerError> {
         tracing::warn!("Rebuilding D3D11 renderer after DXGI_ERROR_DEVICE_REMOVED/RESET");
-        let fresh = Self::new(
-            self.hwnd,
-            self.width,
-            self.height,
-            self.dpi,
-            Arc::clone(&self.rendered_frames),
-        )?;
-        let new_dev = fresh.shared_device();
-        *self = fresh;
+        // CRITICAL: Drop old SwapChain, RTV, D2D HUD target, and cached SRVs BEFORE creating a
+        // new FLIP_DISCARD SwapChain on the same HWND, otherwise DXGI rejects the second swap
+        // chain with DXGI_ERROR_INVALID_CALL.
+        self.gpu = None;
+
+        let fresh_gpu = D3d11GpuState::new(self.hwnd, self.width, self.height, self.dpi)?;
+        let new_dev = SendD3d11Device::new(fresh_gpu.device.clone());
+        self.gpu = Some(fresh_gpu);
         Ok(new_dev)
     }
 
@@ -724,51 +779,58 @@ impl D3d11Renderer {
         frame: Option<&DecodedVideoFrame>,
         hud_state: &HudRenderState,
     ) -> PresentOutcome {
-        if !self.frame_latency_waitable.is_invalid() {
+        let width = self.width;
+        let height = self.height;
+        let dpi = self.dpi;
+        let Some(gpu) = self.gpu.as_mut() else {
+            return PresentOutcome::DeviceResetNeedIdr;
+        };
+
+        if !gpu.frame_latency_waitable.is_invalid() {
             unsafe {
-                let _ = WaitForSingleObject(self.frame_latency_waitable, 16);
+                let _ = WaitForSingleObject(gpu.frame_latency_waitable, 16);
             }
         }
 
-        let Some(rtv) = self.rtv.clone() else {
+        let Some(rtv) = gpu.rtv.clone() else {
             return PresentOutcome::DeviceResetNeedIdr;
         };
 
         unsafe {
-            self.context
+            gpu.context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
             // Deep charcoal slate (#0E1117) letterbox canvas instead of stark CMD pitch-black.
-            self.context
+            gpu.context
                 .ClearRenderTargetView(&rtv, &[0.055, 0.067, 0.090, 1.0]);
 
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: self.width as f32,
-                Height: self.height as f32,
+                Width: width as f32,
+                Height: height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            self.context.RSSetViewports(Some(&[viewport]));
+            gpu.context.RSSetViewports(Some(&[viewport]));
 
             if let Some(video) = frame {
-                self.draw_video_frame(video);
+                Self::draw_video_frame(gpu, width, height, video);
             }
 
             // Unbind RTV before Direct2D draws onto the same DXGI backbuffer surface.
-            self.context
+            gpu.context
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
         }
 
         // Direct2D 1.1 HUD drawn directly on the same SwapChain backbuffer (0 cost when collapsed).
-        self.hud.draw(hud_state, self.width, self.dpi);
+        gpu.hud.draw(hud_state, width, dpi);
 
-        let present_flags = if self.allow_tearing {
+        let present_flags = if gpu.allow_tearing {
             DXGI_PRESENT_ALLOW_TEARING
         } else {
             DXGI_PRESENT(0)
         };
-        let hr = unsafe { self.swap_chain.Present(0, present_flags) };
+        let hr = unsafe { gpu.swap_chain.Present(0, present_flags) };
         if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
             tracing::warn!(
                 hresult = format_args!("0x{:08X}", hr.0 as u32),
@@ -783,10 +845,15 @@ impl D3d11Renderer {
         PresentOutcome::Presented
     }
 
-    unsafe fn draw_video_frame(&mut self, frame: &DecodedVideoFrame) {
+    unsafe fn draw_video_frame(
+        gpu: &mut D3d11GpuState,
+        width: u32,
+        height: u32,
+        frame: &DecodedVideoFrame,
+    ) {
         let Some(vp) = compute_video_viewport(
-            self.width as f64,
-            self.height as f64,
+            width as f64,
+            height as f64,
             frame.width,
             frame.height,
         ) else {
@@ -799,13 +866,13 @@ impl D3d11Renderer {
                 texture,
                 array_slice,
                 ..
-            } => self.prepare_d3d11_texture_srvs(texture.inner(), *array_slice, frame),
+            } => Self::prepare_d3d11_texture_srvs(gpu, texture.inner(), *array_slice, frame),
             DecodedFrameSource::CpuPlanes {
                 y_plane,
                 y_stride,
                 uv_plane,
                 uv_stride,
-            } => self.prepare_cpu_plane_srvs(frame, y_plane, *y_stride, uv_plane, *uv_stride),
+            } => Self::prepare_cpu_plane_srvs(gpu, frame, y_plane, *y_stride, uv_plane, *uv_stride),
         };
 
         let Some((y_srv, uv_srv, use_array_ps, slice_idx, uv_scale)) = binding else {
@@ -822,10 +889,10 @@ impl D3d11Renderer {
         };
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        if self
+        if gpu
             .context
             .Map(
-                &self.pipeline.uniform_buf,
+                &gpu.pipeline.uniform_buf,
                 0,
                 D3D11_MAP_WRITE_DISCARD,
                 0,
@@ -839,43 +906,43 @@ impl D3d11Renderer {
                 mapped.pData as *mut u8,
                 size_of::<RenderUniforms>(),
             );
-            self.context.Unmap(&self.pipeline.uniform_buf, 0);
+            gpu.context.Unmap(&gpu.pipeline.uniform_buf, 0);
         }
 
         // Explicitly restore D3D11 pipeline state because Direct2D 1.1 shares this immediate
         // context for HUD composition and leaves custom InputLayout / Blend / Rasterizer / Scissor
         // state bound after EndDraw().
-        self.context.IASetInputLayout(None);
-        self.context
+        gpu.context.IASetInputLayout(None);
+        gpu.context
             .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        self.context.RSSetState(&self.pipeline.rasterizer);
-        self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
-        self.context.OMSetDepthStencilState(None, 0);
-        self.context.VSSetShader(&self.pipeline.vs, None);
-        self.context
-            .VSSetConstantBuffers(0, Some(&[Some(self.pipeline.uniform_buf.clone())]));
-        self.context
-            .PSSetConstantBuffers(0, Some(&[Some(self.pipeline.uniform_buf.clone())]));
-        self.context
-            .PSSetSamplers(0, Some(&[Some(self.pipeline.sampler.clone())]));
+        gpu.context.RSSetState(&gpu.pipeline.rasterizer);
+        gpu.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+        gpu.context.OMSetDepthStencilState(None, 0);
+        gpu.context.VSSetShader(&gpu.pipeline.vs, None);
+        gpu.context
+            .VSSetConstantBuffers(0, Some(&[Some(gpu.pipeline.uniform_buf.clone())]));
+        gpu.context
+            .PSSetConstantBuffers(0, Some(&[Some(gpu.pipeline.uniform_buf.clone())]));
+        gpu.context
+            .PSSetSamplers(0, Some(&[Some(gpu.pipeline.sampler.clone())]));
 
         if use_array_ps {
-            self.context.PSSetShader(&self.pipeline.ps_array, None);
-            self.context
+            gpu.context.PSSetShader(&gpu.pipeline.ps_array, None);
+            gpu.context
                 .PSSetShaderResources(2, Some(&[Some(y_srv), Some(uv_srv)]));
-            self.context.Draw(4, 0);
-            self.context.PSSetShaderResources(2, Some(&[None, None]));
+            gpu.context.Draw(4, 0);
+            gpu.context.PSSetShaderResources(2, Some(&[None, None]));
         } else {
-            self.context.PSSetShader(&self.pipeline.ps_tex2d, None);
-            self.context
+            gpu.context.PSSetShader(&gpu.pipeline.ps_tex2d, None);
+            gpu.context
                 .PSSetShaderResources(0, Some(&[Some(y_srv), Some(uv_srv)]));
-            self.context.Draw(4, 0);
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            gpu.context.Draw(4, 0);
+            gpu.context.PSSetShaderResources(0, Some(&[None, None]));
         }
     }
 
     unsafe fn prepare_d3d11_texture_srvs(
-        &mut self,
+        gpu: &mut D3d11GpuState,
         texture: &ID3D11Texture2D,
         array_slice: u32,
         frame: &DecodedVideoFrame,
@@ -899,12 +966,12 @@ impl D3d11Renderer {
         if has_srv_flag {
             if desc.ArraySize > 1 {
                 if let Ok((y_srv, uv_srv)) =
-                    create_planar_srvs_array(&self.device, texture, desc.ArraySize, frame.format)
+                    create_planar_srvs_array(&gpu.device, texture, desc.ArraySize, frame.format)
                 {
                     return Some((y_srv, uv_srv, true, array_slice, uv_scale));
                 }
             } else if let Ok((y_srv, uv_srv)) =
-                create_planar_srvs_2d(&self.device, texture, frame.format)
+                create_planar_srvs_2d(&gpu.device, texture, frame.format)
             {
                 return Some((y_srv, uv_srv, false, 0, uv_scale));
             }
@@ -918,7 +985,7 @@ impl D3d11Renderer {
         } else {
             DXGI_FORMAT_NV12
         };
-        let need_recreate = match &self.vram_copy_cache {
+        let need_recreate = match &gpu.vram_copy_cache {
             Some(c) => c.width != tex_w || c.height != tex_h || c.format != target_format,
             None => true,
         };
@@ -939,7 +1006,7 @@ impl D3d11Renderer {
                 MiscFlags: 0,
             };
             let mut copy_tex: Option<ID3D11Texture2D> = None;
-            if self
+            if gpu
                 .device
                 .CreateTexture2D(&copy_desc, None, Some(&mut copy_tex))
                 .is_err()
@@ -947,8 +1014,8 @@ impl D3d11Renderer {
                 return None;
             }
             let copy_tex = copy_tex?;
-            let (y_srv, uv_srv) = create_planar_srvs_2d(&self.device, &copy_tex, frame.format).ok()?;
-            self.vram_copy_cache = Some(VramCopyCache {
+            let (y_srv, uv_srv) = create_planar_srvs_2d(&gpu.device, &copy_tex, frame.format).ok()?;
+            gpu.vram_copy_cache = Some(VramCopyCache {
                 width: tex_w,
                 height: tex_h,
                 format: target_format,
@@ -958,8 +1025,8 @@ impl D3d11Renderer {
             });
         }
 
-        let cache = self.vram_copy_cache.as_ref()?;
-        self.context
+        let cache = gpu.vram_copy_cache.as_ref()?;
+        gpu.context
             .CopySubresourceRegion(&cache.texture, 0, 0, 0, 0, texture, array_slice, None);
         Some((
             cache.y_srv.clone(),
@@ -971,7 +1038,7 @@ impl D3d11Renderer {
     }
 
     unsafe fn prepare_cpu_plane_srvs(
-        &mut self,
+        gpu: &mut D3d11GpuState,
         frame: &DecodedVideoFrame,
         y_plane: &[u8],
         y_stride: usize,
@@ -989,7 +1056,7 @@ impl D3d11Renderer {
         let uv_w = (w + 1) / 2;
         let uv_h = (h + 1) / 2;
 
-        let need_recreate = match &self.cpu_upload_cache {
+        let need_recreate = match &gpu.cpu_upload_cache {
             Some(c) => c.width != w || c.height != h || c.format != frame.format,
             None => true,
         };
@@ -1026,10 +1093,10 @@ impl D3d11Renderer {
             };
             let mut y_tex: Option<ID3D11Texture2D> = None;
             let mut uv_tex: Option<ID3D11Texture2D> = None;
-            self.device
+            gpu.device
                 .CreateTexture2D(&y_desc, None, Some(&mut y_tex))
                 .ok()?;
-            self.device
+            gpu.device
                 .CreateTexture2D(&uv_desc, None, Some(&mut uv_tex))
                 .ok()?;
             let y_tex = y_tex?;
@@ -1037,14 +1104,14 @@ impl D3d11Renderer {
 
             let mut y_srv: Option<ID3D11ShaderResourceView> = None;
             let mut uv_srv: Option<ID3D11ShaderResourceView> = None;
-            self.device
+            gpu.device
                 .CreateShaderResourceView(&y_tex, None, Some(&mut y_srv))
                 .ok()?;
-            self.device
+            gpu.device
                 .CreateShaderResourceView(&uv_tex, None, Some(&mut uv_srv))
                 .ok()?;
 
-            self.cpu_upload_cache = Some(CpuUploadCache {
+            gpu.cpu_upload_cache = Some(CpuUploadCache {
                 width: w,
                 height: h,
                 format: frame.format,
@@ -1055,12 +1122,12 @@ impl D3d11Renderer {
             });
         }
 
-        let cache = self.cpu_upload_cache.as_ref()?;
+        let cache = gpu.cpu_upload_cache.as_ref()?;
         let bpc = frame.format.bytes_per_component();
 
         // Upload Y plane
         let mut mapped_y = D3D11_MAPPED_SUBRESOURCE::default();
-        if self
+        if gpu
             .context
             .Map(
                 &cache.y_tex,
@@ -1081,12 +1148,12 @@ impl D3d11Renderer {
                 let dst = (mapped_y.pData as *mut u8).add(row * mapped_y.RowPitch as usize);
                 std::ptr::copy_nonoverlapping(y_plane.as_ptr().add(src_off), dst, row_bytes);
             }
-            self.context.Unmap(&cache.y_tex, 0);
+            gpu.context.Unmap(&cache.y_tex, 0);
         }
 
         // Upload UV interleaved plane
         let mut mapped_uv = D3D11_MAPPED_SUBRESOURCE::default();
-        if self
+        if gpu
             .context
             .Map(
                 &cache.uv_tex,
@@ -1109,7 +1176,7 @@ impl D3d11Renderer {
                 let dst = (mapped_uv.pData as *mut u8).add(row * mapped_uv.RowPitch as usize);
                 std::ptr::copy_nonoverlapping(uv_plane.as_ptr().add(src_off), dst, row_bytes);
             }
-            self.context.Unmap(&cache.uv_tex, 0);
+            gpu.context.Unmap(&cache.uv_tex, 0);
         }
 
         Some((
@@ -1138,19 +1205,6 @@ impl D3d11Renderer {
                     NativePlayerError::InitFailed(format!("CreateRenderTargetView failed: {e}"))
                 })?;
             Ok(rtv.unwrap())
-        }
-    }
-}
-
-impl Drop for D3d11Renderer {
-    fn drop(&mut self) {
-        self.hud.release_target();
-        self.rtv = None;
-        if !self.frame_latency_waitable.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.frame_latency_waitable);
-            }
-            self.frame_latency_waitable = HANDLE::default();
         }
     }
 }
@@ -1509,6 +1563,250 @@ pub fn probe_d3d11_pipeline() -> Result<(), NativePlayerError> {
         device
             .CreateShaderResourceView(&p010_uv.unwrap(), None, Some(&mut p010_uv_srv))
             .map_err(|e| NativePlayerError::InitFailed(format!("probe P010 UV SRV failed: {e}")))?;
+
+        Ok(())
+    }
+}
+
+/// GPU shader regression probe verifying:
+/// 1. Downscaled 4-tap RGSS clamps strictly inside `uv_scale` (so 1080->1088 decoder padding rows
+///    filled with Y=0/CbCr=0 never bleed dark/green bands onto the bottom edge).
+/// 2. 1:1 native pixel mapping uses the sharp single-tap path (preserving a 1px vertical white
+///    line against black neighbors with zero RGSS softening).
+#[cfg(test)]
+pub(crate) fn probe_shader_clamping_and_1to1_sharpness() -> Result<(), NativePlayerError> {
+    let (device, context, _is_warp) = create_d3d11_device()?;
+    let pipeline = create_pipeline(&device)?;
+
+    unsafe {
+        let render_and_readback = |tex_w: u32,
+                                   tex_h: u32,
+                                   rt_w: u32,
+                                   rt_h: u32,
+                                   uv_scale: [f32; 2],
+                                   fill_y: &dyn Fn(usize, usize) -> u8,
+                                   fill_uv: &dyn Fn(usize, usize) -> (u8, u8)|
+         -> Result<Vec<u8>, NativePlayerError> {
+            let uv_w = tex_w / 2;
+            let uv_h = tex_h / 2;
+
+            let y_desc = D3D11_TEXTURE2D_DESC {
+                Width: tex_w,
+                Height: tex_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+            };
+            let uv_desc = D3D11_TEXTURE2D_DESC {
+                Width: uv_w,
+                Height: uv_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut y_tex = None;
+            let mut uv_tex = None;
+            device
+                .CreateTexture2D(&y_desc, None, Some(&mut y_tex))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test Y tex: {e}")))?;
+            device
+                .CreateTexture2D(&uv_desc, None, Some(&mut uv_tex))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test UV tex: {e}")))?;
+            let y_tex = y_tex.unwrap();
+            let uv_tex = uv_tex.unwrap();
+
+            let mut my = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&y_tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut my))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test Y map: {e}")))?;
+            for row in 0..(tex_h as usize) {
+                let dst = slice::from_raw_parts_mut(
+                    (my.pData as *mut u8).add(row * my.RowPitch as usize),
+                    tex_w as usize,
+                );
+                for col in 0..(tex_w as usize) {
+                    dst[col] = fill_y(col, row);
+                }
+            }
+            context.Unmap(&y_tex, 0);
+
+            let mut muv = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&uv_tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut muv))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test UV map: {e}")))?;
+            for row in 0..(uv_h as usize) {
+                let dst = slice::from_raw_parts_mut(
+                    (muv.pData as *mut u8).add(row * muv.RowPitch as usize),
+                    (uv_w as usize) * 2,
+                );
+                for col in 0..(uv_w as usize) {
+                    let (u, v) = fill_uv(col, row);
+                    dst[col * 2] = u;
+                    dst[col * 2 + 1] = v;
+                }
+            }
+            context.Unmap(&uv_tex, 0);
+
+            let mut y_srv = None;
+            let mut uv_srv = None;
+            device
+                .CreateShaderResourceView(&y_tex, None, Some(&mut y_srv))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test Y srv: {e}")))?;
+            device
+                .CreateShaderResourceView(&uv_tex, None, Some(&mut uv_srv))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test UV srv: {e}")))?;
+
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: rt_w,
+                Height: rt_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt_tex = None;
+            device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test RT: {e}")))?;
+            let rt_tex = rt_tex.unwrap();
+            let mut rtv = None;
+            device
+                .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test RTV: {e}")))?;
+            let rtv = rtv.unwrap();
+
+            let uniforms = RenderUniforms {
+                ndc_scale: [1.0, 1.0],
+                color_matrix: ColorMatrix::Bt709 as i32,
+                full_range: ColorRange::Limited as i32,
+                is_p010: 0,
+                array_slice: 0,
+                uv_scale,
+            };
+            let mut mu = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&pipeline.uniform_buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mu))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test CB: {e}")))?;
+            std::ptr::copy_nonoverlapping(
+                &uniforms as *const RenderUniforms as *const u8,
+                mu.pData as *mut u8,
+                size_of::<RenderUniforms>(),
+            );
+            context.Unmap(&pipeline.uniform_buf, 0);
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: rt_w as f32,
+                Height: rt_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
+            context.RSSetViewports(Some(&[vp]));
+            context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            context.IASetInputLayout(None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            context.RSSetState(&pipeline.rasterizer);
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.OMSetDepthStencilState(None, 0);
+            context.VSSetShader(&pipeline.vs, None);
+            context.PSSetShader(&pipeline.ps_tex2d, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(pipeline.uniform_buf.clone())]));
+            context.PSSetConstantBuffers(0, Some(&[Some(pipeline.uniform_buf.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(pipeline.sampler.clone())]));
+            context.PSSetShaderResources(0, Some(&[y_srv, uv_srv]));
+            context.Draw(4, 0);
+            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Width: rt_w,
+                Height: rt_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging = None;
+            device
+                .CreateTexture2D(&st_desc, None, Some(&mut staging))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test staging: {e}")))?;
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &rt_tex);
+
+            let mut rb = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rb))
+                .map_err(|e| NativePlayerError::InitFailed(format!("shader test readback: {e}")))?;
+            let mut out = vec![0u8; (rt_w * rt_h * 4) as usize];
+            for row in 0..(rt_h as usize) {
+                let src = slice::from_raw_parts(
+                    (rb.pData as *const u8).add(row * rb.RowPitch as usize),
+                    (rt_w as usize) * 4,
+                );
+                out[row * (rt_w as usize) * 4..(row + 1) * (rt_w as usize) * 4].copy_from_slice(src);
+            }
+            context.Unmap(&staging, 0);
+            Ok(out)
+        };
+
+        // Case 1: 64x72 padded texture (visible 64x64, padding rows 64..72 filled with Y=0/CbCr=0
+        // toxic green), downscaled 2x to 32x32 (RGSS active). Bottom visible row must stay pure white!
+        let downscaled = render_and_readback(
+            64,
+            72,
+            32,
+            32,
+            [1.0, 64.0 / 72.0],
+            &|_x, y| if y < 64 { 235 } else { 0 },
+            &|_x, y| if y < 32 { (128, 128) } else { (0, 0) },
+        )?;
+        let bottom_px = &downscaled[(31 * 32 + 16) * 4..(31 * 32 + 16) * 4 + 4];
+        if bottom_px[0] < 235 || bottom_px[1] < 235 || bottom_px[2] < 235 {
+            return Err(NativePlayerError::InitFailed(format!(
+                "RGSS bottom edge bled decoder padding: BGRA={bottom_px:?} (expected pure white)"
+            )));
+        }
+
+        // Case 2: 64x64 1:1 native pixel mapping with a 1px white vertical line at x=32 on black
+        // background. Single-tap sharp path must keep x=32 pure white and x=31/33 pure black!
+        let native_1to1 = render_and_readback(
+            64,
+            64,
+            64,
+            64,
+            [1.0, 1.0],
+            &|x, _y| if x == 32 { 235 } else { 16 },
+            &|_x, _y| (128, 128),
+        )?;
+        let row_off = 32 * 64 * 4;
+        let left_px = &native_1to1[row_off + 31 * 4..row_off + 32 * 4];
+        let line_px = &native_1to1[row_off + 32 * 4..row_off + 33 * 4];
+        let right_px = &native_1to1[row_off + 33 * 4..row_off + 34 * 4];
+        if line_px[2] < 240 || left_px[2] > 10 || right_px[2] > 10 {
+            return Err(NativePlayerError::InitFailed(format!(
+                "1:1 native path blurred 1px line: left={left_px:?} line={line_px:?} right={right_px:?}"
+            )));
+        }
 
         Ok(())
     }

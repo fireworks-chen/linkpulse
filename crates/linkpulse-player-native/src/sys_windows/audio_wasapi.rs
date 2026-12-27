@@ -343,12 +343,59 @@ impl EndpointFormat {
     }
 }
 
+/// Synchronizes `SetEvent` inside `IMMNotificationClient::OnDefaultDeviceChanged` against
+/// `CloseHandle` in `run_wasapi_session` so a closed or recycled Win32 `HANDLE` can never be
+/// passed to `SetEvent` (eliminating Use-After-Close races on endpoint hot-swap and shutdown).
+pub(crate) struct WakeupEventSlot {
+    handle: Mutex<Option<isize>>,
+}
+
+impl WakeupEventSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            handle: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn set_active(&self, event: HANDLE) {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(event.0 as isize);
+    }
+
+    /// Signals the active event (if any) while holding the slot lock so `clear_and_close` cannot
+    /// close the handle concurrently.
+    pub(crate) fn signal(&self) {
+        let guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = *guard {
+            if raw != 0 {
+                unsafe {
+                    let _ = SetEvent(HANDLE(raw as *mut c_void));
+                }
+            }
+        }
+    }
+
+    /// Clears and closes the active event while holding the slot lock, guaranteeing no
+    /// `OnDefaultDeviceChanged` callback is mid-`SetEvent` on this handle and no future callback
+    /// can ever observe it.
+    pub(crate) fn clear_and_close(&self) {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = guard.take() {
+            if raw != 0 {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(raw as *mut c_void));
+                }
+            }
+        }
+    }
+}
+
 /// COM notification listener detecting default playback device hot-swaps (headphones plugged in,
 /// Bluetooth connect/disconnect, monitor audio change).
 #[implement(IMMNotificationClient)]
 struct AudioEndpointNotifier {
     device_changed: Arc<AtomicBool>,
-    wakeup_event_raw: Arc<AtomicIsize>,
+    wakeup_slot: Arc<WakeupEventSlot>,
 }
 
 impl IMMNotificationClient_Impl for AudioEndpointNotifier_Impl {
@@ -376,12 +423,7 @@ impl IMMNotificationClient_Impl for AudioEndpointNotifier_Impl {
     ) -> windows::core::Result<()> {
         if flow == eRender && role == eConsole {
             self.device_changed.store(true, Ordering::Release);
-            let raw = self.wakeup_event_raw.load(Ordering::Acquire);
-            if raw != 0 {
-                unsafe {
-                    let _ = SetEvent(HANDLE(raw as *mut c_void));
-                }
-            }
+            self.wakeup_slot.signal();
         }
         Ok(())
     }
@@ -402,7 +444,6 @@ struct SharedAudioState {
     stop: AtomicBool,
     device_changed: AtomicBool,
     stop_event_raw: AtomicIsize,
-    audio_event_raw: AtomicIsize,
     had_audio_packets: AtomicBool,
     packets_rx: AtomicU64,
     bytes_rx: AtomicU64,
@@ -433,7 +474,6 @@ impl WasapiAudioPlayer {
             stop: AtomicBool::new(false),
             device_changed: AtomicBool::new(false),
             stop_event_raw: AtomicIsize::new(stop_event.0 as isize),
-            audio_event_raw: AtomicIsize::new(0),
             had_audio_packets: AtomicBool::new(false),
             packets_rx: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
@@ -565,12 +605,12 @@ fn wasapi_playback_thread(shared: Arc<SharedAudioState>) {
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None::<&windows::core::IUnknown>, CLSCTX_ALL) }
             .ok();
 
-    let wakeup_raw = Arc::new(AtomicIsize::new(0));
+    let wakeup_slot = Arc::new(WakeupEventSlot::new());
     let device_changed_flag = Arc::new(AtomicBool::new(false));
     let notifier: Option<IMMNotificationClient> = if let Some(ref en) = enumerator {
         let client: IMMNotificationClient = AudioEndpointNotifier {
             device_changed: Arc::clone(&device_changed_flag),
-            wakeup_event_raw: Arc::clone(&wakeup_raw),
+            wakeup_slot: Arc::clone(&wakeup_slot),
         }
         .into();
         if unsafe { en.RegisterEndpointNotificationCallback(&client) }.is_ok() {
@@ -606,7 +646,7 @@ fn wasapi_playback_thread(shared: Arc<SharedAudioState>) {
             &device,
             &shared,
             &device_changed_flag,
-            &wakeup_raw,
+            &wakeup_slot,
             stop_handle,
         ) {
             tracing::debug!("WASAPI playback session ended ({err}), will retry if active");
@@ -614,11 +654,16 @@ fn wasapi_playback_thread(shared: Arc<SharedAudioState>) {
         }
     }
 
-    if let (Some(ref en), Some(ref client)) = (enumerator, notifier) {
+    // Unregister callback BEFORE closing any remaining handle and drop all COM interfaces BEFORE
+    // calling CoUninitialize on this thread.
+    if let (Some(ref en), Some(ref client)) = (&enumerator, &notifier) {
         unsafe {
             let _ = en.UnregisterEndpointNotificationCallback(client);
         }
     }
+    wakeup_slot.clear_and_close();
+    drop(notifier);
+    drop(enumerator);
 
     if need_co_uninit {
         unsafe {
@@ -825,19 +870,16 @@ fn run_wasapi_session(
     device: &IMMDevice,
     shared: &Arc<SharedAudioState>,
     device_changed_flag: &Arc<AtomicBool>,
-    wakeup_raw: &Arc<AtomicIsize>,
+    wakeup_slot: &Arc<WakeupEventSlot>,
     stop_handle: HANDLE,
 ) -> Result<(), String> {
     unsafe {
-        let (audio_client, endpoint_fmt) = open_low_latency_client(device)?;
         let audio_event = CreateEventW(None, false, false, PCWSTR::null())
             .map_err(|e| format!("CreateEventW(wasapi) failed: {e}"))?;
-        wakeup_raw.store(audio_event.0 as isize, Ordering::Release);
-        shared
-            .audio_event_raw
-            .store(audio_event.0 as isize, Ordering::Release);
+        wakeup_slot.set_active(audio_event);
 
         let init_res = (|| -> Result<(), String> {
+            let (audio_client, endpoint_fmt) = open_low_latency_client(device)?;
             audio_client
                 .SetEventHandle(audio_event)
                 .map_err(|e| format!("SetEventHandle failed: {e}"))?;
@@ -1008,9 +1050,10 @@ fn run_wasapi_session(
             Ok(())
         })();
 
-        wakeup_raw.store(0, Ordering::Release);
-        shared.audio_event_raw.store(0, Ordering::Release);
-        let _ = CloseHandle(audio_event);
+        // `audio_client` and `render_client` are dropped before `clear_and_close`, which acquires
+        // the slot mutex barrier so no concurrent `OnDefaultDeviceChanged` callback can call
+        // `SetEvent` on a closed handle.
+        wakeup_slot.clear_and_close();
         init_res
     }
 }
