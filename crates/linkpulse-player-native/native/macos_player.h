@@ -24,6 +24,7 @@ typedef enum LPControlEventKind {
     LP_CONTROL_WINDOW_CLOSED = 5,
     LP_CONTROL_TOGGLE_VIEW_ONLY = 6,
     LP_CONTROL_SEND_CTRL_ALT_DEL = 7,
+    LP_CONTROL_FIRST_FRAME_PRESENTED = 8,
 } LPControlEventKind;
 
 typedef enum LPSubmitStatus {
@@ -60,6 +61,10 @@ typedef struct LPRawInputEvent {
 
 typedef void (*LPInputCallback)(void *user_data, const LPRawInputEvent *event);
 typedef void (*LPControlCallback)(void *user_data, uint32_t control_kind, bool bool_value);
+// Synchronous callback delivering an array of NUL-terminated UTF-8 local file paths.
+// All strings and the array are owned by the native ObjC caller and remain valid only for
+// the duration of this call; the callee must copy any paths it wishes to retain.
+typedef void (*LPFileDropCallback)(void *user_data, const char *const *paths, size_t count);
 typedef void (*LPDestroyCallback)(void *user_data);
 
 typedef struct LPPlayerCreateConfig {
@@ -74,6 +79,7 @@ typedef struct LPPlayerCreateConfig {
     void *user_data;
     LPInputCallback on_input;
     LPControlCallback on_control;
+    LPFileDropCallback on_file_drop;
     LPDestroyCallback on_destroy;
 } LPPlayerCreateConfig;
 

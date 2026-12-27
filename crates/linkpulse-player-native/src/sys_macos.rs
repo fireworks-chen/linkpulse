@@ -1,7 +1,9 @@
 //! Safe Rust FFI bridge to the pure native macOS Objective-C GPU player engine
 //! (`native/macos_player.h` + `native/macos_player.m`).
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -23,6 +25,7 @@ const LP_CONTROL_TOGGLE_VIRTUAL_DISPLAY: u32 = 4;
 const LP_CONTROL_WINDOW_CLOSED: u32 = 5;
 const LP_CONTROL_TOGGLE_VIEW_ONLY: u32 = 6;
 const LP_CONTROL_SEND_CTRL_ALT_DEL: u32 = 7;
+const LP_CONTROL_FIRST_FRAME_PRESENTED: u32 = 8;
 
 const LP_SUBMIT_OK: i32 = 0;
 const LP_SUBMIT_NEED_IDR: i32 = -1;
@@ -59,6 +62,7 @@ struct LPRawInputEvent {
 
 type LPInputCallback = extern "C" fn(*mut c_void, *const LPRawInputEvent);
 type LPControlCallback = extern "C" fn(*mut c_void, u32, bool);
+type LPFileDropCallback = extern "C" fn(*mut c_void, *const *const c_char, usize);
 type LPDestroyCallback = extern "C" fn(*mut c_void);
 
 #[repr(C)]
@@ -74,6 +78,7 @@ struct LPPlayerCreateConfig {
     user_data: *mut c_void,
     on_input: LPInputCallback,
     on_control: LPControlCallback,
+    on_file_drop: Option<LPFileDropCallback>,
     on_destroy: LPDestroyCallback,
 }
 
@@ -138,8 +143,10 @@ extern "C" {
 struct CallbackBridge {
     closed: AtomicBool,
     view_only: AtomicBool,
+    first_frame_emitted: AtomicBool,
     on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync>,
     on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync>,
+    on_file_drop: Option<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
 }
 
 fn codec_to_ffi(codec: NativeVideoCodec) -> u32 {
@@ -233,6 +240,13 @@ extern "C" fn on_control_trampoline(user_data: *mut c_void, control_kind: u32, b
             LP_CONTROL_WINDOW_CLOSED => Some(PlayerControlEvent::WindowClosed),
             LP_CONTROL_TOGGLE_VIEW_ONLY => Some(PlayerControlEvent::ToggleViewOnly(bool_value)),
             LP_CONTROL_SEND_CTRL_ALT_DEL => Some(PlayerControlEvent::SendCtrlAltDel),
+            LP_CONTROL_FIRST_FRAME_PRESENTED => {
+                if bridge.first_frame_emitted.swap(true, Ordering::AcqRel) {
+                    None
+                } else {
+                    Some(PlayerControlEvent::FirstFramePresented)
+                }
+            }
             _ => None,
         };
         if let Some(ev) = event {
@@ -242,6 +256,57 @@ extern "C" fn on_control_trampoline(user_data: *mut c_void, control_kind: u32, b
             if ev == PlayerControlEvent::WindowClosed || !bridge.closed.load(Ordering::Acquire) {
                 (bridge.on_control)(ev);
             }
+        }
+    });
+}
+
+/// Copies a C array of NUL-terminated UTF-8 path pointers into owned `Vec<PathBuf>` values
+/// so no raw pointers outlive the synchronous `LPFileDropCallback` invocation.
+///
+/// # Safety
+/// When `!paths_ptr.is_null()` and `count > 0`, `paths_ptr` must be valid for reads of `count`
+/// pointers, and every non-null element must point to a valid NUL-terminated C string.
+unsafe fn decode_dropped_paths(paths_ptr: *const *const c_char, count: usize) -> Vec<PathBuf> {
+    if paths_ptr.is_null() || count == 0 {
+        return Vec::new();
+    }
+    let raw_slice = std::slice::from_raw_parts(paths_ptr, count);
+    let mut paths = Vec::with_capacity(count);
+    for &c_path in raw_slice {
+        if c_path.is_null() {
+            continue;
+        }
+        let bytes = CStr::from_ptr(c_path).to_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        paths.push(PathBuf::from(OsStr::from_bytes(bytes)));
+    }
+    paths
+}
+
+extern "C" fn on_file_drop_trampoline(
+    user_data: *mut c_void,
+    paths_ptr: *const *const c_char,
+    count: usize,
+) {
+    if user_data.is_null() || paths_ptr.is_null() || count == 0 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: user_data is an Arc<CallbackBridge> kept alive until on_destroy_trampoline.
+        let bridge = unsafe { &*(user_data as *const CallbackBridge) };
+        if bridge.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(ref on_file_drop) = bridge.on_file_drop else {
+            return;
+        };
+        // SAFETY: ObjC guarantees `paths_ptr` points to `count` NUL-terminated UTF-8 C strings
+        // owned by ObjC for the synchronous duration of this callback.
+        let paths = unsafe { decode_dropped_paths(paths_ptr, count) };
+        if !paths.is_empty() && !bridge.closed.load(Ordering::Acquire) {
+            on_file_drop(paths);
         }
     });
 }
@@ -276,14 +341,18 @@ impl MacosPlayerInner {
             NativePlayerError::InvalidConfig(format!("invalid device_name string: {err}"))
         })?;
 
+        let has_file_drop = config.on_file_drop.is_some();
         let bridge = Arc::new(CallbackBridge {
             closed: AtomicBool::new(false),
             view_only: AtomicBool::new(config.view_only),
+            first_frame_emitted: AtomicBool::new(false),
             on_input: config.on_input,
             on_control: config.on_control,
+            on_file_drop: config.on_file_drop,
         });
 
-        // Transfer one Arc clone to Obj-C; released by on_destroy_trampoline inside -[LPPlayerEngine dealloc].
+        // Transfer one Arc clone to Obj-C; released by on_destroy_trampoline inside
+        // -[LPPlayerEngine dealloc] (or by lp_player_open if allocation fails before init).
         let user_data = Arc::into_raw(Arc::clone(&bridge)) as *mut c_void;
 
         let ffi_cfg = LPPlayerCreateConfig {
@@ -298,19 +367,20 @@ impl MacosPlayerInner {
             user_data,
             on_input: on_input_trampoline,
             on_control: on_control_trampoline,
+            on_file_drop: if has_file_drop {
+                Some(on_file_drop_trampoline)
+            } else {
+                None
+            },
             on_destroy: on_destroy_trampoline,
         };
 
         let mut err_buf = [0 as c_char; 512];
         let handle = unsafe { lp_player_open(&ffi_cfg, err_buf.as_mut_ptr(), err_buf.len()) };
         if handle.is_null() {
-            // Reclaim leaked Arc because lp_player_open failed before engine took ownership
-            // (note: if initWithConfig failed mid-init, Obj-C -dealloc may already have invoked
-            // on_destroy_trampoline; guard against double-free by only freeing when config wasn't
-            // stored? Wait: in initWithConfig, _userData/_onDestroy are assigned at the start of init,
-            // so ARC's -dealloc on failed initWithConfig ALREADY invokes on_destroy_trampoline!).
-            // Let's make sure we DO NOT double-free here: because LPPlayerEngine sets _userData
-            // and _onDestroy before any `return nil`, ARC dealloc always calls on_destroy_trampoline!
+            // Do NOT reclaim `user_data` here: `lp_player_open` guarantees `on_destroy_trampoline`
+            // runs exactly once on failure (via `-[LPPlayerEngine dealloc]` when init took
+            // ownership, or directly inside `lp_player_open` if allocation failed before init).
             let msg = decode_c_error(&err_buf);
             return Err(NativePlayerError::InitFailed(if msg.is_empty() {
                 "failed to open macOS Metal/VideoToolbox player".to_string()
@@ -534,6 +604,96 @@ mod tests {
         // Hardware AV1 decode depends on Apple Silicon generation (M3+ = true, M1/M2/Intel = false).
         // Verify the native VideoToolbox capability query links and executes cleanly.
         let _supported: bool = supports_hardware_av1();
+    }
+
+    #[test]
+    fn control_trampoline_emits_first_frame_presented_once_and_respects_closed() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<PlayerControlEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let bridge = Arc::new(CallbackBridge {
+            closed: AtomicBool::new(false),
+            view_only: AtomicBool::new(false),
+            first_frame_emitted: AtomicBool::new(false),
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            }),
+            on_file_drop: None,
+        });
+        let raw = Arc::into_raw(Arc::clone(&bridge)) as *mut c_void;
+
+        on_control_trampoline(raw, LP_CONTROL_FIRST_FRAME_PRESENTED, true);
+        on_control_trampoline(raw, LP_CONTROL_FIRST_FRAME_PRESENTED, true);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![PlayerControlEvent::FirstFramePresented]
+        );
+
+        // Closed bridge must suppress non-WindowClosed events.
+        let closed_events = Arc::new(std::sync::Mutex::new(Vec::<PlayerControlEvent>::new()));
+        let closed_cb = Arc::clone(&closed_events);
+        let closed_bridge = Arc::new(CallbackBridge {
+            closed: AtomicBool::new(true),
+            view_only: AtomicBool::new(false),
+            first_frame_emitted: AtomicBool::new(false),
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(move |ev| {
+                closed_cb.lock().unwrap().push(ev);
+            }),
+            on_file_drop: None,
+        });
+        let closed_raw = Arc::into_raw(Arc::clone(&closed_bridge)) as *mut c_void;
+        on_control_trampoline(closed_raw, LP_CONTROL_FIRST_FRAME_PRESENTED, true);
+        assert!(closed_events.lock().unwrap().is_empty());
+
+        on_destroy_trampoline(raw);
+        on_destroy_trampoline(closed_raw);
+    }
+
+    #[test]
+    fn file_drop_trampoline_copies_utf8_paths_and_respects_closed() {
+        let dropped = Arc::new(std::sync::Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let dropped_cb = Arc::clone(&dropped);
+        let bridge = Arc::new(CallbackBridge {
+            closed: AtomicBool::new(false),
+            view_only: AtomicBool::new(false),
+            first_frame_emitted: AtomicBool::new(false),
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(|_| {}),
+            on_file_drop: Some(Arc::new(move |paths| {
+                dropped_cb.lock().unwrap().push(paths);
+            })),
+        });
+        let raw = Arc::into_raw(Arc::clone(&bridge)) as *mut c_void;
+
+        {
+            let p1 = CString::new("/Users/alice/Desktop/hello world.txt").unwrap();
+            let p2 = CString::new("/Users/alice/Downloads/测试文档.pdf").unwrap();
+            let empty = CString::new("").unwrap();
+            let ptrs: [*const c_char; 4] = [p1.as_ptr(), std::ptr::null(), empty.as_ptr(), p2.as_ptr()];
+            on_file_drop_trampoline(raw, ptrs.as_ptr(), ptrs.len());
+            // Drop CStrings immediately to ensure Rust owns copied PathBufs with no dangling ptrs.
+        }
+
+        let captured = dropped.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0],
+            vec![
+                PathBuf::from("/Users/alice/Desktop/hello world.txt"),
+                PathBuf::from("/Users/alice/Downloads/测试文档.pdf"),
+            ]
+        );
+        drop(captured);
+
+        // Closed bridge must ignore subsequent file drop callbacks.
+        bridge.closed.store(true, Ordering::Release);
+        let p3 = CString::new("/tmp/after-close.bin").unwrap();
+        let ptrs_closed = [p3.as_ptr()];
+        on_file_drop_trampoline(raw, ptrs_closed.as_ptr(), ptrs_closed.len());
+        assert_eq!(dropped.lock().unwrap().len(), 1);
+
+        on_destroy_trampoline(raw);
     }
 
     #[test]

@@ -1106,6 +1106,7 @@ static void lp_teardown_vt_session(
 @property (nonatomic, strong) NSColor *activeBgColor;
 @property (nonatomic, assign) BOOL lpHighlighted;
 @property (nonatomic, copy) void (^onHoverEntered)(void);
+- (void)resetHoverState;
 @end
 
 @implementation LPHudButton {
@@ -1189,6 +1190,13 @@ static void lp_teardown_vt_session(
     [self refreshBackground];
 }
 
+- (void)resetHoverState {
+    if (_hovered) {
+        _hovered = NO;
+        [self refreshBackground];
+    }
+}
+
 @end
 
 @interface LPHudOverlayView : NSView
@@ -1210,13 +1218,14 @@ static void lp_teardown_vt_session(
 - (void)setFullscreenUI:(BOOL)isFullscreen;
 - (void)setPointerCapturedUI:(BOOL)captured;
 - (void)setExpandedUI:(BOOL)expanded animated:(BOOL)animated;
+- (void)detachEngine;
 @end
 
 // ============================================================================
 // Metal Canvas + Native Input Capture NSView
 // ============================================================================
 
-@interface LPMetalStreamView : NSView
+@interface LPMetalStreamView : NSView <NSDraggingDestination>
 @property (nonatomic, weak) LPPlayerEngine *engine;
 @property (nonatomic, readonly) CAMetalLayer *metalLayer;
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -1225,6 +1234,7 @@ static void lp_teardown_vt_session(
 - (void)syncDrawableSize;
 - (BOOL)isWindowPointOverHud:(NSPoint)winPt;
 - (void)updateCursorStateFromWindowPoint:(NSPoint)winPt;
+- (void)unregisterDragAndDetachEngine;
 @end
 
 // ============================================================================
@@ -1244,6 +1254,7 @@ static void lp_teardown_vt_session(
     atomic_bool _viewOnly;
     atomic_bool _audioEnabled;
     atomic_bool _windowClosedNotified;
+    atomic_bool _firstFramePresentedNotified;
     atomic_uint_fast64_t _renderedFrameCount;
     atomic_bool _audioDeviceListenerRegistered;
     atomic_bool _audioQueueNeedsRebuild;
@@ -1254,6 +1265,7 @@ static void lp_teardown_vt_session(
     void *_userData;
     LPInputCallback _onInput;
     LPControlCallback _onControl;
+    LPFileDropCallback _onFileDrop;
     LPDestroyCallback _onDestroy;
 
     // Metal GPU pipeline & single-path serial render scheduler:
@@ -1355,6 +1367,8 @@ static void lp_teardown_vt_session(
 - (void)releaseAllPressedMouseButtonsOnMainThread;
 - (void)releaseAllPressedKeysOnMainThread;
 - (void)emitControlEvent:(LPControlEventKind)kind boolValue:(BOOL)value;
+- (BOOL)canAcceptFileDrop;
+- (void)emitFileDropPaths:(NSArray<NSString *> *)paths;
 - (void)enqueueDecodedPixelBuffer:(CVPixelBufferRef)pixelBuffer;
 - (uint64_t)renderedFrameCount;
 - (void)updateDrawableSize:(CGSize)drawableSize forMetalLayer:(CAMetalLayer *)layer;
@@ -1374,6 +1388,7 @@ static void lp_teardown_vt_session(
 - (void)handleHudToggleVirtualDisplay:(BOOL)enabled;
 - (void)handleHudToggleAudio:(BOOL)enabled;
 - (void)handleHudToggleViewOnly:(BOOL)viewOnly;
+- (void)handleHudToggleMouseLock;
 - (void)handleHudSendCtrlAltDel;
 - (void)handleHudDisconnect;
 @end
@@ -1503,6 +1518,7 @@ static OSStatus lp_coreaudio_default_output_changed(
     NSTextField *_collapsedTelemetryLabel;
     LPHudButton *_audioButton;
     LPHudButton *_viewOnlyButton;
+    LPHudButton *_mouseLockButton;
     LPHudButton *_cadButton;
     LPHudButton *_fullscreenButton;
     LPHudButton *_disconnectButton;
@@ -1582,7 +1598,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         _hasTelemetry = NO;
 
         // Streamlined high-contrast pill aligned with Windows native HUD:
-        // [dot · telemetry] | [声音] [控制/仅看] [Ctrl+Alt+Del] [全屏] [断开]
+        // [dot · telemetry] | [声音] [控制/仅看] [锁鼠标/已锁定] [Ctrl+Alt+Del] [全屏] [断开]
         _expandedPill = lp_make_pill_backdrop(19.0);
         [self addSubview:_expandedPill];
 
@@ -1628,6 +1644,16 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         _viewOnlyButton.lpHighlighted = viewOnly;
         _viewOnlyButton.toolTip = @"切换仅观看 / 完整控制模式";
 
+        _mouseLockButton = [[LPHudButton alloc] initWithTitle:@"锁鼠标"
+                                                       target:self
+                                                       action:@selector(onMouseLockClicked:)];
+        _mouseLockButton.hoverBgColor = btnHover;
+        _mouseLockButton.activeBgColor = accentBlue;
+        _mouseLockButton.lpHighlighted = NO;
+        _mouseLockButton.toolTip = @"锁定鼠标以启用相对移动（快捷键 ⌃⌥⌘ 切换，长按 Esc 退出）";
+        _mouseLockButton.enabled = !viewOnly;
+        _mouseLockButton.alphaValue = viewOnly ? 0.45 : 1.0;
+
         _cadButton = [[LPHudButton alloc] initWithTitle:@"Ctrl+Alt+Del"
                                                  target:self
                                                  action:@selector(onSendCadClicked:)];
@@ -1667,6 +1693,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             [_audioButton.widthAnchor constraintGreaterThanOrEqualToConstant:48.0],
             [_viewOnlyButton.heightAnchor constraintEqualToConstant:26.0],
             [_viewOnlyButton.widthAnchor constraintGreaterThanOrEqualToConstant:48.0],
+            [_mouseLockButton.heightAnchor constraintEqualToConstant:26.0],
+            [_mouseLockButton.widthAnchor constraintGreaterThanOrEqualToConstant:60.0],
             [_cadButton.heightAnchor constraintEqualToConstant:26.0],
             [_cadButton.widthAnchor constraintGreaterThanOrEqualToConstant:88.0],
             [_fullscreenButton.heightAnchor constraintEqualToConstant:26.0],
@@ -1680,6 +1708,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [row addArrangedSubview:divider];
         [row addArrangedSubview:_audioButton];
         [row addArrangedSubview:_viewOnlyButton];
+        [row addArrangedSubview:_mouseLockButton];
         [row addArrangedSubview:_cadButton];
         [row addArrangedSubview:_fullscreenButton];
         [row addArrangedSubview:_disconnectButton];
@@ -1758,7 +1787,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                 [strong updatePointerOverHudOnMainThread:YES];
             }
         };
-        for (LPHudButton *btn in @[_audioButton, _viewOnlyButton, _cadButton, _fullscreenButton, _disconnectButton, _chevronButton]) {
+        for (LPHudButton *btn in @[_audioButton, _viewOnlyButton, _mouseLockButton, _cadButton, _fullscreenButton, _disconnectButton, _chevronButton]) {
             btn.onHoverEntered = onHudHover;
         }
 
@@ -1828,13 +1857,15 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     NSString *resText = [NSString stringWithFormat:@"%u×%u", _lastWidth, _lastHeight];
     NSString *suffix = @"";
     if (_pointerCaptured) {
-        suffix = @" · 锁定(⌃⌥⌘)";
+        suffix = @" · 锁定(⌃⌥⌘ / 长按Esc)";
     } else if (_viewOnly) {
         suffix = @" · 仅观看";
     }
     _telemetryLabel.stringValue = [NSString stringWithFormat:@"%@ · %u FPS · %@%@",
                                    rttText, _lastFps, resText, suffix];
-    _collapsedTelemetryLabel.stringValue = rttText;
+    _collapsedTelemetryLabel.stringValue = _pointerCaptured
+        ? [NSString stringWithFormat:@"%@ · 锁定(⌃⌥⌘)", rttText]
+        : rttText;
 }
 
 - (void)updateTelemetryRtt:(uint32_t)rttMs fps:(uint32_t)fps width:(uint32_t)width height:(uint32_t)height {
@@ -1860,6 +1891,11 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     _viewOnly = viewOnly;
     _viewOnlyButton.lpHighlighted = viewOnly;
     [_viewOnlyButton updateStyledTitle:(viewOnly ? @"仅看" : @"控制") fontWeight:NSFontWeightMedium];
+    _mouseLockButton.enabled = !viewOnly;
+    _mouseLockButton.alphaValue = viewOnly ? 0.45 : 1.0;
+    if (viewOnly && _pointerCaptured) {
+        [self setPointerCapturedUI:NO];
+    }
     _cadButton.enabled = !viewOnly;
     _cadButton.alphaValue = viewOnly ? 0.45 : 1.0;
     [self refreshTelemetryLabels];
@@ -1867,6 +1903,13 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (void)setPointerCapturedUI:(BOOL)captured {
     _pointerCaptured = captured;
+    [_mouseLockButton resetHoverState];
+    _mouseLockButton.lpHighlighted = captured;
+    [_mouseLockButton updateStyledTitle:(captured ? @"已锁定" : @"锁鼠标")
+                             fontWeight:NSFontWeightMedium];
+    _mouseLockButton.toolTip = captured
+        ? @"解除鼠标锁定（快捷键 ⌃⌥⌘ 切换，长按 Esc 退出）"
+        : @"锁定鼠标以启用相对移动（快捷键 ⌃⌥⌘ 切换，长按 Esc 退出）";
     [self refreshTelemetryLabels];
 }
 
@@ -1914,6 +1957,12 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     [_engine handleHudToggleViewOnly:next];
 }
 
+- (void)onMouseLockClicked:(id)sender {
+    if (!_viewOnly) {
+        [_engine handleHudToggleMouseLock];
+    }
+}
+
 - (void)onSendCadClicked:(id)sender {
     if (!_viewOnly) {
         [_engine handleHudSendCtrlAltDel];
@@ -1936,6 +1985,25 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 
 - (void)onChevronClicked:(id)sender {
     [self setExpandedUI:!_expanded animated:YES];
+}
+
+static void lp_detach_hud_button(LPHudButton *btn) {
+    if (btn != nil) {
+        btn.onHoverEntered = nil;
+        btn.target = nil;
+        btn.action = NULL;
+    }
+}
+
+- (void)detachEngine {
+    _engine = nil;
+    lp_detach_hud_button(_audioButton);
+    lp_detach_hud_button(_viewOnlyButton);
+    lp_detach_hud_button(_mouseLockButton);
+    lp_detach_hud_button(_cadButton);
+    lp_detach_hud_button(_fullscreenButton);
+    lp_detach_hud_button(_disconnectButton);
+    lp_detach_hud_button(_chevronButton);
 }
 
 @end
@@ -1964,8 +2032,104 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         self.layer = _ownedMetalLayer;
         self.wantsLayer = YES;
         [self configureMetalLayer];
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     }
     return self;
+}
+
+- (void)unregisterDragAndDetachEngine {
+    [self unregisterDraggedTypes];
+    _engine = nil;
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    if (newWindow == nil) {
+        [self unregisterDraggedTypes];
+    }
+    [super viewWillMoveToWindow:newWindow];
+}
+
+- (NSArray<NSString *> *)extractLocalFilePathsFromPasteboard:(NSPasteboard *)pasteboard {
+    if (pasteboard == nil) {
+        return @[];
+    }
+    NSDictionary<NSPasteboardReadingOptionKey, id> *options = @{
+        NSPasteboardURLReadingFileURLsOnlyKey: @YES,
+    };
+    NSArray *objects = [pasteboard readObjectsForClasses:@[[NSURL class]] options:options];
+    if (objects.count == 0) {
+        return @[];
+    }
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:objects.count];
+    for (id obj in objects) {
+        if (![obj isKindOfClass:[NSURL class]]) {
+            continue;
+        }
+        NSURL *url = (NSURL *)obj;
+        if (!url.isFileURL) {
+            continue;
+        }
+        // Resolve Finder file reference URLs (`file:///.file/id=...`) to real POSIX paths.
+        NSURL *resolved = [url isFileReferenceURL] ? [url filePathURL] : url;
+        if (resolved == nil || !resolved.isFileURL) {
+            continue;
+        }
+        NSString *path = resolved.path;
+        if (path.length > 0) {
+            [paths addObject:path];
+        }
+    }
+    return paths;
+}
+
+- (NSDragOperation)dragOperationForDraggingInfo:(id<NSDraggingInfo>)sender {
+    LPPlayerEngine *engine = _engine;
+    if (engine == nil || ![engine canAcceptFileDrop]) {
+        return NSDragOperationNone;
+    }
+    NSPasteboard *pasteboard = [sender draggingPasteboard];
+    if (pasteboard == nil) {
+        return NSDragOperationNone;
+    }
+    NSDictionary<NSPasteboardReadingOptionKey, id> *options = @{
+        NSPasteboardURLReadingFileURLsOnlyKey: @YES,
+    };
+    if (![pasteboard canReadObjectForClasses:@[[NSURL class]] options:options]) {
+        return NSDragOperationNone;
+    }
+    NSDragOperation sourceMask = [sender draggingSourceOperationMask];
+    if ((sourceMask & NSDragOperationCopy) != 0) {
+        return NSDragOperationCopy;
+    }
+    if ((sourceMask & NSDragOperationGeneric) != 0) {
+        return NSDragOperationGeneric;
+    }
+    return NSDragOperationNone;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return [self dragOperationForDraggingInfo:sender];
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    return [self dragOperationForDraggingInfo:sender];
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    return [self dragOperationForDraggingInfo:sender] != NSDragOperationNone;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    LPPlayerEngine *engine = _engine;
+    if (engine == nil || ![engine canAcceptFileDrop]) {
+        return NO;
+    }
+    NSArray<NSString *> *paths = [self extractLocalFilePathsFromPasteboard:[sender draggingPasteboard]];
+    if (paths.count == 0) {
+        return NO;
+    }
+    [engine emitFileDropPaths:paths];
+    return YES;
 }
 
 - (BOOL)wantsUpdateLayer {
@@ -2756,9 +2920,21 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 @implementation LPPlayerEngine
 
 - (instancetype)initWithConfig:(const LPPlayerCreateConfig *)config
+                ownershipTaken:(BOOL *)outOwnershipTaken
                          error:(NSString **)outError {
     self = [super init];
     if (self) {
+        // Store callback ownership immediately before any fallible step so ARC -dealloc
+        // reliably releases _userData exactly once if initialization fails mid-way.
+        _userData = config->user_data;
+        _onInput = config->on_input;
+        _onControl = config->on_control;
+        _onFileDrop = config->on_file_drop;
+        _onDestroy = config->on_destroy;
+        if (outOwnershipTaken != NULL) {
+            *outOwnershipTaken = YES;
+        }
+
         _videoLock = OS_UNFAIR_LOCK_INIT;
         _renderLock = OS_UNFAIR_LOCK_INIT;
         _audioLifecycleLock = OS_UNFAIR_LOCK_INIT;
@@ -2768,6 +2944,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         atomic_init(&_viewOnly, config->view_only);
         atomic_init(&_audioEnabled, true);
         atomic_init(&_windowClosedNotified, false);
+        atomic_init(&_firstFramePresentedNotified, false);
         atomic_init(&_windowScheduled, false);
         atomic_init(&_renderedFrameCount, 0);
         atomic_init(&_audioDeviceListenerRegistered, false);
@@ -2790,11 +2967,6 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
             0
         );
         _renderQueue = dispatch_queue_create("com.linkpulse.player.metal.render", renderAttr);
-
-        _userData = config->user_data;
-        _onInput = config->on_input;
-        _onControl = config->on_control;
-        _onDestroy = config->on_destroy;
 
         _videoWidth = config->width > 0 ? config->width : 1920;
         _videoHeight = config->height > 0 ? config->height : 1080;
@@ -3296,6 +3468,14 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         if (already) {
             return;
         }
+    } else if (kind == LP_CONTROL_FIRST_FRAME_PRESENTED) {
+        if (atomic_load_explicit(&_closed, memory_order_acquire)) {
+            return;
+        }
+        bool already = atomic_exchange_explicit(&_firstFramePresentedNotified, true, memory_order_acq_rel);
+        if (already) {
+            return;
+        }
     } else if (atomic_load_explicit(&_closed, memory_order_acquire)) {
         return;
     }
@@ -3303,6 +3483,58 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
     if (_onControl != NULL) {
         _onControl(_userData, (uint32_t)kind, value ? true : false);
     }
+}
+
+- (BOOL)canAcceptFileDrop {
+    return (!atomic_load_explicit(&_closed, memory_order_acquire) && _onFileDrop != NULL) ? YES : NO;
+}
+
+- (void)emitFileDropPaths:(NSArray<NSString *> *)paths {
+    if (atomic_load_explicit(&_closed, memory_order_acquire)) {
+        return;
+    }
+    LPFileDropCallback cb = _onFileDrop;
+    void *ud = _userData;
+    if (cb == NULL || paths.count == 0) {
+        return;
+    }
+
+    size_t maxCount = (size_t)paths.count;
+    char **ownedPaths = (char **)calloc(maxCount, sizeof(char *));
+    if (ownedPaths == NULL) {
+        return;
+    }
+
+    size_t validCount = 0;
+    for (NSString *path in paths) {
+        if (![path isKindOfClass:[NSString class]] || path.length == 0) {
+            continue;
+        }
+        const char *utf8 = path.UTF8String;
+        if (utf8 == NULL || utf8[0] == '\0') {
+            continue;
+        }
+        char *copy = strdup(utf8);
+        if (copy == NULL) {
+            for (size_t j = 0; j < validCount; j++) {
+                free(ownedPaths[j]);
+            }
+            free(ownedPaths);
+            return;
+        }
+        ownedPaths[validCount++] = copy;
+    }
+
+    if (validCount > 0 && !atomic_load_explicit(&_closed, memory_order_acquire)) {
+        // Synchronous C callback: Rust copies all UTF-8 strings into owned Vec<PathBuf>
+        // before returning, so ownedPaths can be freed deterministically right after.
+        cb(ud, (const char *const *)ownedPaths, validCount);
+    }
+
+    for (size_t i = 0; i < validCount; i++) {
+        free(ownedPaths[i]);
+    }
+    free(ownedPaths);
 }
 
 - (void)setPointerCaptured:(BOOL)captured {
@@ -3324,6 +3556,7 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         CGWarpMouseCursorPosition(center);
         CGAssociateMouseAndMouseCursorPosition(false);
         _pointerCaptured = YES;
+        _pointerOverHud = NO;
         [_hudView setPointerCapturedUI:YES];
         [self refreshLocalCursorVisibilityOnMainThread];
     } else {
@@ -3368,6 +3601,22 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 - (void)handleHudToggleViewOnly:(BOOL)viewOnly {
     [self setViewOnly:viewOnly ? true : false];
     [self emitControlEvent:LP_CONTROL_TOGGLE_VIEW_ONLY boolValue:viewOnly];
+}
+
+- (void)handleHudToggleMouseLock {
+    if (atomic_load_explicit(&_closed, memory_order_acquire) ||
+        atomic_load_explicit(&_viewOnly, memory_order_acquire)) {
+        return;
+    }
+    if (_window != nil) {
+        if (!_window.isKeyWindow) {
+            [_window makeKeyAndOrderFront:nil];
+        }
+        if (_streamView != nil) {
+            [_window makeFirstResponder:_streamView];
+        }
+    }
+    [self togglePointerCapture];
 }
 
 - (void)handleHudSendCtrlAltDel {
@@ -3415,6 +3664,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
+    [_streamView unregisterDragAndDetachEngine];
+    [_hudView detachEngine];
     [self resetPointerAccumulatorsOnMainThread];
     [self releaseAllPressedKeysOnMainThread];
     [self releasePointerCapture];
@@ -3887,10 +4138,19 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [encoder endEncoding];
 
-        [cmdBuf addCompletedHandler:^(__unused id<MTLCommandBuffer> buffer) {
+        BOOL shouldNotifyFirstFrame = !atomic_load_explicit(&_firstFramePresentedNotified, memory_order_acquire);
+        __weak LPPlayerEngine *weakSelf = shouldNotifyFirstFrame ? self : nil;
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             CFRelease(cvTexY);
             CFRelease(cvTexUV);
             CVPixelBufferRelease(retainedBuffer);
+            if (shouldNotifyFirstFrame && buffer.status == MTLCommandBufferStatusCompleted) {
+                LPPlayerEngine *strong = weakSelf;
+                if (strong != nil &&
+                    !atomic_load_explicit(&strong->_closed, memory_order_acquire)) {
+                    [strong emitControlEvent:LP_CONTROL_FIRST_FRAME_PRESENTED boolValue:YES];
+                }
+            }
         }];
 
         [cmdBuf presentDrawable:drawable];
@@ -5017,6 +5277,8 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
                     self->_displayLinkProxy = nil;
                 }
             }
+            [self->_streamView unregisterDragAndDetachEngine];
+            [self->_hudView detachEngine];
             [self resetPointerAccumulatorsOnMainThread];
             [self releaseAllPressedKeysOnMainThread];
             [self releasePointerCapture];
@@ -5086,6 +5348,9 @@ static NSTextField *lp_make_mono_label(CGFloat size) {
         _textureCache = NULL;
     }
 
+    _onInput = NULL;
+    _onControl = NULL;
+    _onFileDrop = NULL;
     if (_onDestroy != NULL && _userData != NULL) {
         LPDestroyCallback destroyFn = _onDestroy;
         void *ud = _userData;
@@ -5112,8 +5377,14 @@ LPPlayerHandle *lp_player_open(
     }
     @autoreleasepool {
         NSString *err = nil;
-        LPPlayerEngine *engine = [[LPPlayerEngine alloc] initWithConfig:config error:&err];
+        BOOL ownershipTaken = NO;
+        LPPlayerEngine *engine = [[LPPlayerEngine alloc] initWithConfig:config
+                                                         ownershipTaken:&ownershipTaken
+                                                                  error:&err];
         if (engine == nil) {
+            if (!ownershipTaken && config->on_destroy != NULL && config->user_data != NULL) {
+                config->on_destroy(config->user_data);
+            }
             lp_write_error(err_buf, err_buf_len, err ?: @"failed to initialize LPPlayerEngine");
             return NULL;
         }
