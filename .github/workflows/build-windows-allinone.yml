@@ -45,6 +45,7 @@ jobs:
       has_core_engine: ${{ steps.stage_payload.outputs.has_core_engine }}
       engine_sha256_verified: ${{ steps.stage_payload.outputs.engine_sha256_verified }}
       provenance_verified: ${{ steps.provenance.outputs.provenance_verified }}
+      payload_verified: ${{ steps.verify_installer_payload.outputs.payload_verified }}
 
     steps:
       - name: Checkout repository
@@ -341,13 +342,17 @@ jobs:
           if (Test-Path $ffmpegExtract) { Remove-Item -Recurse -Force $ffmpegExtract }
           Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
 
+          $ffmpegDllHashes = New-Object System.Collections.ArrayList
           foreach ($dllName in $requiredFfmpegDlls) {
             $foundDll = Get-ChildItem -Path $ffmpegExtract -Filter $dllName -Recurse -File | Select-Object -First 1
             if (-not $foundDll) {
               throw "Pinned FFmpeg 7.1.1 archive is missing required DLL: $dllName"
             }
-            Copy-Item $foundDll.FullName (Join-Path $stage $foundDll.Name)
-            Write-Host "Bundled FFmpeg 7.1.1 DLL: $($foundDll.Name)"
+            $dstDll = Join-Path $stage $foundDll.Name
+            Copy-Item $foundDll.FullName $dstDll
+            $dllSha = (Get-FileHash -Path $dstDll -Algorithm SHA256).Hash.ToLowerInvariant()
+            [void]$ffmpegDllHashes.Add(("{0}  {1}" -f $dllSha, $foundDll.Name))
+            Write-Host "Bundled FFmpeg 7.1.1 DLL: $($foundDll.Name) (sha256=$dllSha)"
           }
 
           $ffmpegLicense = Get-ChildItem -Path $ffmpegExtract -Filter "LICENSE" -Recurse -File | Select-Object -First 1
@@ -364,15 +369,57 @@ jobs:
           Copy-Item $ffmpegReadme.FullName "$stage/FFMPEG-README.txt"
           Write-Host "Bundled FFmpeg README.txt -> $stage/FFMPEG-README.txt"
 
-          # Extract and verify FFmpeg configure flags from README.txt for GPLv3 corresponding-source provenance.
+          # Extract and cross-verify FFmpeg 7.1.1 configure flags directly from the bundled binary
+          # (bin/ffmpeg.exe -buildconf linked against the exact bundled shared DLLs) AND FFMPEG-README.txt.
+          $ffmpegBinExe = Get-ChildItem -Path $ffmpegExtract -Filter "ffmpeg.exe" -Recurse -File | Select-Object -First 1
+          if (-not $ffmpegBinExe) {
+            throw "COMPLIANCE GATE BLOCKED: Pinned FFmpeg 7.1.1 archive missing bin/ffmpeg.exe for binary configure-flag extraction!"
+          }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $ffmpegVersionOut = (& $ffmpegBinExe.FullName -version 2>&1 | Out-String)
+          $ffmpegVersionExit = $LASTEXITCODE
+          $ffmpegBuildConfOut = (& $ffmpegBinExe.FullName -buildconf 2>&1 | Out-String)
+          $ffmpegBuildConfExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+
+          if ($ffmpegVersionExit -ne 0 -or $ffmpegBuildConfExit -ne 0) {
+            throw "COMPLIANCE GATE BLOCKED: Failed to query bundled FFmpeg binary version/buildconf (versionExit=$ffmpegVersionExit buildconfExit=$ffmpegBuildConfExit)!"
+          }
+          if ($ffmpegVersionOut -notmatch "7\.1\.1") {
+            throw "COMPLIANCE GATE BLOCKED: Bundled FFmpeg binary version does not match pinned 7.1.1!"
+          }
+
+          $flagRegex = "--(?:enable|disable|prefix|arch|target-os|cc|cxx|extra-[a-z]+)[a-zA-Z0-9_=\-\./]*"
+          $binaryFlagTokens = @([regex]::Matches($ffmpegBuildConfOut, $flagRegex) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          if (-not ($binaryFlagTokens -contains "--enable-gpl") -or -not ($binaryFlagTokens -contains "--enable-version3")) {
+            throw "COMPLIANCE GATE BLOCKED: Bundled FFmpeg binary -buildconf missing required --enable-gpl / --enable-version3 flags!"
+          }
+
           $readmeText = Get-Content -Raw -Path "$stage/FFMPEG-README.txt"
-          $flagTokens = [regex]::Matches($readmeText, "--(?:enable|disable|prefix|arch|target-os|cc|cxx|extra-[a-z]+)[a-zA-Z0-9_=\-\./]*") |
-            ForEach-Object { $_.Value } | Select-Object -Unique
-          if (-not ($flagTokens -contains "--enable-gpl") -or -not ($flagTokens -contains "--enable-version3")) {
+          $readmeFlagTokens = @([regex]::Matches($readmeText, $flagRegex) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+          if (-not ($readmeFlagTokens -contains "--enable-gpl") -or -not ($readmeFlagTokens -contains "--enable-version3")) {
             throw "COMPLIANCE GATE BLOCKED: Bundled FFMPEG-README.txt missing required --enable-gpl / --enable-version3 configure flags!"
           }
-          ($flagTokens -join " ") | Out-File -FilePath "dist/ffmpeg-configure-flags.txt" -Encoding utf8
-          Write-Host "Extracted $($flagTokens.Count) FFmpeg configure flags from FFMPEG-README.txt"
+
+          $ffmpegFlagsOutPath = $ffmpegManifest.corresponding_source_requirements.ffmpeg_configure_flags_file
+          if ([string]::IsNullOrWhiteSpace($ffmpegFlagsOutPath)) {
+            $ffmpegFlagsOutPath = "dist/ffmpeg-configure-flags.txt"
+          }
+          $flagsLines = New-Object System.Collections.ArrayList
+          [void]$flagsLines.Add("# LinkPulse FFmpeg 7.1.1 Verified Configure Flags & Bundled DLL Checksums")
+          [void]$flagsLines.Add("# Binary Archive: $($ffmpegManifest.binary_distribution.archive_url)")
+          [void]$flagsLines.Add("# Binary Archive SHA-256: $actualFfmpegSha256")
+          [void]$flagsLines.Add("# Source Commit: $($ffmpegManifest.corresponding_source_requirements.official_git_commit_sha) (tag $($ffmpegManifest.corresponding_source_requirements.official_git_tag))")
+          [void]$flagsLines.Add("# Pinned Recipe File: $($ffmpegManifest.corresponding_source_requirements.recipe_file)")
+          [void]$flagsLines.Add("# Bundled Shared DLLs (SHA-256):")
+          foreach ($dh in $ffmpegDllHashes) {
+            [void]$flagsLines.Add("#   $dh")
+          }
+          [void]$flagsLines.Add("# Compiled-in Configure Flags (from bin/ffmpeg.exe -buildconf & verified against FFMPEG-README.txt):")
+          [void]$flagsLines.Add(($binaryFlagTokens -join " "))
+          [System.IO.File]::WriteAllText($ffmpegFlagsOutPath, (($flagsLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Extracted $($binaryFlagTokens.Count) compiled-in FFmpeg configure flags -> $ffmpegFlagsOutPath"
 
           # Download de-shelled Windows engine archive from external repository release.
           # Cross-repo access to a private ENGINE_REPO requires secrets.ENGINE_REPO_TOKEN (contents:read).
@@ -533,13 +580,16 @@ jobs:
           $allowMissing = Test-Truthy $env:ALLOW_MISSING_ENGINE
           $allowUnverifiedSha = Test-Truthy $env:ALLOW_UNVERIFIED_ENGINE_SHA
           $provenancePath = "dist/corresponding-source-provenance-windows.json"
+          $patchManifestPath = "dist/patch-series-manifest-windows.json"
           if (Test-Path $provenancePath) { Remove-Item -Force $provenancePath }
+          if (Test-Path $patchManifestPath) { Remove-Item -Force $patchManifestPath }
 
           if ($allowMissing -or $allowUnverifiedSha) {
             if ($env:IS_FORMAL_RELEASE -eq "true") {
               throw "RELEASE GATE BLOCKED: Dev bypass flags are forbidden on formal releases!"
             }
             Write-Host "::warning::Dev exception switch active (allow_missing_engine=$allowMissing allow_unverified_engine_sha=$allowUnverifiedSha); skipping release provenance generation and keeping GitHub Release publishing HARD-DISABLED."
+            "PROVENANCE_VERIFIED=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             "provenance_verified=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
             exit 0
           }
@@ -566,6 +616,74 @@ jobs:
             }
           }
 
+          function Assert-ExactFileRelPath([string]$FieldName, [string]$RelPath) {
+            Assert-NonPlaceholder $FieldName $RelPath
+            $norm = $RelPath.Trim().Replace("\", "/")
+            if ($norm.StartsWith("/") -or $norm.EndsWith("/") -or ($norm -match "(^|/)\.\.(/|$)")) {
+              throw "PROVENANCE GATE BLOCKED: Field '$FieldName' is not a valid relative file path: $RelPath"
+            }
+            if ($norm -match "(?i)^(\.github|scripts|cmake|patches|src|docs|packaging|tools|tests)$") {
+              throw "PROVENANCE GATE BLOCKED: Field '$FieldName' points to a bare directory instead of an exact file: $RelPath"
+            }
+          }
+
+          function Assert-ExactPinnedFileUrl([string]$FieldName, [string]$Url, [string]$ExpectedCommitSha) {
+            Assert-NonPlaceholder $FieldName $Url
+            $u = $Url.Trim()
+            if ($u.EndsWith("/")) {
+              throw "PROVENANCE GATE BLOCKED: Field '$FieldName' must point to an exact file, not a directory: $u"
+            }
+            foreach ($badRef in @("/tree/", "/blob/main/", "/blob/master/", "/refs/heads/", "/archive/refs/heads/")) {
+              if ($u.IndexOf($badRef, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "PROVENANCE GATE BLOCKED: Field '$FieldName' contains forbidden directory or unpinned branch reference '$badRef': $u"
+              }
+            }
+            if ($u -match "^https://github\.com/[^/]+/[^/]+/?$") {
+              throw "PROVENANCE GATE BLOCKED: Field '$FieldName' points to an unpinned repository root instead of an exact file: $u"
+            }
+            $shaLower = $ExpectedCommitSha.Trim().ToLowerInvariant()
+            if ($shaLower -notmatch "^[0-9a-f]{40}$") {
+              throw "PROVENANCE GATE BLOCKED: Invalid 40-hex commit SHA for '$FieldName': $ExpectedCommitSha"
+            }
+            if ($u -notmatch ("^https://github\.com/[^/]+/[^/]+/blob/" + $shaLower + "/.+[^/]$")) {
+              throw "PROVENANCE GATE BLOCKED: Field '$FieldName' must be an exact /blob/$shaLower/<file> URL: $u"
+            }
+          }
+
+          function Get-StringSha256Hex([string]$Text) {
+            $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
+            $shaObj = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              $hashBytes = $shaObj.ComputeHash($bytes)
+              return ([BitConverter]::ToString($hashBytes) -replace "-", "").ToLowerInvariant()
+            } finally {
+              $shaObj.Dispose()
+            }
+          }
+
+          function Invoke-DownloadAndSha256([string]$Url, [hashtable]$Headers, [string]$Label) {
+            $tmpPath = Join-Path "dist" ("_prov_tmp_" + [Guid]::NewGuid().ToString("N") + ".bin")
+            try {
+              $resp = Invoke-WebRequest -Uri $Url -Headers $Headers -OutFile $tmpPath -PassThru -UseBasicParsing
+              if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) {
+                throw "PROVENANCE GATE BLOCKED: $Label returned non-200 HTTP status $($resp.StatusCode): $Url"
+              }
+              $item = Get-Item -LiteralPath $tmpPath
+              if ($item.Length -le 0) {
+                throw "PROVENANCE GATE BLOCKED: $Label downloaded empty content (0 bytes): $Url"
+              }
+              $hash = (Get-FileHash -LiteralPath $tmpPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              return [ordered]@{
+                sha256     = $hash
+                size_bytes = [int64]$item.Length
+              }
+            } finally {
+              if (Test-Path -LiteralPath $tmpPath) {
+                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
           $moonlightTree = (git rev-parse HEAD:third_party/moonlight-common-c).Trim()
           $moonlightManifest = $manifest.components | Where-Object { $_.id -eq "moonlight-common-c" } | Select-Object -First 1
           if ($moonlightTree -ne $moonlightManifest.pinned_git_tree_sha) {
@@ -576,9 +694,21 @@ jobs:
             "Accept"     = "application/vnd.github+json"
             "User-Agent" = "LinkPulse-Release-Provenance-Gate"
           }
+          $rawApiHeaders = @{
+            "Accept"     = "application/vnd.github.raw+json"
+            "User-Agent" = "LinkPulse-Release-Provenance-Gate"
+          }
           $apiToken = if (-not [string]::IsNullOrWhiteSpace($env:ENGINE_REPO_TOKEN)) { $env:ENGINE_REPO_TOKEN } else { $env:GH_TOKEN }
           if (-not [string]::IsNullOrWhiteSpace($apiToken)) {
             $apiHeaders["Authorization"] = "Bearer $apiToken"
+            $rawApiHeaders["Authorization"] = "Bearer $apiToken"
+          }
+          $ghPublicRawHeaders = @{
+            "Accept"     = "application/vnd.github.raw+json"
+            "User-Agent" = "LinkPulse-Release-Provenance-Gate"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            $ghPublicRawHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)"
           }
 
           $commitResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/commits/$($env:ENGINE_RELEASE_TAG)" -Headers $apiHeaders -Method Get
@@ -588,64 +718,237 @@ jobs:
           }
 
           $engineSourceRepo = "https://github.com/$($env:ENGINE_REPO)"
-          $engineSourceArchiveUrl = "https://github.com/$($env:ENGINE_REPO)/archive/refs/tags/$($env:ENGINE_RELEASE_TAG).tar.gz"
-          $tarCheckHeaders = @{}
+          $engineSourceArchiveUrl = "https://github.com/$($env:ENGINE_REPO)/archive/$engineCommitSha.tar.gz"
+          $engineTagArchiveUrl = "https://github.com/$($env:ENGINE_REPO)/archive/refs/tags/$($env:ENGINE_RELEASE_TAG).tar.gz"
+          $tarCheckHeaders = @{ "User-Agent" = "LinkPulse-Release-Provenance-Gate" }
           if (-not [string]::IsNullOrWhiteSpace($apiToken)) { $tarCheckHeaders["Authorization"] = "Bearer $apiToken" }
-          $tarHead = Invoke-WebRequest -Uri $engineSourceArchiveUrl -Method Head -Headers $tarCheckHeaders -UseBasicParsing
-          if ($tarHead.StatusCode -lt 200 -or $tarHead.StatusCode -ge 400) {
-            throw "PROVENANCE GATE BLOCKED: Engine corresponding source archive is inaccessible ($engineSourceArchiveUrl, status=$($tarHead.StatusCode))!"
-          }
 
-          # Discover build recipe in the tagged engine repository tree or embedded provenance file.
+          $tagTarHead = Invoke-WebRequest -Uri $engineTagArchiveUrl -Method Head -Headers $tarCheckHeaders -UseBasicParsing
+          if ($tagTarHead.StatusCode -lt 200 -or $tagTarHead.StatusCode -ge 300) {
+            throw "PROVENANCE GATE BLOCKED: Engine tag source archive is inaccessible ($engineTagArchiveUrl, status=$($tagTarHead.StatusCode))!"
+          }
+          $engineArchiveResult = Invoke-DownloadAndSha256 -Url $engineSourceArchiveUrl -Headers $tarCheckHeaders -Label "external_engine.source_archive_url"
+          if ($engineArchiveResult.size_bytes -lt 10240) {
+            throw "PROVENANCE GATE BLOCKED: Engine source archive is unexpectedly small ($($engineArchiveResult.size_bytes) bytes): $engineSourceArchiveUrl"
+          }
+          $engineSourceArchiveSha256 = $engineArchiveResult.sha256
+          Write-Host "Verified engine source archive ($engineSourceArchiveUrl): sha256=$engineSourceArchiveSha256 ($($engineArchiveResult.size_bytes) B)"
+
+          # Discover and verify an EXACT pinned build recipe file (NEVER a directory or unpinned branch ref).
           $embeddedProvPath = Get-ChildItem -Path "dist/win-allinone-stage/core" -Include "SOURCE_PROVENANCE.json", "corresponding-source.json" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-          $patchSetRef = "$engineSourceRepo/tree/$engineCommitSha"
-          $buildRecipe = ""
+          $engineRecipeFilePath = ""
           if ($embeddedProvPath) {
             $emb = Get-Content -Raw -Path $embeddedProvPath.FullName | ConvertFrom-Json
-            if ($emb.PSObject.Properties.Match("patch_set_reference").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.patch_set_reference)")) {
-              $patchSetRef = "$($emb.patch_set_reference)"
+            if ($emb.PSObject.Properties.Match("recipe_file_path").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.recipe_file_path)")) {
+              $engineRecipeFilePath = "$($emb.recipe_file_path)".Trim().Replace("\", "/")
+            } elseif ($emb.PSObject.Properties.Match("recipe_file").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.recipe_file)")) {
+              $candUrl = "$($emb.recipe_file)".Trim()
+              if ($candUrl -match ("^https://github\.com/" + [regex]::Escape($env:ENGINE_REPO) + "/blob/" + $engineCommitSha + "/(.+[^/])$")) {
+                $engineRecipeFilePath = $Matches[1]
+              } else {
+                throw "PROVENANCE GATE BLOCKED: Embedded recipe_file is not a pinned /blob/$engineCommitSha/<file> URL: $candUrl"
+              }
             }
-            if ($emb.PSObject.Properties.Match("build_recipe").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.build_recipe)")) {
-              $buildRecipe = "$($emb.build_recipe)"
-            }
-          }
-          if ([string]::IsNullOrWhiteSpace($buildRecipe)) {
-            $rootEntries = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/contents?ref=$engineCommitSha" -Headers $apiHeaders -Method Get)
-            $recipeEntry = $rootEntries | Where-Object { @("CMakeLists.txt", ".github", "Makefile", "scripts", "build.ps1") -contains $_.name } | Select-Object -First 1
-            if (-not $recipeEntry) {
-              throw "PROVENANCE GATE BLOCKED: Could not locate build recipe (CMakeLists.txt/.github/Makefile/scripts) in $($env:ENGINE_REPO)@$engineCommitSha!"
-            }
-            $buildRecipe = "$engineSourceRepo/tree/$engineCommitSha/$($recipeEntry.name)"
           }
 
-          # Verify FFmpeg 7.1.1 corresponding source tarball accessibility and extracted configure flags.
-          $ffmpegManifest = $manifest.components | Where-Object { $_.id -eq "ffmpeg-windows-shared" } | Select-Object -First 1
-          $ffmpegSourceTarball = $ffmpegManifest.corresponding_source_requirements.official_source_tarball_url
-          $ffmpegTarHead = Invoke-WebRequest -Uri $ffmpegSourceTarball -Method Head -UseBasicParsing
-          if ($ffmpegTarHead.StatusCode -lt 200 -or $ffmpegTarHead.StatusCode -ge 400) {
-            throw "PROVENANCE GATE BLOCKED: FFmpeg corresponding source tarball is inaccessible ($ffmpegSourceTarball)!"
+          if ([string]::IsNullOrWhiteSpace($engineRecipeFilePath)) {
+            $candidateRecipePaths = New-Object System.Collections.ArrayList
+            [void]$candidateRecipePaths.Add(".github/workflows/build-engine-win.yml")
+            try {
+              $wfEntries = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/.github/workflows?ref=$engineCommitSha" -Headers $apiHeaders -Method Get)
+              $sortedWfs = @($wfEntries | Where-Object { $_.type -eq "file" -and $_.name -match "\.ya?ml$" } | Sort-Object name)
+              foreach ($wfItem in $sortedWfs) {
+                $p = "$($wfItem.path)".Trim()
+                if (-not ($candidateRecipePaths -contains $p)) {
+                  [void]$candidateRecipePaths.Add($p)
+                }
+              }
+            } catch {
+              # Fall through to exact root build files below.
+            }
+            [void]$candidateRecipePaths.Add("CMakeLists.txt")
+            [void]$candidateRecipePaths.Add("Makefile")
+
+            foreach ($candPath in $candidateRecipePaths) {
+              try {
+                $meta = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${candPath}?ref=$engineCommitSha" -Headers $apiHeaders -Method Get
+                if ($meta -and ($meta.type -eq "file") -and ([int64]$meta.size -gt 0)) {
+                  $engineRecipeFilePath = "$($meta.path)".Trim()
+                  break
+                }
+              } catch {
+                continue
+              }
+            }
+          } else {
+            Assert-ExactFileRelPath "external_engine.recipe_file_path" $engineRecipeFilePath
+            $meta = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${engineRecipeFilePath}?ref=$engineCommitSha" -Headers $apiHeaders -Method Get
+            if (-not $meta -or ($meta.type -ne "file") -or ([int64]$meta.size -le 0)) {
+              throw "PROVENANCE GATE BLOCKED: Embedded recipe_file_path '$engineRecipeFilePath' is not a non-empty file at $engineCommitSha!"
+            }
           }
-          $ffmpegFlags = (Get-Content -Raw -Path "dist/ffmpeg-configure-flags.txt").Trim()
+
+          if ([string]::IsNullOrWhiteSpace($engineRecipeFilePath)) {
+            throw "PROVENANCE GATE BLOCKED: Could not locate an exact pinned build recipe file (.github/workflows/*.yml, CMakeLists.txt, or Makefile) in $($env:ENGINE_REPO)@$engineCommitSha!"
+          }
+          Assert-ExactFileRelPath "external_engine.recipe_file_path" $engineRecipeFilePath
+          $engineRecipeFile = "$engineSourceRepo/blob/$engineCommitSha/$engineRecipeFilePath"
+          Assert-ExactPinnedFileUrl "external_engine.recipe_file" $engineRecipeFile $engineCommitSha
+
+          $recipeHead = Invoke-WebRequest -Uri $engineRecipeFile -Method Head -Headers $tarCheckHeaders -UseBasicParsing
+          if ($recipeHead.StatusCode -lt 200 -or $recipeHead.StatusCode -ge 300) {
+            throw "PROVENANCE GATE BLOCKED: Pinned engine recipe_file is inaccessible ($engineRecipeFile, status=$($recipeHead.StatusCode))!"
+          }
+          $engineRecipeContentRes = Invoke-DownloadAndSha256 -Url "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${engineRecipeFilePath}?ref=$engineCommitSha" -Headers $rawApiHeaders -Label "external_engine.recipe_file"
+          $engineRecipeFileSha256 = $engineRecipeContentRes.sha256
+          Write-Host "Verified pinned engine recipe_file ($engineRecipeFile): sha256=$engineRecipeFileSha256"
+
+          # Enumerate and SHA-256 hash exact patch files at commit SHA (or record explicitly verified empty patch list).
+          $treeResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/git/trees/${engineCommitSha}?recursive=1" -Headers $apiHeaders -Method Get
+          if ($treeResp.truncated -eq $true) {
+            throw "PROVENANCE GATE BLOCKED: Git tree response truncated for $($env:ENGINE_REPO)@$engineCommitSha; cannot exhaustively verify patch series!"
+          }
+          $matchedPatchPaths = @($treeResp.tree | Where-Object {
+            $_.type -eq "blob" -and ($_.path -match "^(patches/.+|[^/]+)\.(patch|diff)$")
+          } | ForEach-Object { "$($_.path)" } | Sort-Object)
+
+          $enginePatchFiles = New-Object System.Collections.ArrayList
+          $enginePatchCanonicalLines = New-Object System.Collections.ArrayList
+          foreach ($pPath in $matchedPatchPaths) {
+            Assert-ExactFileRelPath "external_engine.patch_files" $pPath
+            $pUrl = "$engineSourceRepo/blob/$engineCommitSha/$pPath"
+            Assert-ExactPinnedFileUrl "external_engine.patch_files.pinned_url" $pUrl $engineCommitSha
+            $pRes = Invoke-DownloadAndSha256 -Url "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${pPath}?ref=$engineCommitSha" -Headers $rawApiHeaders -Label "external_engine.patch($pPath)"
+            [void]$enginePatchFiles.Add([ordered]@{
+              path       = $pPath
+              pinned_url = $pUrl
+              sha256     = $pRes.sha256
+              size_bytes = $pRes.size_bytes
+            })
+            [void]$enginePatchCanonicalLines.Add(("{0}  {1}" -f $pRes.sha256, $pPath))
+          }
+          $enginePatchCanonicalText = if ($enginePatchCanonicalLines.Count -gt 0) { ($enginePatchCanonicalLines -join "`n") + "`n" } else { "" }
+          $enginePatchSeriesSha256 = Get-StringSha256Hex $enginePatchCanonicalText
+          Write-Host "Verified engine patch series: count=$($enginePatchFiles.Count) patch_series_sha256=$enginePatchSeriesSha256"
+
+          # Verify FFmpeg 7.1.1 exact pinned source tarball (HTTP 200 + SHA-256), exact pinned recipe file
+          # (HTTP 200 + SHA-256, NEVER an unpinned repo root), verified patch series, and binary-extracted configure flags.
+          $ffmpegManifest = $manifest.components | Where-Object { $_.id -eq "ffmpeg-windows-shared" } | Select-Object -First 1
+          $ffCs = $ffmpegManifest.corresponding_source_requirements
+          $ffmpegSourceArchiveUrl = "$($ffCs.source_archive_url)".Trim()
+          $ffmpegExpectedSourceSha256 = "$($ffCs.source_archive_sha256)".Trim().ToLowerInvariant()
+          $ffmpegCommitSha = "$($ffCs.official_git_commit_sha)".Trim().ToLowerInvariant()
+          $ffmpegRecipeFile = "$($ffCs.recipe_file)".Trim()
+          $ffmpegRecipeFilePath = "$($ffCs.recipe_file_path)".Trim()
+          $ffmpegExpectedRecipeSha256 = "$($ffCs.recipe_file_sha256)".Trim().ToLowerInvariant()
+          $ffmpegExpectedPatchSeriesSha256 = "$($ffCs.patch_series_sha256)".Trim().ToLowerInvariant()
+          $ffmpegFlagsFile = "$($ffCs.ffmpeg_configure_flags_file)".Trim()
+
+          Assert-ExactPinnedFileUrl "ffmpeg_windows_shared.recipe_file" $ffmpegRecipeFile $ffmpegCommitSha
+          Assert-ExactFileRelPath "ffmpeg_windows_shared.recipe_file_path" $ffmpegRecipeFilePath
+
+          $ffmpegTarHead = Invoke-WebRequest -Uri $ffmpegSourceArchiveUrl -Method Head -UseBasicParsing
+          if ($ffmpegTarHead.StatusCode -lt 200 -or $ffmpegTarHead.StatusCode -ge 300) {
+            throw "PROVENANCE GATE BLOCKED: FFmpeg 7.1.1 source tarball is inaccessible ($ffmpegSourceArchiveUrl, status=$($ffmpegTarHead.StatusCode))!"
+          }
+          $ffmpegTarRes = Invoke-DownloadAndSha256 -Url $ffmpegSourceArchiveUrl -Headers @{ "User-Agent" = "LinkPulse-Release-Provenance-Gate" } -Label "ffmpeg_windows_shared.source_archive_url"
+          if ($ffmpegTarRes.sha256 -ne $ffmpegExpectedSourceSha256) {
+            throw "PROVENANCE GATE BLOCKED: FFmpeg 7.1.1 source tarball SHA-256 mismatch! expected=$ffmpegExpectedSourceSha256 actual=$($ffmpegTarRes.sha256)"
+          }
+          Write-Host "Verified FFmpeg 7.1.1 source tarball ($ffmpegSourceArchiveUrl): sha256=$($ffmpegTarRes.sha256)"
+
+          $ffmpegRecipeHead = Invoke-WebRequest -Uri $ffmpegRecipeFile -Method Head -UseBasicParsing
+          if ($ffmpegRecipeHead.StatusCode -lt 200 -or $ffmpegRecipeHead.StatusCode -ge 300) {
+            throw "PROVENANCE GATE BLOCKED: Pinned FFmpeg 7.1.1 recipe_file is inaccessible ($ffmpegRecipeFile, status=$($ffmpegRecipeHead.StatusCode))!"
+          }
+          $ffmpegRecipeRes = Invoke-DownloadAndSha256 -Url "https://api.github.com/repos/FFmpeg/FFmpeg/contents/${ffmpegRecipeFilePath}?ref=$ffmpegCommitSha" -Headers $ghPublicRawHeaders -Label "ffmpeg_windows_shared.recipe_file"
+          if ($ffmpegRecipeRes.sha256 -ne $ffmpegExpectedRecipeSha256) {
+            throw "PROVENANCE GATE BLOCKED: Pinned FFmpeg 7.1.1 recipe_file SHA-256 mismatch! expected=$ffmpegExpectedRecipeSha256 actual=$($ffmpegRecipeRes.sha256)"
+          }
+          Write-Host "Verified pinned FFmpeg 7.1.1 recipe_file ($ffmpegRecipeFile): sha256=$($ffmpegRecipeRes.sha256)"
+
+          $ffmpegPatchSeriesSha256 = Get-StringSha256Hex ""
+          if ($ffmpegPatchSeriesSha256 -ne $ffmpegExpectedPatchSeriesSha256) {
+            throw "PROVENANCE GATE BLOCKED: FFmpeg empty patch_series_sha256 mismatch ($ffmpegPatchSeriesSha256 != $ffmpegExpectedPatchSeriesSha256)!"
+          }
+
+          if (-not (Test-Path -LiteralPath $ffmpegFlagsFile) -or (Get-Item -LiteralPath $ffmpegFlagsFile).Length -le 0) {
+            throw "PROVENANCE GATE BLOCKED: Missing FFmpeg configure flags artifact ($ffmpegFlagsFile)!"
+          }
+          $ffmpegFlagsRaw = Get-Content -Raw -Path $ffmpegFlagsFile
+          $ffmpegFlagsLine = (($ffmpegFlagsRaw -split "\r?\n") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not $_.TrimStart().StartsWith("#") } | Select-Object -Last 1)
+          if ([string]::IsNullOrWhiteSpace($ffmpegFlagsLine)) {
+            throw "PROVENANCE GATE BLOCKED: FFmpeg configure flags artifact ($ffmpegFlagsFile) contains no flag line!"
+          }
+          $ffmpegFlags = $ffmpegFlagsLine.Trim()
           if (($ffmpegFlags -notmatch "--enable-gpl") -or ($ffmpegFlags -notmatch "--enable-version3")) {
             throw "PROVENANCE GATE BLOCKED: Extracted FFmpeg configure flags missing --enable-gpl and --enable-version3!"
           }
+          $ffmpegFlagsFileSha256 = (Get-FileHash -LiteralPath $ffmpegFlagsFile -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          Assert-NonPlaceholder "engine.source_repository" $engineSourceRepo
-          Assert-NonPlaceholder "engine.release_tag" $env:ENGINE_RELEASE_TAG
-          Assert-NonPlaceholder "engine.commit_sha" $engineCommitSha
-          Assert-NonPlaceholder "engine.source_archive_url" $engineSourceArchiveUrl
-          Assert-NonPlaceholder "engine.patch_set_reference" $patchSetRef
-          Assert-NonPlaceholder "engine.build_recipe" $buildRecipe
-          Assert-NonPlaceholder "ffmpeg.official_source_tarball_url" $ffmpegSourceTarball
+          Assert-NonPlaceholder "external_engine.source_repository" $engineSourceRepo
+          Assert-NonPlaceholder "external_engine.release_tag" $env:ENGINE_RELEASE_TAG
+          Assert-NonPlaceholder "external_engine.commit_sha" $engineCommitSha
+          Assert-NonPlaceholder "external_engine.source_archive_url" $engineSourceArchiveUrl
+          Assert-NonPlaceholder "external_engine.source_archive_sha256" $engineSourceArchiveSha256
+          Assert-NonPlaceholder "external_engine.recipe_file" $engineRecipeFile
+          Assert-NonPlaceholder "external_engine.recipe_file_sha256" $engineRecipeFileSha256
+          Assert-NonPlaceholder "external_engine.patch_series_sha256" $enginePatchSeriesSha256
+          Assert-NonPlaceholder "ffmpeg.source_archive_url" $ffmpegSourceArchiveUrl
+          Assert-NonPlaceholder "ffmpeg.source_archive_sha256" $ffmpegTarRes.sha256
+          Assert-NonPlaceholder "ffmpeg.recipe_file" $ffmpegRecipeFile
+          Assert-NonPlaceholder "ffmpeg.recipe_file_sha256" $ffmpegRecipeRes.sha256
+          Assert-NonPlaceholder "ffmpeg.ffmpeg_configure_flags_file" $ffmpegFlagsFile
           Assert-NonPlaceholder "ffmpeg.configure_flags" $ffmpegFlags
 
+          $patchManifest = [ordered]@{
+            schema_version    = 2
+            platform          = "windows-x64"
+            release_tag       = $env:RELEASE_TAG
+            generated_at_utc  = [DateTime]::UtcNow.ToString("o")
+            github_sha        = $env:GITHUB_SHA
+            external_engine   = [ordered]@{
+              id                   = "linkpulse-engine-win"
+              source_repository    = $engineSourceRepo
+              release_tag          = $env:ENGINE_RELEASE_TAG
+              commit_sha           = $engineCommitSha
+              source_archive_url   = $engineSourceArchiveUrl
+              source_archive_sha256 = $engineSourceArchiveSha256
+              recipe_file          = $engineRecipeFile
+              recipe_file_path     = $engineRecipeFilePath
+              recipe_file_sha256   = $engineRecipeFileSha256
+              patch_count          = $enginePatchFiles.Count
+              patch_files          = @($enginePatchFiles.ToArray())
+              patch_series_sha256  = $enginePatchSeriesSha256
+            }
+            ffmpeg_windows_shared = [ordered]@{
+              version                     = $ffmpegManifest.version
+              official_git_tag            = $ffCs.official_git_tag
+              official_git_commit_sha     = $ffmpegCommitSha
+              source_archive_url          = $ffmpegSourceArchiveUrl
+              source_archive_sha256       = $ffmpegTarRes.sha256
+              recipe_file                 = $ffmpegRecipeFile
+              recipe_file_path            = $ffmpegRecipeFilePath
+              recipe_file_commit_sha      = $ffmpegCommitSha
+              recipe_file_sha256          = $ffmpegRecipeRes.sha256
+              ffmpeg_configure_flags_file = $ffmpegFlagsFile
+              ffmpeg_configure_flags_sha256 = $ffmpegFlagsFileSha256
+              patch_count                 = 0
+              patch_files                 = @()
+              patch_series_sha256         = $ffmpegPatchSeriesSha256
+            }
+          }
+          $patchManifestJson = $patchManifest | ConvertTo-Json -Depth 8
+          [System.IO.File]::WriteAllText($patchManifestPath, $patchManifestJson, [System.Text.UTF8Encoding]::new($false))
+
           $provenance = [ordered]@{
-            schema_version               = 1
+            schema_version               = 2
             platform                     = "windows-x64"
             release_tag                  = $env:RELEASE_TAG
             generated_at_utc             = [DateTime]::UtcNow.ToString("o")
             contract_manifest            = "docs/compliance/corresponding_source_manifest.json"
             notice_document              = "THIRD_PARTY_NOTICES.md"
+            patch_manifest_file          = "patch-series-manifest-windows.json"
             linkpulse                    = [ordered]@{
               source_repository = "https://github.com/fireworks-chen/linkpulse"
               commit_sha        = $env:GITHUB_SHA
@@ -660,37 +963,54 @@ jobs:
               license             = "GPL-3.0-or-later"
             }
             external_engine              = [ordered]@{
-              id                  = "linkpulse-engine-win"
-              license             = "GPL-3.0-only"
-              source_repository   = $engineSourceRepo
-              release_tag         = $env:ENGINE_RELEASE_TAG
-              commit_sha          = $engineCommitSha
-              source_archive_url  = $engineSourceArchiveUrl
-              patch_set_reference = $patchSetRef
-              build_recipe        = $buildRecipe
-              archive_sha256      = $stamp.archive_sha256
-              binary_sha256       = $stamp.binary_sha256
-              checksum_source_url = $stamp.checksum_source_url
+              id                    = "linkpulse-engine-win"
+              license               = "GPL-3.0-only"
+              source_repository     = $engineSourceRepo
+              release_tag           = $env:ENGINE_RELEASE_TAG
+              commit_sha            = $engineCommitSha
+              source_archive_url    = $engineSourceArchiveUrl
+              source_archive_sha256 = $engineSourceArchiveSha256
+              recipe_file           = $engineRecipeFile
+              recipe_file_path      = $engineRecipeFilePath
+              recipe_file_sha256    = $engineRecipeFileSha256
+              patch_count           = $enginePatchFiles.Count
+              patch_files           = @($enginePatchFiles.ToArray())
+              patch_series_sha256   = $enginePatchSeriesSha256
+              patch_manifest_file   = "patch-series-manifest-windows.json"
+              archive_sha256        = $stamp.archive_sha256
+              binary_sha256         = $stamp.binary_sha256
+              checksum_source_url   = $stamp.checksum_source_url
             }
             ffmpeg_windows_shared        = [ordered]@{
-              version                   = $ffmpegManifest.version
-              license                   = $ffmpegManifest.license
-              binary_archive_url        = $ffmpegManifest.binary_distribution.archive_url
-              binary_archive_sha256     = $ffmpegManifest.binary_distribution.pinned_archive_sha256
-              official_source_tarball   = $ffmpegSourceTarball
-              official_git_repository   = $ffmpegManifest.corresponding_source_requirements.official_git_repository
-              official_git_tag          = $ffmpegManifest.corresponding_source_requirements.official_git_tag
-              build_recipe_repository   = $ffmpegManifest.corresponding_source_requirements.build_recipe_repository
-              configure_flags           = $ffmpegFlags
-              bundled_notice_files      = @("FFMPEG-LICENSE.txt", "FFMPEG-README.txt")
+              version                       = $ffmpegManifest.version
+              license                       = $ffmpegManifest.license
+              binary_archive_url            = $ffmpegManifest.binary_distribution.archive_url
+              binary_archive_sha256         = $ffmpegManifest.binary_distribution.pinned_archive_sha256
+              source_archive_url            = $ffmpegSourceArchiveUrl
+              source_archive_sha256         = $ffmpegTarRes.sha256
+              official_git_repository       = $ffCs.official_git_repository
+              official_git_tag              = $ffCs.official_git_tag
+              official_git_commit_sha       = $ffmpegCommitSha
+              recipe_file                   = $ffmpegRecipeFile
+              recipe_file_path              = $ffmpegRecipeFilePath
+              recipe_file_commit_sha        = $ffmpegCommitSha
+              recipe_file_sha256            = $ffmpegRecipeRes.sha256
+              patch_count                   = 0
+              patch_files                   = @()
+              patch_series_sha256           = $ffmpegPatchSeriesSha256
+              ffmpeg_configure_flags_file   = $ffmpegFlagsFile
+              ffmpeg_configure_flags_sha256 = $ffmpegFlagsFileSha256
+              configure_flags               = $ffmpegFlags
+              bundled_notice_files          = @("FFMPEG-LICENSE.txt", "FFMPEG-README.txt")
             }
           }
 
           $provJson = $provenance | ConvertTo-Json -Depth 8
           [System.IO.File]::WriteAllText($provenancePath, $provJson, [System.Text.UTF8Encoding]::new($false))
           Copy-Item $provenancePath "dist/win-allinone-stage/CORRESPONDING-SOURCE-PROVENANCE.json"
+          "PROVENANCE_VERIFIED=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "provenance_verified=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Validated corresponding-source provenance artifact: $provenancePath (engine commit=$engineCommitSha)"
+          Write-Host "Validated corresponding-source provenance & patch/recipe manifests: $provenancePath, $patchManifestPath (engine commit=$engineCommitSha)"
 
       - name: Run compliance and staged payload verification (verify-release.ps1)
         shell: pwsh
@@ -730,9 +1050,153 @@ jobs:
           if (-not (Test-Path $outExe)) {
             throw "NSIS did not produce $outExe"
           }
-          $exeHash = (Get-FileHash $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$exeHash  LinkPulse-Setup-x64.exe" | Out-File -FilePath "dist/LinkPulse-Setup-x64.exe.sha256" -Encoding ascii
           Get-Item $outExe | Select-Object Name, Length | Format-List
+
+      - name: Extract and verify packaged NSIS installer payload, emit manifest, and hash installer
+        id: verify_installer_payload
+        shell: pwsh
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = (Get-Location).Path
+          $outExe = Join-Path $root "dist\LinkPulse-Setup-x64.exe"
+          $extractDir = Join-Path $root "dist\installer-payload-verify"
+          $manifestPath = Join-Path $root "dist\installer-payload-manifest.json"
+          $shaPath = Join-Path $root "dist\LinkPulse-Setup-x64.exe.sha256"
+
+          if (-not (Test-Path -LiteralPath $outExe)) {
+            throw "PACKAGED PAYLOAD GATE BLOCKED: Compiled NSIS installer not found at $outExe"
+          }
+          if (Test-Path -LiteralPath $extractDir) { Remove-Item -Recurse -Force -LiteralPath $extractDir }
+          if (Test-Path -LiteralPath $manifestPath) { Remove-Item -Force -LiteralPath $manifestPath }
+          if (Test-Path -LiteralPath $shaPath) { Remove-Item -Force -LiteralPath $shaPath }
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+
+          $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -First 1
+          $sevenZip = if ($sevenZipCmd) { $sevenZipCmd.Source } elseif (Test-Path "C:\Program Files\7-Zip\7z.exe") { "C:\Program Files\7-Zip\7z.exe" } else { $null }
+          if (-not $sevenZip) {
+            throw "PACKAGED PAYLOAD GATE BLOCKED: 7z executable not found to extract compiled NSIS installer!"
+          }
+
+          Write-Host "Extracting compiled NSIS installer payload with $sevenZip x ..."
+          & $sevenZip x $outExe ("-o" + $extractDir) -y
+          if ($LASTEXITCODE -ne 0) {
+            throw "PACKAGED PAYLOAD GATE BLOCKED: 7z x failed to extract $outExe (exit=$LASTEXITCODE)!"
+          }
+
+          Write-Host "Running verify-release.ps1 -StagingDir $extractDir -StagingOnly on extracted NSIS installer payload..."
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -StagingDir $extractDir -StagingOnly
+          if ($LASTEXITCODE -ne 0) {
+            throw "PACKAGED PAYLOAD GATE BLOCKED: verify-release.ps1 -StagingOnly failed on extracted NSIS installer payload (exit=$LASTEXITCODE)!"
+          }
+
+          $extractedFiles = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File | Sort-Object FullName)
+          if ($extractedFiles.Count -eq 0) {
+            throw "PACKAGED PAYLOAD GATE BLOCKED: 7z x extracted 0 files from $outExe!"
+          }
+
+          $prefix = $extractDir.TrimEnd("\") + "\"
+          $allowedInfCat = @("sudovda.inf", "sudovda.cat")
+          $fileEntries = New-Object System.Collections.ArrayList
+          $infCatFiles = New-Object System.Collections.ArrayList
+          $sysFiles = New-Object System.Collections.ArrayList
+          $relPaths = New-Object System.Collections.ArrayList
+
+          foreach ($ef in $extractedFiles) {
+            $rel = $ef.FullName
+            if ($rel.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+              $rel = $rel.Substring($prefix.Length)
+            }
+            $relNorm = $rel -replace "\\", "/"
+            $ext = $ef.Extension.ToLowerInvariant()
+            $nameLower = $ef.Name.ToLowerInvariant()
+
+            if ($ext -eq ".sys") {
+              [void]$sysFiles.Add($relNorm)
+            }
+            if ($ext -eq ".inf" -or $ext -eq ".cat") {
+              if (-not ($allowedInfCat -contains $nameLower)) {
+                throw "PACKAGED PAYLOAD GATE BLOCKED: Extracted NSIS payload contains unapproved driver manifest/catalog '$relNorm'!"
+              }
+              [void]$infCatFiles.Add($relNorm)
+            }
+
+            $fSha = (Get-FileHash -LiteralPath $ef.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            [void]$relPaths.Add($relNorm)
+            [void]$fileEntries.Add([ordered]@{
+              path       = $relNorm
+              size_bytes = [int64]$ef.Length
+              sha256     = $fSha
+            })
+          }
+
+          if ($sysFiles.Count -gt 0) {
+            throw ("PACKAGED PAYLOAD GATE BLOCKED: Extracted NSIS payload contains prohibited .sys kernel driver(s): " + ($sysFiles -join ", "))
+          }
+
+          $requiredPackaged = New-Object System.Collections.ArrayList
+          foreach ($rf in @(
+            "linkpulse-desktop.exe",
+            "linkpulse-service.exe",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "corresponding_source_manifest.json",
+            "FFMPEG-LICENSE.txt",
+            "FFMPEG-README.txt",
+            "avcodec-61.dll",
+            "avutil-59.dll",
+            "swresample-5.dll",
+            "swscale-8.dll"
+          )) {
+            [void]$requiredPackaged.Add($rf)
+          }
+          if ($env:HAS_CORE_ENGINE -eq "True") {
+            [void]$requiredPackaged.Add("core/linkpulse-engine.exe")
+          }
+          if ($env:PROVENANCE_VERIFIED -eq "true") {
+            [void]$requiredPackaged.Add("CORRESPONDING-SOURCE-PROVENANCE.json")
+          }
+
+          foreach ($reqRel in $requiredPackaged) {
+            $foundReq = $false
+            foreach ($rp in $relPaths) {
+              if ($rp.Equals($reqRel, [System.StringComparison]::OrdinalIgnoreCase) -or $rp.EndsWith(("/" + $reqRel), [System.StringComparison]::OrdinalIgnoreCase)) {
+                $foundReq = $true
+                break
+              }
+            }
+            if (-not $foundReq) {
+              throw "PACKAGED PAYLOAD GATE BLOCKED: Required packaged file '$reqRel' is missing from extracted NSIS installer $outExe!"
+            }
+          }
+
+          # Compute final installer SHA-256 and emit installer-payload-manifest.json ONLY AFTER extraction & verification pass.
+          $exeHash = (Get-FileHash -LiteralPath $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  LinkPulse-Setup-x64.exe" | Out-File -FilePath $shaPath -Encoding ascii
+
+          $payloadManifest = [ordered]@{
+            schema_version                     = 1
+            verified                           = $true
+            installer_file                     = "LinkPulse-Setup-x64.exe"
+            installer_sha256                   = $exeHash
+            installer_size_bytes               = [int64](Get-Item -LiteralPath $outExe).Length
+            extraction_tool                    = "7z"
+            verify_release_staging_only_passed = $true
+            extracted_file_count               = $fileEntries.Count
+            prohibited_driver_violations       = 0
+            kernel_sys_count                   = 0
+            inf_cat_files                      = @($infCatFiles.ToArray())
+            required_files_verified            = @($requiredPackaged.ToArray())
+            github_sha                         = $env:GITHUB_SHA
+            verified_at_utc                    = [DateTime]::UtcNow.ToString("o")
+            files                              = @($fileEntries.ToArray())
+          }
+          [System.IO.File]::WriteAllText($manifestPath, ($payloadManifest | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+
+          Remove-Item -Recurse -Force -LiteralPath $extractDir
+          "payload_verified=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Verified packaged NSIS payload ($($fileEntries.Count) extracted files, 0 prohibited drivers, 0 .sys) -> dist/installer-payload-manifest.json"
           Write-Host "LinkPulse-Setup-x64.exe SHA-256: $exeHash"
 
       - name: Upload all-in-one installer workflow artifact
@@ -742,6 +1206,7 @@ jobs:
           path: |
             dist/LinkPulse-Setup-x64.exe
             dist/LinkPulse-Setup-x64.exe.sha256
+            dist/installer-payload-manifest.json
           retention-days: 30
 
       - name: Upload verified release bundle for publish job
@@ -752,15 +1217,19 @@ jobs:
           github.event.inputs.allow_unverified_engine_sha != 'true' &&
           steps.release_gate.outputs.allow_release_publish == 'true' &&
           steps.stage_payload.outputs.engine_sha256_verified == 'true' &&
-          steps.provenance.outputs.provenance_verified == 'true'
+          steps.provenance.outputs.provenance_verified == 'true' &&
+          steps.verify_installer_payload.outputs.payload_verified == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: LinkPulse-Setup-x64-release-bundle
           path: |
             dist/LinkPulse-Setup-x64.exe
             dist/LinkPulse-Setup-x64.exe.sha256
+            dist/installer-payload-manifest.json
             dist/engine-sha256-verified.stamp.json
             dist/corresponding-source-provenance-windows.json
+            dist/patch-series-manifest-windows.json
+            dist/ffmpeg-configure-flags.txt
           retention-days: 7
           if-no-files-found: error
 
@@ -779,6 +1248,7 @@ jobs:
       needs.build-windows-allinone.outputs.allow_release_publish == 'true' &&
       needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
       needs.build-windows-allinone.outputs.provenance_verified == 'true' &&
+      needs.build-windows-allinone.outputs.payload_verified == 'true' &&
       needs.build-windows-allinone.outputs.has_core_engine == 'true'
 
     steps:
@@ -787,7 +1257,8 @@ jobs:
           inputs.allow_missing_engine != true &&
           inputs.allow_unverified_engine_sha != true &&
           needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
-          needs.build-windows-allinone.outputs.provenance_verified == 'true'
+          needs.build-windows-allinone.outputs.provenance_verified == 'true' &&
+          needs.build-windows-allinone.outputs.payload_verified == 'true'
         uses: actions/checkout@v4
 
       - name: Download verified release bundle
@@ -795,13 +1266,14 @@ jobs:
           inputs.allow_missing_engine != true &&
           inputs.allow_unverified_engine_sha != true &&
           needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
-          needs.build-windows-allinone.outputs.provenance_verified == 'true'
+          needs.build-windows-allinone.outputs.provenance_verified == 'true' &&
+          needs.build-windows-allinone.outputs.payload_verified == 'true'
         uses: actions/download-artifact@v4
         with:
           name: LinkPulse-Setup-x64-release-bundle
           path: dist
 
-      - name: Verify engine SHA-256 stamp, provenance artifact, and Publish GitHub Release
+      - name: Verify engine SHA-256 stamp, payload manifest, provenance artifact, and Publish GitHub Release
         if: >-
           inputs.allow_missing_engine != true &&
           inputs.allow_unverified_engine_sha != true &&
@@ -810,6 +1282,7 @@ jobs:
           needs.build-windows-allinone.outputs.allow_release_publish == 'true' &&
           needs.build-windows-allinone.outputs.engine_sha256_verified == 'true' &&
           needs.build-windows-allinone.outputs.provenance_verified == 'true' &&
+          needs.build-windows-allinone.outputs.payload_verified == 'true' &&
           needs.build-windows-allinone.outputs.has_core_engine == 'true'
         shell: pwsh
         env:
@@ -833,9 +1306,12 @@ jobs:
 
           $stampPath = "dist/engine-sha256-verified.stamp.json"
           $provPath = "dist/corresponding-source-provenance-windows.json"
+          $patchManifestPath = "dist/patch-series-manifest-windows.json"
+          $ffmpegFlagsPath = "dist/ffmpeg-configure-flags.txt"
+          $payloadManifestPath = "dist/installer-payload-manifest.json"
           $exePath = "dist/LinkPulse-Setup-x64.exe"
           $exeShaPath = "dist/LinkPulse-Setup-x64.exe.sha256"
-          foreach ($req in @($stampPath, $provPath, $exePath, $exeShaPath, "docs/compliance/corresponding_source_manifest.json")) {
+          foreach ($req in @($stampPath, $provPath, $patchManifestPath, $ffmpegFlagsPath, $payloadManifestPath, $exePath, $exeShaPath, "docs/compliance/corresponding_source_manifest.json")) {
             if (-not (Test-Path $req) -or (Get-Item $req).Length -le 0) {
               throw "RELEASE PUBLISH BLOCKED: Required verified release artifact missing or empty: $req"
             }
@@ -853,16 +1329,41 @@ jobs:
 
           $manifest = Get-Content -Raw -Path "docs/compliance/corresponding_source_manifest.json" | ConvertFrom-Json
           $prov = Get-Content -Raw -Path $provPath | ConvertFrom-Json
+          $patchManifest = Get-Content -Raw -Path $patchManifestPath | ConvertFrom-Json
+          $payloadManifest = Get-Content -Raw -Path $payloadManifestPath | ConvertFrom-Json
           $placeholderPatterns = @($manifest.release_gate_requirements.reject_placeholder_patterns)
+
+          function Assert-PinnedRecipeUrl([string]$FieldName, [string]$Url, [string]$CommitSha) {
+            if ([string]::IsNullOrWhiteSpace($Url) -or $Url.EndsWith("/")) {
+              throw "RELEASE PUBLISH BLOCKED: Provenance field '$FieldName' must be an exact pinned file URL: $Url"
+            }
+            foreach ($bad in @("/tree/", "/blob/main/", "/blob/master/", "/refs/heads/")) {
+              if ($Url.IndexOf($bad, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "RELEASE PUBLISH BLOCKED: Provenance field '$FieldName' contains forbidden directory/branch ref '$bad': $Url"
+              }
+            }
+            if ($Url -notmatch ("^https://github\.com/[^/]+/[^/]+/blob/" + $CommitSha.ToLowerInvariant() + "/.+[^/]$")) {
+              throw "RELEASE PUBLISH BLOCKED: Provenance field '$FieldName' is not a pinned /blob/$CommitSha/<file> URL: $Url"
+            }
+          }
+
           $provCheckFields = @{
-            "external_engine.source_repository"   = "$($prov.external_engine.source_repository)"
-            "external_engine.release_tag"         = "$($prov.external_engine.release_tag)"
-            "external_engine.commit_sha"          = "$($prov.external_engine.commit_sha)"
-            "external_engine.source_archive_url"  = "$($prov.external_engine.source_archive_url)"
-            "external_engine.patch_set_reference" = "$($prov.external_engine.patch_set_reference)"
-            "external_engine.build_recipe"        = "$($prov.external_engine.build_recipe)"
-            "ffmpeg.official_source_tarball"      = "$($prov.ffmpeg_windows_shared.official_source_tarball)"
-            "ffmpeg.configure_flags"              = "$($prov.ffmpeg_windows_shared.configure_flags)"
+            "external_engine.source_repository"     = "$($prov.external_engine.source_repository)"
+            "external_engine.release_tag"           = "$($prov.external_engine.release_tag)"
+            "external_engine.commit_sha"            = "$($prov.external_engine.commit_sha)"
+            "external_engine.source_archive_url"    = "$($prov.external_engine.source_archive_url)"
+            "external_engine.source_archive_sha256" = "$($prov.external_engine.source_archive_sha256)"
+            "external_engine.recipe_file"           = "$($prov.external_engine.recipe_file)"
+            "external_engine.recipe_file_sha256"    = "$($prov.external_engine.recipe_file_sha256)"
+            "external_engine.patch_series_sha256"   = "$($prov.external_engine.patch_series_sha256)"
+            "ffmpeg.source_archive_url"             = "$($prov.ffmpeg_windows_shared.source_archive_url)"
+            "ffmpeg.source_archive_sha256"          = "$($prov.ffmpeg_windows_shared.source_archive_sha256)"
+            "ffmpeg.recipe_file"                    = "$($prov.ffmpeg_windows_shared.recipe_file)"
+            "ffmpeg.recipe_file_sha256"             = "$($prov.ffmpeg_windows_shared.recipe_file_sha256)"
+            "ffmpeg.patch_series_sha256"            = "$($prov.ffmpeg_windows_shared.patch_series_sha256)"
+            "ffmpeg.ffmpeg_configure_flags_file"    = "$($prov.ffmpeg_windows_shared.ffmpeg_configure_flags_file)"
+            "ffmpeg.ffmpeg_configure_flags_sha256"  = "$($prov.ffmpeg_windows_shared.ffmpeg_configure_flags_sha256)"
+            "ffmpeg.configure_flags"                = "$($prov.ffmpeg_windows_shared.configure_flags)"
           }
           foreach ($k in $provCheckFields.Keys) {
             $v = $provCheckFields[$k]
@@ -878,6 +1379,36 @@ jobs:
           if ($prov.external_engine.commit_sha -notmatch "^[0-9a-f]{40}$") {
             throw "RELEASE PUBLISH BLOCKED: Invalid external_engine.commit_sha in provenance manifest!"
           }
+          foreach ($shaField in @(
+            $prov.external_engine.source_archive_sha256,
+            $prov.external_engine.recipe_file_sha256,
+            $prov.external_engine.patch_series_sha256,
+            $prov.ffmpeg_windows_shared.source_archive_sha256,
+            $prov.ffmpeg_windows_shared.recipe_file_sha256,
+            $prov.ffmpeg_windows_shared.patch_series_sha256,
+            $prov.ffmpeg_windows_shared.ffmpeg_configure_flags_sha256
+          )) {
+            if ("$shaField" -notmatch "^[0-9a-f]{64}$") {
+              throw "RELEASE PUBLISH BLOCKED: Invalid 64-hex SHA-256 digest in provenance artifact: $shaField"
+            }
+          }
+          Assert-PinnedRecipeUrl "external_engine.recipe_file" "$($prov.external_engine.recipe_file)" "$($prov.external_engine.commit_sha)"
+          Assert-PinnedRecipeUrl "ffmpeg_windows_shared.recipe_file" "$($prov.ffmpeg_windows_shared.recipe_file)" "$($prov.ffmpeg_windows_shared.official_git_commit_sha)"
+
+          $ffmpegManifest = $manifest.components | Where-Object { $_.id -eq "ffmpeg-windows-shared" } | Select-Object -First 1
+          if ($prov.ffmpeg_windows_shared.source_archive_sha256 -ne $ffmpegManifest.corresponding_source_requirements.source_archive_sha256) {
+            throw "RELEASE PUBLISH BLOCKED: Provenance FFmpeg source_archive_sha256 does not match manifest pin!"
+          }
+          if ($prov.ffmpeg_windows_shared.recipe_file_sha256 -ne $ffmpegManifest.corresponding_source_requirements.recipe_file_sha256) {
+            throw "RELEASE PUBLISH BLOCKED: Provenance FFmpeg recipe_file_sha256 does not match manifest pin!"
+          }
+          $actualFlagsFileSha = (Get-FileHash -LiteralPath $ffmpegFlagsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualFlagsFileSha -ne $prov.ffmpeg_windows_shared.ffmpeg_configure_flags_sha256) {
+            throw "RELEASE PUBLISH BLOCKED: ffmpeg-configure-flags.txt SHA-256 mismatch!"
+          }
+          if ($patchManifest.external_engine.patch_series_sha256 -ne $prov.external_engine.patch_series_sha256) {
+            throw "RELEASE PUBLISH BLOCKED: Patch manifest external_engine.patch_series_sha256 mismatch with provenance!"
+          }
           if ($prov.external_engine.archive_sha256 -ne $stamp.archive_sha256) {
             throw "RELEASE PUBLISH BLOCKED: Provenance engine archive_sha256 does not match verification stamp!"
           }
@@ -889,6 +1420,15 @@ jobs:
           $actualExeHash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actualExeHash -ne $expectedExeHash) {
             throw "RELEASE PUBLISH BLOCKED: LinkPulse-Setup-x64.exe SHA-256 mismatch ($actualExeHash != $expectedExeHash)!"
+          }
+          if (($payloadManifest.verified -ne $true) -or
+              ($payloadManifest.verify_release_staging_only_passed -ne $true) -or
+              ($payloadManifest.prohibited_driver_violations -ne 0) -or
+              ($payloadManifest.kernel_sys_count -ne 0) -or
+              ($payloadManifest.extracted_file_count -le 0) -or
+              ($payloadManifest.github_sha -ne $env:GITHUB_SHA) -or
+              ($payloadManifest.installer_sha256 -ne $actualExeHash)) {
+            throw "RELEASE PUBLISH BLOCKED: installer-payload-manifest.json failed final packaged binary validation!"
           }
 
           $tag = $env:RELEASE_TAG
@@ -903,13 +1443,15 @@ jobs:
             "单文件开箱即用（${sizeMb} MB，SHA-256: ``${actualExeHash}``），对外零第三方品牌界面或独立安装器：",
             '1. 内置 **瞬连 LinkPulse 一体化桌面端**（主控 + 被控融合、局域网零账号自动发现与系统托盘常驻）；',
             '2. 内置 **LinkPulseService.exe** Windows Session 0 系统服务（支持锁屏画面、UAC 授权、`Ctrl+Alt+Del` 注入与严格 DACL Named Pipe IPC，与已有同类服务和平共存）；',
-            "3. 已内置经 SHA-256 严格校验的去壳无头串流引擎（`linkpulse-engine.exe` + DirectX 着色器 + 可选自签开源 SudoVDA 驱动 `CN=sudovda@su.mk`，默认不勾选；引擎源码 Commit: ``$($prov.external_engine.commit_sha)``）；",
+            ('3. 已内置经 SHA-256 严格校验的去壳无头串流引擎（`linkpulse-engine.exe` + DirectX 着色器 + 可选自签开源 SudoVDA 驱动 `CN=sudovda@su.mk`，默认不勾选；引擎源码 Commit: `{0}`）；' -f $prov.external_engine.commit_sha),
             '4. 先于服务启动前完成受保护 `C:\ProgramData\LinkPulse` 目录、`SoftwareSASGeneration = 1` 与可选（默认不勾选）校验后的 SudoVDA 自签驱动注册；',
             '5. 默认仅放行「专用/域网络」防火墙端口（`profile=private,domain`：TCP `48184,48189,48191,48210`；UDP `48192,48198-48200,48210,5353`；公用局域网选项默认关闭），内置 SHA-256 锁定校验的 FFmpeg 7.1.1 GPLv3 解码 DLL、`THIRD_PARTY_NOTICES.md`、`corresponding_source_manifest.json`、`FFMPEG-LICENSE.txt` 与 App-Local MSVC 运行库。',
             '',
-            "- Commit: ${{ github.sha }}",
+            "- Commit: $($env:GITHUB_SHA)",
             "- Engine Provenance: ``$($prov.external_engine.source_repository)@$($prov.external_engine.release_tag)`` (``$($prov.external_engine.commit_sha)``)",
-            '- Corresponding Source & Verification Artifacts: attached `corresponding-source-provenance-windows.json` & `engine-sha256-verified.stamp.json`',
+            "- Engine Recipe File: ``$($prov.external_engine.recipe_file)`` (``$($prov.external_engine.recipe_file_sha256)``)",
+            "- FFmpeg 7.1.1 Recipe File: ``$($prov.ffmpeg_windows_shared.recipe_file)`` (``$($prov.ffmpeg_windows_shared.recipe_file_sha256)``)",
+            '- Corresponding Source & Verification Artifacts: attached `corresponding-source-provenance-windows.json`, `patch-series-manifest-windows.json`, `ffmpeg-configure-flags.txt`, `installer-payload-manifest.json` & `engine-sha256-verified.stamp.json`',
             '- License: GPL-3.0 (see bundled `LICENSE`, `THIRD_PARTY_NOTICES.md` & `corresponding_source_manifest.json`)'
           ) -join "`n"
           [System.IO.File]::WriteAllText("dist/release-notes.md", $notes, [System.Text.UTF8Encoding]::new($false))
@@ -917,7 +1459,10 @@ jobs:
           $assets = @(
             $exePath,
             $exeShaPath,
+            $payloadManifestPath,
             $provPath,
+            $patchManifestPath,
+            $ffmpegFlagsPath,
             $stampPath
           )
 
@@ -935,5 +1480,5 @@ jobs:
               --title "LinkPulse Windows All-in-One ($tag)" `
               --notes-file "dist/release-notes.md" `
               --prerelease `
-              --target "${{ github.sha }}"
+              --target "$($env:GITHUB_SHA)"
           }
