@@ -229,7 +229,7 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
     assert_ne!(host1.probe_port, host2.probe_port);
 
     // 1. Register on engine1 and login on engine2 with same account
-    engine1
+    let auth1 = engine1
         .register(
             "chenmo@linkpulse.dev".to_string(),
             "supersecret".to_string(),
@@ -237,6 +237,7 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         )
         .await
         .expect("engine1 register");
+    let control_client = linkpulse_core::client::ControlClient::new(&server_url).unwrap();
 
     engine2
         .login("chenmo@linkpulse.dev".to_string(), "supersecret".to_string())
@@ -267,7 +268,7 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         .unwrap();
     assert!(peer_view.latency_ms.unwrap() >= 1);
 
-    // 3. Toggle allow_remote=false on engine2 -> reflected on engine1 & blocks SessionGrant
+    // 3. Toggle allow_remote=false on engine2 -> reflected on engine1 & Control Server, blocks SessionGrant
     engine2.set_allow_remote(false).await.unwrap();
     wait_for_condition(
         || {
@@ -279,6 +280,26 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         Duration::from_secs(5),
     )
     .await;
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let server_devs = control_client
+                .list_devices(&auth1.access_token)
+                .await
+                .expect("list_devices after disable");
+            if server_devs
+                .iter()
+                .any(|d| d.device_id == dev2_id && !d.allow_remote)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for Control Server to reflect allow_remote=false"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
 
     let req = SessionRequest {
         target_device_id: dev2_id.clone(),
@@ -296,7 +317,7 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
     };
     assert!(engine1.request_session_grant(&req).await.is_err());
 
-    // Re-enable allow_remote -> SessionGrant + TransportLayer route succeeds
+    // Re-enable allow_remote -> wait for both LAN view & Control Server WS sync before SessionGrant
     engine2.set_allow_remote(true).await.unwrap();
     wait_for_condition(
         || {
@@ -308,6 +329,26 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         Duration::from_secs(5),
     )
     .await;
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let server_devs = control_client
+                .list_devices(&auth1.access_token)
+                .await
+                .expect("list_devices after re-enable");
+            if server_devs
+                .iter()
+                .any(|d| d.device_id == dev2_id && d.allow_remote)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for Control Server to reflect allow_remote=true"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
 
     let (grant, route) = engine1
         .request_session_grant(&req)
