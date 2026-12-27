@@ -1604,3 +1604,204 @@ fn w5_n01_c04_tool_only_session_permission_and_consume_response_contract() {
     assert_eq!(decoded.expires_at, Some(exp));
     assert!(decoded.allowed_permissions.tools.terminal);
 }
+
+// ===========================================================================
+// Test 9: W6 C11 + I09 real :48191 ClipboardModule FileRequest with
+//         `file_download: true` handing off directly into ONE shared
+//         TransferManager without requiring an outbound active window
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w6_c11_i09_clipboard_file_download_permission_and_shared_transfer_manager_handoff() {
+    use linkpulse_core::business::clipboard::{
+        ClipboardConfig, ClipboardModule, ClipboardSessionKey, MemoryClipboardBackend,
+    };
+    use linkpulse_core::business::file_transfer::{FileTransferModule, TransferManager};
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::foundation::tls::generate_self_signed_identity;
+    use linkpulse_core::foundation::{
+        BusClient, BusServer, BusServerConfig, BusTlsClientConfig, BusTlsServerConfig,
+        BusinessModule, BusinessRegistry, TransferSink,
+    };
+    use linkpulse_proto::{
+        BusFrame, BusStreamKind, ClipboardFileDescriptor, ClipboardMessage, ControlMessage,
+        HostCapabilities, SessionGrant,
+    };
+
+    let root_dir = temp_test_dir("w6-c11-i09-clip");
+    let host_xfer_root = root_dir.join("host_xfer");
+    std::fs::create_dir_all(&host_xfer_root).unwrap();
+    let offered_file = host_xfer_root.join("shared_clip.txt");
+    std::fs::write(&offered_file, b"w6 clipboard file download payload").unwrap();
+
+    let server_id =
+        generate_self_signed_identity("w6-clip-host", &["127.0.0.1", "localhost"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("w6-clip-ctrl", &["127.0.0.1", "localhost"]).unwrap();
+
+    let trust_store = Arc::new(TrustStore::open(&root_dir).unwrap());
+    trust_store
+        .upsert_controller_with_tools(
+            linkpulse_core::TrustedControllerRecord {
+                client_device_id: "w6-clip-ctrl".to_string(),
+                client_name: "W6 Clip Ctrl".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: SessionPermission::control_only().to_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            },
+            ToolPermission {
+                clipboard_read: true,
+                clipboard_write: true,
+                file_download: true,
+                ..ToolPermission::none()
+            },
+        )
+        .unwrap();
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        "w6-clip-host",
+        Arc::clone(&trust_store),
+    ));
+    let session_id = Uuid::new_v4();
+    let grant_token = "lpg_w6_clip_file_download";
+    let clip_perms = SessionPermission::tools_only(ToolPermission {
+        clipboard_read: true,
+        clipboard_write: true,
+        file_download: true,
+        ..ToolPermission::none()
+    });
+    authority.register_grant(SessionGrant {
+        session_id,
+        target_device_id: "w6-clip-host".to_string(),
+        token: grant_token.to_string(),
+        expires_at: Utc::now() + chrono::Duration::minutes(5),
+        candidates: vec![],
+        controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+        allowed_permissions: clip_perms,
+        revoked: false,
+    });
+
+    // C11: ONE shared TransferManager backs BOTH FileTransferModule and BusServer::with_transfer_sink!
+    let shared_tm = Arc::new(TransferManager::with_root(&host_xfer_root));
+    let clipboard_mod = Arc::new(ClipboardModule::new(
+        Arc::new(MemoryClipboardBackend::new()),
+        ClipboardConfig::default(),
+    ));
+    let mut registry = BusinessRegistry::new();
+    registry.register(Arc::clone(&clipboard_mod) as Arc<dyn BusinessModule>);
+    registry.register(Arc::new(FileTransferModule::new(Arc::clone(&shared_tm))));
+
+    let server = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: server_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(registry),
+    )
+    .with_authority(authority)
+    .with_transfer_sink(Arc::clone(&shared_tm) as Arc<dyn TransferSink>)
+    .start()
+    .await
+    .expect("start w6 bus server");
+
+    let bus_client = BusClient::connect_addr(
+        server.local_addr(),
+        &BusTlsClientConfig {
+            identity: client_id.clone(),
+            expected_server_spki_sha256: Some(server_id.spki_sha256.clone()),
+        },
+    )
+    .await
+    .expect("connect pinned bus client");
+
+    let mut control = bus_client.open_stream(BusStreamKind::Control).await.unwrap();
+    bus_client
+        .hello(&mut control, HostCapabilities::default())
+        .await
+        .unwrap();
+
+    let auth_reply = bus_client
+        .authorize_session(
+            &mut control,
+            session_id,
+            Some(grant_token.to_string()),
+            clip_perms,
+        )
+        .await
+        .expect("authorize clipboard + file_download grant");
+    assert!(matches!(
+        auth_reply,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions,
+            ..
+        } if effective_permissions.tools.clipboard_read
+            && effective_permissions.tools.clipboard_write
+            && effective_permissions.tools.file_download
+    ));
+
+    let mut clip_stream = bus_client.open_stream(BusStreamKind::Clipboard).await.unwrap();
+    // Register local offer on host ClipboardModule for this authenticated session.
+    // Wait briefly so the server-side handler initializes the session slot.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let desc = ClipboardFileDescriptor {
+        id: "clip-desc-1".to_string(),
+        name: "shared_clip.txt".to_string(),
+        size_bytes: 34,
+        is_dir: false,
+        sha256: None,
+    };
+    let session_key = ClipboardSessionKey::new(&client_id.spki_sha256, session_id);
+    clipboard_mod
+        .register_local_file_offer(
+            &session_key,
+            desc,
+            offered_file.to_string_lossy().to_string(),
+        )
+        .expect("register host clipboard offer");
+
+    // I09: Controller sends FileRequest -> ClipboardModule checks `file_download == true` and
+    // enqueues into the ONE shared `TransferManager` WITHOUT any outbound active GPU window!
+    let transfer_id = Uuid::new_v4();
+    clip_stream
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id,
+            descriptor_ids: vec!["clip-desc-1".to_string()],
+        }))
+        .await
+        .unwrap();
+
+    let ack = tokio::time::timeout(Duration::from_secs(5), clip_stream.recv())
+        .await
+        .expect("ack timeout")
+        .expect("ack frame");
+    assert!(
+        matches!(
+            ack,
+            BusFrame::Clipboard(ClipboardMessage::Ack {
+                accepted: true,
+                ..
+            })
+        ),
+        "I09/C11 violation: expected accepted FileRequest ACK, got: {ack:?}"
+    );
+    assert!(
+        shared_tm.get_item(transfer_id).is_some(),
+        "C11 violation: ClipboardModule FileRequest handoff must land in the ONE shared TransferManager"
+    );
+
+    drop(clip_stream);
+    drop(control);
+    drop(bus_client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
