@@ -179,12 +179,20 @@ impl Display for SpkiPinMismatchError {
 
 impl std::error::Error for SpkiPinMismatchError {}
 
+#[derive(Debug, Clone)]
+enum PinVerifyFailure {
+    PinMismatch { expected: String, actual: String },
+    InvalidCertificate(String),
+    InvalidSignature(String),
+}
+
 /// Strict `rustls` `ServerCertVerifier` enforcing that the peer leaf certificate's SPKI SHA-256
 /// equals `expected_server_spki` (`"spki-<64hex>"`) AND verifying TLS 1.2/1.3 handshake signatures.
 #[derive(Debug)]
 pub struct SpkiPinServerCertVerifier {
     expected_server_spki: String,
     crypto_provider: Arc<CryptoProvider>,
+    last_failure: Arc<Mutex<Option<PinVerifyFailure>>>,
 }
 
 impl SpkiPinServerCertVerifier {
@@ -194,11 +202,22 @@ impl SpkiPinServerCertVerifier {
         Ok(Self {
             expected_server_spki: normalized,
             crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            last_failure: Arc::new(Mutex::new(None)),
         })
     }
 
     pub fn expected_server_spki(&self) -> &str {
         &self.expected_server_spki
+    }
+
+    fn failure_slot(&self) -> Arc<Mutex<Option<PinVerifyFailure>>> {
+        Arc::clone(&self.last_failure)
+    }
+
+    fn record_failure(&self, failure: PinVerifyFailure) {
+        if let Ok(mut slot) = self.last_failure.lock() {
+            *slot = Some(failure);
+        }
     }
 }
 
@@ -211,8 +230,13 @@ impl ServerCertVerifier for SpkiPinServerCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        let actual_spki = server_spki_sha256_from_der(end_entity.as_ref())
-            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        let actual_spki = match server_spki_sha256_from_der(end_entity.as_ref()) {
+            Ok(spki) => spki,
+            Err(err) => {
+                self.record_failure(PinVerifyFailure::InvalidCertificate(err.to_string()));
+                return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
+            }
+        };
 
         if constant_time_eq_bytes(actual_spki.as_bytes(), self.expected_server_spki.as_bytes()) {
             Ok(ServerCertVerified::assertion())
@@ -222,6 +246,10 @@ impl ServerCertVerifier for SpkiPinServerCertVerifier {
                 actual = %actual_spki,
                 "Rejecting TLS connection due to SPKI certificate pin mismatch"
             );
+            self.record_failure(PinVerifyFailure::PinMismatch {
+                expected: self.expected_server_spki.clone(),
+                actual: actual_spki.clone(),
+            });
             Err(TlsError::InvalidCertificate(CertificateError::Other(
                 OtherError(Arc::new(SpkiPinMismatchError {
                     expected: self.expected_server_spki.clone(),
@@ -237,12 +265,16 @@ impl ServerCertVerifier for SpkiPinServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(
+        let res = verify_tls12_signature(
             message,
             cert,
             dss,
             &self.crypto_provider.signature_verification_algorithms,
-        )
+        );
+        if let Err(ref err) = res {
+            self.record_failure(PinVerifyFailure::InvalidSignature(err.to_string()));
+        }
+        res
     }
 
     fn verify_tls13_signature(
@@ -251,12 +283,16 @@ impl ServerCertVerifier for SpkiPinServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(
+        let res = verify_tls13_signature(
             message,
             cert,
             dss,
             &self.crypto_provider.signature_verification_algorithms,
-        )
+        );
+        if let Err(ref err) = res {
+            self.record_failure(PinVerifyFailure::InvalidSignature(err.to_string()));
+        }
+        res
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -699,10 +735,37 @@ impl ApolloClient {
     }
 
     /// Queries `/serverinfo`, trying HTTPS mTLS first (so `pair_status` accurately reflects
-    /// whether this `ClientIdentity` is paired) and falling back to HTTP if HTTPS fails.
+    /// whether this `ClientIdentity` is paired) and falling back to HTTP ONLY when HTTPS is
+    /// not yet pinned or the HTTPS transport is unreachable (e.g. host hasn't enabled HTTPS
+    /// or refused the connection).
+    ///
+    /// Security invariant: any `CertificatePinMismatch` or TLS certificate/signature validation
+    /// error MUST abort immediately and NEVER silently downgrade to plain HTTP.
     pub async fn server_info(&self) -> Result<ServerInfo, StreamError> {
         match self.server_info_https().await {
             Ok(info) => Ok(info),
+            Err(err @ StreamError::CertificatePinMismatch { .. }) => {
+                tracing::warn!(
+                    host = %self.host,
+                    https_port = self.https_port,
+                    error = %err,
+                    "Aborting /serverinfo: refusing HTTP downgrade after HTTPS SPKI pin mismatch"
+                );
+                Err(err)
+            }
+            Err(
+                err @ (StreamError::Crypto(_)
+                | StreamError::InvalidArgument(_)
+                | StreamError::Identity(_)),
+            ) => {
+                tracing::warn!(
+                    host = %self.host,
+                    https_port = self.https_port,
+                    error = %err,
+                    "Aborting /serverinfo: refusing HTTP downgrade after TLS/pin validation error"
+                );
+                Err(err)
+            }
             Err(https_err) => {
                 tracing::debug!(
                     host = %self.host,
@@ -1087,6 +1150,7 @@ impl ApolloClient {
                     .is_some_and(|want| info.current_game_uuid.as_deref() == Some(want));
                 id_match || uuid_match
             }
+            Err(err @ StreamError::CertificatePinMismatch { .. }) => return Err(err),
             Err(_) => false,
         };
 
@@ -1291,9 +1355,14 @@ impl ApolloClient {
             .map_err(|e| StreamError::Http(format!("failed to build mTLS HTTPS client: {e}")))
     }
 
-    fn build_pinned_https_client(&self, expected_spki: &str) -> Result<reqwest::Client, StreamError> {
+    fn build_pinned_https_client(
+        &self,
+        expected_spki: &str,
+    ) -> Result<(reqwest::Client, Arc<Mutex<Option<PinVerifyFailure>>>), StreamError> {
         let verifier = Arc::new(SpkiPinServerCertVerifier::new(expected_spki)?);
-        self.build_https_client_with_verifier(verifier)
+        let failure_slot = verifier.failure_slot();
+        let client = self.build_https_client_with_verifier(verifier)?;
+        Ok((client, failure_slot))
     }
 
     fn require_pinned_spki(&self) -> Result<String, StreamError> {
@@ -1334,14 +1403,14 @@ impl ApolloClient {
     ) -> Result<String, StreamError> {
         // Build an isolated client per mTLS request alongside Resumption::disabled() to guarantee
         // fresh client certificate presentation on every Apollo connection (preserve fix 57becb1).
-        let fresh_https = self.build_pinned_https_client(expected_spki)?;
+        let (fresh_https, failure_slot) = self.build_pinned_https_client(expected_spki)?;
         let resp = fresh_https
             .get(url)
             .header(reqwest::header::CONNECTION, "close")
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| map_reqwest_send_error("GET", url, e))?;
+            .map_err(|e| map_pinned_send_error("GET", url, e, &failure_slot))?;
         read_checked_response(url, resp).await
     }
 
@@ -1352,7 +1421,7 @@ impl ApolloClient {
         timeout: Duration,
     ) -> Result<String, StreamError> {
         let expected_spki = self.require_pinned_spki()?;
-        let fresh_https = self.build_pinned_https_client(&expected_spki)?;
+        let (fresh_https, failure_slot) = self.build_pinned_https_client(&expected_spki)?;
         let resp = fresh_https
             .post(url)
             .header(reqwest::header::CONNECTION, "close")
@@ -1361,7 +1430,7 @@ impl ApolloClient {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| map_reqwest_send_error("POST", url, e))?;
+            .map_err(|e| map_pinned_send_error("POST", url, e, &failure_slot))?;
         read_checked_response(url, resp).await
     }
 }
@@ -1384,26 +1453,64 @@ async fn read_checked_response(url: &str, resp: reqwest::Response) -> Result<Str
     Ok(body)
 }
 
-fn map_reqwest_send_error(method: &str, url: &str, err: reqwest::Error) -> StreamError {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+fn map_pinned_send_error(
+    method: &str,
+    url: &str,
+    err: reqwest::Error,
+    failure_slot: &Arc<Mutex<Option<PinVerifyFailure>>>,
+) -> StreamError {
+    if let Ok(mut slot) = failure_slot.lock() {
+        if let Some(failure) = slot.take() {
+            return match failure {
+                PinVerifyFailure::PinMismatch { expected, actual } => {
+                    StreamError::CertificatePinMismatch { expected, actual }
+                }
+                PinVerifyFailure::InvalidCertificate(msg) => {
+                    StreamError::Crypto(format!("TLS server certificate invalid: {msg}"))
+                }
+                PinVerifyFailure::InvalidSignature(msg) => {
+                    StreamError::Crypto(format!("TLS handshake signature invalid: {msg}"))
+                }
+            };
+        }
+    }
+    map_reqwest_send_error(method, url, err)
+}
+
+fn extract_tls_pin_mismatch(err: &(dyn std::error::Error + 'static)) -> Option<StreamError> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if let Some(mismatch) = e.downcast_ref::<SpkiPinMismatchError>() {
-            return StreamError::CertificatePinMismatch {
+            return Some(StreamError::CertificatePinMismatch {
                 expected: mismatch.expected.clone(),
                 actual: mismatch.actual.clone(),
-            };
+            });
         }
         if let Some(TlsError::InvalidCertificate(CertificateError::Other(other))) =
             e.downcast_ref::<TlsError>()
         {
             if let Some(mismatch) = other.0.as_ref().downcast_ref::<SpkiPinMismatchError>() {
-                return StreamError::CertificatePinMismatch {
+                return Some(StreamError::CertificatePinMismatch {
                     expected: mismatch.expected.clone(),
                     actual: mismatch.actual.clone(),
-                };
+                });
+            }
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io_err.get_ref() {
+                if let Some(found) = extract_tls_pin_mismatch(inner) {
+                    return Some(found);
+                }
             }
         }
         cur = e.source();
+    }
+    None
+}
+
+fn map_reqwest_send_error(method: &str, url: &str, err: reqwest::Error) -> StreamError {
+    if let Some(pin_err) = extract_tls_pin_mismatch(&err) {
+        return pin_err;
     }
     StreamError::Http(format!("{method} {url} failed: {err:?}"))
 }
@@ -1964,5 +2071,181 @@ fn hex_nibble(b: u8) -> Result<u8, StreamError> {
         _ => Err(StreamError::InvalidArgument(format!(
             "invalid hex character: 0x{b:02x}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
+
+    fn spawn_http_serverinfo_counter(
+        https_port: u16,
+    ) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let hits_conn = Arc::clone(&hits_bg);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    // Drain headers until blank line.
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body = format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>HTTP-FALLBACK</hostname><appversion>7.1.431.-1</appversion><HttpsPort>{https_port}</HttpsPort><PairStatus>0</PairStatus></root>"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        (port, hits)
+    }
+
+    fn spawn_https_serverinfo_with_identity(server_id: &ClientIdentity) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTPS");
+        let port = listener.local_addr().unwrap().port();
+        let cert = server_id.cert_x509().expect("server cert");
+        let key = server_id.private_key().expect("server key");
+
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        builder.set_private_key(&key).unwrap();
+        builder.set_certificate(&cert).unwrap();
+        builder.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
+        let acceptor = Arc::new(builder.build());
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let acc = Arc::clone(&acceptor);
+                std::thread::spawn(move || {
+                    if let Ok(mut tls) = acc.accept(stream) {
+                        let mut reader = BufReader::new(&mut tls);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line.trim().is_empty()
+                            {
+                                break;
+                            }
+                        }
+                        let body = format!(
+                            r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>HTTPS-PINNED</hostname><appversion>7.1.431.-1</appversion><HttpsPort>{port}</HttpsPort><PairStatus>1</PairStatus></root>"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                    }
+                });
+            }
+        });
+
+        port
+    }
+
+    #[tokio::test]
+    async fn server_info_aborts_on_certificate_pin_mismatch_without_http_downgrade() {
+        let server_id = ClientIdentity::generate_ephemeral().expect("server_id");
+        let other_id = ClientIdentity::generate_ephemeral().expect("other_id");
+        let client_id = ClientIdentity::generate_ephemeral().expect("client_id");
+
+        let actual_spki = server_id.spki_sha256().expect("actual_spki");
+        let wrong_spki = other_id.spki_sha256().expect("wrong_spki");
+        assert_ne!(actual_spki, wrong_spki);
+
+        let https_port = spawn_https_serverinfo_with_identity(&server_id);
+        let (http_port, http_hits) = spawn_http_serverinfo_counter(https_port);
+
+        // 1. Pinned client with mismatched SPKI MUST hard-abort and NEVER touch plain HTTP.
+        let pinned_wrong = ApolloClient::new("127.0.0.1", http_port, https_port, client_id.clone())
+            .expect("client")
+            .with_pinned_server_spki(&wrong_spki);
+
+        let err = pinned_wrong
+            .server_info()
+            .await
+            .expect_err("SPKI pin mismatch must abort server_info()");
+        assert!(
+            matches!(
+                err,
+                StreamError::CertificatePinMismatch {
+                    ref expected,
+                    ref actual
+                } if expected == &wrong_spki && actual == &actual_spki
+            ),
+            "expected CertificatePinMismatch(expected={wrong_spki}, actual={actual_spki}), got {err:?}"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            0,
+            "plain HTTP /serverinfo MUST NOT be contacted after CertificatePinMismatch"
+        );
+
+        // 2. Pinned client with matching SPKI succeeds over HTTPS without hitting HTTP.
+        let pinned_ok = ApolloClient::new("127.0.0.1", http_port, https_port, client_id.clone())
+            .expect("client")
+            .with_pinned_server_spki(&actual_spki);
+        let ok_info = pinned_ok
+            .server_info()
+            .await
+            .expect("matching SPKI pin should succeed over HTTPS");
+        assert_eq!(ok_info.hostname, "HTTPS-PINNED");
+        assert!(ok_info.pair_status);
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+
+        // 3. When HTTPS port is closed/refused (no pin mismatch), fallback to HTTP still works.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind temp port");
+        let closed_https_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let pinned_closed =
+            ApolloClient::new("127.0.0.1", http_port, closed_https_port, client_id.clone())
+                .expect("client")
+                .with_pinned_server_spki(&actual_spki);
+        let fallback_info = pinned_closed
+            .server_info()
+            .await
+            .expect("connection refused on HTTPS should still fall back to HTTP");
+        assert_eq!(fallback_info.hostname, "HTTP-FALLBACK");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Unpinned client (pre-pairing discovery) still falls back to HTTP.
+        let unpinned = ApolloClient::new("127.0.0.1", http_port, https_port, client_id)
+            .expect("unpinned client");
+        let discovery_info = unpinned
+            .server_info()
+            .await
+            .expect("unpinned client should fall back to HTTP");
+        assert_eq!(discovery_info.hostname, "HTTP-FALLBACK");
+        assert_eq!(http_hits.load(Ordering::SeqCst), 2);
     }
 }

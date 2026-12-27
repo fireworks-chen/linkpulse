@@ -1,6 +1,7 @@
 //! Persistent GameStream / Apollo mTLS client identity (unique_id + RSA-2048 key + X.509 cert).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use openssl::pkcs12::Pkcs12;
 use openssl::pkey::{PKey, Private};
 use openssl::rand::rand_bytes;
 use openssl::rsa::{Padding, Rsa};
+use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectKeyIdentifier,
 };
@@ -27,6 +29,11 @@ const DEFAULT_CLIENT_CERT_CN: &str = "NVIDIA GameStream Client";
 const RSA_KEY_BITS: u32 = 2048;
 const CERT_BACKDATE_SECS: i64 = 2 * 24 * 60 * 60;
 const CERT_VALIDITY_SECS: i64 = 20 * 365 * 24 * 60 * 60;
+
+const RSA_OAEP_HYBRID_VERSION: u8 = 1;
+const RSA_OAEP_HYBRID_AES_KEY_LEN: usize = 32;
+const RSA_OAEP_HYBRID_IV_LEN: usize = 12;
+const RSA_OAEP_HYBRID_TAG_LEN: usize = 16;
 
 /// Persistent client credentials used for GameStream / Apollo pairing and HTTPS mTLS.
 #[derive(Debug, Clone)]
@@ -169,6 +176,185 @@ impl ClientIdentity {
         let digest = hash(MessageDigest::sha256(), &spki_der)
             .map_err(|e| StreamError::Crypto(format!("failed to hash client SPKI: {e}")))?;
         Ok(format!("spki-{}", crate::apollo_http::hex_encode(&digest)))
+    }
+
+    /// Parses a PEM-encoded X.509 certificate with OpenSSL and verifies that its canonical
+    /// SPKI SHA-256 fingerprint (`"spki-<64hex>"`) matches `expected_spki_sha256` exactly.
+    pub fn verify_cert_pem_spki(
+        cert_pem: &str,
+        expected_spki_sha256: &str,
+    ) -> Result<(), StreamError> {
+        let expected_norm = normalize_spki_sha256(expected_spki_sha256)?;
+        let actual_spki = crate::apollo_http::server_spki_sha256_from_pem(cert_pem)?;
+        if constant_time_eq_bytes(actual_spki.as_bytes(), expected_norm.as_bytes()) {
+            Ok(())
+        } else {
+            Err(StreamError::CertificatePinMismatch {
+                expected: expected_norm,
+                actual: actual_spki,
+            })
+        }
+    }
+
+    /// Seals an arbitrarily sized `plaintext` for `recipient_cert_pem` using RSA-OAEP-SHA256
+    /// key encapsulation + AES-256-GCM AEAD (with `aad` bound as additional authenticated data).
+    ///
+    /// Wire format:
+    /// `[version=1 (1B) | rsa_len (2B BE) | rsa_ct | iv (12B) | tag (16B) | gcm_ct]`
+    pub fn seal_rsa_oaep_hybrid(
+        recipient_cert_pem: &str,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, StreamError> {
+        // Parse strictly as an X.509 certificate so this uses the exact same key verified
+        // by `verify_cert_pem_spki`.
+        let cert = X509::from_pem(recipient_cert_pem.as_bytes()).map_err(|e| {
+            StreamError::Crypto(format!("failed to parse recipient certificate PEM: {e}"))
+        })?;
+        let pubkey = cert.public_key().map_err(|e| {
+            StreamError::Crypto(format!("failed to extract certificate public key: {e}"))
+        })?;
+
+        let mut aes_key = [0u8; RSA_OAEP_HYBRID_AES_KEY_LEN];
+        let mut iv = [0u8; RSA_OAEP_HYBRID_IV_LEN];
+        rand_bytes(&mut aes_key).map_err(|e| {
+            StreamError::Crypto(format!("failed to generate AES-256 session key: {e}"))
+        })?;
+        let seal_result = (|| -> Result<Vec<u8>, StreamError> {
+            rand_bytes(&mut iv).map_err(|e| {
+                StreamError::Crypto(format!("failed to generate AES-GCM IV: {e}"))
+            })?;
+
+            let mut encrypter = Encrypter::new(&pubkey).map_err(|e| {
+                StreamError::Crypto(format!("RSA-OAEP Encrypter::new failed: {e}"))
+            })?;
+            encrypter
+                .set_rsa_padding(Padding::PKCS1_OAEP)
+                .map_err(|e| {
+                    StreamError::Crypto(format!("set_rsa_padding(PKCS1_OAEP) failed: {e}"))
+                })?;
+            encrypter
+                .set_rsa_oaep_md(MessageDigest::sha256())
+                .map_err(|e| {
+                    StreamError::Crypto(format!("set_rsa_oaep_md(sha256) failed: {e}"))
+                })?;
+            encrypter
+                .set_rsa_mgf1_md(MessageDigest::sha256())
+                .map_err(|e| {
+                    StreamError::Crypto(format!("set_rsa_mgf1_md(sha256) failed: {e}"))
+                })?;
+
+            let rsa_buf_len = encrypter.encrypt_len(&aes_key).map_err(|e| {
+                StreamError::Crypto(format!("RSA-OAEP encrypt_len failed: {e}"))
+            })?;
+            let mut rsa_ct = vec![0u8; rsa_buf_len];
+            let rsa_written = encrypter.encrypt(&aes_key, &mut rsa_ct).map_err(|e| {
+                StreamError::Crypto(format!("RSA-OAEP key wrap failed: {e}"))
+            })?;
+            rsa_ct.truncate(rsa_written);
+
+            let rsa_len = u16::try_from(rsa_ct.len()).map_err(|_| {
+                StreamError::Crypto(format!(
+                    "RSA-OAEP ciphertext length {} exceeds u16::MAX",
+                    rsa_ct.len()
+                ))
+            })?;
+            if rsa_len == 0 {
+                return Err(StreamError::Crypto(
+                    "RSA-OAEP key wrap produced empty ciphertext".into(),
+                ));
+            }
+
+            let mut tag = [0u8; RSA_OAEP_HYBRID_TAG_LEN];
+            let gcm_ct = encrypt_aead(
+                Cipher::aes_256_gcm(),
+                &aes_key,
+                Some(&iv),
+                aad,
+                plaintext,
+                &mut tag,
+            )
+            .map_err(|e| StreamError::Crypto(format!("AES-256-GCM encrypt failed: {e}")))?;
+
+            let total_len =
+                1 + 2 + rsa_ct.len() + RSA_OAEP_HYBRID_IV_LEN + RSA_OAEP_HYBRID_TAG_LEN + gcm_ct.len();
+            let mut blob = Vec::with_capacity(total_len);
+            blob.push(RSA_OAEP_HYBRID_VERSION);
+            blob.extend_from_slice(&rsa_len.to_be_bytes());
+            blob.extend_from_slice(&rsa_ct);
+            blob.extend_from_slice(&iv);
+            blob.extend_from_slice(&tag);
+            blob.extend_from_slice(&gcm_ct);
+            Ok(blob)
+        })();
+
+        zeroize_bytes(&mut aes_key);
+        seal_result
+    }
+
+    /// Unpacks, unwraps the ephemeral AES-256 key via RSA-OAEP-SHA256 using this identity's
+    /// private key, and verifies & decrypts the AES-256-GCM payload with `aad`.
+    pub fn open_rsa_oaep_hybrid(&self, aad: &[u8], blob: &[u8]) -> Result<Vec<u8>, StreamError> {
+        const HEADER_LEN: usize = 1 + 2;
+        if blob.len() < HEADER_LEN {
+            return Err(StreamError::Crypto(
+                "RSA-OAEP hybrid blob truncated before header".into(),
+            ));
+        }
+
+        let version = blob[0];
+        if version != RSA_OAEP_HYBRID_VERSION {
+            return Err(StreamError::Crypto(format!(
+                "unsupported RSA-OAEP hybrid blob version: {version}"
+            )));
+        }
+
+        let rsa_len = u16::from_be_bytes([blob[1], blob[2]]) as usize;
+        if rsa_len == 0 {
+            return Err(StreamError::Crypto(
+                "RSA-OAEP hybrid blob has zero RSA ciphertext length".into(),
+            ));
+        }
+
+        let min_len = HEADER_LEN
+            .checked_add(rsa_len)
+            .and_then(|n| n.checked_add(RSA_OAEP_HYBRID_IV_LEN))
+            .and_then(|n| n.checked_add(RSA_OAEP_HYBRID_TAG_LEN))
+            .ok_or_else(|| StreamError::Crypto("RSA-OAEP hybrid blob length overflow".into()))?;
+        if blob.len() < min_len {
+            return Err(StreamError::Crypto(format!(
+                "RSA-OAEP hybrid blob truncated: got {} bytes, need at least {min_len}",
+                blob.len()
+            )));
+        }
+
+        let rsa_ct_end = HEADER_LEN + rsa_len;
+        let iv_end = rsa_ct_end + RSA_OAEP_HYBRID_IV_LEN;
+        let tag_end = iv_end + RSA_OAEP_HYBRID_TAG_LEN;
+
+        let rsa_ct = &blob[HEADER_LEN..rsa_ct_end];
+        let iv = &blob[rsa_ct_end..iv_end];
+        let tag = &blob[iv_end..tag_end];
+        let gcm_ct = &blob[tag_end..];
+
+        let mut aes_key = self.decrypt_with_private_key(rsa_ct).map_err(|e| match e {
+            StreamError::Crypto(msg) => StreamError::Crypto(msg),
+            other => StreamError::Crypto(format!("RSA-OAEP key unwrap failed: {other}")),
+        })?;
+
+        let open_result = if aes_key.len() != RSA_OAEP_HYBRID_AES_KEY_LEN {
+            Err(StreamError::Crypto(format!(
+                "unwrapped AES key length mismatch: expected {RSA_OAEP_HYBRID_AES_KEY_LEN}, got {}",
+                aes_key.len()
+            )))
+        } else {
+            decrypt_aead(Cipher::aes_256_gcm(), &aes_key, Some(iv), aad, gcm_ct, tag).map_err(|e| {
+                StreamError::Crypto(format!("AES-256-GCM decrypt/verify failed: {e}"))
+            })
+        };
+
+        zeroize_bytes(&mut aes_key);
+        open_result
     }
 
     /// Encrypts `plaintext` with RSA-OAEP (SHA-256 OAEP + SHA-256 MGF1) using the public key
@@ -431,9 +617,94 @@ pub(crate) fn generate_self_signed_rsa2048_cert(
     Ok((cert_pem, key_pem))
 }
 
+fn normalize_spki_sha256(raw: &str) -> Result<String, StreamError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let Some(hex_part) = normalized.strip_prefix("spki-") else {
+        return Err(StreamError::InvalidArgument(format!(
+            "invalid SPKI fingerprint (must start with 'spki-'): {raw}"
+        )));
+    };
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StreamError::InvalidArgument(format!(
+            "invalid SPKI fingerprint (expected 64 hex chars after 'spki-'): {raw}"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    fn to_wide_null(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let src_wide = to_wide_null(src)?;
+    let dst_wide = to_wide_null(dst)?;
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 fn write_atomic(path: &Path, content: &[u8], restrict_permissions: bool) -> Result<(), StreamError> {
     let mut rand_suffix = [0u8; 4];
-    let _ = rand_bytes(&mut rand_suffix);
+    rand_bytes(&mut rand_suffix)
+        .map_err(|e| StreamError::Crypto(format!("failed to generate temp file suffix: {e}")))?;
     let suffix = format!(
         ".tmp.{}.{:02x}{:02x}{:02x}{:02x}",
         std::process::id(),
@@ -447,33 +718,274 @@ fn write_atomic(path: &Path, content: &[u8], restrict_permissions: bool) -> Resu
         None => path.with_extension("tmp"),
     };
 
-    fs::write(&tmp_path, content)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
 
-    #[cfg(unix)]
-    if restrict_permissions {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = restrict_permissions;
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        // On Windows, fs::rename may fail if the destination already exists.
-        let _ = fs::remove_file(path);
-        if let Err(err2) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(StreamError::Io(err2.kind().into()).into_io_fallback(err));
+        #[cfg(unix)]
+        if restrict_permissions {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
+        #[cfg(not(unix))]
+        let _ = restrict_permissions;
+
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StreamError::Io(err));
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StreamError::Io(err));
     }
     Ok(())
 }
 
-trait IoFallback {
-    fn into_io_fallback(self, original: std::io::Error) -> Self;
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl IoFallback for StreamError {
-    fn into_io_fallback(self, original: std::io::Error) -> Self {
-        StreamError::Io(original)
+    #[test]
+    fn verify_cert_pem_spki_accepts_match_and_rejects_mismatch() {
+        let id_a = ClientIdentity::generate_ephemeral().expect("id_a");
+        let id_b = ClientIdentity::generate_ephemeral().expect("id_b");
+        let spki_a = id_a.spki_sha256().expect("spki_a");
+        let spki_b = id_b.spki_sha256().expect("spki_b");
+        assert_ne!(spki_a, spki_b);
+
+        // Exact lowercase match succeeds.
+        ClientIdentity::verify_cert_pem_spki(id_a.cert_pem(), &spki_a)
+            .expect("matching SPKI must verify");
+
+        // Case-insensitive hex with surrounding whitespace normalizes cleanly.
+        let upper = format!("  {}  ", spki_a.to_ascii_uppercase());
+        ClientIdentity::verify_cert_pem_spki(id_a.cert_pem(), &upper)
+            .expect("uppercase SPKI with whitespace must verify");
+
+        // Different certificate SPKI must fail with CertificatePinMismatch.
+        let err = ClientIdentity::verify_cert_pem_spki(id_a.cert_pem(), &spki_b).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StreamError::CertificatePinMismatch {
+                    ref expected,
+                    ref actual
+                } if expected == &spki_b && actual == &spki_a
+            ),
+            "expected CertificatePinMismatch, got {err:?}"
+        );
+
+        // Malformed expected SPKI must fail.
+        assert!(matches!(
+            ClientIdentity::verify_cert_pem_spki(id_a.cert_pem(), "spki-1234"),
+            Err(StreamError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ClientIdentity::verify_cert_pem_spki(id_a.cert_pem(), "not-a-pin"),
+            Err(StreamError::InvalidArgument(_))
+        ));
+
+        // Malformed PEM or raw PUBLIC KEY PEM (not an X.509 cert) must fail.
+        assert!(matches!(
+            ClientIdentity::verify_cert_pem_spki("not a pem", &spki_a),
+            Err(StreamError::Crypto(_))
+        ));
+        let raw_pub_pem = String::from_utf8(
+            id_a.cert_x509()
+                .unwrap()
+                .public_key()
+                .unwrap()
+                .public_key_to_pem()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            ClientIdentity::verify_cert_pem_spki(&raw_pub_pem, &spki_a),
+            Err(StreamError::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn rsa_oaep_hybrid_roundtrip_large_payload_and_tamper_rejection() {
+        let recipient = ClientIdentity::generate_ephemeral().expect("recipient");
+        let wrong_recipient = ClientIdentity::generate_ephemeral().expect("wrong recipient");
+        let aad = b"linkpulse:otp:v1:host-abc->controller-xyz";
+
+        // 1. Standard JSON payload roundtrip & compact binary layout verification.
+        let small_json = br#"{"pin":"4829","passphrase":"otp-secret","host_id":"node-1"}"#;
+        let blob = ClientIdentity::seal_rsa_oaep_hybrid(recipient.cert_pem(), aad, small_json)
+            .expect("seal small JSON");
+        assert_eq!(blob[0], RSA_OAEP_HYBRID_VERSION);
+        let rsa_len = u16::from_be_bytes([blob[1], blob[2]]) as usize;
+        assert_eq!(rsa_len, 256); // RSA-2048 modulus
+        assert_eq!(
+            blob.len(),
+            1 + 2 + rsa_len + RSA_OAEP_HYBRID_IV_LEN + RSA_OAEP_HYBRID_TAG_LEN + small_json.len()
+        );
+
+        let opened = recipient
+            .open_rsa_oaep_hybrid(aad, &blob)
+            .expect("open small JSON");
+        assert_eq!(opened.as_slice(), small_json);
+
+        // Sealing identical plaintext twice produces distinct random blobs.
+        let blob2 = ClientIdentity::seal_rsa_oaep_hybrid(recipient.cert_pem(), aad, small_json)
+            .expect("seal small JSON 2");
+        assert_ne!(blob, blob2);
+
+        // 2. Large JSON payload well above RSA-2048 OAEP-SHA256 190-byte block limit (~16 KiB).
+        let large_padding = "A".repeat(16_384);
+        let large_json = format!(
+            r#"{{"pin":"9102","passphrase":"long-secret","metadata":"{large_padding}"}}"#
+        );
+        let large_blob = ClientIdentity::seal_rsa_oaep_hybrid(
+            recipient.cert_pem(),
+            aad,
+            large_json.as_bytes(),
+        )
+        .expect("seal large JSON");
+        let large_opened = recipient
+            .open_rsa_oaep_hybrid(aad, &large_blob)
+            .expect("open large JSON");
+        assert_eq!(large_opened.as_slice(), large_json.as_bytes());
+
+        // 3. Empty plaintext & empty AAD roundtrip.
+        let empty_blob = ClientIdentity::seal_rsa_oaep_hybrid(recipient.cert_pem(), b"", b"")
+            .expect("seal empty");
+        assert!(recipient
+            .open_rsa_oaep_hybrid(b"", &empty_blob)
+            .expect("open empty")
+            .is_empty());
+
+        // 4. AAD tampering must fail with StreamError::Crypto.
+        assert!(matches!(
+            recipient.open_rsa_oaep_hybrid(b"linkpulse:otp:v1:tampered", &blob),
+            Err(StreamError::Crypto(_))
+        ));
+
+        // 5. Wrong private key must fail with StreamError::Crypto.
+        assert!(matches!(
+            wrong_recipient.open_rsa_oaep_hybrid(aad, &blob),
+            Err(StreamError::Crypto(_))
+        ));
+
+        // 6. Tampering version, rsa_ct, iv, tag, or gcm_ct must fail with StreamError::Crypto.
+        for tamper_idx in [
+            0,                             // version byte
+            3,                             // rsa_ct
+            3 + rsa_len,                   // iv
+            3 + rsa_len + 12,              // tag
+            blob.len() - 1,                // gcm_ct
+        ] {
+            let mut tampered = blob.clone();
+            tampered[tamper_idx] ^= 0x01;
+            assert!(
+                matches!(
+                    recipient.open_rsa_oaep_hybrid(aad, &tampered),
+                    Err(StreamError::Crypto(_))
+                ),
+                "tampering byte {tamper_idx} must fail with StreamError::Crypto"
+            );
+        }
+
+        // 7. Truncated blobs at every boundary must fail with StreamError::Crypto.
+        for cut in [0, 1, 2, 3, 10, 3 + rsa_len, 3 + rsa_len + 12, 3 + rsa_len + 27] {
+            assert!(
+                matches!(
+                    recipient.open_rsa_oaep_hybrid(aad, &blob[..cut]),
+                    Err(StreamError::Crypto(_))
+                ),
+                "truncated blob of length {cut} must fail with StreamError::Crypto"
+            );
+        }
+
+        // 8. PEM smuggling (attacker PUBLIC KEY prepended before victim CERTIFICATE) MUST still
+        // encrypt strictly to the X.509 certificate, NOT the prepended PUBLIC KEY.
+        let attacker_pub_pem = String::from_utf8(
+            wrong_recipient
+                .cert_x509()
+                .unwrap()
+                .public_key()
+                .unwrap()
+                .public_key_to_pem()
+                .unwrap(),
+        )
+        .unwrap();
+        let smuggled = format!("{attacker_pub_pem}\n{}", recipient.cert_pem());
+        let smuggled_blob =
+            ClientIdentity::seal_rsa_oaep_hybrid(&smuggled, aad, small_json).expect("seal");
+        assert_eq!(
+            recipient.open_rsa_oaep_hybrid(aad, &smuggled_blob).unwrap(),
+            small_json
+        );
+        assert!(matches!(
+            wrong_recipient.open_rsa_oaep_hybrid(aad, &smuggled_blob),
+            Err(StreamError::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn write_atomic_overwrites_cleanly_and_preserves_original_on_replace_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "linkpulse-identity-atomic-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("client_key.pem");
+
+        let v1 = b"-----BEGIN PRIVATE KEY-----\nVERSION-1\n-----END PRIVATE KEY-----\n";
+        let v2 = b"-----BEGIN PRIVATE KEY-----\nVERSION-2-UPDATED\n-----END PRIVATE KEY-----\n";
+
+        write_atomic(&target, v1, true).expect("initial atomic write");
+        assert_eq!(fs::read(&target).expect("read v1"), v1);
+
+        // Overwrite existing file atomically and confirm no temporary files remain.
+        write_atomic(&target, v2, true).expect("atomic overwrite");
+        assert_eq!(fs::read(&target).expect("read v2"), v2);
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["client_key.pem".to_string()]);
+
+        // On Windows, holding an exclusive handle (share_mode(0)) causes MoveFileExW to fail;
+        // verify the original file is NOT deleted or corrupted and the temp file is cleaned up.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let lock_handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&target)
+                .expect("open target with exclusive share_mode(0)");
+
+            let v3 = b"-----BEGIN PRIVATE KEY-----\nSHOULD-NOT-REPLACE\n-----END PRIVATE KEY-----\n";
+            let err = write_atomic(&target, v3, true).unwrap_err();
+            assert!(matches!(err, StreamError::Io(_)), "expected Io error, got {err:?}");
+            drop(lock_handle);
+
+            // Original v2 content MUST remain completely intact!
+            assert_eq!(fs::read(&target).expect("read preserved v2"), v2);
+
+            let entries_after: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries_after, vec!["client_key.pem".to_string()]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
