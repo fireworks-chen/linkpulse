@@ -323,18 +323,43 @@ data class SessionRequest(
     @SerialName("client_fps") val clientFps: Int = 60,
     @SerialName("client_name") val clientName: String? = null,
     @SerialName("controller_spki_sha256") val controllerSpkiSha256: String? = null,
-    @SerialName("requested_permissions") val requestedPermissions: SessionPermission? = null
+    @SerialName("requested_permissions") val requestedPermissions: SessionPermission? = null,
+    @SerialName("attempt_id") val attemptId: String? = null,
+    @SerialName("host_addr") val hostAddr: String? = null,
+    @SerialName("host_spki_sha256") val hostSpkiSha256: String? = null
 )
 
 @Serializable
 data class NativeSessionDescriptor(
     @SerialName("session_id") val sessionId: String,
+    @SerialName("attempt_id") val attemptId: String? = null,
     @SerialName("target_device_id") val targetDeviceId: String,
     val quality: QualityPreset = QualityPreset.BALANCED,
     val backend: String = "android_mediacodec_surfaceview",
     @SerialName("view_only") val viewOnly: Boolean = false,
-    @SerialName("virtual_display") val virtualDisplay: Boolean = false
-)
+    @SerialName("virtual_display") val virtualDisplay: Boolean = false,
+    @SerialName("effective_permissions") val effectivePermissions: SessionPermission? = null,
+    @SerialName("host_spki_sha256") val hostSpkiSha256: String? = null
+) {
+    /**
+     * Strictly verifies that `host_spki_sha256` is present, valid 64-hex, and matches the pinned
+     * trusted host SPKI (C19 fail-closed verification).
+     */
+    fun requireVerifiedHostSpki(expectedPinnedSpki: String): Result<String> {
+        val expected = SpkiValidator.normalizeSpkiSha256(expectedPinnedSpki)
+            ?: return Result.failure(IllegalArgumentException("本地固定主机 SPKI 指纹无效"))
+        val actual = SpkiValidator.normalizeSpkiSha256(hostSpkiSha256)
+            ?: return Result.failure(
+                IllegalStateException("会话描述符缺少或包含非法 host_spki_sha256，已按 Fail-Closed 中止会话")
+            )
+        if (actual != expected) {
+            return Result.failure(
+                SecurityException("远端主机 host_spki_sha256 与固定信任指纹不匹配，已按 Fail-Closed 中止会话")
+            )
+        }
+        return Result.success(actual)
+    }
+}
 
 @Serializable
 data class SessionEventMeta(
@@ -620,6 +645,21 @@ class SessionEventDeduplicator {
 
     @Synchronized
     fun bindSession(sessionId: String) {
+        activeSessionId = sessionId
+    }
+
+    /**
+     * Adopts the authoritative `attempt_id` and `session_id` returned synchronously by Rust's
+     * `lp_ffi_start_session_json` (I21). Preserves `lastSeq` when `attempt_id` already matches
+     * the pre-registered attempt so in-flight synchronous callbacks are never replayed or dropped.
+     */
+    @Synchronized
+    fun adoptSessionDescriptor(attemptId: String?, sessionId: String) {
+        val authoritativeAttempt = attemptId?.takeIf { it.isNotBlank() }
+        if (authoritativeAttempt != null && activeAttemptId != authoritativeAttempt) {
+            activeAttemptId = authoritativeAttempt
+            lastSeq = 0L
+        }
         activeSessionId = sessionId
     }
 

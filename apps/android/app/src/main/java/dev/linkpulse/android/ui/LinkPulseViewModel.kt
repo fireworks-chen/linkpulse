@@ -309,7 +309,16 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
         viewOnly: Boolean,
         requestHostTools: Boolean
     ) {
+        val pinnedSpki = SpkiValidator.normalizeSpkiSha256(device.spkiSha256)
+        if (pinnedSpki == null) {
+            postBanner("目标主机缺少完整 64 位 SPKI SHA-256 指纹，请先通过二维码或 6 位信任码配对")
+            return
+        }
+
         val attemptId = UUID.randomUUID().toString()
+        val lanBusAddr = _uiState.value.lanHosts
+            .firstOrNull { it.deviceId == device.deviceId }
+            ?.pairEndpoint
         val permissions = if (viewOnly) {
             SessionPermission.VIEW_ONLY
         } else if (requestHostTools) {
@@ -338,7 +347,10 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
             clientHeight = quality.maxHeight,
             clientFps = quality.maxFps,
             clientName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-            requestedPermissions = permissions
+            requestedPermissions = permissions,
+            attemptId = attemptId,
+            hostAddr = lanBusAddr,
+            hostSpkiSha256 = pinnedSpki
         )
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -349,24 +361,30 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
                 audioPlayer.start()
 
                 val descriptor = nativeClient.startSession(request)
-                val effectiveViewOnly = viewOnly || descriptor.viewOnly
+                // C19: Fail closed if host_spki_sha256 is missing, malformed, or mismatched.
+                val verifiedSpki = descriptor.requireVerifiedHostSpki(pinnedSpki).getOrElse { err ->
+                    runCatching { nativeClient.stopSession() }
+                    throw err
+                }
+
+                val effectivePermission = descriptor.effectivePermissions
+                    ?: if (viewOnly || descriptor.viewOnly) SessionPermission.VIEW_ONLY else permissions
+                val effectiveViewOnly = viewOnly || descriptor.viewOnly || !effectivePermission.input
                 val hostTools = ToolCapabilities(
                     busTlsH2 = true,
-                    terminal = requestHostTools && !effectiveViewOnly,
-                    clipboardText = requestHostTools && !effectiveViewOnly,
-                    fileTransfer = requestHostTools && !effectiveViewOnly
+                    terminal = !effectiveViewOnly && effectivePermission.tools.terminal,
+                    clipboardText = !effectiveViewOnly && effectivePermission.tools.clipboardWrite,
+                    fileTransfer = !effectiveViewOnly &&
+                        (effectivePermission.tools.fileUpload || effectivePermission.tools.fileDownload)
                 )
 
-                val pinnedSpki = SpkiValidator.normalizeSpkiSha256(device.spkiSha256)
-                if (pinnedSpki != null) {
-                    networkMonitor.pinActiveSession(
-                        PinnedSessionTarget(
-                            deviceId = device.deviceId,
-                            hostSpkiSha256 = pinnedSpki,
-                            sessionRequest = request
-                        )
+                networkMonitor.pinActiveSession(
+                    PinnedSessionTarget(
+                        deviceId = device.deviceId,
+                        hostSpkiSha256 = verifiedSpki,
+                        sessionRequest = request.copy(hostSpkiSha256 = verifiedSpki)
                     )
-                }
+                )
 
                 SessionForegroundService.start(getApplication(), device.name)
 
@@ -383,7 +401,7 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
                             videoHeight = quality.maxHeight,
                             phaseMessage = "已连接，等待硬件首帧呈递…",
                             hostTools = hostTools,
-                            effectivePermission = permissions
+                            effectivePermission = effectivePermission
                         )
                     )
                 }
@@ -580,15 +598,29 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
         transportLabel: String
     ): Boolean = withContext(Dispatchers.IO) {
         if (!nativeClient.isOpen) return@withContext false
+        val verifiedPin = SpkiValidator.normalizeSpkiSha256(target.hostSpkiSha256)
+            ?: return@withContext false
         runCatching {
             val attemptId = UUID.randomUUID().toString()
+            val reconnectRequest = target.sessionRequest.copy(
+                attemptId = attemptId,
+                hostSpkiSha256 = verifiedPin
+            )
             nativeClient.beginSessionAttempt(attemptId)
-            val descriptor = nativeClient.startSession(target.sessionRequest)
+            val descriptor = nativeClient.startSession(reconnectRequest)
+            // C19: Fail closed if host_spki_sha256 is missing, malformed, or mismatched.
+            descriptor.requireVerifiedHostSpki(verifiedPin).getOrElse { err ->
+                runCatching { nativeClient.stopSession() }
+                throw err
+            }
             _uiState.update { state ->
                 val session = state.activeSession ?: return@update state
+                val effectivePermission = descriptor.effectivePermissions ?: session.effectivePermission
                 state.copy(
                     activeSession = session.copy(
                         descriptor = descriptor,
+                        viewOnly = descriptor.viewOnly || !effectivePermission.input,
+                        effectivePermission = effectivePermission,
                         firstFramePresented = false,
                         phaseMessage = "已通过 $transportLabel 恢复加密连接（SPKI 固定）"
                     )
@@ -658,7 +690,7 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
-            "transfer_updated" -> {
+            "transfer_updated", "transfer_complete" -> {
                 val item = event.transferItem ?: return
                 if (item.state in setOf(TransferState.COMPLETED, TransferState.CANCELLED, TransferState.FAILED)) {
                     safTransferBridge.cleanupStagedTransfer(item.transferId)

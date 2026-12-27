@@ -562,6 +562,9 @@ public struct LinkPulseSessionRequest: Codable, Equatable, Sendable {
     public var clientName: String?
     public var controllerSpkiSha256: String?
     public var requestedPermissions: SessionPermission?
+    public var attemptId: String?
+    public var hostAddr: String?
+    public var hostSpkiSha256: String?
 
     enum CodingKeys: String, CodingKey {
         case targetDeviceId = "target_device_id"
@@ -576,6 +579,9 @@ public struct LinkPulseSessionRequest: Codable, Equatable, Sendable {
         case clientName = "client_name"
         case controllerSpkiSha256 = "controller_spki_sha256"
         case requestedPermissions = "requested_permissions"
+        case attemptId = "attempt_id"
+        case hostAddr = "host_addr"
+        case hostSpkiSha256 = "host_spki_sha256"
     }
 
     public init(
@@ -590,7 +596,10 @@ public struct LinkPulseSessionRequest: Codable, Equatable, Sendable {
         clientUniqueId: String? = nil,
         clientName: String? = nil,
         controllerSpkiSha256: String? = nil,
-        requestedPermissions: SessionPermission? = nil
+        requestedPermissions: SessionPermission? = nil,
+        attemptId: String? = nil,
+        hostAddr: String? = nil,
+        hostSpkiSha256: String? = nil
     ) {
         self.targetDeviceId = targetDeviceId
         self.quality = quality
@@ -604,6 +613,9 @@ public struct LinkPulseSessionRequest: Codable, Equatable, Sendable {
         self.clientName = clientName
         self.controllerSpkiSha256 = controllerSpkiSha256
         self.requestedPermissions = requestedPermissions
+        self.attemptId = attemptId
+        self.hostAddr = hostAddr
+        self.hostSpkiSha256 = hostSpkiSha256
     }
 }
 
@@ -611,7 +623,8 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
     public let sessionId: String
     public let attemptId: String?
     public let targetDeviceId: String
-    public let targetSpkiSha256: String?
+    /// Canonical frozen host SPKI SHA-256 field (`host_spki_sha256`) aligned with Rust & Android (C19).
+    public let hostSpkiSha256: String?
     public let viewOnly: Bool
     public let quality: QualityPreset
     public let codec: VideoCodec
@@ -622,7 +635,7 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         case sessionId = "session_id"
         case attemptId = "attempt_id"
         case targetDeviceId = "target_device_id"
-        case targetSpkiSha256 = "target_spki_sha256"
+        case hostSpkiSha256 = "host_spki_sha256"
         case viewOnly = "view_only"
         case quality
         case codec
@@ -634,7 +647,7 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         sessionId: String,
         attemptId: String? = nil,
         targetDeviceId: String,
-        targetSpkiSha256: String? = nil,
+        hostSpkiSha256: String? = nil,
         viewOnly: Bool = false,
         quality: QualityPreset = .balanced,
         codec: VideoCodec = .hevc,
@@ -644,7 +657,7 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         self.sessionId = sessionId
         self.attemptId = attemptId
         self.targetDeviceId = targetDeviceId
-        self.targetSpkiSha256 = targetSpkiSha256
+        self.hostSpkiSha256 = hostSpkiSha256
         self.viewOnly = viewOnly
         self.quality = quality
         self.codec = codec
@@ -657,13 +670,32 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? UUID().uuidString.lowercased()
         attemptId = try c.decodeIfPresent(String.self, forKey: .attemptId)
         targetDeviceId = try c.decodeIfPresent(String.self, forKey: .targetDeviceId) ?? ""
-        targetSpkiSha256 = try c.decodeIfPresent(String.self, forKey: .targetSpkiSha256)
+        hostSpkiSha256 = try c.decodeIfPresent(String.self, forKey: .hostSpkiSha256)
         viewOnly = try c.decodeIfPresent(Bool.self, forKey: .viewOnly) ?? false
         quality = try c.decodeIfPresent(QualityPreset.self, forKey: .quality) ?? .balanced
         codec = try c.decodeIfPresent(VideoCodec.self, forKey: .codec) ?? .hevc
         effectivePermissions = try c.decodeIfPresent(SessionPermission.self, forKey: .effectivePermissions)
             ?? (viewOnly ? .viewOnly : .controlOnly)
         state = try c.decodeIfPresent(String.self, forKey: .state) ?? "connecting"
+    }
+
+    /// Strictly validates that `host_spki_sha256` is present, canonical 64-hex, and matches
+    /// `expectedPinnedSpki`. Fails closed on missing, empty, malformed, or mismatched values (C19).
+    public func verifiedHostSpkiSha256(matching expectedPinnedSpki: String) throws -> String {
+        let expected = try SpkiValidator.normalize(expectedPinnedSpki)
+        guard let raw = hostSpkiSha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            throw LinkPulseFFIError.invalidSpki(
+                "Session descriptor is missing required host_spki_sha256; aborting session fail-closed."
+            )
+        }
+        let actual = try SpkiValidator.normalize(raw)
+        guard actual == expected else {
+            throw LinkPulseFFIError.invalidSpki(
+                "Host SPKI fingerprint mismatch (\(actual) != \(expected)); aborting session fail-closed."
+            )
+        }
+        return actual
     }
 }
 
@@ -974,6 +1006,7 @@ public struct LinkPulseTransferItem: Codable, Identifiable, Equatable, Sendable 
 }
 
 public struct TerminalOpenRequest: Codable, Equatable, Sendable {
+    public let targetDeviceId: String?
     public let terminalId: String
     public let cols: UInt16
     public let rows: UInt16
@@ -981,6 +1014,7 @@ public struct TerminalOpenRequest: Codable, Equatable, Sendable {
     public let cwd: String?
 
     enum CodingKeys: String, CodingKey {
+        case targetDeviceId = "target_device_id"
         case terminalId = "terminal_id"
         case cols
         case rows
@@ -989,12 +1023,14 @@ public struct TerminalOpenRequest: Codable, Equatable, Sendable {
     }
 
     public init(
+        targetDeviceId: String? = nil,
         terminalId: String = UUID().uuidString.lowercased(),
         cols: UInt16 = 80,
         rows: UInt16 = 24,
         shell: String? = nil,
         cwd: String? = nil
     ) {
+        self.targetDeviceId = targetDeviceId
         self.terminalId = terminalId
         self.cols = max(1, cols)
         self.rows = max(1, rows)
@@ -1113,6 +1149,7 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
         case attemptId = "attempt_id"
         case seq
         case state
+        case phase
         case reason
         case message
         case terminalId = "terminal_id"
@@ -1166,6 +1203,7 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
         attemptId = try c.decodeIfPresent(String.self, forKey: .attemptId)
         seq = try c.decodeIfPresent(UInt64.self, forKey: .seq) ?? 0
         state = try c.decodeIfPresent(String.self, forKey: .state)
+            ?? (try c.decodeIfPresent(String.self, forKey: .phase))
         reason = try c.decodeIfPresent(String.self, forKey: .reason)
         message = try c.decodeIfPresent(String.self, forKey: .message)
         terminalId = try c.decodeIfPresent(String.self, forKey: .terminalId)
@@ -1204,9 +1242,12 @@ public struct SessionEventDedupGuard: Sendable {
     public init() {}
 
     public mutating func beginAttempt(attemptId: String?, sessionId: String?) {
+        let sameAttempt = (activeAttemptId != nil && attemptId == activeAttemptId)
         activeAttemptId = attemptId
         activeSessionId = sessionId
-        lastSeq = 0
+        if !sameAttempt {
+            lastSeq = 0
+        }
     }
 
     public mutating func reset() {

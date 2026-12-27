@@ -1,10 +1,21 @@
 //! Core `ControllerOnly` mobile FFI client runtime, callback registry, pairing, and session engine.
 //!
-//! Security & architectural invariants:
+//! Security & architectural invariants (Wave 4 — C17, C18, C19, I20, I21):
 //! - Strictly `DeviceRole::ControllerOnly`: NEVER opens host/listening ports (`:48184`, `:48189`,
 //!   `:48191`, `:48192`, `:48198`, `:48199`, `:48200`, `:48210`) or advertises host presence.
+//! - Controller X.509 identity (`controller_cert.pem` + `controller_key.pem` with `0600` mode on
+//!   Unix) is persisted atomically inside `data_dir` so restarts retain the exact same SPKI.
 //! - LAN pairing redemption MUST present a complete 64-hex SPKI SHA-256 fingerprint and goes
 //!   exclusively through `linkpulse_core::lan_pair::redeem_lan_trust_code_pinned` (TLS 1.3 + ALPN h2).
+//! - `start_session_json` NEVER fabricates a local connected session: it requires a verified pinned
+//!   `host_spki_sha256` (from persisted `TrustStore` or explicit pinned `host_addr` +
+//!   `host_spki_sha256`), dials a real TLS 1.3 + HTTP/2 `:48191` `BusClient::connect_pinned`
+//!   connection, performs `ControlMessage::Hello` + `ControlMessage::AuthorizeSession`, and adopts
+//!   ONLY the intersected `effective_permissions` returned by `AuthorizeResult { allowed: true }`.
+//! - Hot-path input (`send_touch` / `send_mouse_abs` / `send_key`) NEVER fabricates local success
+//!   counters: it returns `ErrNotConnected` when disconnected, `ErrUnauthorized` when view-only or
+//!   denied by host permissions, and `ErrUnsupported` when connected over the `:48191` business bus
+//!   without an attached Moonlight/ENet media-input transport handle.
 //! - Callbacks are stopped atomically before teardown (`seal_and_clear`) and never invoked while
 //!   holding internal state mutexes (zero UAF, zero lock-order deadlocks).
 
@@ -12,23 +23,27 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void, CString};
 use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use linkpulse_core::discovery::DeviceRole;
 use linkpulse_core::foundation::tls::{
-    generate_self_signed_identity, normalize_spki_sha256, verify_spki_sha256_constant_time,
+    generate_self_signed_identity, normalize_spki_sha256, parse_identity_cert_and_key,
+    verify_spki_sha256_constant_time,
 };
-use linkpulse_core::foundation::{DeviceIdentityRef, SessionLifecycleTracker};
+use linkpulse_core::foundation::{BusClient, BusStream, DeviceIdentityRef, FoundationError};
 use linkpulse_core::lan_pair::{normalize_trust_code, redeem_lan_trust_code_pinned, LanPairError};
 use linkpulse_core::storage::{CredentialStore, FileCredentialStore};
 use linkpulse_core::{
-    merge_device_registry, AuthSessionState, TrustOrigin, TrustStore, TrustedHostRecord,
+    merge_device_registry, NoopRouteLease, PreparedRoute, RouteKind, TrustOrigin, TrustStore,
+    TrustedHostRecord,
 };
 use linkpulse_proto::{
-    AudioCaptureMode, ConnectionState, DeviceInfo, DeviceOs, DeviceStatus, HostCapabilities,
+    AudioCaptureMode, BusEventMessage, BusFrame, BusStreamKind, CandidateType, ConnectionCandidate,
+    ConnectionState, ControlMessage, DeviceInfo, DeviceOs, DeviceStatus, HostCapabilities,
     HostRuntimeStatus, HostSupportLevel, LanRedeemRequest, QualityPreset, SessionPermission,
     SessionRequest, ToolCapabilities, VideoCodec, VirtualDisplayCapability,
     DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
@@ -36,14 +51,20 @@ use linkpulse_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::abi::{
     LpAudioPacketCallback, LpEventCallback, LpFfiStatus, LpTouchAction, LpVideoFrameCallback,
 };
-use crate::tools::{enqueue_on_manager, ActiveSessionAuthSnapshot, MobileToolsBridge};
+use crate::tools::{map_foundation_error, ActiveSessionContext, MobileToolsBridge};
 
 const DEFAULT_MOBILE_DEVICE_NAME: &str = "LinkPulse Mobile";
+const CONTROLLER_CERT_FILENAME: &str = "controller_cert.pem";
+const CONTROLLER_KEY_FILENAME: &str = "controller_key.pem";
+const BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BUS_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const MIN_STREAM_DIMENSION: u32 = 320;
 const MAX_STREAM_WIDTH: u32 = 7680;
 const MAX_STREAM_HEIGHT: u32 = 7680;
@@ -175,11 +196,56 @@ impl CallbackRegistry {
     }
 }
 
+/// Authoritative per-attempt correlation and monotonic sequence tracker (I21).
+pub(crate) struct MobileLifecycleTracker {
+    attempt_id: Uuid,
+    session_id: Uuid,
+    seq: AtomicU64,
+}
+
+impl MobileLifecycleTracker {
+    pub(crate) fn new(attempt_id: Uuid, session_id: Uuid) -> Self {
+        Self {
+            attempt_id,
+            session_id,
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn attempt_id(&self) -> Uuid {
+        self.attempt_id
+    }
+
+    pub(crate) fn session_id(&self) -> Uuid {
+        self.session_id
+    }
+
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+/// Extended mobile session connect request JSON extending `linkpulse_proto::SessionRequest` with
+/// optional caller-provided `attempt_id` (I21), direct pinned `host_addr` / `host_spki_sha256`
+/// (C17/C19), and `grant_token` for `:48191` `ControlMessage::AuthorizeSession`.
+#[derive(Debug, Clone, Deserialize)]
+struct MobileSessionRequest {
+    #[serde(flatten)]
+    base: SessionRequest,
+    #[serde(default)]
+    attempt_id: Option<Uuid>,
+    #[serde(default)]
+    host_addr: Option<String>,
+    #[serde(default)]
+    host_spki_sha256: Option<String>,
+    #[serde(default)]
+    grant_token: Option<String>,
+}
+
 /// Mobile `NativeSessionDescriptor` JSON returned by `lp_ffi_start_session_json`.
 ///
-/// Retains every canonical field of `linkpulse_player_native::NativeSessionDescriptor`
-/// (`session_id`, `target_device_id`, `quality`, `backend`, `view_only`, `virtual_display`)
-/// alongside attempt correlation and negotiated mobile session parameters.
+/// Freezes exact field name `host_spki_sha256` across Rust, Swift, and Android (C19) and
+/// preserves the authoritative `attempt_id` (I21) and host-negotiated `effective_permissions` (C17).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileSessionDescriptor {
     pub session_id: Uuid,
@@ -193,40 +259,72 @@ pub struct MobileSessionDescriptor {
     pub client_height: u32,
     pub client_fps: u32,
     pub effective_permissions: SessionPermission,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub host_spki_sha256: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct HotPathInputCounters {
-    touch_events: u64,
-    mouse_abs_events: u64,
-    key_events: u64,
-    last_touch_pointer: u32,
-    last_touch_x: f32,
-    last_touch_y: f32,
-    last_mouse_x: i16,
-    last_mouse_y: i16,
-    last_vk_code: i16,
+    pub host_spki_sha256: String,
 }
 
 struct ActiveSession {
     session_id: Uuid,
     attempt_id: Uuid,
     target_device_id: String,
-    host_spki_sha256: Option<String>,
+    host_spki_sha256: String,
     view_only: bool,
     effective_permissions: SessionPermission,
-    tracker: SessionLifecycleTracker,
-    inputs: HotPathInputCounters,
+    tracker: Arc<MobileLifecycleTracker>,
+    bus_client: Arc<BusClient>,
+    control_stream: Arc<AsyncMutex<BusStream>>,
+    cancel_tx: watch::Sender<bool>,
+    cancel_rx: watch::Receiver<bool>,
+    disconnected: AtomicBool,
+    ended_emitted: AtomicBool,
+    /// `true` ONLY when a real Moonlight/ENet media-input channel is attached to this session.
+    /// A `:48191` business-bus-only session keeps this `false` so hot-path input calls return
+    /// explicit `ErrUnsupported` rather than silently incrementing fake local counters (C17).
+    media_input_attached: AtomicBool,
+    events_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ActiveSession {
-    fn auth_snapshot(&self) -> ActiveSessionAuthSnapshot {
-        ActiveSessionAuthSnapshot {
+    fn is_live(&self) -> bool {
+        !self.disconnected.load(Ordering::Acquire) && !*self.cancel_rx.borrow()
+    }
+
+    fn to_tool_context(&self, callbacks: &Arc<CallbackRegistry>) -> ActiveSessionContext {
+        ActiveSessionContext {
+            session_id: self.session_id,
+            attempt_id: self.attempt_id,
             target_device_id: self.target_device_id.clone(),
             view_only: self.view_only,
             effective_permissions: self.effective_permissions,
+            bus_client: Arc::clone(&self.bus_client),
+            cancel_rx: self.cancel_rx.clone(),
+            tracker: Arc::clone(&self.tracker),
+            callbacks: Arc::clone(callbacks),
+        }
+    }
+
+    fn claim_ended_event(&self, reason: &str) -> Option<String> {
+        if self.ended_emitted.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let seq = self.tracker.next_seq();
+        Some(
+            json!({
+                "type": "session_ended",
+                "attempt_id": self.attempt_id.to_string(),
+                "session_id": self.session_id.to_string(),
+                "seq": seq,
+                "target_device_id": self.target_device_id,
+                "reason": reason
+            })
+            .to_string(),
+        )
+    }
+
+    fn abort_events_task(&self) {
+        if let Ok(mut guard) = self.events_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
         }
     }
 }
@@ -243,8 +341,8 @@ pub(crate) struct MobileClient {
     credential_store: FileCredentialStore,
     trust_store: Arc<TrustStore>,
     callbacks: Arc<CallbackRegistry>,
-    active_session: Mutex<Option<ActiveSession>>,
-    tools: MobileToolsBridge,
+    active_session: Mutex<Option<Arc<ActiveSession>>>,
+    tools: Arc<MobileToolsBridge>,
 }
 
 impl Drop for MobileClient {
@@ -255,7 +353,7 @@ impl Drop for MobileClient {
 
 impl MobileClient {
     /// Creates a new strictly `ControllerOnly` mobile client with persistent `TrustStore`,
-    /// Tokio runtime, unique X.509 SPKI identity, and unified `TransferManager`.
+    /// persistent X.509 SPKI identity in `data_dir` (I20), Tokio runtime, and session-keyed tools.
     pub(crate) fn create(
         data_dir_raw: &str,
         device_name_raw: Option<&str>,
@@ -293,8 +391,9 @@ impl MobileClient {
         let trust_store =
             Arc::new(TrustStore::open(&data_dir).map_err(|_| LpFfiStatus::ErrInternal)?);
 
-        let identity = generate_self_signed_identity(&device_id, &["localhost", "127.0.0.1"])
-            .map_err(|_| LpFfiStatus::ErrInternal)?;
+        // I20: Persist and reload the mobile controller X.509 identity inside `data_dir` so
+        // recreating a client with the same `data_dir` preserves the exact controller SPKI.
+        let identity = load_or_generate_controller_identity(&data_dir, &device_id)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -303,7 +402,7 @@ impl MobileClient {
             .build()
             .map_err(|_| LpFfiStatus::ErrInternal)?;
 
-        let tools = MobileToolsBridge::new(transfers_dir, device_id.clone());
+        let tools = Arc::new(MobileToolsBridge::new(transfers_dir, device_id.clone()));
 
         let role = DeviceRole::ControllerOnly;
         debug_assert!(!role.can_host());
@@ -326,10 +425,15 @@ impl MobileClient {
     pub(crate) fn shutdown_internal(&mut self) {
         // Seal callbacks FIRST so no callback can fire during or after teardown.
         self.callbacks.seal_and_clear();
-        if let Ok(mut guard) = self.active_session.lock() {
-            *guard = None;
+        let taken = self
+            .active_session
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(sess) = taken {
+            self.teardown_session(sess, "client_shutdown", false);
         }
-        self.tools.close_all_terminals();
+        self.tools.destroy_all_resources();
         if let Some(rt) = self.runtime.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
                 rt.shutdown_background();
@@ -379,6 +483,7 @@ impl MobileClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
+            .filter(|s| s.is_live())
             .map(|s| s.target_device_id.clone());
 
         let mut devices: Vec<DeviceInfo> = merge_device_registry(
@@ -411,25 +516,41 @@ impl MobileClient {
             .active_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some();
+            .as_ref()
+            .is_some_and(|s| s.is_live());
 
-        let state = AuthSessionState {
-            authenticated: persisted.access_token.is_some() && persisted.user.is_some(),
-            server_url: persisted.server_url,
-            user: persisted.user,
-            connection_state: if is_connected {
-                ConnectionState::Connected
-            } else {
-                ConnectionState::Disconnected
-            },
+        let connection_state = if is_connected {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
         };
+        let authenticated = persisted.access_token.is_some() && persisted.user.is_some();
 
-        serde_json::to_string(&state).map_err(|_| LpFfiStatus::ErrInternal)
+        // Superset of `linkpulse_core::AuthSessionState` (compatible with Rust, Kotlin, and Swift
+        // decoders) while exposing the persisted controller SPKI identity for diagnostics/pinning.
+        let payload = json!({
+            "authenticated": authenticated,
+            "server_url": persisted.server_url,
+            "user": persisted.user,
+            "connection_state": connection_state,
+            "device_id": self.device_id,
+            "device_name": self.device_name,
+            "spki_sha256": self.identity.spki_sha256,
+            "role": "controller_only",
+            "trusted_host_count": self.trust_store.list_hosts().len()
+        });
+
+        serde_json::to_string(&payload).map_err(|_| LpFfiStatus::ErrInternal)
     }
 
     pub(crate) fn get_capabilities_json(&self) -> Result<String, LpFfiStatus> {
+        serde_json::to_string(&self.build_controller_capabilities())
+            .map_err(|_| LpFfiStatus::ErrInternal)
+    }
+
+    fn build_controller_capabilities(&self) -> HostCapabilities {
         debug_assert_eq!(self.role, DeviceRole::ControllerOnly);
-        let caps = HostCapabilities {
+        HostCapabilities {
             contract_version: HOST_CONTRACT_VERSION,
             support_level: HostSupportLevel::ControllerOnlyFallback,
             virtual_display: VirtualDisplayCapability::Unsupported,
@@ -458,8 +579,7 @@ impl MobileClient {
                 drag_drop: false,
                 host_send_float: false,
             },
-        };
-        serde_json::to_string(&caps).map_err(|_| LpFfiStatus::ErrInternal)
+        }
     }
 
     pub(crate) fn redeem_lan_pair_json(
@@ -530,6 +650,7 @@ impl MobileClient {
             "type": "host_paired",
             "device_id": record.device_id,
             "name": record.name,
+            "host_spki_sha256": record.spki_sha256,
             "spki_sha256": record.spki_sha256,
             "origin": "lan_otp_qr",
             "stream_http_port": record.stream_http_port,
@@ -569,47 +690,27 @@ impl MobileClient {
             .unwrap_or(target);
         let removed_spki = removed.as_ref().map(|r| r.spki_sha256.as_str());
 
-        // Disconnect active session immediately if it targets the revoked host or its SPKI.
-        let ended_event = {
+        // Disconnect active session and tear down ALL session-owned resources immediately if it
+        // targets the revoked host or its SPKI.
+        let matching_session = {
             let mut guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
             let should_disconnect = guard.as_ref().is_some_and(|sess| {
                 sess.target_device_id == target
                     || sess.target_device_id == canonical_device_id
                     || removed_spki.is_some_and(|spki| {
-                        sess.host_spki_sha256
-                            .as_deref()
-                            .is_some_and(|s| verify_spki_sha256_constant_time(s, spki))
+                        verify_spki_sha256_constant_time(&sess.host_spki_sha256, spki)
                     })
-                    || sess
-                        .host_spki_sha256
-                        .as_deref()
-                        .is_some_and(|s| verify_spki_sha256_constant_time(s, target))
+                    || verify_spki_sha256_constant_time(&sess.host_spki_sha256, target)
             });
             if should_disconnect {
-                guard.take().map(|sess| build_session_ended_event(&sess, "host_revoked"))
+                guard.take()
             } else {
                 None
             }
         };
 
-        let mut closed_terminals = self.tools.close_terminals_for_device(canonical_device_id);
-        if canonical_device_id != target {
-            closed_terminals.extend(self.tools.close_terminals_for_device(target));
-        }
-
-        for term in closed_terminals {
-            let ev = json!({
-                "type": "terminal_exited",
-                "terminal_id": term.terminal_id,
-                "target_device_id": term.target_device_id,
-                "reason": "host_revoked"
-            })
-            .to_string();
-            self.callbacks.emit_event_json(&ev);
-        }
-
-        if let Some(ended_json) = ended_event {
-            self.callbacks.emit_event_json(&ended_json);
+        if let Some(sess) = matching_session {
+            self.teardown_session(sess, "host_revoked", true);
         }
 
         let revoked_ev = json!({
@@ -627,89 +728,199 @@ impl MobileClient {
         &self,
         session_request_json: &str,
     ) -> Result<String, LpFfiStatus> {
-        let req: SessionRequest =
+        let req: MobileSessionRequest =
             serde_json::from_str(session_request_json).map_err(|_| LpFfiStatus::ErrInvalidArg)?;
-        validate_session_request(&req)?;
+        validate_session_request(&req.base)?;
 
-        let effective_permissions = resolve_session_permissions(&req)?;
-        let target_device_id = req.target_device_id.trim().to_string();
-        let host_spki_sha256 = self
-            .trust_store
-            .get_host(&target_device_id)
-            .map(|h| h.spki_sha256);
-
-        let mut tracker = SessionLifecycleTracker::new_attempt();
+        let requested_permissions = resolve_requested_permissions(&req.base)?;
+        let target_device_id = req.base.target_device_id.trim().to_string();
+        let attempt_id = req.attempt_id.unwrap_or_else(Uuid::new_v4);
         let session_id = Uuid::new_v4();
-        tracker.bind_session(session_id);
-        let attempt_id = tracker.attempt_id();
+        let tracker = Arc::new(MobileLifecycleTracker::new(attempt_id, session_id));
 
-        let connecting_meta = tracker.next_meta();
-        let connected_meta = tracker.next_meta();
+        // C17 / C19: Require a verified pinned `host_spki_sha256` from persisted `TrustStore` or
+        // explicit direct-pinned `host_addr` + `host_spki_sha256`. NEVER fabricate a local session.
+        let trusted_record = self.trust_store.get_host(&target_device_id);
+        let pinned_spki = match resolve_pinned_host_spki(
+            trusted_record.as_ref(),
+            req.host_spki_sha256.as_deref(),
+        ) {
+            Ok(spki) => spki,
+            Err((status, reason, message)) => {
+                self.emit_session_failure(&tracker, &target_device_id, reason, &message);
+                return Err(status);
+            }
+        };
+
+        let (dial_host, bus_port, stream_http_port, stream_https_port) =
+            match resolve_bus_endpoint(trusted_record.as_ref(), req.host_addr.as_deref()) {
+                Ok(endpoint) => endpoint,
+                Err((status, reason, message)) => {
+                    self.emit_session_failure(&tracker, &target_device_id, reason, &message);
+                    return Err(status);
+                }
+            };
+
+        // I20: Tear down any existing session and destroy ALL its session-owned resources
+        // (terminals, clipboard streams, active transfers, bus connection) on replacement.
+        let previous = self
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(old_sess) = previous {
+            self.teardown_session(old_sess, "replaced_by_new_session", true);
+        }
+
+        // Emit `connecting` BEFORE network negotiation (C17), using the exact authoritative
+        // `attempt_id` (I21).
+        let connecting_seq = tracker.next_seq();
+        let connecting_event = json!({
+            "type": "session_status",
+            "attempt_id": attempt_id.to_string(),
+            "session_id": session_id.to_string(),
+            "seq": connecting_seq,
+            "target_device_id": target_device_id,
+            "phase": "connecting",
+            "state": "connecting",
+            "view_only": req.base.view_only || !requested_permissions.input,
+            "message": "正在建立 TLS 1.3 SPKI 固定加密总线会话"
+        })
+        .to_string();
+        self.callbacks.emit_event_json(&connecting_event);
+
+        // Perform real TLS 1.3 + HTTP/2 `:48191` `BusClient::connect_pinned`, `Hello`, and
+        // `AuthorizeSession` negotiation against the target host.
+        let identity = self.identity.clone();
+        let local_caps = self.build_controller_capabilities();
+        let pinned_for_connect = pinned_spki.clone();
+        let grant_token = req.grant_token.clone();
+        let route = PreparedRoute {
+            dial_host: dial_host.clone(),
+            stream_http_port,
+            stream_https_port,
+            lan_ctrl_port: bus_port,
+            kind: RouteKind::LanDirect,
+            is_remote: false,
+            mtu_packet_size: 1392,
+            candidate: ConnectionCandidate {
+                candidate_type: if dial_host.contains(':') {
+                    CandidateType::LanIpv6
+                } else {
+                    CandidateType::LanIpv4
+                },
+                addr: format_host_port(&dial_host, bus_port),
+                priority: 100,
+            },
+            transport_name: "mobile-ffi-bus-pinned",
+            lease: Box::new(NoopRouteLease),
+        };
+
+        let negotiation_result = self.block_on_future(async move {
+            negotiate_pinned_bus_session(
+                route,
+                identity,
+                pinned_for_connect,
+                local_caps,
+                session_id,
+                grant_token,
+                requested_permissions,
+            )
+            .await
+        })?;
+
+        let (bus_client, control_stream, events_stream, host_effective_permissions, verified_spki) =
+            match negotiation_result {
+                Ok(negotiated) => negotiated,
+                Err((status, reason, message)) => {
+                    self.emit_session_failure(&tracker, &target_device_id, reason, &message);
+                    return Err(status);
+                }
+            };
+
+        // Adopt ONLY the strict intersection of requested permissions and host-granted
+        // `effective_permissions` (plus caller `view_only` enforcement).
+        let mut effective_permissions = requested_permissions.intersect(&host_effective_permissions);
+        if req.base.view_only {
+            effective_permissions.input = false;
+            effective_permissions.tools.clipboard_write = false;
+            effective_permissions.tools.file_upload = false;
+            effective_permissions.tools.terminal = false;
+            effective_permissions.tools.port_mapping = false;
+        }
+        let effective_view_only = req.base.view_only || !effective_permissions.input;
 
         let descriptor = MobileSessionDescriptor {
             session_id,
             attempt_id,
             target_device_id: target_device_id.clone(),
-            quality: req.quality,
+            quality: req.base.quality,
             backend: mobile_gpu_backend_label().to_string(),
-            view_only: req.view_only || !effective_permissions.input,
-            virtual_display: req.virtual_display,
-            client_width: req.client_width,
-            client_height: req.client_height,
-            client_fps: req.client_fps,
+            view_only: effective_view_only,
+            virtual_display: req.base.virtual_display,
+            client_width: req.base.client_width,
+            client_height: req.base.client_height,
+            client_fps: req.base.client_fps,
             effective_permissions,
-            host_spki_sha256: host_spki_sha256.clone(),
+            host_spki_sha256: verified_spki.clone(),
         };
 
         let descriptor_json =
             serde_json::to_string(&descriptor).map_err(|_| LpFfiStatus::ErrInternal)?;
 
-        let new_session = ActiveSession {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let new_session = Arc::new(ActiveSession {
             session_id,
             attempt_id,
             target_device_id: target_device_id.clone(),
-            host_spki_sha256,
-            view_only: descriptor.view_only,
+            host_spki_sha256: verified_spki,
+            view_only: effective_view_only,
             effective_permissions,
-            tracker,
-            inputs: HotPathInputCounters::default(),
-        };
+            tracker: Arc::clone(&tracker),
+            bus_client: Arc::new(bus_client),
+            control_stream: Arc::new(AsyncMutex::new(control_stream)),
+            cancel_tx,
+            cancel_rx,
+            disconnected: AtomicBool::new(false),
+            ended_emitted: AtomicBool::new(false),
+            media_input_attached: AtomicBool::new(false),
+            events_task: Mutex::new(None),
+        });
 
-        let previous_ended = {
-            let mut guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = guard
-                .take()
-                .map(|old| build_session_ended_event(&old, "replaced_by_new_session"));
-            *guard = Some(new_session);
-            prev
-        };
-
-        if let Some(prev_json) = previous_ended {
-            self.callbacks.emit_event_json(&prev_json);
+        // Monitor host-initiated disconnect / revocation on the opened `Events` stream.
+        if let Some(rt) = self.runtime.as_ref() {
+            let events_session = Arc::clone(&new_session);
+            let events_callbacks = Arc::clone(&self.callbacks);
+            let events_tools = Arc::clone(&self.tools);
+            let handle = rt.spawn(async move {
+                run_events_monitor(events_stream, events_session, events_callbacks, events_tools)
+                    .await;
+            });
+            *new_session
+                .events_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(handle);
         }
 
-        let connecting_event = json!({
-            "type": "session_status",
-            "attempt_id": connecting_meta.attempt_id.unwrap_or(attempt_id).to_string(),
-            "session_id": connecting_meta.session_id.unwrap_or(session_id).to_string(),
-            "seq": connecting_meta.seq,
-            "target_device_id": target_device_id,
-            "phase": "connecting",
-            "view_only": descriptor.view_only,
-            "message": "正在建立移动端主控会话"
-        })
-        .to_string();
-        self.callbacks.emit_event_json(&connecting_event);
+        {
+            let mut guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(new_session);
+        }
 
+        // Emit `connected` ONLY AFTER real TLS 1.3 handshake + host authorization succeeded (C17).
+        let connected_seq = tracker.next_seq();
         let connected_event = json!({
             "type": "session_status",
-            "attempt_id": connected_meta.attempt_id.unwrap_or(attempt_id).to_string(),
-            "session_id": connected_meta.session_id.unwrap_or(session_id).to_string(),
-            "seq": connected_meta.seq,
+            "attempt_id": attempt_id.to_string(),
+            "session_id": session_id.to_string(),
+            "seq": connected_seq,
             "target_device_id": descriptor.target_device_id,
             "phase": "connected",
+            "state": "connected",
             "view_only": descriptor.view_only,
-            "message": "移动端主控会话已就绪"
+            "host_spki_sha256": descriptor.host_spki_sha256,
+            "effective_permissions": descriptor.effective_permissions,
+            "message": "移动端主控会话已完成鉴权并连接"
         })
         .to_string();
         self.callbacks.emit_event_json(&connected_event);
@@ -718,21 +929,28 @@ impl MobileClient {
     }
 
     pub(crate) fn stop_session(&self) -> LpFfiStatus {
-        let ended_json = {
-            let mut guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .take()
-                .map(|sess| build_session_ended_event(&sess, "stopped_by_user"))
-        };
-        if let Some(json) = ended_json {
-            self.callbacks.emit_event_json(&json);
+        let taken = self
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(sess) = taken {
+            self.teardown_session(sess, "stopped_by_user", true);
         }
         LpFfiStatus::Ok
     }
 
+    /// Hot-path touch dispatch (C17).
+    ///
+    /// Enforces:
+    /// 1. Strict parameter bounds (`LpFfiStatus::ErrInvalidArg`).
+    /// 2. Live authenticated session (`LpFfiStatus::ErrNotConnected`).
+    /// 3. Non-view-only + host-granted `effective_permissions.input` (`LpFfiStatus::ErrUnauthorized`).
+    /// 4. Attached Moonlight/ENet media-input transport handle (`LpFfiStatus::ErrUnsupported` on
+    ///    `:48191` bus-only sessions; NEVER silently increments fake local counters).
     pub(crate) fn send_touch(
         &self,
-        pointer_id: u32,
+        _pointer_id: u32,
         action_raw: c_int,
         x_norm: f32,
         y_norm: f32,
@@ -748,21 +966,10 @@ impl MobileClient {
             return LpFfiStatus::ErrInvalidArg;
         }
 
-        let mut guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sess) = guard.as_mut() else {
-            return LpFfiStatus::ErrNotConnected;
-        };
-        if sess.view_only || !sess.effective_permissions.input {
-            return LpFfiStatus::ErrUnauthorized;
-        }
-
-        sess.inputs.touch_events = sess.inputs.touch_events.saturating_add(1);
-        sess.inputs.last_touch_pointer = pointer_id;
-        sess.inputs.last_touch_x = x_norm;
-        sess.inputs.last_touch_y = y_norm;
-        LpFfiStatus::Ok
+        self.check_media_input_gate()
     }
 
+    /// Hot-path absolute mouse dispatch (C17 — see [`Self::send_touch`] contract).
     pub(crate) fn send_mouse_abs(
         &self,
         x: i16,
@@ -774,73 +981,155 @@ impl MobileClient {
             return LpFfiStatus::ErrInvalidArg;
         }
 
-        let mut guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sess) = guard.as_mut() else {
-            return LpFfiStatus::ErrNotConnected;
-        };
-        if sess.view_only || !sess.effective_permissions.input {
-            return LpFfiStatus::ErrUnauthorized;
-        }
-
-        sess.inputs.mouse_abs_events = sess.inputs.mouse_abs_events.saturating_add(1);
-        sess.inputs.last_mouse_x = x;
-        sess.inputs.last_mouse_y = y;
-        LpFfiStatus::Ok
+        self.check_media_input_gate()
     }
 
+    /// Hot-path keyboard dispatch (C17 — see [`Self::send_touch`] contract).
     pub(crate) fn send_key(&self, vk_code: i16, _pressed: bool, _modifiers: u8) -> LpFfiStatus {
         if vk_code <= 0 || vk_code > 0xFF {
             return LpFfiStatus::ErrInvalidArg;
         }
 
-        let mut guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sess) = guard.as_mut() else {
+        self.check_media_input_gate()
+    }
+
+    fn check_media_input_gate(&self) -> LpFfiStatus {
+        let guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sess) = guard.as_ref() else {
             return LpFfiStatus::ErrNotConnected;
         };
+        if !sess.is_live() {
+            return LpFfiStatus::ErrNotConnected;
+        }
         if sess.view_only || !sess.effective_permissions.input {
             return LpFfiStatus::ErrUnauthorized;
         }
-
-        sess.inputs.key_events = sess.inputs.key_events.saturating_add(1);
-        sess.inputs.last_vk_code = vk_code;
+        if !sess.media_input_attached.load(Ordering::Acquire) {
+            // Bus-only `:48191` sessions have no Moonlight/ENet media-input transport handle;
+            // fail explicitly instead of pretending input was delivered.
+            return LpFfiStatus::ErrUnsupported;
+        }
         LpFfiStatus::Ok
     }
 
-    fn active_session_auth_snapshot(&self) -> Option<ActiveSessionAuthSnapshot> {
-        self.active_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(ActiveSession::auth_snapshot)
-    }
-
-    fn next_active_session_seq(&self) -> Option<(Uuid, Uuid, u64)> {
+    fn active_session_context(&self) -> Option<ActiveSessionContext> {
         let guard = self.active_session.lock().unwrap_or_else(|e| e.into_inner());
         let sess = guard.as_ref()?;
-        let meta = sess.tracker.next_meta();
-        Some((
-            meta.attempt_id.unwrap_or(sess.attempt_id),
-            meta.session_id.unwrap_or(sess.session_id),
-            meta.seq,
-        ))
+        if !sess.is_live() {
+            return None;
+        }
+        Some(sess.to_tool_context(&self.callbacks))
+    }
+
+    fn emit_session_failure(
+        &self,
+        tracker: &MobileLifecycleTracker,
+        target_device_id: &str,
+        reason: &str,
+        message: &str,
+    ) {
+        let err_seq = tracker.next_seq();
+        let err_event = json!({
+            "type": "error",
+            "attempt_id": tracker.attempt_id().to_string(),
+            "session_id": tracker.session_id().to_string(),
+            "seq": err_seq,
+            "target_device_id": target_device_id,
+            "phase": "error",
+            "state": "disconnected",
+            "reason": reason,
+            "message": message
+        })
+        .to_string();
+        self.callbacks.emit_event_json(&err_event);
+
+        let disc_seq = tracker.next_seq();
+        let disc_event = json!({
+            "type": "session_status",
+            "attempt_id": tracker.attempt_id().to_string(),
+            "session_id": tracker.session_id().to_string(),
+            "seq": disc_seq,
+            "target_device_id": target_device_id,
+            "phase": "disconnected",
+            "state": "disconnected",
+            "reason": reason,
+            "message": message
+        })
+        .to_string();
+        self.callbacks.emit_event_json(&disc_event);
+    }
+
+    fn teardown_session(&self, sess: Arc<ActiveSession>, reason: &str, emit_events: bool) {
+        sess.disconnected.store(true, Ordering::Release);
+        sess.abort_events_task();
+
+        // Destroy ALL session-owned resources keyed by `session_id` immediately (I20).
+        let closed_terminals = self.tools.destroy_session_resources(sess.session_id);
+        let _ = sess.cancel_tx.send(true);
+
+        // Best-effort graceful Control Disconnect over `:48191` before dropping `BusClient`.
+        if self.runtime.is_some() {
+            let bus_client = Arc::clone(&sess.bus_client);
+            let control_stream = Arc::clone(&sess.control_stream);
+            let reason_owned = reason.to_string();
+            let _ = self.block_on_future(async move {
+                let _ = tokio::time::timeout(BUS_DISCONNECT_TIMEOUT, async move {
+                    let mut ctrl = control_stream.lock().await;
+                    let _ = bus_client.disconnect(&mut ctrl, Some(reason_owned)).await;
+                })
+                .await;
+            });
+        }
+
+        if emit_events {
+            for term in closed_terminals {
+                let seq = sess.tracker.next_seq();
+                let ev = json!({
+                    "type": "terminal_exited",
+                    "attempt_id": sess.attempt_id.to_string(),
+                    "session_id": sess.session_id.to_string(),
+                    "seq": seq,
+                    "terminal_id": term.terminal_id,
+                    "target_device_id": term.target_device_id,
+                    "reason": reason
+                })
+                .to_string();
+                self.callbacks.emit_event_json(&ev);
+            }
+
+            if let Some(ended_json) = sess.claim_ended_event(reason) {
+                self.callbacks.emit_event_json(&ended_json);
+            }
+        }
     }
 
     pub(crate) fn clipboard_sync_text(&self, target_device_id: &str, text: &str) -> LpFfiStatus {
-        let auth = self.active_session_auth_snapshot();
-        let receipt = match self
-            .tools
-            .clipboard_sync_text(target_device_id, text, auth.as_ref())
-        {
-            Ok(r) => r,
-            Err(status) => return status,
+        let session = self.active_session_context();
+        let tools = Arc::clone(&self.tools);
+        let target_owned = target_device_id.to_string();
+        let text_owned = text.to_string();
+        let session_meta = session
+            .as_ref()
+            .map(|s| (s.attempt_id, s.session_id, Arc::clone(&s.tracker)));
+
+        let receipt = match self.block_on_future(async move {
+            tools
+                .clipboard_sync_text(&target_owned, &text_owned, session)
+                .await
+        }) {
+            Ok(Ok(r)) => r,
+            Ok(Err(status)) | Err(status) => return status,
         };
 
-        let meta = self.next_active_session_seq();
+        let (attempt_str, session_str, seq) = match session_meta {
+            Some((a, s, tracker)) => (Some(a.to_string()), Some(s.to_string()), tracker.next_seq()),
+            None => (None, None, receipt.seq),
+        };
         let ev = json!({
             "type": "clipboard_synced",
-            "attempt_id": meta.map(|(a, _, _)| a.to_string()),
-            "session_id": meta.map(|(_, s, _)| s.to_string()),
-            "seq": meta.map(|(_, _, q)| q).unwrap_or(receipt.seq),
+            "attempt_id": attempt_str,
+            "session_id": session_str,
+            "seq": seq,
             "target_device_id": target_device_id.trim(),
             "clipboard_seq": receipt.seq,
             "sha256": receipt.sha256,
@@ -856,32 +1145,35 @@ impl MobileClient {
         &self,
         transfer_request_json: &str,
     ) -> Result<String, LpFfiStatus> {
-        let auth = self.active_session_auth_snapshot();
-        let item = self.tools.enqueue_file_transfer(
-            transfer_request_json,
-            auth.as_ref(),
-            |manager, req| {
-                self.block_on_future(enqueue_on_manager(manager, req))
-                    .map_err(|_| {
-                        linkpulse_core::foundation::FoundationError::Internal(
-                            "runtime unavailable".to_string(),
-                        )
-                    })?
-            },
-        )?;
+        let session = self.active_session_context();
+        let tools = Arc::clone(&self.tools);
+        let req_owned = transfer_request_json.to_string();
+        let session_meta = session
+            .as_ref()
+            .map(|s| (s.attempt_id, s.session_id, Arc::clone(&s.tracker)));
+
+        let item = self.block_on_future(async move {
+            tools.execute_file_transfer(&req_owned, session).await
+        })??;
 
         let item_json = serde_json::to_string(&item).map_err(|_| LpFfiStatus::ErrInternal)?;
-        let meta = self.next_active_session_seq();
+        let (attempt_str, session_str, seq) = match session_meta {
+            Some((a, s, tracker)) => (Some(a.to_string()), Some(s.to_string()), tracker.next_seq()),
+            None => (None, None, 0),
+        };
         let ev = json!({
-            "type": "transfer_enqueued",
-            "attempt_id": meta.map(|(a, _, _)| a.to_string()),
-            "session_id": meta.map(|(_, s, _)| s.to_string()),
-            "seq": meta.map(|(_, _, q)| q).unwrap_or(0),
+            "type": "transfer_complete",
+            "attempt_id": attempt_str,
+            "session_id": session_str,
+            "seq": seq,
             "transfer_id": item.transfer_id.to_string(),
             "file_name": item.file_name,
             "remote_path": item.remote_path,
             "total_bytes": item.total_bytes,
-            "state": item.state
+            "transferred_bytes": item.transferred_bytes,
+            "sha256": item.sha256,
+            "state": item.state,
+            "transfer_item": item
         })
         .to_string();
         self.callbacks.emit_event_json(&ev);
@@ -893,19 +1185,31 @@ impl MobileClient {
         &self,
         open_request_json: &str,
     ) -> Result<String, LpFfiStatus> {
-        let auth = self.active_session_auth_snapshot();
-        let info = self.tools.terminal_open(open_request_json, auth.as_ref())?;
-        let session_json = serde_json::to_string(&info).map_err(|_| LpFfiStatus::ErrInternal)?;
+        let session = self.active_session_context();
+        let tools = Arc::clone(&self.tools);
+        let req_owned = open_request_json.to_string();
+        let session_meta = session
+            .as_ref()
+            .map(|s| (s.attempt_id, s.session_id, Arc::clone(&s.tracker)));
 
-        let meta = self.next_active_session_seq();
+        let info = self.block_on_future(async move {
+            tools.terminal_open(&req_owned, session).await
+        })??;
+
+        let session_json = serde_json::to_string(&info).map_err(|_| LpFfiStatus::ErrInternal)?;
+        let (attempt_str, session_str, seq) = match session_meta {
+            Some((a, s, tracker)) => (Some(a.to_string()), Some(s.to_string()), tracker.next_seq()),
+            None => (None, None, 0),
+        };
         let ev = json!({
             "type": "terminal_opened",
-            "attempt_id": meta.map(|(a, _, _)| a.to_string()),
-            "session_id": meta.map(|(_, s, _)| s.to_string()),
-            "seq": meta.map(|(_, _, q)| q).unwrap_or(0),
+            "attempt_id": attempt_str,
+            "session_id": session_str,
+            "seq": seq,
             "terminal_id": info.terminal_id,
             "target_device_id": info.target_device_id,
             "shell": info.shell,
+            "pid": info.pid,
             "cols": info.cols,
             "rows": info.rows
         })
@@ -916,38 +1220,56 @@ impl MobileClient {
     }
 
     pub(crate) fn terminal_write_b64(&self, terminal_id: &str, data_b64: &str) -> LpFfiStatus {
-        let auth = self.active_session_auth_snapshot();
-        match self
-            .tools
-            .terminal_write_b64(terminal_id, data_b64, auth.as_ref())
-        {
-            Ok(_) => LpFfiStatus::Ok,
-            Err(status) => status,
+        let session = self.active_session_context();
+        let tools = Arc::clone(&self.tools);
+        let tid_owned = terminal_id.to_string();
+        let b64_owned = data_b64.to_string();
+        match self.block_on_future(async move {
+            tools
+                .terminal_write_b64(&tid_owned, &b64_owned, session)
+                .await
+        }) {
+            Ok(Ok(_)) => LpFfiStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
         }
     }
 
     pub(crate) fn terminal_resize(&self, terminal_id: &str, cols: u16, rows: u16) -> LpFfiStatus {
-        let auth = self.active_session_auth_snapshot();
-        match self
-            .tools
-            .terminal_resize(terminal_id, cols, rows, auth.as_ref())
-        {
-            Ok(()) => LpFfiStatus::Ok,
-            Err(status) => status,
+        let session = self.active_session_context();
+        let tools = Arc::clone(&self.tools);
+        let tid_owned = terminal_id.to_string();
+        match self.block_on_future(async move {
+            tools.terminal_resize(&tid_owned, cols, rows, session).await
+        }) {
+            Ok(Ok(())) => LpFfiStatus::Ok,
+            Ok(Err(status)) | Err(status) => status,
         }
     }
 
     pub(crate) fn terminal_close(&self, terminal_id: &str) -> LpFfiStatus {
-        let info = match self.tools.terminal_close(terminal_id) {
-            Ok(info) => info,
-            Err(status) => return status,
+        let session = self.active_session_context();
+        let tools = Arc::clone(&self.tools);
+        let tid_owned = terminal_id.to_string();
+        let session_meta = session
+            .as_ref()
+            .map(|s| (s.attempt_id, s.session_id, Arc::clone(&s.tracker)));
+
+        let info = match self
+            .block_on_future(async move { tools.terminal_close(&tid_owned, session).await })
+        {
+            Ok(Ok(info)) => info,
+            Ok(Err(status)) | Err(status) => return status,
         };
-        let meta = self.next_active_session_seq();
+
+        let (attempt_str, session_str, seq) = match session_meta {
+            Some((a, s, tracker)) => (Some(a.to_string()), Some(s.to_string()), tracker.next_seq()),
+            None => (None, None, 0),
+        };
         let ev = json!({
             "type": "terminal_exited",
-            "attempt_id": meta.map(|(a, _, _)| a.to_string()),
-            "session_id": meta.map(|(_, s, _)| s.to_string()),
-            "seq": meta.map(|(_, _, q)| q).unwrap_or(0),
+            "attempt_id": attempt_str,
+            "session_id": session_str,
+            "seq": seq,
             "terminal_id": info.terminal_id,
             "target_device_id": info.target_device_id,
             "reason": "closed_by_controller"
@@ -958,17 +1280,526 @@ impl MobileClient {
     }
 }
 
-fn build_session_ended_event(sess: &ActiveSession, reason: &str) -> String {
-    let meta = sess.tracker.next_meta();
-    json!({
-        "type": "session_ended",
-        "attempt_id": meta.attempt_id.unwrap_or(sess.attempt_id).to_string(),
-        "session_id": meta.session_id.unwrap_or(sess.session_id).to_string(),
-        "seq": meta.seq,
-        "target_device_id": sess.target_device_id,
-        "reason": reason
-    })
-    .to_string()
+async fn negotiate_pinned_bus_session(
+    route: PreparedRoute,
+    identity: DeviceIdentityRef,
+    expected_host_spki: String,
+    local_caps: HostCapabilities,
+    session_id: Uuid,
+    grant_token: Option<String>,
+    requested_permissions: SessionPermission,
+) -> Result<
+    (BusClient, BusStream, BusStream, SessionPermission, String),
+    (LpFfiStatus, &'static str, String),
+> {
+    let connect_res = tokio::time::timeout(
+        BUS_CONNECT_TIMEOUT,
+        BusClient::connect_pinned(&route, &identity, &expected_host_spki),
+    )
+    .await;
+
+    let bus_client = match connect_res {
+        Ok(Ok(client)) => client,
+        Ok(Err(err)) => {
+            let reason = match &err {
+                FoundationError::Unauthorized(_) => "spki_or_tls_auth_failed",
+                FoundationError::Revoked(_) => "host_revoked",
+                _ => "host_unreachable",
+            };
+            return Err((map_foundation_error(err), reason, "TLS 1.3 总线连接失败".to_string()));
+        }
+        Err(_) => {
+            return Err((
+                LpFfiStatus::ErrNotConnected,
+                "connect_timeout",
+                "连接目标主机 :48191 总线超时".to_string(),
+            ));
+        }
+    };
+
+    // Double-check the server's verified TLS peer certificate SPKI against our pin.
+    if !verify_spki_sha256_constant_time(&bus_client.server_spki_sha256, &expected_host_spki) {
+        return Err((
+            LpFfiStatus::ErrUnauthorized,
+            "spki_mismatch",
+            "服务端证书 SPKI 与固定指纹不一致，已拒绝连接".to_string(),
+        ));
+    }
+    let verified_spki = normalize_spki_sha256(&bus_client.server_spki_sha256)
+        .map_err(|_| (LpFfiStatus::ErrUnauthorized, "invalid_host_spki", "服务端 SPKI 格式异常".to_string()))?;
+
+    let mut control = tokio::time::timeout(
+        BUS_CONNECT_TIMEOUT,
+        bus_client.open_stream(BusStreamKind::Control),
+    )
+    .await
+    .map_err(|_| {
+        (
+            LpFfiStatus::ErrNotConnected,
+            "control_stream_timeout",
+            "打开 Control 总线流超时".to_string(),
+        )
+    })?
+    .map_err(|err| {
+        let reason = match &err {
+            FoundationError::Unauthorized(_) => "control_unauthorized",
+            FoundationError::Revoked(_) => "session_revoked",
+            _ => "control_open_failed",
+        };
+        (map_foundation_error(err), reason, "打开 Control 流失败".to_string())
+    })?;
+
+    let hello_reply = tokio::time::timeout(
+        BUS_CONNECT_TIMEOUT,
+        bus_client.hello(&mut control, local_caps),
+    )
+    .await
+    .map_err(|_| {
+        (
+            LpFfiStatus::ErrNotConnected,
+            "hello_timeout",
+            "总线 Hello 握手超时".to_string(),
+        )
+    })?
+    .map_err(|err| {
+        let reason = match &err {
+            FoundationError::Unauthorized(_) => "hello_unauthorized",
+            FoundationError::Revoked(_) => "controller_revoked",
+            _ => "hello_failed",
+        };
+        (map_foundation_error(err), reason, "总线 Hello 握手失败".to_string())
+    })?;
+
+    match hello_reply {
+        ControlMessage::Hello { spki_sha256, .. } => {
+            if !verify_spki_sha256_constant_time(&spki_sha256, &verified_spki) {
+                return Err((
+                    LpFfiStatus::ErrUnauthorized,
+                    "hello_spki_mismatch",
+                    "主机 Hello 声明的 SPKI 与 TLS 证书指纹不一致".to_string(),
+                ));
+            }
+        }
+        other => {
+            return Err((
+                LpFfiStatus::ErrInternal,
+                "unexpected_hello_reply",
+                format!("收到非预期 Hello 响应: {other:?}"),
+            ));
+        }
+    }
+
+    let auth_reply = tokio::time::timeout(
+        BUS_CONNECT_TIMEOUT,
+        bus_client.authorize_session(&mut control, session_id, grant_token, requested_permissions),
+    )
+    .await
+    .map_err(|_| {
+        (
+            LpFfiStatus::ErrNotConnected,
+            "authorize_timeout",
+            "会话授权协商超时".to_string(),
+        )
+    })?
+    .map_err(|err| {
+        let reason = match &err {
+            FoundationError::Unauthorized(_) => "authorize_denied",
+            FoundationError::Revoked(_) => "controller_revoked",
+            _ => "authorize_failed",
+        };
+        (map_foundation_error(err), reason, "会话授权失败".to_string())
+    })?;
+
+    let host_effective_permissions = match auth_reply {
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions,
+            ..
+        } => {
+            if !effective_permissions.view
+                && !effective_permissions.input
+                && !effective_permissions.tools.has_any()
+            {
+                return Err((
+                    LpFfiStatus::ErrUnauthorized,
+                    "empty_effective_permissions",
+                    "主机授权的有效权限交集为空，已拒绝连接".to_string(),
+                ));
+            }
+            effective_permissions
+        }
+        ControlMessage::AuthorizeResult {
+            allowed: false,
+            reason,
+            ..
+        } => {
+            return Err((
+                LpFfiStatus::ErrUnauthorized,
+                "authorize_denied",
+                reason.unwrap_or_else(|| "主机拒绝会话授权请求".to_string()),
+            ));
+        }
+        other => {
+            return Err((
+                LpFfiStatus::ErrInternal,
+                "unexpected_authorize_reply",
+                format!("收到非预期授权响应: {other:?}"),
+            ));
+        }
+    };
+
+    let events_stream = tokio::time::timeout(
+        BUS_CONNECT_TIMEOUT,
+        bus_client.open_stream(BusStreamKind::Events),
+    )
+    .await
+    .map_err(|_| {
+        (
+            LpFfiStatus::ErrNotConnected,
+            "events_stream_timeout",
+            "打开 Events 总线流超时".to_string(),
+        )
+    })?
+    .map_err(|err| {
+        (
+            map_foundation_error(err),
+            "events_open_failed",
+            "打开 Events 总线流失败".to_string(),
+        )
+    })?;
+
+    Ok((
+        bus_client,
+        control,
+        events_stream,
+        host_effective_permissions,
+        verified_spki,
+    ))
+}
+
+async fn run_events_monitor(
+    mut events_stream: BusStream,
+    session: Arc<ActiveSession>,
+    callbacks: Arc<CallbackRegistry>,
+    tools: Arc<MobileToolsBridge>,
+) {
+    let mut cancel_rx = session.cancel_rx.clone();
+    loop {
+        let maybe_frame = tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut cancel_rx) => return,
+            frame = events_stream.recv() => frame,
+        };
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        if let BusFrame::Events(ev) = frame {
+            match ev {
+                BusEventMessage::PeerDisconnected { reason, .. } => {
+                    session.disconnected.store(true, Ordering::Release);
+                    let closed_terminals = tools.destroy_session_resources(session.session_id);
+                    let _ = session.cancel_tx.send(true);
+                    for term in closed_terminals {
+                        let seq = session.tracker.next_seq();
+                        let t_ev = json!({
+                            "type": "terminal_exited",
+                            "attempt_id": session.attempt_id.to_string(),
+                            "session_id": session.session_id.to_string(),
+                            "seq": seq,
+                            "terminal_id": term.terminal_id,
+                            "target_device_id": term.target_device_id,
+                            "reason": reason
+                        })
+                        .to_string();
+                        callbacks.emit_event_json(&t_ev);
+                    }
+                    if let Some(ended) = session.claim_ended_event(&reason) {
+                        callbacks.emit_event_json(&ended);
+                    }
+                    return;
+                }
+                BusEventMessage::Notice { message, .. } => {
+                    let seq = session.tracker.next_seq();
+                    let notice = json!({
+                        "type": "notice",
+                        "attempt_id": session.attempt_id.to_string(),
+                        "session_id": session.session_id.to_string(),
+                        "seq": seq,
+                        "target_device_id": session.target_device_id,
+                        "message": message
+                    })
+                    .to_string();
+                    callbacks.emit_event_json(&notice);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Remote host closed the Events stream (e.g. revocation or server shutdown).
+    if !*session.cancel_rx.borrow() {
+        session.disconnected.store(true, Ordering::Release);
+        let closed_terminals = tools.destroy_session_resources(session.session_id);
+        let _ = session.cancel_tx.send(true);
+        for term in closed_terminals {
+            let seq = session.tracker.next_seq();
+            let t_ev = json!({
+                "type": "terminal_exited",
+                "attempt_id": session.attempt_id.to_string(),
+                "session_id": session.session_id.to_string(),
+                "seq": seq,
+                "terminal_id": term.terminal_id,
+                "target_device_id": term.target_device_id,
+                "reason": "remote_disconnected"
+            })
+            .to_string();
+            callbacks.emit_event_json(&t_ev);
+        }
+        if let Some(ended) = session.claim_ended_event("remote_disconnected") {
+            callbacks.emit_event_json(&ended);
+        }
+    }
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+/// Loads the persisted mobile controller X.509 certificate + private key from `data_dir`, or
+/// generates and atomically persists a new identity (`0600` on private key on Unix) on first launch.
+///
+/// Fails closed if only one of the identity files exists or the stored PEM material is corrupted,
+/// preventing silent random identity rotation on launch (I20).
+fn load_or_generate_controller_identity(
+    data_dir: &Path,
+    device_id: &str,
+) -> Result<DeviceIdentityRef, LpFfiStatus> {
+    let cert_path = data_dir.join(CONTROLLER_CERT_FILENAME);
+    let key_path = data_dir.join(CONTROLLER_KEY_FILENAME);
+
+    let cert_exists = cert_path.exists();
+    let key_exists = key_path.exists();
+
+    if cert_exists && key_exists {
+        let cert_pem = fs::read_to_string(&cert_path).map_err(|_| LpFfiStatus::ErrInternal)?;
+        let key_pem = fs::read_to_string(&key_path).map_err(|_| LpFfiStatus::ErrInternal)?;
+        let candidate = DeviceIdentityRef {
+            device_id: device_id.to_string(),
+            spki_sha256: String::new(),
+            cert_pem: Some(cert_pem.clone()),
+            key_pem: Some(key_pem.clone()),
+        };
+        let (_, _, computed_spki) =
+            parse_identity_cert_and_key(&candidate).map_err(|_| LpFfiStatus::ErrInternal)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        }
+
+        return Ok(DeviceIdentityRef {
+            device_id: device_id.to_string(),
+            spki_sha256: computed_spki,
+            cert_pem: Some(cert_pem),
+            key_pem: Some(key_pem),
+        });
+    }
+
+    if cert_exists != key_exists {
+        // Partial / corrupted identity state: fail closed instead of silently rotating keys.
+        return Err(LpFfiStatus::ErrInternal);
+    }
+
+    let generated = generate_self_signed_identity(device_id, &["localhost", "127.0.0.1"])
+        .map_err(|_| LpFfiStatus::ErrInternal)?;
+    let cert_pem = generated
+        .cert_pem
+        .as_deref()
+        .ok_or(LpFfiStatus::ErrInternal)?;
+    let key_pem = generated
+        .key_pem
+        .as_deref()
+        .ok_or(LpFfiStatus::ErrInternal)?;
+
+    write_file_atomic(&key_path, key_pem.as_bytes(), true).map_err(|_| LpFfiStatus::ErrInternal)?;
+    write_file_atomic(&cert_path, cert_pem.as_bytes(), false)
+        .map_err(|_| LpFfiStatus::ErrInternal)?;
+
+    Ok(generated)
+}
+
+fn write_file_atomic(path: &Path, data: &[u8], restrict_private: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("identity"),
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            opts.mode(if restrict_private { 0o600 } else { 0o644 });
+            opts.open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let mut file = {
+            let _ = restrict_private;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?
+        };
+
+        file.write_all(data)?;
+        file.sync_all()?;
+
+        #[cfg(unix)]
+        if restrict_private {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn resolve_pinned_host_spki(
+    trusted: Option<&TrustedHostRecord>,
+    explicit_spki: Option<&str>,
+) -> Result<String, (LpFfiStatus, &'static str, String)> {
+    let explicit_norm = match explicit_spki.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(normalize_spki_sha256(raw).map_err(|_| {
+            (
+                LpFfiStatus::ErrInvalidArg,
+                "invalid_host_spki",
+                "请求中的 host_spki_sha256 格式无效（必须为完整 64 位十六进制 SHA-256）".to_string(),
+            )
+        })?),
+        None => None,
+    };
+
+    match (trusted, explicit_norm) {
+        (Some(rec), Some(explicit)) => {
+            let trusted_norm = normalize_spki_sha256(&rec.spki_sha256).map_err(|_| {
+                (
+                    LpFfiStatus::ErrUnauthorized,
+                    "corrupted_trust_spki",
+                    "本地 TrustStore 中的主机 SPKI 无效，已按 Fail-Closed 拒绝连接".to_string(),
+                )
+            })?;
+            if !verify_spki_sha256_constant_time(&trusted_norm, &explicit) {
+                return Err((
+                    LpFfiStatus::ErrUnauthorized,
+                    "spki_mismatch",
+                    "请求的 host_spki_sha256 与本地信任库固定指纹不匹配".to_string(),
+                ));
+            }
+            Ok(trusted_norm)
+        }
+        (Some(rec), None) => normalize_spki_sha256(&rec.spki_sha256).map_err(|_| {
+            (
+                LpFfiStatus::ErrUnauthorized,
+                "corrupted_trust_spki",
+                "本地 TrustStore 中的主机 SPKI 无效，已按 Fail-Closed 拒绝连接".to_string(),
+            )
+        }),
+        (None, Some(explicit)) => Ok(explicit),
+        (None, None) => Err((
+            LpFfiStatus::ErrUnauthorized,
+            "untrusted_host",
+            "目标主机未配对且未提供固定 host_spki_sha256，拒绝无指纹固定连接".to_string(),
+        )),
+    }
+}
+
+fn resolve_bus_endpoint(
+    trusted: Option<&TrustedHostRecord>,
+    explicit_addr: Option<&str>,
+) -> Result<(String, u16, u16, u16), (LpFfiStatus, &'static str, String)> {
+    let stream_http_port = trusted
+        .and_then(|r| r.stream_http_port)
+        .unwrap_or(DEFAULT_LINKPULSE_HTTP_PORT);
+    let stream_https_port = trusted
+        .and_then(|r| r.stream_https_port)
+        .unwrap_or(DEFAULT_LINKPULSE_HTTPS_PORT);
+
+    if let Some(raw_addr) = explicit_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        let (host, port) = parse_target_addr(raw_addr).map_err(|status| {
+            (
+                status,
+                "invalid_host_addr",
+                "无效的 host_addr 目标地址".to_string(),
+            )
+        })?;
+        return Ok((host, port, stream_http_port, stream_https_port));
+    }
+
+    let Some(rec) = trusted else {
+        return Err((
+            LpFfiStatus::ErrNotConnected,
+            "missing_host_addr",
+            "直连固定模式必须提供 host_addr".to_string(),
+        ));
+    };
+
+    let Some(last_addr) = rec
+        .last_known_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            LpFfiStatus::ErrNotConnected,
+            "missing_host_addr",
+            "信任库记录缺少主机地址，无法连接 :48191 总线".to_string(),
+        ));
+    };
+
+    let (host, parsed_port) = parse_target_addr(last_addr).map_err(|status| {
+        (
+            status,
+            "invalid_host_addr",
+            "信任库记录中的主机地址格式无效".to_string(),
+        )
+    })?;
+    let bus_port = rec
+        .lan_ctrl_port
+        .filter(|&p| p > 0)
+        .unwrap_or_else(|| {
+            if parsed_port == DEFAULT_LINKPULSE_HTTP_PORT || parsed_port == stream_http_port {
+                DEFAULT_LINKPULSE_LAN_CTRL_PORT
+            } else {
+                parsed_port
+            }
+        });
+
+    Ok((host, bus_port, stream_http_port, stream_https_port))
 }
 
 fn validate_session_request(req: &SessionRequest) -> Result<(), LpFfiStatus> {
@@ -990,7 +1821,7 @@ fn validate_session_request(req: &SessionRequest) -> Result<(), LpFfiStatus> {
     Ok(())
 }
 
-fn resolve_session_permissions(req: &SessionRequest) -> Result<SessionPermission, LpFfiStatus> {
+fn resolve_requested_permissions(req: &SessionRequest) -> Result<SessionPermission, LpFfiStatus> {
     let mut perm = match req.requested_permissions {
         Some(requested) => {
             if !requested.view {
@@ -1194,5 +2025,26 @@ mod tests {
             Err(LpFfiStatus::ErrInvalidArg)
         );
         assert_eq!(parse_target_addr("[::1"), Err(LpFfiStatus::ErrInvalidArg));
+    }
+
+    #[test]
+    fn persistent_controller_identity_reloads_identical_spki_and_fails_closed_on_corruption() {
+        let dir = std::env::temp_dir().join(format!("lp-ffi-id-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let id1 = load_or_generate_controller_identity(&dir, "mob-1").expect("initial generate");
+        let id2 = load_or_generate_controller_identity(&dir, "mob-1").expect("reload persisted");
+        assert_eq!(id1.spki_sha256, id2.spki_sha256);
+        assert_eq!(id1.cert_pem, id2.cert_pem);
+        assert_eq!(id1.key_pem, id2.key_pem);
+
+        // Corrupt key file -> must fail closed rather than silently rotating identity.
+        fs::write(dir.join(CONTROLLER_KEY_FILENAME), b"corrupted-pem").unwrap();
+        assert_eq!(
+            load_or_generate_controller_identity(&dir, "mob-1"),
+            Err(LpFfiStatus::ErrInternal)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
