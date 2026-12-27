@@ -27,13 +27,13 @@ use linkpulse_player_native::{
     NativeSessionDescriptor, NativeVideoCodec, PlayerControlEvent, PlayerInputEvent,
 };
 use linkpulse_proto::{
-    AccountTrustAssertion, CandidateType, ConflictPolicy, ConnectionCandidate,
-    ConsumeSessionRequest, ConsumeSessionResponse, DeviceCapabilities, DeviceInfo, DeviceOs,
-    HostCapabilities, HostSupportLevel, LanPairRequest, LanPairStatus, LinkPulsePermission,
-    PermissionPreset, RemoteAuthPolicy, SessionGrant, SessionPermission, SessionRequest,
-    SignalingMessage, TransferDirection, TransferRequest, TransferSourceKind, VideoCodec,
-    VirtualDisplayCapability, DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
-    DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    AccountTrustAssertion, AssistRedeemResponse, CandidateType, ConflictPolicy,
+    ConnectionCandidate, ConsumeSessionRequest, ConsumeSessionResponse, DeviceCapabilities,
+    DeviceInfo, DeviceOs, HostCapabilities, HostSupportLevel, LanPairRequest, LanPairStatus,
+    LinkPulsePermission, PermissionPreset, RemoteAuthPolicy, SessionGrant, SessionPermission,
+    SessionRequest, SignalingMessage, TransferDirection, TransferRequest, TransferSourceKind,
+    VideoCodec, VirtualDisplayCapability, DEFAULT_LINKPULSE_HTTPS_PORT,
+    DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use linkpulse_stream::{
     ffi::{
@@ -47,7 +47,7 @@ use linkpulse_stream::{
     VideoSetupInfo, DR_NEED_IDR, DR_OK,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
@@ -359,6 +359,7 @@ impl SessionEventEmitter {
 struct AttemptCancelToken {
     attempt_id: Uuid,
     target_device_id: String,
+    session_id: Mutex<Option<Uuid>>,
     target_spki: Mutex<Option<String>>,
     cancelled: AtomicBool,
     tx: watch::Sender<bool>,
@@ -370,10 +371,25 @@ impl AttemptCancelToken {
         Self {
             attempt_id,
             target_device_id,
+            session_id: Mutex::new(None),
             target_spki: Mutex::new(None),
             cancelled: AtomicBool::new(false),
             tx,
         }
+    }
+
+    fn set_session_id(&self, session_id: Option<Uuid>) {
+        if let Ok(mut slot) = self.session_id.lock() {
+            *slot = session_id;
+        }
+    }
+
+    fn matches_session(&self, expected: Uuid) -> bool {
+        self.session_id
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|sid| sid == expected)
     }
 
     fn set_target_spki(&self, spki: Option<String>) {
@@ -449,6 +465,7 @@ impl Drop for AttemptCancelGuard {
 struct ActiveStreamSession {
     descriptor: NativeSessionDescriptor,
     target_spki: String,
+    file_upload_granted: bool,
     moonlight_epoch: u64,
     player: Arc<NativePlayerWindow>,
     moonlight: Arc<Mutex<Option<MoonlightSession>>>,
@@ -494,6 +511,12 @@ async fn shutdown_active_session(sess: ActiveStreamSession, cancel_host_if_owned
     let moonlight_epoch = sess.moonlight_epoch;
     let owns_host_session = sess.owns_host_session;
     let cancel_host = cancel_host_if_owned && sess.should_cancel_on_disconnect();
+    if let Some(desktop_state) = sess.emitter.app_handle.try_state::<crate::DesktopState>() {
+        desktop_state
+            .business
+            .transfers
+            .clear_active_window_drop_context_if_session(session_id);
+    }
 
     let apollo_opt = match tokio::task::spawn_blocking(move || {
         sess.shutdown_sync();
@@ -713,6 +736,9 @@ pub struct LiveStreamingController {
     route_selector: Arc<UnifiedRouteSelector>,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
     pending_attempt: Arc<Mutex<Option<Arc<AttemptCancelToken>>>>,
+    /// Redeemed remote-assist grants keyed by `target_device_id`, consumed directly by
+    /// `start_session` so assist streams use the exact redeemed grant without requesting a second one.
+    redeemed_assist_grants: Arc<Mutex<HashMap<String, AssistRedeemResponse>>>,
     /// Tracks the virtual display mode of the last launched session per `target_device_id`,
     /// so reconnects only `/cancel` when virtual-display topology actually changes.
     last_launched_virtual_display: Arc<Mutex<HashMap<String, bool>>>,
@@ -731,8 +757,116 @@ impl LiveStreamingController {
             route_selector: Arc::new(UnifiedRouteSelector::new()),
             active: Arc::new(Mutex::new(None)),
             pending_attempt: Arc::new(Mutex::new(None)),
+            redeemed_assist_grants: Arc::new(Mutex::new(HashMap::new())),
             last_launched_virtual_display: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Loads the current Control Server Bearer access token from the OS-Vault-backed CredentialStore.
+    pub(crate) fn load_access_token(&self) -> Result<Option<String>, String> {
+        let persisted = self
+            .credential_store
+            .load()
+            .map_err(|err| format!("读取账号登录凭据失败: {err}"))?;
+        Ok(persisted
+            .access_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()))
+    }
+
+    /// Stores a newly redeemed remote-assist response so `start_session` consumes its exact
+    /// `SessionGrant` and verified `target_spki_sha256` directly (C12).
+    pub(crate) fn store_redeemed_assist_grant(&self, response: AssistRedeemResponse) {
+        let target = response.target_device_id.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        if let Ok(mut guard) = self.redeemed_assist_grants.lock() {
+            guard.retain(|_, entry| !entry.grant.revoked && entry.grant.expires_at > now);
+            guard.insert(target, response);
+        }
+    }
+
+    /// Peeks a non-expired, non-revoked redeemed assist response for `target_device_id`.
+    #[cfg(test)]
+    pub(crate) fn peek_redeemed_assist_grant(
+        &self,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<AssistRedeemResponse> {
+        let target = target_device_id.trim();
+        let guard = self.redeemed_assist_grants.lock().ok()?;
+        guard
+            .get(target)
+            .filter(|entry| !entry.grant.revoked && entry.grant.expires_at > now)
+            .cloned()
+    }
+
+    /// Consumes (pops) a matching un-expired, non-revoked redeemed assist response for
+    /// `target_device_id` so `start_session` uses that exact grant directly without requesting a
+    /// second unrelated grant from Control Server.
+    pub(crate) fn take_redeemed_assist_grant(
+        &self,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Option<AssistRedeemResponse> {
+        let target = target_device_id.trim();
+        let mut guard = self.redeemed_assist_grants.lock().ok()?;
+        guard.retain(|_, entry| !entry.grant.revoked && entry.grant.expires_at > now);
+        guard.remove(target)
+    }
+
+    /// Removes any cached redeemed assist grant matching `assist_id` or `session_id` on revoke/expiry.
+    pub(crate) fn remove_redeemed_assist_grant(
+        &self,
+        assist_id: Uuid,
+        session_id: Option<Uuid>,
+    ) {
+        if let Ok(mut guard) = self.redeemed_assist_grants.lock() {
+            guard.retain(|_, entry| {
+                let id_match = entry.assist_id == assist_id;
+                let sid_match = session_id.is_some_and(|sid| entry.grant.session_id == sid);
+                !(id_match || sid_match)
+            });
+        }
+    }
+
+    /// Reaps expired cached redeemed assist grants and returns them for targeted teardown.
+    pub(crate) fn reap_expired_redeemed_assist_grants(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Vec<AssistRedeemResponse> {
+        let Ok(mut guard) = self.redeemed_assist_grants.lock() else {
+            return Vec::new();
+        };
+        let mut expired = Vec::new();
+        guard.retain(|_, entry| {
+            if entry.grant.revoked || entry.grant.expires_at <= now {
+                expired.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    /// Returns `true` iff an active connected session to `target_device_id` exists and holds
+    /// effective `file_upload` permission (never `true` for view-only or unrelated peers).
+    #[allow(dead_code)]
+    pub(crate) fn active_session_permits_file_upload(&self, target_device_id: &str) -> bool {
+        let target = target_device_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        self.active.lock().ok().is_some_and(|guard| {
+            guard.as_ref().is_some_and(|sess| {
+                sess.descriptor.target_device_id == target
+                    && sess.file_upload_granted
+                    && should_forward_input(&sess.view_only_flag)
+            })
+        })
     }
 
     #[allow(dead_code)]
@@ -755,6 +889,22 @@ impl LiveStreamingController {
             Uuid::new_v4(),
             target_device_id.to_string(),
         ));
+        token.set_target_spki(target_spki.map(ToOwned::to_owned));
+        self.register_pending_attempt(token);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_pending_attempt_with_session(
+        &self,
+        target_device_id: &str,
+        session_id: Option<Uuid>,
+        target_spki: Option<&str>,
+    ) {
+        let token = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            target_device_id.to_string(),
+        ));
+        token.set_session_id(session_id);
         token.set_target_spki(target_spki.map(ToOwned::to_owned));
         self.register_pending_attempt(token);
     }
@@ -815,6 +965,97 @@ impl LiveStreamingController {
                 emitter.emit_ended(msg.to_string(), None);
             }
         }
+    }
+
+    /// Targeted session-scoped disconnect (I16): cancels ONLY the pending attempt or active
+    /// remote session matching `session_id`, leaving any unrelated active session untouched.
+    pub async fn disconnect_session(&self, session_id: Uuid, reason: &str) -> bool {
+        let mut disconnected_any = false;
+
+        if let Ok(guard) = self.pending_attempt.lock() {
+            if let Some(ref token) = *guard {
+                if token.matches_session(session_id) {
+                    token.cancel();
+                    disconnected_any = true;
+                }
+            }
+        }
+
+        let taken = take_active_session_if_matching(&self.active, session_id, |s| {
+            s.descriptor.session_id
+        });
+        if let Some(sess) = taken {
+            let emitter = sess.emitter.clone();
+            shutdown_active_session(sess, true).await;
+            emitter.emit_ended(reason.to_string(), None);
+            disconnected_any = true;
+        }
+
+        disconnected_any
+    }
+
+    /// Targeted disconnect for expiry/revocation reapers (C13 + I16):
+    /// - When `session_id` is `Some(sid)`, disconnects strictly that `session_id` so unrelated
+    ///   persistent sessions to the same peer are NEVER disturbed.
+    /// - When `session_id` is `None`, matches by explicit `target_device_id` / `target_spki`.
+    pub async fn disconnect_if_session_or_peer(
+        &self,
+        session_id: Option<Uuid>,
+        target_device_id: Option<&str>,
+        target_spki: Option<&str>,
+        reason: &str,
+    ) -> bool {
+        if let Some(sid) = session_id {
+            return self.disconnect_session(sid, reason).await;
+        }
+        let device_ids: Vec<String> = target_device_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        let spkis: Vec<String> = target_spki
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        if device_ids.is_empty() && spkis.is_empty() {
+            return false;
+        }
+
+        let mut cancelled_any = false;
+        if let Ok(guard) = self.pending_attempt.lock() {
+            if let Some(ref token) = *guard {
+                if token.matches_peer(&device_ids, &spkis) {
+                    token.cancel();
+                    cancelled_any = true;
+                }
+            }
+        }
+
+        let taken = self.active.lock().ok().and_then(|mut guard| {
+            let matches = guard.as_ref().is_some_and(|sess| {
+                device_ids
+                    .iter()
+                    .any(|id| id == &sess.descriptor.target_device_id)
+                    || spkis
+                        .iter()
+                        .any(|spki| spki.eq_ignore_ascii_case(&sess.target_spki))
+            });
+            if matches {
+                guard.take()
+            } else {
+                None
+            }
+        });
+
+        if let Some(sess) = taken {
+            let emitter = sess.emitter.clone();
+            shutdown_active_session(sess, true).await;
+            emitter.emit_ended(reason.to_string(), None);
+            cancelled_any = true;
+        }
+
+        cancelled_any
     }
 
     /// Cancels any in-flight connection attempt or active remote session associated with the
@@ -1003,14 +1244,37 @@ impl LiveStreamingController {
             .filter(|&p| p > 0)
             .or_else(|| trusted_host.as_ref().and_then(|h| h.lan_ctrl_port))
             .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
-        // Security invariant (P1 first-trust poisoning guard):
-        // Only trust SPKI fingerprints already persisted in local `TrustStore`. NEVER treat
-        // unauthenticated LAN discovery or plaintext HTTP `:48191` banner SPKIs as verified trust.
-        let trusted_spki = trusted_host
+        // Security invariant (P1 first-trust poisoning guard + C12 redeemed assist grant):
+        // Trust SPKI fingerprints ONLY from persisted local `TrustStore` or an actively redeemed
+        // authenticated `AssistRedeemResponse` (`target_spki_sha256`). NEVER treat unauthenticated
+        // LAN discovery or plaintext HTTP `:48191` banner SPKIs as verified trust.
+        let redeemed_assist =
+            self.take_redeemed_assist_grant(&request.target_device_id, Utc::now());
+        let stored_trusted_spki = trusted_host
             .as_ref()
             .map(|h| h.spki_sha256.clone())
             .filter(|s| is_valid_spki_pin(s));
+        let assist_target_spki = redeemed_assist
+            .as_ref()
+            .and_then(|a| a.target_spki_sha256.clone())
+            .filter(|s| is_valid_spki_pin(s));
+        let trusted_spki = match (stored_trusted_spki, assist_target_spki) {
+            (Some(stored), Some(assist_spki)) => {
+                if !stored.eq_ignore_ascii_case(&assist_spki) {
+                    let msg = "远程协助响应返回的目标证书指纹与本地已固定信任记录不一致，已按 Fail-Closed 拒绝连接".to_string();
+                    emitter.emit_ended(msg.clone(), None);
+                    return Err(msg);
+                }
+                Some(stored)
+            }
+            (Some(stored), None) => Some(stored),
+            (None, Some(assist_spki)) => Some(assist_spki),
+            (None, None) => None,
+        };
         cancel_token.set_target_spki(trusted_spki.clone());
+        if let Some(ref assist) = redeemed_assist {
+            cancel_token.set_session_id(Some(assist.grant.session_id));
+        }
 
         let effective_policy = resolve_effective_auth_policy(
             engine.auth_policy(),
@@ -1018,19 +1282,29 @@ impl LiveStreamingController {
         );
 
         // Attach persistent client certificate identity & least-privilege session permissions.
+        // Preserve caller/assist-scoped tool permissions rather than overwriting them blindly.
         request.client_cert_pem = Some(self.identity.cert_pem().to_string());
         request.client_unique_id = Some(self.identity.unique_id().to_string());
         request.client_name = Some(local_host.device_name.clone());
         request.controller_spki_sha256 = Some(client_spki.clone());
-        request.requested_permissions = Some(if request.view_only {
-            SessionPermission::view_only()
-        } else {
-            SessionPermission::control_only()
-        });
+        if request.requested_permissions.is_none() {
+            request.requested_permissions = Some(if let Some(ref assist) = redeemed_assist {
+                let mut perm = assist.grant.allowed_permissions;
+                if request.view_only {
+                    perm.input = false;
+                }
+                perm
+            } else if request.view_only {
+                SessionPermission::view_only()
+            } else {
+                SessionPermission::control_only()
+            });
+        }
 
         // Authorize via AuthGate::evaluate_session() + /api/v1/sessions/{id}/consume and prepare
-        // route through UnifiedRouteSelector (never falling back to LAN on explicit server
-        // rejection, grant expiration/revocation, or SameAccountRequired policy conflicts).
+        // route through UnifiedRouteSelector. When a redeemed assist grant exists for this target,
+        // consume that EXACT redeemed grant directly instead of requesting a second unrelated grant (C12).
+        let pre_redeemed_grant = redeemed_assist.map(|a| a.grant);
         let route_prep = match run_cancellable(
             &mut cancel_rx,
             prepare_session_route(
@@ -1048,6 +1322,7 @@ impl LiveStreamingController {
                 https_port,
                 lan_ctrl_port,
                 trusted_spki.clone(),
+                pre_redeemed_grant,
             ),
         )
         .await
@@ -1074,6 +1349,7 @@ impl LiveStreamingController {
             emitter.emit_ended(msg.clone(), None);
             return Err(msg);
         }
+        cancel_token.set_session_id(Some(session_id));
         emitter.bind_session(session_id);
 
         let host_ip = prepared_route.dial_host.clone();
@@ -1585,6 +1861,12 @@ impl LiveStreamingController {
                 "会话授权上限仅允许观看模式，已自动锁定为仅观看模式".to_string(),
             );
         }
+        let effective_file_upload_granted = compute_effective_file_upload_permission(
+            effective_view_only,
+            requested_perm,
+            grant_allowed_permissions,
+            local_trust_cap,
+        );
 
         emitter.emit_status(
             "launching",
@@ -2085,36 +2367,77 @@ impl LiveStreamingController {
             }
         });
 
-        // Wire NativePlayerConfig.on_file_drop ONLY when a real TransferSink is enabled
-        // (pass `None` while placeholder `NoopTransferSink` is active so users never hit `Unsupported`).
+        // Wire NativePlayerConfig.on_file_drop ONLY when a real TransferSink is enabled.
+        // Security invariant (C11): NEVER enqueue GPU window drops with `target_device_id = None`!
+        // Require an active connected peer session matching `session_id` with `file_upload`
+        // permission, and dispatch directly with the live `target_device_id` into the unified
+        // `DesktopTransferCoordinator` + real core `TransferManager` execution worker.
         let on_file_drop: Option<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>> = self
             .transfer_sink
             .as_ref()
             .map(|active_sink| {
                 let transfer_sink_for_drop = Arc::clone(active_sink);
+                let active_for_drop = Arc::clone(&self.active);
                 let view_only_for_drop = Arc::clone(&view_only_flag);
                 let emitter_for_drop = emitter.clone();
+                let app_for_drop = app_handle.clone();
+                let target_device_for_drop = request.target_device_id.clone();
                 Arc::new(move |paths: Vec<PathBuf>| {
                     if paths.is_empty() {
                         return;
                     }
-                    if !should_forward_input(&view_only_for_drop) {
-                        emitter_for_drop.emit_status(
-                            "notice",
-                            "当前为仅观看模式，已禁止拖拽上传文件".to_string(),
-                        );
-                        return;
-                    }
+                    let (active_matches, live_target_id, live_file_upload) = active_for_drop
+                        .lock()
+                        .ok()
+                        .and_then(|guard| {
+                            guard.as_ref().map(|sess| {
+                                (
+                                    sess.descriptor.session_id == session_id,
+                                    sess.descriptor.target_device_id.clone(),
+                                    sess.file_upload_granted,
+                                )
+                            })
+                        })
+                        .unwrap_or((false, target_device_for_drop.clone(), false));
+                    let is_view_only = !should_forward_input(&view_only_for_drop);
+                    let validated_target = match evaluate_window_drop_permission(
+                        active_matches,
+                        is_view_only,
+                        live_file_upload && effective_file_upload_granted,
+                        &live_target_id,
+                    ) {
+                        Ok(target) => target,
+                        Err(reason) => {
+                            emitter_for_drop.emit_status("notice", reason);
+                            return;
+                        }
+                    };
                     let requests = build_window_drop_transfer_requests(paths);
                     if requests.is_empty() {
                         return;
                     }
                     let sink = Arc::clone(&transfer_sink_for_drop);
                     let emitter_task = emitter_for_drop.clone();
+                    let app_task = app_for_drop.clone();
                     tauri::async_runtime::spawn(async move {
+                        let desktop_state = app_task.try_state::<crate::DesktopState>();
                         for req in requests {
                             let local_path = req.local_path.clone();
-                            match sink.enqueue(req).await {
+                            let enqueue_res = if let Some(ref st) = desktop_state {
+                                st.business
+                                    .transfers
+                                    .enqueue_for_peer_and_dispatch(
+                                        validated_target.clone(),
+                                        req,
+                                        None,
+                                        Some(st),
+                                        Some(app_task.clone()),
+                                    )
+                                    .await
+                            } else {
+                                sink.enqueue(req).await
+                            };
+                            match enqueue_res {
                                 Ok(item) => {
                                     emitter_task.emit_status(
                                         "file_drop_enqueued",
@@ -2124,6 +2447,7 @@ impl LiveStreamingController {
                                 Err(err) => {
                                     tracing::info!(
                                         %local_path,
+                                        target = %validated_target,
                                         error = %err,
                                         "Window file drop enqueue returned non-ready status"
                                     );
@@ -2348,6 +2672,7 @@ impl LiveStreamingController {
         let candidate_session = ActiveStreamSession {
             descriptor: descriptor.clone(),
             target_spki: verified_target_spki,
+            file_upload_granted: effective_file_upload_granted,
             moonlight_epoch,
             player,
             moonlight: moonlight_slot,
@@ -2382,6 +2707,17 @@ impl LiveStreamingController {
             launch_cleanup_guard.cleanup_now().await;
             emitter.emit_ended("远程会话在建立完成前已取消".to_string(), None);
             return Err("远程会话在建立完成前已取消".to_string());
+        }
+
+        if let Some(desktop_state) = app_handle.try_state::<crate::DesktopState>() {
+            desktop_state
+                .business
+                .transfers
+                .set_active_window_drop_context(
+                    session_id,
+                    request.target_device_id.clone(),
+                    effective_file_upload_granted && !effective_view_only,
+                );
         }
 
         emitter.emit_status(
@@ -2932,6 +3268,52 @@ async fn apply_runtime_view_only_toggle(
     verify_remote_view_only_toggle(requested_view_only, live_info.permission, host_support_level)
 }
 
+/// Evaluates effective `file_upload` authorization for GPU window drag-and-drop (C11).
+fn compute_effective_file_upload_permission(
+    effective_view_only: bool,
+    requested_perm: SessionPermission,
+    grant_allowed: Option<SessionPermission>,
+    local_trust_cap: Option<SessionPermission>,
+) -> bool {
+    if effective_view_only {
+        return false;
+    }
+    if let Some(cap) = local_trust_cap {
+        if !cap.tools.file_upload {
+            return false;
+        }
+    }
+    if let Some(grant_perm) = grant_allowed {
+        return grant_perm.tools.file_upload;
+    }
+    requested_perm.tools.file_upload
+}
+
+/// Fail-closed gate for native GPU window drag-and-drop file uploads (C11):
+/// requires an active connected peer session, non-empty `target_device_id`, non-view-only state,
+/// and explicit `file_upload` permission before enqueueing.
+pub(crate) fn evaluate_window_drop_permission(
+    active_session_matches: bool,
+    view_only: bool,
+    file_upload_granted: bool,
+    target_device_id: &str,
+) -> Result<String, String> {
+    if !active_session_matches {
+        return Err("当前无活跃的远程连接会话，已拒绝拖拽上传文件".to_string());
+    }
+    let target = target_device_id.trim();
+    if target.is_empty() {
+        return Err("当前会话缺少有效的目标设备标识，已拒绝拖拽上传文件".to_string());
+    }
+    if view_only {
+        return Err("当前为仅观看模式，已禁止拖拽上传文件".to_string());
+    }
+    if !file_upload_granted {
+        return Err("当前远程会话未授予文件上传权限 (file_upload)，已拒绝拖拽上传文件".to_string());
+    }
+    Ok(target.to_string())
+}
+
 fn build_window_drop_transfer_requests(paths: Vec<PathBuf>) -> Vec<TransferRequest> {
     paths
         .into_iter()
@@ -2968,6 +3350,7 @@ async fn prepare_session_route(
     https_port: u16,
     lan_ctrl_port: u16,
     expected_host_spki: Option<String>,
+    pre_redeemed_grant: Option<SessionGrant>,
 ) -> Result<PreparedSessionRoute, String> {
     let mut candidates: Vec<ConnectionCandidate> = Vec::new();
     let mut session_id = Uuid::new_v4();
@@ -2977,7 +3360,86 @@ async fn prepare_session_route(
     let auth_state = engine.auth_state();
     let local_account_id = auth_state.user.as_ref().map(|u| u.user_id.clone());
 
-    if auth_state.authenticated {
+    if let Some(grant) = pre_redeemed_grant {
+        // C12: Consume the exact redeemed remote-assist `SessionGrant` directly rather than
+        // requesting a second unrelated grant from `/api/v1/sessions`.
+        validate_session_grant_locally(
+            &grant,
+            &request.target_device_id,
+            client_spki,
+            Utc::now(),
+        )?;
+
+        if auth_state.authenticated {
+            let access_token = credential_store
+                .load()
+                .map_err(|err| format!("读取账号登录凭据失败: {err}"))?
+                .access_token
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| "账号登录凭据缺失，无法核销远程协助会话令牌".to_string())?;
+
+            let consumed = consume_session_grant_http(
+                &engine.server_url(),
+                &access_token,
+                grant.session_id,
+                &grant.token,
+                client_spki,
+            )
+            .await
+            .map_err(|err| match classify_session_grant_failure(&err, RemoteAuthPolicy::SameAccountRequired) {
+                GrantFallbackDecision::Reject(msg) => msg,
+                GrantFallbackDecision::AllowLanFallback => format!("核销远程协助会话令牌失败: {err}"),
+            })?;
+
+            if !consumed.valid
+                || consumed.session_id != grant.session_id
+                || consumed.target_device_id != request.target_device_id
+            {
+                return Err("控制服务器远程协助会话令牌核销未通过或目标不匹配".to_string());
+            }
+            if let Some(ref resp_spki) = consumed.controller_spki_sha256 {
+                if !resp_spki.trim().eq_ignore_ascii_case(client_spki) {
+                    return Err("远程协助核销响应绑定的主控证书指纹与本机不匹配".to_string());
+                }
+            }
+
+            let grant_allowed = grant
+                .allowed_permissions
+                .intersect(&consumed.allowed_permissions);
+            if !grant_allowed.view {
+                return Err("远程协助授权未包含观看权限，已拒绝连接".to_string());
+            }
+
+            session_id = grant.session_id;
+            has_control_signaling = true;
+            candidates.extend(grant.candidates.clone());
+            verified_grant = Some(VerifiedConsumedGrant {
+                session_id: grant.session_id,
+                account_id: local_account_id.clone().unwrap_or_default(),
+                target_device_id: grant.target_device_id.clone(),
+                controller_spki_sha256: client_spki.to_string(),
+                expires_at: grant.expires_at,
+                proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
+                allowed_permissions: grant_allowed,
+            });
+        } else {
+            // Pure offline/local assist redemption: directly honor the validated assist grant.
+            if !grant.allowed_permissions.view {
+                return Err("远程协助授权未包含观看权限，已拒绝连接".to_string());
+            }
+            session_id = grant.session_id;
+            candidates.extend(grant.candidates.clone());
+            verified_grant = Some(VerifiedConsumedGrant {
+                session_id: grant.session_id,
+                account_id: local_account_id.clone().unwrap_or_default(),
+                target_device_id: grant.target_device_id.clone(),
+                controller_spki_sha256: client_spki.to_string(),
+                expires_at: grant.expires_at,
+                proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
+                allowed_permissions: grant.allowed_permissions,
+            });
+        }
+    } else if auth_state.authenticated {
         match engine.request_session_grant(request).await {
             Ok((grant, _resolved)) => {
                 validate_session_grant_locally(
@@ -5319,5 +5781,289 @@ mod tests {
         }
         tokio::task::yield_now().await;
         assert_eq!(cancels_6.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn c12_prepare_session_route_consumes_redeemed_assist_grant_without_requesting_second_grant() {
+        use linkpulse_core::storage::PersistedState;
+        use linkpulse_core::{DeviceRole, EngineConfig};
+        use linkpulse_proto::{QualityPreset, ToolPermission, UserProfile};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let spki = "spki-4444444444444444444444444444444444444444444444444444444444444444";
+        let target_spki = "spki-5555555555555555555555555555555555555555555555555555555555555555";
+        let assist_session_id = Uuid::new_v4();
+        let assist_id = Uuid::new_v4();
+        let assist_token = "lpa_redeemed_once_token";
+
+        // Mock Control Server recording EVERY HTTP request path.
+        // MUST receive ONLY POST /api/v1/sessions/{assist_session_id}/consume and NEVER POST /api/v1/sessions!
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_paths_srv = Arc::clone(&seen_paths);
+        let consume_resp = serde_json::to_string(&ConsumeSessionResponse {
+            valid: true,
+            session_id: assist_session_id,
+            target_device_id: "assist-host-1".to_string(),
+            controller_spki_sha256: Some(spki.to_string()),
+            allowed_permissions: SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            },
+        })
+        .unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req_text.lines().next().unwrap_or("").to_string();
+            seen_paths_srv.lock().unwrap().push(first_line.clone());
+            assert!(
+                req_text.contains(assist_token),
+                "consume body must contain the exact redeemed assist grant token"
+            );
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                consume_resp.len(),
+                consume_resp
+            );
+            sock.write_all(http.as_bytes()).await.unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("lp-stream-c12-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mem_store = Arc::new(MemoryCredentialStore::default());
+        mem_store
+            .save(&PersistedState {
+                server_url: format!("http://{addr}"),
+                access_token: Some("jwt-assist-caller".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-helper".to_string(),
+                    account: "helper@example.com".to_string(),
+                    display_name: "Helper".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Original,
+                device_id: "ctrl-helper".to_string(),
+                device_name: Some("Helper".to_string()),
+            })
+            .unwrap();
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.role = DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, mem_store.clone())
+            .await
+            .expect("start engine");
+
+        let grant = SessionGrant {
+            session_id: assist_session_id,
+            target_device_id: "assist-host-1".to_string(),
+            token: assist_token.to_string(),
+            expires_at: Utc::now() + chrono::Duration::minutes(10),
+            candidates: vec![ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: "192.168.1.77:48189".to_string(),
+                priority: 100,
+            }],
+            controller_spki_sha256: Some(spki.to_string()),
+            allowed_permissions: SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            },
+            revoked: false,
+        };
+
+        // Store on LiveStreamingController and verify one-time consumption + expiry filtering.
+        let id = Arc::new(ClientIdentity::generate_ephemeral().expect("id"));
+        let ctrl = LiveStreamingController::new(id, mem_store.clone(), None);
+        ctrl.store_redeemed_assist_grant(AssistRedeemResponse {
+            assist_id,
+            target_device_id: "assist-host-1".to_string(),
+            target_spki_sha256: Some(target_spki.to_string()),
+            grant: grant.clone(),
+        });
+        assert!(ctrl
+            .peek_redeemed_assist_grant("assist-host-1", Utc::now())
+            .is_some());
+        let consumed_from_cache = ctrl
+            .take_redeemed_assist_grant("assist-host-1", Utc::now())
+            .expect("must pop stored redeemed assist grant");
+        assert_eq!(consumed_from_cache.grant.session_id, assist_session_id);
+        assert!(
+            ctrl.take_redeemed_assist_grant("assist-host-1", Utc::now())
+                .is_none(),
+            "redeemed assist grant must be consumed once"
+        );
+
+        let req = SessionRequest {
+            target_device_id: "assist-host-1".to_string(),
+            quality: QualityPreset::Original,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: Some("Helper".to_string()),
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: Some(consumed_from_cache.grant.allowed_permissions),
+        };
+
+        let route_selector = UnifiedRouteSelector::new();
+        let prep = prepare_session_route(
+            &req,
+            &engine,
+            mem_store.as_ref(),
+            &route_selector,
+            None,
+            None,
+            "Assist Host",
+            "ctrl-helper",
+            spki,
+            RemoteAuthPolicy::SameAccountRequired,
+            DEFAULT_LINKPULSE_HTTP_PORT,
+            DEFAULT_LINKPULSE_HTTPS_PORT,
+            DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+            Some(target_spki.to_string()),
+            Some(consumed_from_cache.grant),
+        )
+        .await
+        .expect("prepare_session_route must consume pre-redeemed assist grant");
+
+        srv.await.unwrap();
+        assert_eq!(prep.session_id, assist_session_id);
+        assert!(prep.effective_permission.tools.file_upload);
+
+        let paths = seen_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 1);
+        assert!(
+            paths[0].starts_with(&format!("POST /api/v1/sessions/{assist_session_id}/consume ")),
+            "expected direct consume of assist grant, saw: {paths:?}"
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c11_window_drop_requires_active_peer_and_file_upload_permission() {
+        use linkpulse_proto::ToolPermission;
+
+        // No active session -> rejected
+        assert!(evaluate_window_drop_permission(false, false, true, "peer-1").is_err());
+        // Empty target device ID -> rejected
+        assert!(evaluate_window_drop_permission(true, false, true, "   ").is_err());
+        // View-only -> rejected
+        assert!(evaluate_window_drop_permission(true, true, true, "peer-1").is_err());
+        // Missing FILE_UPLOAD permission -> rejected
+        assert!(evaluate_window_drop_permission(true, false, false, "peer-1").is_err());
+        // Active connected peer + non-view-only + FILE_UPLOAD -> returns live target_device_id
+        assert_eq!(
+            evaluate_window_drop_permission(true, false, true, "peer-1").expect("allowed"),
+            "peer-1"
+        );
+
+        // Directional file_upload computation: download-only NEVER enables window drop upload!
+        let download_only = SessionPermission {
+            view: true,
+            input: true,
+            tools: ToolPermission {
+                file_download: true,
+                file_upload: false,
+                ..ToolPermission::none()
+            },
+        };
+        let upload_enabled = SessionPermission {
+            view: true,
+            input: true,
+            tools: ToolPermission {
+                file_upload: true,
+                ..ToolPermission::none()
+            },
+        };
+        assert!(!compute_effective_file_upload_permission(
+            false,
+            upload_enabled,
+            Some(download_only),
+            None
+        ));
+        assert!(!compute_effective_file_upload_permission(
+            false,
+            upload_enabled,
+            Some(upload_enabled),
+            Some(download_only)
+        ));
+        assert!(!compute_effective_file_upload_permission(
+            true,
+            upload_enabled,
+            Some(upload_enabled),
+            Some(upload_enabled)
+        ));
+        assert!(compute_effective_file_upload_permission(
+            false,
+            upload_enabled,
+            Some(upload_enabled),
+            Some(upload_enabled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn c13_i16_targeted_disconnect_session_preserves_unrelated_sessions() {
+        let id = Arc::new(ClientIdentity::generate_ephemeral().expect("id"));
+        let ctrl = LiveStreamingController::from_identity(id);
+
+        let unrelated_sid = Uuid::new_v4();
+        let revoked_sid = Uuid::new_v4();
+        let peer_spki = "spki-7777777777777777777777777777777777777777777777777777777777777777";
+
+        // Register an unrelated in-flight session to the SAME peer SPKI.
+        ctrl.register_test_pending_attempt_with_session(
+            "peer-1",
+            Some(unrelated_sid),
+            Some(peer_spki),
+        );
+
+        // Disconnecting `revoked_sid` MUST NOT cancel `unrelated_sid` even though peer SPKI matches!
+        assert!(
+            !ctrl
+                .disconnect_session(revoked_sid, "assist revoked")
+                .await
+        );
+        assert!(!ctrl.is_test_pending_attempt_cancelled());
+        assert!(
+            !ctrl
+                .disconnect_if_session_or_peer(
+                    Some(revoked_sid),
+                    Some("peer-1"),
+                    Some(peer_spki),
+                    "assist expired"
+                )
+                .await
+        );
+        assert!(!ctrl.is_test_pending_attempt_cancelled());
+
+        // Disconnecting the matching `unrelated_sid` DOES cancel it cleanly.
+        assert!(
+            ctrl.disconnect_session(unrelated_sid, "targeted revoke")
+                .await
+        );
+        assert!(ctrl.is_test_pending_attempt_cancelled());
     }
 }
