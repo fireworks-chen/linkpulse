@@ -605,8 +605,25 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
     )
     .await;
 
-    // Trigger another PIN pairing on the zero-flag restarted host
-    let session2 = Uuid::new_v4();
+    // Trigger another PIN pairing on the zero-flag restarted host via an authorized SessionGrant
+    let (grant2, _route2) = controller
+        .request_session_grant(&SessionRequest {
+            target_device_id: host_device_id.clone(),
+            quality: QualityPreset::Original,
+            view_only: false,
+            virtual_display: true,
+            client_width: 2560,
+            client_height: 1600,
+            client_fps: 120,
+            client_cert_pem: None,
+            client_unique_id: Some("0123456789abcdef".to_string()),
+            client_name: Some("MacBook Pro".to_string()),
+            controller_spki_sha256: None,
+            requested_permissions: None,
+        })
+        .await
+        .expect("request second session grant");
+    let session2 = grant2.session_id;
     controller
         .send_signaling(SignalingMessage::SilentPairPinRequested {
             session_id: session2,
@@ -711,7 +728,24 @@ async fn end_to_end_silent_pairing_reports_apollo_auth_failure_cleanly() {
     )
     .await;
 
-    let session_id = Uuid::new_v4();
+    let (grant, _route) = controller
+        .request_session_grant(&SessionRequest {
+            target_device_id: host_device_id.clone(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: Some("fedcba9876543210".to_string()),
+            client_name: Some("MacBook Pro".to_string()),
+            controller_spki_sha256: None,
+            requested_permissions: None,
+        })
+        .await
+        .expect("request session grant before silent pair PIN");
+    let session_id = grant.session_id;
     controller
         .send_signaling(SignalingMessage::SilentPairPinRequested {
             session_id,

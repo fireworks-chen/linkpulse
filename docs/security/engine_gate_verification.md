@@ -1,8 +1,8 @@
 # P0 外部引擎安全门禁实证核验报告（Windows / macOS）
 
-> **审计性质**：严格只读静态实证（未启动、重启、注入或终止本机任何运行中的 `LinkPulseService` / `linkpulse-engine.exe` / 第三方进程）。  
-> **审计基线**：`feat/linkpulse-v3`（Wave 0 冻结契约 commit `e2b9c5f`）  
-> **实查产物**：`C:\Program Files\LinkPulse\core\linkpulse-engine.exe`（`v0.1.0-win-engine`）  
+> **审计性质**：严格只读静态实证（未启动、重启、注入或终止本机任何运行中的 `LinkPulseService` / `linkpulse-engine.exe` / 第三方进程）。
+> **审计基线**：`feat/linkpulse-v3`（Wave 0 冻结契约 commit `e2b9c5f`）
+> **实查产物**：`C:\Program Files\LinkPulse\core\linkpulse-engine.exe`（`v0.1.0-win-engine`）
 > **对照源码**：`crates/linkpulse-host-win/src/engine_proc.rs`、`crates/linkpulse-host-win/src/host_control.rs`、`crates/linkpulse-host-mac/src/supervisor.rs`、`crates/linkpulse-host-mac/src/host_control.rs`、`crates/linkpulse-core/src/host_control.rs`、`crates/linkpulse-proto/src/tool_perm.rs`
 
 ---
