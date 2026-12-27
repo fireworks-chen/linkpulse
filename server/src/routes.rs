@@ -292,6 +292,7 @@ pub struct TrustAssertionRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyTrustAssertionRequest {
     pub assertion: AccountTrustAssertion,
     #[serde(default)]

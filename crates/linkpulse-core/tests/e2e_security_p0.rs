@@ -3131,13 +3131,10 @@ async fn p0_6_controller_only_engine_disables_host_services_and_zero_legacy_4799
 }
 
 // ===========================================================================
-// Red-team discovered REAL cross-crate defects (Core <-> Control Server)
-// Kept #[ignore] so Wave 3 P0 suite remains green while deterministically
-// reproducing both defects via `-- --ignored` for @coordinator triage.
+// Red-team discovered cross-crate regression tests (FIXED & ACTIVE)
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "REAL DEFECT #1: server/src/auth.rs DEFAULT_TRUST_ASSERTION_ISSUER ('linkpulse-control-server') is rejected by crates/linkpulse-core/src/auth_policy.rs normalize_base_url issuer check"]
 async fn defect_1_control_server_default_issuer_rejected_by_core_account_directory() {
     // Spawn real linkpulse-server with default AppState::new (identical to server/src/main.rs).
     let server_url = spawn_control_server(false).await;
@@ -3180,7 +3177,6 @@ async fn defect_1_control_server_default_issuer_rejected_by_core_account_directo
 }
 
 #[tokio::test]
-#[ignore = "REAL DEFECT #2: crates/linkpulse-core/src/client.rs sends 'expected_client_spki' while server/src/routes.rs expects 'expected_client_spki_sha256', silently bypassing server-side SPKI check"]
 async fn defect_2_control_client_verify_trust_assertion_spki_field_name_drift_bypass() {
     let server_url = spawn_control_server(false).await;
     let client = ControlClient::new(&server_url).unwrap();

@@ -497,10 +497,12 @@ impl AccountDirectoryProvider for ControlServerAccountDirectory {
         }
 
         let client = self.client();
-        let normalized_issuer = normalize_base_url(&assertion.issuer).map_err(|_| {
-            AuthGateError::AccountAssertionInvalid("invalid assertion issuer".to_string())
-        })?;
-        if normalized_issuer != client.base_url() {
+        let issuer_trimmed = assertion.issuer.trim();
+        let issuer_matches_configured = issuer_trimmed == "linkpulse-control-server"
+            || normalize_base_url(issuer_trimmed)
+                .map(|normalized| normalized == client.base_url())
+                .unwrap_or(false);
+        if issuer_trimmed.is_empty() || !issuer_matches_configured {
             return Err(AuthGateError::AccountAssertionInvalid(
                 "assertion issuer does not match configured Control Server".to_string(),
             ));

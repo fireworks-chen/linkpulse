@@ -39,6 +39,7 @@ pub struct TrustAssertionIssueRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustAssertionVerifyRequest {
     pub assertion: AccountTrustAssertion,
+    #[serde(rename = "expected_client_spki_sha256", alias = "expected_client_spki")]
     pub expected_client_spki: String,
 }
 

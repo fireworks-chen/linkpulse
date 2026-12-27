@@ -1582,4 +1582,3 @@ fn controller_only_allows_multiple_instances_and_header_declares_all_exports() {
         lp_ffi_client_destroy(h2);
     }
 }
-
