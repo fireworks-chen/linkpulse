@@ -947,7 +947,11 @@ async fn engine_offline_lan_discovery_trust_pinning_and_revocation_full_pipeline
     assert!(!discovered_view.is_trusted);
     assert_eq!(discovered_view.lan_ctrl_port, host_lan_port);
     assert_eq!(
-        discovered_view.host_spki_sha256.as_deref(),
+        discovered_view.host_spki_sha256, None,
+        "unverified LAN discovery must not populate trusted host_spki_sha256 (C02)"
+    );
+    assert_eq!(
+        discovered_view.unverified_lan_spki_sha256.as_deref(),
         Some(host_spki.as_str())
     );
 

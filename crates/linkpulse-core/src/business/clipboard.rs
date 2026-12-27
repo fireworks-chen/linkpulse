@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -53,15 +53,19 @@ pub trait ClipboardBackend: Send + Sync + fmt::Debug {
     fn write_text(&self, text: &str) -> Result<(), FoundationError>;
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn process_system_clipboard() -> &'static Mutex<Option<arboard::Clipboard>> {
+    static GLOBAL_CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    GLOBAL_CLIPBOARD.get_or_init(|| Mutex::new(None))
+}
+
 /// Native ordinary-user system clipboard backend backed by `arboard` on Windows/macOS/Linux.
 ///
 /// The underlying `arboard::Clipboard` handle is initialized lazily on first access and guarded
-/// by a `Mutex` so constructing [`ClipboardModule::default()`] never fails in headless
-/// environments and Windows clipboard calls never collide across threads.
-pub struct SystemClipboardBackend {
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    inner: Mutex<Option<arboard::Clipboard>>,
-}
+/// by a process-wide `Mutex` so constructing [`ClipboardModule::default()`] never fails in
+/// headless environments and concurrent `ClipboardModule` instances never collide on OS clipboard
+/// handles (`OpenClipboard`/`GlobalFree` on Windows).
+pub struct SystemClipboardBackend;
 
 impl Default for SystemClipboardBackend {
     fn default() -> Self {
@@ -78,10 +82,7 @@ impl fmt::Debug for SystemClipboardBackend {
 impl SystemClipboardBackend {
     /// Creates a lazily initialized native system clipboard backend.
     pub fn new() -> Self {
-        Self {
-            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-            inner: Mutex::new(None),
-        }
+        Self
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -98,7 +99,9 @@ impl SystemClipboardBackend {
 impl ClipboardBackend for SystemClipboardBackend {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn read_text(&self) -> Result<Option<String>, FoundationError> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = process_system_clipboard()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let cb = arboard::Clipboard::new()
                 .map_err(|err| Self::map_arboard_error("初始化", err))?;
@@ -134,7 +137,9 @@ impl ClipboardBackend for SystemClipboardBackend {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn write_text(&self, text: &str) -> Result<(), FoundationError> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = process_system_clipboard()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let cb = arboard::Clipboard::new()
                 .map_err(|err| Self::map_arboard_error("初始化", err))?;

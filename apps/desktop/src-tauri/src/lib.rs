@@ -1810,9 +1810,13 @@ async fn handle_session_grant_revoked_event(
     let local_device_id = engine.local_host_state().device_id;
 
     // 1. Mark ONLY this specific session revoked in SessionAuthority (never purges TrustStore).
-    engine
-        .session_authority()
-        .revoke_session(session_id, reason_text.to_string());
+    let _ = linkpulse_core::foundation::SessionAuthority::revoke_session(
+        engine.session_authority().as_ref(),
+        session_id,
+        "",
+        reason_text,
+    )
+    .await;
 
     // 2. Targeted outbound controller streaming teardown.
     match streaming.active_descriptor() {

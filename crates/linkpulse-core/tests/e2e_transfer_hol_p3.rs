@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use linkpulse_core::business::clipboard::ClipboardModule;
 use linkpulse_core::business::file_transfer::{
-    compute_file_sha256, part_path_for, resolve_safe_path, FileTransferModule, TransferConfig,
-    TransferManager, DEFAULT_BURST_BYTES, DEFAULT_CHUNK_SIZE_BYTES,
+    compute_file_sha256, resolve_safe_path, staging_part_path_for, FileTransferModule,
+    TransferConfig, TransferManager, DEFAULT_BURST_BYTES, DEFAULT_CHUNK_SIZE_BYTES,
 };
 use linkpulse_core::business::terminal::TerminalModule;
 use linkpulse_core::foundation::bus::{BusClient, BusServer, BusServerConfig};
@@ -1402,7 +1402,8 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
                 ..
             }
         ));
-        let cancel_part = part_path_for(&host_root.path().join("cancelled_up.bin"));
+        let cancel_part =
+            staging_part_path_for(&host_root.path().join("cancelled_up.bin"), cancel_up_id);
         assert!(cancel_part.exists(), ".part should exist mid-upload");
 
         transfer
@@ -1541,7 +1542,8 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
                 .await
         });
 
-        let local_dl_part = part_path_for(&ctrl_root.path().join("aborted_dl.bin"));
+        let local_dl_part =
+            staging_part_path_for(&ctrl_root.path().join("aborted_dl.bin"), dl_id);
         let wait_part = Instant::now();
         while !local_dl_part.exists() {
             assert!(
@@ -1609,7 +1611,8 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
                 ..
             }
         ));
-        let disc_part = part_path_for(&host_root.path().join("disconnected_up.bin"));
+        let disc_part =
+            staging_part_path_for(&host_root.path().join("disconnected_up.bin"), disc_up_id);
         assert!(disc_part.exists(), ".part should exist before disconnect");
 
         // Trigger session disconnect while upload is still mid-flight.
@@ -1687,7 +1690,8 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
                 ..
             }
         ));
-        let rev_part = part_path_for(&host_root.path().join("revoked_up.bin"));
+        let rev_part =
+            staging_part_path_for(&host_root.path().join("revoked_up.bin"), rev_up_id);
         assert!(rev_part.exists());
 
         // Simultaneously start controller-side download into local `.part`.
@@ -1714,7 +1718,8 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
                 .await
         });
 
-        let local_rev_part = part_path_for(&ctrl_root.path().join("revoked_dl.bin"));
+        let local_rev_part =
+            staging_part_path_for(&ctrl_root.path().join("revoked_dl.bin"), rev_dl_id);
         let wait_dl = Instant::now();
         while !local_rev_part.exists() {
             assert!(
@@ -1787,13 +1792,14 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
         let ctrl_manager = Arc::new(TransferManager::with_root(ctrl_root.path()));
         let (_c_tx, mut c_rx) = watch::channel(false);
         let mut cut_dl_stream = cut_client.open_stream(BusStreamKind::Transfer).await.unwrap();
+        let cut_dl_id = Uuid::new_v4();
         let cut_dl_mgr = Arc::clone(&ctrl_manager);
         let cut_dl_task = tokio::spawn(async move {
             cut_dl_mgr
                 .download_file(
                     &mut cut_dl_stream,
                     TransferRequest {
-                        transfer_id: Uuid::new_v4(),
+                        transfer_id: cut_dl_id,
                         direction: TransferDirection::Download,
                         source_kind: TransferSourceKind::FileManager,
                         local_path: "server_cut_dl.bin".to_string(),
@@ -1806,7 +1812,8 @@ async fn p3_cancel_disconnect_and_revocation_leave_zero_part_residue() {
                 .await
         });
 
-        let cut_local_part = part_path_for(&ctrl_root.path().join("server_cut_dl.bin"));
+        let cut_local_part =
+            staging_part_path_for(&ctrl_root.path().join("server_cut_dl.bin"), cut_dl_id);
         let wait_cut = Instant::now();
         while !cut_local_part.exists() {
             assert!(
@@ -1947,11 +1954,12 @@ async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert_eq!(host_transfer1.manager.active_transfer_count(), 0);
-        let part_file = part_path_for(
+        let part_file = staging_part_path_for(
             &host_root
                 .path()
                 .join("backups")
                 .join("resumed_archive.bin"),
+            transfer_id,
         );
         assert_eq!(std::fs::metadata(&part_file).unwrap().len(), split1 as u64);
 
@@ -2031,7 +2039,7 @@ async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
         .path()
         .join("backups")
         .join("resumed_archive.bin");
-    let part_path = part_path_for(&final_path);
+    let part_path = staging_part_path_for(&final_path, transfer_id);
     assert!(!final_path.exists(), "final file must not exist before EOF");
     assert_eq!(
         std::fs::metadata(&part_path).unwrap().len(),
@@ -2125,6 +2133,15 @@ async fn p3_cross_stream_and_server_restart_resume_preserves_exact_sha256() {
     for chunk_start in (split2..full_payload.len()).step_by(DEFAULT_CHUNK_SIZE_BYTES) {
         let chunk_end = (chunk_start + DEFAULT_CHUNK_SIZE_BYTES).min(full_payload.len());
         let eof = chunk_end == full_payload.len();
+        if eof {
+            stream3
+                .send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+                    transfer_id,
+                    expected_sha256: expected_sha.clone(),
+                }))
+                .await
+                .unwrap();
+        }
         stream3
             .send(BusFrame::Transfer(TransferMessage::Chunk {
                 transfer_id,

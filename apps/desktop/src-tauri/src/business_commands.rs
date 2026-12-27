@@ -6220,6 +6220,7 @@ mod tests {
             discovered_on_lan,
             from_account_directory: from_account,
             host_spki_sha256: spki.map(ToOwned::to_owned),
+            unverified_lan_spki_sha256: None,
             lan_ctrl_port: 48191,
             auth_policy: RemoteAuthPolicy::LanLocalTrust,
             trust_origin,

@@ -553,7 +553,14 @@ mod process_tree {
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// Serializes Win32 ConPTY creation/teardown (`CreatePseudoConsole`/`ClosePseudoConsole`)
+    /// process-wide to prevent concurrent `kernelbase.dll` ConPTY heap corruption on Windows 11.
+    fn conpty_lifecycle_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
 
     use tokio::sync::watch;
 
@@ -919,6 +926,9 @@ mod process_tree {
     impl Drop for WinConPtyMaster {
         fn drop(&mut self) {
             if !self.hpcon.is_null() && self.hpcon != INVALID_HANDLE_VALUE {
+                let _guard = conpty_lifecycle_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 unsafe {
                     ClosePseudoConsole(self.hpcon);
                 }
@@ -1104,17 +1114,22 @@ mod process_tree {
         let (pty_out_read, pty_out_write) = create_anonymous_pipe()?;
 
         let mut hpcon: RawHandle = INVALID_HANDLE_VALUE;
-        let hr = unsafe {
-            CreatePseudoConsole(
-                Coord {
-                    x: size.cols as i16,
-                    y: size.rows as i16,
-                },
-                pty_in_read.raw(),
-                pty_out_write.raw(),
-                0,
-                &mut hpcon,
-            )
+        let hr = {
+            let _guard = conpty_lifecycle_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                CreatePseudoConsole(
+                    Coord {
+                        x: size.cols as i16,
+                        y: size.rows as i16,
+                    },
+                    pty_in_read.raw(),
+                    pty_out_write.raw(),
+                    0,
+                    &mut hpcon,
+                )
+            }
         };
         // CRITICAL: Close the ConPTY-side pipe ends in this process immediately after
         // CreatePseudoConsole duplicates them so ClosePseudoConsole cleanly signals EOF.

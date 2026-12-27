@@ -4009,11 +4009,13 @@ impl FileTransferModule {
                 let reason = format!(
                     "续传偏移与现有 .part 长度不一致: 请求 {resume_offset}, 实际 {existing_len}"
                 );
+                // Keep entry in Paused (not terminal Failed) because a valid resumable `.lp.part`
+                // exists on disk and we are reporting `existing_len` for immediate offset retry.
                 self.manager.rollback_failed_reservation(
                     transfer_id,
                     Some(&final_path),
                     Some(&part_path),
-                    is_in_memory_resume,
+                    true,
                     reason.clone(),
                 );
                 drop(permit);

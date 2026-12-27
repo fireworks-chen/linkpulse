@@ -1675,10 +1675,23 @@ async fn p2_clipboard_bidirectional_anti_loop_read_write_isolation_and_1mib_limi
 
         // 4. Direct protocol-level anti-loop checks over real TLS 1.3 + HTTP/2:
         //    self-origin, duplicate hash, tampered SHA-256, and stale frame replay are all rejected.
+        //    Stream #1 closed above (triggering I08 per-session purge), so wait for Host's initial
+        //    clipboard push of `text_a1` on the fresh stream before echoing it back in 4b.
         let mut raw_clip = client
             .open_stream(BusStreamKind::Clipboard)
             .await
             .expect("open raw Clipboard stream");
+        let initial_push = tokio::time::timeout(Duration::from_secs(3), raw_clip.recv())
+            .await
+            .expect("timed out waiting for initial Host TextUpdate on fresh Clipboard stream")
+            .expect("Clipboard stream closed before initial Host TextUpdate");
+        assert!(
+            matches!(
+                initial_push,
+                BusFrame::Clipboard(ClipboardMessage::TextUpdate { ref text, .. }) if text == text_a1
+            ),
+            "expected initial Host TextUpdate(text_a1), got {initial_push:?}"
+        );
         let writes_before = host_mem.write_count();
 
         // 4a. Self-origin (claiming host's own device_id) -> rejected.
