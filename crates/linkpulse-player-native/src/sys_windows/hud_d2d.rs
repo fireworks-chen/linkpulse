@@ -32,7 +32,20 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface, IDXGISwapChain1};
 
+use crate::sys_windows::input_raw::{ESCAPE_SHORTCUT, MOUSE_LOCK_SHORTCUT};
 use crate::NativePlayerError;
+
+/// Canonical HUD display badge for the mouse-lock toggle shortcut, sourced directly from
+/// `input_raw::MOUSE_LOCK_SHORTCUT` (`Ctrl+Alt+Shift+M/Z`).
+pub fn mouse_lock_shortcut_badge() -> String {
+    format!("锁定({})", MOUSE_LOCK_SHORTCUT.label)
+}
+
+/// Canonical HUD display badge for the escape/disconnect shortcut, sourced directly from
+/// `input_raw::ESCAPE_SHORTCUT` (`Ctrl+Alt+Shift+Q`).
+pub fn escape_shortcut_badge() -> String {
+    format!("逃生({})", ESCAPE_SHORTCUT.label)
+}
 
 /// Top-edge hover trigger band height in DIPs when the HUD pill is collapsed.
 pub const HUD_TRIGGER_ZONE_DIP: f32 = 14.0;
@@ -128,8 +141,12 @@ impl HudRenderState {
         };
         if self.mouse_locked {
             format!(
-                "{} · {} FPS · {}×{} · 锁定(Ctrl+Alt+Shift+Q)",
-                rtt, self.fps, self.video_width, self.video_height
+                "{} · {} FPS · {}×{} · {}",
+                rtt,
+                self.fps,
+                self.video_width,
+                self.video_height,
+                mouse_lock_shortcut_badge(),
             )
         } else {
             format!(
@@ -165,7 +182,7 @@ impl HudLayout {
         const BTN_HEIGHT: f32 = 28.0;
         const BTN_GAP: f32 = 6.0;
 
-        let telemetry_w: f32 = if mouse_locked { 300.0 } else { 196.0 };
+        let telemetry_w: f32 = if mouse_locked { 324.0 } else { 196.0 };
         let audio_w: f32 = 64.0;
         let view_only_w: f32 = 70.0;
         let mouse_lock_w: f32 = 64.0;

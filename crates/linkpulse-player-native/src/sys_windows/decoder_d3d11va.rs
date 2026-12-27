@@ -30,9 +30,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VideoDevice, D3D11_TEXTURE2D_DESC,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
     IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_H264,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, CODECAPI_AVLowLatencyMode, MFSTARTUP_LITE,
@@ -94,6 +96,88 @@ pub(crate) fn classify_receive_frame_rc(rc: c_int) -> ReceiveFrameStatus {
         ReceiveFrameStatus::DrainComplete
     } else {
         ReceiveFrameStatus::FatalNeedIdr
+    }
+}
+
+/// Strictly whitelists hardware D3D11 video texture formats supported by our planar YUV shader
+/// pipeline (`NV12` 8-bit 4:2:0 and `P010` 10-bit 4:2:0).
+///
+/// Any other `DXGI_FORMAT` (such as `420_OPAQUE`, `AYUV`, `Y410`, `P016`, `YUY2`, `BGRA8`, or
+/// `UNKNOWN`) is rejected immediately with `NativePlayerError::VideoDecodeFailed` instead of
+/// silently casting the surface to `NV12`.
+pub(crate) fn validate_dxgi_video_format(
+    dxgi_format: DXGI_FORMAT,
+) -> Result<FramePixelFormat, NativePlayerError> {
+    match dxgi_format {
+        DXGI_FORMAT_NV12 => Ok(FramePixelFormat::Nv12),
+        DXGI_FORMAT_P010 => Ok(FramePixelFormat::P010),
+        other => Err(NativePlayerError::VideoDecodeFailed(format!(
+            "unsupported D3D11 video texture DXGI_FORMAT ({}); only DXGI_FORMAT_NV12 and DXGI_FORMAT_P010 are supported",
+            other.0
+        ))),
+    }
+}
+
+/// Whitelisted FFmpeg software pixel formats that can be safely staged into our NV12/P010 pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupportedSwPixelFormat {
+    Nv12,
+    P010Le,
+    Yuv420p,
+    Yuv420p10Le,
+}
+
+/// Runtime-resolved FFmpeg `AVPixelFormat` IDs used for strict whitelist classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FfmpegPixelFormatIds {
+    pub d3d11: c_int,
+    pub nv12: c_int,
+    pub p010le: c_int,
+    pub yuv420p: c_int,
+    pub yuv420p10le: c_int,
+}
+
+/// Classification of an FFmpeg `AVFrame.format` against our strict whitelist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassifiedFfmpegPixelFormat {
+    D3d11Hardware,
+    Software(SupportedSwPixelFormat),
+}
+
+/// Strictly validates an FFmpeg `AVFrame.format` against the allowed hardware/software whitelist.
+/// Rejects negative or unsupported pixel format IDs with `NativePlayerError::VideoDecodeFailed`
+/// so the caller can safely fall back instead of silently misinterpreting frame planes.
+pub(crate) fn validate_ffmpeg_pixel_format(
+    pix_fmt: c_int,
+    ids: FfmpegPixelFormatIds,
+) -> Result<ClassifiedFfmpegPixelFormat, NativePlayerError> {
+    if pix_fmt < 0 {
+        return Err(NativePlayerError::VideoDecodeFailed(format!(
+            "invalid FFmpeg AVFrame pixel format id ({pix_fmt})"
+        )));
+    }
+    if ids.d3d11 >= 0 && pix_fmt == ids.d3d11 {
+        Ok(ClassifiedFfmpegPixelFormat::D3d11Hardware)
+    } else if ids.nv12 >= 0 && pix_fmt == ids.nv12 {
+        Ok(ClassifiedFfmpegPixelFormat::Software(
+            SupportedSwPixelFormat::Nv12,
+        ))
+    } else if ids.p010le >= 0 && pix_fmt == ids.p010le {
+        Ok(ClassifiedFfmpegPixelFormat::Software(
+            SupportedSwPixelFormat::P010Le,
+        ))
+    } else if ids.yuv420p >= 0 && pix_fmt == ids.yuv420p {
+        Ok(ClassifiedFfmpegPixelFormat::Software(
+            SupportedSwPixelFormat::Yuv420p,
+        ))
+    } else if ids.yuv420p10le >= 0 && pix_fmt == ids.yuv420p10le {
+        Ok(ClassifiedFfmpegPixelFormat::Software(
+            SupportedSwPixelFormat::Yuv420p10Le,
+        ))
+    } else {
+        Err(NativePlayerError::VideoDecodeFailed(format!(
+            "unsupported FFmpeg pixel format id ({pix_fmt}); only D3D11(NV12/P010) and software NV12/P010LE/YUV420P/YUV420P10LE are supported"
+        )))
     }
 }
 
@@ -328,6 +412,20 @@ struct FfmpegApi {
     pix_fmt_yuv420p: c_int,
     pix_fmt_yuv420p10le: c_int,
     hwdev_d3d11va: c_int,
+}
+
+#[cfg(target_pointer_width = "64")]
+impl FfmpegApi {
+    #[inline]
+    fn pixel_format_ids(&self) -> FfmpegPixelFormatIds {
+        FfmpegPixelFormatIds {
+            d3d11: self.pix_fmt_d3d11,
+            nv12: self.pix_fmt_nv12,
+            p010le: self.pix_fmt_p010le,
+            yuv420p: self.pix_fmt_yuv420p,
+            yuv420p10le: self.pix_fmt_yuv420p10le,
+        }
+    }
 }
 
 // SAFETY: Loaded DLL handles and resolved C function pointers live for process lifetime (`OnceLock`).
@@ -833,6 +931,7 @@ impl FfmpegD3d11Decoder {
         unsafe {
             let mut latest: Option<DecodedVideoFrame> = None;
             let mut fatal_recv_rc: Option<c_int> = None;
+            let mut format_err: Option<NativePlayerError> = None;
             let api = self.api;
             let ctx = self.ctx;
             let packet = self.packet;
@@ -861,22 +960,30 @@ impl FfmpegD3d11Decoder {
                         match classify_receive_frame_rc(recv_rc) {
                             ReceiveFrameStatus::FrameReady => {
                                 drained += 1;
-                                if let Some(decoded) = self.extract_frame() {
-                                    if !self.logged_first_frame {
-                                        self.logged_first_frame = true;
-                                        let zero_copy = matches!(
-                                            decoded.source,
-                                            DecodedFrameSource::D3d11Texture { .. }
-                                        );
-                                        tracing::info!(
-                                            width = decoded.width,
-                                            height = decoded.height,
-                                            format = ?decoded.format,
-                                            d3d11_zero_copy = zero_copy,
-                                            "FFmpeg 7.1 D3D11VA decoded first frame"
-                                        );
+                                match self.extract_frame() {
+                                    Ok(Some(decoded)) => {
+                                        if !self.logged_first_frame {
+                                            self.logged_first_frame = true;
+                                            let zero_copy = matches!(
+                                                decoded.source,
+                                                DecodedFrameSource::D3d11Texture { .. }
+                                            );
+                                            tracing::info!(
+                                                width = decoded.width,
+                                                height = decoded.height,
+                                                format = ?decoded.format,
+                                                d3d11_zero_copy = zero_copy,
+                                                "FFmpeg 7.1 D3D11VA decoded first frame"
+                                            );
+                                        }
+                                        latest = Some(decoded);
                                     }
-                                    latest = Some(decoded);
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        (api.av_frame_unref)(frame);
+                                        format_err = Some(err);
+                                        return 0;
+                                    }
                                 }
                                 (api.av_frame_unref)(frame);
                             }
@@ -892,6 +999,13 @@ impl FfmpegD3d11Decoder {
                 |msg| msg,
             );
 
+            if let Some(err) = format_err {
+                tracing::warn!(
+                    error = %err,
+                    "FFmpeg decoded frame failed strict pixel format whitelist; returning VideoDecodeFailed"
+                );
+                return Err(err);
+            }
             if let Some(recv_rc) = fatal_recv_rc {
                 tracing::warn!(
                     recv_rc,
@@ -913,10 +1027,10 @@ impl FfmpegD3d11Decoder {
         }
     }
 
-    unsafe fn extract_frame(&self) -> Option<DecodedVideoFrame> {
+    unsafe fn extract_frame(&self) -> Result<Option<DecodedVideoFrame>, NativePlayerError> {
         let f = &*self.frame;
         if f.width <= 0 || f.height <= 0 {
-            return None;
+            return Ok(None);
         }
         let width = f.width as u32;
         let height = f.height as u32;
@@ -931,200 +1045,249 @@ impl FfmpegD3d11Decoder {
             _ => ColorMatrix::Bt709,
         };
 
-        // Zero-copy D3D11VA hardware surface path (`AV_PIX_FMT_D3D11`).
-        if f.format == self.api.pix_fmt_d3d11 {
-            let tex_raw = f.data[0] as *mut c_void;
-            if tex_raw.is_null() {
-                return None;
-            }
-            let slice_idx = f.data[1] as usize as u32;
-            let borrowed = ID3D11Texture2D::from_raw_borrowed(&tex_raw)?;
-            let texture = borrowed.clone();
-
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            texture.GetDesc(&mut desc);
-            let format = if desc.Format == DXGI_FORMAT_P010 {
-                FramePixelFormat::P010
-            } else {
-                FramePixelFormat::Nv12
-            };
-
-            let cloned_frame = (self.api.av_frame_clone)(self.frame);
-            if cloned_frame.is_null() {
-                return None;
-            }
-
-            return Some(DecodedVideoFrame {
-                width,
-                height,
-                format,
-                color_matrix,
-                color_range,
-                source: DecodedFrameSource::D3d11Texture {
-                    texture: SendD3d11Texture::new(texture),
-                    array_slice: slice_idx,
-                    _keep_alive: Box::new(FfmpegFrameKeepAlive {
-                        api: self.api,
-                        frame: cloned_frame,
-                    }),
-                },
-            });
-        }
-
-        // Software decode paths (NV12, P010LE, YUV420P, YUV420P10LE).
-        if f.format == self.api.pix_fmt_nv12 && !f.data[0].is_null() && !f.data[1].is_null() {
-            let y_stride = f.linesize[0].max(0) as usize;
-            let uv_stride = f.linesize[1].max(0) as usize;
-            let y_len = y_stride * height as usize;
-            let uv_len = uv_stride * ((height as usize + 1) / 2);
-            let y_plane = std::slice::from_raw_parts(f.data[0], y_len).to_vec();
-            let uv_plane = std::slice::from_raw_parts(f.data[1], uv_len).to_vec();
-            return Some(DecodedVideoFrame {
-                width,
-                height,
-                format: FramePixelFormat::Nv12,
-                color_matrix,
-                color_range,
-                source: DecodedFrameSource::CpuPlanes {
-                    y_plane,
-                    y_stride,
-                    uv_plane,
-                    uv_stride,
-                },
-            });
-        }
-
-        if f.format == self.api.pix_fmt_p010le && !f.data[0].is_null() && !f.data[1].is_null() {
-            let y_stride = f.linesize[0].max(0) as usize;
-            let uv_stride = f.linesize[1].max(0) as usize;
-            let y_len = y_stride * height as usize;
-            let uv_len = uv_stride * ((height as usize + 1) / 2);
-            let y_plane = std::slice::from_raw_parts(f.data[0], y_len).to_vec();
-            let uv_plane = std::slice::from_raw_parts(f.data[1], uv_len).to_vec();
-            return Some(DecodedVideoFrame {
-                width,
-                height,
-                format: FramePixelFormat::P010,
-                color_matrix,
-                color_range,
-                source: DecodedFrameSource::CpuPlanes {
-                    y_plane,
-                    y_stride,
-                    uv_plane,
-                    uv_stride,
-                },
-            });
-        }
-
-        if f.format == self.api.pix_fmt_yuv420p
-            && !f.data[0].is_null()
-            && !f.data[1].is_null()
-            && !f.data[2].is_null()
-        {
-            let w = width as usize;
-            let h = height as usize;
-            let uv_w = (w + 1) / 2;
-            let uv_h = (h + 1) / 2;
-            let y_src_stride = f.linesize[0].max(0) as usize;
-            let u_src_stride = f.linesize[1].max(0) as usize;
-            let v_src_stride = f.linesize[2].max(0) as usize;
-
-            let mut y_plane = vec![0u8; w * h];
-            for row in 0..h {
-                ptr::copy_nonoverlapping(
-                    f.data[0].add(row * y_src_stride),
-                    y_plane.as_mut_ptr().add(row * w),
-                    w.min(y_src_stride),
-                );
-            }
-            let mut uv_plane = vec![128u8; uv_w * 2 * uv_h];
-            for row in 0..uv_h {
-                let u_row = std::slice::from_raw_parts(f.data[1].add(row * u_src_stride), uv_w);
-                let v_row = std::slice::from_raw_parts(f.data[2].add(row * v_src_stride), uv_w);
-                let dst = &mut uv_plane[row * uv_w * 2..(row + 1) * uv_w * 2];
-                for x in 0..uv_w {
-                    dst[x * 2] = u_row[x];
-                    dst[x * 2 + 1] = v_row[x];
+        match validate_ffmpeg_pixel_format(f.format, self.api.pixel_format_ids())? {
+            // Zero-copy D3D11VA hardware surface path (`AV_PIX_FMT_D3D11`).
+            ClassifiedFfmpegPixelFormat::D3d11Hardware => {
+                let tex_raw = f.data[0] as *mut c_void;
+                if tex_raw.is_null() {
+                    return Err(NativePlayerError::VideoDecodeFailed(
+                        "FFmpeg D3D11VA frame has null ID3D11Texture2D pointer".to_string(),
+                    ));
                 }
-            }
-            return Some(DecodedVideoFrame {
-                width,
-                height,
-                format: FramePixelFormat::Nv12,
-                color_matrix,
-                color_range,
-                source: DecodedFrameSource::CpuPlanes {
-                    y_plane,
-                    y_stride: w,
-                    uv_plane,
-                    uv_stride: uv_w * 2,
-                },
-            });
-        }
+                let slice_idx = f.data[1] as usize as u32;
+                let borrowed = ID3D11Texture2D::from_raw_borrowed(&tex_raw).ok_or_else(|| {
+                    NativePlayerError::VideoDecodeFailed(
+                        "FFmpeg D3D11VA frame texture pointer could not be borrowed".to_string(),
+                    )
+                })?;
+                let texture = borrowed.clone();
 
-        if f.format == self.api.pix_fmt_yuv420p10le
-            && !f.data[0].is_null()
-            && !f.data[1].is_null()
-            && !f.data[2].is_null()
-        {
-            let w = width as usize;
-            let h = height as usize;
-            let uv_w = (w + 1) / 2;
-            let uv_h = (h + 1) / 2;
-            let y_src_stride = f.linesize[0].max(0) as usize;
-            let u_src_stride = f.linesize[1].max(0) as usize;
-            let v_src_stride = f.linesize[2].max(0) as usize;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                let format = validate_dxgi_video_format(desc.Format)?;
 
-            // Convert LSB 10-bit YUV420P10LE to MSB-aligned P010 (shift left by 6).
-            let mut y_plane = vec![0u8; w * 2 * h];
-            for row in 0..h {
-                let src = std::slice::from_raw_parts(
-                    f.data[0].add(row * y_src_stride) as *const u16,
-                    w,
-                );
-                let dst = std::slice::from_raw_parts_mut(
-                    y_plane.as_mut_ptr().add(row * w * 2) as *mut u16,
-                    w,
-                );
-                for x in 0..w {
-                    dst[x] = src[x] << 6;
+                let cloned_frame = (self.api.av_frame_clone)(self.frame);
+                if cloned_frame.is_null() {
+                    return Err(NativePlayerError::VideoDecodeFailed(
+                        "av_frame_clone returned NULL for D3D11VA surface".to_string(),
+                    ));
                 }
-            }
-            let mut uv_plane = vec![0u8; uv_w * 4 * uv_h];
-            for row in 0..uv_h {
-                let u_row = std::slice::from_raw_parts(
-                    f.data[1].add(row * u_src_stride) as *const u16,
-                    uv_w,
-                );
-                let v_row = std::slice::from_raw_parts(
-                    f.data[2].add(row * v_src_stride) as *const u16,
-                    uv_w,
-                );
-                let dst = std::slice::from_raw_parts_mut(
-                    uv_plane.as_mut_ptr().add(row * uv_w * 4) as *mut u16,
-                    uv_w * 2,
-                );
-                for x in 0..uv_w {
-                    dst[x * 2] = u_row[x] << 6;
-                    dst[x * 2 + 1] = v_row[x] << 6;
-                }
-            }
-            return Some(DecodedVideoFrame {
-                width,
-                height,
-                format: FramePixelFormat::P010,
-                color_matrix,
-                color_range,
-                source: DecodedFrameSource::CpuPlanes {
-                    y_plane,
-                    y_stride: w * 2,
-                    uv_plane,
-                    uv_stride: uv_w * 4,
-                },
-            });
-        }
 
-        None
+                Ok(Some(DecodedVideoFrame {
+                    width,
+                    height,
+                    format,
+                    color_matrix,
+                    color_range,
+                    source: DecodedFrameSource::D3d11Texture {
+                        texture: SendD3d11Texture::new(texture),
+                        array_slice: slice_idx,
+                        _keep_alive: Box::new(FfmpegFrameKeepAlive {
+                            api: self.api,
+                            frame: cloned_frame,
+                        }),
+                    },
+                }))
+            }
+
+            // Whitelisted software decode paths (NV12, P010LE, YUV420P, YUV420P10LE).
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::Nv12) => {
+                let w = width as usize;
+                let h = height as usize;
+                let uv_w = (w + 1) / 2;
+                let uv_h = (h + 1) / 2;
+                let y_stride = f.linesize[0].max(0) as usize;
+                let uv_stride = f.linesize[1].max(0) as usize;
+                if f.data[0].is_null()
+                    || f.data[1].is_null()
+                    || y_stride < w
+                    || uv_stride < uv_w * 2
+                {
+                    return Err(NativePlayerError::VideoDecodeFailed(
+                        "FFmpeg NV12 software frame has invalid plane pointer or stride".to_string(),
+                    ));
+                }
+                let y_len = y_stride * h;
+                let uv_len = uv_stride * uv_h;
+                let y_plane = std::slice::from_raw_parts(f.data[0], y_len).to_vec();
+                let uv_plane = std::slice::from_raw_parts(f.data[1], uv_len).to_vec();
+                Ok(Some(DecodedVideoFrame {
+                    width,
+                    height,
+                    format: FramePixelFormat::Nv12,
+                    color_matrix,
+                    color_range,
+                    source: DecodedFrameSource::CpuPlanes {
+                        y_plane,
+                        y_stride,
+                        uv_plane,
+                        uv_stride,
+                    },
+                }))
+            }
+
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::P010Le) => {
+                let w = width as usize;
+                let h = height as usize;
+                let uv_w = (w + 1) / 2;
+                let uv_h = (h + 1) / 2;
+                let y_stride = f.linesize[0].max(0) as usize;
+                let uv_stride = f.linesize[1].max(0) as usize;
+                if f.data[0].is_null()
+                    || f.data[1].is_null()
+                    || y_stride < w * 2
+                    || uv_stride < uv_w * 4
+                {
+                    return Err(NativePlayerError::VideoDecodeFailed(
+                        "FFmpeg P010LE software frame has invalid plane pointer or stride"
+                            .to_string(),
+                    ));
+                }
+                let y_len = y_stride * h;
+                let uv_len = uv_stride * uv_h;
+                let y_plane = std::slice::from_raw_parts(f.data[0], y_len).to_vec();
+                let uv_plane = std::slice::from_raw_parts(f.data[1], uv_len).to_vec();
+                Ok(Some(DecodedVideoFrame {
+                    width,
+                    height,
+                    format: FramePixelFormat::P010,
+                    color_matrix,
+                    color_range,
+                    source: DecodedFrameSource::CpuPlanes {
+                        y_plane,
+                        y_stride,
+                        uv_plane,
+                        uv_stride,
+                    },
+                }))
+            }
+
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::Yuv420p) => {
+                let w = width as usize;
+                let h = height as usize;
+                let uv_w = (w + 1) / 2;
+                let uv_h = (h + 1) / 2;
+                let y_src_stride = f.linesize[0].max(0) as usize;
+                let u_src_stride = f.linesize[1].max(0) as usize;
+                let v_src_stride = f.linesize[2].max(0) as usize;
+                if f.data[0].is_null()
+                    || f.data[1].is_null()
+                    || f.data[2].is_null()
+                    || y_src_stride < w
+                    || u_src_stride < uv_w
+                    || v_src_stride < uv_w
+                {
+                    return Err(NativePlayerError::VideoDecodeFailed(
+                        "FFmpeg YUV420P software frame has invalid plane pointer or stride"
+                            .to_string(),
+                    ));
+                }
+
+                let mut y_plane = vec![0u8; w * h];
+                for row in 0..h {
+                    ptr::copy_nonoverlapping(
+                        f.data[0].add(row * y_src_stride),
+                        y_plane.as_mut_ptr().add(row * w),
+                        w,
+                    );
+                }
+                let mut uv_plane = vec![128u8; uv_w * 2 * uv_h];
+                for row in 0..uv_h {
+                    let u_row =
+                        std::slice::from_raw_parts(f.data[1].add(row * u_src_stride), uv_w);
+                    let v_row =
+                        std::slice::from_raw_parts(f.data[2].add(row * v_src_stride), uv_w);
+                    let dst = &mut uv_plane[row * uv_w * 2..(row + 1) * uv_w * 2];
+                    for x in 0..uv_w {
+                        dst[x * 2] = u_row[x];
+                        dst[x * 2 + 1] = v_row[x];
+                    }
+                }
+                Ok(Some(DecodedVideoFrame {
+                    width,
+                    height,
+                    format: FramePixelFormat::Nv12,
+                    color_matrix,
+                    color_range,
+                    source: DecodedFrameSource::CpuPlanes {
+                        y_plane,
+                        y_stride: w,
+                        uv_plane,
+                        uv_stride: uv_w * 2,
+                    },
+                }))
+            }
+
+            ClassifiedFfmpegPixelFormat::Software(SupportedSwPixelFormat::Yuv420p10Le) => {
+                let w = width as usize;
+                let h = height as usize;
+                let uv_w = (w + 1) / 2;
+                let uv_h = (h + 1) / 2;
+                let y_src_stride = f.linesize[0].max(0) as usize;
+                let u_src_stride = f.linesize[1].max(0) as usize;
+                let v_src_stride = f.linesize[2].max(0) as usize;
+                if f.data[0].is_null()
+                    || f.data[1].is_null()
+                    || f.data[2].is_null()
+                    || y_src_stride < w * 2
+                    || u_src_stride < uv_w * 2
+                    || v_src_stride < uv_w * 2
+                {
+                    return Err(NativePlayerError::VideoDecodeFailed(
+                        "FFmpeg YUV420P10LE software frame has invalid plane pointer or stride"
+                            .to_string(),
+                    ));
+                }
+
+                // Convert LSB 10-bit YUV420P10LE to MSB-aligned P010 (shift left by 6).
+                let mut y_plane = vec![0u8; w * 2 * h];
+                for row in 0..h {
+                    let src = std::slice::from_raw_parts(
+                        f.data[0].add(row * y_src_stride) as *const u16,
+                        w,
+                    );
+                    let dst = std::slice::from_raw_parts_mut(
+                        y_plane.as_mut_ptr().add(row * w * 2) as *mut u16,
+                        w,
+                    );
+                    for x in 0..w {
+                        dst[x] = src[x] << 6;
+                    }
+                }
+                let mut uv_plane = vec![0u8; uv_w * 4 * uv_h];
+                for row in 0..uv_h {
+                    let u_row = std::slice::from_raw_parts(
+                        f.data[1].add(row * u_src_stride) as *const u16,
+                        uv_w,
+                    );
+                    let v_row = std::slice::from_raw_parts(
+                        f.data[2].add(row * v_src_stride) as *const u16,
+                        uv_w,
+                    );
+                    let dst = std::slice::from_raw_parts_mut(
+                        uv_plane.as_mut_ptr().add(row * uv_w * 4) as *mut u16,
+                        uv_w * 2,
+                    );
+                    for x in 0..uv_w {
+                        dst[x * 2] = u_row[x] << 6;
+                        dst[x * 2 + 1] = v_row[x] << 6;
+                    }
+                }
+                Ok(Some(DecodedVideoFrame {
+                    width,
+                    height,
+                    format: FramePixelFormat::P010,
+                    color_matrix,
+                    color_range,
+                    source: DecodedFrameSource::CpuPlanes {
+                        y_plane,
+                        y_stride: w * 2,
+                        uv_plane,
+                        uv_stride: uv_w * 4,
+                    },
+                }))
+            }
+        }
     }
 
     fn flush(&mut self) {
@@ -1842,7 +2005,7 @@ impl MfH264Core {
             match res {
                 Ok(()) => {
                     if let Some(s) = out_sample {
-                        if let Some(frame) = self.extract_mf_sample(s) {
+                        if let Some(frame) = self.extract_mf_sample(s)? {
                             latest = Some(frame);
                         }
                     }
@@ -1874,11 +2037,16 @@ impl MfH264Core {
         Ok(latest)
     }
 
-    unsafe fn extract_mf_sample(&self, sample: IMFSample) -> Option<DecodedVideoFrame> {
-        let buffer: IMFMediaBuffer = sample
+    unsafe fn extract_mf_sample(
+        &self,
+        sample: IMFSample,
+    ) -> Result<Option<DecodedVideoFrame>, NativePlayerError> {
+        let Ok(buffer) = sample
             .GetBufferByIndex(0)
             .or_else(|_| sample.ConvertToContiguousBuffer())
-            .ok()?;
+        else {
+            return Ok(None);
+        };
 
         // Zero-copy DXGI path when MF decoded directly onto our D3D11 device.
         if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>() {
@@ -1892,6 +2060,7 @@ impl MfH264Core {
                 let slice_idx = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 texture.GetDesc(&mut desc);
+                let format = validate_dxgi_video_format(desc.Format)?;
                 let w = if self.width > 0 {
                     self.width
                 } else {
@@ -1902,10 +2071,10 @@ impl MfH264Core {
                 } else {
                     desc.Height
                 };
-                return Some(DecodedVideoFrame {
+                return Ok(Some(DecodedVideoFrame {
                     width: w,
                     height: h,
-                    format: FramePixelFormat::Nv12,
+                    format,
                     color_matrix: ColorMatrix::Bt709,
                     color_range: ColorRange::Limited,
                     source: DecodedFrameSource::D3d11Texture {
@@ -1913,7 +2082,7 @@ impl MfH264Core {
                         array_slice: slice_idx,
                         _keep_alive: Box::new(MfSampleKeepAlive(sample)),
                     },
-                });
+                }));
             }
         }
 
@@ -1932,7 +2101,7 @@ impl MfH264Core {
                 let y_plane = std::slice::from_raw_parts(scan0, y_len).to_vec();
                 let uv_plane = std::slice::from_raw_parts(scan0.add(y_len), uv_len).to_vec();
                 let _ = buf2d.Unlock2D();
-                return Some(DecodedVideoFrame {
+                return Ok(Some(DecodedVideoFrame {
                     width: w as u32,
                     height: h as u32,
                     format: FramePixelFormat::Nv12,
@@ -1944,7 +2113,7 @@ impl MfH264Core {
                         uv_plane,
                         uv_stride: stride,
                     },
-                });
+                }));
             }
         }
 
@@ -1973,10 +2142,10 @@ impl MfH264Core {
                 None
             };
             let _ = buffer.Unlock();
-            return frame;
+            return Ok(frame);
         }
 
-        None
+        Ok(None)
     }
 
     fn flush(&mut self) {

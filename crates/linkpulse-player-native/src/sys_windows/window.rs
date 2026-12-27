@@ -18,8 +18,10 @@
 //!   device generation so the video decoder automatically requests a fresh IDR keyframe.
 
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
@@ -42,6 +44,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, KillTimer,
@@ -52,12 +55,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LR_SHARED, MSG, PM_NOREMOVE, PM_REMOVE, SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE,
     WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYFIRST,
+    WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
 };
 
 use crate::geometry::map_view_point_to_video;
@@ -260,6 +263,202 @@ impl AbsoluteMouseState {
     }
 }
 
+/// Action chosen when the canonical escape chord (`Ctrl+Alt+Shift+Q`) fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscapeChordOutcome {
+    UnlockMouse,
+    ExitFullscreen,
+    Disconnect,
+}
+
+/// Progressive escape-chord decision:
+/// 1. If relative mouse lock is active, release mouse lock first.
+/// 2. Else if borderless fullscreen is active, exit fullscreen.
+/// 3. Else (already unlocked and windowed), trigger session disconnect.
+#[inline]
+pub(crate) const fn decide_escape_chord_outcome(
+    mouse_locked: bool,
+    fullscreen: bool,
+) -> EscapeChordOutcome {
+    if mouse_locked {
+        EscapeChordOutcome::UnlockMouse
+    } else if fullscreen {
+        EscapeChordOutcome::ExitFullscreen
+    } else {
+        EscapeChordOutcome::Disconnect
+    }
+}
+
+/// Native file-drop integration backend bound to the Win32 GPU streaming window.
+///
+/// `WmDropFiles` uses `DragAcceptFiles` + `WM_DROPFILES` (`DragQueryFileW` / `DragFinish`) for
+/// zero-COM-overhead Explorer local file drops. `OleDropTarget` is reserved so the player can be
+/// smoothly upgraded to COM OLE `IDropTarget` (`RegisterDragDrop` / `CF_HDROP` / drag-over hover
+/// feedback) without changing `NativePlayerConfig.on_file_drop` or introducing any networking into
+/// the player crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDropBackend {
+    WmDropFiles,
+    #[allow(dead_code)]
+    OleDropTarget,
+}
+
+/// Normalized local file-drop event emitted by any `NativeFileDropTarget` backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeFileDropPayload {
+    pub paths: Vec<PathBuf>,
+    pub backend: FileDropBackend,
+}
+
+/// Window-bound native file-drop target contract designed for smooth `WM_DROPFILES` ->
+/// OLE `IDropTarget` upgrade.
+pub(crate) trait NativeFileDropTarget {
+    #[allow(dead_code)]
+    fn backend(&self) -> FileDropBackend;
+    fn on_wm_dropfiles(&self, wparam: WPARAM) -> Option<NativeFileDropPayload>;
+    fn detach(&mut self);
+}
+
+/// Parses a single UTF-16 path buffer (stopping at the first NUL terminator) into a lossless
+/// Windows `PathBuf`, returning `None` if empty.
+pub fn parse_utf16_drop_path(wide: &[u16]) -> Option<PathBuf> {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&wide[..len])))
+}
+
+/// Parses a Win32 `DROPFILES` double-NUL-terminated UTF-16 path list (shared format for both
+/// `HDROP` and future OLE `IDropTarget` `CF_HDROP` `STGMEDIUM` payloads).
+pub fn parse_hdrop_double_nul_utf16_list(wide: &[u16]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut start = 0usize;
+    while start < wide.len() {
+        let end = wide[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|rel| start + rel)
+            .unwrap_or(wide.len());
+        if end == start {
+            // Double-NUL sentinel reached.
+            break;
+        }
+        if let Some(path) = parse_utf16_drop_path(&wide[start..end]) {
+            paths.push(path);
+        }
+        start = end + 1;
+    }
+    paths
+}
+
+struct ScopeFinish<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for ScopeFinish<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// Executes the two-phase Win32 `DragQueryFileW` protocol (`index = 0xFFFF_FFFF` for count,
+/// `buf = None` for UTF-16 code-unit count, `buf = Some(slice)` to copy characters) and guarantees
+/// `finish` (`DragFinish`) runs exactly once on every exit path.
+pub(crate) fn extract_paths_with_query<Q, F>(mut query: Q, finish: F) -> Vec<PathBuf>
+where
+    Q: FnMut(u32, Option<&mut [u16]>) -> u32,
+    F: FnOnce(),
+{
+    let _finish_guard = ScopeFinish(Some(finish));
+    let count = query(u32::MAX, None);
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let mut paths = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let char_len = query(idx, None) as usize;
+        if char_len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; char_len + 1];
+        let copied = query(idx, Some(&mut buf)) as usize;
+        if copied == 0 {
+            continue;
+        }
+        let usable = copied.min(buf.len());
+        if let Some(path) = parse_utf16_drop_path(&buf[..usable]) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Reads all UTF-16 local file paths from a Win32 `HDROP` handle via `DragQueryFileW` and always
+/// releases the handle via `DragFinish`.
+pub(crate) unsafe fn query_hdrop_paths(hdrop: HDROP) -> Vec<PathBuf> {
+    if hdrop.0.is_null() {
+        return Vec::new();
+    }
+    extract_paths_with_query(
+        |idx, buf| DragQueryFileW(hdrop, idx, buf),
+        || DragFinish(hdrop),
+    )
+}
+
+/// `WM_DROPFILES` implementation of `NativeFileDropTarget` backed by `DragAcceptFiles`.
+struct WmDropFilesTarget {
+    hwnd: HWND,
+    attached: bool,
+}
+
+impl WmDropFilesTarget {
+    fn attach(hwnd: HWND) -> Self {
+        unsafe {
+            DragAcceptFiles(hwnd, true);
+        }
+        Self {
+            hwnd,
+            attached: true,
+        }
+    }
+}
+
+impl NativeFileDropTarget for WmDropFilesTarget {
+    fn backend(&self) -> FileDropBackend {
+        FileDropBackend::WmDropFiles
+    }
+
+    fn on_wm_dropfiles(&self, wparam: WPARAM) -> Option<NativeFileDropPayload> {
+        let hdrop = HDROP(wparam.0 as *mut c_void);
+        let paths = unsafe { query_hdrop_paths(hdrop) };
+        if paths.is_empty() {
+            None
+        } else {
+            Some(NativeFileDropPayload {
+                paths,
+                backend: FileDropBackend::WmDropFiles,
+            })
+        }
+    }
+
+    fn detach(&mut self) {
+        if self.attached {
+            self.attached = false;
+            unsafe {
+                DragAcceptFiles(self.hwnd, false);
+            }
+        }
+    }
+}
+
+impl Drop for WmDropFilesTarget {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
 /// Shared cross-thread state synchronized between `WindowsPlayerInner` and the Win32 UI thread.
 pub(crate) struct SharedWindowState {
     pub closed: AtomicBool,
@@ -271,11 +470,13 @@ pub(crate) struct SharedWindowState {
     pub rtt_ms: AtomicU32,
     pub fps: AtomicU32,
     pub rendered_frames: Arc<AtomicU64>,
+    pub first_frame_presented: Arc<AtomicBool>,
     pub device_generation: AtomicU64,
     pub active_device: Mutex<Option<SendD3d11Device>>,
     pub latest_frame: Mutex<Option<DecodedVideoFrame>>,
     pub on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync>,
     pub on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync>,
+    pub on_file_drop: Option<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
     pub device_name: String,
     window_closed_emitted: AtomicBool,
 }
@@ -292,11 +493,13 @@ impl SharedWindowState {
             rtt_ms: AtomicU32::new(0),
             fps: AtomicU32::new(config.fps),
             rendered_frames: Arc::new(AtomicU64::new(0)),
+            first_frame_presented: Arc::new(AtomicBool::new(false)),
             device_generation: AtomicU64::new(0),
             active_device: Mutex::new(None),
             latest_frame: Mutex::new(None),
             on_input: config.on_input,
             on_control: config.on_control,
+            on_file_drop: config.on_file_drop,
             device_name: config.device_name,
             window_closed_emitted: AtomicBool::new(false),
         }
@@ -316,6 +519,15 @@ impl SharedWindowState {
             (self.on_control)(ev);
         } else if !self.closed.load(Ordering::Acquire) {
             (self.on_control)(ev);
+        }
+    }
+
+    pub(crate) fn emit_file_drop(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(ref on_file_drop) = self.on_file_drop {
+            on_file_drop(paths);
         }
     }
 }
@@ -357,6 +569,7 @@ enum WindowAction {
 struct PostActions {
     capture: CaptureAction,
     window: WindowAction,
+    dropped_files: Option<Vec<PathBuf>>,
 }
 
 impl PostActions {
@@ -364,6 +577,7 @@ impl PostActions {
         Self {
             capture: CaptureAction::None,
             window: WindowAction::None,
+            dropped_files: None,
         }
     }
 
@@ -371,6 +585,7 @@ impl PostActions {
         Self {
             capture: CaptureAction::None,
             window,
+            dropped_files: None,
         }
     }
 
@@ -378,6 +593,15 @@ impl PostActions {
         Self {
             capture,
             window: WindowAction::None,
+            dropped_files: None,
+        }
+    }
+
+    const fn file_drop(paths: Vec<PathBuf>) -> Self {
+        Self {
+            capture: CaptureAction::None,
+            window: WindowAction::None,
+            dropped_files: Some(paths),
         }
     }
 }
@@ -388,6 +612,7 @@ struct WindowRuntime {
     shared: Arc<SharedWindowState>,
     renderer: D3d11Renderer,
     input: Win32InputManager,
+    file_drop: Box<dyn NativeFileDropTarget>,
     mouse_state: AbsoluteMouseState,
     hud_hover: HudHoverController,
     hud_state: HudRenderState,
@@ -644,11 +869,18 @@ impl WindowRuntime {
         self.input.release_pressed_keys(|ev| shared.emit_input(ev));
 
         let mut window_action = WindowAction::None;
-        if self.input.is_mouse_locked() {
-            self.input.set_mouse_lock(false);
-            self.sync_hook_state();
-        } else if self.fullscreen {
-            window_action = self.prepare_toggle_borderless_fullscreen();
+        match decide_escape_chord_outcome(self.input.is_mouse_locked(), self.fullscreen) {
+            EscapeChordOutcome::UnlockMouse => {
+                self.input.set_mouse_lock(false);
+                self.sync_hook_state();
+            }
+            EscapeChordOutcome::ExitFullscreen => {
+                window_action = self.prepare_toggle_borderless_fullscreen();
+            }
+            EscapeChordOutcome::Disconnect => {
+                self.shared.emit_control(PlayerControlEvent::Disconnect);
+                return PostActions::none();
+            }
         }
         self.hud_hover.nudge_reveal(2.0);
         self.ensure_hud_timer();
@@ -926,6 +1158,7 @@ impl WindowRuntime {
                     PostActions {
                         capture,
                         window: WindowAction::DestroyWindow,
+                        dropped_files: None,
                     },
                 )
             }
@@ -1368,6 +1601,14 @@ impl WindowRuntime {
                 (None, PostActions::none())
             }
 
+            WM_DROPFILES => {
+                let actions = match self.file_drop.on_wm_dropfiles(wparam) {
+                    Some(payload) => PostActions::file_drop(payload.paths),
+                    None => PostActions::none(),
+                };
+                (Some(LRESULT(0)), actions)
+            }
+
             WM_CLOSE => {
                 self.shared.closed.store(true, Ordering::Release);
                 let capture = self.release_mouse_capture_and_buttons(true);
@@ -1380,11 +1621,13 @@ impl WindowRuntime {
                     PostActions {
                         capture,
                         window: WindowAction::DestroyWindow,
+                        dropped_files: None,
                     },
                 )
             }
 
             WM_DESTROY => {
+                self.file_drop.detach();
                 if self.hud_timer_active {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), HUD_TIMER_ID);
@@ -1503,6 +1746,16 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
                 rt.apply_cursor_for_current_pos();
                 rt.render_now(true);
             });
+        }
+    }
+
+    if let Some(paths) = actions.dropped_files {
+        let mut shared_opt = None;
+        with_runtime(hwnd, |rt| {
+            shared_opt = Some(Arc::clone(&rt.shared));
+        });
+        if let Some(shared) = shared_opt {
+            shared.emit_file_drop(paths);
         }
     }
 }
@@ -1776,12 +2029,15 @@ fn run_ui_thread(
     let client_w = (client_rc.right - client_rc.left).max(1) as u32;
     let client_h = (client_rc.bottom - client_rc.top).max(1) as u32;
 
-    let renderer = match D3d11Renderer::new(
+    let shared_for_present = Arc::clone(&shared);
+    let renderer = match D3d11Renderer::new_with_control(
         hwnd,
         client_w,
         client_h,
         dpi as f32,
         Arc::clone(&shared.rendered_frames),
+        Arc::clone(&shared.first_frame_presented),
+        Some(Arc::new(move |ev| shared_for_present.emit_control(ev))),
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -1792,6 +2048,10 @@ fn run_ui_thread(
             return;
         }
     };
+
+    // Enable native Explorer drag-and-drop (`DragAcceptFiles(hwnd, true)`) via the
+    // `NativeFileDropTarget` abstraction so future OLE `IDropTarget` upgrades stay drop-in.
+    let file_drop: Box<dyn NativeFileDropTarget> = Box::new(WmDropFilesTarget::attach(hwnd));
 
     let shared_device = renderer.shared_device();
     if let Ok(mut guard) = shared.active_device.lock() {
@@ -1814,6 +2074,7 @@ fn run_ui_thread(
         shared: Arc::clone(&shared),
         renderer,
         input: Win32InputManager::new(hwnd),
+        file_drop,
         mouse_state: AbsoluteMouseState::new(),
         hud_hover,
         hud_state,
