@@ -22,7 +22,7 @@ use std::{
 use chrono::Utc;
 use linkpulse_core::{
     compute_spki_sha256_id_from_cert_pem,
-    foundation::{NoopTransferSink, TransferSink},
+    foundation::TransferSink,
     lan_pair::{fetch_lan_host_banner_pinned, redeem_lan_trust_code_pinned},
     redeem_envelope_context,
     storage::{CredentialStore, FileCredentialStore, PersistedState},
@@ -272,6 +272,22 @@ pub(crate) fn load_or_generate_vault_client_identity(
     Ok(identity)
 }
 
+const MAX_HOSTED_MEDIA_SESSIONS: usize = 256;
+
+/// Independent host-side active media session tracker record (C13).
+///
+/// Maps an authorized/paired/active hosted `session_id` to `(peer_device_id, peer_spki_sha256,
+/// host_client_uuid)` completely independently of whether `send-float` is enabled, visible, or
+/// populated, so `SessionGrantRevoked` ALWAYS terminates the hosted media session cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostedMediaSessionRecord {
+    pub(crate) session_id: Uuid,
+    pub(crate) peer_device_id: Option<String>,
+    pub(crate) peer_spki_sha256: Option<String>,
+    pub(crate) host_client_uuid: Option<String>,
+    pub(crate) recorded_at: chrono::DateTime<Utc>,
+}
+
 pub(crate) struct DesktopState {
     pub(crate) data_dir: PathBuf,
     pub(crate) engine: Arc<LinkPulseEngine>,
@@ -283,6 +299,7 @@ pub(crate) struct DesktopState {
     #[allow(dead_code)]
     pub(crate) transfer_sink: Arc<dyn TransferSink>,
     pub(crate) client_lock: Arc<prefs::ClientLockStore>,
+    pub(crate) hosted_media_sessions: Arc<Mutex<HashMap<Uuid, HostedMediaSessionRecord>>>,
     #[allow(dead_code)]
     pub(crate) business: Arc<business_commands::BusinessRuntime>,
 }
@@ -290,6 +307,31 @@ pub(crate) struct DesktopState {
 impl DesktopState {
     pub(crate) fn effective_close_to_tray(&self) -> Option<bool> {
         tray_lifecycle::effective_close_to_tray_preference(Some(&self.data_dir))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn record_hosted_media_session(
+        &self,
+        session_id: Uuid,
+        peer_device_id: Option<&str>,
+        peer_spki_sha256: Option<&str>,
+        host_client_uuid: Option<&str>,
+    ) -> bool {
+        record_hosted_media_session(
+            &self.hosted_media_sessions,
+            session_id,
+            peer_device_id,
+            peer_spki_sha256,
+            host_client_uuid,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn hosted_media_session(&self, session_id: Uuid) -> Option<HostedMediaSessionRecord> {
+        self.hosted_media_sessions
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).cloned())
     }
 }
 
@@ -455,6 +497,7 @@ async fn set_allow_remote(
                 let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
             }
             if !allow {
+                clear_hosted_media_sessions(&state.hosted_media_sessions);
                 state
                     .business
                     .send_float
@@ -747,19 +790,19 @@ async fn revoke_client(
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
     state.client_lock.require_unlocked()?;
-    if state
-        .business
-        .send_float
-        .gate_state()
-        .active_peer_id
-        .as_deref()
-        == Some(uuid.trim())
-    {
+    let trimmed_uuid = uuid.trim();
+    let float_gate = state.business.send_float.gate_state();
+    let float_matches = float_gate.active_peer_id.as_deref() == Some(trimmed_uuid)
+        || float_gate.session_id.is_some_and(|sid| {
+            hosted_media_session_matches_peer(&state.hosted_media_sessions, sid, trimmed_uuid)
+        });
+    if float_matches {
         state
             .business
             .send_float
             .on_session_ended_or_revoked(true, Some(&app_handle));
     }
+    remove_hosted_media_sessions_for_peer(&state.hosted_media_sessions, trimmed_uuid);
     match revoke_client_atomic(
         &uuid,
         &state.trust_store,
@@ -786,6 +829,7 @@ async fn revoke_client(
 #[tauri::command]
 async fn disconnect_host_session(
     uuid: Option<String>,
+    app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
     state.client_lock.require_unlocked()?;
@@ -793,7 +837,31 @@ async fn disconnect_host_session(
         .host_control
         .disconnect_session(uuid.as_deref())
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    match uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => {
+            let float_gate = state.business.send_float.gate_state();
+            let float_matches = float_gate.active_peer_id.as_deref() == Some(target)
+                || float_gate.session_id.is_some_and(|sid| {
+                    hosted_media_session_matches_peer(&state.hosted_media_sessions, sid, target)
+                });
+            remove_hosted_media_sessions_for_peer(&state.hosted_media_sessions, target);
+            if float_matches {
+                state
+                    .business
+                    .send_float
+                    .on_session_ended_or_revoked(false, Some(&app_handle));
+            }
+        }
+        None => {
+            clear_hosted_media_sessions(&state.hosted_media_sessions);
+            state
+                .business
+                .send_float
+                .on_session_ended_or_revoked(false, Some(&app_handle));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1522,13 +1590,14 @@ async fn process_silent_pair_pin_request(
 
 /// Promotes and verifies a newly same-account-paired engine client strictly by exact verified SPKI
 /// or known engine UUID, applying the intersected permission (never unconditionally escalating to
-/// `control_only`) and verifying read-back via `verify_client_permission`.
-async fn promote_and_verify_same_account_client(
+/// `control_only`), verifying read-back via `verify_client_permission`, and returning both the
+/// applied permission and the resolved host engine client UUID.
+async fn promote_and_verify_same_account_client_resolved(
     host_control: &dyn HostControlContract,
     trust_store: &TrustStore,
     pending: &SilentPairPendingEntry,
     known_engine_uuid: Option<&str>,
-) -> Result<Option<LinkPulsePermission>, String> {
+) -> Result<Option<(LinkPulsePermission, String)>, String> {
     let clients = host_control
         .list_clients()
         .await
@@ -1585,7 +1654,24 @@ async fn promote_and_verify_same_account_client(
         view_only = target_perm.is_view_only(),
         "Applied intersected same-account paired client permission and verified read-back"
     );
-    Ok(Some(target_perm))
+    Ok(Some((target_perm, matched.uuid.clone())))
+}
+
+#[cfg(test)]
+async fn promote_and_verify_same_account_client(
+    host_control: &dyn HostControlContract,
+    trust_store: &TrustStore,
+    pending: &SilentPairPendingEntry,
+    known_engine_uuid: Option<&str>,
+) -> Result<Option<LinkPulsePermission>, String> {
+    Ok(promote_and_verify_same_account_client_resolved(
+        host_control,
+        trust_store,
+        pending,
+        known_engine_uuid,
+    )
+    .await?
+    .map(|(perm, _)| perm))
 }
 
 /// Strictly selects a paired engine client for same-account post-pair permission promotion.
@@ -1746,14 +1832,232 @@ fn parse_pair_input(target_addr: Option<&str>, raw_code: &str) -> Result<ParsedP
     })
 }
 
-/// Builds the desktop `TransferSink` wiring:
-/// - Keeps `DesktopState.transfer_sink` populated (`NoopTransferSink`) ready for Wave 2 activation;
-/// - Passes `None` to `LiveStreamingController` while the placeholder sink is active so
-///   `NativePlayerConfig.on_file_drop` stays `None` and never exposes a broken drop target.
-#[allow(dead_code)]
-fn build_desktop_transfer_wiring() -> (Arc<dyn TransferSink>, Option<Arc<dyn TransferSink>>) {
-    let state_sink: Arc<dyn TransferSink> = Arc::new(NoopTransferSink);
-    (state_sink, None)
+/// Constructs [`business_commands::BusinessRuntime`] and wires its shared [`TransferSink`]
+/// onto [`EngineConfig::transfer_sink`] **before** [`LinkPulseEngine::start_with_store`] starts
+/// the unified `:48191` host bus listener (C11).
+///
+/// Guarantees the production `:48191` host bus (including `ClipboardModule` file handoff),
+/// `DesktopState.transfer_sink`, and `LiveStreamingController` share the exact same live
+/// `TransferSink` from startup with ZERO `NoopTransferSink` fallback.
+fn attach_business_runtime_transfer_sink(
+    config: &mut EngineConfig,
+    data_dir: PathBuf,
+) -> (
+    Arc<business_commands::BusinessRuntime>,
+    Arc<dyn TransferSink>,
+    Option<Arc<dyn TransferSink>>,
+) {
+    let business = Arc::new(business_commands::BusinessRuntime::new(data_dir));
+    let (transfer_sink, active_file_drop_sink) = business.transfer_wiring();
+    config.transfer_sink = Some(Arc::clone(&transfer_sink));
+    (business, transfer_sink, active_file_drop_sink)
+}
+
+fn normalize_opt_nonempty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Records or enriches an independent host-side active media session record (C13).
+/// Rejects nil `session_id` fail-closed and bounds stored entries to `MAX_HOSTED_MEDIA_SESSIONS`.
+pub(crate) fn record_hosted_media_session(
+    tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    session_id: Uuid,
+    peer_device_id: Option<&str>,
+    peer_spki_sha256: Option<&str>,
+    host_client_uuid: Option<&str>,
+) -> bool {
+    if session_id.is_nil() {
+        return false;
+    }
+    let norm_peer = normalize_opt_nonempty(peer_device_id);
+    let norm_spki = normalize_opt_nonempty(peer_spki_sha256).map(|s| s.to_ascii_lowercase());
+    let norm_uuid = normalize_opt_nonempty(host_client_uuid);
+    if norm_peer.is_none() && norm_spki.is_none() && norm_uuid.is_none() {
+        return false;
+    }
+
+    let Ok(mut guard) = tracker.lock() else {
+        return false;
+    };
+    let now = Utc::now();
+    if let Some(existing) = guard.get_mut(&session_id) {
+        if norm_peer.is_some() {
+            existing.peer_device_id = norm_peer;
+        }
+        if norm_spki.is_some() {
+            existing.peer_spki_sha256 = norm_spki;
+        }
+        if norm_uuid.is_some() {
+            existing.host_client_uuid = norm_uuid;
+        }
+        existing.recorded_at = now;
+        return true;
+    }
+
+    if guard.len() >= MAX_HOSTED_MEDIA_SESSIONS {
+        if let Some(oldest_sid) = guard
+            .iter()
+            .min_by_key(|(_, rec)| rec.recorded_at)
+            .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_sid);
+        }
+    }
+    guard.insert(
+        session_id,
+        HostedMediaSessionRecord {
+            session_id,
+            peer_device_id: norm_peer,
+            peer_spki_sha256: norm_spki,
+            host_client_uuid: norm_uuid,
+            recorded_at: now,
+        },
+    );
+    true
+}
+
+fn take_hosted_media_session(
+    tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    session_id: Uuid,
+) -> Option<HostedMediaSessionRecord> {
+    tracker.lock().ok()?.remove(&session_id)
+}
+
+fn hosted_media_session_matches_peer(
+    tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    session_id: Uuid,
+    identifier: &str,
+) -> bool {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() || session_id.is_nil() {
+        return false;
+    }
+    let Ok(guard) = tracker.lock() else {
+        return false;
+    };
+    guard.get(&session_id).is_some_and(|rec| {
+        rec.host_client_uuid.as_deref() == Some(trimmed)
+            || rec.peer_device_id.as_deref() == Some(trimmed)
+            || rec
+                .peer_spki_sha256
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
+    })
+}
+
+fn remove_hosted_media_sessions_for_peer(
+    tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    identifier: &str,
+) {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = tracker.lock() {
+        guard.retain(|_, rec| {
+            let uuid_match = rec.host_client_uuid.as_deref() == Some(trimmed);
+            let dev_match = rec.peer_device_id.as_deref() == Some(trimmed);
+            let spki_match = rec
+                .peer_spki_sha256
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(trimmed));
+            !(uuid_match || dev_match || spki_match)
+        });
+    }
+}
+
+fn clear_hosted_media_sessions(tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>) {
+    if let Ok(mut guard) = tracker.lock() {
+        guard.clear();
+    }
+}
+
+/// Resolves a concrete host engine client UUID for an independent [`HostedMediaSessionRecord`],
+/// checking the recorded `host_client_uuid`, `TrustStore`, and live `host_control.list_clients()`.
+async fn resolve_hosted_client_uuid_for_record(
+    record: &HostedMediaSessionRecord,
+    trust_store: &TrustStore,
+    host_control: &dyn HostControlContract,
+) -> Option<String> {
+    if let Some(uuid) = record
+        .host_client_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(uuid.to_string());
+    }
+
+    if let Some(spki) = record
+        .peer_spki_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(uuid) = trust_store
+            .get_controller_by_spki(spki)
+            .and_then(|rec| rec.engine_client_uuid)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            return Some(uuid);
+        }
+        if let Ok(clients) = host_control.list_clients().await {
+            if let Some(matched) = clients.iter().find(|c| {
+                c.spki_sha256
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
+            }) {
+                return Some(matched.uuid.clone());
+            }
+        }
+    }
+
+    if let Some(peer_dev) = record
+        .peer_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(uuid) = trust_store
+            .list_controllers()
+            .into_iter()
+            .find(|rec| rec.client_device_id == peer_dev)
+            .and_then(|rec| rec.engine_client_uuid)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            return Some(uuid);
+        }
+        if let Ok(clients) = host_control.list_clients().await {
+            if let Some(matched) = clients.iter().find(|c| c.uuid == peer_dev) {
+                return Some(matched.uuid.clone());
+            }
+        }
+        return Some(peer_dev.to_string());
+    }
+
+    None
+}
+
+fn resolve_peer_to_host_client_uuid(peer: &str, trust_store: &TrustStore) -> Option<String> {
+    let trimmed = peer.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trust_store
+        .list_controllers()
+        .into_iter()
+        .find(|rec| {
+            rec.client_device_id == trimmed
+                || rec.client_spki_sha256.eq_ignore_ascii_case(trimmed)
+                || rec.engine_client_uuid.as_deref() == Some(trimmed)
+        })
+        .and_then(|rec| rec.engine_client_uuid)
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
 }
 
 fn split_host_and_port(raw: &str, default_port: u16) -> (String, u16) {
@@ -1783,14 +2087,16 @@ fn split_host_and_port(raw: &str, default_port: u16) -> (String, u16) {
     (trimmed.to_string(), default_port)
 }
 
-/// Handles server-pushed `EngineEvent::SessionGrantRevoked` with targeted teardown:
-/// 1. Revokes ONLY `session_id` on `engine.session_authority()` (preserving independent persistent trust).
-/// 2. Tears down any matching active outbound streaming session (exact `session_id` match) or
+/// Handles server-pushed `EngineEvent::SessionGrantRevoked` with targeted teardown (C13):
+/// 1. Looks up & removes `session_id` from the independent host-side `hosted_media_sessions`
+///    tracker (works even when `send-float` is disabled, hidden, or unpopulated).
+/// 2. Revokes ONLY `session_id` on `engine.session_authority()` (preserving independent persistent trust).
+/// 3. Tears down any matching active outbound streaming session (exact `session_id` match) or
 ///    matching pending handshake attempt without interrupting unrelated active sessions.
-/// 3. Hides & destroys the host `send-float` overlay if it belonged to the revoked session and
-///    issues a targeted `host_control.disconnect_session(Some(peer_uuid))` when the matched
-///    hosted peer is known (never an untargeted `disconnect_session(None)`).
-/// 4. Emits `linkpulse://session-grant-revoked` to desktop WebViews.
+/// 4. Hides & destroys the host `send-float` overlay if it belonged to the revoked session AND
+///    issues targeted `host_control.disconnect_session(Some(peer_uuid))` whenever a hosted media
+///    session exists in `hosted_media_sessions` OR `send_float` (never untargeted `None`).
+/// 5. Emits `linkpulse://session-grant-revoked` to desktop WebViews.
 #[allow(clippy::too_many_arguments)]
 async fn handle_session_grant_revoked_event(
     session_id: Uuid,
@@ -1800,6 +2106,7 @@ async fn handle_session_grant_revoked_event(
     engine: &LinkPulseEngine,
     streaming: &LiveStreamingController,
     host_control: &dyn HostControlContract,
+    hosted_media_sessions: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
     send_float: &send_float::SendFloatController,
     app_handle: Option<&AppHandle>,
 ) {
@@ -1809,16 +2116,23 @@ async fn handle_session_grant_revoked_event(
         .unwrap_or("会话授权已被服务端撤销");
     let local_device_id = engine.local_host_state().device_id;
 
-    // 1. Mark ONLY this specific session revoked in SessionAuthority (never purges TrustStore).
+    // 1. Remove any independent hosted media session record for `session_id` first (C13).
+    let hosted_record = take_hosted_media_session(hosted_media_sessions, session_id);
+    let revoked_spki = hosted_record
+        .as_ref()
+        .and_then(|rec| rec.peer_spki_sha256.as_deref())
+        .unwrap_or("");
+
+    // 2. Mark ONLY this specific session revoked in SessionAuthority (never purges TrustStore).
     let _ = linkpulse_core::foundation::SessionAuthority::revoke_session(
         engine.session_authority().as_ref(),
         session_id,
-        "",
+        revoked_spki,
         reason_text,
     )
     .await;
 
-    // 2. Targeted outbound controller streaming teardown.
+    // 3. Targeted outbound controller streaming teardown.
     match streaming.active_descriptor() {
         Some(active) if active.session_id == session_id => {
             tracing::info!(
@@ -1845,12 +2159,16 @@ async fn handle_session_grant_revoked_event(
         }
     }
 
-    // 3. Targeted host-side send-float and media session teardown.
+    // 4. Targeted host-side media session teardown (INDEPENDENT of `send-float`) + `send-float` teardown.
     let prior_float_gate = send_float.gate_state();
-    let matched_host_peer = if prior_float_gate.session_id == Some(session_id) {
-        prior_float_gate.active_peer_id.clone()
-    } else {
-        None
+    let matched_float_peer = match prior_float_gate.session_id {
+        Some(active_sid) if !active_sid.is_nil() && active_sid == session_id => prior_float_gate
+            .active_peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        _ => None,
     };
 
     let float_torn_down = send_float.on_session_grant_revoked(
@@ -1860,20 +2178,53 @@ async fn handle_session_grant_revoked_event(
         app_handle,
     );
 
-    if float_torn_down && local_device_id == target_device_id.trim() {
-        if let Some(peer_uuid) = matched_host_peer {
-            if let Err(err) = host_control.disconnect_session(Some(&peer_uuid)).await {
-                tracing::debug!(
-                    %session_id,
-                    %peer_uuid,
-                    error = %err,
-                    "Targeted host_control.disconnect_session after SessionGrantRevoked returned non-fatal result"
-                );
+    let trust_store = engine.trust_store();
+    let is_local_host_target =
+        target_device_id.trim().is_empty() || local_device_id == target_device_id.trim();
+    let mut disconnect_targets: Vec<String> = Vec::new();
+
+    if let Some(ref record) = hosted_record {
+        if let Some(peer_uuid) =
+            resolve_hosted_client_uuid_for_record(record, &trust_store, host_control).await
+        {
+            if !disconnect_targets.iter().any(|existing| existing == &peer_uuid) {
+                disconnect_targets.push(peer_uuid);
             }
         }
     }
 
-    // 4. Always emit the revocation notification event for UI synchronization.
+    if float_torn_down && is_local_host_target {
+        if let Some(float_peer) = matched_float_peer {
+            let already_covered_by_record = hosted_record.as_ref().is_some_and(|rec| {
+                rec.host_client_uuid.as_deref() == Some(float_peer.as_str())
+                    || rec.peer_device_id.as_deref() == Some(float_peer.as_str())
+                    || rec
+                        .peer_spki_sha256
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&float_peer))
+            });
+            if !already_covered_by_record {
+                let resolved = resolve_peer_to_host_client_uuid(&float_peer, &trust_store)
+                    .unwrap_or(float_peer);
+                if !disconnect_targets.iter().any(|existing| existing == &resolved) {
+                    disconnect_targets.push(resolved);
+                }
+            }
+        }
+    }
+
+    for peer_uuid in disconnect_targets {
+        if let Err(err) = host_control.disconnect_session(Some(&peer_uuid)).await {
+            tracing::debug!(
+                %session_id,
+                %peer_uuid,
+                error = %err,
+                "Targeted host_control.disconnect_session after SessionGrantRevoked returned non-fatal result"
+            );
+        }
+    }
+
+    // 5. Always emit the revocation notification event for UI synchronization.
     if let Some(app) = app_handle {
         let _ = app.emit(
             "linkpulse://session-grant-revoked",
@@ -1925,19 +2276,25 @@ pub fn run() {
                 &client_identity,
             ))));
 
+            // C11: Construct BusinessRuntime and attach its shared TransferSink onto EngineConfig
+            // BEFORE starting LinkPulseEngine so the production :48191 host bus (including
+            // ClipboardModule file handoff) shares the EXACT SAME TransferSink from startup.
+            let (business, transfer_sink, active_file_drop_sink) =
+                attach_business_runtime_transfer_sink(&mut config, data_dir.clone());
+
             let engine = tauri::async_runtime::block_on(LinkPulseEngine::start_with_store(
                 config,
                 Arc::clone(&credential_store),
             ))
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
-            let business = Arc::new(business_commands::BusinessRuntime::new(data_dir.clone()));
-            let (transfer_sink, active_file_drop_sink) = business.transfer_wiring();
             let streaming = Arc::new(LiveStreamingController::new(
                 client_identity,
                 credential_store,
                 active_file_drop_sink,
             ));
             let trust_store = engine.trust_store();
+            let hosted_media_sessions: Arc<Mutex<HashMap<Uuid, HostedMediaSessionRecord>>> =
+                Arc::new(Mutex::new(HashMap::new()));
 
             // Probe unified HostControlContract in background so the UI opens instantaneously,
             // then sync live host SPKI + capabilities into mDNS & LAN pairing server.
@@ -1970,6 +2327,7 @@ pub fn run() {
             let host_control_for_events = Arc::clone(&host_control);
             let trust_store_for_events = Arc::clone(&trust_store);
             let business_for_events = Arc::clone(&business);
+            let hosted_media_sessions_for_events = Arc::clone(&hosted_media_sessions);
             let silent_pair_spkis: Arc<Mutex<HashMap<Uuid, SilentPairPendingEntry>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             tauri::async_runtime::spawn(async move {
@@ -1999,6 +2357,7 @@ pub fn run() {
                         Ok(EngineEvent::SilentPairReceived {
                             session_id,
                             client_cert_pem,
+                            client_unique_id,
                             ..
                         }) => {
                             record_silent_pair_entry(
@@ -2008,6 +2367,23 @@ pub fn run() {
                                 None,
                                 None,
                             );
+                            if let Ok(spki) = compute_spki_sha256_id_from_cert_pem(&client_cert_pem)
+                            {
+                                let trust_rec = trust_store_for_events.get_controller_by_spki(&spki);
+                                let peer_device_id = trust_rec
+                                    .as_ref()
+                                    .map(|r| r.client_device_id.as_str())
+                                    .or(client_unique_id.as_deref());
+                                record_hosted_media_session(
+                                    &hosted_media_sessions_for_events,
+                                    session_id,
+                                    peer_device_id,
+                                    Some(&spki),
+                                    trust_rec
+                                        .as_ref()
+                                        .and_then(|r| r.engine_client_uuid.as_deref()),
+                                );
+                            }
                             let _ = handle.emit("linkpulse://silent-pair", session_id.to_string());
                         }
                         Ok(EngineEvent::SilentPairPinRequested {
@@ -2015,12 +2391,13 @@ pub fn run() {
                             target_device_id,
                             pin,
                             client_name,
-                            ..
+                            client_unique_id,
                         }) => {
                             let hc = Arc::clone(&host_control_for_events);
                             let eng = Arc::clone(&engine_for_events);
                             let ts = Arc::clone(&trust_store_for_events);
                             let spki_cache = Arc::clone(&silent_pair_spkis);
+                            let hosted_sessions = Arc::clone(&hosted_media_sessions_for_events);
                             let h = handle.clone();
                             tauri::async_runtime::spawn(async move {
                                 let allow_remote = eng.local_host_state().allow_remote;
@@ -2037,14 +2414,36 @@ pub fn run() {
 
                                 if outcome.success {
                                     if let Some(pending) = outcome.accepted_entry {
+                                        let trust_rec =
+                                            ts.get_controller_by_spki(&pending.spki_sha256);
+                                        let peer_dev = trust_rec
+                                            .as_ref()
+                                            .map(|r| r.client_device_id.clone())
+                                            .or_else(|| {
+                                                let trimmed = client_unique_id.trim();
+                                                if trimmed.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(trimmed.to_string())
+                                                }
+                                            });
+                                        record_hosted_media_session(
+                                            &hosted_sessions,
+                                            session_id,
+                                            peer_dev.as_deref(),
+                                            Some(&pending.spki_sha256),
+                                            outcome.known_engine_uuid.as_deref(),
+                                        );
+
                                         let hc_promo = Arc::clone(&hc);
                                         let ts_promo = Arc::clone(&ts);
+                                        let hosted_promo = Arc::clone(&hosted_sessions);
                                         let known_uuid = outcome.known_engine_uuid;
                                         tauri::async_runtime::spawn(async move {
                                             for delay_ms in [1000u64, 2000, 3500, 5000] {
                                                 tokio::time::sleep(Duration::from_millis(delay_ms))
                                                     .await;
-                                                match promote_and_verify_same_account_client(
+                                                match promote_and_verify_same_account_client_resolved(
                                                     hc_promo.as_ref(),
                                                     &ts_promo,
                                                     &pending,
@@ -2052,7 +2451,16 @@ pub fn run() {
                                                 )
                                                 .await
                                                 {
-                                                    Ok(Some(_)) => break,
+                                                    Ok(Some((_perm, matched_uuid))) => {
+                                                        record_hosted_media_session(
+                                                            &hosted_promo,
+                                                            session_id,
+                                                            peer_dev.as_deref(),
+                                                            Some(&pending.spki_sha256),
+                                                            Some(&matched_uuid),
+                                                        );
+                                                        break;
+                                                    }
                                                     Ok(None) => continue,
                                                     Err(err) => {
                                                         tracing::warn!(
@@ -2110,6 +2518,56 @@ pub fn run() {
                             });
                         }
                         Ok(EngineEvent::HostStatusUpdated(status)) => {
+                            if !status.allow_remote || !status.engine_running {
+                                clear_hosted_media_sessions(&hosted_media_sessions_for_events);
+                                business_for_events
+                                    .send_float
+                                    .on_session_ended_or_revoked(false, Some(&handle));
+                            } else if status.active_sessions > 0 {
+                                let active_assists =
+                                    business_for_events.assist.active_hosted_sessions(Utc::now());
+                                if !active_assists.is_empty() {
+                                    let hc_sync = Arc::clone(&host_control_for_events);
+                                    let ts_sync = Arc::clone(&trust_store_for_events);
+                                    let hosted_sync = Arc::clone(&hosted_media_sessions_for_events);
+                                    tauri::async_runtime::spawn(async move {
+                                        let clients =
+                                            hc_sync.list_clients().await.unwrap_or_default();
+                                        for assist in active_assists {
+                                            let trust_rec = ts_sync.get_controller_by_spki(
+                                                &assist.controller_spki_sha256,
+                                            );
+                                            let live_client_uuid = clients
+                                                .iter()
+                                                .find(|c| {
+                                                    c.connected
+                                                        && c.spki_sha256.as_deref().is_some_and(
+                                                            |s| {
+                                                                s.trim().eq_ignore_ascii_case(
+                                                                    &assist.controller_spki_sha256,
+                                                                )
+                                                            },
+                                                        )
+                                                })
+                                                .map(|c| c.uuid.as_str())
+                                                .or_else(|| {
+                                                    trust_rec.as_ref().and_then(|r| {
+                                                        r.engine_client_uuid.as_deref()
+                                                    })
+                                                });
+                                            record_hosted_media_session(
+                                                &hosted_sync,
+                                                assist.session_id,
+                                                trust_rec
+                                                    .as_ref()
+                                                    .map(|r| r.client_device_id.as_str()),
+                                                Some(&assist.controller_spki_sha256),
+                                                live_client_uuid,
+                                            );
+                                        }
+                                    });
+                                }
+                            }
                             let _ = handle.emit("linkpulse://host-runtime-status", &status);
                         }
                         Ok(EngineEvent::SessionGrantRevoked {
@@ -2118,10 +2576,37 @@ pub fn run() {
                             assist_id,
                             reason,
                         }) => {
+                            // Snapshot any active hosted assist session matching this revoked
+                            // session_id/assist_id into `hosted_media_sessions` synchronously so
+                            // host media teardown runs independently of `send-float` (C13).
+                            for active_assist in
+                                business_for_events.assist.active_hosted_sessions(Utc::now())
+                            {
+                                if active_assist.session_id == session_id
+                                    || assist_id.is_some_and(|aid| active_assist.assist_id == aid)
+                                {
+                                    let trust_rec = trust_store_for_events
+                                        .get_controller_by_spki(
+                                            &active_assist.controller_spki_sha256,
+                                        );
+                                    record_hosted_media_session(
+                                        &hosted_media_sessions_for_events,
+                                        session_id,
+                                        trust_rec
+                                            .as_ref()
+                                            .map(|r| r.client_device_id.as_str()),
+                                        Some(&active_assist.controller_spki_sha256),
+                                        trust_rec
+                                            .as_ref()
+                                            .and_then(|r| r.engine_client_uuid.as_deref()),
+                                    );
+                                }
+                            }
                             let h = handle.clone();
                             let eng = Arc::clone(&engine_for_events);
                             let stream_ctrl = Arc::clone(&streaming_for_events);
                             let hc = Arc::clone(&host_control_for_events);
+                            let hosted_sessions = Arc::clone(&hosted_media_sessions_for_events);
                             let send_float = Arc::clone(&business_for_events.send_float);
                             tauri::async_runtime::spawn(async move {
                                 handle_session_grant_revoked_event(
@@ -2132,6 +2617,7 @@ pub fn run() {
                                     eng.as_ref(),
                                     stream_ctrl.as_ref(),
                                     hc.as_ref(),
+                                    hosted_sessions.as_ref(),
                                     send_float.as_ref(),
                                     Some(&h),
                                 )
@@ -2154,8 +2640,15 @@ pub fn run() {
                 secret_vault,
                 transfer_sink,
                 client_lock,
+                hosted_media_sessions,
                 business,
             });
+            {
+                let managed = app.state::<DesktopState>();
+                managed
+                    .business
+                    .bind_runtime_handles(&managed, Some(app.handle().clone()));
+            }
 
             tray_lifecycle::setup_tray(app)?;
             tray_lifecycle::configure_initial_window(app, start_minimized);
@@ -3538,7 +4031,9 @@ mod tests {
 
     #[test]
     fn desktop_transfer_wiring_disables_file_drop_while_noop_placeholder_is_active() {
-        let (state_sink, streaming_drop_sink) = build_desktop_transfer_wiring();
+        let state_sink: Arc<dyn TransferSink> =
+            Arc::new(linkpulse_core::foundation::NoopTransferSink);
+        let streaming_drop_sink: Option<Arc<dyn TransferSink>> = None;
         assert!(
             streaming_drop_sink.is_none(),
             "Minor #15: placeholder NoopTransferSink must not enable NativePlayerConfig.on_file_drop"
@@ -3550,8 +4045,97 @@ mod tests {
             streaming_drop_sink,
         );
         assert!(!ctrl.file_drop_enabled());
-        // Keep DesktopState.transfer_sink intact for Wave 2 activation.
         let _retained: Arc<dyn TransferSink> = state_sink;
+    }
+
+    #[tokio::test]
+    async fn c11_attach_business_runtime_transfer_sink_wires_shared_sink_before_engine_start() {
+        use linkpulse_core::foundation::FoundationError;
+        use linkpulse_proto::{
+            ConflictPolicy, TransferDirection, TransferRequest, TransferSourceKind,
+        };
+
+        let dir = std::env::temp_dir().join(format!("lp-c11-shared-sink-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = true;
+        cfg.lan_ctrl_port = 0;
+
+        let (business, transfer_sink, active_file_drop_sink) =
+            attach_business_runtime_transfer_sink(&mut cfg, dir.clone());
+
+        // C11: EngineConfig.transfer_sink MUST be populated BEFORE LinkPulseEngine::start_with_store
+        // and MUST point to the exact same Arc<dyn TransferSink> as Desktop & file-drop wiring.
+        let attached_sink = cfg
+            .transfer_sink
+            .clone()
+            .expect("config.transfer_sink must be attached prior to engine start");
+        assert!(
+            Arc::ptr_eq(&attached_sink, &transfer_sink),
+            "EngineConfig.transfer_sink must share the exact same TransferSink Arc as Desktop"
+        );
+        let drop_sink = active_file_drop_sink.expect("BusinessRuntime must enable active drop sink");
+        assert!(
+            Arc::ptr_eq(&drop_sink, &transfer_sink),
+            "LiveStreamingController active_file_drop_sink must share the exact same TransferSink Arc"
+        );
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(linkpulse_core::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start engine with pre-attached shared TransferSink");
+        assert!(
+            engine.lan_ctrl_port().is_some(),
+            "unified :48191 host bus listener must start with the shared TransferSink"
+        );
+
+        // Verify the attached sink is the live DesktopTransferCoordinator (NOT NoopTransferSink,
+        // which returns FoundationError::Unsupported).
+        let sample_file = dir.join("handoff.txt");
+        std::fs::write(&sample_file, b"c11 shared sink payload").expect("write sample file");
+        let make_req = || TransferRequest {
+            transfer_id: Uuid::new_v4(),
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            local_path: sample_file.to_string_lossy().to_string(),
+            remote_dir: "Downloads".to_string(),
+            conflict_policy: ConflictPolicy::Rename,
+        };
+
+        let no_ctx_err = attached_sink
+            .enqueue(make_req())
+            .await
+            .expect_err("without active drop context, real coordinator fails closed Unauthorized");
+        assert!(
+            matches!(no_ctx_err, FoundationError::Unauthorized(_)),
+            "expected live coordinator Unauthorized (not NoopTransferSink Unsupported), got: {no_ctx_err:?}"
+        );
+
+        // With active upload context, enqueuing on the host bus sink writes into the exact same
+        // BusinessRuntime transfer queue visible to Desktop!
+        let sid = Uuid::new_v4();
+        business
+            .transfers
+            .set_active_window_drop_context(sid, "peer-c11-target".to_string(), true);
+        let enqueued_req = make_req();
+        let tid = enqueued_req.transfer_id;
+        let item = attached_sink
+            .enqueue(enqueued_req)
+            .await
+            .expect("shared sink enqueue must succeed into BusinessRuntime queue");
+        assert_eq!(item.transfer_id, tid);
+        let queued = business.transfers.list_queue(Some("peer-c11-target"));
+        assert!(
+            queued.iter().any(|it| it.transfer_id == tid),
+            "item enqueued on bus TransferSink must appear in Desktop BusinessRuntime queue"
+        );
+
+        engine.shutdown().await;
+        drop(business);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3678,6 +4262,8 @@ mod tests {
         let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
             ClientIdentity::generate_ephemeral().expect("gen client id"),
         ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
         let send_float = send_float::SendFloatController::new(true);
         let sid_active = Uuid::new_v4();
         let sid_other = Uuid::new_v4();
@@ -3702,6 +4288,7 @@ mod tests {
             &engine,
             &stream_ctrl,
             hc.as_ref(),
+            &hosted_media_sessions,
             &send_float,
             None,
         )
@@ -3720,6 +4307,7 @@ mod tests {
             &engine,
             &stream_ctrl,
             hc.as_ref(),
+            &hosted_media_sessions,
             &send_float,
             None,
         )
@@ -3760,6 +4348,183 @@ mod tests {
             })
             .await;
         assert!(auth_res.is_err(), "revoked session_id must be rejected by SessionAuthority");
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_session_grant_revoked_disconnects_hosted_media_session_when_send_float_disabled_or_unpopulated() {
+        use std::sync::atomic::AtomicBool;
+        use linkpulse_core::foundation::{SessionAuthRequest, SessionAuthority};
+        use linkpulse_core::TrustedControllerRecord;
+
+        let dir = std::env::temp_dir().join(format!("lp-c13-hosted-media-{}", Uuid::new_v4()));
+        let spki_a = "spki-1111111111111111111111111111111111111111111111111111111111111111";
+        let spki_b = "spki-2222222222222222222222222222222222222222222222222222222222222222";
+        let spki_c = "spki-3333333333333333333333333333333333333333333333333333333333333333";
+
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-client-c".to_string(),
+                name: "Controller C".to_string(),
+                permission: same_account_default_media_permission(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: Some(spki_c.to_string()),
+                paired_at: None,
+            }]),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let local_id = engine.local_host_state().device_id;
+
+        engine
+            .trust_store()
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "ctrl-dev-a".to_string(),
+                client_name: "Controller A".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: spki_a.to_string(),
+                engine_client_uuid: Some("eng-client-a".to_string()),
+                permission: same_account_default_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .expect("seed persistent trust");
+
+        let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+        // Explicitly DISABLE send-float (`drag_drop_float_enabled == false`) and NEVER populate it!
+        let send_float = send_float::SendFloatController::new(false);
+        assert!(!send_float.gate_state().drag_drop_float_enabled);
+        assert!(send_float.gate_state().session_id.is_none());
+        assert!(!send_float.is_visible());
+
+        // Nil session_id MUST be rejected fail-closed.
+        assert!(!record_hosted_media_session(
+            &hosted_media_sessions,
+            Uuid::nil(),
+            Some("ctrl-dev-a"),
+            Some(spki_a),
+            Some("eng-client-a"),
+        ));
+
+        let sid_revoked = Uuid::new_v4();
+        let sid_unrelated = Uuid::new_v4();
+        let sid_spki_only = Uuid::new_v4();
+
+        assert!(record_hosted_media_session(
+            &hosted_media_sessions,
+            sid_revoked,
+            Some("ctrl-dev-a"),
+            Some(spki_a),
+            Some("eng-client-a"),
+        ));
+        assert!(record_hosted_media_session(
+            &hosted_media_sessions,
+            sid_unrelated,
+            Some("ctrl-dev-b"),
+            Some(spki_b),
+            Some("eng-client-b"),
+        ));
+        assert!(record_hosted_media_session(
+            &hosted_media_sessions,
+            sid_spki_only,
+            Some("ctrl-dev-c"),
+            Some(spki_c),
+            None,
+        ));
+
+        // 1. Revoking `sid_revoked` MUST disconnect `eng-client-a` EVEN THOUGH send_float is
+        //    disabled & completely unpopulated, remove ONLY `sid_revoked`, and preserve `sid_unrelated`!
+        handle_session_grant_revoked_event(
+            sid_revoked,
+            &local_id,
+            Some(Uuid::new_v4()),
+            Some("host revoked temporary assist"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            hc.calls.lock().unwrap().clone(),
+            vec!["disconnect:Some(\"eng-client-a\")".to_string()],
+            "C13: hosted media session MUST be disconnected even when send_float is disabled/unpopulated"
+        );
+        {
+            let guard = hosted_media_sessions.lock().unwrap();
+            assert!(
+                !guard.contains_key(&sid_revoked),
+                "revoked session_id must be removed from hosted_media_sessions"
+            );
+            assert!(
+                guard.contains_key(&sid_unrelated),
+                "unrelated hosted media session must remain tracked"
+            );
+        }
+
+        // SessionAuthority must reject `sid_revoked` while persistent trust remains intact.
+        assert!(engine
+            .session_authority()
+            .authorize(SessionAuthRequest {
+                session_id: sid_revoked,
+                controller_device_id: "ctrl-dev-a".to_string(),
+                controller_spki_sha256: spki_a.to_string(),
+                target_device_id: local_id.clone(),
+                requested_permissions: SessionPermission::view_only(),
+                grant: None,
+                grant_token: None,
+                account_assertion: None,
+                now: Utc::now(),
+            })
+            .await
+            .is_err());
+        assert!(engine.trust_store().get_controller_by_spki(spki_a).is_some());
+
+        // 2. Revoking `sid_spki_only` (where `host_client_uuid` was not cached yet) resolves the
+        //    live client UUID from `host_control.list_clients()` via `peer_spki_sha256` and disconnects!
+        hc.calls.lock().unwrap().clear();
+        handle_session_grant_revoked_event(
+            sid_spki_only,
+            &local_id,
+            None,
+            Some("revoked before promotion"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        )
+        .await;
+        assert_eq!(
+            hc.calls.lock().unwrap().clone(),
+            vec!["disconnect:Some(\"eng-client-c\")".to_string()],
+            "C13: SPKI-only hosted media record must resolve live engine client UUID and disconnect"
+        );
+        assert!(!hosted_media_sessions.lock().unwrap().contains_key(&sid_spki_only));
+        assert!(hosted_media_sessions.lock().unwrap().contains_key(&sid_unrelated));
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
