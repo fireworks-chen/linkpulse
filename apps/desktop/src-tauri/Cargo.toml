@@ -15,6 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+argon2.workspace = true
 chrono.workspace = true
 linkpulse-core.workspace = true
 linkpulse-player-native.workspace = true

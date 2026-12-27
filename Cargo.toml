@@ -21,23 +21,36 @@ authors = ["LinkPulse Contributors"]
 repository = "https://github.com/fireworks-chen/linkpulse"
 
 [workspace.dependencies]
+arboard = { version = "3", default-features = false }
 argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "json"] }
+base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
+h2 = "0.4"
 hostname = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http2", "server", "client", "client-legacy"] }
 if-addrs = "0.13"
 jsonwebtoken = "9"
 mac_address = "1.1"
 mdns-sd = "0.13"
+portable-pty = "0.8"
+rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"

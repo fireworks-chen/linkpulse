@@ -16,6 +16,7 @@ pub mod sys_macos;
 pub mod sys_windows;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use linkpulse_proto::{QualityPreset, SessionRequest, VideoCodec};
@@ -100,6 +101,7 @@ pub enum PlayerControlEvent {
     ToggleVirtualDisplay(bool),
     ToggleViewOnly(bool),
     SendCtrlAltDel,
+    FirstFramePresented,
     WindowClosed,
 }
 
@@ -144,6 +146,7 @@ pub struct NativePlayerConfig {
     pub virtual_display: bool,
     pub on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync>,
     pub on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync>,
+    pub on_file_drop: Option<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
 }
 
 impl fmt::Debug for NativePlayerConfig {
@@ -430,6 +433,8 @@ mod tests {
             client_cert_pem: None,
             client_unique_id: None,
             client_name: None,
+            controller_spki_sha256: None,
+            requested_permissions: None,
         };
         let desc = prepare_native_session(&req).expect("prepare_native_session should succeed");
         assert_eq!(desc.target_device_id, "win-workstation");
@@ -823,6 +828,7 @@ mod tests {
             virtual_display: true,
             on_input: Arc::new(|_| {}),
             on_control: Arc::new(|_| {}),
+            on_file_drop: None,
         })
         .expect_err("zero width should be rejected");
         assert!(matches!(err, NativePlayerError::InvalidConfig(_)));
@@ -846,6 +852,7 @@ mod tests {
                 virtual_display: true,
                 on_input: Arc::new(|_| {}),
                 on_control: Arc::new(|_| {}),
+                on_file_drop: None,
             })
             .expect("NativePlayerWindow::open should succeed on macOS");
 

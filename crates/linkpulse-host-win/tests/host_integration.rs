@@ -474,6 +474,8 @@ async fn end_to_end_silent_pairing_pin_and_state_json_via_host_runtime() {
             client_cert_pem: Some(client_cert.to_string()),
             client_unique_id: Some("0123456789abcdef".to_string()),
             client_name: Some("MacBook Pro".to_string()),
+            controller_spki_sha256: None,
+            requested_permissions: None,
         })
         .await
         .expect("request session grant");

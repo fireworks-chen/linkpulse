@@ -2172,6 +2172,7 @@ impl EngineProcessManager {
             lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
             rtsp_port,
             gpu_adapter: api_status.and_then(|s| s.gpu_adapter),
+            tools: Default::default(),
         };
 
         HostRuntimeStatus {

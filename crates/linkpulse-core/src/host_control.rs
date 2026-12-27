@@ -110,6 +110,27 @@ pub trait HostControlContract: Send + Sync {
     /// `host.shutdown`: cleanly releases IPC handles / child engine on desktop exit
     /// (Windows desktop does NOT kill `LinkPulseService`).
     async fn shutdown(&self) -> Result<(), HostControlError>;
+
+    /// Verifies by live read-back from the engine that `uuid` currently holds the expected
+    /// media permission mask (never trusts a blind write-only call).
+    async fn verify_client_permission(
+        &self,
+        uuid: &str,
+        expected: LinkPulsePermission,
+    ) -> Result<bool, HostControlError> {
+        let clients = self.list_clients().await?;
+        Ok(clients
+            .iter()
+            .find(|c| c.uuid == uuid)
+            .is_some_and(|c| c.permission == expected))
+    }
+
+    /// Fail-closed engine isolation invoked when `revoke_client` fails so a revoked peer
+    /// cannot continue connecting directly to the external media engine.
+    async fn isolate_engine(&self, _reason: &str) -> Result<HostRuntimeStatus, HostControlError> {
+        let _ = self.disconnect_session(None).await;
+        self.set_allow_remote(false).await
+    }
 }
 
 /// Controller-only / unsupported fallback implementation of [`HostControlContract`].

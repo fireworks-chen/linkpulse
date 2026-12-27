@@ -314,6 +314,8 @@ async fn dual_engine_lan_discovery_rtt_offline_and_wol_e2e() {
         ),
         client_unique_id: Some("0123456789abcdef".to_string()),
         client_name: Some("主控 MacBook".to_string()),
+        controller_spki_sha256: None,
+        requested_permissions: None,
     };
     assert!(engine1.request_session_grant(&req).await.is_err());
 

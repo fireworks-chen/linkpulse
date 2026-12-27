@@ -1111,6 +1111,7 @@ mod tests {
             virtual_display: false,
             on_input: Arc::new(|_| {}),
             on_control: Arc::new(|_| {}),
+            on_file_drop: None,
         };
         let shared = Arc::new(SharedWindowState::new(cfg));
         let (hwnd_raw, _dev, ui_thread) =

@@ -108,6 +108,31 @@ pub enum HostDegradationCode {
     FirewallBlocked,
     /// Requested AV1 / 4:4:4 fell back to hardware HEVC 4:2:0.
     CodecFallbackHevc,
+    /// Installed external media engine lacks secure non-env token handoff and must be upgraded.
+    EngineUpgradeRequired,
+    /// Engine revocation failed; host isolated/quarantined the media engine fail-closed.
+    EngineIsolatedAfterRevokeFailure,
+}
+
+/// Advertised ordinary-user host tool capabilities negotiated over the `:48191` bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ToolCapabilities {
+    #[serde(default)]
+    pub bus_tls_h2: bool,
+    #[serde(default)]
+    pub terminal: bool,
+    #[serde(default)]
+    pub port_mapping: bool,
+    #[serde(default)]
+    pub clipboard_text: bool,
+    #[serde(default)]
+    pub clipboard_files: bool,
+    #[serde(default)]
+    pub file_transfer: bool,
+    #[serde(default)]
+    pub drag_drop: bool,
+    #[serde(default)]
+    pub host_send_float: bool,
 }
 
 /// OS privacy permission category for `HostControlContract::open_permission_settings`.
@@ -159,6 +184,8 @@ pub struct HostCapabilities {
     pub rtsp_port: u16,
     #[serde(default)]
     pub gpu_adapter: Option<String>,
+    #[serde(default)]
+    pub tools: ToolCapabilities,
 }
 
 impl Default for HostCapabilities {
@@ -182,6 +209,7 @@ impl Default for HostCapabilities {
             lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
             rtsp_port: DEFAULT_LINKPULSE_RTSP_PORT,
             gpu_adapter: None,
+            tools: ToolCapabilities::default(),
         }
     }
 }

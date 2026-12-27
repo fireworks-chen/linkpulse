@@ -1,7 +1,11 @@
+pub mod assist;
 pub mod auth_policy;
+pub mod bus;
 pub mod host_contract;
 pub mod lan_pair;
 pub mod permission;
+pub mod tool_perm;
+pub mod transfer;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,10 +20,20 @@ pub const DEFAULT_LINKPULSE_CONTROL_PORT: u16 = 48199;
 pub const DEFAULT_LINKPULSE_AUDIO_PORT: u16 = 48200;
 pub const DEFAULT_LINKPULSE_RTSP_PORT: u16 = 48210;
 
+pub use assist::{
+    AssistCodeMode, AssistCodeTicket, AssistDeviceIdentity, AssistRedeemRequest,
+    AssistRedeemResponse, AssistSessionState, DeviceRemarkRequest, MediaRouteUnreachableReason,
+    PartnerFavorite, RelayTicket, RelayTicketRequest,
+};
 pub use auth_policy::{AccountTrustAssertion, RemoteAuthPolicy};
+pub use bus::{
+    BusEnvelope, BusEventMessage, BusFrame, BusStreamKind, ClipboardFileDescriptor,
+    ClipboardMessage, ControlMessage, ForwardMessage, PortForwardRule, TerminalMessage,
+    BUS_ALPN_H2, BUS_PROTOCOL_VERSION,
+};
 pub use host_contract::{
     AudioCaptureMode, EngineOtpTicket, EngineReadyHandshake, HostCapabilities, HostDegradationCode,
-    HostRuntimeStatus, HostSupportLevel, PairedEngineClient, PermissionKind,
+    HostRuntimeStatus, HostSupportLevel, PairedEngineClient, PermissionKind, ToolCapabilities,
     VirtualDisplayCapability, ENGINE_READY_PREFIX, HOST_CONTRACT_VERSION,
 };
 pub use lan_pair::{
@@ -27,6 +41,11 @@ pub use lan_pair::{
     LanPairStatus, LanPairStatusResponse, LanRedeemRequest, LanRedeemResponse, LanTrustCodeTicket,
 };
 pub use permission::{apollo_perm_bits, LinkPulsePermission, PermissionPreset};
+pub use tool_perm::{SessionPermission, ToolPermission};
+pub use transfer::{
+    ConflictPolicy, RemoteDirEntry, TransferDirection, TransferItem, TransferMessage,
+    TransferRequest, TransferSourceKind, TransferState,
+};
 
 fn default_true() -> bool {
     true
@@ -268,6 +287,10 @@ pub struct SessionRequest {
     pub client_unique_id: Option<String>,
     #[serde(default)]
     pub client_name: Option<String>,
+    #[serde(default)]
+    pub controller_spki_sha256: Option<String>,
+    #[serde(default)]
+    pub requested_permissions: Option<SessionPermission>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,11 +300,19 @@ pub struct SessionGrant {
     pub token: String,
     pub expires_at: DateTime<Utc>,
     pub candidates: Vec<ConnectionCandidate>,
+    #[serde(default)]
+    pub controller_spki_sha256: Option<String>,
+    #[serde(default)]
+    pub allowed_permissions: SessionPermission,
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumeSessionRequest {
     pub token: String,
+    #[serde(default)]
+    pub controller_spki_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +320,21 @@ pub struct ConsumeSessionResponse {
     pub valid: bool,
     pub session_id: Uuid,
     pub target_device_id: String,
+    #[serde(default)]
+    pub controller_spki_sha256: Option<String>,
+    #[serde(default)]
+    pub allowed_permissions: SessionPermission,
+}
+
+/// Correlation metadata attached to desktop streaming/session lifecycle events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionEventMeta {
+    #[serde(default)]
+    pub attempt_id: Option<Uuid>,
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    #[serde(default)]
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

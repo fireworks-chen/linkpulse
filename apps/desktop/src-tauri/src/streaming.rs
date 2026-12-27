@@ -926,6 +926,17 @@ impl LiveStreamingController {
                         },
                     );
                 }
+                PlayerControlEvent::FirstFramePresented => {
+                    let _ = handle_for_ctrl.emit(
+                        "linkpulse://session-status",
+                        SessionStatusEvent {
+                            session_id: session_id.to_string(),
+                            target_device_id: ctrl_target_id.clone(),
+                            phase: "first_frame_presented".to_string(),
+                            message: "首帧画面已渲染".to_string(),
+                        },
+                    );
+                }
                 PlayerControlEvent::CycleQuality => {
                     let _ = handle_for_ctrl.emit(
                         "linkpulse://session-status",
@@ -994,6 +1005,7 @@ impl LiveStreamingController {
                 virtual_display: stream_cfg.virtual_display,
                 on_input,
                 on_control,
+                on_file_drop: None,
             })
             .map_err(|err| match err {
                 NativePlayerError::UnsupportedPlatform(_) => {

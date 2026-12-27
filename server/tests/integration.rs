@@ -340,6 +340,8 @@ async fn full_phase1_control_plane_flow() {
             client_cert_pem: None,
             client_unique_id: None,
             client_name: None,
+            controller_spki_sha256: None,
+            requested_permissions: None,
         })
         .send()
         .await
@@ -361,6 +363,8 @@ async fn full_phase1_control_plane_flow() {
             client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".to_string()),
             client_unique_id: Some("0123456789abcdef".to_string()),
             client_name: Some("MacBook Pro".to_string()),
+            controller_spki_sha256: None,
+            requested_permissions: None,
         })
         .send()
         .await
@@ -388,6 +392,7 @@ async fn full_phase1_control_plane_flow() {
         .bearer_auth(&login_a.access_token)
         .json(&ConsumeSessionRequest {
             token: grant.token.clone(),
+            controller_spki_sha256: None,
         })
         .send()
         .await
@@ -406,7 +411,10 @@ async fn full_phase1_control_plane_flow() {
             grant.session_id
         ))
         .bearer_auth(&login_a.access_token)
-        .json(&ConsumeSessionRequest { token: grant.token })
+        .json(&ConsumeSessionRequest {
+            token: grant.token,
+            controller_spki_sha256: None,
+        })
         .send()
         .await
         .unwrap();

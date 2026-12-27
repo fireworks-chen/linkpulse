@@ -525,6 +525,7 @@ mod tests {
             virtual_display: false,
             on_input: Arc::new(|_| {}),
             on_control: Arc::new(|_| {}),
+            on_file_drop: None,
         }
     }
 

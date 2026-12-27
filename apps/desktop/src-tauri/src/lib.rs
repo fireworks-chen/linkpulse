@@ -1,7 +1,10 @@
+mod business_commands;
 mod host_bridge;
 #[cfg(target_os = "macos")]
 mod mac_host;
 mod otp_cipher;
+mod prefs;
+mod send_float;
 mod streaming;
 mod tray_lifecycle;
 #[cfg(target_os = "windows")]

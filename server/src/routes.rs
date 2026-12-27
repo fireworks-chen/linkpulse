@@ -489,6 +489,15 @@ pub async fn create_session(
         token,
         expires_at,
         candidates: device.candidates,
+        controller_spki_sha256: req.controller_spki_sha256.clone(),
+        allowed_permissions: req.requested_permissions.unwrap_or_else(|| {
+            if req.view_only {
+                linkpulse_proto::SessionPermission::view_only()
+            } else {
+                linkpulse_proto::SessionPermission::control_only()
+            }
+        }),
+        revoked: false,
     }))
 }
 
@@ -513,6 +522,8 @@ pub async fn consume_session(
         valid: true,
         session_id,
         target_device_id,
+        controller_spki_sha256: req.controller_spki_sha256,
+        allowed_permissions: linkpulse_proto::SessionPermission::view_only(),
     }))
 }
 
