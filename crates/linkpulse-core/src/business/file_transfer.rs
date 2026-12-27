@@ -551,6 +551,7 @@ mod win_confined {
     pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_RENAME_INFO_CLASS: u32 = 3;
+    const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
     const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
     #[link(name = "kernel32")]
@@ -743,6 +744,62 @@ mod win_confined {
         }
         // SAFETY: `raw` is a newly created valid Win32 file handle.
         Ok(unsafe { std::fs::File::from_raw_handle(raw) })
+    }
+
+    /// Opens an existing leaf file with `DELETE | FILE_READ_ATTRIBUTES` and
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` (ZERO write access, ZERO truncation) for handle-verified
+    /// deletion via [`mark_handle_for_deletion`] (C09).
+    pub fn open_for_handle_delete(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+        let wide = encode_wide_nul(path);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 slice alive across `CreateFileW`.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                core::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        // SAFETY: `raw` is a newly created valid Win32 file handle.
+        Ok(Some(unsafe { std::fs::File::from_raw_handle(raw) }))
+    }
+
+    /// Marks an ALREADY-OPEN, handle-verified `std::fs::File` (opened with `DELETE` access and
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`) for deletion via
+    /// `SetFileInformationByHandle(FileDispositionInfo = 4)` without ever reopening or deleting
+    /// by pathname (C09).
+    pub fn mark_handle_for_deletion(file: &std::fs::File) -> std::io::Result<()> {
+        #[repr(C)]
+        struct FileDispositionInfo {
+            delete_file: u8,
+        }
+
+        let info = FileDispositionInfo { delete_file: 1 };
+        // SAFETY: `file` is a valid live handle opened with `DELETE` access and `info` is a valid
+        // `FILE_DISPOSITION_INFO` struct of size `size_of::<FileDispositionInfo>()` (1 byte).
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_CLASS,
+                (&info as *const FileDispositionInfo) as *const core::ffi::c_void,
+                core::mem::size_of::<FileDispositionInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn verify_handle_in_dir(
@@ -1075,10 +1132,15 @@ mod unix_confined {
         Err(err)
     }
 
-    pub fn unlink_file_at(dir_fd: &OwnedFd, file_name: &str) {
-        if let Ok(c_name) = seg_to_cstring(file_name) {
-            // SAFETY: `dir_fd` and `c_name` are valid.
-            let _ = unsafe { unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+    pub fn unlink_file_at_checked(dir_fd: &OwnedFd, file_name: &str) -> std::io::Result<()> {
+        let c_name = seg_to_cstring(file_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a single validated filename.
+        let rc = unsafe { unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        if rc != 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 }
@@ -1476,16 +1538,105 @@ impl ConfinedDir {
         }
     }
 
-    fn unlink_temp_no_follow(&self, file_name: &str) {
+    /// Removes a regular file strictly inside this anchored [`ConfinedDir`] without pathname
+    /// traversal, pathname `remove_file`, or write/truncate reopen (C09):
+    /// - On **Unix**: verifies the leaf via `openat(O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` to refuse
+    ///   symlinks and non-regular files, then deletes relative to `self.dir_fd` via
+    ///   `unlinkat(self.dir_fd, c_name, 0)`.
+    /// - On **Windows**: while holding the pinned parent handles in `self` (opened without
+    ///   `FILE_SHARE_DELETE`), opens the exact leaf via `CreateFileW(DELETE | FILE_READ_ATTRIBUTES,
+    ///   FILE_FLAG_OPEN_REPARSE_POINT)` (NO write, NO truncate), verifies the live handle is NOT a
+    ///   reparse point and `GetFinalPathNameByHandleW` matches `self.dir_path` inside
+    ///   `self.canonical_root`, then deletes directly on the verified handle via
+    ///   `SetFileInformationByHandle(handle, FileDispositionInfo = 4, &FILE_DISPOSITION_INFO { DeleteFile: 1 })`.
+    ///
+    /// Returns `Ok(true)` if the file was removed, `Ok(false)` if it did not exist, or `Err` if
+    /// `file_name` is invalid or refers to a symlink, reparse point, or directory.
+    fn remove_confined_file(&self, file_name: &str) -> Result<bool, FoundationError> {
+        if file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name.contains('\0')
+        {
+            return Err(FoundationError::InvalidInput(format!(
+                "非法清理文件名: {file_name}"
+            )));
+        }
+
         #[cfg(windows)]
         {
-            let p = self.dir_path.join(file_name);
-            cleanup_single_file_no_follow_sync(&p);
+            let target_path = self.dir_path.join(file_name);
+            let Some(handle) =
+                win_confined::open_for_handle_delete(&target_path).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        FoundationError::InvalidInput(format!(
+                            "拒绝清理重解析点、目录或受限节点 ({file_name}): {err}"
+                        ))
+                    } else {
+                        FoundationError::Io(format!(
+                            "打开待清理文件句柄失败 ({}): {err}",
+                            target_path.display()
+                        ))
+                    }
+                })?
+            else {
+                return Ok(false);
+            };
+            win_confined::verify_handle_in_dir(
+                &handle,
+                &self.canonical_root,
+                &self.dir_path,
+                file_name,
+            )?;
+            win_confined::mark_handle_for_deletion(&handle).map_err(|err| {
+                FoundationError::Io(format!(
+                    "通过句柄标记删除文件失败 ({}): {err}",
+                    target_path.display()
+                ))
+            })?;
+            drop(handle);
+            Ok(true)
         }
+
         #[cfg(unix)]
         {
-            unix_confined::unlink_file_at(&self.dir_fd, file_name);
+            match unix_confined::open_file_at(&self.dir_fd, file_name, true, false, false) {
+                Ok(file) => {
+                    let meta = file.metadata()?;
+                    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                        drop(file);
+                        return Err(FoundationError::InvalidInput(format!(
+                            "拒绝清理符号链接或非普通文件: {file_name}"
+                        )));
+                    }
+                    drop(file);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) if err.raw_os_error() == Some(unix_confined::ELOOP) => {
+                    return Err(FoundationError::InvalidInput(format!(
+                        "检测到符号链接，已拒绝清理: {file_name}"
+                    )));
+                }
+                Err(err) => {
+                    return Err(FoundationError::Io(format!(
+                        "核验待清理文件失败 ({file_name}): {err}"
+                    )));
+                }
+            }
+            match unix_confined::unlink_file_at_checked(&self.dir_fd, file_name) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(FoundationError::Io(format!(
+                    "锚定目录删除文件失败 ({file_name}): {err}"
+                ))),
+            }
         }
+    }
+
+    fn unlink_temp_no_follow(&self, file_name: &str) {
+        let _ = self.remove_confined_file(file_name);
     }
 }
 
@@ -1929,84 +2080,153 @@ async fn compute_prefix_sha256_from_handle(
     Ok(hasher)
 }
 
-/// Zeroes/truncates and removes a `.lp.part` temporary file and its `.meta` sidecar without
-/// following symlinks or reparse points.
-async fn cleanup_part_file(part_path: &Path) {
-    let meta_path = staging_meta_path_for(part_path);
-    cleanup_single_file_no_follow(&meta_path).await;
-    cleanup_single_file_no_follow(part_path).await;
+/// Removes a single staging/metadata file strictly inside `canonical_root` using handle-anchored
+/// [`ConfinedDir::open_under_root`] + [`ConfinedDir::remove_confined_file`] — ZERO pathname
+/// truncation, ZERO write reopen, ZERO pathname `remove_file`, and strict refusal of symlinks or
+/// reparse points (C09).
+fn cleanup_single_file_confined_sync(
+    canonical_root: &Path,
+    path: &Path,
+) -> Result<bool, FoundationError> {
+    let (parent_segments, leaf_name) = split_confined_target(canonical_root, path)?;
+    let parent_dir = ConfinedDir::open_under_root(canonical_root, &parent_segments, false)?;
+    parent_dir.remove_confined_file(&leaf_name)
 }
 
-async fn cleanup_single_file_no_follow(path: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+async fn cleanup_single_file_confined(
+    canonical_root: &Path,
+    path: &Path,
+) -> Result<bool, FoundationError> {
+    let root = canonical_root.to_path_buf();
+    let target = path.to_path_buf();
+    tokio::task::spawn_blocking(move || cleanup_single_file_confined_sync(&root, &target))
+        .await
+        .map_err(|err| FoundationError::Internal(format!("句柄安全清理任务异常: {err}")))?
+}
+
+/// Removes a `.lp.part` staging file and its paired `.lp.part.meta` sidecar strictly inside
+/// `canonical_root` through a single verified [`ConfinedDir`] parent handle via
+/// [`ConfinedDir::remove_confined_file`] (C09).
+fn cleanup_part_file_confined_sync(canonical_root: &Path, part_path: &Path) {
+    let Ok((parent_segments, part_name)) = split_confined_target(canonical_root, part_path) else {
         return;
     };
-    if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow_flag());
-    }
-    if let Ok(std_file) = opts.open(path) {
-        if std_file
-            .metadata()
-            .map(|m| !is_symlink_or_reparse(&m) && m.is_file())
-            .unwrap_or(false)
-        {
-            let _ = std_file.set_len(0);
-        }
-        drop(std_file);
-    }
-    let _ = tokio::fs::remove_file(path).await;
-}
-
-fn cleanup_part_file_sync(part_path: &Path) {
-    let meta_path = staging_meta_path_for(part_path);
-    cleanup_single_file_no_follow_sync(&meta_path);
-    cleanup_single_file_no_follow_sync(part_path);
-}
-
-fn cleanup_single_file_no_follow_sync(path: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let meta_name = format!("{part_name}.meta");
+    let Ok(parent_dir) = ConfinedDir::open_under_root(canonical_root, &parent_segments, false)
+    else {
         return;
     };
-    if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow_flag());
-    }
-    if let Ok(std_file) = opts.open(path) {
-        if std_file
-            .metadata()
-            .map(|m| !is_symlink_or_reparse(&m) && m.is_file())
-            .unwrap_or(false)
-        {
-            let _ = std_file.set_len(0);
+    let _ = parent_dir.remove_confined_file(&meta_name);
+    let _ = parent_dir.remove_confined_file(&part_name);
+}
+
+async fn cleanup_part_file_confined(canonical_root: &Path, part_path: &Path) {
+    let root = canonical_root.to_path_buf();
+    let target = part_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || cleanup_part_file_confined_sync(&root, &target))
+        .await;
+}
+
+/// Safely locates the persisted `.lp.part.meta` sidecar for `transfer_id` inside `canonical_root`
+/// using handle-anchored [`ConfinedDir::open_under_root`] traversal (never following symlinks or
+/// reparse points) and verifies that its paired `.lp.part` staging file exists and is confined.
+fn find_persisted_staging_meta_confined(
+    canonical_root: &Path,
+    transfer_id: Uuid,
+) -> Result<Option<(PathBuf, PersistedStagingMeta)>, FoundationError> {
+    const MAX_SCAN_DEPTH: usize = 64;
+    const MAX_SCANNED_DIRS: usize = 4096;
+
+    let target_suffix = format!(".{transfer_id}.lp.part.meta");
+    let mut queue: VecDeque<Vec<String>> = VecDeque::new();
+    queue.push_back(Vec::new());
+    let mut scanned_dirs = 0usize;
+    let mut matched: Option<(PathBuf, PersistedStagingMeta)> = None;
+
+    while let Some(segments) = queue.pop_front() {
+        scanned_dirs += 1;
+        if scanned_dirs > MAX_SCANNED_DIRS {
+            return Err(FoundationError::InvalidInput(
+                "搜索持久化续传元数据超出安全目录扫描上限".to_string(),
+            ));
         }
-        drop(std_file);
+
+        let Ok(dir) = ConfinedDir::open_under_root(canonical_root, &segments, false) else {
+            continue;
+        };
+        let Ok(read_dir) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        let current_rel_dir = segments.join("/");
+
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let entry_path = dir.path().join(&name_str);
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                if segments.len() < MAX_SCAN_DEPTH {
+                    let mut child_segs = segments.clone();
+                    child_segs.push(name_str);
+                    queue.push_back(child_segs);
+                }
+                continue;
+            }
+            if !meta.is_file() || !name_str.ends_with(&target_suffix) {
+                continue;
+            }
+
+            let Some(parsed) =
+                read_meta_json_confined::<PersistedStagingMeta>(canonical_root, &entry_path)?
+            else {
+                continue;
+            };
+            if parsed.transfer_id != transfer_id {
+                return Err(FoundationError::Protocol(format!(
+                    "持久化续传元数据中的 transfer_id 与文件名不一致: {name_str}"
+                )));
+            }
+            if parsed.remote_dir != current_rel_dir {
+                return Err(FoundationError::Protocol(format!(
+                    "持久化续传元数据所在目录与记录 remote_dir 不一致: {name_str}"
+                )));
+            }
+            let Some(part_leaf) = name_str.strip_suffix(".meta") else {
+                continue;
+            };
+            let expected_resolved_name = Path::new(&parsed.wire_rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&parsed.file_name);
+            let expected_part_leaf = format!(".{expected_resolved_name}.{transfer_id}.lp.part");
+            if part_leaf != expected_part_leaf {
+                return Err(FoundationError::Protocol(format!(
+                    "持久化续传元数据文件名与记录的目标文件不一致: {name_str}"
+                )));
+            }
+            // Paired `.lp.part` must exist and not be a symlink or reparse point.
+            if dir.check_existing_leaf_no_reparse(part_leaf)?.is_none() {
+                continue;
+            }
+            if matched.is_some() {
+                return Err(FoundationError::Protocol(format!(
+                    "检测到重复的持久化续传元数据记录 ({transfer_id})，拒绝授权"
+                )));
+            }
+            matched = Some((entry_path, parsed));
+        }
     }
-    let _ = std::fs::remove_file(path);
+
+    Ok(matched)
 }
 
 /// Authenticated peer and session ownership bound to every remote transfer record.
@@ -2033,18 +2253,17 @@ impl TransferOwner {
 }
 
 /// Persisted sidecar metadata bound to a transfer's `.lp.part` staging file so resume operations
-/// enforce peer ownership, direction, destination, and original file metadata even across restarts.
+/// strictly enforce peer ownership, session binding, direction, destination, conflict policy, and
+/// original file metadata even across restarts (C10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedStagingMeta {
     transfer_id: Uuid,
     owner_spki_sha256: String,
     session_id: Uuid,
-    /// Ephemeral runtime identifier of the live [`TransferManager`] instance that wrote this
-    /// metadata. Within the same live server instance (`manager_instance_id == Some(self.instance_id)`
-    /// or `None` fail-closed), disk-backed resume strictly enforces `session_id == caller.session_id`.
-    /// Across a server restart (different `manager_instance_id`), resume is permitted ONLY when
-    /// `owner_spki_sha256` AND the full `(direction, file_name, remote_dir, wire_rel_path,
-    /// total_bytes, conflict_policy)` tuple match.
+    /// Audit metadata identifying which [`TransferManager`] instance wrote this sidecar.
+    /// NEVER used to relax or bypass `session_id` enforcement: disk-backed resume ALWAYS requires
+    /// either an exact `session_id == caller.session_id` match OR an explicitly registered one-time
+    /// restart-resume grant via [`TransferManager::authorize_restart_resume`] (C10).
     #[serde(default)]
     manager_instance_id: Option<Uuid>,
     direction: TransferDirection,
@@ -2474,6 +2693,14 @@ struct ManagedEntry {
     control_tx: watch::Sender<TransferControl>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestartResumeGrant {
+    owner_spki_sha256: String,
+    original_session_id: Uuid,
+    new_session_id: Uuid,
+    granted_at: Instant,
+}
+
 #[derive(Debug, Default)]
 struct ManagerState {
     order: Vec<Uuid>,
@@ -2485,9 +2712,62 @@ struct ManagerState {
     terminal_history: VecDeque<Uuid>,
     /// FIFO retention queue of currently `Paused` transfer IDs for cap & TTL enforcement (I12).
     paused_order: VecDeque<Uuid>,
+    /// Explicitly authorized one-time session-rebinding grants registered via
+    /// [`TransferManager::authorize_restart_resume`], keyed by `transfer_id` (C10).
+    restart_resume_grants: HashMap<Uuid, RestartResumeGrant>,
 }
 
 impl ManagerState {
+    fn prune_expired_restart_grants(&mut self, now: Instant, ttl: Duration) {
+        self.restart_resume_grants
+            .retain(|_, grant| now.saturating_duration_since(grant.granted_at) < ttl);
+    }
+
+    fn has_valid_restart_resume_grant(
+        &mut self,
+        transfer_id: Uuid,
+        owner_spki_sha256: &str,
+        original_session_id: Uuid,
+        new_session_id: Uuid,
+        now: Instant,
+        ttl: Duration,
+    ) -> bool {
+        self.prune_expired_restart_grants(now, ttl);
+        self.restart_resume_grants
+            .get(&transfer_id)
+            .map(|grant| {
+                grant.owner_spki_sha256 == owner_spki_sha256
+                    && grant.original_session_id == original_session_id
+                    && grant.new_session_id == new_session_id
+            })
+            .unwrap_or(false)
+    }
+
+    fn consume_restart_resume_grant(
+        &mut self,
+        transfer_id: Uuid,
+        owner_spki_sha256: &str,
+        original_session_id: Uuid,
+        new_session_id: Uuid,
+        now: Instant,
+        ttl: Duration,
+    ) -> bool {
+        self.prune_expired_restart_grants(now, ttl);
+        let matches = self
+            .restart_resume_grants
+            .get(&transfer_id)
+            .map(|grant| {
+                grant.owner_spki_sha256 == owner_spki_sha256
+                    && grant.original_session_id == original_session_id
+                    && grant.new_session_id == new_session_id
+            })
+            .unwrap_or(false);
+        if matches {
+            self.restart_resume_grants.remove(&transfer_id);
+        }
+        matches
+    }
+
     fn pending_count(&self) -> usize {
         self.entries
             .values()
@@ -2566,6 +2846,7 @@ impl ManagerState {
         }
         self.release_entry_paths(id);
         self.entries.remove(&id);
+        self.restart_resume_grants.remove(&id);
         self.order.retain(|x| *x != id);
         self.paused_order.retain(|x| *x != id);
         self.terminal_history.retain(|x| *x != id);
@@ -2768,8 +3049,10 @@ impl TransferManager {
     pub fn expire_paused_transfers(&self) -> usize {
         let (parts_to_clean, evicted_upload_ids, evicted_count) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            guard.prune_expired_restart_grants(now, self.config.paused_retention_ttl);
             guard.evict_paused_entries(
-                Instant::now(),
+                now,
                 self.config.max_paused_transfers,
                 self.config.paused_retention_ttl,
                 None,
@@ -2782,17 +3065,186 @@ impl TransferManager {
         evicted_count
     }
 
-    fn cleanup_abandoned_paths(&self, parts_to_clean: Vec<PathBuf>, evicted_upload_ids: Vec<Uuid>) {
-        for part_path in parts_to_clean {
-            cleanup_part_file_sync(&part_path);
+    /// Explicitly authorizes a one-time session-rebinding credential for resuming a persisted
+    /// upload (`transfer_id`) under `new_session_id` (e.g., after a host restart or reconnect).
+    ///
+    /// Verifies strictly BEFORE issuing the grant that:
+    /// 1. All identifiers are non-nil / non-empty;
+    /// 2. If a live entry exists in this manager, it is a `Paused` upload owned by
+    ///    `(owner_spki_sha256, original_session_id)`;
+    /// 3. The persisted `.lp.part.meta` sidecar inside `root_dir` (located via handle-anchored
+    ///    `ConfinedDir` traversal without following symlinks/reparse points) matches
+    ///    `(transfer_id, Upload, owner_spki_sha256, original_session_id)` and its paired
+    ///    `.lp.part` staging file exists and is confined.
+    ///
+    /// Without either an exact `session_id` match OR an explicit grant registered via this method,
+    /// cross-session / post-restart upload resume is rejected fail-closed (C10).
+    pub fn authorize_restart_resume(
+        &self,
+        transfer_id: Uuid,
+        owner_spki_sha256: &str,
+        original_session_id: Uuid,
+        new_session_id: Uuid,
+    ) -> Result<(), FoundationError> {
+        if transfer_id.is_nil() {
+            return Err(FoundationError::InvalidInput(
+                "transfer_id 不能为空 UUID".to_string(),
+            ));
         }
-        if !evicted_upload_ids.is_empty() {
-            if let Ok(canonical_root) = std::fs::canonicalize(&self.config.root_dir) {
-                for id in evicted_upload_ids {
-                    let upload_meta = controller_upload_meta_path(&canonical_root, id);
-                    cleanup_single_file_no_follow_sync(&upload_meta);
+        if owner_spki_sha256.trim().is_empty() {
+            return Err(FoundationError::InvalidInput(
+                "owner_spki_sha256 不能为空".to_string(),
+            ));
+        }
+        if original_session_id.is_nil() || new_session_id.is_nil() {
+            return Err(FoundationError::InvalidInput(
+                "original_session_id 与 new_session_id 均不能为空 UUID".to_string(),
+            ));
+        }
+
+        self.expire_paused_transfers();
+
+        // If a live record exists in memory, verify it is Paused and owned by `(owner_spki, orig_sid)`.
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.entries.get(&transfer_id) {
+                if existing.item.direction != TransferDirection::Upload {
+                    return Err(FoundationError::InvalidInput(format!(
+                        "传输任务 {transfer_id} 方向不是 Upload，无法授权重启续传"
+                    )));
+                }
+                if existing.item.state != TransferState::Paused {
+                    return Err(FoundationError::InvalidInput(format!(
+                        "传输任务 {transfer_id} 当前状态 {:?} 不允许授权重启续传",
+                        existing.item.state
+                    )));
+                }
+                if let Some(ref existing_owner) = existing.owner {
+                    if existing_owner.owner_spki_sha256 != owner_spki_sha256
+                        || existing_owner.session_id != original_session_id
+                    {
+                        return Err(FoundationError::Unauthorized(format!(
+                            "重启续传授权失败：传输任务 {transfer_id} 的原所有权或会话标识不匹配"
+                        )));
+                    }
                 }
             }
+        }
+
+        let canonical_root = std::fs::canonicalize(&self.config.root_dir).map_err(|err| {
+            FoundationError::InvalidInput(format!(
+                "传输根目录不可访问 ({}): {err}",
+                self.config.root_dir.display()
+            ))
+        })?;
+        if !canonical_root.is_dir() {
+            return Err(FoundationError::InvalidInput(format!(
+                "传输根目录必须是有效目录: {}",
+                self.config.root_dir.display()
+            )));
+        }
+
+        let Some((_meta_path, persisted)) =
+            find_persisted_staging_meta_confined(&canonical_root, transfer_id)?
+        else {
+            return Err(FoundationError::InvalidInput(format!(
+                "未找到传输任务 {transfer_id} 对应的持久化 .lp.part.meta 续传元数据"
+            )));
+        };
+
+        if persisted.direction != TransferDirection::Upload {
+            return Err(FoundationError::InvalidInput(format!(
+                "持久化暂存记录 {transfer_id} 方向不是 Upload，拒绝授权"
+            )));
+        }
+        if persisted.owner_spki_sha256 != owner_spki_sha256
+            || persisted.session_id != original_session_id
+        {
+            return Err(FoundationError::Unauthorized(format!(
+                "重启续传授权失败：持久化元数据中的 owner_spki_sha256 或 original_session_id 不匹配 ({transfer_id})"
+            )));
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        guard.prune_expired_restart_grants(now, self.config.paused_retention_ttl);
+        let max_grants = self.config.max_paused_transfers.max(64);
+        if !guard.restart_resume_grants.contains_key(&transfer_id)
+            && guard.restart_resume_grants.len() >= max_grants
+        {
+            if let Some(oldest_id) = guard
+                .restart_resume_grants
+                .iter()
+                .min_by_key(|(_, g)| g.granted_at)
+                .map(|(&id, _)| id)
+            {
+                guard.restart_resume_grants.remove(&oldest_id);
+            }
+        }
+        guard.restart_resume_grants.insert(
+            transfer_id,
+            RestartResumeGrant {
+                owner_spki_sha256: owner_spki_sha256.to_string(),
+                original_session_id,
+                new_session_id,
+                granted_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    fn has_valid_restart_resume_grant(
+        &self,
+        transfer_id: Uuid,
+        owner_spki_sha256: &str,
+        original_session_id: Uuid,
+        new_session_id: Uuid,
+    ) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.has_valid_restart_resume_grant(
+            transfer_id,
+            owner_spki_sha256,
+            original_session_id,
+            new_session_id,
+            Instant::now(),
+            self.config.paused_retention_ttl,
+        )
+    }
+
+    fn consume_restart_resume_grant_and_rebind(
+        &self,
+        transfer_id: Uuid,
+        owner_spki_sha256: &str,
+        original_session_id: Uuid,
+        new_session_id: Uuid,
+    ) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let consumed = guard.consume_restart_resume_grant(
+            transfer_id,
+            owner_spki_sha256,
+            original_session_id,
+            new_session_id,
+            Instant::now(),
+            self.config.paused_retention_ttl,
+        );
+        if consumed {
+            if let Some(entry) = guard.entries.get_mut(&transfer_id) {
+                entry.owner = Some(TransferOwner::new(owner_spki_sha256, new_session_id));
+            }
+        }
+        consumed
+    }
+
+    fn cleanup_abandoned_paths(&self, parts_to_clean: Vec<PathBuf>, evicted_upload_ids: Vec<Uuid>) {
+        let Ok(canonical_root) = std::fs::canonicalize(&self.config.root_dir) else {
+            return;
+        };
+        for part_path in parts_to_clean {
+            cleanup_part_file_confined_sync(&canonical_root, &part_path);
+        }
+        for id in evicted_upload_ids {
+            let upload_meta = controller_upload_meta_path(&canonical_root, id);
+            let _ = cleanup_single_file_confined_sync(&canonical_root, &upload_meta);
         }
     }
 
@@ -3061,14 +3513,20 @@ impl TransferManager {
                 (entry.item.clone(), entry.part_path.clone())
             };
             guard.clear_entry_paused(transfer_id);
+            guard.restart_resume_grants.remove(&transfer_id);
             guard.release_entry_paths(transfer_id);
             guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
             (item, part_path)
         };
 
         self.bump_control_version();
-        if let Some(part_path) = part_to_clean {
-            cleanup_part_file_sync(&part_path);
+        if let Ok(canonical_root) = std::fs::canonicalize(&self.config.root_dir) {
+            if let Some(part_path) = part_to_clean {
+                cleanup_part_file_confined_sync(&canonical_root, &part_path);
+            } else if item.direction == TransferDirection::Upload {
+                let upload_meta = controller_upload_meta_path(&canonical_root, transfer_id);
+                let _ = cleanup_single_file_confined_sync(&canonical_root, &upload_meta);
+            }
         }
         Ok(item)
     }
@@ -3107,12 +3565,15 @@ impl TransferManager {
         final_path: Option<PathBuf>,
         part_path: Option<PathBuf>,
         is_resume: bool,
+        rebind_from_session: Option<Uuid>,
     ) -> Result<(watch::Receiver<TransferControl>, Option<String>), FoundationError> {
         let id = item.transfer_id;
         let (result, parts_to_clean, evicted_upload_ids, evicted_count) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            guard.prune_expired_restart_grants(now, self.config.paused_retention_ttl);
             let (parts_to_clean, evicted_upload_ids, evicted_count) = guard.evict_paused_entries(
-                Instant::now(),
+                now,
                 self.config.max_paused_transfers,
                 self.config.paused_retention_ttl,
                 if is_resume { Some(id) } else { None },
@@ -3138,9 +3599,25 @@ impl TransferManager {
                     if let Some(ref req_owner) = owner {
                         if let Some(ref existing_owner) = existing.owner {
                             if existing_owner != req_owner {
-                                return Err(FoundationError::Unauthorized(format!(
-                                    "权限不足：传输任务 {id} 归属于其他会话或对等端"
-                                )));
+                                let authorized_rebind = is_resume
+                                    && rebind_from_session == Some(existing_owner.session_id)
+                                    && existing_owner.owner_spki_sha256
+                                        == req_owner.owner_spki_sha256
+                                    && guard
+                                        .restart_resume_grants
+                                        .get(&id)
+                                        .map(|g| {
+                                            g.owner_spki_sha256 == req_owner.owner_spki_sha256
+                                                && g.original_session_id
+                                                    == existing_owner.session_id
+                                                && g.new_session_id == req_owner.session_id
+                                        })
+                                        .unwrap_or(false);
+                                if !authorized_rebind {
+                                    return Err(FoundationError::Unauthorized(format!(
+                                        "权限不足：传输任务 {id} 归属于其他会话或对等端"
+                                    )));
+                                }
                             }
                         }
                     }
@@ -3244,6 +3721,29 @@ impl TransferManager {
             self.cleanup_abandoned_paths(parts_to_clean, evicted_upload_ids);
         }
         result
+    }
+
+    /// Rolls back a tentative disk-backed resume reservation (where `transfer_id` did NOT exist in
+    /// `entries` prior to `reserve_transfer_slot`), removing the temporary in-memory entry and
+    /// releasing its claimed paths while keeping any `.lp.part` / `.meta` / restart-resume grant
+    /// intact for immediate offset retry.
+    fn rollback_tentative_disk_resume(
+        &self,
+        transfer_id: Uuid,
+        final_path: Option<&Path>,
+        part_path: Option<&Path>,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = final_path {
+            guard.release_path_if_owned(p, transfer_id);
+        }
+        if let Some(p) = part_path {
+            guard.release_path_if_owned(p, transfer_id);
+        }
+        guard.entries.remove(&transfer_id);
+        guard.order.retain(|id| *id != transfer_id);
+        guard.paused_order.retain(|id| *id != transfer_id);
+        guard.terminal_history.retain(|id| *id != transfer_id);
     }
 
     fn rollback_failed_reservation(
@@ -3408,6 +3908,7 @@ impl TransferManager {
             entry.item.error = None;
         }
         guard.clear_entry_paused(transfer_id);
+        guard.restart_resume_grants.remove(&transfer_id);
         guard.release_entry_paths(transfer_id);
         guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
     }
@@ -3424,6 +3925,7 @@ impl TransferManager {
             entry.item.error = reason;
         }
         guard.clear_entry_paused(transfer_id);
+        guard.restart_resume_grants.remove(&transfer_id);
         guard.release_entry_paths(transfer_id);
         if is_terminal_state(state) {
             guard.record_terminal_and_evict(transfer_id, self.config.max_terminal_history);
@@ -3446,8 +3948,9 @@ impl TransferManager {
     }
 
     /// Looks up in-memory resume metadata for `transfer_id`, strictly verifying authenticated
-    /// `owner` `(owner_spki_sha256, session_id)`, direction, file name, remote dir, size, and
-    /// conflict policy (C10).
+    /// `owner` `(owner_spki_sha256, session_id)` (or an explicitly authorized one-time
+    /// restart-resume grant via [`Self::authorize_restart_resume`]), direction, file name, remote
+    /// dir, size, and conflict policy (C10).
     fn lookup_owned_resume_upload(
         &self,
         owner: &TransferOwner,
@@ -3456,16 +3959,37 @@ impl TransferManager {
         normalized_remote_dir: &str,
         total_bytes: u64,
         conflict_policy: ConflictPolicy,
-    ) -> Result<Option<(PathBuf, PathBuf, Option<String>)>, FoundationError> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    ) -> Result<Option<(PathBuf, PathBuf, Option<String>, Option<Uuid>)>, FoundationError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired_restart_grants(Instant::now(), self.config.paused_retention_ttl);
         let Some(entry) = guard.entries.get(&transfer_id) else {
             return Ok(None);
         };
-        if entry.owner.as_ref() != Some(owner) {
+        let rebind_from_session = if entry.owner.as_ref() == Some(owner) {
+            None
+        } else if let Some(ref existing_owner) = entry.owner {
+            let grant_matches = existing_owner.owner_spki_sha256 == owner.owner_spki_sha256
+                && guard
+                    .restart_resume_grants
+                    .get(&transfer_id)
+                    .map(|g| {
+                        g.owner_spki_sha256 == owner.owner_spki_sha256
+                            && g.original_session_id == existing_owner.session_id
+                            && g.new_session_id == owner.session_id
+                    })
+                    .unwrap_or(false);
+            if grant_matches {
+                Some(existing_owner.session_id)
+            } else {
+                return Err(FoundationError::Unauthorized(format!(
+                    "权限不足：传输任务 {transfer_id} 不属于当前认证会话，拒绝续传"
+                )));
+            }
+        } else {
             return Err(FoundationError::Unauthorized(format!(
                 "权限不足：传输任务 {transfer_id} 不属于当前认证会话，拒绝续传"
             )));
-        }
+        };
         if entry.item.direction != TransferDirection::Upload {
             return Err(FoundationError::InvalidInput(format!(
                 "传输任务 {transfer_id} 方向不匹配，无法作为上传续传"
@@ -3493,7 +4017,12 @@ impl TransferManager {
                 "传输任务 {transfer_id} 缺少可续传的暂存路径记录"
             )));
         };
-        Ok(Some((final_path, part_path, entry.expected_sha256.clone())))
+        Ok(Some((
+            final_path,
+            part_path,
+            entry.expected_sha256.clone(),
+            rebind_from_session,
+        )))
     }
 
     fn verify_entry_owner_for_new_start(
@@ -3732,6 +4261,7 @@ impl TransferManager {
             None,
             None,
             in_memory_paused,
+            None,
         )?;
 
         // Negotiate Start + resume_offset (with one automatic retry if host reports an exact
@@ -3762,8 +4292,8 @@ impl TransferManager {
                             TransferState::Cancelled,
                             Some("上传已取消".to_string()),
                         );
-                        if let Some(mp) = meta_file_path.as_deref() {
-                            cleanup_single_file_no_follow(mp).await;
+                        if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                            let _ = cleanup_single_file_confined(root, mp).await;
                         }
                         return Err(FoundationError::Revoked("会话已撤销，中止上传".to_string()));
                     }
@@ -3799,8 +4329,8 @@ impl TransferManager {
                             Some(msg.clone()),
                         );
                         if !is_resume {
-                            if let Some(mp) = meta_file_path.as_deref() {
-                                cleanup_single_file_no_follow(mp).await;
+                            if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                                let _ = cleanup_single_file_confined(root, mp).await;
                             }
                         }
                         if msg.contains("权限") {
@@ -3866,8 +4396,8 @@ impl TransferManager {
                             reason: Some("客户端取消上传".to_string()),
                         }))
                         .await;
-                    if let Some(mp) = meta_file_path.as_deref() {
-                        cleanup_single_file_no_follow(mp).await;
+                    if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                        let _ = cleanup_single_file_confined(root, mp).await;
                     }
                     self.mark_terminal_error(
                         req.transfer_id,
@@ -3946,8 +4476,8 @@ impl TransferManager {
                                 reason: reason.clone(),
                             }))
                             .await;
-                        if let Some(mp) = meta_file_path.as_deref() {
-                            cleanup_single_file_no_follow(mp).await;
+                        if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                            let _ = cleanup_single_file_confined(root, mp).await;
                         }
                         self.mark_terminal_error(
                             req.transfer_id,
@@ -3983,8 +4513,8 @@ impl TransferManager {
                                 reason: Some("限速等待中取消上传".to_string()),
                             }))
                             .await;
-                        if let Some(mp) = meta_file_path.as_deref() {
-                            cleanup_single_file_no_follow(mp).await;
+                        if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                            let _ = cleanup_single_file_confined(root, mp).await;
                         }
                         self.mark_terminal_error(
                             req.transfer_id,
@@ -4041,8 +4571,8 @@ impl TransferManager {
             let next_frame = tokio::select! {
                 biased;
                 _ = wait_watch_true(cancel_rx) => {
-                    if let Some(mp) = meta_file_path.as_deref() {
-                        cleanup_single_file_no_follow(mp).await;
+                    if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                        let _ = cleanup_single_file_confined(root, mp).await;
                     }
                     self.mark_terminal_error(req.transfer_id, TransferState::Cancelled, Some("上传等待确认时被撤销".to_string()));
                     return Err(FoundationError::Revoked("会话已撤销，中止上传".to_string()));
@@ -4063,8 +4593,8 @@ impl TransferManager {
                     sha256,
                     saved_path,
                 })) if transfer_id == req.transfer_id => {
-                    if let Some(mp) = meta_file_path.as_deref() {
-                        cleanup_single_file_no_follow(mp).await;
+                    if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                        let _ = cleanup_single_file_confined(root, mp).await;
                     }
                     if !sha256.eq_ignore_ascii_case(&local_sha256) {
                         let msg = format!(
@@ -4086,8 +4616,8 @@ impl TransferManager {
                     transfer_id,
                     message,
                 })) if transfer_id == req.transfer_id || transfer_id.is_nil() => {
-                    if let Some(mp) = meta_file_path.as_deref() {
-                        cleanup_single_file_no_follow(mp).await;
+                    if let (Some(root), Some(mp)) = (canonical_root.as_deref(), meta_file_path.as_deref()) {
+                        let _ = cleanup_single_file_confined(root, mp).await;
                     }
                     self.mark_terminal_error(
                         req.transfer_id,
@@ -4340,6 +4870,7 @@ impl TransferManager {
             Some(final_path.clone()),
             Some(part_path.clone()),
             is_resuming && self.get_item(req.transfer_id).is_some(),
+            None,
         )?;
 
         if let Err(err) = stream
@@ -4504,7 +5035,7 @@ impl TransferManager {
         ) {
             drop(file);
             if !is_resuming {
-                cleanup_part_file(&part_path).await;
+                cleanup_part_file_confined(&canonical_root, &part_path).await;
             }
             self.rollback_failed_reservation(
                 req.transfer_id,
@@ -4525,7 +5056,7 @@ impl TransferManager {
                 biased;
                 _ = wait_watch_true(cancel_rx) => {
                     drop(part_file.take());
-                    cleanup_part_file(&part_path).await;
+                    cleanup_part_file_confined(&canonical_root, &part_path).await;
                     let _ = stream.send(BusFrame::Transfer(TransferMessage::Cancel {
                         transfer_id: req.transfer_id,
                         reason: Some("客户端取消下载".to_string()),
@@ -4576,7 +5107,7 @@ impl TransferManager {
                         }
                         TransferControl::Cancelled(reason) => {
                             drop(part_file.take());
-                            cleanup_part_file(&part_path).await;
+                            cleanup_part_file_confined(&canonical_root, &part_path).await;
                             let _ = stream.send(BusFrame::Transfer(TransferMessage::Cancel {
                                 transfer_id: req.transfer_id,
                                 reason: reason.clone(),
@@ -4599,7 +5130,7 @@ impl TransferManager {
                 })) if transfer_id == req.transfer_id => {
                     if offset != received_bytes {
                         drop(part_file.take());
-                        cleanup_part_file(&part_path).await;
+                        cleanup_part_file_confined(&canonical_root, &part_path).await;
                         let msg = format!(
                             "下载分块偏移不连续: 预期 {received_bytes}, 实际 {offset}"
                         );
@@ -4619,7 +5150,7 @@ impl TransferManager {
                         Ok(b) => b,
                         Err(err) => {
                             drop(part_file.take());
-                            cleanup_part_file(&part_path).await;
+                            cleanup_part_file_confined(&canonical_root, &part_path).await;
                             self.mark_terminal_error(
                                 req.transfer_id,
                                 TransferState::Failed,
@@ -4631,7 +5162,7 @@ impl TransferManager {
                     if let Some(ref mut f) = part_file {
                         if let Err(err) = f.write_all(&bytes).await {
                             drop(part_file.take());
-                            cleanup_part_file(&part_path).await;
+                            cleanup_part_file_confined(&canonical_root, &part_path).await;
                             let msg = format!("写入本地 .part 临时文件失败: {err}");
                             self.mark_terminal_error(
                                 req.transfer_id,
@@ -4654,7 +5185,7 @@ impl TransferManager {
                         // I11: NEVER ignore flush() or sync_all() errors before commit!
                         if let Err(err) = f.flush().await {
                             drop(f);
-                            cleanup_part_file(&part_path).await;
+                            cleanup_part_file_confined(&canonical_root, &part_path).await;
                             let msg = format!("刷盘本地 .part 文件失败: {err}");
                             self.mark_terminal_error(
                                 req.transfer_id,
@@ -4665,7 +5196,7 @@ impl TransferManager {
                         }
                         if let Err(err) = f.sync_all().await {
                             drop(f);
-                            cleanup_part_file(&part_path).await;
+                            cleanup_part_file_confined(&canonical_root, &part_path).await;
                             let msg = format!("同步本地 .part 文件到磁盘失败: {err}");
                             self.mark_terminal_error(
                                 req.transfer_id,
@@ -4679,7 +5210,7 @@ impl TransferManager {
                             Ok(m) if m.len() == received_bytes => Some(f),
                             Ok(_) => {
                                 drop(f);
-                                cleanup_part_file(&part_path).await;
+                                cleanup_part_file_confined(&canonical_root, &part_path).await;
                                 let msg = "本地 .part 落盘前长度核对失败".to_string();
                                 self.mark_terminal_error(
                                     req.transfer_id,
@@ -4690,7 +5221,7 @@ impl TransferManager {
                             }
                             Err(err) => {
                                 drop(f);
-                                cleanup_part_file(&part_path).await;
+                                cleanup_part_file_confined(&canonical_root, &part_path).await;
                                 self.mark_terminal_error(
                                     req.transfer_id,
                                     TransferState::Failed,
@@ -4705,7 +5236,7 @@ impl TransferManager {
                     let computed = encode_hex(&hasher.finalize());
                     if !computed.eq_ignore_ascii_case(&sha256) {
                         drop(verified_staging_file);
-                        cleanup_part_file(&part_path).await;
+                        cleanup_part_file_confined(&canonical_root, &part_path).await;
                         let msg =
                             format!("下载 SHA-256 校验失败: 预期 {sha256}, 实际 {computed}");
                         self.mark_terminal_error(
@@ -4734,7 +5265,7 @@ impl TransferManager {
                         .await
                     };
                     if let Err(err) = commit_res {
-                        cleanup_part_file(&part_path).await;
+                        cleanup_part_file_confined(&canonical_root, &part_path).await;
                         self.mark_terminal_error(
                             req.transfer_id,
                             TransferState::Failed,
@@ -4742,7 +5273,7 @@ impl TransferManager {
                         );
                         return Err(err);
                     }
-                    cleanup_single_file_no_follow(&meta_path).await;
+                    let _ = cleanup_single_file_confined(&canonical_root, &meta_path).await;
                     {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(entry) = guard.entries.get_mut(&req.transfer_id) {
@@ -4764,7 +5295,7 @@ impl TransferManager {
                     message,
                 })) if transfer_id == req.transfer_id || transfer_id.is_nil() => {
                     drop(part_file.take());
-                    cleanup_part_file(&part_path).await;
+                    cleanup_part_file_confined(&canonical_root, &part_path).await;
                     self.mark_terminal_error(
                         req.transfer_id,
                         TransferState::Failed,
@@ -4775,7 +5306,7 @@ impl TransferManager {
                 Some(_) => continue,
                 None => {
                     drop(part_file.take());
-                    cleanup_part_file(&part_path).await;
+                    cleanup_part_file_confined(&canonical_root, &part_path).await;
                     let msg = "下载未完成即断开连接".to_string();
                     self.mark_terminal_error(
                         req.transfer_id,
@@ -5119,24 +5650,35 @@ impl FileTransferModule {
         };
 
         // 4. Resolve destination, transfer-scoped staging path, and resume metadata BEFORE opening files.
-        let (final_path, part_path, persisted_expected_sha, is_in_memory_resume) = if resume_offset
-            > 0
-        {
-            if let Some((existing_final, existing_part, existing_sha)) = in_memory_resume {
-                (existing_final, existing_part, existing_sha, true)
+        let (
+            final_path,
+            part_path,
+            persisted_expected_sha,
+            is_in_memory_resume,
+            rebind_from_session,
+        ) = if resume_offset > 0 {
+            if let Some((existing_final, existing_part, existing_sha, rebind_from)) =
+                in_memory_resume
+            {
+                (
+                    existing_final,
+                    existing_part,
+                    existing_sha,
+                    true,
+                    rebind_from,
+                )
             } else {
                 // Disk-backed resume path (fresh stream or post-restart): require a valid
-                // persisted `.lp.part.meta` and validate the COMPLETE ownership and destination
-                // tuple (C10):
-                // - Always validate: transfer_id, owner_spki_sha256, direction, file_name,
-                //   remote_dir, wire_rel_path, total_bytes, AND conflict_policy.
-                // - Same live server instance (`manager_instance_id == Some(self.manager.instance_id)`
-                //   or legacy metadata missing `manager_instance_id`, fail-closed): strictly enforce
-                //   `persisted.session_id == caller_owner.session_id`.
-                // - Cross-restart resume (different live `TransferManager` instance where `entries`
-                //   has no live session record): allow same `owner_spki_sha256` ONLY when the full
-                //   `(direction, file_name, remote_dir, wire_rel_path, total_bytes, conflict_policy)`
-                //   tuple matches identically.
+                // persisted `.lp.part.meta` and strictly validate the COMPLETE ownership, session,
+                // and destination tuple (C10):
+                // - ALWAYS require EITHER:
+                //   (1) exact `persisted.session_id == caller_owner.session_id`, OR
+                //   (2) an explicitly registered one-time restart-resume grant via
+                //       `TransferManager::authorize_restart_resume(transfer_id, owner_spki,
+                //       persisted.session_id, caller_owner.session_id)`.
+                //   NEVER skip `session_id` validation because `manager_instance_id` changed!
+                // - ALWAYS validate: `transfer_id`, `owner_spki_sha256`, `direction`, `file_name`,
+                //   `remote_dir`, `wire_rel_path`, `total_bytes`, AND `conflict_policy`.
                 let candidate_dest = canonical_dir.join(&clean_name);
                 let candidate_part = staging_part_path_for(&candidate_dest, transfer_id);
                 let meta_path = staging_meta_path_for(&candidate_part);
@@ -5163,23 +5705,38 @@ impl FileTransferModule {
                         return;
                     }
                 };
-                let candidate_wire_rel = match to_wire_relative_path(&canonical_root, &candidate_dest) {
-                    Ok(rel) => rel,
-                    Err(err) => {
-                        drop(permit);
-                        send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
-                        return;
-                    }
-                };
-                let same_instance_or_unknown = persisted.manager_instance_id.is_none()
-                    || persisted.manager_instance_id == Some(self.manager.instance_id);
-                let session_matches = if same_instance_or_unknown {
-                    persisted.session_id == caller_owner.session_id
+                let candidate_wire_rel =
+                    match to_wire_relative_path(&canonical_root, &candidate_dest) {
+                        Ok(rel) => rel,
+                        Err(err) => {
+                            drop(permit);
+                            send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                            return;
+                        }
+                    };
+                let disk_rebind_from = if persisted.session_id == caller_owner.session_id {
+                    None
+                } else if self.manager.has_valid_restart_resume_grant(
+                    transfer_id,
+                    &caller_owner.owner_spki_sha256,
+                    persisted.session_id,
+                    caller_owner.session_id,
+                ) {
+                    Some(persisted.session_id)
                 } else {
-                    true
+                    drop(permit);
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        "权限不足：跨会话或重启续传必须匹配原 session_id 或具备显式 authorize_restart_resume 授权"
+                            .to_string(),
+                    )
+                    .await;
+                    return;
                 };
-                if !session_matches
-                    || persisted.transfer_id != transfer_id
+                if persisted.transfer_id != transfer_id
                     || persisted.owner_spki_sha256 != caller_owner.owner_spki_sha256
                     || persisted.direction != TransferDirection::Upload
                     || persisted.file_name != clean_name
@@ -5205,6 +5762,7 @@ impl FileTransferModule {
                     candidate_part,
                     persisted.expected_sha256,
                     false,
+                    disk_rebind_from,
                 )
             }
         } else {
@@ -5246,7 +5804,7 @@ impl FileTransferModule {
                 }
             };
             let part = staging_part_path_for(&dest, transfer_id);
-            (dest, part, None, false)
+            (dest, part, None, false, None)
         };
 
         if !final_path.starts_with(&canonical_root) || !part_path.starts_with(&canonical_root) {
@@ -5310,6 +5868,7 @@ impl FileTransferModule {
             Some(final_path.clone()),
             Some(part_path.clone()),
             is_in_memory_resume,
+            rebind_from_session,
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -5346,15 +5905,27 @@ impl FileTransferModule {
                 let reason = format!(
                     "续传偏移与现有 .part 长度不一致: 请求 {resume_offset}, 实际 {existing_len}"
                 );
-                // Keep entry in Paused (not terminal Failed) because a valid resumable `.lp.part`
-                // exists on disk and we are reporting `existing_len` for immediate offset retry.
-                self.manager.rollback_failed_reservation(
-                    transfer_id,
-                    Some(&final_path),
-                    Some(&part_path),
-                    true,
-                    reason.clone(),
-                );
+                if is_in_memory_resume {
+                    // Keep existing in-memory entry in Paused (not terminal Failed) because a
+                    // valid resumable `.lp.part` exists on disk and we are reporting `existing_len`
+                    // for immediate offset retry.
+                    self.manager.rollback_failed_reservation(
+                        transfer_id,
+                        Some(&final_path),
+                        Some(&part_path),
+                        true,
+                        reason.clone(),
+                    );
+                } else {
+                    // Remove the tentative in-memory entry created during disk-backed probe while
+                    // preserving `.lp.part` / `.lp.part.meta` and any one-time restart-resume grant
+                    // for the authorized client's immediate offset retry!
+                    self.manager.rollback_tentative_disk_resume(
+                        transfer_id,
+                        Some(&final_path),
+                        Some(&part_path),
+                    );
+                }
                 drop(permit);
                 send_accept_rejected(tx, transfer_id, existing_len, None, reason).await;
                 return;
@@ -5363,13 +5934,21 @@ impl FileTransferModule {
                 Ok(h) => h,
                 Err(err) => {
                     drop(f);
-                    self.manager.rollback_failed_reservation(
-                        transfer_id,
-                        Some(&final_path),
-                        Some(&part_path),
-                        is_in_memory_resume,
-                        err.to_string(),
-                    );
+                    if is_in_memory_resume {
+                        self.manager.rollback_failed_reservation(
+                            transfer_id,
+                            Some(&final_path),
+                            Some(&part_path),
+                            true,
+                            err.to_string(),
+                        );
+                    } else {
+                        self.manager.rollback_tentative_disk_resume(
+                            transfer_id,
+                            Some(&final_path),
+                            Some(&part_path),
+                        );
+                    }
                     drop(permit);
                     send_accept_rejected(tx, transfer_id, existing_len, None, err.to_string())
                         .await;
@@ -5397,6 +5976,44 @@ impl FileTransferModule {
             (f, Sha256::new())
         };
 
+        // C10: If this resume relies on an explicit one-time restart-resume grant, consume the
+        // grant atomically and rebind live ownership to `caller_owner` BEFORE updating `.lp.part.meta`.
+        if let Some(orig_session_id) = rebind_from_session {
+            if !self.manager.consume_restart_resume_grant_and_rebind(
+                transfer_id,
+                &caller_owner.owner_spki_sha256,
+                orig_session_id,
+                caller_owner.session_id,
+            ) {
+                drop(file);
+                if is_in_memory_resume {
+                    self.manager.rollback_failed_reservation(
+                        transfer_id,
+                        Some(&final_path),
+                        Some(&part_path),
+                        true,
+                        "重启续传一次性授权已失效或已被使用".to_string(),
+                    );
+                } else {
+                    self.manager.rollback_tentative_disk_resume(
+                        transfer_id,
+                        Some(&final_path),
+                        Some(&part_path),
+                    );
+                }
+                drop(permit);
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    "权限不足：重启续传一次性授权已失效或已被使用".to_string(),
+                )
+                .await;
+                return;
+            }
+        }
+
         // Persist owner-bound staging metadata sidecar so restart resume enforces owner & metadata.
         let meta_path = staging_meta_path_for(&part_path);
         if let Err(err) = write_meta_json_confined(
@@ -5418,7 +6035,7 @@ impl FileTransferModule {
         ) {
             drop(file);
             if resume_offset == 0 {
-                cleanup_part_file(&part_path).await;
+                cleanup_part_file_confined(&canonical_root, &part_path).await;
             }
             self.manager.rollback_failed_reservation(
                 transfer_id,
@@ -5713,6 +6330,7 @@ impl FileTransferModule {
             None,
             None,
             is_in_memory_resume,
+            None,
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -5848,7 +6466,7 @@ impl FileTransferModule {
         if let Some(existing) = conflicting_existing {
             let mut failed = uploads.remove(&transfer_id).expect("upload exists");
             drop(failed.file.take());
-            cleanup_part_file(&failed.part_path).await;
+            cleanup_part_file_confined(&failed.canonical_root, &failed.part_path).await;
             drop(failed.permit.take());
             let msg = format!(
                 "SHA-256 校验声明冲突: 预绑定 {existing}, VerifyUpload {normalized_expected}"
@@ -5900,7 +6518,7 @@ impl FileTransferModule {
     ) {
         if !computed_sha256.eq_ignore_ascii_case(&expected_sha256) {
             drop(completed_upload.file.take());
-            cleanup_part_file(&completed_upload.part_path).await;
+            cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
             drop(completed_upload.permit.take());
             let msg = format!(
                 "流式 SHA-256 校验失败: 预期 {expected_sha256}, 实际 {computed_sha256}"
@@ -5939,7 +6557,7 @@ impl FileTransferModule {
         };
 
         if let Err(err) = commit_res {
-            cleanup_part_file(&completed_upload.part_path).await;
+            cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
             drop(completed_upload.permit.take());
             let msg = format!("原子 rename 落盘失败: {err}");
             self.manager.mark_terminal_error(
@@ -5958,7 +6576,7 @@ impl FileTransferModule {
 
         // Remove resume metadata sidecar cleanly now that final file is atomically committed.
         let meta_path = staging_meta_path_for(&completed_upload.part_path);
-        cleanup_single_file_no_follow(&meta_path).await;
+        let _ = cleanup_single_file_confined(&completed_upload.canonical_root, &meta_path).await;
 
         self.manager.mark_completed(
             transfer_id,
@@ -6055,7 +6673,7 @@ impl FileTransferModule {
                 let removed = uploads.remove(&transfer_id);
                 if let Some(mut u) = removed {
                     drop(u.file.take());
-                    cleanup_part_file(&u.part_path).await;
+                    cleanup_part_file_confined(&u.canonical_root, &u.part_path).await;
                 }
                 let msg = format!("分块 Base64 解码失败: {err}");
                 self.manager.mark_terminal_error(
@@ -6077,7 +6695,7 @@ impl FileTransferModule {
             let removed = uploads.remove(&transfer_id);
             if let Some(mut u) = removed {
                 drop(u.file.take());
-                cleanup_part_file(&u.part_path).await;
+                cleanup_part_file_confined(&u.canonical_root, &u.part_path).await;
             }
             let msg = format!(
                 "单分块大小越界: {} > {MAX_INCOMING_CHUNK_BYTES}",
@@ -6103,7 +6721,7 @@ impl FileTransferModule {
             let removed = uploads.remove(&transfer_id);
             if let Some(mut u) = removed {
                 drop(u.file.take());
-                cleanup_part_file(&u.part_path).await;
+                cleanup_part_file_confined(&u.canonical_root, &u.part_path).await;
             }
             let msg = format!("上传写入超出声明文件大小: {next_bytes} > {declared_total}");
             self.manager.mark_terminal_error(
@@ -6140,7 +6758,7 @@ impl FileTransferModule {
                     let removed = uploads.remove(&transfer_id);
                     if let Some(mut u) = removed {
                         drop(u.file.take());
-                        cleanup_part_file(&u.part_path).await;
+                        cleanup_part_file_confined(&u.canonical_root, &u.part_path).await;
                     }
                     let msg = format!("写入 .part 临时文件失败: {err}");
                     self.manager.mark_terminal_error(
@@ -6163,7 +6781,7 @@ impl FileTransferModule {
                     let removed = uploads.remove(&transfer_id);
                     if let Some(mut u) = removed {
                         drop(u.file.take());
-                        cleanup_part_file(&u.part_path).await;
+                        cleanup_part_file_confined(&u.canonical_root, &u.part_path).await;
                     }
                     let msg = format!("刷新 .part 写入缓冲失败: {err}");
                     self.manager.mark_terminal_error(
@@ -6204,7 +6822,7 @@ impl FileTransferModule {
             let mut completed_upload = uploads.remove(&transfer_id).expect("upload must exist");
             if completed_upload.transferred_bytes != completed_upload.total_bytes {
                 drop(completed_upload.file.take());
-                cleanup_part_file(&completed_upload.part_path).await;
+                cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
                 let msg = format!(
                     "收到 EOF 但字节数不完整: 已收 {}, 预期 {}",
                     completed_upload.transferred_bytes, completed_upload.total_bytes
@@ -6228,7 +6846,7 @@ impl FileTransferModule {
             if let Some(mut file) = completed_upload.file.take() {
                 if let Err(err) = file.flush().await {
                     drop(file);
-                    cleanup_part_file(&completed_upload.part_path).await;
+                    cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
                     let msg = format!("刷盘 .part 文件失败: {err}");
                     self.manager.mark_terminal_error(
                         transfer_id,
@@ -6245,7 +6863,7 @@ impl FileTransferModule {
                 }
                 if let Err(err) = file.sync_all().await {
                     drop(file);
-                    cleanup_part_file(&completed_upload.part_path).await;
+                    cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
                     let msg = format!("同步 .part 文件到磁盘失败: {err}");
                     self.manager.mark_terminal_error(
                         transfer_id,
@@ -6270,7 +6888,7 @@ impl FileTransferModule {
                     Ok(m) if m.len() == completed_upload.total_bytes => {}
                     Ok(_) => {
                         drop(file);
-                        cleanup_part_file(&completed_upload.part_path).await;
+                        cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
                         let msg =
                             "落盘前校验 .part 长度或文件类型失败，已清理临时文件".to_string();
                         self.manager.mark_terminal_error(
@@ -6288,7 +6906,7 @@ impl FileTransferModule {
                     }
                     Err(err) => {
                         drop(file);
-                        cleanup_part_file(&completed_upload.part_path).await;
+                        cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
                         self.manager.mark_terminal_error(
                             transfer_id,
                             TransferState::Failed,
@@ -6636,7 +7254,7 @@ impl FileTransferModule {
         if let Some(mut upload) = uploads.remove(&transfer_id) {
             // Drop open file handle FIRST so Windows removes `.lp.part` cleanly without lock error.
             drop(upload.file.take());
-            cleanup_part_file(&upload.part_path).await;
+            cleanup_part_file_confined(&upload.canonical_root, &upload.part_path).await;
             drop(upload.permit.take());
             let _ = self
                 .manager
@@ -6735,7 +7353,7 @@ impl FileTransferModule {
         for id in to_cancel {
             if let Some(mut upload) = uploads.remove(&id) {
                 drop(upload.file.take());
-                cleanup_part_file(&upload.part_path).await;
+                cleanup_part_file_confined(&upload.canonical_root, &upload.part_path).await;
                 drop(upload.permit.take());
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Progress {
@@ -6790,7 +7408,7 @@ impl FileTransferModule {
             drop(upload.permit.take());
 
             if revoked || upload.awaiting_verification_sha256.is_some() {
-                cleanup_part_file(&upload.part_path).await;
+                cleanup_part_file_confined(&upload.canonical_root, &upload.part_path).await;
                 let (state, msg) = if revoked {
                     (
                         TransferState::Cancelled,
@@ -7715,6 +8333,7 @@ mod tests {
             Some(path_p.clone()),
             Some(part1),
             false,
+            None,
         )
         .expect("transfer 1 reserves path P");
         mgr.mark_completed(id1, 128, "a".repeat(64), "shared_target.bin".to_string());
@@ -7744,6 +8363,7 @@ mod tests {
             Some(path_p.clone()),
             Some(part2.clone()),
             false,
+            None,
         )
         .expect("transfer 2 reserves path P after transfer 1 completed");
 
@@ -7804,6 +8424,7 @@ mod tests {
             Some(path_p.clone()),
             Some(part3),
             false,
+            None,
         );
         assert!(
             matches!(err3, Err(FoundationError::InvalidInput(_))),
@@ -7850,6 +8471,7 @@ mod tests {
             Some(path_p.clone()),
             Some(part4),
             false,
+            None,
         )
         .expect("transfer 4 succeeds once transfer 2 releases path P");
     }
@@ -7977,6 +8599,7 @@ mod tests {
                     Some(final_p.clone()),
                     Some(part_p.clone()),
                     false,
+                    None,
                 )
                 .unwrap();
 
@@ -8043,6 +8666,7 @@ mod tests {
                 Some(final_ttl.clone()),
                 Some(part_ttl.clone()),
                 false,
+                None,
             )
             .unwrap();
         mgr_ttl.pause(id_ttl).unwrap();
@@ -8068,5 +8692,181 @@ mod tests {
             mgr_ttl.state.lock().unwrap().claimed_paths.is_empty(),
             "TTL-expired paused path reservation MUST be released"
         );
+    }
+
+    #[test]
+    fn c09_confined_dir_remove_confined_file_handle_delete_and_reparse_refusal() {
+        let dir = UnitTempDir::new("c09-remove-root");
+        let outside = UnitTempDir::new("c09-remove-outside");
+        let canonical_root = std::fs::canonicalize(&dir.path).unwrap();
+
+        let outside_secret = outside.path.join("secret_keep.bin");
+        let secret_bytes = b"EXTERNAL_SECRET_MUST_NEVER_BE_TRUNCATED_OR_DELETED";
+        std::fs::write(&outside_secret, secret_bytes).unwrap();
+
+        let sub_dir = canonical_root.join("nested");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let anchored = ConfinedDir::open_under_root(&canonical_root, &["nested".to_string()], false)
+            .expect("open anchored nested dir");
+
+        // 1. Regular file inside anchored dir is removed cleanly via handle-based deletion / unlinkat.
+        let part_name = format!(".doc.bin.{}.lp.part", Uuid::new_v4());
+        let part_path = sub_dir.join(&part_name);
+        std::fs::write(&part_path, b"staging-bytes-to-delete").unwrap();
+        assert!(part_path.exists());
+        assert_eq!(
+            anchored
+                .remove_confined_file(&part_name)
+                .expect("remove regular confined file"),
+            true
+        );
+        assert!(!part_path.exists(), "regular staging file must be deleted");
+
+        // 2. Non-existent file returns Ok(false) idempotently.
+        assert_eq!(
+            anchored
+                .remove_confined_file(&part_name)
+                .expect("missing file is idempotent"),
+            false
+        );
+
+        // 3. Invalid traversal leaf names are rejected.
+        for bad in ["", ".", "..", "../escape", "sub/file", "sub\\file"] {
+            assert!(
+                anchored.remove_confined_file(bad).is_err(),
+                "invalid leaf name {bad:?} must be rejected"
+            );
+        }
+
+        // 4. Directory junction / dir symlink planted at `.lp.part` is REFUSED without touching outside.
+        let junc_part_name = format!(".junc.bin.{}.lp.part", Uuid::new_v4());
+        let junc_part_path = sub_dir.join(&junc_part_name);
+        assert!(create_dir_link_unit(&junc_part_path, &outside.path));
+        let junc_res = anchored.remove_confined_file(&junc_part_name);
+        assert!(
+            junc_res.is_err(),
+            "directory reparse point/symlink at .lp.part MUST be refused, got {junc_res:?}"
+        );
+        assert_eq!(std::fs::read(&outside_secret).unwrap(), secret_bytes);
+        let _ = std::fs::remove_dir(&junc_part_path)
+            .or_else(|_| std::fs::remove_file(&junc_part_path));
+
+        // 5. File symlink planted at `.lp.part.meta` pointing to `outside_secret` is REFUSED
+        //    WITHOUT truncating or deleting `outside_secret` (when OS permits file symlinks).
+        let link_meta_name = format!(".link.bin.{}.lp.part.meta", Uuid::new_v4());
+        let link_meta_path = sub_dir.join(&link_meta_name);
+        if try_create_file_symlink_unit(&link_meta_path, &outside_secret) {
+            let link_res = anchored.remove_confined_file(&link_meta_name);
+            assert!(
+                link_res.is_err(),
+                "file symlink at .lp.part.meta MUST be refused, got {link_res:?}"
+            );
+            assert_eq!(
+                std::fs::read(&outside_secret).unwrap(),
+                secret_bytes,
+                "external file symlink target MUST NOT be truncated, modified, or deleted"
+            );
+            let _ = std::fs::remove_file(&link_meta_path);
+        }
+
+        // 6. Intermediate parent replaced by junction to `outside` (containing decoy with same name!)
+        //    MUST be refused by `cleanup_part_file_confined_sync` without touching decoy!
+        let decoy_tid = Uuid::new_v4();
+        let decoy_part_name = format!(".decoy.bin.{decoy_tid}.lp.part");
+        let decoy_meta_name = format!("{decoy_part_name}.meta");
+        std::fs::write(outside.path.join(&decoy_part_name), b"DECOY_PART_SAFE").unwrap();
+        std::fs::write(outside.path.join(&decoy_meta_name), b"DECOY_META_SAFE").unwrap();
+        let evil_parent = canonical_root.join("evil_parent");
+        assert!(create_dir_link_unit(&evil_parent, &outside.path));
+        cleanup_part_file_confined_sync(&canonical_root, &evil_parent.join(&decoy_part_name));
+        assert_eq!(
+            std::fs::read(outside.path.join(&decoy_part_name)).unwrap(),
+            b"DECOY_PART_SAFE"
+        );
+        assert_eq!(
+            std::fs::read(outside.path.join(&decoy_meta_name)).unwrap(),
+            b"DECOY_META_SAFE"
+        );
+        let _ = std::fs::remove_dir(&evil_parent).or_else(|_| std::fs::remove_file(&evil_parent));
+    }
+
+    #[test]
+    fn c10_authorize_restart_resume_validates_meta_and_enforces_one_time_grant() {
+        let dir = UnitTempDir::new("c10-auth-grant");
+        let canonical_root = std::fs::canonicalize(&dir.path).unwrap();
+        let vault_dir = canonical_root.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let tid = Uuid::new_v4();
+        let spki_a = "a".repeat(64);
+        let spki_b = "b".repeat(64);
+        let sid_orig = Uuid::new_v4();
+        let sid_new = Uuid::new_v4();
+        let sid_other = Uuid::new_v4();
+
+        let final_path = vault_dir.join("archive.bin");
+        let part_path = staging_part_path_for(&final_path, tid);
+        let meta_path = staging_meta_path_for(&part_path);
+        std::fs::write(&part_path, b"partial-prefix-bytes").unwrap();
+        write_meta_json_confined(
+            &canonical_root,
+            &meta_path,
+            &PersistedStagingMeta {
+                transfer_id: tid,
+                owner_spki_sha256: spki_a.clone(),
+                session_id: sid_orig,
+                manager_instance_id: Some(Uuid::new_v4()),
+                direction: TransferDirection::Upload,
+                file_name: "archive.bin".to_string(),
+                remote_dir: "vault".to_string(),
+                wire_rel_path: "vault/archive.bin".to_string(),
+                total_bytes: 1024,
+                conflict_policy: ConflictPolicy::Overwrite,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let mgr = TransferManager::with_root(&dir.path);
+
+        // Invalid inputs rejected.
+        assert!(mgr
+            .authorize_restart_resume(Uuid::nil(), &spki_a, sid_orig, sid_new)
+            .is_err());
+        assert!(mgr
+            .authorize_restart_resume(tid, "", sid_orig, sid_new)
+            .is_err());
+        assert!(mgr
+            .authorize_restart_resume(tid, &spki_a, Uuid::nil(), sid_new)
+            .is_err());
+        assert!(mgr
+            .authorize_restart_resume(tid, &spki_a, sid_orig, Uuid::nil())
+            .is_err());
+        assert!(mgr
+            .authorize_restart_resume(Uuid::new_v4(), &spki_a, sid_orig, sid_new)
+            .is_err());
+
+        // Mismatched owner or original session rejected with Unauthorized.
+        assert!(matches!(
+            mgr.authorize_restart_resume(tid, &spki_b, sid_orig, sid_new),
+            Err(FoundationError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            mgr.authorize_restart_resume(tid, &spki_a, sid_other, sid_new),
+            Err(FoundationError::Unauthorized(_))
+        ));
+
+        // Valid authorization succeeds and records a one-time grant bound strictly to `(spki_a, sid_orig -> sid_new)`.
+        mgr.authorize_restart_resume(tid, &spki_a, sid_orig, sid_new)
+            .expect("valid restart resume authorization");
+        assert!(mgr.has_valid_restart_resume_grant(tid, &spki_a, sid_orig, sid_new));
+        assert!(!mgr.has_valid_restart_resume_grant(tid, &spki_b, sid_orig, sid_new));
+        assert!(!mgr.has_valid_restart_resume_grant(tid, &spki_a, sid_orig, sid_other));
+        assert!(!mgr.has_valid_restart_resume_grant(tid, &spki_a, sid_other, sid_new));
+
+        // Consuming once succeeds, and any second consumption attempt fails (strictly one-time!).
+        assert!(mgr.consume_restart_resume_grant_and_rebind(tid, &spki_a, sid_orig, sid_new));
+        assert!(!mgr.has_valid_restart_resume_grant(tid, &spki_a, sid_orig, sid_new));
+        assert!(!mgr.consume_restart_resume_grant_and_rebind(tid, &spki_a, sid_orig, sid_new));
     }
 }
