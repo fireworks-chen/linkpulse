@@ -9,6 +9,35 @@ pub const BUS_ALPN_H2: &[u8] = b"h2";
 /// Frozen `:48191` unified host business bus protocol version.
 pub const BUS_PROTOCOL_VERSION: u32 = 1;
 
+/// Reserved port ranges belonging to LinkPulse / Apollo / Sunshine control, bus, RTT, and media
+/// endpoints that MUST NEVER be exposed via TCP port forwarding (checked before any allowlist).
+///
+/// Covers:
+/// - `47984..=48010`: Sunshine/Apollo standard HTTP/HTTPS/RTSP/video/audio/control ports
+/// - `48100..=48299`: LinkPulse `:48191` TLS bus, `:48192` RTT probe, and LinkPulse-hosted
+///   Apollo engine `481xx`/`482xx` port blocks.
+pub const RESERVED_LINKPULSE_PORT_RANGES: &[(u16, u16)] = &[(47984, 48010), (48100, 48299)];
+
+/// Returns `true` if `port` falls inside LinkPulse/Apollo reserved control, bus, or media ranges.
+pub fn is_reserved_linkpulse_port(port: u16) -> bool {
+    RESERVED_LINKPULSE_PORT_RANGES
+        .iter()
+        .any(|&(start, end)| (start..=end).contains(&port))
+}
+
+/// Validates a port-forwarding target port against zero and reserved LinkPulse/engine ranges.
+pub fn validate_forward_target_port(port: u16) -> Result<(), String> {
+    if port == 0 {
+        return Err("转发目标端口不能为 0".to_string());
+    }
+    if is_reserved_linkpulse_port(port) {
+        return Err(format!(
+            "拒绝转发保留的 LinkPulse/媒体引擎控制或总线端口 ({port})"
+        ));
+    }
+    Ok(())
+}
+
 /// Six logical streams multiplexed over the unified `:48191` TLS 1.3 + HTTP/2 host bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,6 +283,9 @@ pub enum ForwardMessage {
         conn_id: Uuid,
         #[serde(default)]
         reason: Option<String>,
+    },
+    HalfClose {
+        conn_id: Uuid,
     },
     Stats {
         rule_id: String,

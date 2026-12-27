@@ -605,6 +605,7 @@ export interface TransferRequest {
   source_kind: TransferSourceKind;
   local_path: string;
   remote_dir: string;
+  remote_name?: string | null;
   conflict_policy: ConflictPolicy;
 }
 
@@ -735,6 +736,7 @@ export interface DesktopPreferences {
 export interface ClientLockStatus {
   enabled: boolean;
   locked: boolean;
+  corrupted?: boolean;
   algorithm: "argon2id" | "none";
   updated_at?: string | null;
 }

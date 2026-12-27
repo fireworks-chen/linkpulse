@@ -293,6 +293,39 @@ pub struct SessionRequest {
     pub requested_permissions: Option<SessionPermission>,
 }
 
+/// Canonical prefix attached to HMAC-SHA256 signatures over [`AccountTrustAssertion`].
+pub const TRUST_ASSERTION_SIG_PREFIX: &str = "hmac-sha256:";
+
+/// Versioned canonical byte serialization for [`AccountTrustAssertion`] shared by Control Server
+/// signing and Core verification (eliminates canonicalization drift).
+pub fn canonical_trust_assertion_bytes(assertion: &AccountTrustAssertion) -> Vec<u8> {
+    fn push_len_str(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        buf.extend_from_slice(bytes);
+    }
+
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"LP-ACCOUNT-TRUST-ASSERTION-V1\0");
+    push_len_str(&mut out, &assertion.issuer);
+    push_len_str(&mut out, &assertion.account_id);
+    push_len_str(&mut out, &assertion.account_hash);
+    push_len_str(&mut out, &assertion.client_device_id);
+    push_len_str(&mut out, &assertion.client_spki_sha256);
+    match assertion.target_device_id.as_deref() {
+        Some(target) => {
+            out.push(1);
+            push_len_str(&mut out, target);
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&assertion.issued_at.timestamp().to_be_bytes());
+    out.extend_from_slice(&assertion.issued_at.timestamp_subsec_nanos().to_be_bytes());
+    out.extend_from_slice(&assertion.expires_at.timestamp().to_be_bytes());
+    out.extend_from_slice(&assertion.expires_at.timestamp_subsec_nanos().to_be_bytes());
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionGrant {
     pub session_id: Uuid,
@@ -394,6 +427,14 @@ pub enum SignalingMessage {
         target_device_id: String,
         #[serde(default)]
         mac_address: Option<String>,
+    },
+    SessionGrantRevoked {
+        session_id: Uuid,
+        target_device_id: String,
+        #[serde(default)]
+        assist_id: Option<Uuid>,
+        #[serde(default)]
+        reason: Option<String>,
     },
     Error {
         message: String,

@@ -1996,6 +1996,22 @@ pub fn run() {
                         Ok(EngineEvent::HostStatusUpdated(status)) => {
                             let _ = handle.emit("linkpulse://host-runtime-status", &status);
                         }
+                        Ok(EngineEvent::SessionGrantRevoked {
+                            session_id,
+                            target_device_id,
+                            assist_id,
+                            reason,
+                        }) => {
+                            let _ = handle.emit(
+                                "linkpulse://session-grant-revoked",
+                                serde_json::json!({
+                                    "session_id": session_id,
+                                    "target_device_id": target_device_id,
+                                    "assist_id": assist_id,
+                                    "reason": reason,
+                                }),
+                            );
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }

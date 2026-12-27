@@ -141,6 +141,10 @@ pub enum TransferMessage {
         sha256: String,
         saved_path: String,
     },
+    VerifyUpload {
+        transfer_id: Uuid,
+        expected_sha256: String,
+    },
     Pause {
         transfer_id: Uuid,
     },

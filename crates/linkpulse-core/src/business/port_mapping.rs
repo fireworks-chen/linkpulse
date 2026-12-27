@@ -1456,7 +1456,8 @@ impl BusinessModule for PortMappingModule {
                             self.handle_inbound_data(&connections, &outbound, conn_id, data_b64);
                             Ok(())
                         }
-                        ForwardMessage::CloseStream { conn_id, .. } => {
+                        ForwardMessage::CloseStream { conn_id, .. }
+                        | ForwardMessage::HalfClose { conn_id } => {
                             Self::handle_peer_close_stream(&connections, conn_id);
                             Ok(())
                         }
@@ -2554,7 +2555,8 @@ async fn run_client_demux(
                     );
                 }
             }
-            ForwardMessage::CloseStream { conn_id, .. } => {
+            ForwardMessage::CloseStream { conn_id, .. }
+            | ForwardMessage::HalfClose { conn_id } => {
                 let mut guard = inner.connections.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = guard.get_mut(&conn_id) {
                     // Drop write queue so buffered Data drains to local TCP before closing.

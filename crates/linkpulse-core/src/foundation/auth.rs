@@ -99,10 +99,12 @@ pub struct SessionAuthDecision {
     pub reason: String,
 }
 
-/// Broadcast notification emitted whenever [`DefaultSessionAuthority::revoke`] revokes a controller SPKI.
+/// Broadcast notification emitted whenever [`DefaultSessionAuthority::revoke`] or
+/// [`DefaultSessionAuthority::revoke_session`] revokes a controller SPKI or a specific temporary session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRevocationEvent {
     pub spki_sha256: String,
+    pub session_id: Option<Uuid>,
     pub reason: String,
     pub revoked_at: DateTime<Utc>,
 }
@@ -147,6 +149,23 @@ pub trait SessionAuthority: Send + Sync {
     /// Optional broadcast subscription for out-of-band host revocations so active bus servers
     /// immediately cancel live streams and block new openings.
     fn subscribe_revocation_events(&self) -> Option<broadcast::Receiver<SessionRevocationEvent>> {
+        None
+    }
+
+    /// Revokes ONLY a specific temporary session (e.g., expiring assist grant) without deleting
+    /// independent persistent paired controller trust in `TrustStore`.
+    async fn revoke_session(
+        &self,
+        _session_id: Uuid,
+        spki_sha256: &str,
+        reason: &str,
+    ) -> Result<(), FoundationError> {
+        self.revoke(spki_sha256, reason).await
+    }
+
+    /// Returns the authoritative expiration deadline for an authorized session grant, if any,
+    /// so the bus immediately cancels live streams upon grant expiration.
+    fn grant_expires_at(&self, _session_id: Uuid) -> Option<DateTime<Utc>> {
         None
     }
 }
@@ -526,6 +545,7 @@ impl SessionAuthority for DefaultSessionAuthority {
         // active logical streams BEFORE persistence I/O (never skipped on disk error).
         let _ = self.revocation_tx.send(SessionRevocationEvent {
             spki_sha256: canonical_spki.clone(),
+            session_id: None,
             reason: reason_owned,
             revoked_at,
         });

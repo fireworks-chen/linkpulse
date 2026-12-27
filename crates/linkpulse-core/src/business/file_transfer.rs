@@ -3314,6 +3314,7 @@ impl BusinessModule for FileTransferModule {
                         | TransferMessage::Accept { .. }
                         | TransferMessage::Progress { .. }
                         | TransferMessage::Complete { .. }
+                        | TransferMessage::VerifyUpload { .. }
                         | TransferMessage::Error { .. } => {}
                     }
                 }

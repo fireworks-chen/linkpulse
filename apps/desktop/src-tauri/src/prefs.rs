@@ -622,6 +622,8 @@ impl DesktopPrefsStore {
 pub(crate) struct ClientLockStatus {
     pub(crate) enabled: bool,
     pub(crate) locked: bool,
+    #[serde(default)]
+    pub(crate) corrupted: bool,
     pub(crate) algorithm: String,
     pub(crate) updated_at: Option<DateTime<Utc>>,
 }
@@ -733,12 +735,14 @@ impl ClientLockStore {
             Some(r) => ClientLockStatus {
                 enabled: true,
                 locked: r.locked,
+                corrupted: false,
                 algorithm: "argon2id".to_string(),
                 updated_at: Some(r.updated_at),
             },
             None => ClientLockStatus {
                 enabled: false,
                 locked: false,
+                corrupted: false,
                 algorithm: "none".to_string(),
                 updated_at: None,
             },
@@ -771,6 +775,18 @@ impl ClientLockStore {
     pub(crate) fn status(&self) -> ClientLockStatus {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         Self::status_from_record(guard.record.as_ref())
+    }
+
+    /// Central Rust-side lock guard invoked before sensitive desktop IPC operations.
+    pub(crate) fn require_unlocked(&self) -> Result<(), String> {
+        let st = self.status();
+        if st.corrupted {
+            return Err("客户端锁定状态文件损坏，已按安全策略保持锁定，请先修复或重置本地锁定状态".to_string());
+        }
+        if st.enabled && st.locked {
+            return Err("客户端当前已锁定，请先输入锁定密码解锁后再执行该操作".to_string());
+        }
+        Ok(())
     }
 
     /// Sets or updates the Argon2id client lock password (refuses overwrite while locked).

@@ -209,6 +209,13 @@ pub enum EngineEvent {
     },
     /// Real-time host status snapshot emitted after [`LinkPulseEngine::refresh_host_status`].
     HostStatusUpdated(HostRuntimeStatus),
+    /// Server-pushed or host-triggered session/assist grant revocation requiring immediate teardown.
+    SessionGrantRevoked {
+        session_id: Uuid,
+        target_device_id: String,
+        assist_id: Option<Uuid>,
+        reason: Option<String>,
+    },
 }
 
 /// Bounded outbound capacity for the WebSocket signaling channel.
