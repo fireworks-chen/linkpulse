@@ -2500,3 +2500,376 @@ async fn p2_one_click_revocation_reclaims_pty_forward_port_clipboard_and_blocks_
     let _ = echo_stop.send(true);
     server.shutdown();
 }
+
+// ============================================================================
+// Test 6 (C01 + C03 Production Path E2E): Starts a REAL `LinkPulseEngine` with
+// its single unified `:48191` TLS 1.3 + HTTP/2 listener (NO standalone BusServer)
+// and proves end-to-end:
+//   1. `/lp/v1/info` and `/lp/v1/pair/redeem` work WITHOUT a client certificate
+//   2. `/lp/bus/v1/*` rejects connections lacking a client cert with 401 Unauthorized
+//   3. Paired controller defaults to `ToolPermission::none()` until explicit host
+//      `grant_controller_tool_permission` consent is provisioned (C03)
+//   4. Authenticated mTLS `BusClient` multiplexes real `Terminal`, `Forward`,
+//      `Clipboard`, and `Transfer` modules directly on `engine.lan_ctrl_port()`!
+// ============================================================================
+
+#[tokio::test]
+async fn c01_production_engine_single_listener_runs_pairing_and_all_four_business_tools() {
+    use async_trait::async_trait;
+    use linkpulse_core::foundation::tls::BusTlsClientConfig;
+    use linkpulse_core::lan_pair::{
+        fetch_lan_host_banner_pinned, parse_pair_qr_uri, redeem_lan_trust_code_pinned,
+    };
+    use linkpulse_core::storage::MemoryCredentialStore;
+    use linkpulse_core::{
+        DeviceRole, EngineConfig, HostControlContract, HostControlError, LinkPulseEngine,
+    };
+    use linkpulse_proto::{
+        EngineOtpTicket, HostRuntimeStatus, HostSupportLevel, LanRedeemRequest,
+        PairedEngineClient, PermissionKind, PermissionPreset,
+    };
+
+    struct EngineProdMockHost {
+        host_spki: String,
+    }
+
+    #[async_trait]
+    impl HostControlContract for EngineProdMockHost {
+        async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+            let mut st = HostRuntimeStatus::unsupported("prod-e2e");
+            st.support_level = HostSupportLevel::FullHost;
+            st.allow_remote = true;
+            st.engine_installed = true;
+            st.engine_running = true;
+            st.host_spki_sha256 = Some(self.host_spki.clone());
+            Ok(st)
+        }
+        async fn probe(&self, _allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+        async fn set_allow_remote(
+            &self,
+            _allow: bool,
+        ) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+        async fn issue_engine_otp(
+            &self,
+            _client_name: &str,
+        ) -> Result<EngineOtpTicket, HostControlError> {
+            Ok(EngineOtpTicket {
+                pin: "6294".to_string(),
+                passphrase: "prod-unified-listener-pass".to_string(),
+                expires_at: Utc::now() + ChronoDuration::seconds(180),
+                host_spki_sha256: Some(self.host_spki.clone()),
+            })
+        }
+        async fn submit_engine_pin(
+            &self,
+            _pin: &str,
+            _client_name: &str,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+            Ok(Vec::new())
+        }
+        async fn update_client_permission(
+            &self,
+            _uuid: &str,
+            _perm: LinkPulsePermission,
+            _always_vdisp: bool,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn send_sas(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn open_permission_settings(
+            &self,
+            _kind: PermissionKind,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+    }
+
+    let dir = TempDirGuard::new("c01-prod-engine");
+    let host_tls_id =
+        generate_self_signed_identity("host-prod-c01", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-prod-c01", &["localhost", "127.0.0.1"]).unwrap();
+
+    let mut cfg = EngineConfig::new(dir.path.clone());
+    cfg.role = DeviceRole::HostAndController;
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = true;
+    cfg.lan_ctrl_port = 0; // ephemeral loopback port for test isolation
+    cfg.lan_pair_tls_identity = Some(host_tls_id.clone());
+    cfg.host_control = Arc::new(EngineProdMockHost {
+        host_spki: host_tls_id.spki_sha256.clone(),
+    });
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start real LinkPulseEngine with unified :48191 listener");
+
+    assert!(engine.is_lan_pair_tls_enabled());
+    assert!(
+        engine.is_bus_enabled(),
+        "production LinkPulseEngine MUST start unified pairing + business bus listener"
+    );
+    let port = engine.lan_ctrl_port().expect("unified :48191 port bound");
+    let host_spki = engine.lan_pair_tls_spki().expect("host TLS SPKI");
+    assert_eq!(host_spki, host_tls_id.spki_sha256);
+    let engine_device_id = engine.local_host_state().device_id;
+
+    // 1. `/lp/v1/info` works WITHOUT client cert and advertises all 4 tools + bus_tls_h2!
+    let banner = fetch_lan_host_banner_pinned("127.0.0.1", port, &host_spki)
+        .await
+        .expect("fetch /lp/v1/info over unified TLS 1.3 + HTTP/2 listener");
+    assert_eq!(banner.device_id, engine_device_id);
+    assert!(banner.capabilities.tools.bus_tls_h2);
+    assert!(banner.capabilities.tools.terminal);
+    assert!(banner.capabilities.tools.port_mapping);
+    assert!(banner.capabilities.tools.clipboard_text);
+    assert!(banner.capabilities.tools.file_transfer);
+
+    // 2. `/lp/bus/v1/*` MUST reject a client that presents NO TLS 1.3 client cert (401 Unauthorized)!
+    let unified_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let route = prepared_loopback_route(unified_addr);
+    let no_cert_cfg = BusTlsClientConfig {
+        identity: DeviceIdentityRef {
+            device_id: "unauth-no-cert".to_string(),
+            spki_sha256: client_id.spki_sha256.clone(),
+            cert_pem: None,
+            key_pem: None,
+        },
+        expected_server_spki_sha256: Some(host_spki.clone()),
+    };
+    let no_cert_client = BusClient::connect(&route, &no_cert_cfg)
+        .await
+        .expect("TLS 1.3 optional-client-auth handshake connects before HTTP/2 route gate");
+    assert!(
+        matches!(
+            no_cert_client.open_stream(BusStreamKind::Control).await,
+            Err(FoundationError::Unauthorized(_))
+        ),
+        "/lp/bus/v1/control MUST return 401 Unauthorized when no TLS 1.3 client cert was presented"
+    );
+    drop(no_cert_client);
+
+    // 3. Complete real Track B QR/6-digit pairing over the SAME unified `:48191` listener!
+    let ticket = engine
+        .create_lan_trust_code(PermissionPreset::FullControl)
+        .expect("create trust code on engine");
+    let parsed_qr = parse_pair_qr_uri(&ticket.qr_uri).expect("parse QR URI");
+    assert_eq!(parsed_qr.host_spki_sha256, host_spki);
+
+    let redeemed = redeem_lan_trust_code_pinned(
+        "127.0.0.1",
+        port,
+        &parsed_qr.host_spki_sha256,
+        &LanRedeemRequest {
+            code: parsed_qr.code,
+            client_device_id: client_id.device_id.clone(),
+            client_name: "Prod Controller".to_string(),
+            client_os: DeviceOs::Windows,
+            client_spki_sha256: client_id.spki_sha256.clone(),
+            client_cert_pem: client_id.cert_pem.clone().expect("client cert pem"),
+            account_assertion: None,
+        },
+    )
+    .await
+    .expect("redeem 6-digit trust code over unified :48191 listener");
+    assert_eq!(redeemed.host_spki_sha256, host_spki);
+
+    // Paired controller starts with ZERO tool permissions until explicit host consent (C03)!
+    assert_eq!(
+        engine.get_controller_tool_permission(&client_id.spki_sha256),
+        ToolPermission::none()
+    );
+
+    // 4. Connect mTLS `BusClient` to the EXACT SAME `engine` `:48191` port!
+    let bus_client = BusClient::connect_pinned(&route, &client_id, &host_spki)
+        .await
+        .expect("connect mTLS BusClient to production LinkPulseEngine listener");
+    assert_eq!(
+        bus_client.negotiated_tls_version(),
+        rustls::ProtocolVersion::TLSv1_3
+    );
+    assert_eq!(bus_client.negotiated_alpn(), BUS_ALPN_H2);
+
+    let mut control = bus_client
+        .open_stream(BusStreamKind::Control)
+        .await
+        .expect("open Control stream on production engine");
+    let hello = bus_client
+        .hello(&mut control, HostCapabilities::default())
+        .await
+        .expect("Control Hello on production engine");
+    assert!(matches!(
+        hello,
+        ControlMessage::Hello {
+            protocol_version,
+            ref device_id,
+            ref spki_sha256,
+            ref capabilities,
+        } if protocol_version == BUS_PROTOCOL_VERSION
+            && device_id == &engine_device_id
+            && spki_sha256 == &host_spki
+            && capabilities.tools.bus_tls_h2
+    ));
+
+    // Before explicit tool consent, requesting all tools intersects down to control_only (no tools)!
+    let full_req = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+    let auth_before_consent = bus_client
+        .authorize_session(&mut control, Uuid::new_v4(), None, full_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth_before_consent,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions: SessionPermission::control_only(),
+            reason: None,
+        }
+    );
+    assert!(matches!(
+        bus_client.open_stream(BusStreamKind::Terminal).await,
+        Err(FoundationError::Unauthorized(_))
+    ));
+
+    // 5. Explicit host-side tool consent via `engine.grant_controller_tool_permission` (C03)!
+    engine
+        .grant_controller_tool_permission(&client_id.spki_sha256, ToolPermission::all_enabled())
+        .expect("grant tool permissions to paired controller");
+
+    let session_id = Uuid::new_v4();
+    let auth_after_consent = bus_client
+        .authorize_session(&mut control, session_id, None, full_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth_after_consent,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions: full_req,
+            reason: None,
+        }
+    );
+
+    // 6. Exercise ALL 4 real ordinary-user modules directly on `LinkPulseEngine`'s unified listener!
+    // (a) Terminal: real OS PTY shell execution
+    let mut term = bus_client
+        .open_stream(BusStreamKind::Terminal)
+        .await
+        .expect("open real Terminal stream on engine");
+    let tid = Uuid::new_v4();
+    let fast_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    term.send(BusFrame::Terminal(TerminalMessage::Open {
+        terminal_id: tid,
+        cols: 80,
+        rows: 24,
+        shell: Some(fast_shell.to_string()),
+        cwd: None,
+    }))
+    .await
+    .unwrap();
+    let (opened_shell, pid) = recv_terminal_opened(&mut term, tid, Duration::from_secs(10)).await;
+    let (eval_cmd, eval_marker) = evaluated_marker_command(&opened_shell, 200, 41);
+    term.send(BusFrame::Terminal(TerminalMessage::Input {
+        terminal_id: tid,
+        data_b64: b64_encode(&eval_cmd),
+    }))
+    .await
+    .unwrap();
+    wait_for_terminal_marker(&mut term, tid, &eval_marker, Duration::from_secs(10)).await;
+
+    // (b) Port Mapping: real TCP echo forwarding round-trip
+    let (echo_addr, _echo_active, echo_stop) = spawn_tcp_echo_server().await;
+    let fwd_stream = bus_client
+        .open_stream(BusStreamKind::Forward)
+        .await
+        .expect("open real Forward stream on engine");
+    let fwd_client = PortForwardClient::new(fwd_stream).expect("PortForwardClient");
+    let fwd_rule = sample_forward_rule(
+        "c01-engine-echo",
+        DEFAULT_LOCAL_BIND,
+        0,
+        "127.0.0.1",
+        echo_addr.port(),
+    );
+    let listener = fwd_client
+        .start_listener(&fwd_rule)
+        .await
+        .expect("start forwarded local listener");
+    let mut tcp = TcpStream::connect(listener.local_addr()).await.unwrap();
+    tcp.write_all(b"unified-48191-ok").await.unwrap();
+    let mut buf = [0u8; 16];
+    tcp.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"unified-48191-ok");
+    drop(tcp);
+
+    // (c) Clipboard: real FileOffer Ack
+    let mut clip = bus_client
+        .open_stream(BusStreamKind::Clipboard)
+        .await
+        .expect("open real Clipboard stream on engine");
+    clip.send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+        origin_device_id: client_id.device_id.clone(),
+        seq: 1,
+        files: vec![ClipboardFileDescriptor {
+            id: "c01-f1".to_string(),
+            name: "engine-test.txt".to_string(),
+            size_bytes: 12,
+            is_dir: false,
+            sha256: None,
+        }],
+    }))
+    .await
+    .unwrap();
+    let (clip_ack, _) = wait_for_clipboard_ack(&mut clip, 1, Duration::from_secs(3)).await;
+    assert!(clip_ack);
+
+    // (d) File Transfer: real Transfer stream ListDir request/response
+    let mut transfer = bus_client
+        .open_stream(BusStreamKind::Transfer)
+        .await
+        .expect("open real Transfer stream on engine");
+    transfer
+        .send(BusFrame::Transfer(TransferMessage::ListDir {
+            path: ".".to_string(),
+        }))
+        .await
+        .unwrap();
+    let list_reply = tokio::time::timeout(Duration::from_secs(5), transfer.recv())
+        .await
+        .expect("Transfer ListDir reply timeout")
+        .expect("Transfer frame");
+    assert!(matches!(
+        list_reply,
+        BusFrame::Transfer(TransferMessage::DirListing { .. })
+    ));
+
+    // Clean shutdown kills PTY process and tears down unified listener cleanly.
+    let _ = echo_stop.send(true);
+    engine.shutdown().await;
+    assert!(
+        wait_for_process_exit(pid, Duration::from_secs(5)).await,
+        "engine shutdown must kill child PTY pid={pid}"
+    );
+}

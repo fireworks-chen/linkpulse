@@ -1,12 +1,16 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
 };
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use linkpulse_proto::{
-    AccountTrustAssertion, ConsumeSessionRequest, SessionGrant, SessionPermission,
+    AccountTrustAssertion, ConsumeSessionRequest, RemoteAuthPolicy, SessionGrant,
+    SessionPermission,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -176,18 +180,29 @@ struct SpkiRevocationRecord {
     reason: String,
 }
 
+#[derive(Debug, Clone)]
+struct AuthorizedSessionRecord {
+    spki_sha256: String,
+    grant_expires_at: Option<DateTime<Utc>>,
+}
+
 /// Concrete host-side [`SessionAuthority`] enforcing:
 /// - Active [`RemoteAuthPolicy`] via [`AuthGate`] (strict fail-closed under `SameAccountRequired`)
 /// - Strict `SessionGrant` / `grant_token` SPKI, target device, session ID, expiry, and revocation verification
+/// - Optional strict grant requirement for tool sessions (`require_grant_for_tools` / remote policy)
 /// - Exact permission intersection: `requested ∩ trust_cap ∩ grant_scope`
-/// - Block-first SPKI revocation: blocks new sessions + broadcasts revocation before persisting to [`TrustStore`]
+/// - Per-session grant expiration tracking via [`SessionAuthority::grant_expires_at`]
+/// - Scoped single-session revocation via [`SessionAuthority::revoke_session`] (preserving independent TrustStore trust)
+/// - Block-first SPKI revocation via [`SessionAuthority::revoke`]: blocks new sessions + broadcasts revocation before persisting to [`TrustStore`]
 pub struct DefaultSessionAuthority {
     local_device_id: String,
     trust_store: Arc<TrustStore>,
     local_account_id: RwLock<Option<String>>,
     account_provider: RwLock<Option<Arc<dyn AccountDirectoryProvider>>>,
     grant_verifier: RwLock<Option<Arc<dyn SessionGrantVerifier>>>,
+    require_grant_for_tools: AtomicBool,
     registered_grants: RwLock<HashMap<Uuid, SessionGrant>>,
+    authorized_sessions: RwLock<HashMap<Uuid, AuthorizedSessionRecord>>,
     revoked_spkis: RwLock<HashMap<String, SpkiRevocationRecord>>,
     revoked_sessions: RwLock<HashMap<Uuid, String>>,
     revocation_tx: broadcast::Sender<SessionRevocationEvent>,
@@ -202,7 +217,9 @@ impl DefaultSessionAuthority {
             local_account_id: RwLock::new(None),
             account_provider: RwLock::new(None),
             grant_verifier: RwLock::new(None),
+            require_grant_for_tools: AtomicBool::new(false),
             registered_grants: RwLock::new(HashMap::new()),
+            authorized_sessions: RwLock::new(HashMap::new()),
             revoked_spkis: RwLock::new(HashMap::new()),
             revoked_sessions: RwLock::new(HashMap::new()),
             revocation_tx,
@@ -242,6 +259,23 @@ impl DefaultSessionAuthority {
         }
     }
 
+    /// Configures whether ordinary-user host tool authorization requires an explicit verified
+    /// [`SessionGrant`] (fail-closed rejection of `grant: None` when requesting any tool).
+    pub fn with_require_grant_for_tools(self, required: bool) -> Self {
+        self.require_grant_for_tools
+            .store(required, Ordering::Release);
+        self
+    }
+
+    pub fn set_require_grant_for_tools(&self, required: bool) {
+        self.require_grant_for_tools
+            .store(required, Ordering::Release);
+    }
+
+    pub fn require_grant_for_tools(&self) -> bool {
+        self.require_grant_for_tools.load(Ordering::Acquire)
+    }
+
     /// Registers a host-verified one-time [`SessionGrant`] that [`Self::authorize`] can validate
     /// and consume when a controller submits its `grant_token` over the `:48191` bus.
     pub fn register_grant(&self, grant: SessionGrant) {
@@ -260,12 +294,6 @@ impl DefaultSessionAuthority {
         }
         if let Ok(mut guard) = self.account_provider.write() {
             *guard = provider;
-        }
-    }
-
-    pub fn revoke_session(&self, session_id: Uuid, reason: impl Into<String>) {
-        if let Ok(mut guard) = self.revoked_sessions.write() {
-            guard.insert(session_id, reason.into());
         }
     }
 
@@ -447,8 +475,34 @@ impl SessionAuthority for DefaultSessionAuthority {
             }
         }
 
+        // Enforce previously recorded grant expiration for this session_id (never silently extend).
+        let prior_grant_expires_at = self
+            .authorized_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.session_id)
+            .and_then(|rec| rec.grant_expires_at);
+        if let Some(prev_exp) = prior_grant_expires_at {
+            if req.now >= prev_exp {
+                return Err(FoundationError::Unauthorized(
+                    "会话授权 Grant 已过期".to_string(),
+                ));
+            }
+        }
+
         // Enforce active RemoteAuthPolicy through AuthGate (never downgrade on failure).
         let policy = self.trust_store.auth_policy();
+        let require_grant_for_tools = self.require_grant_for_tools.load(Ordering::Acquire);
+        if require_grant_for_tools
+            && resolved_grant.is_none()
+            && req.requested_permissions.tools.has_any()
+        {
+            return Err(FoundationError::Unauthorized(
+                "当前策略要求工具会话提供有效的 SessionGrant 授权凭据，已拒绝无 Grant 的工具请求"
+                    .to_string(),
+            ));
+        }
+
         let local_account = self
             .local_account_id
             .read()
@@ -475,6 +529,8 @@ impl SessionAuthority for DefaultSessionAuthority {
         .map_err(|err| FoundationError::Unauthorized(err.to_string()))?;
 
         // Compute permission intersection: requested ∩ trust_cap ∩ grant_scope.
+        // Persisted controller tool permissions default strictly to ToolPermission::none()
+        // until explicitly provisioned on the host via TrustStore::grant_controller_tool_permission.
         let trust_cap = if trusted_controller.is_some() {
             self.trust_store
                 .controller_session_permission_cap(spki)
@@ -489,7 +545,14 @@ impl SessionAuthority for DefaultSessionAuthority {
         let mut effective = req.requested_permissions.intersect(&trust_cap);
         if let Some(ref grant) = resolved_grant {
             effective = effective.intersect(&grant.allowed_permissions);
+        } else if policy == RemoteAuthPolicy::SameAccountRequired && effective.tools.has_any() {
+            return Err(FoundationError::Unauthorized(
+                "同账号强校验策略下工具会话必须提供有效的 SessionGrant，已拒绝无 Grant 的工具授权"
+                    .to_string(),
+            ));
         }
+        // Strictly never widen beyond requested_permissions.
+        effective = effective.intersect(&req.requested_permissions);
         if !effective.view {
             effective.input = false;
         }
@@ -497,6 +560,29 @@ impl SessionAuthority for DefaultSessionAuthority {
             return Err(FoundationError::Unauthorized(
                 "请求权限与本地信任/Grant 上限交集为空，已拒绝授权".to_string(),
             ));
+        }
+
+        let effective_grant_expires_at = match (
+            prior_grant_expires_at,
+            resolved_grant.as_ref().map(|g| g.expires_at),
+        ) {
+            (Some(prev), Some(curr)) => Some(prev.min(curr)),
+            (Some(prev), None) => Some(prev),
+            (None, Some(curr)) => Some(curr),
+            (None, None) => None,
+        };
+        if let Ok(mut guard) = self.authorized_sessions.write() {
+            if guard.len() >= 1024 {
+                let now_ts = req.now;
+                guard.retain(|_, rec| rec.grant_expires_at.is_none_or(|exp| exp > now_ts));
+            }
+            guard.insert(
+                req.session_id,
+                AuthorizedSessionRecord {
+                    spki_sha256: canonical_spki.clone(),
+                    grant_expires_at: effective_grant_expires_at,
+                },
+            );
         }
 
         Ok(SessionAuthDecision {
@@ -573,6 +659,81 @@ impl SessionAuthority for DefaultSessionAuthority {
 
     fn subscribe_revocation_events(&self) -> Option<broadcast::Receiver<SessionRevocationEvent>> {
         Some(self.revocation_tx.subscribe())
+    }
+
+    async fn revoke_session(
+        &self,
+        session_id: Uuid,
+        spki_sha256: &str,
+        reason: &str,
+    ) -> Result<(), FoundationError> {
+        if session_id.is_nil() {
+            return Err(FoundationError::InvalidInput(
+                "撤销会话的 session_id 不能为空 UUID".to_string(),
+            ));
+        }
+        let revoked_at = Utc::now();
+        let reason_owned = if reason.trim().is_empty() {
+            "session revoked".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+
+        // Step 1: Record ONLY this session_id as revoked (NEVER add SPKI to revoked_spkis and
+        // NEVER remove independent persistent paired controller trust from TrustStore).
+        if let Ok(mut guard) = self.revoked_sessions.write() {
+            guard.insert(session_id, reason_owned.clone());
+        }
+
+        // Step 2: Purge any cached registered grant and authorized session record for this session_id.
+        let cached_grant_spki = self
+            .registered_grants
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(&session_id))
+            .and_then(|g| g.controller_spki_sha256);
+        let cached_auth_spki = self
+            .authorized_sessions
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(&session_id))
+            .map(|rec| rec.spki_sha256);
+
+        let raw_spki = spki_sha256.trim();
+        let resolved_spki = if !raw_spki.is_empty() {
+            normalize_spki_sha256(raw_spki).unwrap_or_else(|_| raw_spki.to_string())
+        } else if let Some(cached) = cached_auth_spki.or(cached_grant_spki) {
+            normalize_spki_sha256(&cached).unwrap_or(cached)
+        } else {
+            String::new()
+        };
+
+        // Step 3: Broadcast targeted session revocation event (`session_id: Some(session_id)`).
+        let _ = self.revocation_tx.send(SessionRevocationEvent {
+            spki_sha256: resolved_spki,
+            session_id: Some(session_id),
+            reason: reason_owned,
+            revoked_at,
+        });
+
+        Ok(())
+    }
+
+    fn grant_expires_at(&self, session_id: Uuid) -> Option<DateTime<Utc>> {
+        if let Some(exp) = self
+            .authorized_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_id)
+            .and_then(|rec| rec.grant_expires_at)
+        {
+            return Some(exp);
+        }
+        self.registered_grants
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_id)
+            .map(|g| g.expires_at)
     }
 }
 
@@ -999,6 +1160,236 @@ mod tests {
             .expect("self revoke succeeds");
         assert!(store.get_controller_by_spki(spki_a).is_none());
         assert!(store.get_controller_by_spki(spki_b).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c03_require_grant_for_tools_and_same_account_required_reject_grantless_tools() {
+        let dir = std::env::temp_dir().join(format!("lp-auth-c03-grant-req-{}", Uuid::new_v4()));
+        let store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+        let spki = "spki-5555555555555555555555555555555555555555555555555555555555555555";
+        seed_controller(
+            &store,
+            spki,
+            LinkPulsePermission::full_control(),
+            ToolPermission::all_enabled(),
+        );
+
+        // 1. require_grant_for_tools = true rejects grant: None when requesting any tool.
+        let authority = DefaultSessionAuthority::new("host-1", Arc::clone(&store))
+            .with_require_grant_for_tools(true);
+        let now = Utc::now();
+        let tool_req = SessionAuthRequest {
+            session_id: Uuid::new_v4(),
+            controller_device_id: "ctrl-1".to_string(),
+            controller_spki_sha256: spki.to_string(),
+            target_device_id: "host-1".to_string(),
+            requested_permissions: SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                },
+            },
+            grant: None,
+            grant_token: None,
+            account_assertion: None,
+            now,
+        };
+        assert!(
+            matches!(
+                authority.authorize(tool_req).await,
+                Err(FoundationError::Unauthorized(_))
+            ),
+            "require_grant_for_tools=true must reject grant: None when tools are requested"
+        );
+
+        // Providing a valid SessionGrant succeeds, records grant_expires_at, and intersects strictly.
+        let sid = Uuid::new_v4();
+        let exp = now + Duration::minutes(3);
+        let grant = SessionGrant {
+            session_id: sid,
+            target_device_id: "host-1".to_string(),
+            token: "tok-c03".to_string(),
+            expires_at: exp,
+            candidates: Vec::new(),
+            controller_spki_sha256: Some(spki.to_string()),
+            allowed_permissions: SessionPermission {
+                view: true,
+                input: false,
+                tools: ToolPermission {
+                    terminal: true,
+                    clipboard_read: true,
+                    ..ToolPermission::none()
+                },
+            },
+            revoked: false,
+        };
+        let dec = authority
+            .authorize(SessionAuthRequest {
+                session_id: sid,
+                controller_device_id: "ctrl-1".to_string(),
+                controller_spki_sha256: spki.to_string(),
+                target_device_id: "host-1".to_string(),
+                requested_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        terminal: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                grant: Some(grant),
+                grant_token: None,
+                account_assertion: None,
+                now,
+            })
+            .await
+            .expect("authorized with valid grant");
+        // Never widens beyond requested_permissions (clipboard_read stays false!).
+        assert!(dec.effective_permissions.tools.terminal);
+        assert!(!dec.effective_permissions.tools.clipboard_read);
+        assert!(!dec.effective_permissions.input);
+        assert_eq!(authority.grant_expires_at(sid), Some(exp));
+
+        // 2. Under SameAccountRequired (even with require_grant_for_tools=false), grantless tool
+        //    requests for a locally trusted controller with persisted tools MUST fail closed.
+        store
+            .set_auth_policy(RemoteAuthPolicy::SameAccountRequired)
+            .expect("strict policy");
+        let strict_auth = DefaultSessionAuthority::new("host-1", Arc::clone(&store))
+            .with_local_account(Some("user-alice".to_string()))
+            .with_account_provider(Some(Arc::new(StubAccountProvider {
+                local_account: "user-alice".to_string(),
+            })));
+        let alice_assn = AccountTrustAssertion {
+            issuer: "http://127.0.0.1:8787".to_string(),
+            account_id: "user-alice".to_string(),
+            account_hash: "h".to_string(),
+            client_device_id: "ctrl-1".to_string(),
+            client_spki_sha256: spki.to_string(),
+            target_device_id: Some("host-1".to_string()),
+            issued_at: now - Duration::seconds(5),
+            expires_at: now + Duration::minutes(5),
+            signature: "valid-sig".to_string(),
+        };
+        assert!(
+            matches!(
+                strict_auth
+                    .authorize(SessionAuthRequest {
+                        session_id: Uuid::new_v4(),
+                        controller_device_id: "ctrl-1".to_string(),
+                        controller_spki_sha256: spki.to_string(),
+                        target_device_id: "host-1".to_string(),
+                        requested_permissions: SessionPermission {
+                            view: true,
+                            input: true,
+                            tools: ToolPermission {
+                                terminal: true,
+                                ..ToolPermission::none()
+                            },
+                        },
+                        grant: None,
+                        grant_token: None,
+                        account_assertion: Some(alice_assn),
+                        now,
+                    })
+                    .await,
+                Err(FoundationError::Unauthorized(_))
+            ),
+            "SameAccountRequired must reject grantless tool authorization"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn i16_revoke_session_revokes_only_target_session_and_preserves_trust_store() {
+        let dir = std::env::temp_dir().join(format!("lp-auth-i16-revoke-sid-{}", Uuid::new_v4()));
+        let store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+        let spki = "spki-6666666666666666666666666666666666666666666666666666666666666666";
+        seed_controller(
+            &store,
+            spki,
+            LinkPulsePermission::full_control(),
+            ToolPermission::all_enabled(),
+        );
+
+        let authority = DefaultSessionAuthority::new("host-1", Arc::clone(&store));
+        let mut rev_rx = authority.subscribe_revocations();
+        let now = Utc::now();
+        let assist_sid = Uuid::new_v4();
+        let persistent_sid = Uuid::new_v4();
+
+        authority.register_grant(SessionGrant {
+            session_id: assist_sid,
+            target_device_id: "host-1".to_string(),
+            token: "tok-assist".to_string(),
+            expires_at: now + Duration::minutes(5),
+            candidates: Vec::new(),
+            controller_spki_sha256: Some(spki.to_string()),
+            allowed_permissions: SessionPermission::view_only(),
+            revoked: false,
+        });
+
+        // Revoke ONLY the temporary assist session_id.
+        SessionAuthority::revoke_session(&authority, assist_sid, spki, "assist expired")
+            .await
+            .expect("scoped revoke_session succeeds");
+
+        // Broadcast carries exact session_id: Some(assist_sid).
+        let ev = rev_rx.try_recv().expect("session revocation event");
+        assert_eq!(ev.session_id, Some(assist_sid));
+        assert_eq!(ev.spki_sha256, spki);
+
+        // Persistent TrustStore controller record & tool permissions MUST remain intact!
+        assert!(store.get_controller_by_spki(spki).is_some());
+        assert_eq!(
+            store.get_controller_tool_permission(spki),
+            ToolPermission::all_enabled()
+        );
+
+        // Revoked assist_sid is rejected as Revoked (and its grant was purged).
+        assert!(authority.grant_expires_at(assist_sid).is_none());
+        assert!(matches!(
+            authority
+                .authorize(SessionAuthRequest {
+                    session_id: assist_sid,
+                    controller_device_id: "ctrl-1".to_string(),
+                    controller_spki_sha256: spki.to_string(),
+                    target_device_id: "host-1".to_string(),
+                    requested_permissions: SessionPermission::view_only(),
+                    grant: None,
+                    grant_token: Some("tok-assist".to_string()),
+                    account_assertion: None,
+                    now,
+                })
+                .await,
+            Err(FoundationError::Revoked(_))
+        ));
+
+        // Independent persistent session for the SAME SPKI still authorizes cleanly!
+        let ok = authority
+            .authorize(SessionAuthRequest {
+                session_id: persistent_sid,
+                controller_device_id: "ctrl-1".to_string(),
+                controller_spki_sha256: spki.to_string(),
+                target_device_id: "host-1".to_string(),
+                requested_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission::all_enabled(),
+                },
+                grant: None,
+                grant_token: None,
+                account_assertion: None,
+                now,
+            })
+            .await
+            .expect("independent persistent session must remain authorized");
+        assert_eq!(ok.effective_permissions.tools, ToolPermission::all_enabled());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

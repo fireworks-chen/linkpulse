@@ -254,39 +254,47 @@ impl AuthGate {
     }
 }
 
-/// Computes the canonical HMAC-SHA256 hex signature over an [`AccountTrustAssertion`].
+/// Computes the canonical HMAC-SHA256 signature (`"hmac-sha256:<hex>"`) over an
+/// [`AccountTrustAssertion`] using the shared versioned [`linkpulse_proto::canonical_trust_assertion_bytes`]
+/// encoding, matching `linkpulse-server` byte-for-byte.
 pub fn compute_assertion_hmac_signature(
     secret: &[u8],
     assertion: &AccountTrustAssertion,
 ) -> String {
-    let target = assertion.target_device_id.as_deref().unwrap_or("");
-    let canonical = format!(
-        "LP-ASSERTION-v1|{}|{}|{}|{}|{}|{}|{}|{}",
-        assertion.issuer.trim(),
-        assertion.account_id.trim(),
-        assertion.account_hash.trim(),
-        assertion.client_device_id.trim(),
-        assertion.client_spki_sha256.trim(),
-        target.trim(),
-        assertion.issued_at.timestamp(),
-        assertion.expires_at.timestamp(),
+    let canonical = linkpulse_proto::canonical_trust_assertion_bytes(assertion);
+    let mac = hmac_sha256(secret, &canonical);
+    let mut out = String::with_capacity(
+        linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX.len() + mac.len() * 2,
     );
-    let mac = hmac_sha256(secret, canonical.as_bytes());
-    let mut out = String::with_capacity(mac.len() * 2);
+    out.push_str(linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX);
     for b in mac {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
 }
 
-/// Verifies an [`AccountTrustAssertion`] signature in constant time against `secret`.
+/// Derives the 32-byte HMAC-SHA256 assertion signing key from the Control Server `jwt_secret`,
+/// matching `linkpulse-server`'s `derive_assertion_signing_key` byte-for-byte.
+pub fn derive_assertion_hmac_key_from_jwt_secret(jwt_secret: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"linkpulse-account-trust-assertion-key-v1:");
+    hasher.update(jwt_secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest[..32]);
+    key
+}
+
+/// Verifies an [`AccountTrustAssertion`] signature (`"hmac-sha256:<hex>"`) in constant time
+/// against `secret` using [`linkpulse_proto::canonical_trust_assertion_bytes`].
 pub fn verify_assertion_hmac_signature(secret: &[u8], assertion: &AccountTrustAssertion) -> bool {
-    let provided = assertion.signature.trim().to_ascii_lowercase();
-    if provided.is_empty() {
+    let provided = assertion.signature.trim();
+    if !provided.starts_with(linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX) {
         return false;
     }
     let expected = compute_assertion_hmac_signature(secret, assertion);
-    ct_eq_bytes(provided.as_bytes(), expected.as_bytes())
+    let provided_lower = provided.to_ascii_lowercase();
+    ct_eq_bytes(provided_lower.as_bytes(), expected.as_bytes())
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -829,6 +837,27 @@ mod tests {
             signature: String::new(),
         };
         assn.signature = compute_assertion_hmac_signature(&shared_secret, &assn);
+        assert!(
+            assn.signature
+                .starts_with(linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX),
+            "canonical assertion HMAC signature must carry hmac-sha256: prefix"
+        );
+
+        // Raw hex without the canonical prefix must be rejected.
+        let mut unprefixed = assn.clone();
+        unprefixed.signature = assn
+            .signature
+            .trim_start_matches(linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX)
+            .to_string();
+        assert!(!verify_assertion_hmac_signature(&shared_secret, &unprefixed));
+
+        // Local HMAC verifier mode accepts valid canonical server-format signature.
+        let local_dir = ControlServerAccountDirectory::new(client.clone())
+            .with_hmac_verifier_secret(shared_secret.clone());
+        assert_eq!(
+            local_dir.verify_assertion(&assn, spki).await,
+            Ok("user-alice".to_string())
+        );
 
         // Valid signature passes against Control Server verify endpoint.
         assert_eq!(

@@ -13,9 +13,10 @@ use linkpulse_proto::{
     ConsumeSessionResponse, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceStatus,
     HostRuntimeStatus, LanPairDecision, LanPairStatusResponse, LanTrustCodeTicket,
     LinkPulsePermission, LocalHostState, LoginRequest, PermissionPreset, QrSessionConfirmResponse,
-    QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset, RegisterRequest,
-    RemoteAuthPolicy, SessionGrant, SessionRequest, SignalingMessage, UserProfile, VideoCodec,
-    WakeDeviceResponse, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset, RegisterRequest, RelayTicket,
+    RelayTicketRequest, RemoteAuthPolicy, SessionGrant, SessionRequest, SignalingMessage,
+    ToolPermission, UserProfile, VideoCodec, WakeDeviceResponse, DEFAULT_LINKPULSE_HTTP_PORT,
+    DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -26,16 +27,22 @@ use uuid::Uuid;
 
 use crate::{
     auth_policy::{AccountDirectoryProvider, ControlServerAccountDirectory},
+    business::{build_default_registry, default_tool_capabilities},
     client::{normalize_base_url, run_signaling_loop, ControlClient},
     discovery::{
         DeviceRole, DiscoveredPeer, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
         DEFAULT_UDP_DISCOVERY_PORT,
     },
     foundation::{
-        auth::{ControlServerGrantVerifier, DefaultSessionAuthority, SessionGrantVerifier},
+        auth::{
+            ControlServerGrantVerifier, DefaultSessionAuthority, SessionAuthority,
+            SessionGrantVerifier,
+        },
+        bus::BusServerHandle,
+        p2p_relay::{P2pRelayConfig, P2pRelayTransport, RelayTicketProvider},
         tls::{generate_self_signed_identity, BusTlsServerConfig},
         transport::UnifiedRouteSelector,
-        DeviceIdentityRef,
+        BusinessRegistry, DeviceIdentityRef, TransferSink,
     },
     host_control::{HostControlContract, HostControlError, NoopHostControl},
     lan_pair::{
@@ -45,7 +52,7 @@ use crate::{
     network::LocalMachineProfile,
     rtt::{probe_device_rtt, RttResponder},
     storage::{CredentialStore, FileCredentialStore, PersistedState, DEFAULT_SERVER_URL},
-    transport::{PreparedRoute, ResolvedRoute, RouteRequest},
+    transport::{PreparedRoute, ResolvedRoute, RouteRequest, TransportError, TransportLayer},
     trust_store::{SecretVault, TrustOrigin, TrustStore, TrustedHostRecord},
     wol, CoreError,
 };
@@ -89,6 +96,17 @@ pub struct EngineConfig {
     pub account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
     /// Optional OS-protected [`SecretVault`] used by [`FileCredentialStore`] to encrypt JWTs.
     pub secret_vault: Option<Arc<dyn SecretVault>>,
+    /// Optional explicit relay/P2P fallback [`TransportLayer`] installed into `UnifiedRouteSelector`.
+    /// When `None`, `LinkPulseEngine` automatically wires a [`P2pRelayTransport`] backed by the
+    /// configured Control Server relay ticket endpoint whenever authenticated.
+    pub relay_transport: Option<Arc<dyn TransportLayer>>,
+    /// Optional custom [`RelayTicketProvider`] used when constructing the default [`P2pRelayTransport`].
+    pub relay_ticket_provider: Option<Arc<dyn RelayTicketProvider>>,
+    /// Optional custom [`BusinessRegistry`] for the unified `:48191` bus listener
+    /// (defaults to [`crate::business::build_default_registry`]).
+    pub business_registry: Option<Arc<BusinessRegistry>>,
+    /// Optional custom [`TransferSink`] attached to the unified `:48191` bus listener.
+    pub transfer_sink: Option<Arc<dyn TransferSink>>,
 }
 
 impl fmt::Debug for EngineConfig {
@@ -113,6 +131,10 @@ impl fmt::Debug for EngineConfig {
             .field("has_custom_otp_cipher", &self.otp_cipher.is_some())
             .field("has_account_provider", &self.account_provider.is_some())
             .field("has_secret_vault", &self.secret_vault.is_some())
+            .field("has_relay_transport", &self.relay_transport.is_some())
+            .field("has_relay_ticket_provider", &self.relay_ticket_provider.is_some())
+            .field("has_custom_business_registry", &self.business_registry.is_some())
+            .field("has_transfer_sink", &self.transfer_sink.is_some())
             .finish()
     }
 }
@@ -140,7 +162,35 @@ impl EngineConfig {
             otp_cipher: None,
             account_provider: None,
             secret_vault: None,
+            relay_transport: None,
+            relay_ticket_provider: None,
+            business_registry: None,
+            transfer_sink: None,
         }
+    }
+
+    /// Configures a custom relay/P2P fallback [`TransportLayer`] for [`LinkPulseEngine`].
+    pub fn with_relay_transport(mut self, transport: Arc<dyn TransportLayer>) -> Self {
+        self.relay_transport = Some(transport);
+        self
+    }
+
+    /// Configures a custom [`RelayTicketProvider`] for the built-in [`P2pRelayTransport`] fallback.
+    pub fn with_relay_ticket_provider(mut self, provider: Arc<dyn RelayTicketProvider>) -> Self {
+        self.relay_ticket_provider = Some(provider);
+        self
+    }
+
+    /// Configures a custom [`BusinessRegistry`] for the unified `:48191` listener.
+    pub fn with_business_registry(mut self, registry: Arc<BusinessRegistry>) -> Self {
+        self.business_registry = Some(registry);
+        self
+    }
+
+    /// Configures a custom [`TransferSink`] for the unified `:48191` listener.
+    pub fn with_transfer_sink(mut self, sink: Arc<dyn TransferSink>) -> Self {
+        self.transfer_sink = Some(sink);
+        self
     }
 }
 
@@ -159,12 +209,33 @@ pub struct MergedDeviceView {
     pub is_trusted: bool,
     pub discovered_on_lan: bool,
     pub from_account_directory: bool,
+    /// Verified host SPKI SHA-256 anchored strictly from persisted `TrustStore` or authenticated
+    /// Control Server account-directory records — NEVER populated from raw unverified LAN
+    /// mDNS/UDP broadcasts.
     #[serde(default)]
     pub host_spki_sha256: Option<String>,
+    /// Unverified SPKI SHA-256 advertised via raw LAN mDNS/UDP discovery broadcasts.
+    /// Useful for pairing UI hints/deduplication only — MUST NOT be treated as a trusted pin.
+    #[serde(default)]
+    pub unverified_lan_spki_sha256: Option<String>,
     pub lan_ctrl_port: u16,
     pub auth_policy: RemoteAuthPolicy,
     #[serde(default)]
     pub trust_origin: Option<TrustOrigin>,
+}
+
+impl MergedDeviceView {
+    /// Returns the verified trusted SPKI SHA-256 fingerprint if anchored in `TrustStore` or
+    /// authenticated Control Server account directory records, NEVER raw unverified LAN metadata.
+    pub fn verified_host_spki(&self) -> Option<&str> {
+        if !(self.is_trusted || self.from_account_directory) {
+            return None;
+        }
+        self.host_spki_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +387,133 @@ impl DeviceRegistry {
     }
 }
 
+/// Production [`RelayTicketProvider`] backed by the engine's configured Control Server HTTP API
+/// (`POST /api/v1/relay/ticket`) whenever authenticated.
+struct ControlServerEngineRelayTicketProvider {
+    shared: Arc<RwLock<SharedState>>,
+    http: reqwest::Client,
+    session_contexts: RwLock<HashMap<String, (Uuid, String)>>,
+}
+
+impl fmt::Debug for ControlServerEngineRelayTicketProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlServerEngineRelayTicketProvider")
+            .finish()
+    }
+}
+
+impl ControlServerEngineRelayTicketProvider {
+    fn new(shared: Arc<RwLock<SharedState>>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            shared,
+            http,
+            session_contexts: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn register_session_context(
+        &self,
+        target_device_id: &str,
+        session_id: Uuid,
+        controller_spki_sha256: String,
+    ) {
+        let target = target_device_id.trim();
+        let spki = controller_spki_sha256.trim();
+        if target.is_empty() || spki.is_empty() || session_id.is_nil() {
+            return;
+        }
+        if let Ok(mut guard) = self.session_contexts.write() {
+            if guard.len() >= 128 && !guard.contains_key(target) {
+                if let Some(first) = guard.keys().next().cloned() {
+                    guard.remove(&first);
+                }
+            }
+            guard.insert(target.to_string(), (session_id, spki.to_string()));
+        }
+    }
+
+    fn clear_session_contexts(&self) {
+        if let Ok(mut guard) = self.session_contexts.write() {
+            guard.clear();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl RelayTicketProvider for ControlServerEngineRelayTicketProvider {
+    async fn acquire_ticket(
+        &self,
+        req: &RouteRequest,
+    ) -> Result<Option<RelayTicket>, TransportError> {
+        let (server_url, access_token, fallback_spki) = {
+            let guard = self.shared.read().unwrap_or_else(|e| e.into_inner());
+            let Some(token) = guard
+                .persisted
+                .access_token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Ok(None);
+            };
+            (
+                guard.persisted.server_url.clone(),
+                token,
+                guard.host_spki_sha256.clone(),
+            )
+        };
+
+        let base_url = normalize_base_url(&server_url)
+            .map_err(|err| TransportError::DialFailed(format!("控制服务器地址无效: {err}")))?;
+
+        let (session_id, controller_spki_sha256) = {
+            let guard = self
+                .session_contexts
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((sid, spki)) = guard.get(&req.target_device_id) {
+                (*sid, spki.clone())
+            } else if let Some(spki) = fallback_spki.filter(|s| !s.trim().is_empty()) {
+                (Uuid::new_v4(), spki)
+            } else {
+                return Ok(None);
+            }
+        };
+
+        let payload = RelayTicketRequest {
+            session_id,
+            target_device_id: req.target_device_id.clone(),
+            controller_spki_sha256,
+        };
+        let resp = self
+            .http
+            .post(format!("{base_url}/api/v1/relay/ticket"))
+            .bearer_auth(&access_token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                TransportError::DialFailed(format!("请求控制服务器中转票据失败: {err}"))
+            })?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(TransportError::DialFailed(format!(
+                "控制服务器拒绝签发中转票据 ({status}): {detail}"
+            )));
+        }
+
+        let ticket = resp.json::<RelayTicket>().await.map_err(|err| {
+            TransportError::DialFailed(format!("解析控制服务器中转票据失败: {err}"))
+        })?;
+        Ok(Some(ticket))
+    }
+}
+
 pub struct LinkPulseEngine {
     store: Arc<dyn CredentialStore>,
     trust_store: Arc<TrustStore>,
@@ -323,7 +521,8 @@ pub struct LinkPulseEngine {
     account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
     default_account_directory: Option<Arc<ControlServerAccountDirectory>>,
     session_authority: Arc<DefaultSessionAuthority>,
-    route_selector: Arc<UnifiedRouteSelector>,
+    route_selector: RwLock<Arc<UnifiedRouteSelector>>,
+    default_relay_ticket_provider: Arc<ControlServerEngineRelayTicketProvider>,
     shared: Arc<RwLock<SharedState>>,
     discovery: Option<Arc<LanDiscovery>>,
     lan_pair_server: Option<Arc<LanPairingServer>>,
@@ -427,6 +626,24 @@ impl LinkPulseEngine {
         #[cfg(not(debug_assertions))]
         let effective_auto_approve = false;
 
+        let should_connect = persisted.access_token.is_some();
+        let initial_account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
+        let local_device_id = profile.device_id.clone();
+
+        let grant_verifier: Option<Arc<dyn SessionGrantVerifier>> = default_account_directory
+            .as_ref()
+            .map(|dir| {
+                Arc::new(ControlServerGrantVerifier::new(Arc::clone(dir)))
+                    as Arc<dyn SessionGrantVerifier>
+            });
+
+        let session_authority = Arc::new(
+            DefaultSessionAuthority::new(local_device_id.clone(), Arc::clone(&trust_store))
+                .with_local_account(initial_account_id)
+                .with_account_provider(effective_account_provider.clone())
+                .with_grant_verifier(grant_verifier),
+        );
+
         let (pair_incoming_tx, mut pair_incoming_rx) =
             mpsc::unbounded_channel::<LanPairIncomingEvent>();
 
@@ -446,7 +663,7 @@ impl LinkPulseEngine {
                         Err(err) => {
                             tracing::error!(
                                 error = %err,
-                                "Failed to generate TLS 1.3 identity for :48191 pairing server; refusing insecure plaintext HTTP fallback"
+                                "Failed to generate TLS 1.3 identity for :48191 unified server; refusing insecure plaintext HTTP fallback"
                             );
                             None
                         }
@@ -454,9 +671,9 @@ impl LinkPulseEngine {
                 }
             };
 
-            if let Some(tls_identity) = tls_identity {
+            if let Some(mut tls_identity) = tls_identity {
                 // If an explicit TLS identity was supplied together with an explicit host SPKI,
-                // keep `meta.host_spki_sha256` so `start_tls` enforces strict consistency.
+                // keep `meta.host_spki_sha256` so `start_tls_with_bus` enforces strict consistency.
                 // If we auto-generated the TLS identity for `:48191`, bind metadata directly to
                 // the real TLS certificate SPKI so QR `fp=` and TLS handshake always match.
                 let pair_meta_spki = if explicit_tls_identity.is_some() {
@@ -466,6 +683,7 @@ impl LinkPulseEngine {
                 } else {
                     tls_identity.spki_sha256.clone()
                 };
+                tls_identity.device_id = profile.device_id.clone();
 
                 let mut meta = LanPairHostMetadata::new(
                     profile.device_id.clone(),
@@ -490,12 +708,18 @@ impl LinkPulseEngine {
                         meta.capabilities = st.capabilities.clone();
                     }
                 }
+                meta.capabilities.tools = default_tool_capabilities();
+
+                let bus_registry = config
+                    .business_registry
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(build_default_registry()));
 
                 let tls_cfg = BusTlsServerConfig {
                     identity: tls_identity,
                     require_client_auth: false,
                 };
-                match LanPairingServer::start_tls(
+                match LanPairingServer::start_tls_with_bus(
                     config.lan_ctrl_port,
                     tls_cfg,
                     meta,
@@ -504,6 +728,9 @@ impl LinkPulseEngine {
                     config.otp_cipher.clone(),
                     effective_account_provider.clone(),
                     Some(pair_incoming_tx),
+                    Arc::clone(&session_authority) as Arc<dyn SessionAuthority>,
+                    bus_registry,
+                    config.transfer_sink.clone(),
                 )
                 .await
                 {
@@ -517,7 +744,7 @@ impl LinkPulseEngine {
                     Err(err) => {
                         tracing::error!(
                             error = %err,
-                            "Failed to start TLS 1.3 LAN pairing control server; refusing plaintext HTTP fallback"
+                            "Failed to start unified TLS 1.3 :48191 pairing & business bus server; refusing plaintext HTTP fallback"
                         );
                         None
                     }
@@ -528,10 +755,6 @@ impl LinkPulseEngine {
         } else {
             None
         };
-
-        let should_connect = persisted.access_token.is_some();
-        let initial_account_id = persisted.user.as_ref().map(|u| u.user_id.clone());
-        let local_device_id = profile.device_id.clone();
 
         let (events_tx, _) = broadcast::channel(128);
         let shared = Arc::new(RwLock::new(SharedState {
@@ -623,17 +846,25 @@ impl LinkPulseEngine {
             }
         }
 
-        let grant_verifier: Option<Arc<dyn SessionGrantVerifier>> = default_account_directory
-            .as_ref()
-            .map(|dir| Arc::new(ControlServerGrantVerifier::new(Arc::clone(dir))) as Arc<dyn SessionGrantVerifier>);
-
-        let session_authority = Arc::new(
-            DefaultSessionAuthority::new(local_device_id, Arc::clone(&trust_store))
-                .with_local_account(initial_account_id)
-                .with_account_provider(effective_account_provider.clone())
-                .with_grant_verifier(grant_verifier),
-        );
-        let route_selector = Arc::new(UnifiedRouteSelector::new());
+        let default_relay_ticket_provider =
+            Arc::new(ControlServerEngineRelayTicketProvider::new(Arc::clone(&shared)));
+        let fallback_transport: Arc<dyn TransportLayer> = match config.relay_transport {
+            Some(custom) => custom,
+            None => {
+                let provider: Arc<dyn RelayTicketProvider> = match config.relay_ticket_provider {
+                    Some(custom_provider) => custom_provider,
+                    None => Arc::clone(&default_relay_ticket_provider)
+                        as Arc<dyn RelayTicketProvider>,
+                };
+                Arc::new(
+                    P2pRelayTransport::new(P2pRelayConfig::default())
+                        .with_ticket_provider(provider),
+                )
+            }
+        };
+        let route_selector = RwLock::new(Arc::new(UnifiedRouteSelector::with_fallback(
+            fallback_transport,
+        )));
 
         let engine = Arc::new(Self {
             store,
@@ -643,6 +874,7 @@ impl LinkPulseEngine {
             default_account_directory,
             session_authority,
             route_selector,
+            default_relay_ticket_provider,
             shared,
             discovery,
             lan_pair_server,
@@ -700,7 +932,127 @@ impl LinkPulseEngine {
     }
 
     pub fn route_selector(&self) -> Arc<UnifiedRouteSelector> {
-        Arc::clone(&self.route_selector)
+        Arc::clone(
+            &self
+                .route_selector
+                .read()
+                .expect("route_selector lock poisoned"),
+        )
+    }
+
+    /// Installs a custom relay/P2P fallback [`TransportLayer`] into this engine's
+    /// [`UnifiedRouteSelector`] so [`Self::prepare_route`] and [`Self::request_session_grant_prepared`]
+    /// seamlessly use it when direct LAN and virtual-mesh paths are unavailable.
+    pub fn install_relay_transport(&self, transport: Arc<dyn TransportLayer>) {
+        self.set_relay_transport(Some(transport));
+    }
+
+    /// Replaces or clears the relay fallback [`TransportLayer`] on this engine's
+    /// [`UnifiedRouteSelector`]. Passing `None` restores the built-in Control Server
+    /// [`P2pRelayTransport`] fallback.
+    pub fn set_relay_transport(&self, transport: Option<Arc<dyn TransportLayer>>) {
+        let fallback: Arc<dyn TransportLayer> = match transport {
+            Some(custom) => custom,
+            None => Arc::new(
+                P2pRelayTransport::new(P2pRelayConfig::default()).with_ticket_provider(
+                    Arc::clone(&self.default_relay_ticket_provider)
+                        as Arc<dyn RelayTicketProvider>,
+                ),
+            ),
+        };
+        let mut guard = self
+            .route_selector
+            .write()
+            .expect("route_selector lock poisoned");
+        *guard = Arc::new(UnifiedRouteSelector::with_fallback(fallback));
+    }
+
+    /// Associates a verified `session_id` and `controller_spki_sha256` with `target_device_id`
+    /// so the built-in Control Server relay ticket provider can request SPKI-bound relay tickets
+    /// during [`Self::prepare_route`].
+    pub fn register_relay_session_context(
+        &self,
+        target_device_id: &str,
+        session_id: Uuid,
+        controller_spki_sha256: String,
+    ) {
+        self.default_relay_ticket_provider
+            .register_session_context(target_device_id, session_id, controller_spki_sha256);
+    }
+
+    /// Returns the embedded unified `:48191` [`BusServerHandle`] when hosting is active.
+    pub fn bus_handle(&self) -> Option<Arc<BusServerHandle>> {
+        self.lan_pair_server.as_ref().and_then(|s| s.bus_handle())
+    }
+
+    /// Returns `true` when the unified `:48191` TLS 1.3 + HTTP/2 business bus listener is active.
+    pub fn is_bus_enabled(&self) -> bool {
+        self.lan_pair_server
+            .as_ref()
+            .is_some_and(|s| s.is_bus_enabled())
+    }
+
+    /// Returns a verified host SPKI SHA-256 fingerprint for `device_id` sourced ONLY from
+    /// persisted [`TrustStore`] records or authenticated Control Server account-directory records.
+    ///
+    /// NEVER returns raw unverified SPKI advertisements received from LAN mDNS/UDP broadcasts.
+    pub fn verified_host_spki(&self, device_id: &str) -> Option<String> {
+        let target = device_id.trim();
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(spki) = self
+            .trust_store
+            .get_host(target)
+            .map(|h| h.spki_sha256)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(spki);
+        }
+        let guard = self.shared.read().expect("shared state poisoned");
+        guard
+            .server_devices
+            .get(target)
+            .and_then(|d| d.spki_sha256.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// Returns the host-side persisted ordinary-user [`ToolPermission`] ceiling for `spki_sha256`
+    /// (fails closed to [`ToolPermission::none`] if untrusted or never explicitly granted).
+    pub fn get_controller_tool_permission(&self, spki_sha256: &str) -> ToolPermission {
+        self.trust_store.get_controller_tool_permission(spki_sha256)
+    }
+
+    /// Explicitly sets persisted ordinary-user [`ToolPermission`] consent for an already trusted
+    /// controller in [`TrustStore`]. Never grants tools to an untrusted controller.
+    pub fn set_controller_tool_permission(
+        &self,
+        spki_sha256: &str,
+        tool_permission: ToolPermission,
+    ) -> Result<(), CoreError> {
+        self.trust_store
+            .set_controller_tool_permission(spki_sha256, tool_permission)?;
+        Ok(())
+    }
+
+    /// Explicitly grants persisted ordinary-user [`ToolPermission`] consent for an already trusted
+    /// controller in [`TrustStore`], returning the persisted [`ToolPermission`].
+    pub fn grant_controller_tool_permission(
+        &self,
+        spki_sha256: &str,
+        tool_permission: ToolPermission,
+    ) -> Result<ToolPermission, CoreError> {
+        Ok(self
+            .trust_store
+            .grant_controller_tool_permission(spki_sha256, tool_permission)?)
+    }
+
+    /// Resets explicit ordinary-user [`ToolPermission`] consent for a trusted controller back to
+    /// [`ToolPermission::none`] without removing its paired media trust record.
+    pub fn revoke_controller_tool_permissions(&self, spki_sha256: &str) -> Result<(), CoreError> {
+        self.trust_store
+            .revoke_controller_tool_permissions(spki_sha256)?;
+        Ok(())
     }
 
     pub fn account_provider(&self) -> Option<Arc<dyn AccountDirectoryProvider>> {
@@ -810,6 +1162,7 @@ impl LinkPulseEngine {
 
         if changed {
             self.stop_signaling().await;
+            self.default_relay_ticket_provider.clear_session_contexts();
             if let Some(ref dir) = self.default_account_directory {
                 dir.clear_credentials();
                 if let Ok(client) = ControlClient::new(&self.server_url()) {
@@ -864,6 +1217,7 @@ impl LinkPulseEngine {
 
     pub async fn logout(self: &Arc<Self>) -> Result<(), CoreError> {
         self.stop_signaling().await;
+        self.default_relay_ticket_provider.clear_session_contexts();
         let ann = {
             let mut guard = self.shared.write().expect("shared state poisoned");
             guard.persisted.access_token = None;
@@ -1211,13 +1565,19 @@ impl LinkPulseEngine {
             .apollo_https_port
             .unwrap_or_else(|| http_port.saturating_sub(5));
 
+        let verified_spki = target_view
+            .verified_host_spki()
+            .map(ToOwned::to_owned)
+            .or_else(|| self.verified_host_spki(device_id));
+        let lan_ctrl_port = target_view.lan_ctrl_port;
+
         let mut req = RouteRequest::new(device_id, target_view.device.candidates);
         req.stream_http_port = http_port;
         req.stream_https_port = https_port;
-        req.lan_ctrl_port = target_view.lan_ctrl_port;
-        req.expected_host_spki = target_view.host_spki_sha256;
+        req.lan_ctrl_port = lan_ctrl_port;
+        req.expected_host_spki = verified_spki;
 
-        self.route_selector
+        self.route_selector()
             .prepare_route(&req)
             .await
             .map_err(|err| CoreError::Transport(err.to_string()))
@@ -1349,7 +1709,22 @@ impl LinkPulseEngine {
             .as_ref()
             .map(|v| v.lan_ctrl_port)
             .unwrap_or(DEFAULT_LINKPULSE_LAN_CTRL_PORT);
-        let expected_host_spki = target_view.and_then(|v| v.host_spki_sha256);
+        let expected_host_spki = target_view
+            .as_ref()
+            .and_then(|v| v.verified_host_spki().map(ToOwned::to_owned))
+            .or_else(|| self.verified_host_spki(&req.target_device_id));
+
+        if let Some(ctrl_spki) = grant
+            .controller_spki_sha256
+            .clone()
+            .or_else(|| req.controller_spki_sha256.clone())
+        {
+            self.register_relay_session_context(
+                &req.target_device_id,
+                grant.session_id,
+                ctrl_spki,
+            );
+        }
 
         let mut route_req = RouteRequest::new(&req.target_device_id, candidates);
         route_req.stream_http_port = http_port;
@@ -1358,7 +1733,7 @@ impl LinkPulseEngine {
         route_req.expected_host_spki = expected_host_spki;
 
         let prepared = self
-            .route_selector
+            .route_selector()
             .prepare_route(&route_req)
             .await
             .map_err(|err| CoreError::Transport(err.to_string()))?;
@@ -1803,6 +2178,45 @@ impl LinkPulseEngine {
                     error,
                 });
             }
+            SignalingMessage::SessionGrantRevoked {
+                session_id,
+                target_device_id,
+                assist_id,
+                reason,
+            } => {
+                let reason_str = reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("控制服务器已撤销该会话授权");
+                tracing::info!(
+                    %session_id,
+                    %target_device_id,
+                    ?assist_id,
+                    reason = reason_str,
+                    "Received SessionGrantRevoked over signaling channel; revoking active session"
+                );
+                if let Err(err) = self
+                    .session_authority
+                    .revoke_session(session_id, "", reason_str)
+                    .await
+                {
+                    tracing::warn!(
+                        %session_id,
+                        error = %err,
+                        "Failed to revoke session in SessionAuthority on SessionGrantRevoked"
+                    );
+                }
+                if let Some(bus) = self.bus_handle() {
+                    let _ = bus.revoke_session(session_id, reason_str).await;
+                }
+                let _ = self.events_tx.send(EngineEvent::SessionGrantRevoked {
+                    session_id,
+                    target_device_id,
+                    assist_id,
+                    reason,
+                });
+            }
             SignalingMessage::Error { message } => {
                 tracing::warn!(%message, "Signaling error from Control Server");
             }
@@ -1870,11 +2284,14 @@ impl LinkPulseEngine {
         let mdns_ep = lan_peers
             .get(device_id)
             .or_else(|| {
-                view.host_spki_sha256.as_deref().and_then(|spki| {
-                    lan_peers
-                        .values()
-                        .find(|p| p.host_spki_sha256.as_deref() == Some(spki))
-                })
+                view.host_spki_sha256
+                    .as_deref()
+                    .or(view.unverified_lan_spki_sha256.as_deref())
+                    .and_then(|spki| {
+                        lan_peers
+                            .values()
+                            .find(|p| p.host_spki_sha256.as_deref() == Some(spki))
+                    })
             })
             .map(|p| (p.ip, p.probe_port));
 
@@ -2021,6 +2438,7 @@ pub fn merge_device_registry(
                     discovered_on_lan: false,
                     from_account_directory: false,
                     host_spki_sha256: Some(host.spki_sha256.clone()),
+                    unverified_lan_spki_sha256: None,
                     lan_ctrl_port,
                     auth_policy: RemoteAuthPolicy::LanLocalTrust,
                     trust_origin: Some(host.origin),
@@ -2085,9 +2503,9 @@ pub fn merge_device_registry(
             slot.view.discovered_on_lan = true;
             slot.view.lan_ctrl_port = peer.lan_ctrl_port;
             slot.view.auth_policy = peer.auth_policy;
-            if slot.view.host_spki_sha256.is_none() {
-                slot.view.host_spki_sha256 = peer.host_spki_sha256.clone();
-            }
+            // Record raw LAN-advertised SPKI separately; NEVER populate or overwrite the verified
+            // `host_spki_sha256` field from unauthenticated mDNS/UDP broadcasts.
+            slot.view.unverified_lan_spki_sha256 = peer.host_spki_sha256.clone();
             slot.lan_last_seen = Some(peer.last_seen);
             slot.lan_peer_id = Some(peer.device_id.clone());
 
@@ -2140,7 +2558,7 @@ pub fn merge_device_registry(
                 apollo_https_port: Some(peer.https_port),
                 is_trusted: false,
                 trust_origin: None,
-                spki_sha256: peer.host_spki_sha256.clone(),
+                spki_sha256: None,
             };
             slots.insert(
                 canonical_id,
@@ -2150,7 +2568,9 @@ pub fn merge_device_registry(
                         is_trusted: false,
                         discovered_on_lan: true,
                         from_account_directory: false,
-                        host_spki_sha256: peer.host_spki_sha256.clone(),
+                        // Unverified LAN-only discovery MUST NEVER populate trusted `host_spki_sha256`.
+                        host_spki_sha256: None,
+                        unverified_lan_spki_sha256: peer.host_spki_sha256.clone(),
                         lan_ctrl_port: peer.lan_ctrl_port,
                         auth_policy: peer.auth_policy,
                         trust_origin: None,
@@ -2217,6 +2637,12 @@ pub fn merge_device_registry(
                         slot.view.is_trusted = true;
                         slot.view.trust_origin = Some(TrustOrigin::SameAccount);
                     }
+                    if slot.view.host_spki_sha256.is_none() {
+                        slot.view.host_spki_sha256 = sdev
+                            .spki_sha256
+                            .clone()
+                            .filter(|s| !s.trim().is_empty());
+                    }
                 }
 
                 let server_is_newer = match (srv_ts, slot.lan_last_seen) {
@@ -2274,6 +2700,7 @@ pub fn merge_device_registry(
                     .or_insert_with(|| dev.device_id.clone());
             }
         }
+        let verified_server_spki = sdev.spki_sha256.clone().filter(|s| !s.trim().is_empty());
         slots.insert(
             sdev.device_id.clone(),
             MergeSlot {
@@ -2282,7 +2709,8 @@ pub fn merge_device_registry(
                     is_trusted: is_same_account,
                     discovered_on_lan: false,
                     from_account_directory: true,
-                    host_spki_sha256: None,
+                    host_spki_sha256: verified_server_spki,
+                    unverified_lan_spki_sha256: None,
                     lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
                     auth_policy: RemoteAuthPolicy::LanLocalTrust,
                     trust_origin: is_same_account.then_some(TrustOrigin::SameAccount),
@@ -2906,5 +3334,354 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, SIGNALING_OUTBOUND_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn c02_verified_host_spki_excludes_unverified_lan_and_accepts_trust_store_or_account_dir() {
+        let dir = std::env::temp_dir().join(format!("lp-c02-verified-spki-{}", Uuid::new_v4()));
+        let backend = Arc::new(crate::discovery::InMemoryDiscoveryBackend::new());
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.discovery_backend = Some(backend.clone());
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start engine");
+
+        let lan_only_spki =
+            "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let trusted_spki =
+            "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let server_spki =
+            "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        // 1. Unverified LAN-only discovery peer must NOT populate host_spki_sha256 or verified_host_spki().
+        backend.upsert_peer(DiscoveredPeer {
+            protocol_version: 2,
+            device_id: "lan-untrusted-host".to_string(),
+            name: "Untrusted LAN Host".to_string(),
+            os: DeviceOs::Windows,
+            arch: "x86_64".to_string(),
+            role: DeviceRole::HostAndController,
+            ip: IpAddr::V4(Ipv4Addr::new(192, 168, 10, 44)),
+            host_port: 48189,
+            https_port: 48184,
+            lan_ctrl_port: 48191,
+            probe_port: None,
+            allow_remote: true,
+            virtual_display: false,
+            codecs: vec![VideoCodec::H264],
+            host_spki_sha256: Some(lan_only_spki.to_string()),
+            mac_address: None,
+            auth_policy: RemoteAuthPolicy::LanLocalTrust,
+            account_hash: None,
+            candidate: ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: "192.168.10.44:48189".to_string(),
+                priority: 100,
+            },
+            rtt_ms: None,
+            last_seen: Utc::now(),
+        });
+
+        // 2. Persisted TrustStore host IS verified.
+        engine
+            .trust_store()
+            .upsert_host(TrustedHostRecord {
+                device_id: "trusted-host".to_string(),
+                name: "Trusted Host".to_string(),
+                os: DeviceOs::Macos,
+                spki_sha256: trusted_spki.to_string(),
+                origin: TrustOrigin::LanInteractive,
+                last_known_addr: Some("192.168.10.50".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(48191),
+                mac_address: None,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            })
+            .expect("upsert trusted host");
+
+        // 3. Authenticated account-directory server device with verified SPKI IS verified,
+        //    even if a LAN broadcast advertises a different unverified SPKI.
+        {
+            let mut guard = engine.shared.write().unwrap();
+            guard.server_devices.insert(
+                "acct-host".to_string(),
+                DeviceInfo {
+                    device_id: "acct-host".to_string(),
+                    name: "Account Host".to_string(),
+                    os: DeviceOs::Windows,
+                    os_version: "Windows 11".to_string(),
+                    status: DeviceStatus::Online,
+                    latency_ms: None,
+                    connection_label: "在线".to_string(),
+                    display_label: "4K".to_string(),
+                    codec_label: "HEVC".to_string(),
+                    capabilities: default_caps_for_os(DeviceOs::Windows),
+                    candidates: vec![ConnectionCandidate {
+                        candidate_type: CandidateType::Relay,
+                        addr: "203.0.113.10:48191".to_string(),
+                        priority: 10,
+                    }],
+                    mac_address: None,
+                    allow_remote: true,
+                    last_seen: Some(Utc::now()),
+                    probe_port: None,
+                    is_self: false,
+                    apollo_http_port: Some(48189),
+                    apollo_https_port: Some(48184),
+                    is_trusted: true,
+                    trust_origin: Some("same_account".to_string()),
+                    spki_sha256: Some(server_spki.to_string()),
+                },
+            );
+        }
+
+        let views = engine.device_views();
+        let lan_view = views
+            .iter()
+            .find(|v| v.device.device_id == "lan-untrusted-host")
+            .expect("lan view");
+        assert!(!lan_view.is_trusted);
+        assert!(lan_view.discovered_on_lan);
+        assert_eq!(
+            lan_view.host_spki_sha256, None,
+            "unverified LAN discovery MUST NOT populate trusted host_spki_sha256"
+        );
+        assert_eq!(lan_view.device.spki_sha256, None);
+        assert_eq!(lan_view.verified_host_spki(), None);
+        assert_eq!(
+            lan_view.unverified_lan_spki_sha256.as_deref(),
+            Some(lan_only_spki)
+        );
+        assert_eq!(engine.verified_host_spki("lan-untrusted-host"), None);
+
+        let trusted_view = views
+            .iter()
+            .find(|v| v.device.device_id == "trusted-host")
+            .expect("trusted view");
+        assert_eq!(trusted_view.host_spki_sha256.as_deref(), Some(trusted_spki));
+        assert_eq!(trusted_view.verified_host_spki(), Some(trusted_spki));
+        assert_eq!(
+            engine.verified_host_spki("trusted-host").as_deref(),
+            Some(trusted_spki)
+        );
+
+        let acct_view = views
+            .iter()
+            .find(|v| v.device.device_id == "acct-host")
+            .expect("acct view");
+        assert_eq!(acct_view.host_spki_sha256.as_deref(), Some(server_spki));
+        assert_eq!(acct_view.verified_host_spki(), Some(server_spki));
+        assert_eq!(
+            engine.verified_host_spki("acct-host").as_deref(),
+            Some(server_spki)
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn i14_engine_install_relay_transport_and_signaling_session_grant_revoked() {
+        use crate::transport::{NoopRouteLease, RouteKind};
+
+        struct StubEngineRelay;
+
+        #[async_trait::async_trait]
+        impl TransportLayer for StubEngineRelay {
+            async fn select_route(
+                &self,
+                candidates: &[ConnectionCandidate],
+            ) -> Result<ResolvedRoute, TransportError> {
+                let relay = candidates
+                    .iter()
+                    .find(|c| c.candidate_type == CandidateType::Relay)
+                    .ok_or(TransportError::NoReachableCandidate)?;
+                Ok(ResolvedRoute {
+                    candidate: relay.clone(),
+                    transport_name: "engine-stub-relay",
+                })
+            }
+
+            async fn prepare_route(
+                &self,
+                request: &RouteRequest,
+            ) -> Result<PreparedRoute, TransportError> {
+                let resolved = self.select_route(&request.candidates).await?;
+                Ok(PreparedRoute {
+                    dial_host: "127.0.0.1".to_string(),
+                    stream_http_port: 0,
+                    stream_https_port: 0,
+                    lan_ctrl_port: 55191,
+                    kind: RouteKind::Relay,
+                    is_remote: true,
+                    mtu_packet_size: 1024,
+                    candidate: resolved.candidate,
+                    transport_name: resolved.transport_name,
+                    lease: Box::new(NoopRouteLease),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-i14-engine-hook-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start engine");
+
+        let relay_host_spki =
+            "spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        {
+            let mut guard = engine.shared.write().unwrap();
+            guard.server_devices.insert(
+                "relay-only-host".to_string(),
+                DeviceInfo {
+                    device_id: "relay-only-host".to_string(),
+                    name: "Relay Only Host".to_string(),
+                    os: DeviceOs::Windows,
+                    os_version: "Windows 11".to_string(),
+                    status: DeviceStatus::Online,
+                    latency_ms: None,
+                    connection_label: "在线".to_string(),
+                    display_label: "4K".to_string(),
+                    codec_label: "HEVC".to_string(),
+                    capabilities: default_caps_for_os(DeviceOs::Windows),
+                    candidates: vec![ConnectionCandidate {
+                        candidate_type: CandidateType::Relay,
+                        addr: "wss://relay.example.invalid/v1/bus".to_string(),
+                        priority: 10,
+                    }],
+                    mac_address: None,
+                    allow_remote: true,
+                    last_seen: Some(Utc::now()),
+                    probe_port: None,
+                    is_self: false,
+                    apollo_http_port: Some(48189),
+                    apollo_https_port: Some(48184),
+                    is_trusted: true,
+                    trust_origin: Some("same_account".to_string()),
+                    spki_sha256: Some(relay_host_spki.to_string()),
+                },
+            );
+        }
+
+        // Install custom relay fallback via `install_relay_transport` and verify `prepare_route` uses it.
+        engine.install_relay_transport(Arc::new(StubEngineRelay));
+        let route = engine
+            .prepare_route("relay-only-host")
+            .await
+            .expect("prepare_route must fall back to installed relay transport");
+        assert_eq!(route.kind, RouteKind::Relay);
+        assert_eq!(route.transport_name, "engine-stub-relay");
+        assert_eq!(route.lan_ctrl_port, 55191);
+        assert_eq!(route.stream_http_port, 0);
+
+        // Verify SignalingMessage::SessionGrantRevoked revokes ONLY that session_id in SessionAuthority
+        // (preserving persistent TrustStore controller trust) AND emits EngineEvent::SessionGrantRevoked!
+        let ctrl_spki = "spki-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        engine
+            .trust_store()
+            .upsert_controller_with_tools(
+                crate::trust_store::TrustedControllerRecord {
+                    client_device_id: "ctrl-sig".to_string(),
+                    client_name: "Ctrl Sig".to_string(),
+                    client_os: DeviceOs::Macos,
+                    client_spki_sha256: ctrl_spki.to_string(),
+                    engine_client_uuid: None,
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    origin: TrustOrigin::LanInteractive,
+                    account_id: None,
+                    trusted_at: Utc::now() - chrono::Duration::seconds(10),
+                    last_seen_at: None,
+                },
+                ToolPermission::all_enabled(),
+            )
+            .expect("seed trusted controller");
+
+        let mut ev_rx = engine.subscribe();
+        let revoked_sid = Uuid::new_v4();
+        let assist_id = Uuid::new_v4();
+        engine
+            .handle_signaling_message(SignalingMessage::SessionGrantRevoked {
+                session_id: revoked_sid,
+                target_device_id: engine.local_host_state().device_id,
+                assist_id: Some(assist_id),
+                reason: Some("server revoked assist".to_string()),
+            })
+            .await;
+
+        let ev = ev_rx.try_recv().expect("EngineEvent::SessionGrantRevoked");
+        assert!(matches!(
+            ev,
+            EngineEvent::SessionGrantRevoked {
+                session_id,
+                assist_id: Some(aid),
+                ..
+            } if session_id == revoked_sid && aid == assist_id
+        ));
+
+        // Persistent TrustStore controller record MUST remain intact!
+        assert!(
+            engine
+                .trust_store()
+                .get_controller_by_spki(ctrl_spki)
+                .is_some(),
+            "SessionGrantRevoked must NOT delete persistent TrustStore controller trust"
+        );
+        // Revoked session_id is rejected by SessionAuthority, while a fresh session_id for the same controller succeeds!
+        let host_id = engine.local_host_state().device_id;
+        assert!(matches!(
+            engine
+                .session_authority()
+                .authorize(crate::foundation::SessionAuthRequest {
+                    session_id: revoked_sid,
+                    controller_device_id: "ctrl-sig".to_string(),
+                    controller_spki_sha256: ctrl_spki.to_string(),
+                    target_device_id: host_id.clone(),
+                    requested_permissions: linkpulse_proto::SessionPermission::control_only(),
+                    grant: None,
+                    grant_token: None,
+                    account_assertion: None,
+                    now: Utc::now(),
+                })
+                .await,
+            Err(crate::foundation::FoundationError::Revoked(_))
+        ));
+        assert!(engine
+            .session_authority()
+            .authorize(crate::foundation::SessionAuthRequest {
+                session_id: Uuid::new_v4(),
+                controller_device_id: "ctrl-sig".to_string(),
+                controller_spki_sha256: ctrl_spki.to_string(),
+                target_device_id: host_id,
+                requested_permissions: linkpulse_proto::SessionPermission::control_only(),
+                grant: None,
+                grant_token: None,
+                account_assertion: None,
+                now: Utc::now(),
+            })
+            .await
+            .is_ok());
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

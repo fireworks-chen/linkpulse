@@ -295,52 +295,110 @@ impl TrustStore {
         write_json_atomic(&self.path, &*guard)
     }
 
+    /// Resolves the canonical key stored in `trusted_controllers` for `spki_sha256` (exact or
+    /// case-insensitive normalized `"spki-..."` match).
+    fn resolve_controller_key(
+        controllers: &HashMap<String, TrustedControllerRecord>,
+        spki_sha256: &str,
+    ) -> Option<String> {
+        let trimmed = spki_sha256.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if controllers.contains_key(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        let target_hex = trimmed
+            .strip_prefix("spki-")
+            .or_else(|| trimmed.strip_prefix("SPKI-"))
+            .unwrap_or(trimmed);
+        controllers
+            .keys()
+            .find(|k| {
+                let key_hex = k
+                    .strip_prefix("spki-")
+                    .or_else(|| k.strip_prefix("SPKI-"))
+                    .unwrap_or(k.as_str());
+                key_hex.eq_ignore_ascii_case(target_hex)
+            })
+            .cloned()
+    }
+
     /// Returns the persisted ordinary-user [`ToolPermission`] ceiling for `spki_sha256`.
     ///
     /// Fails closed to [`ToolPermission::none`] (all `false`) when the controller is unknown
     /// or was deserialized from a legacy snapshot without explicit tool grants.
     pub fn get_controller_tool_permission(&self, spki_sha256: &str) -> ToolPermission {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if !guard.trusted_controllers.contains_key(spki_sha256) {
+        let Some(key) = Self::resolve_controller_key(&guard.trusted_controllers, spki_sha256)
+        else {
             return ToolPermission::none();
-        }
+        };
         guard
             .controller_tool_permissions
-            .get(spki_sha256)
+            .get(&key)
             .copied()
             .unwrap_or_else(ToolPermission::none)
     }
 
     /// Updates the persisted ordinary-user [`ToolPermission`] ceiling for an already trusted
     /// controller identified by `spki_sha256`.
+    ///
+    /// Never silently adds or grants tools to an untrusted controller.
     pub fn set_controller_tool_permission(
         &self,
         spki_sha256: &str,
         tool_permission: ToolPermission,
     ) -> Result<(), TrustStoreError> {
+        let _ = self.grant_controller_tool_permission(spki_sha256, tool_permission)?;
+        Ok(())
+    }
+
+    /// Explicitly provisions host-side ordinary-user [`ToolPermission`] consent for an already
+    /// trusted controller identified by `spki_sha256`, persisting atomically to
+    /// `linkpulse_trust.json` and returning the stored [`ToolPermission`].
+    ///
+    /// Fails closed if `spki_sha256` is not already in `trusted_controllers`.
+    pub fn grant_controller_tool_permission(
+        &self,
+        spki_sha256: &str,
+        tool_permission: ToolPermission,
+    ) -> Result<ToolPermission, TrustStoreError> {
         let mut guard = self
             .state
             .write()
             .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        if !guard.trusted_controllers.contains_key(spki_sha256) {
+        let Some(key) = Self::resolve_controller_key(&guard.trusted_controllers, spki_sha256)
+        else {
             return Err(TrustStoreError::Vault(format!(
                 "cannot update tool permissions for untrusted controller: {spki_sha256}"
             )));
-        }
+        };
         guard
             .controller_tool_permissions
-            .insert(spki_sha256.to_string(), tool_permission);
-        write_json_atomic(&self.path, &*guard)
+            .insert(key, tool_permission);
+        write_json_atomic(&self.path, &*guard)?;
+        Ok(tool_permission)
+    }
+
+    /// Resets explicit ordinary-user [`ToolPermission`] consent for a trusted controller back to
+    /// [`ToolPermission::none`] without removing its paired media trust record.
+    pub fn revoke_controller_tool_permissions(
+        &self,
+        spki_sha256: &str,
+    ) -> Result<(), TrustStoreError> {
+        self.set_controller_tool_permission(spki_sha256, ToolPermission::none())
     }
 
     /// Computes the full [`SessionPermission`] ceiling (`media view/input + tool cap`) for a
     /// locally trusted controller, or `None` if `spki_sha256` is not trusted.
     pub fn controller_session_permission_cap(&self, spki_sha256: &str) -> Option<SessionPermission> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let rec = guard.trusted_controllers.get(spki_sha256)?;
+        let key = Self::resolve_controller_key(&guard.trusted_controllers, spki_sha256)?;
+        let rec = guard.trusted_controllers.get(&key)?;
         let tools = guard
             .controller_tool_permissions
-            .get(spki_sha256)
+            .get(&key)
             .copied()
             .unwrap_or_else(ToolPermission::none);
         Some(rec.session_permission_cap(tools))
@@ -1419,6 +1477,29 @@ mod tests {
         assert_eq!(
             after_revoke.get_controller_tool_permission(spki),
             linkpulse_proto::ToolPermission::none()
+        );
+
+        // Explicit host-side consent via `grant_controller_tool_permission` provisions tools
+        // atomically (including case-insensitive SPKI matching) and `revoke_controller_tool_permissions`
+        // resets back to none while preserving paired media trust.
+        let granted = after_revoke
+            .grant_controller_tool_permission(&spki.to_ascii_uppercase(), requested_tools)
+            .expect("grant tool permission for trusted controller");
+        assert_eq!(granted, requested_tools);
+        assert_eq!(
+            after_revoke.get_controller_tool_permission(spki),
+            requested_tools
+        );
+        after_revoke
+            .revoke_controller_tool_permissions(spki)
+            .expect("revoke tool permissions only");
+        assert_eq!(
+            after_revoke.get_controller_tool_permission(spki),
+            linkpulse_proto::ToolPermission::none()
+        );
+        assert!(
+            after_revoke.get_controller_by_spki(spki).is_some(),
+            "revoking tool permissions must preserve paired media controller record"
         );
 
         let _ = fs::remove_dir_all(&dir);

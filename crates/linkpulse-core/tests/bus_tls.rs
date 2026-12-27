@@ -2208,3 +2208,581 @@ async fn authorize_session_verifies_grant_token_spki_intersection_and_single_use
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn c04_reauth_permission_downgrade_and_grant_expiry_immediately_cancel_live_streams() {
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::{TrustOrigin, TrustedControllerRecord};
+    use linkpulse_proto::SessionGrant;
+
+    let dir = std::env::temp_dir().join(format!("lp-bus-c04-gen-expiry-{}", Uuid::new_v4()));
+    let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+    let host_id =
+        generate_self_signed_identity("host-c04", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-c04", &["localhost", "127.0.0.1"]).unwrap();
+
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_id.device_id.clone(),
+                client_name: "C04 Ctrl".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed trusted controller");
+
+    let (term_cancel_tx, mut term_cancel_rx) = watch::channel(false);
+    let (xfer_cancel_tx, mut xfer_cancel_rx) = watch::channel(false);
+    let mut reg = BusinessRegistry::new();
+    reg.register(Arc::new(EchoTerminalModule {
+        invocations: Arc::new(AtomicUsize::new(0)),
+        cancelled_tx: term_cancel_tx,
+    }));
+    reg.register(Arc::new(EchoTransferModule {
+        cancelled_tx: xfer_cancel_tx,
+    }));
+    reg.register(Arc::new(EchoClipboardModule));
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(reg),
+    )
+    .with_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start bus server");
+
+    // ------------------------------------------------------------------------
+    // Part A: Re-auth / permission downgrade IMMEDIATELY cancels live streams from generation 1.
+    // ------------------------------------------------------------------------
+    let conn = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .expect("connect client");
+    let mut ctrl = conn.open_stream(BusStreamKind::Control).await.unwrap();
+
+    let full_perm = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+    let sid_1 = Uuid::new_v4();
+    let res1 = conn
+        .authorize_session(&mut ctrl, sid_1, None, full_perm)
+        .await
+        .unwrap();
+    assert!(matches!(
+        res1,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+
+    let mut term_g1 = conn.open_stream(BusStreamKind::Terminal).await.unwrap();
+    let mut xfer_g1 = conn.open_stream(BusStreamKind::Transfer).await.unwrap();
+    let mut events_g1 = conn.open_stream(BusStreamKind::Events).await.unwrap();
+
+    // Confirm gen 1 Terminal stream is live before downgrade.
+    let tid = Uuid::new_v4();
+    term_g1
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id: tid,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), term_g1.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Terminal(TerminalMessage::Opened { .. }))
+    ));
+
+    // Re-authorize on the SAME connection downgrading permissions to clipboard_read ONLY!
+    let downgraded = SessionPermission {
+        view: true,
+        input: false,
+        tools: ToolPermission {
+            clipboard_read: true,
+            ..ToolPermission::none()
+        },
+    };
+    let res2 = conn
+        .authorize_session(&mut ctrl, sid_1, None, downgraded)
+        .await
+        .unwrap();
+    assert_eq!(
+        res2,
+        ControlMessage::AuthorizeResult {
+            allowed: true,
+            effective_permissions: downgraded,
+            reason: None,
+        }
+    );
+
+    // ALL gen 1 live streams (Terminal, Transfer, Events) MUST receive ctx.cancelled() & close immediately!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !*term_cancel_rx.borrow() {
+            term_cancel_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("gen 1 Terminal module must be cancelled immediately on permission downgrade");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !*xfer_cancel_rx.borrow() {
+            xfer_cancel_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("gen 1 Transfer module must be cancelled immediately on permission downgrade");
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term_g1.recv())
+            .await
+            .expect("term_g1 close timeout")
+            .is_none(),
+        "gen 1 client Terminal stream must close on downgrade"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), xfer_g1.recv())
+            .await
+            .expect("xfer_g1 close timeout")
+            .is_none(),
+        "gen 1 client Transfer stream must close on downgrade"
+    );
+    // Drain optional PermissionsUpdated event then observe gen 1 Events stream close!
+    let mut events_closed = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(400), events_g1.recv()).await {
+            Ok(None) => {
+                events_closed = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(events_closed, "gen 1 Events stream must close on re-auth");
+
+    // Under gen 2, Terminal is now forbidden while Clipboard succeeds cleanly.
+    assert!(matches!(
+        conn.open_stream(BusStreamKind::Terminal).await,
+        Err(FoundationError::Unauthorized(_))
+    ));
+    let mut cb_g2 = conn
+        .open_stream(BusStreamKind::Clipboard)
+        .await
+        .expect("Clipboard allowed in gen 2");
+    cb_g2
+        .send(BusFrame::Clipboard(ClipboardMessage::TextUpdate {
+            origin_device_id: client_id.device_id.clone(),
+            seq: 1,
+            sha256: "h".to_string(),
+            text: "gen2-ok".to_string(),
+        }))
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), cb_g2.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    // ------------------------------------------------------------------------
+    // Part B: Grant expiration deadline IMMEDIATELY cancels live streams automatically!
+    // ------------------------------------------------------------------------
+    let (exp_term_cancel_tx, mut exp_term_cancel_rx) = watch::channel(false);
+    let mut reg_exp = BusinessRegistry::new();
+    reg_exp.register(Arc::new(EchoTerminalModule {
+        invocations: Arc::new(AtomicUsize::new(0)),
+        cancelled_tx: exp_term_cancel_tx,
+    }));
+
+    let authority_exp = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+    let handle_exp = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(reg_exp),
+    )
+    .with_authority(Arc::clone(&authority_exp) as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start expiry bus server");
+
+    let exp_sid = Uuid::new_v4();
+    let expires_at = Utc::now() + ChronoDuration::milliseconds(300);
+    authority_exp.register_grant(SessionGrant {
+        session_id: exp_sid,
+        target_device_id: host_id.device_id.clone(),
+        token: "tok-short-lived-300ms".to_string(),
+        expires_at,
+        candidates: Vec::new(),
+        controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+        allowed_permissions: full_perm,
+        revoked: false,
+    });
+    assert_eq!(authority_exp.grant_expires_at(exp_sid), Some(expires_at));
+
+    let conn_exp = BusClient::connect_pinned(
+        &prepared_loopback_route(handle_exp.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_exp = conn_exp.open_stream(BusStreamKind::Control).await.unwrap();
+    let auth_exp = conn_exp
+        .authorize_session(
+            &mut ctrl_exp,
+            exp_sid,
+            Some("tok-short-lived-300ms".to_string()),
+            full_perm,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth_exp,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+
+    let mut term_exp = conn_exp.open_stream(BusStreamKind::Terminal).await.unwrap();
+    let mut events_exp = conn_exp.open_stream(BusStreamKind::Events).await.unwrap();
+    term_exp
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id: Uuid::new_v4(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), term_exp.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Terminal(TerminalMessage::Opened { .. }))
+    ));
+
+    // Wait for grant expiration deadline — NO manual revoke call!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !*exp_term_cancel_rx.borrow() {
+            exp_term_cancel_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("live Terminal stream must be cancelled automatically when grant_expires_at passes");
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term_exp.recv())
+            .await
+            .expect("term_exp close timeout")
+            .is_none(),
+        "client Terminal stream must close upon grant expiration"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), events_exp.recv())
+            .await
+            .expect("events_exp close timeout")
+            .is_none(),
+        "client Events stream must close upon grant expiration"
+    );
+    assert!(
+        matches!(
+            conn_exp.open_stream(BusStreamKind::Terminal).await,
+            Err(FoundationError::Unauthorized(_))
+        ),
+        "opening new stream after grant expiry must be rejected fail-closed"
+    );
+
+    handle_exp.shutdown();
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn i16_scoped_session_revocation_cancels_only_target_session_and_preserves_persistent_trust() {
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::{TrustOrigin, TrustedControllerRecord};
+    use linkpulse_proto::SessionGrant;
+
+    let dir = std::env::temp_dir().join(format!("lp-bus-i16-scoped-revoke-{}", Uuid::new_v4()));
+    let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+    let host_id =
+        generate_self_signed_identity("host-i16", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-i16", &["localhost", "127.0.0.1"]).unwrap();
+
+    // Seed persistent TrustStore controller trust for client_id.
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_id.device_id.clone(),
+                client_name: "Persistent Ctrl".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed persistent trust");
+
+    let mut reg = BusinessRegistry::new();
+    reg.register(Arc::new(EchoTerminalModule {
+        invocations: Arc::new(AtomicUsize::new(0)),
+        cancelled_tx: watch::channel(false).0,
+    }));
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(reg),
+    )
+    .with_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start bus server");
+
+    let full_perm = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+
+    // Connection 1: independent long-term persistent session using client_id's SPKI.
+    let persistent_sid = Uuid::new_v4();
+    let conn_persistent = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_persistent = conn_persistent
+        .open_stream(BusStreamKind::Control)
+        .await
+        .unwrap();
+    conn_persistent
+        .authorize_session(&mut ctrl_persistent, persistent_sid, None, full_perm)
+        .await
+        .unwrap();
+    let mut term_persistent = conn_persistent
+        .open_stream(BusStreamKind::Terminal)
+        .await
+        .unwrap();
+    let persistent_tid = Uuid::new_v4();
+    term_persistent
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id: persistent_tid,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), term_persistent.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    // Connection 2: temporary assist session using the SAME controller SPKI.
+    let assist_sid = Uuid::new_v4();
+    authority.register_grant(SessionGrant {
+        session_id: assist_sid,
+        target_device_id: host_id.device_id.clone(),
+        token: "tok-temp-assist".to_string(),
+        expires_at: Utc::now() + ChronoDuration::minutes(5),
+        candidates: Vec::new(),
+        controller_spki_sha256: Some(client_id.spki_sha256.clone()),
+        allowed_permissions: full_perm,
+        revoked: false,
+    });
+    let conn_assist = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_assist = conn_assist
+        .open_stream(BusStreamKind::Control)
+        .await
+        .unwrap();
+    conn_assist
+        .authorize_session(
+            &mut ctrl_assist,
+            assist_sid,
+            Some("tok-temp-assist".to_string()),
+            full_perm,
+        )
+        .await
+        .unwrap();
+    let mut term_assist = conn_assist
+        .open_stream(BusStreamKind::Terminal)
+        .await
+        .unwrap();
+    let mut events_assist = conn_assist
+        .open_stream(BusStreamKind::Events)
+        .await
+        .unwrap();
+    term_assist
+        .send(BusFrame::Terminal(TerminalMessage::Open {
+            terminal_id: Uuid::new_v4(),
+            cols: 80,
+            rows: 24,
+            shell: None,
+            cwd: None,
+        }))
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(2), term_assist.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    // Revoke ONLY the temporary assist session!
+    authority
+        .revoke_session(assist_sid, &client_id.spki_sha256, "assist finished")
+        .await
+        .expect("revoke_session must succeed");
+
+    // 1. Assist session's Terminal & Events streams close IMMEDIATELY.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term_assist.recv())
+            .await
+            .expect("assist term close timeout")
+            .is_none(),
+        "temporary assist Terminal stream must terminate immediately"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), events_assist.recv())
+            .await
+            .expect("assist events close timeout")
+            .is_none(),
+        "temporary assist Events stream must terminate immediately"
+    );
+    assert!(handle.is_session_revoked(assist_sid));
+    assert!(
+        !handle.is_spki_revoked(&client_id.spki_sha256),
+        "controller SPKI must NOT be marked globally revoked by scoped revoke_session"
+    );
+
+    // 2. Persistent TrustStore controller record & tool permissions MUST remain intact!
+    assert!(
+        trust_store
+            .get_controller_by_spki(&client_id.spki_sha256)
+            .is_some(),
+        "independent persistent TrustStore controller trust must be preserved"
+    );
+    assert_eq!(
+        trust_store.get_controller_tool_permission(&client_id.spki_sha256),
+        ToolPermission::all_enabled()
+    );
+
+    // 3. Independent persistent session's live Terminal & Control streams stay 100% ALIVE!
+    assert!(matches!(
+        conn_persistent
+            .ping(&mut ctrl_persistent, 4242)
+            .await
+            .expect("persistent control ping still alive"),
+        ControlMessage::Pong {
+            sent_at_ms: 4242,
+            ..
+        }
+    ));
+    term_persistent
+        .send(BusFrame::Terminal(TerminalMessage::Input {
+            terminal_id: persistent_tid,
+            data_b64: "c3RpbGwtYWxpdmU=".to_string(),
+        }))
+        .await
+        .expect("send input to persistent terminal");
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), term_persistent.recv())
+            .await
+            .expect("persistent terminal still echoing"),
+        Some(BusFrame::Terminal(TerminalMessage::Output { ref data_b64, .. }))
+            if data_b64 == "c3RpbGwtYWxpdmU="
+    ));
+
+    // 4. Fresh connection from the same controller SPKI authorizes cleanly for a new session_id,
+    //    while reusing assist_sid is rejected!
+    let conn_new = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl_new = conn_new.open_stream(BusStreamKind::Control).await.unwrap();
+    let denied_replay = conn_new
+        .authorize_session(&mut ctrl_new, assist_sid, None, full_perm)
+        .await
+        .unwrap();
+    assert!(matches!(
+        denied_replay,
+        ControlMessage::AuthorizeResult { allowed: false, .. }
+    ));
+    let allowed_fresh = conn_new
+        .authorize_session(&mut ctrl_new, Uuid::new_v4(), None, full_perm)
+        .await
+        .unwrap();
+    assert!(matches!(
+        allowed_fresh,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

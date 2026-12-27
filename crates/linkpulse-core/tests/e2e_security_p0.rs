@@ -3220,3 +3220,196 @@ async fn defect_2_control_client_verify_trust_assertion_spki_field_name_drift_by
         "server MUST reject assertion bound to spki_a when ControlClient specifies expected_client_spki=spki_b, got {verify_res:?}"
     );
 }
+
+#[tokio::test]
+async fn i02_real_server_issued_trust_assertion_passes_core_local_hmac_verifier() {
+    use linkpulse_core::auth_policy::{
+        derive_assertion_hmac_key_from_jwt_secret, verify_assertion_hmac_signature,
+    };
+
+    // Spawn a real linkpulse-server with known jwt_secret (matching spawn_control_server).
+    let jwt_secret = "p0-sec-e2e-jwt-secret-key-0123456789";
+    let server_url = spawn_control_server(false).await;
+    let client = ControlClient::new(&server_url).unwrap();
+
+    let alice = client
+        .register(&linkpulse_proto::RegisterRequest {
+            account: "i02-local-hmac-alice@linkpulse.dev".to_string(),
+            password: "supersecret".to_string(),
+            display_name: Some("Alice I02".to_string()),
+        })
+        .await
+        .expect("register alice");
+
+    let ctrl_spki = "spki-1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+    let assertion = client
+        .issue_trust_assertion(
+            &alice.access_token,
+            &TrustAssertionIssueRequest {
+                client_device_id: "ctrl-i02".to_string(),
+                client_spki_sha256: ctrl_spki.to_string(),
+                target_device_id: Some("host-i02".to_string()),
+            },
+        )
+        .await
+        .expect("real linkpulse-server issues canonical AccountTrustAssertion");
+
+    assert!(
+        assertion
+            .signature
+            .starts_with(linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX),
+        "server assertion signature must start with canonical prefix, got: {}",
+        assertion.signature
+    );
+
+    let derived_key = derive_assertion_hmac_key_from_jwt_secret(jwt_secret);
+    assert!(
+        verify_assertion_hmac_signature(&derived_key, &assertion),
+        "core local HMAC verifier must verify real linkpulse-server assertion byte-for-byte"
+    );
+
+    // Use a dead server URL + NO credentials to prove ControlServerAccountDirectory verifies
+    // purely locally using its HMAC verifier secret (zero remote network round-trip)!
+    let offline_client = ControlClient::new("http://127.0.0.1:9").unwrap();
+    let local_dir = ControlServerAccountDirectory::new(offline_client)
+        .with_hmac_verifier_secret(derived_key.to_vec());
+
+    let verified = local_dir.verify_assertion(&assertion, ctrl_spki).await;
+    assert_eq!(
+        verified,
+        Ok(alice.user.user_id.clone()),
+        "ControlServerAccountDirectory local HMAC verifier MUST accept real server-issued assertion"
+    );
+
+    // Stripping the canonical `hmac-sha256:` prefix MUST fail closed.
+    let mut unprefixed = assertion.clone();
+    unprefixed.signature = assertion
+        .signature
+        .trim_start_matches(linkpulse_proto::TRUST_ASSERTION_SIG_PREFIX)
+        .to_string();
+    assert!(!verify_assertion_hmac_signature(&derived_key, &unprefixed));
+    assert!(matches!(
+        local_dir.verify_assertion(&unprefixed, ctrl_spki).await,
+        Err(AuthGateError::AccountAssertionInvalid(_))
+    ));
+
+    // Tampering target_device_id or wrong secret MUST fail closed.
+    let mut tampered_target = assertion.clone();
+    tampered_target.target_device_id = Some("host-evil".to_string());
+    assert!(!verify_assertion_hmac_signature(
+        &derived_key,
+        &tampered_target
+    ));
+    assert!(matches!(
+        local_dir.verify_assertion(&tampered_target, ctrl_spki).await,
+        Err(AuthGateError::AccountAssertionInvalid(_))
+    ));
+
+    let wrong_key = derive_assertion_hmac_key_from_jwt_secret("wrong-jwt-secret");
+    assert!(!verify_assertion_hmac_signature(&wrong_key, &assertion));
+}
+
+#[tokio::test]
+async fn i14_authenticated_engine_auto_attaches_control_server_relay_fallback() {
+    use axum::{routing::post, Json, Router};
+    use linkpulse_proto::{RelayTicket, RelayTicketRequest};
+
+    let host_spki = "spki-7777777777777777777777777777777777777777777777777777777777777777";
+    let ctrl_spki = "spki-8888888888888888888888888888888888888888888888888888888888888888";
+    let relay_hits = Arc::new(AtomicUsize::new(0));
+    let relay_hits_route = Arc::clone(&relay_hits);
+
+    // Mock Control Server implementing POST /api/v1/relay/ticket returning a real SPKI-bound ticket.
+    let app = Router::new().route(
+        "/api/v1/relay/ticket",
+        post(move |Json(req): Json<RelayTicketRequest>| {
+            let hits = Arc::clone(&relay_hits_route);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(RelayTicket {
+                    ticket_id: Uuid::new_v4(),
+                    relay_url: "lprelay://127.0.0.1:48999".to_string(),
+                    session_id: req.session_id,
+                    target_device_id: req.target_device_id,
+                    controller_spki_sha256: req.controller_spki_sha256,
+                    token: "lpr1.test-relay-token".to_string(),
+                    expires_at: Utc::now() + ChronoDuration::minutes(3),
+                    supports_business_bus: true,
+                    supports_media_direct: false,
+                })
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let dir = TempDirGuard::new("i14-auto-relay");
+    let mut cfg = EngineConfig::new(dir.path().to_path_buf());
+    cfg.server_url_override = Some(server_url.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = false;
+
+    let mem_store = Arc::new(MemoryCredentialStore::default());
+    mem_store
+        .save(&PersistedState {
+            server_url,
+            device_id: "ctrl-i14".to_string(),
+            device_name: Some("Ctrl I14".to_string()),
+            access_token: Some("valid-jwt-token".to_string()),
+            user: Some(UserProfile {
+                user_id: "user-i14".to_string(),
+                account: "i14@linkpulse.dev".to_string(),
+                display_name: "I14".to_string(),
+            }),
+            quality: QualityPreset::Balanced,
+            allow_remote: false,
+        })
+        .unwrap();
+
+    let engine = LinkPulseEngine::start_with_store(cfg, mem_store)
+        .await
+        .expect("start authenticated engine");
+
+    // Seed trusted host in TrustStore with NO LAN/mesh candidates (offline/cross-NAT relay only).
+    engine
+        .trust_store()
+        .upsert_host(linkpulse_core::TrustedHostRecord {
+            device_id: "remote-relay-host".to_string(),
+            name: "Remote Relay Host".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: host_spki.to_string(),
+            origin: TrustOrigin::LanInteractive,
+            last_known_addr: None,
+            stream_http_port: Some(48189),
+            stream_https_port: Some(48184),
+            lan_ctrl_port: Some(48191),
+            mac_address: None,
+            account_id: Some("user-i14".to_string()),
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        })
+        .expect("upsert remote host");
+
+    engine.register_relay_session_context(
+        "remote-relay-host",
+        Uuid::new_v4(),
+        ctrl_spki.to_string(),
+    );
+
+    let route = engine
+        .prepare_route("remote-relay-host")
+        .await
+        .expect("authenticated engine.prepare_route must auto-fallback to P2pRelayTransport");
+    assert_eq!(route.kind, RouteKind::Relay);
+    assert_eq!(route.stream_http_port, 0);
+    assert_eq!(route.stream_https_port, 0);
+    assert_ne!(route.lan_ctrl_port, 0);
+    assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+
+    drop(route);
+    engine.shutdown().await;
+}

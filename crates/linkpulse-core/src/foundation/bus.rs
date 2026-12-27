@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine as _;
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use linkpulse_proto::{
     AccountTrustAssertion, BusEnvelope, BusEventMessage, BusFrame, BusStreamKind, ControlMessage,
@@ -184,27 +184,21 @@ impl BusServer {
         self
     }
 
-    /// Binds the TCP listener and starts accepting TLS 1.3 + ALPN `h2` bus connections.
-    pub async fn start(self) -> Result<BusServerHandle, FoundationError> {
-        self.config.tls.validate()?;
-        let (_, _, server_spki_sha256) = parse_identity_cert_and_key(&self.config.tls.identity)?;
-        let rustls_cfg = self.config.tls.build_server_config_with_options(
-            self.allowed_client_spkis.as_deref(),
-            vec![BUS_ALPN_H2.to_vec()],
-        )?;
-        let listener = TcpListener::bind(self.config.bind_addr)
-            .await
-            .map_err(|err| FoundationError::Transport(format!("绑定总线端口失败: {err}")))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|err| FoundationError::Transport(format!("获取监听地址失败: {err}")))?;
-
+    /// Builds a [`BusServerHandle`] wired to `SessionAuthority` and revocation subscribers
+    /// without binding its own TCP listener, enabling unified `:48191` TLS 1.3 + HTTP/2
+    /// multiplexing alongside `/lp/v1/*` pairing endpoints.
+    pub(crate) fn into_embedded_handle(
+        self,
+        local_addr: SocketAddr,
+        server_spki_sha256: String,
+        enforce_client_auth_on_bus: bool,
+    ) -> Result<BusServerHandle, FoundationError> {
         let mut host_capabilities = self.host_capabilities;
         host_capabilities.lan_ctrl_port = local_addr.port();
         host_capabilities.tools.bus_tls_h2 = true;
 
         let scheduler = Arc::new(StreamScheduler::new(self.scheduler_config));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(false);
 
         let mut revocation_receivers = Vec::new();
         if let Some(rx) = self
@@ -221,7 +215,7 @@ impl BusServer {
         let shared = Arc::new(BusServerState {
             server_device_id: self.config.tls.identity.device_id.clone(),
             server_spki_sha256: server_spki_sha256.clone(),
-            require_client_auth: self.config.tls.require_client_auth,
+            require_client_auth: enforce_client_auth_on_bus,
             registry: self.registry,
             authority: self.authority,
             _default_permission_cap: self.default_permission_cap,
@@ -230,46 +224,48 @@ impl BusServer {
             scheduler: Arc::clone(&scheduler),
             sessions: RwLock::new(HashMap::new()),
             revoked_spkis: RwLock::new(HashSet::new()),
+            revoked_sessions: RwLock::new(HashSet::new()),
             shutdown_rx: shutdown_tx.subscribe(),
         });
 
-        let mut revocation_tasks = Vec::with_capacity(revocation_receivers.len());
-        for mut rev_rx in revocation_receivers {
-            let rev_state = Arc::clone(&shared);
-            let mut rev_shutdown_rx = shutdown_tx.subscribe();
-            revocation_tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = wait_watch_true(&mut rev_shutdown_rx) => break,
-                        recv_res = rev_rx.recv() => {
-                            match recv_res {
-                                Ok(ev) => {
-                                    // Out-of-band authority revocation: block new streams and cancel
-                                    // all live streams for this SPKI immediately without recursing.
-                                    let _ = rev_state
-                                        .revoke_spki_internal(&ev.spki_sha256, &ev.reason, false)
-                                        .await;
-                                }
-                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                    tracing::warn!(
-                                        skipped,
-                                        "BusServer revocation subscriber lagged; failing closed by cancelling active sessions"
-                                    );
-                                    rev_state.cancel_all_sessions(
-                                        "撤权广播队列溢出，已按 Fail-Closed 策略断开活动会话",
-                                    );
-                                }
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                    }
-                }
-            }));
-        }
+        let revocation_tasks =
+            spawn_revocation_subscriber_tasks(revocation_receivers, Arc::clone(&shared), &shutdown_tx);
+
+        Ok(BusServerHandle {
+            local_addr,
+            server_spki_sha256,
+            state: shared,
+            shutdown_tx,
+            accept_task: Mutex::new(None),
+            revocation_tasks: Mutex::new(revocation_tasks),
+        })
+    }
+
+    /// Binds the TCP listener and starts accepting TLS 1.3 + ALPN `h2` bus connections.
+    pub async fn start(self) -> Result<BusServerHandle, FoundationError> {
+        self.config.tls.validate()?;
+        let (_, _, server_spki_sha256) = parse_identity_cert_and_key(&self.config.tls.identity)?;
+        let rustls_cfg = self.config.tls.build_server_config_with_options(
+            self.allowed_client_spkis.as_deref(),
+            vec![BUS_ALPN_H2.to_vec()],
+        )?;
+        let listener = TcpListener::bind(self.config.bind_addr)
+            .await
+            .map_err(|err| FoundationError::Transport(format!("绑定总线端口失败: {err}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| FoundationError::Transport(format!("获取监听地址失败: {err}")))?;
+
+        let require_client_auth = self.config.tls.require_client_auth;
+        let handle = self.into_embedded_handle(
+            local_addr,
+            server_spki_sha256.clone(),
+            require_client_auth,
+        )?;
+        let mut shutdown_rx = handle.shutdown_tx.subscribe();
 
         let tls_acceptor = TlsAcceptor::from(rustls_cfg);
-        let shared_loop = Arc::clone(&shared);
+        let shared_loop = Arc::clone(&handle.state);
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -298,17 +294,68 @@ impl BusServer {
             }
         });
 
+        if let Ok(mut guard) = handle.accept_task.lock() {
+            *guard = Some(accept_task);
+        }
+
         tracing::info!(%local_addr, spki = %server_spki_sha256, "Started unified TLS 1.3 + HTTP/2 host bus server");
 
-        Ok(BusServerHandle {
-            local_addr,
-            server_spki_sha256,
-            state: shared,
-            shutdown_tx,
-            accept_task: Mutex::new(Some(accept_task)),
-            revocation_tasks: Mutex::new(revocation_tasks),
-        })
+        Ok(handle)
     }
+}
+
+fn spawn_revocation_subscriber_tasks(
+    revocation_receivers: Vec<broadcast::Receiver<SessionRevocationEvent>>,
+    shared: Arc<BusServerState>,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Vec<JoinHandle<()>> {
+    let mut revocation_tasks = Vec::with_capacity(revocation_receivers.len());
+    for mut rev_rx in revocation_receivers {
+        let rev_state = Arc::clone(&shared);
+        let mut rev_shutdown_rx = shutdown_tx.subscribe();
+        revocation_tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut rev_shutdown_rx) => break,
+                    recv_res = rev_rx.recv() => {
+                        match recv_res {
+                            Ok(ev) => {
+                                if let Some(sid) = ev.session_id {
+                                    // Scoped single-session revocation: cancel ONLY sessions with
+                                    // `session_id == sid` while preserving independent SPKI trust.
+                                    let spki_filter = (!ev.spki_sha256.trim().is_empty())
+                                        .then_some(ev.spki_sha256.as_str());
+                                    let _ = rev_state.revoke_session_internal(
+                                        sid,
+                                        spki_filter,
+                                        &ev.reason,
+                                    );
+                                } else {
+                                    // Full SPKI revocation: block new streams and cancel all live
+                                    // streams for this SPKI immediately without recursing.
+                                    let _ = rev_state
+                                        .revoke_spki_internal(&ev.spki_sha256, &ev.reason, false)
+                                        .await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "BusServer revocation subscriber lagged; failing closed by cancelling active sessions"
+                                );
+                                rev_state.cancel_all_sessions(
+                                    "撤权广播队列溢出，已按 Fail-Closed 策略断开活动会话",
+                                );
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    revocation_tasks
 }
 
 /// Live handle to a running [`BusServer`]. Automatically shuts down on drop.
@@ -346,6 +393,10 @@ impl BusServerHandle {
         self.state.is_spki_revoked(spki_sha256)
     }
 
+    pub fn is_session_revoked(&self, session_id: Uuid) -> bool {
+        self.state.is_session_revoked(session_id)
+    }
+
     /// Host-local administrative revocation: immediately blocks new openings & broadcasts
     /// `cancel_tx` to terminate every logical stream belonging to `target_spki_sha256`, then
     /// persists the revocation via [`SessionAuthority::revoke`] and propagates any error.
@@ -360,24 +411,13 @@ impl BusServerHandle {
             .await
     }
 
-    /// Revokes a single active session by `session_id` and broadcasts `cancel_tx`.
+    /// Revokes a single active session by `session_id` and broadcasts `cancel_tx` without revoking
+    /// the controller's SPKI or unrelated sessions.
     pub async fn revoke_session(&self, session_id: Uuid, reason: impl Into<String>) -> bool {
         let reason_str = reason.into();
-        let matched: Vec<Arc<ConnectionSession>> = {
-            let guard = self.state.sessions.read().unwrap_or_else(|e| e.into_inner());
-            guard
-                .values()
-                .filter(|s| *s.session_id.read().unwrap_or_else(|e| e.into_inner()) == Some(session_id))
-                .cloned()
-                .collect()
-        };
-        if matched.is_empty() {
-            return false;
-        }
-        for session in matched {
-            session.mark_revoked_and_cancel(&reason_str);
-        }
-        true
+        self.state
+            .revoke_session_internal(session_id, None, &reason_str)
+            > 0
     }
 
     /// Broadcasts a [`BusEventMessage`] onto all active `Events` streams of `session_id`.
@@ -390,7 +430,7 @@ impl BusServerHandle {
             let guard = self.state.sessions.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
-                .filter(|s| *s.session_id.read().unwrap_or_else(|e| e.into_inner()) == Some(session_id))
+                .filter(|s| s.current_session_id() == Some(session_id))
                 .cloned()
                 .collect()
         };
@@ -445,6 +485,7 @@ struct BusServerState {
     scheduler: Arc<StreamScheduler>,
     sessions: RwLock<HashMap<Uuid, Arc<ConnectionSession>>>,
     revoked_spkis: RwLock<HashSet<String>>,
+    revoked_sessions: RwLock<HashSet<Uuid>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -457,6 +498,58 @@ impl BusServerState {
         guard
             .iter()
             .any(|entry| verify_spki_sha256_constant_time(entry, &norm))
+    }
+
+    fn is_session_revoked(&self, session_id: Uuid) -> bool {
+        self.revoked_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&session_id)
+    }
+
+    fn revoke_session_internal(
+        &self,
+        session_id: Uuid,
+        spki_filter: Option<&str>,
+        reason: &str,
+    ) -> usize {
+        {
+            let mut guard = self
+                .revoked_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(session_id);
+        }
+
+        let normalized_filter = spki_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_spki_sha256(s).unwrap_or_else(|_| s.to_ascii_lowercase()));
+
+        let matched: Vec<Arc<ConnectionSession>> = {
+            let guard = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter(|s| {
+                    if s.current_session_id() != Some(session_id) {
+                        return false;
+                    }
+                    if let Some(ref filter) = normalized_filter {
+                        let spki = s.current_spki();
+                        !spki.is_empty() && verify_spki_sha256_constant_time(&spki, filter)
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect()
+        };
+
+        let count = matched.len();
+        for session in matched {
+            session.mark_revoked_and_cancel(reason);
+        }
+        count
     }
 
     fn cancel_all_sessions(&self, reason: &str) {
@@ -543,16 +636,27 @@ impl BusServerState {
     }
 }
 
+struct AuthGenerationState {
+    generation: u64,
+    session_id: Option<Uuid>,
+    effective_permissions: SessionPermission,
+    grant_expires_at: Option<DateTime<Utc>>,
+    grant_expired: bool,
+    /// Per-authorization-generation cancellation sender; fires immediately on re-auth,
+    /// permission change/downgrade, grant expiration, session/SPKI revocation, or disconnect.
+    gen_cancel_tx: watch::Sender<bool>,
+    expiry_task: Option<JoinHandle<()>>,
+}
+
 struct ConnectionSession {
     conn_id: Uuid,
     tls_verified_spki: Option<String>,
     peer_spki_sha256: RwLock<String>,
     peer_device_id: RwLock<String>,
-    session_id: RwLock<Option<Uuid>>,
     attempt_id: RwLock<Option<Uuid>>,
     authorized: AtomicBool,
     revoked: AtomicBool,
-    effective_permissions: RwLock<SessionPermission>,
+    auth_state: Mutex<AuthGenerationState>,
     cancel_tx: watch::Sender<bool>,
     event_broadcast: broadcast::Sender<BusEventMessage>,
     event_tx: mpsc::Sender<BusEnvelope>,
@@ -561,6 +665,7 @@ struct ConnectionSession {
 impl ConnectionSession {
     fn new(tls_verified_spki: Option<String>) -> (Arc<Self>, mpsc::Receiver<BusEnvelope>) {
         let (cancel_tx, _) = watch::channel(false);
+        let (gen_cancel_tx, _) = watch::channel(true);
         let (event_broadcast, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_BROADCAST_CAPACITY);
         let initial_spki = tls_verified_spki.clone().unwrap_or_default();
@@ -570,11 +675,18 @@ impl ConnectionSession {
                 tls_verified_spki,
                 peer_spki_sha256: RwLock::new(initial_spki),
                 peer_device_id: RwLock::new(String::new()),
-                session_id: RwLock::new(None),
                 attempt_id: RwLock::new(None),
                 authorized: AtomicBool::new(false),
                 revoked: AtomicBool::new(false),
-                effective_permissions: RwLock::new(SessionPermission::deny_all()),
+                auth_state: Mutex::new(AuthGenerationState {
+                    generation: 0,
+                    session_id: None,
+                    effective_permissions: SessionPermission::deny_all(),
+                    grant_expires_at: None,
+                    grant_expired: false,
+                    gen_cancel_tx,
+                    expiry_task: None,
+                }),
                 cancel_tx,
                 event_broadcast,
                 event_tx,
@@ -591,18 +703,140 @@ impl ConnectionSession {
         self.revoked.load(Ordering::Acquire)
     }
 
+    fn is_grant_expired(&self) -> bool {
+        let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.grant_expired {
+            return true;
+        }
+        if let Some(deadline) = guard.grant_expires_at {
+            if Utc::now() >= deadline {
+                self.authorized.store(false, Ordering::Release);
+                guard.effective_permissions = SessionPermission::deny_all();
+                guard.grant_expired = true;
+                let _ = guard.gen_cancel_tx.send(true);
+                if let Some(task) = guard.expiry_task.take() {
+                    task.abort();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn current_session_id(&self) -> Option<Uuid> {
+        self.auth_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id
+    }
+
     fn cancel_only(&self) {
+        {
+            let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.gen_cancel_tx.send(true);
+            if let Some(task) = guard.expiry_task.take() {
+                task.abort();
+            }
+        }
         let _ = self.cancel_tx.send(true);
     }
 
     fn mark_revoked_and_cancel(&self, _reason: &str) {
         self.revoked.store(true, Ordering::Release);
         self.authorized.store(false, Ordering::Release);
-        *self
-            .effective_permissions
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = SessionPermission::deny_all();
+        {
+            let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.effective_permissions = SessionPermission::deny_all();
+            guard.grant_expires_at = None;
+            let _ = guard.gen_cancel_tx.send(true);
+            if let Some(task) = guard.expiry_task.take() {
+                task.abort();
+            }
+        }
         let _ = self.cancel_tx.send(true);
+    }
+
+    /// Cancels all live streams belonging to the current authorization generation without tearing
+    /// down the underlying Control stream (used when a re-authorization fails).
+    fn invalidate_current_generation(&self) {
+        self.authorized.store(false, Ordering::Release);
+        let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.effective_permissions = SessionPermission::deny_all();
+        guard.grant_expires_at = None;
+        let _ = guard.gen_cancel_tx.send(true);
+        if let Some(task) = guard.expiry_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Advances `auth_generation`, cancels every stream from the previous generation immediately,
+    /// activates a fresh per-generation `watch::Sender<bool>`, and schedules a live expiration
+    /// deadline timer whenever `grant_expires_at` is `Some`.
+    fn activate_new_generation(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        effective_permissions: SessionPermission,
+        grant_expires_at: Option<DateTime<Utc>>,
+    ) {
+        let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        // Step 1: Immediately cancel all live streams from the prior authorization generation.
+        let _ = guard.gen_cancel_tx.send(true);
+        if let Some(old_timer) = guard.expiry_task.take() {
+            old_timer.abort();
+        }
+
+        // Step 2: Advance generation and install fresh cancellation channel.
+        let new_gen = guard.generation.saturating_add(1);
+        let (new_gen_cancel_tx, _) = watch::channel(false);
+        guard.generation = new_gen;
+        guard.session_id = Some(session_id);
+        guard.effective_permissions = effective_permissions;
+        guard.grant_expires_at = grant_expires_at;
+        guard.grant_expired = false;
+        guard.gen_cancel_tx = new_gen_cancel_tx;
+        self.authorized.store(true, Ordering::Release);
+
+        // Step 3: If connection already closed/revoked in a race, immediately cancel the new gen.
+        if self.is_cancelled() || self.is_revoked() {
+            self.authorized.store(false, Ordering::Release);
+            guard.effective_permissions = SessionPermission::deny_all();
+            let _ = guard.gen_cancel_tx.send(true);
+            return;
+        }
+
+        // Step 4: Spawn live grant-expiry timer task cancelling this generation at `deadline`.
+        if let Some(deadline) = grant_expires_at {
+            let weak_session = Arc::downgrade(self);
+            let timer = tokio::spawn(async move {
+                loop {
+                    let now = Utc::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = (deadline - now)
+                        .to_std()
+                        .unwrap_or(std::time::Duration::from_millis(1));
+                    tokio::time::sleep(remaining).await;
+                }
+                if let Some(sess) = weak_session.upgrade() {
+                    sess.expire_generation_if_current(new_gen);
+                }
+            });
+            guard.expiry_task = Some(timer);
+        }
+    }
+
+    fn expire_generation_if_current(&self, expected_gen: u64) {
+        let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != expected_gen {
+            return;
+        }
+        self.authorized.store(false, Ordering::Release);
+        guard.effective_permissions = SessionPermission::deny_all();
+        guard.grant_expired = true;
+        let _ = guard.gen_cancel_tx.send(true);
+        guard.expiry_task = None;
     }
 
     fn current_spki(&self) -> String {
@@ -612,12 +846,46 @@ impl ConnectionSession {
             .clone()
     }
 
-    fn build_business_context(&self, state: &BusServerState) -> Arc<BusinessContext> {
-        let session_id = self
-            .session_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .unwrap_or_else(Uuid::nil);
+    fn build_business_context(
+        &self,
+        state: &BusServerState,
+    ) -> Result<Arc<BusinessContext>, FoundationError> {
+        let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_revoked() || self.is_cancelled() {
+            return Err(FoundationError::Revoked("会话已断开或撤销".to_string()));
+        }
+        if !self.authorized.load(Ordering::Acquire) {
+            return Err(FoundationError::Unauthorized(
+                "会话尚未通过 Control AuthorizeSession 鉴权".to_string(),
+            ));
+        }
+        if let Some(sid) = guard.session_id {
+            if state.is_session_revoked(sid) {
+                self.authorized.store(false, Ordering::Release);
+                guard.effective_permissions = SessionPermission::deny_all();
+                let _ = guard.gen_cancel_tx.send(true);
+                return Err(FoundationError::Revoked("会话已被撤销".to_string()));
+            }
+        }
+        if let Some(deadline) = guard.grant_expires_at {
+            if Utc::now() >= deadline {
+                self.authorized.store(false, Ordering::Release);
+                guard.effective_permissions = SessionPermission::deny_all();
+                let _ = guard.gen_cancel_tx.send(true);
+                if let Some(task) = guard.expiry_task.take() {
+                    task.abort();
+                }
+                return Err(FoundationError::Unauthorized(
+                    "会话授权 Grant 已过期".to_string(),
+                ));
+            }
+        }
+
+        let session_id = guard.session_id.unwrap_or_else(Uuid::nil);
+        let effective_permissions = guard.effective_permissions;
+        let cancel_rx = guard.gen_cancel_tx.subscribe();
+        drop(guard);
+
         let attempt_id = *self.attempt_id.read().unwrap_or_else(|e| e.into_inner());
         let peer_device_id = self
             .peer_device_id
@@ -625,23 +893,132 @@ impl ConnectionSession {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let peer_spki_sha256 = self.current_spki();
-        let effective_permissions = *self
-            .effective_permissions
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
 
-        Arc::new(BusinessContext {
+        Ok(Arc::new(BusinessContext {
             session_id,
             attempt_id,
             peer_device_id,
             peer_spki_sha256,
             effective_permissions,
             host_capabilities: state.host_capabilities.clone(),
-            cancel_rx: self.cancel_tx.subscribe(),
+            cancel_rx,
             event_tx: self.event_tx.clone(),
             transfer_sink: Arc::clone(&state.transfer_sink),
-        })
+        }))
     }
+}
+
+/// Serves an already-accepted TLS 1.3 + ALPN `h2` connection on a unified `:48191` listener,
+/// routing `/lp/bus/v1/*` streams (fail-closed: mandatory verified TLS 1.3 client cert SPKI)
+/// into [`BusServerHandle`] and delegating non-bus paths (e.g. `/lp/v1/*` pairing) to
+/// `on_non_bus_stream`.
+pub(crate) async fn serve_unified_tls_h2_connection<F>(
+    bus_handle: &BusServerHandle,
+    tls_stream: tokio_rustls::server::TlsStream<TcpStream>,
+    peer_addr: SocketAddr,
+    on_non_bus_stream: Arc<F>,
+) -> Result<(), FoundationError>
+where
+    F: Fn(SocketAddr, Request<h2::RecvStream>, h2::server::SendResponse<Bytes>)
+        + Send
+        + Sync
+        + 'static,
+{
+    let state = Arc::clone(&bus_handle.state);
+    let (_, server_conn) = tls_stream.get_ref();
+    verify_tls13_h2_negotiated(server_conn)?;
+    let tls_peer_spki = extract_peer_spki_sha256(server_conn)?;
+
+    let max_streams = state.scheduler.config().max_concurrent_streams as u32;
+    let mut h2_conn = h2::server::Builder::new()
+        .max_concurrent_streams(max_streams)
+        .handshake::<_, Bytes>(tls_stream)
+        .await
+        .map_err(|err| FoundationError::Transport(format!("HTTP/2 服务端握手失败: {err}")))?;
+
+    let mut session_and_forwarder: Option<(Arc<ConnectionSession>, JoinHandle<()>)> = None;
+    if let Some(ref spki) = tls_peer_spki {
+        let (session, mut event_rx) = ConnectionSession::new(Some(spki.clone()));
+        if state.is_spki_revoked(spki) {
+            session.mark_revoked_and_cancel("设备已被撤销");
+        }
+        let event_fwd_broadcast = session.event_broadcast.clone();
+        let mut event_fwd_cancel = session.cancel_tx.subscribe();
+        let event_forwarder = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut event_fwd_cancel) => break,
+                    maybe_env = event_rx.recv() => {
+                        match maybe_env {
+                            Some(env) => {
+                                if let BusFrame::Events(ev) = env.frame {
+                                    let _ = event_fwd_broadcast.send(ev);
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+        {
+            let mut guard = state.sessions.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(session.conn_id, Arc::clone(&session));
+        }
+        session_and_forwarder = Some((session, event_forwarder));
+    }
+
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut shutdown_rx) => {
+                h2_conn.graceful_shutdown();
+                break;
+            }
+            next_stream = h2_conn.accept() => {
+                match next_stream {
+                    Some(Ok((req, respond))) => {
+                        let path = req.uri().path();
+                        if path.starts_with("/lp/bus/v1/") {
+                            if let Some((ref session, _)) = session_and_forwarder {
+                                let state_c = Arc::clone(&state);
+                                let session_c = Arc::clone(session);
+                                tokio::spawn(async move {
+                                    handle_incoming_h2_stream(state_c, session_c, peer_addr, req, respond).await;
+                                });
+                            } else {
+                                // Fail-closed: /lp/bus/v1/* strictly requires a verified TLS 1.3
+                                // mTLS client certificate even though /lp/v1/* pairing allows none.
+                                respond_error_status(
+                                    respond,
+                                    StatusCode::UNAUTHORIZED,
+                                    "访问 /lp/bus/v1/* 总线必须提供已验证的 TLS 1.3 客户端证书",
+                                    false,
+                                );
+                            }
+                        } else {
+                            (on_non_bus_stream)(peer_addr, req, respond);
+                        }
+                    }
+                    Some(Err(err)) => {
+                        tracing::debug!(%peer_addr, error = %err, "Unified HTTP/2 stream accept ended");
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    if let Some((session, event_forwarder)) = session_and_forwarder {
+        session.cancel_only();
+        event_forwarder.abort();
+        let mut guard = state.sessions.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&session.conn_id);
+    }
+    Ok(())
 }
 
 async fn serve_tls_h2_connection(
@@ -777,13 +1154,29 @@ async fn handle_incoming_h2_stream(
     };
 
     let current_spki = session.current_spki();
-    if session.is_revoked() || (!current_spki.is_empty() && state.is_spki_revoked(&current_spki)) {
+    if session.is_revoked()
+        || (!current_spki.is_empty() && state.is_spki_revoked(&current_spki))
+        || session
+            .current_session_id()
+            .is_some_and(|sid| state.is_session_revoked(sid))
+    {
         respond_error_status(respond, StatusCode::GONE, "会话或设备已被撤销", true);
         return;
     }
 
     if session.is_cancelled() {
         respond_error_status(respond, StatusCode::GONE, "会话已断开或取消", true);
+        return;
+    }
+
+    // Fail-closed mTLS gate: enforce client certificate presence for every /lp/bus/v1/* stream.
+    if state.require_client_auth && session.tls_verified_spki.is_none() {
+        respond_error_status(
+            respond,
+            StatusCode::UNAUTHORIZED,
+            "访问 /lp/bus/v1/* 总线必须提供已验证的 TLS 1.3 客户端证书",
+            false,
+        );
         return;
     }
 
@@ -839,7 +1232,21 @@ async fn handle_incoming_h2_stream(
         return;
     }
 
-    let ctx = session.build_business_context(&state);
+    let ctx = match session.build_business_context(&state) {
+        Ok(ctx) => ctx,
+        Err(FoundationError::Revoked(msg)) => {
+            respond_error_status(respond, StatusCode::GONE, &msg, true);
+            return;
+        }
+        Err(FoundationError::Unauthorized(msg)) => {
+            respond_error_status(respond, StatusCode::UNAUTHORIZED, &msg, false);
+            return;
+        }
+        Err(other) => {
+            respond_error_status(respond, StatusCode::FORBIDDEN, &other.to_string(), false);
+            return;
+        }
+    };
     if let Err(err) = ctx.check_stream_allowed(kind) {
         match err {
             FoundationError::Revoked(msg) => {
@@ -905,8 +1312,10 @@ async fn handle_incoming_h2_stream(
 
     let scheduler_for_read = Arc::clone(&state.scheduler);
     let scheduler_for_write = Arc::clone(&state.scheduler);
-    let cancel_for_read = session.cancel_tx.subscribe();
-    let cancel_for_write = session.cancel_tx.subscribe();
+    // Link stream I/O pumps and Events forwarder to this authorization generation's cancel_rx
+    // (which ALSO fires on connection close, SPKI revoke, session revoke, re-auth, and expiry).
+    let cancel_for_read = ctx.cancel_rx.clone();
+    let cancel_for_write = ctx.cancel_rx.clone();
     let permit_read = Arc::clone(&permit);
     let permit_write = Arc::clone(&permit);
 
@@ -935,8 +1344,8 @@ async fn handle_incoming_h2_stream(
     });
 
     if let Some(mut sub) = events_sub {
-        // Built-in Events stream forwarder.
-        let mut cancel_rx = session.cancel_tx.subscribe();
+        // Built-in Events stream forwarder bound to this generation's cancel_rx.
+        let mut cancel_rx = ctx.cancel_rx.clone();
         let (_kind, tx, mut rx) = module_stream.split();
         loop {
             tokio::select! {
@@ -1132,7 +1541,9 @@ async fn run_control_stream(
                         .unwrap_or_else(|| session.current_spki());
                     if session.is_revoked()
                         || (!peer_spki.is_empty() && state.is_spki_revoked(&peer_spki))
+                        || state.is_session_revoked(session_id)
                     {
+                        session.invalidate_current_generation();
                         let _ = send_control_reply(
                             &mut send_stream,
                             ControlMessage::AuthorizeResult {
@@ -1145,19 +1556,22 @@ async fn run_control_stream(
                         continue;
                     }
 
-                    let (allowed, effective_permissions, reason) = if state.require_client_auth
+                    let (allowed, effective_permissions, reason, grant_expires_at) = if state
+                        .require_client_auth
                         && session.tls_verified_spki.is_none()
                     {
                         (
                             false,
                             SessionPermission::deny_all(),
                             Some("mTLS 模式下缺少已验证的客户端证书 SPKI".to_string()),
+                            None,
                         )
                     } else if peer_spki.trim().is_empty() {
                         (
                             false,
                             SessionPermission::deny_all(),
                             Some("缺少主控端 SPKI 公钥指纹，拒绝授权".to_string()),
+                            None,
                         )
                     } else if let Some(ref auth) = state.authority {
                         match parse_wire_grant_token(grant_token) {
@@ -1186,28 +1600,40 @@ async fn run_control_stream(
                                         } else {
                                             SessionPermission::deny_all()
                                         };
-                                        let granted = decision.allowed
-                                            && (effective.view
-                                                || effective.input
-                                                || effective.tools.has_any());
-                                        (
-                                            granted,
-                                            if granted {
-                                                effective
-                                            } else {
-                                                SessionPermission::deny_all()
-                                            },
-                                            if granted {
-                                                None
-                                            } else {
-                                                Some(decision.reason)
-                                            },
-                                        )
+                                        let expires_at = auth.grant_expires_at(session_id);
+                                        if expires_at.is_some_and(|exp| exp <= Utc::now()) {
+                                            (
+                                                false,
+                                                SessionPermission::deny_all(),
+                                                Some("会话授权 Grant 已过期".to_string()),
+                                                None,
+                                            )
+                                        } else {
+                                            let granted = decision.allowed
+                                                && (effective.view
+                                                    || effective.input
+                                                    || effective.tools.has_any());
+                                            (
+                                                granted,
+                                                if granted {
+                                                    effective
+                                                } else {
+                                                    SessionPermission::deny_all()
+                                                },
+                                                if granted {
+                                                    None
+                                                } else {
+                                                    Some(decision.reason)
+                                                },
+                                                if granted { expires_at } else { None },
+                                            )
+                                        }
                                     }
                                     Err(err) => (
                                         false,
                                         SessionPermission::deny_all(),
                                         Some(err.to_string()),
+                                        None,
                                     ),
                                 }
                             }
@@ -1215,6 +1641,7 @@ async fn run_control_stream(
                                 false,
                                 SessionPermission::deny_all(),
                                 Some(err.to_string()),
+                                None,
                             ),
                         }
                     } else {
@@ -1223,30 +1650,25 @@ async fn run_control_stream(
                             false,
                             SessionPermission::deny_all(),
                             Some("未配置 SessionAuthority，已按 Fail-Closed 策略拒绝业务流授权".to_string()),
+                            None,
                         )
                     };
 
                     if allowed {
-                        *session
-                            .session_id
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(session_id);
-                        *session
-                            .effective_permissions
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = effective_permissions;
-                        session.authorized.store(true, Ordering::Release);
+                        // Advance auth_generation, cancel all live streams from any prior
+                        // authorization generation immediately, and arm the grant expiry timer.
+                        session.activate_new_generation(
+                            session_id,
+                            effective_permissions,
+                            grant_expires_at,
+                        );
                         let _ = session.event_broadcast.send(
                             BusEventMessage::PermissionsUpdated {
                                 effective_permissions,
                             },
                         );
                     } else {
-                        session.authorized.store(false, Ordering::Release);
-                        *session
-                            .effective_permissions
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = SessionPermission::deny_all();
+                        session.invalidate_current_generation();
                     }
 
                     if send_control_reply(
@@ -1264,6 +1686,17 @@ async fn run_control_stream(
                     }
                 }
                 ControlMessage::Ping { sent_at_ms } => {
+                    if session.is_grant_expired() {
+                        let _ = send_control_reply(
+                            &mut send_stream,
+                            ControlMessage::Error {
+                                code: "revoked".to_string(),
+                                message: "会话授权 Grant 已过期".to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
                     let host_at_ms = Utc::now().timestamp_millis().max(0) as u64;
                     if send_control_reply(
                         &mut send_stream,
@@ -1386,6 +1819,33 @@ async fn send_control_reply(
 ) -> Result<(), FoundationError> {
     let wire = encode_bus_frame(&BusFrame::Control(msg))?;
     h2_send_bytes(send_stream, wire).await
+}
+
+pub(crate) async fn h2_send_bytes_and_finish(
+    send: &mut h2::SendStream<Bytes>,
+    mut data: Bytes,
+) -> Result<(), FoundationError> {
+    if data.is_empty() {
+        send.send_data(Bytes::new(), true)
+            .map_err(|err| FoundationError::Transport(format!("HTTP/2 结束发送流失败: {err}")))?;
+        return Ok(());
+    }
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let cap = std::future::poll_fn(|cx| send.poll_capacity(cx))
+            .await
+            .ok_or_else(|| FoundationError::Transport("HTTP/2 发送流已关闭".to_string()))?
+            .map_err(|err| FoundationError::Transport(format!("HTTP/2 流量控制错误: {err}")))?;
+        if cap == 0 {
+            continue;
+        }
+        let take = cap.min(data.len());
+        let chunk = data.split_to(take);
+        let end_stream = data.is_empty();
+        send.send_data(chunk, end_stream)
+            .map_err(|err| FoundationError::Transport(format!("HTTP/2 写帧失败: {err}")))?;
+    }
+    Ok(())
 }
 
 async fn h2_send_bytes(

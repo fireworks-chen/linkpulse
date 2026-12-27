@@ -38,10 +38,19 @@ use uuid::Uuid;
 
 use crate::{
     auth_policy::{AccountDirectoryProvider, AuthDecision, AuthGate, AuthGateError},
-    foundation::tls::{
-        extract_peer_spki_sha256, normalize_spki_sha256, parse_identity_cert_and_key,
-        tls_server_name, verify_spki_sha256_constant_time, verify_tls13_h2_negotiated,
-        BusTlsClientConfig, BusTlsServerConfig,
+    business::default_tool_capabilities,
+    foundation::{
+        bus::{
+            h2_send_bytes_and_finish, serve_unified_tls_h2_connection, BusServer, BusServerConfig,
+            BusServerHandle,
+        },
+        tls::{
+            extract_peer_spki_sha256, normalize_spki_sha256, parse_identity_cert_and_key,
+            ring_crypto_provider, tls_server_name, verify_spki_sha256_constant_time,
+            verify_tls13_h2_negotiated, BusTlsClientConfig, BusTlsServerConfig,
+            SpkiClientCertVerifier,
+        },
+        BusinessRegistry, SessionAuthority, TransferSink,
     },
     host_control::{HostControlContract, HostControlError},
     trust_store::{
@@ -828,14 +837,18 @@ struct LanPairState {
     host_control: Arc<dyn HostControlContract>,
     cipher: Arc<dyn OtpEnvelopeCipher>,
     incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
-    /// Immutable SPKI SHA-256 of the TLS 1.3 server certificate when started via `start_tls`/`bind_tls`.
+    /// Immutable SPKI SHA-256 of the TLS 1.3 server certificate when started via `start_tls`/`bind_tls`
+    /// or `start_tls_with_bus`/`bind_tls_with_bus`.
     tls_cert_spki: Option<String>,
+    /// True when this listener also dispatches authenticated `/lp/bus/v1/*` business streams.
+    bus_enabled: bool,
 }
 
-/// Embedded lightweight HTTP LAN pairing control server (default `0.0.0.0:48191`).
+/// Embedded lightweight HTTP/TLS 1.3 + HTTP/2 `:48191` LAN pairing & unified host bus server.
 pub struct LanPairingServer {
     local_addr: SocketAddr,
     state: Arc<LanPairState>,
+    bus_handle: Option<Arc<BusServerHandle>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -970,6 +983,252 @@ impl LanPairingServer {
         )
     }
 
+    /// Starts the unified `:48191` TLS 1.3 + ALPN `h2` server handling BOTH `/lp/v1/*` pairing
+    /// (client cert optional) AND `/lp/bus/v1/*` authenticated business streams (fail-closed:
+    /// mandatory verified TLS 1.3 client cert SPKI + `SessionAuthority` + registered business
+    /// modules) on a single listening socket.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_tls_with_bus(
+        preferred_port: u16,
+        tls: BusTlsServerConfig,
+        meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+        bus_authority: Arc<dyn SessionAuthority>,
+        bus_registry: Arc<BusinessRegistry>,
+        bus_transfer_sink: Option<Arc<dyn TransferSink>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let listener = match TcpListener::bind(("0.0.0.0", preferred_port)).await {
+            Ok(l) => l,
+            Err(err) if preferred_port != 0 => {
+                tracing::warn!(
+                    preferred_port,
+                    error = %err,
+                    "Unified TLS :48191 port busy; falling back to ephemeral port"
+                );
+                TcpListener::bind("0.0.0.0:0")
+                    .await
+                    .map_err(|e| LanPairError::Unavailable(e.to_string()))?
+            }
+            Err(err) => return Err(LanPairError::Unavailable(err.to_string())),
+        };
+        Self::start_tls_with_bus_listener(
+            listener,
+            tls,
+            meta,
+            trust_store,
+            host_control,
+            cipher,
+            account_provider,
+            incoming_tx,
+            bus_authority,
+            bus_registry,
+            bus_transfer_sink,
+        )
+    }
+
+    /// Binds the unified `:48191` TLS 1.3 + ALPN `h2` pairing + business bus server to an exact
+    /// [`SocketAddr`] (ideal for deterministic loopback integration tests).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_tls_with_bus(
+        bind_addr: SocketAddr,
+        tls: BusTlsServerConfig,
+        meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+        bus_authority: Arc<dyn SessionAuthority>,
+        bus_registry: Arc<BusinessRegistry>,
+        bus_transfer_sink: Option<Arc<dyn TransferSink>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|err| LanPairError::Unavailable(err.to_string()))?;
+        Self::start_tls_with_bus_listener(
+            listener,
+            tls,
+            meta,
+            trust_store,
+            host_control,
+            cipher,
+            account_provider,
+            incoming_tx,
+            bus_authority,
+            bus_registry,
+            bus_transfer_sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_tls_with_bus_listener(
+        listener: TcpListener,
+        mut tls: BusTlsServerConfig,
+        mut meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+        bus_authority: Arc<dyn SessionAuthority>,
+        bus_registry: Arc<BusinessRegistry>,
+        bus_transfer_sink: Option<Arc<dyn TransferSink>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let (certs, key, cert_spki) = parse_identity_cert_and_key(&tls.identity)
+            .map_err(|err| LanPairError::InvalidRequest(err.to_string()))?;
+        if !meta.host_spki_sha256.trim().is_empty()
+            && !verify_spki_sha256_constant_time(&meta.host_spki_sha256, &cert_spki)
+        {
+            return Err(LanPairError::InvalidRequest(
+                "配对元数据 host_spki_sha256 与 TLS 服务端证书指纹不一致".to_string(),
+            ));
+        }
+        meta.host_spki_sha256 = cert_spki.clone();
+        tls.identity.device_id = meta.device_id.clone();
+        tls.identity.spki_sha256 = cert_spki.clone();
+
+        // Optional client cert verification on the TLS 1.3 acceptor (`client_auth_mandatory() == false`):
+        // - Validates any presented X.509 client certificate and TLS 1.3 CertificateVerify signature
+        // - Permits first-time `/lp/v1/*` pairing connections with no client cert
+        // - `/lp/bus/v1/*` strictly enforces `peer_cert.is_some()` (401 Unauthorized otherwise)
+        let provider = ring_crypto_provider();
+        let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+            Arc::new(SpkiClientCertVerifier::any_valid(false));
+        let mut rustls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|err| LanPairError::Unavailable(format!("配置 TLS 1.3 服务端失败: {err}")))?
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(certs, key)
+            .map_err(|err| {
+                LanPairError::InvalidRequest(format!("加载服务端证书/私钥失败: {err}"))
+            })?;
+        rustls_cfg.alpn_protocols = vec![BUS_ALPN_H2.to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(rustls_cfg));
+
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| LanPairError::Unavailable(err.to_string()))?;
+        meta.lan_ctrl_port = local_addr.port();
+        meta.capabilities.lan_ctrl_port = local_addr.port();
+        meta.capabilities.stream_http_port = meta.stream_http_port;
+        meta.capabilities.stream_https_port = meta.stream_https_port;
+        meta.capabilities.tools = default_tool_capabilities();
+
+        let bus_caps = meta.capabilities.clone();
+        let bus_server_cfg = BusServerConfig {
+            bind_addr: local_addr,
+            tls: BusTlsServerConfig {
+                identity: tls.identity,
+                require_client_auth: true,
+            },
+        };
+        let mut bus_builder = BusServer::new(bus_server_cfg, bus_registry)
+            .with_authority(bus_authority)
+            .with_host_capabilities(bus_caps);
+        if let Some(sink) = bus_transfer_sink {
+            bus_builder = bus_builder.with_transfer_sink(sink);
+        }
+        let bus_handle = Arc::new(
+            bus_builder
+                .into_embedded_handle(local_addr, cert_spki.clone(), true)
+                .map_err(|err| LanPairError::Unavailable(err.to_string()))?,
+        );
+
+        let cipher = cipher.unwrap_or_else(|| Arc::new(Sha256StreamOtpCipher::new()));
+        let state = Arc::new(LanPairState {
+            inner: RwLock::new(PairingInner {
+                meta,
+                account_provider,
+                requests: HashMap::new(),
+                trust_codes: HashMap::new(),
+                pending_promotions: HashMap::new(),
+                redeem_limiter: FailureTracker::default(),
+                ip_rate_limiters: HashMap::new(),
+                spki_rate_limiters: HashMap::new(),
+                ip_failure_limiters: HashMap::new(),
+                spki_failure_limiters: HashMap::new(),
+            }),
+            trust_store,
+            host_control,
+            cipher,
+            incoming_tx,
+            tls_cert_spki: Some(cert_spki),
+            bus_enabled: true,
+        });
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let state_loop = Arc::clone(&state);
+        let bus_loop = Arc::clone(&bus_handle);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let (tcp_stream, peer_addr) = match accept_res {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Unified TLS :48191 accept failed");
+                                continue;
+                            }
+                        };
+                        let _ = tcp_stream.set_nodelay(true);
+                        let acceptor_c = acceptor.clone();
+                        let state_c = Arc::clone(&state_loop);
+                        let bus_c = Arc::clone(&bus_loop);
+                        tokio::spawn(async move {
+                            let Ok(tls_stream) = acceptor_c.accept(tcp_stream).await else {
+                                return;
+                            };
+                            let on_non_bus = Arc::new(
+                                move |remote_addr: SocketAddr,
+                                      req: http::Request<h2::RecvStream>,
+                                      respond: h2::server::SendResponse<Bytes>| {
+                                    let st = Arc::clone(&state_c);
+                                    tokio::spawn(async move {
+                                        dispatch_raw_h2_pair_stream(st, remote_addr, req, respond)
+                                            .await;
+                                    });
+                                },
+                            );
+                            if let Err(err) = serve_unified_tls_h2_connection(
+                                &bus_c,
+                                tls_stream,
+                                peer_addr,
+                                on_non_bus,
+                            )
+                            .await
+                            {
+                                tracing::debug!(
+                                    %peer_addr,
+                                    error = %err,
+                                    "Unified TLS :48191 connection closed"
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        tracing::info!(
+            %local_addr,
+            "Started unified LinkPulse TLS 1.3 + HTTP/2 :48191 pairing & business bus server"
+        );
+
+        Ok(Arc::new(Self {
+            local_addr,
+            state,
+            bus_handle: Some(bus_handle),
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            task: Mutex::new(Some(task)),
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_tls_with_listener(
         listener: TcpListener,
@@ -1024,6 +1283,7 @@ impl LanPairingServer {
             cipher,
             incoming_tx,
             tls_cert_spki: Some(cert_spki),
+            bus_enabled: false,
         });
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1073,6 +1333,7 @@ impl LanPairingServer {
         Ok(Arc::new(Self {
             local_addr,
             state,
+            bus_handle: None,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             task: Mutex::new(Some(task)),
         }))
@@ -1114,6 +1375,7 @@ impl LanPairingServer {
             cipher,
             incoming_tx,
             tls_cert_spki: None,
+            bus_enabled: false,
         });
 
         let router = build_lan_pair_router(Arc::clone(&state));
@@ -1137,6 +1399,7 @@ impl LanPairingServer {
         Ok(Arc::new(Self {
             local_addr,
             state,
+            bus_handle: None,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             task: Mutex::new(Some(task)),
         }))
@@ -1152,6 +1415,14 @@ impl LanPairingServer {
 
     pub fn is_tls_enabled(&self) -> bool {
         self.state.tls_cert_spki.is_some()
+    }
+
+    pub fn is_bus_enabled(&self) -> bool {
+        self.bus_handle.is_some()
+    }
+
+    pub fn bus_handle(&self) -> Option<Arc<BusServerHandle>> {
+        self.bus_handle.clone()
     }
 
     pub fn tls_spki_sha256(&self) -> Option<&str> {
@@ -1214,6 +1485,9 @@ impl LanPairingServer {
         }
         if let Some(mut caps) = capabilities {
             caps.lan_ctrl_port = self.local_addr.port();
+            if self.state.bus_enabled {
+                caps.tools = default_tool_capabilities();
+            }
             guard.meta.stream_http_port = caps.stream_http_port;
             guard.meta.stream_https_port = caps.stream_https_port;
             guard.meta.capabilities = caps;
@@ -1584,6 +1858,9 @@ impl LanPairingServer {
     }
 
     pub fn shutdown(&self) {
+        if let Some(ref bus) = self.bus_handle {
+            bus.shutdown();
+        }
         if let Ok(mut guard) = self.shutdown_tx.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(());
@@ -1666,6 +1943,9 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
         if runtime_status.engine_installed || runtime_status.engine_running {
             let mut caps = runtime_status.capabilities;
             caps.lan_ctrl_port = meta.lan_ctrl_port;
+            if state.bus_enabled {
+                caps.tools = default_tool_capabilities();
+            }
             meta.stream_http_port = caps.stream_http_port;
             meta.stream_https_port = caps.stream_https_port;
             meta.capabilities = caps;
@@ -2633,6 +2913,137 @@ async fn send_pinned_h2_request<Req: Serialize, Resp: DeserializeOwned>(
             status: status_u16,
             message,
         }),
+    }
+}
+
+async fn dispatch_raw_h2_pair_stream(
+    state: Arc<LanPairState>,
+    peer_addr: SocketAddr,
+    req: http::Request<h2::RecvStream>,
+    respond: h2::server::SendResponse<Bytes>,
+) {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    let (status, raw_body) = match (method, path.as_str()) {
+        (http::Method::GET, "/lp/v1/info") => {
+            let Json(banner) = handle_info(State(state)).await;
+            encode_json_pair_reply(StatusCode::OK, &banner)
+        }
+        (http::Method::POST, "/lp/v1/pair/request") => {
+            match read_raw_h2_json_body::<LanPairRequest>(req.into_body()).await {
+                Ok(payload) => {
+                    let mut ext = Extensions::new();
+                    ext.insert(ConnectInfo(peer_addr));
+                    match handle_pair_request(State(state), ext, Json(payload)).await {
+                        Ok(Json(body)) => encode_json_pair_reply(StatusCode::OK, &body),
+                        Err(err) => encode_api_error_pair_reply(err),
+                    }
+                }
+                Err(err) => encode_api_error_pair_reply(err),
+            }
+        }
+        (http::Method::GET, p) if p.starts_with("/lp/v1/pair/status/") => {
+            let id_str = &p["/lp/v1/pair/status/".len()..];
+            match Uuid::parse_str(id_str) {
+                Ok(request_id) => match handle_pair_status(State(state), Path(request_id)).await {
+                    Ok(Json(body)) => encode_json_pair_reply(StatusCode::OK, &body),
+                    Err(err) => encode_api_error_pair_reply(err),
+                },
+                Err(_) => encode_api_error_pair_reply(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "无效的配对请求 ID",
+                )),
+            }
+        }
+        (http::Method::POST, "/lp/v1/pair/redeem") => {
+            match read_raw_h2_json_body::<LanRedeemRequest>(req.into_body()).await {
+                Ok(payload) => {
+                    let mut ext = Extensions::new();
+                    ext.insert(ConnectInfo(peer_addr));
+                    match handle_pair_redeem(State(state), ext, Json(payload)).await {
+                        Ok(Json(body)) => encode_json_pair_reply(StatusCode::OK, &body),
+                        Err(err) => encode_api_error_pair_reply(err),
+                    }
+                }
+                Err(err) => encode_api_error_pair_reply(err),
+            }
+        }
+        _ => encode_api_error_pair_reply(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "未知的局域网配对路径",
+        )),
+    };
+
+    send_raw_h2_json_response(respond, status, raw_body).await;
+}
+
+async fn read_raw_h2_json_body<T: DeserializeOwned>(
+    mut recv: h2::RecvStream,
+) -> Result<T, ApiError> {
+    let mut collected = Vec::new();
+    while let Some(chunk_res) = recv.data().await {
+        let chunk = chunk_res.map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("读取请求体失败: {err}"),
+            )
+        })?;
+        let len = chunk.len();
+        let _ = recv.flow_control().release_capacity(len);
+        if collected.len().saturating_add(len) > MAX_PAIR_H2_BODY_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request",
+                "配对请求体超出大小上限",
+            ));
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<T>(&collected).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("解析配对请求 JSON 失败: {err}"),
+        )
+    })
+}
+
+fn encode_json_pair_reply<T: Serialize>(status: StatusCode, body: &T) -> (StatusCode, Bytes) {
+    let raw = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    (status, Bytes::from(raw))
+}
+
+fn encode_api_error_pair_reply(err: ApiError) -> (StatusCode, Bytes) {
+    encode_json_pair_reply(
+        err.status,
+        &LanErrorBody {
+            error: err.message,
+            code: Some(err.code.to_string()),
+        },
+    )
+}
+
+async fn send_raw_h2_json_response(
+    mut respond: h2::server::SendResponse<Bytes>,
+    status: StatusCode,
+    body: Bytes,
+) {
+    let resp = http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONTENT_LENGTH, body.len().to_string())
+        .body(())
+        .expect("valid JSON HTTP/2 response");
+    if body.is_empty() {
+        let _ = respond.send_response(resp, true);
+        return;
+    }
+    if let Ok(mut send_stream) = respond.send_response(resp, false) {
+        let _ = h2_send_bytes_and_finish(&mut send_stream, body).await;
     }
 }
 
