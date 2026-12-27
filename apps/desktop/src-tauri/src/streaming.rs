@@ -1506,11 +1506,11 @@ fn detect_local_decoder_capabilities() -> LocalDecoderCapabilities {
     }
     #[cfg(target_os = "macos")]
     {
-        // Apple Silicon M1/M2 lack hardware AV1 decode; prefer VideoToolbox HEVC until
-        // explicit hardware AV1 support is probed and confirmed.
+        // Probe actual VideoToolbox hardware AV1 decode availability (M3+ returns true,
+        // while M1/M2 safely stay on HEVC).
         LocalDecoderCapabilities {
             hevc: true,
-            av1: false,
+            av1: linkpulse_player_native::sys_macos::supports_hardware_av1(),
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
