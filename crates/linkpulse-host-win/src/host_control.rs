@@ -26,7 +26,10 @@ use tokio::sync::Mutex;
 
 use crate::{
     engine_proc::{discover_engine_binary, EngineProcessConfig, EngineProcessManager},
-    pipe_ipc::{inject_sas_ctrl_alt_del, PipeRpcClient, HOST_CTRL_PIPE_NAME},
+    pipe_ipc::{
+        inject_sas_ctrl_alt_del, PipeRpcClient, HOST_CTRL_PIPE_NAME, RPC_METHOD_ISOLATE_ENGINE,
+        RPC_METHOD_VERIFY_CLIENT_PERMISSION,
+    },
     sudovda::detect_sudovda_driver,
 };
 
@@ -113,6 +116,18 @@ impl HostControlContract for ServiceHostController {
     async fn shutdown(&self) -> Result<(), HostControlError> {
         self.engine.shutdown().await;
         Ok(())
+    }
+
+    async fn verify_client_permission(
+        &self,
+        uuid: &str,
+        expected: LinkPulsePermission,
+    ) -> Result<bool, HostControlError> {
+        self.engine.verify_client_permission(uuid, expected).await
+    }
+
+    async fn isolate_engine(&self, reason: &str) -> Result<HostRuntimeStatus, HostControlError> {
+        self.engine.isolate_engine(reason).await
     }
 }
 
@@ -436,7 +451,18 @@ impl HostControlContract for WindowsHostControlClient {
                 }
                 Err(HostControlError::Unavailable(reason))
             }
-            Err(err) => Err(err),
+            Err(HostControlError::ClientNotFound(id)) => Err(HostControlError::ClientNotFound(id)),
+            Err(HostControlError::EngineNotRunning) => Err(HostControlError::EngineNotRunning),
+            Err(err) => {
+                if !err
+                    .to_string()
+                    .contains("EngineIsolatedAfterRevokeFailure")
+                {
+                    let reason = format!("通过 Named Pipe 撤销客户端 {uuid} 失败: {err}");
+                    let _ = self.isolate_engine(&reason).await;
+                }
+                Err(err)
+            }
         }
     }
 
@@ -484,6 +510,88 @@ impl HostControlContract for WindowsHostControlClient {
             let _ = fallback.shutdown().await;
         }
         Ok(())
+    }
+
+    async fn verify_client_permission(
+        &self,
+        uuid: &str,
+        expected: LinkPulsePermission,
+    ) -> Result<bool, HostControlError> {
+        match self
+            .pipe
+            .call::<bool>(
+                RPC_METHOD_VERIFY_CLIENT_PERMISSION,
+                json!({
+                    "uuid": uuid,
+                    "permission": expected,
+                }),
+            )
+            .await
+        {
+            Ok(matched) => Ok(matched),
+            Err(HostControlError::Unsupported) => {
+                let clients = self.list_clients().await?;
+                let trimmed = uuid.trim();
+                let expected_bits = expected.to_apollo_bits();
+                Ok(clients
+                    .iter()
+                    .find(|c| c.uuid.eq_ignore_ascii_case(trimmed))
+                    .is_some_and(|c| {
+                        c.permission == expected && c.permission.to_apollo_bits() == expected_bits
+                    }))
+            }
+            Err(HostControlError::Unavailable(reason)) => {
+                if let Some(fallback) = self.get_or_init_dev_fallback().await {
+                    return fallback.verify_client_permission(uuid, expected).await;
+                }
+                Err(HostControlError::Unavailable(reason))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn isolate_engine(&self, reason: &str) -> Result<HostRuntimeStatus, HostControlError> {
+        match self
+            .pipe
+            .call::<HostRuntimeStatus>(
+                RPC_METHOD_ISOLATE_ENGINE,
+                json!({ "reason": reason }),
+            )
+            .await
+        {
+            Ok(mut status) => {
+                if !status.engine_running
+                    && status.degradation
+                        != Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure)
+                {
+                    status.degradation =
+                        Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure);
+                    status.summary = format!(
+                        "因撤权失败已触发 Fail-Closed 隔离，串流引擎已强制停止（{reason}）"
+                    );
+                }
+                Ok(status)
+            }
+            Err(HostControlError::Unsupported) => {
+                let _ = self.disconnect_session(None).await;
+                let mut status = self.set_allow_remote(false).await?;
+                if !status.engine_running {
+                    status.degradation =
+                        Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure);
+                    status.summary = format!(
+                        "因撤权失败已触发 Fail-Closed 隔离，串流引擎已强制停止（{reason}）"
+                    );
+                }
+                Ok(status)
+            }
+            Err(HostControlError::Unavailable(unavail)) => {
+                if let Some(fallback) = self.get_or_init_dev_fallback().await {
+                    return fallback.isolate_engine(reason).await;
+                }
+                Err(HostControlError::Unavailable(unavail))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 

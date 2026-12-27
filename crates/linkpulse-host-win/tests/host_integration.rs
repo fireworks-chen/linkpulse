@@ -982,3 +982,137 @@ async fn apollo_046_cookie_auth_and_zero_touch_password_provisioning_e2e() {
     let pins = state.submitted_pins.lock().unwrap();
     assert_eq!(pins.as_slice(), &[("8421".to_string(), "MacBook Pro".to_string())]);
 }
+
+#[tokio::test]
+async fn host_runtime_enforces_permission_readback_and_fail_closed_revoke_isolation() {
+    use async_trait::async_trait;
+    use linkpulse_core::{HostControlContract, HostControlError};
+    use linkpulse_host_win::runtime::{
+        enforce_client_permission_with_readback, revoke_client_with_fail_closed_isolation,
+    };
+    use linkpulse_proto::{
+        EngineOtpTicket, HostDegradationCode, HostRuntimeStatus, LinkPulsePermission,
+        PairedEngineClient, PermissionKind,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MockGateHostControl {
+        applied_perm: Mutex<LinkPulsePermission>,
+        ignore_updates: AtomicBool,
+        fail_revoke: AtomicBool,
+        isolated: AtomicBool,
+    }
+
+    #[async_trait]
+    impl HostControlContract for MockGateHostControl {
+        async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+            let mut st = HostRuntimeStatus::unsupported("mock");
+            st.engine_running = !self.isolated.load(Ordering::Acquire);
+            if self.isolated.load(Ordering::Acquire) {
+                st.degradation = Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure);
+            }
+            Ok(st)
+        }
+        async fn probe(&self, _allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+        async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+        async fn issue_engine_otp(&self, _name: &str) -> Result<EngineOtpTicket, HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn submit_engine_pin(&self, _pin: &str, _name: &str) -> Result<(), HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+            Ok(vec![PairedEngineClient {
+                uuid: "peer-1".to_string(),
+                name: "Controller".to_string(),
+                permission: *self.applied_perm.lock().unwrap(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: None,
+                paired_at: None,
+            }])
+        }
+        async fn update_client_permission(
+            &self,
+            _uuid: &str,
+            perm: LinkPulsePermission,
+            _always_vdisp: bool,
+        ) -> Result<(), HostControlError> {
+            if !self.ignore_updates.load(Ordering::Acquire) {
+                *self.applied_perm.lock().unwrap() = perm;
+            }
+            Ok(())
+        }
+        async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+            if self.fail_revoke.load(Ordering::Acquire) {
+                Err(HostControlError::Ipc("engine unpair RPC timed out".to_string()))
+            } else {
+                Ok(())
+            }
+        }
+        async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn send_sas(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn open_permission_settings(
+            &self,
+            _kind: PermissionKind,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn isolate_engine(&self, _reason: &str) -> Result<HostRuntimeStatus, HostControlError> {
+            self.isolated.store(true, Ordering::Release);
+            self.status().await
+        }
+    }
+
+    let ctrl = MockGateHostControl {
+        applied_perm: Mutex::new(LinkPulsePermission::full_control()),
+        ignore_updates: AtomicBool::new(true),
+        fail_revoke: AtomicBool::new(true),
+        isolated: AtomicBool::new(false),
+    };
+
+    // 1. Read-back mismatch MUST fail enforce_client_permission_with_readback.
+    assert!(enforce_client_permission_with_readback(
+        &ctrl,
+        "peer-1",
+        LinkPulsePermission::view_only(),
+        false
+    )
+    .await
+    .is_err());
+
+    // 2. When engine honors update, read-back passes cleanly.
+    ctrl.ignore_updates.store(false, Ordering::Release);
+    enforce_client_permission_with_readback(
+        &ctrl,
+        "peer-1",
+        LinkPulsePermission::view_only(),
+        false,
+    )
+    .await
+    .expect("readback verified");
+
+    // 3. When revoke_client fails, fail-closed wrapper MUST trigger isolate_engine.
+    assert!(!ctrl.isolated.load(Ordering::Acquire));
+    assert!(revoke_client_with_fail_closed_isolation(&ctrl, "peer-1")
+        .await
+        .is_err());
+    assert!(ctrl.isolated.load(Ordering::Acquire));
+    let st = ctrl.status().await.unwrap();
+    assert!(!st.engine_running);
+    assert_eq!(
+        st.degradation,
+        Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure)
+    );
+}

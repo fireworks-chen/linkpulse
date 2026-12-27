@@ -2,8 +2,8 @@
 //! certificate / `nefconc.exe` installation & uninstall cleanup helpers.
 //!
 //! Hard rules (`Plan 02` & `P0-6`):
-//! - NEVER modify a single byte of `SudoVDA.inf`, `SudoVDA.dll`, or `sudovda.cat` (Microsoft WHQL /
-//!   Authenticode signature integrity).
+//! - NEVER modify a single byte of `SudoVDA.inf`, `SudoVDA.dll`, or `sudovda.cat` (preserves
+//!   the original `CN=sudovda@su.mk` self-signed open-source Authenticode catalog integrity).
 //! - NEVER silently import an unknown or unverified certificate into `LocalMachine\Root` or
 //!   `LocalMachine\TrustedPublisher`: every candidate certificate MUST pass DER/X.509 validation
 //!   and explicit SHA-256 fingerprint pinning and/or Authenticode catalog signer verification
@@ -1266,5 +1266,38 @@ mod tests {
         assert!(!cleanup.manifest_removed);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_installer_nsi_accurately_describes_self_signed_optional_sudovda() {
+        let installer_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scripts")
+            .join("windows")
+            .join("installer.nsi");
+        let raw = fs::read_to_string(&installer_path)
+            .expect("read scripts/windows/installer.nsi");
+
+        assert!(
+            !raw.contains("微软签名"),
+            "installer.nsi must NOT misstate SudoVDA as Microsoft-signed (微软签名)"
+        );
+        assert!(
+            !raw.to_ascii_uppercase().contains("WHQL"),
+            "installer.nsi must NOT contain WHQL misstatements"
+        );
+        assert!(
+            raw.contains("CN=sudovda@su.mk"),
+            "installer.nsi must transparently disclose CN=sudovda@su.mk self-signed certificate"
+        );
+        let sec_line = raw
+            .lines()
+            .find(|line| line.contains("SEC_SUDOVDA") && line.trim_start().starts_with("Section"))
+            .expect("installer.nsi must define SEC_SUDOVDA section");
+        assert!(
+            sec_line.trim_start().starts_with("Section /o "),
+            "SEC_SUDOVDA must be unchecked by default (`Section /o`), got: {sec_line}"
+        );
     }
 }

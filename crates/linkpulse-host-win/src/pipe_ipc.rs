@@ -1,15 +1,23 @@
 //! Windows Named Pipe (`\\.\pipe\LinkPulse.HostCtrl`) JSON-RPC 2.0 transport and
-//! complete 12-method `HOST_CONTRACT_VERSION = 1` dispatcher.
+//! `HOST_CONTRACT_VERSION = 1` dispatcher with hardened peer authentication.
 //!
-//! Security model (`P0-4`):
+//! Security model (`P0-4` + Wave 1 hardening):
 //! - Server enforces a protected DACL + Mandatory Integrity Label
 //!   `D:P(D;;GA;;;AN)(D;;GA;;;AC)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)`
 //!   (`SYSTEM`, Built-in Administrators, local Interactive Users at Medium+ integrity only;
 //!   explicitly denying Anonymous, AppContainer, and Low/Untrusted integrity callers) together
 //!   with `PIPE_REJECT_REMOTE_CLIENTS`.
-//! - Every accepted Named Pipe client is additionally verified via Win32 token inspection
-//!   (`GetNamedPipeClientProcessId` -> `OpenProcessToken` -> `TokenIntegrityLevel >= Medium`
-//!   and `TokenIsAppContainer == 0`), failing closed if inspection fails.
+//! - Every accepted Named Pipe client is verified via Win32 token & pipe inspection:
+//!   `GetNamedPipeClientProcessId` + `GetNamedPipeClientSessionId` -> `OpenProcessToken` ->
+//!   - `TokenIsAppContainer == 0`
+//!   - `TokenIntegrityLevel >= Medium (0x2000)`
+//!   - `TokenUser` actual Windows **SID** extracted and validated (rejecting Anonymous, Guest,
+//!     LocalService, NetworkService, AppPackage, and mismatched user SIDs)
+//!   - `TokenSessionId` cross-checked against both `GetNamedPipeClientSessionId` and the live
+//!     active physical console session ID (`WTSGetActiveConsoleSessionId`)
+//!   - Per-RPC method privilege policy enforced on every request (e.g. `host.shutdown` requires
+//!     LocalSystem or elevated High+ Administrator; `host.input.send_sas` requires active console
+//!     user or LocalSystem/Admin)
 //! - All JSON-RPC reads are strictly bounded via `AsyncReadExt::take((MAX_RPC_FRAME_BYTES + 1) as u64)`,
 //!   enforced with a per-read timeout (`RPC_READ_TIMEOUT`, default 5s), and gated by a
 //!   `tokio::sync::Semaphore` (`MAX_CONCURRENT_PIPE_CONNECTIONS`, default 16) to eliminate OOM
@@ -47,6 +55,19 @@ pub const RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONCURRENT_PIPE_CONNECTIONS: usize = 16;
 /// Minimum required Windows Mandatory Integrity Level RID (`SECURITY_MANDATORY_MEDIUM_RID`).
 pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+/// Windows High Mandatory Integrity Level RID (`SECURITY_MANDATORY_HIGH_RID`, elevated admin).
+pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+/// Windows System Mandatory Integrity Level RID (`SECURITY_MANDATORY_SYSTEM_RID`, LocalSystem).
+pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+/// Well-known Windows LocalSystem account SID (`NT AUTHORITY\SYSTEM`).
+pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+/// Sentinel returned by `WTSGetActiveConsoleSessionId` when no active physical console exists.
+pub const INVALID_WTS_SESSION_ID: u32 = 0xFFFF_FFFF;
+
+/// Extended JSON-RPC method for read-back client permission verification (`verify_client_permission`).
+pub const RPC_METHOD_VERIFY_CLIENT_PERMISSION: &str = "host.clients.verify_permission";
+/// Extended JSON-RPC method for fail-closed engine isolation (`isolate_engine`).
+pub const RPC_METHOD_ISOLATE_ENGINE: &str = "host.engine.isolate";
 
 const JSONRPC_VERSION: &str = "2.0";
 #[cfg(target_os = "windows")]
@@ -210,18 +231,362 @@ struct DisconnectSessionParams {
 }
 
 #[derive(Deserialize)]
+struct VerifyClientPermissionParams {
+    uuid: String,
+    #[serde(alias = "perm", alias = "expected")]
+    permission: LinkPulsePermission,
+}
+
+#[derive(Deserialize)]
+struct IsolateEngineParams {
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize)]
 struct OpenPermissionSettingsParams {
     kind: PermissionKind,
 }
 
-/// Dispatches a JSON-RPC 2.0 request across all 12 frozen `HOST_CONTRACT_VERSION = 1` methods.
+/// Verified identity of a Windows Named Pipe peer extracted from its kernel process token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeClientIdentity {
+    pub pid: u32,
+    pub user_sid: String,
+    pub session_id: u32,
+    pub integrity_rid: u32,
+    pub is_app_container: bool,
+    pub is_local_system: bool,
+    pub is_administrator: bool,
+}
+
+impl PipeClientIdentity {
+    /// Returns `true` when the caller is `NT AUTHORITY\SYSTEM` (`S-1-5-18`) at System IL.
+    pub fn is_verified_local_system(&self) -> bool {
+        self.is_local_system
+            && self.user_sid.eq_ignore_ascii_case(LOCAL_SYSTEM_SID)
+            && self.integrity_rid >= SECURITY_MANDATORY_SYSTEM_RID
+            && !self.is_app_container
+    }
+
+    /// Returns `true` when the caller is an elevated Built-in Administrator (High+ IL).
+    pub fn is_elevated_administrator(&self) -> bool {
+        self.is_administrator
+            && self.integrity_rid >= SECURITY_MANDATORY_HIGH_RID
+            && !self.is_app_container
+    }
+}
+
+/// Per-RPC method privilege classification enforced on Named Pipe requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcMethodPrivilege {
+    /// Read-only inspection (`host.get_status`, `host.clients.list`, `host.clients.verify_permission`).
+    ReadOnly,
+    /// Host & session control (`probe`, `set_allow_remote`, `issue_otp`, `submit_pin`,
+    /// `update_permission`, `revoke`, `disconnect`, `open_permission_settings`, `engine.isolate`).
+    InteractiveControl,
+    /// Secure Attention Sequence injection (`host.input.send_sas`).
+    SecureAttention,
+    /// Administrative lifecycle shutdown (`host.shutdown`).
+    ServiceAdmin,
+}
+
+/// Classifies a JSON-RPC method into its required privilege tier.
+pub fn classify_rpc_method(method: &str) -> Option<RpcMethodPrivilege> {
+    match method {
+        rpc_methods::GET_STATUS
+        | rpc_methods::LIST_CLIENTS
+        | RPC_METHOD_VERIFY_CLIENT_PERMISSION => Some(RpcMethodPrivilege::ReadOnly),
+        rpc_methods::PROBE
+        | rpc_methods::SET_ALLOW_REMOTE
+        | rpc_methods::ISSUE_OTP
+        | rpc_methods::SUBMIT_PIN
+        | rpc_methods::UPDATE_CLIENT_PERMISSION
+        | rpc_methods::REVOKE_CLIENT
+        | rpc_methods::DISCONNECT_SESSION
+        | rpc_methods::OPEN_PERMISSION_SETTINGS
+        | RPC_METHOD_ISOLATE_ENGINE => Some(RpcMethodPrivilege::InteractiveControl),
+        rpc_methods::SEND_SAS => Some(RpcMethodPrivilege::SecureAttention),
+        rpc_methods::SHUTDOWN => Some(RpcMethodPrivilege::ServiceAdmin),
+        _ => None,
+    }
+}
+
+/// Authentication and per-method authorization policy for Named Pipe clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeAuthPolicy {
+    /// Minimum Mandatory Integrity Level RID required (defaults to Medium `0x2000`).
+    pub min_integrity_rid: u32,
+    /// Expected active console user SID (when `Some`, non-SYSTEM callers must match this SID
+    /// or appear in `allowed_user_sids`).
+    pub expected_user_sid: Option<String>,
+    /// Additional explicitly allowlisted user SIDs.
+    pub allowed_user_sids: Vec<String>,
+    /// Whether `LocalSystem` (`S-1-5-18`, System IL) is permitted (including from Session 0).
+    pub allow_local_system: bool,
+    /// Whether to fail closed when neither `expected_user_sid` nor `allowed_user_sids` is known.
+    pub require_known_user_sid: bool,
+    /// Whether non-SYSTEM callers must reside in the active physical console Windows Session.
+    pub require_active_console_session: bool,
+    /// Active physical console session ID observed on the host (must be valid non-zero ID).
+    pub active_console_session_id: Option<u32>,
+    /// Whether `host.shutdown` strictly requires LocalSystem or elevated Administrator (High+ IL).
+    pub require_elevated_for_shutdown: bool,
+    /// Optional explicit deny list of JSON-RPC method names.
+    pub denied_methods: Vec<String>,
+}
+
+impl PipeAuthPolicy {
+    /// Builds the strict production default policy for `LinkPulseService` Named Pipe IPC.
+    pub fn production_default(
+        active_console_session_id: Option<u32>,
+        expected_user_sid: Option<String>,
+    ) -> Self {
+        Self {
+            min_integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+            expected_user_sid,
+            allowed_user_sids: Vec::new(),
+            allow_local_system: true,
+            require_known_user_sid: true,
+            require_active_console_session: true,
+            active_console_session_id,
+            require_elevated_for_shutdown: true,
+            denied_methods: Vec::new(),
+        }
+    }
+}
+
+/// Returns `true` if `sid` is malformed or belongs to a restricted/untrusted account that must
+/// never be granted control over `LinkPulseService` (Anonymous, Null, Everyone, Guest,
+/// LocalService, NetworkService, AppContainer/AppPackage).
+pub fn is_disallowed_user_sid(sid: &str) -> bool {
+    let trimmed = sid.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if !upper.starts_with("S-1-") || upper.len() < 7 {
+        return true;
+    }
+    // Validate SID numeric components after "S-1-"
+    if !upper[4..]
+        .split('-')
+        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+
+    matches!(
+        upper.as_str(),
+        "S-1-0-0"      // Null SID
+        | "S-1-1-0"    // World / Everyone
+        | "S-1-5-7"    // Anonymous Logon
+        | "S-1-5-19"   // NT AUTHORITY\LocalService
+        | "S-1-5-20"   // NT AUTHORITY\NetworkService
+        | "S-1-5-32-546" // BUILTIN\Guests
+    ) || upper.starts_with("S-1-15-2-") // All Application Packages / AppContainer capability SIDs
+        || upper.starts_with("S-1-15-3-")
+        || upper.ends_with("-501") // Domain/Local Guest RID 501
+}
+
+/// Validates a peer's extracted Windows token identity (integrity, non-AppContainer, actual User
+/// SID, and active physical console Session ID consistency) against `policy`.
+pub fn verify_client_identity_policy(
+    caller: &PipeClientIdentity,
+    policy: &PipeAuthPolicy,
+) -> Result<(), HostControlError> {
+    if caller.pid == 0 {
+        return Err(HostControlError::PermissionDenied(
+            "Named Pipe 客户端 PID 为 0，拒绝连接".to_string(),
+        ));
+    }
+
+    verify_client_integrity_policy(caller.integrity_rid, caller.is_app_container)?;
+    if caller.integrity_rid < policy.min_integrity_rid {
+        return Err(HostControlError::PermissionDenied(format!(
+            "拒绝低于策略要求完整性级别的进程 (IL=0x{:04x} < 0x{:04x})",
+            caller.integrity_rid, policy.min_integrity_rid
+        )));
+    }
+
+    if is_disallowed_user_sid(&caller.user_sid) {
+        return Err(HostControlError::PermissionDenied(format!(
+            "拒绝受限或非法的 Windows 用户 SID 连接 Named Pipe: '{}'",
+            caller.user_sid
+        )));
+    }
+
+    // Verified LocalSystem (S-1-5-18 at System IL) is permitted when policy enables it
+    // (including from Session 0 for service management / self-checks).
+    if caller.is_verified_local_system() {
+        if policy.allow_local_system {
+            return Ok(());
+        }
+        return Err(HostControlError::PermissionDenied(
+            "策略已禁止 LocalSystem 连接该 Named Pipe".to_string(),
+        ));
+    }
+
+    // Non-SYSTEM callers MUST NEVER operate from Session 0 or invalid session IDs.
+    if caller.session_id == 0 || caller.session_id == INVALID_WTS_SESSION_ID {
+        return Err(HostControlError::PermissionDenied(format!(
+            "拒绝来自 Session 0 或无效会话的非 SYSTEM 进程 (sid={}, session={})",
+            caller.user_sid, caller.session_id
+        )));
+    }
+
+    // Enforce consistency between caller's Windows Session ID and the live active physical console Session ID.
+    if policy.require_active_console_session {
+        let Some(active_console_sid) = policy.active_console_session_id else {
+            return Err(HostControlError::PermissionDenied(
+                "当前无活动物理控制台会话，拒绝非 SYSTEM 客户端连接 Named Pipe".to_string(),
+            ));
+        };
+        if active_console_sid == 0 || active_console_sid == INVALID_WTS_SESSION_ID {
+            return Err(HostControlError::PermissionDenied(format!(
+                "当前活动控制台会话 ID 无效 (0x{active_console_sid:08x})，拒绝客户端连接"
+            )));
+        }
+        if caller.session_id != active_console_sid {
+            return Err(HostControlError::PermissionDenied(format!(
+                "拒绝跨会话连接 LinkPulseService Named Pipe (client_session={}, active_console_session={})",
+                caller.session_id, active_console_sid
+            )));
+        }
+    }
+
+    // Enforce actual Windows User SID match against active console user SID and/or explicit allowlist.
+    let matches_expected = policy
+        .expected_user_sid
+        .as_deref()
+        .is_some_and(|exp| exp.eq_ignore_ascii_case(&caller.user_sid));
+    let matches_allowlist = policy
+        .allowed_user_sids
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&caller.user_sid));
+
+    if policy.expected_user_sid.is_some() || !policy.allowed_user_sids.is_empty() {
+        if !matches_expected && !matches_allowlist {
+            return Err(HostControlError::PermissionDenied(format!(
+                "拒绝未授权用户 SID 连接 LinkPulseService Named Pipe (caller_sid={}, expected_sid={:?})",
+                caller.user_sid, policy.expected_user_sid
+            )));
+        }
+    } else if policy.require_known_user_sid {
+        return Err(HostControlError::PermissionDenied(format!(
+            "无法确定当前活动控制台预期用户 SID，按 Fail-Closed 拒绝连接 (caller_sid={})",
+            caller.user_sid
+        )));
+    }
+
+    Ok(())
+}
+
+/// Enforces per-RPC-method privilege policy for an authenticated Named Pipe caller.
+pub fn verify_rpc_method_policy(
+    method: &str,
+    caller: &PipeClientIdentity,
+    policy: &PipeAuthPolicy,
+) -> Result<(), HostControlError> {
+    verify_client_identity_policy(caller, policy)?;
+
+    if policy.denied_methods.iter().any(|m| m == method) {
+        return Err(HostControlError::PermissionDenied(format!(
+            "策略明确禁止调用 RPC 方法 {method} (sid={}, session={})",
+            caller.user_sid, caller.session_id
+        )));
+    }
+
+    let Some(tier) = classify_rpc_method(method) else {
+        // Unknown methods pass auth check so dispatcher returns standard JSON-RPC MethodNotFound (-32601).
+        return Ok(());
+    };
+
+    match tier {
+        RpcMethodPrivilege::ReadOnly => Ok(()),
+        RpcMethodPrivilege::InteractiveControl => {
+            // Interactive control is allowed for verified LocalSystem, elevated Administrators,
+            // or the verified active-console user (already validated by verify_client_identity_policy).
+            Ok(())
+        }
+        RpcMethodPrivilege::SecureAttention => {
+            if caller.is_verified_local_system() || caller.is_elevated_administrator() {
+                return Ok(());
+            }
+            // Non-admin caller invoking SendSAS MUST strictly match the active console session & user SID.
+            let active_match = policy
+                .active_console_session_id
+                .is_some_and(|active| active != 0 && active != INVALID_WTS_SESSION_ID && caller.session_id == active);
+            let sid_match = policy
+                .expected_user_sid
+                .as_deref()
+                .is_some_and(|exp| exp.eq_ignore_ascii_case(&caller.user_sid));
+            if active_match && sid_match {
+                Ok(())
+            } else {
+                Err(HostControlError::PermissionDenied(format!(
+                    "拒绝非活动控制台主用户调用 {method} (sid={}, session={})",
+                    caller.user_sid, caller.session_id
+                )))
+            }
+        }
+        RpcMethodPrivilege::ServiceAdmin => {
+            if !policy.require_elevated_for_shutdown
+                || caller.is_verified_local_system()
+                || caller.is_elevated_administrator()
+            {
+                Ok(())
+            } else {
+                Err(HostControlError::PermissionDenied(format!(
+                    "RPC 方法 {method} 需要 LocalSystem 或提权管理员权限 (caller_sid={}, IL=0x{:04x}, admin={})",
+                    caller.user_sid, caller.integrity_rid, caller.is_administrator
+                )))
+            }
+        }
+    }
+}
+
+/// Dispatches a JSON-RPC 2.0 request across all `HOST_CONTRACT_VERSION = 1` methods.
 pub async fn dispatch_rpc_request(
     handler: &dyn HostControlContract,
     req: JsonRpcRequest,
 ) -> JsonRpcResponse {
+    dispatch_rpc_request_inner(handler, req, None).await
+}
+
+/// Dispatches a JSON-RPC 2.0 request after verifying the per-RPC-method policy against
+/// the authenticated Named Pipe caller identity.
+pub async fn dispatch_rpc_request_with_policy(
+    handler: &dyn HostControlContract,
+    req: JsonRpcRequest,
+    caller: &PipeClientIdentity,
+    policy: &PipeAuthPolicy,
+) -> JsonRpcResponse {
+    dispatch_rpc_request_inner(handler, req, Some((caller, policy))).await
+}
+
+async fn dispatch_rpc_request_inner(
+    handler: &dyn HostControlContract,
+    req: JsonRpcRequest,
+    auth: Option<(&PipeClientIdentity, &PipeAuthPolicy)>,
+) -> JsonRpcResponse {
     let id = req.id;
     if req.jsonrpc != JSONRPC_VERSION {
         return JsonRpcResponse::error(id, RPC_ERR_INVALID_REQUEST, "jsonrpc must be \"2.0\"");
+    }
+
+    if let Some((caller, policy)) = auth {
+        if let Err(err) = verify_rpc_method_policy(req.method.as_str(), caller, policy) {
+            tracing::warn!(
+                method = %req.method,
+                pid = caller.pid,
+                sid = %caller.user_sid,
+                session_id = caller.session_id,
+                error = %err,
+                "Blocked Named Pipe JSON-RPC request by per-method authorization policy"
+            );
+            return JsonRpcResponse::from_host_error(id, err);
+        }
     }
 
     match req.method.as_str() {
@@ -260,10 +625,34 @@ pub async fn dispatch_rpc_request(
                 Err(err) => JsonRpcResponse::error(id, RPC_ERR_INVALID_PARAMS, err.to_string()),
             }
         }
+        RPC_METHOD_VERIFY_CLIENT_PERMISSION => {
+            match serde_json::from_value::<VerifyClientPermissionParams>(req.params) {
+                Ok(p) => encode_rpc_result(
+                    id,
+                    handler
+                        .verify_client_permission(&p.uuid, p.permission)
+                        .await,
+                ),
+                Err(err) => JsonRpcResponse::error(id, RPC_ERR_INVALID_PARAMS, err.to_string()),
+            }
+        }
         rpc_methods::REVOKE_CLIENT => match serde_json::from_value::<ClientUuidParams>(req.params) {
             Ok(p) => encode_rpc_unit(id, handler.revoke_client(&p.uuid).await),
             Err(err) => JsonRpcResponse::error(id, RPC_ERR_INVALID_PARAMS, err.to_string()),
         },
+        RPC_METHOD_ISOLATE_ENGINE => {
+            let parsed = if req.params.is_null() {
+                Ok(IsolateEngineParams {
+                    reason: "revoke failure isolation".to_string(),
+                })
+            } else {
+                serde_json::from_value::<IsolateEngineParams>(req.params)
+            };
+            match parsed {
+                Ok(p) => encode_rpc_result(id, handler.isolate_engine(&p.reason).await),
+                Err(err) => JsonRpcResponse::error(id, RPC_ERR_INVALID_PARAMS, err.to_string()),
+            }
+        }
         rpc_methods::DISCONNECT_SESSION => {
             let parsed = if req.params.is_null() {
                 Ok(DisconnectSessionParams { uuid: None })
@@ -448,6 +837,40 @@ pub async fn serve_rpc_stream_with_limits<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    serve_rpc_stream_inner(stream, handler, max_frame_bytes, read_timeout, None).await;
+}
+
+/// Serves newline-delimited JSON-RPC 2.0 requests enforcing per-RPC-method authorization against
+/// the authenticated Named Pipe caller identity and policy.
+pub async fn serve_rpc_stream_with_caller<S>(
+    stream: S,
+    handler: Arc<dyn HostControlContract>,
+    caller: PipeClientIdentity,
+    policy: PipeAuthPolicy,
+    max_frame_bytes: usize,
+    read_timeout: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    serve_rpc_stream_inner(
+        stream,
+        handler,
+        max_frame_bytes,
+        read_timeout,
+        Some((caller, policy)),
+    )
+    .await;
+}
+
+async fn serve_rpc_stream_inner<S>(
+    stream: S,
+    handler: Arc<dyn HostControlContract>,
+    max_frame_bytes: usize,
+    read_timeout: Duration,
+    auth: Option<(PipeClientIdentity, PipeAuthPolicy)>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
@@ -460,7 +883,13 @@ pub async fn serve_rpc_stream_with_limits<S>(
                     continue;
                 }
                 let resp = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-                    Ok(req) => dispatch_rpc_request(handler.as_ref(), req).await,
+                    Ok(req) => match auth.as_ref() {
+                        Some((caller, policy)) => {
+                            dispatch_rpc_request_with_policy(handler.as_ref(), req, caller, policy)
+                                .await
+                        }
+                        None => dispatch_rpc_request(handler.as_ref(), req).await,
+                    },
                     Err(err) => JsonRpcResponse::error(
                         Value::Null,
                         RPC_ERR_PARSE,
@@ -650,27 +1079,35 @@ pub async fn serve_named_pipe_with_options(
                         let pipe_label = pipe_name.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            match verify_named_pipe_client(&connected) {
-                                Ok(client_pid) => {
-                                    tracing::debug!(
-                                        pipe = %pipe_label,
-                                        client_pid,
-                                        "Accepted verified Named Pipe client"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        pipe = %pipe_label,
-                                        error = %err,
-                                        "Rejected Named Pipe client failing token/integrity check"
-                                    );
-                                    let _ = connected.disconnect();
-                                    return;
-                                }
-                            }
-                            serve_rpc_stream_with_limits(
+                            let (caller_identity, auth_policy) =
+                                match verify_named_pipe_client(&connected) {
+                                    Ok((identity, policy)) => {
+                                        tracing::debug!(
+                                            pipe = %pipe_label,
+                                            client_pid = identity.pid,
+                                            user_sid = %identity.user_sid,
+                                            session_id = identity.session_id,
+                                            integrity_rid = format_args!("0x{:04x}", identity.integrity_rid),
+                                            admin = identity.is_administrator,
+                                            "Accepted verified Named Pipe client"
+                                        );
+                                        (identity, policy)
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            pipe = %pipe_label,
+                                            error = %err,
+                                            "Rejected Named Pipe client failing SID/Session/integrity verification"
+                                        );
+                                        let _ = connected.disconnect();
+                                        return;
+                                    }
+                                };
+                            serve_rpc_stream_with_caller(
                                 connected,
                                 conn_handler,
+                                caller_identity,
+                                auth_policy,
                                 max_frame_bytes,
                                 read_timeout,
                             )
@@ -720,14 +1157,149 @@ impl Drop for OwnedPipeWinHandle {
 }
 
 #[cfg(target_os = "windows")]
-fn inspect_process_token_integrity(
+fn sid_to_string_win32(sid: windows::Win32::Security::PSID) -> Result<String, HostControlError> {
+    use std::ffi::c_void;
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+    if sid.is_invalid() {
+        return Err(HostControlError::PermissionDenied(
+            "客户端 Windows SID 无效".to_string(),
+        ));
+    }
+
+    let mut sid_pwstr = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &mut sid_pwstr) }.map_err(|err| {
+        HostControlError::PermissionDenied(format!("ConvertSidToStringSidW 失败: {err}"))
+    })?;
+
+    struct SidStringGuard(PWSTR);
+    impl Drop for SidStringGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0 as *mut c_void)));
+                }
+            }
+        }
+    }
+    let _guard = SidStringGuard(sid_pwstr);
+
+    unsafe { sid_pwstr.to_string() }.map_err(|err| {
+        HostControlError::PermissionDenied(format!("解码 Windows SID 字符串失败: {err}"))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn query_token_user_sid(
+    token: windows::Win32::Foundation::HANDLE,
+) -> Result<(String, bool), HostControlError> {
+    use std::ffi::c_void;
+    use windows::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, TokenUser, WinLocalSystemSid, TOKEN_USER,
+    };
+
+    let mut needed: u32 = 0;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+        return Err(HostControlError::PermissionDenied(
+            "无法查询客户端令牌用户 SID (TokenUser 缓冲区长度无效)".to_string(),
+        ));
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(|err| {
+        HostControlError::PermissionDenied(format!("GetTokenInformation(TokenUser) 失败: {err}"))
+    })?;
+
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let sid_str = sid_to_string_win32(token_user.User.Sid)?;
+    let is_system = unsafe { IsWellKnownSid(token_user.User.Sid, WinLocalSystemSid) }.as_bool()
+        || sid_str.eq_ignore_ascii_case(LOCAL_SYSTEM_SID);
+    Ok((sid_str, is_system))
+}
+
+#[cfg(target_os = "windows")]
+fn query_token_is_enabled_administrator(
+    token: windows::Win32::Foundation::HANDLE,
+) -> Result<bool, HostControlError> {
+    use std::ffi::c_void;
+    use windows::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, TokenGroups, WinBuiltinAdministratorsSid,
+        SID_AND_ATTRIBUTES, TOKEN_GROUPS,
+    };
+
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
+
+    let mut needed: u32 = 0;
+    let _ = unsafe { GetTokenInformation(token, TokenGroups, None, 0, &mut needed) };
+    if needed < std::mem::size_of::<u32>() as u32 {
+        return Ok(false);
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenGroups,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(|err| {
+        HostControlError::PermissionDenied(format!(
+            "GetTokenInformation(TokenGroups) 失败: {err}"
+        ))
+    })?;
+
+    let groups = unsafe { &*(buf.as_ptr() as *const TOKEN_GROUPS) };
+    let count = groups.GroupCount as usize;
+    let header_offset = std::mem::size_of::<u32>();
+    let required_bytes = header_offset.saturating_add(
+        count.saturating_mul(std::mem::size_of::<SID_AND_ATTRIBUTES>()),
+    );
+    if required_bytes > buf.len() {
+        return Err(HostControlError::PermissionDenied(
+            "TokenGroups 缓冲区越界，拒绝客户端".to_string(),
+        ));
+    }
+
+    let entries = unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), count) };
+    for entry in entries {
+        let enabled = (entry.Attributes & SE_GROUP_ENABLED) != 0
+            && (entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0;
+        if enabled
+            && !entry.Sid.is_invalid()
+            && unsafe { IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) }.as_bool()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_process_token_identity(
     process_handle: windows::Win32::Foundation::HANDLE,
-) -> Result<(u32, bool), HostControlError> {
+    pid: u32,
+) -> Result<PipeClientIdentity, HostControlError> {
     use std::ffi::c_void;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
-        TokenIsAppContainer, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TokenIsAppContainer, TokenSessionId, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::OpenProcessToken;
 
@@ -815,16 +1387,111 @@ fn inspect_process_token_integrity(
         ));
     }
     let integrity_rid = unsafe { *rid_ptr };
-    Ok((integrity_rid, is_app_container_raw != 0))
+
+    // 3. Extract TokenSessionId
+    let mut session_id: u32 = INVALID_WTS_SESSION_ID;
+    let mut session_len: u32 = 0;
+    unsafe {
+        GetTokenInformation(
+            token_guard.0,
+            TokenSessionId,
+            Some(&mut session_id as *mut u32 as *mut c_void),
+            std::mem::size_of::<u32>() as u32,
+            &mut session_len,
+        )
+    }
+    .map_err(|err| {
+        HostControlError::PermissionDenied(format!(
+            "GetTokenInformation(TokenSessionId) 失败: {err}"
+        ))
+    })?;
+
+    // 4. Extract actual Windows User SID (TokenUser)
+    let (user_sid, is_local_system) = query_token_user_sid(token_guard.0)?;
+
+    // 5. Check active BUILTIN\Administrators membership (respecting UAC deny-only split token)
+    let is_administrator = is_local_system || query_token_is_enabled_administrator(token_guard.0)?;
+
+    Ok(PipeClientIdentity {
+        pid,
+        user_sid,
+        session_id,
+        integrity_rid,
+        is_app_container: is_app_container_raw != 0,
+        is_local_system,
+        is_administrator,
+    })
+}
+
+#[cfg(all(target_os = "windows", test))]
+fn inspect_process_token_integrity(
+    process_handle: windows::Win32::Foundation::HANDLE,
+) -> Result<(u32, bool), HostControlError> {
+    let identity = inspect_process_token_identity(process_handle, std::process::id())?;
+    Ok((identity.integrity_rid, identity.is_app_container))
+}
+
+/// Queries the current process's Windows User SID (`S-1-5-...`).
+#[cfg(target_os = "windows")]
+pub fn current_process_user_sid() -> Result<String, HostControlError> {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let identity = inspect_process_token_identity(unsafe { GetCurrentProcess() }, std::process::id())?;
+    Ok(identity.user_sid)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_runtime_pipe_auth_policy() -> PipeAuthPolicy {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let raw_console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+    let active_console_session_id =
+        if raw_console_sid != 0 && raw_console_sid != INVALID_WTS_SESSION_ID {
+            Some(raw_console_sid)
+        } else {
+            None
+        };
+
+    // Determine the expected interactive console user SID:
+    // 1. In Session 0 LocalSystem service mode (`SE_TCB_NAME`), `WTSQueryUserToken(active_console_sid)`
+    //    returns the exact token of the currently logged-in physical console user.
+    // 2. Outside LocalSystem (e.g. `--console` dev mode or unit tests without `SE_TCB_NAME`),
+    //    fall back to the server process's own user SID so only the exact same Windows user may connect.
+    let mut expected_user_sid = None;
+    if let Some(console_sid) = active_console_session_id {
+        let mut user_token = HANDLE::default();
+        if unsafe { WTSQueryUserToken(console_sid, &mut user_token) }.is_ok() {
+            let guard = OwnedPipeWinHandle(user_token);
+            if let Ok((sid_str, _)) = query_token_user_sid(guard.0) {
+                expected_user_sid = Some(sid_str);
+            }
+        }
+    }
+
+    if expected_user_sid.is_none() {
+        if let Ok(self_id) =
+            inspect_process_token_identity(unsafe { GetCurrentProcess() }, std::process::id())
+        {
+            if !self_id.is_local_system && !is_disallowed_user_sid(&self_id.user_sid) {
+                expected_user_sid = Some(self_id.user_sid);
+            }
+        }
+    }
+
+    PipeAuthPolicy::production_default(active_console_session_id, expected_user_sid)
 }
 
 #[cfg(target_os = "windows")]
 fn verify_named_pipe_client(
     pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
-) -> Result<u32, HostControlError> {
+) -> Result<(PipeClientIdentity, PipeAuthPolicy), HostControlError> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows::Win32::System::Pipes::{
+        GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
+    };
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     let pipe_handle = HANDLE(pipe.as_raw_handle());
@@ -840,6 +1507,13 @@ fn verify_named_pipe_client(
         ));
     }
 
+    let mut pipe_session_id: u32 = INVALID_WTS_SESSION_ID;
+    unsafe { GetNamedPipeClientSessionId(pipe_handle, &mut pipe_session_id) }.map_err(|err| {
+        HostControlError::PermissionDenied(format!(
+            "GetNamedPipeClientSessionId 失败，拒绝未验证会话客户端: {err}"
+        ))
+    })?;
+
     let proc_handle =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }.map_err(
             |err| {
@@ -850,9 +1524,17 @@ fn verify_named_pipe_client(
         )?;
     let proc_guard = OwnedPipeWinHandle(proc_handle);
 
-    let (integrity_rid, is_app_container) = inspect_process_token_integrity(proc_guard.0)?;
-    verify_client_integrity_policy(integrity_rid, is_app_container)?;
-    Ok(client_pid)
+    let identity = inspect_process_token_identity(proc_guard.0, client_pid)?;
+    if identity.session_id != pipe_session_id {
+        return Err(HostControlError::PermissionDenied(format!(
+            "Named Pipe 会话 ID 与进程令牌 Session ID 不一致 (pipe_session={pipe_session_id}, token_session={})",
+            identity.session_id
+        )));
+    }
+
+    let policy = resolve_runtime_pipe_auth_policy();
+    verify_client_identity_policy(&identity, &policy)?;
+    Ok((identity, policy))
 }
 
 #[cfg(target_os = "windows")]
@@ -1229,5 +1911,224 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    fn sample_console_user() -> PipeClientIdentity {
+        PipeClientIdentity {
+            pid: 4242,
+            user_sid: "S-1-5-21-1111111111-2222222222-3333333333-1001".to_string(),
+            session_id: 1,
+            integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+            is_app_container: false,
+            is_local_system: false,
+            is_administrator: false,
+        }
+    }
+
+    fn sample_system_caller() -> PipeClientIdentity {
+        PipeClientIdentity {
+            pid: 500,
+            user_sid: LOCAL_SYSTEM_SID.to_string(),
+            session_id: 0,
+            integrity_rid: SECURITY_MANDATORY_SYSTEM_RID,
+            is_app_container: false,
+            is_local_system: true,
+            is_administrator: true,
+        }
+    }
+
+    #[test]
+    fn client_sid_and_session_policy_rejects_mismatched_sid_cross_session_and_restricted_sids() {
+        let user = sample_console_user();
+        let policy = PipeAuthPolicy::production_default(Some(1), Some(user.user_sid.clone()));
+
+        // Matching console session + matching user SID passes.
+        verify_client_identity_policy(&user, &policy).expect("matching console user passes");
+
+        // LocalSystem in Session 0 passes.
+        verify_client_identity_policy(&sample_system_caller(), &policy)
+            .expect("LocalSystem passes");
+
+        // Cross-session caller (e.g. RDP Session 2 while active console is Session 1) MUST be rejected.
+        let mut rdp_caller = user.clone();
+        rdp_caller.session_id = 2;
+        assert!(matches!(
+            verify_client_identity_policy(&rdp_caller, &policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+
+        // Non-SYSTEM caller in Session 0 MUST be rejected.
+        let mut session0_user = user.clone();
+        session0_user.session_id = 0;
+        assert!(matches!(
+            verify_client_identity_policy(&session0_user, &policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+
+        // Detached console (0xFFFFFFFF / None) rejects non-SYSTEM callers fail-closed.
+        let detached_policy =
+            PipeAuthPolicy::production_default(Some(INVALID_WTS_SESSION_ID), Some(user.user_sid.clone()));
+        assert!(matches!(
+            verify_client_identity_policy(&user, &detached_policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+        let none_console_policy =
+            PipeAuthPolicy::production_default(None, Some(user.user_sid.clone()));
+        assert!(matches!(
+            verify_client_identity_policy(&user, &none_console_policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+
+        // Different Windows user SID in the same console session MUST be rejected.
+        let mut other_user = user.clone();
+        other_user.user_sid = "S-1-5-21-1111111111-2222222222-3333333333-1002".to_string();
+        assert!(matches!(
+            verify_client_identity_policy(&other_user, &policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+
+        // Unknown expected user SID fails closed for non-SYSTEM callers.
+        let no_expected_sid_policy = PipeAuthPolicy::production_default(Some(1), None);
+        assert!(matches!(
+            verify_client_identity_policy(&user, &no_expected_sid_policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+
+        // Disallowed / restricted SIDs are unconditionally rejected even if policy allowlisted.
+        for bad_sid in [
+            "",
+            "not-a-sid",
+            "S-1-0-0",
+            "S-1-1-0",
+            "S-1-5-7",
+            "S-1-5-19",
+            "S-1-5-20",
+            "S-1-5-32-546",
+            "S-1-15-2-12345",
+            "S-1-5-21-1111111111-2222222222-3333333333-501",
+        ] {
+            assert!(is_disallowed_user_sid(bad_sid), "must reject {bad_sid}");
+            let mut bad_caller = user.clone();
+            bad_caller.user_sid = bad_sid.to_string();
+            let permissive = PipeAuthPolicy::production_default(Some(1), Some(bad_sid.to_string()));
+            assert!(verify_client_identity_policy(&bad_caller, &permissive).is_err());
+        }
+    }
+
+    #[test]
+    fn per_rpc_method_policy_gates_shutdown_sas_and_denied_methods() {
+        let user = sample_console_user();
+        let policy = PipeAuthPolicy::production_default(Some(1), Some(user.user_sid.clone()));
+
+        // Regular Medium-IL active console user: allowed read-only, interactive control, and SAS.
+        for allowed in [
+            rpc_methods::GET_STATUS,
+            rpc_methods::LIST_CLIENTS,
+            RPC_METHOD_VERIFY_CLIENT_PERMISSION,
+            rpc_methods::PROBE,
+            rpc_methods::SET_ALLOW_REMOTE,
+            rpc_methods::ISSUE_OTP,
+            rpc_methods::SUBMIT_PIN,
+            rpc_methods::UPDATE_CLIENT_PERMISSION,
+            rpc_methods::REVOKE_CLIENT,
+            RPC_METHOD_ISOLATE_ENGINE,
+            rpc_methods::DISCONNECT_SESSION,
+            rpc_methods::OPEN_PERMISSION_SETTINGS,
+            rpc_methods::SEND_SAS,
+        ] {
+            verify_rpc_method_policy(allowed, &user, &policy)
+                .unwrap_or_else(|e| panic!("expected {allowed} to be allowed for console user: {e}"));
+        }
+
+        // Medium-IL non-admin user MUST be denied `host.shutdown`!
+        assert!(matches!(
+            verify_rpc_method_policy(rpc_methods::SHUTDOWN, &user, &policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+
+        // Elevated Administrator (High IL + admin group) and LocalSystem ARE allowed `host.shutdown`.
+        let mut elevated_admin = user.clone();
+        elevated_admin.integrity_rid = SECURITY_MANDATORY_HIGH_RID;
+        elevated_admin.is_administrator = true;
+        verify_rpc_method_policy(rpc_methods::SHUTDOWN, &elevated_admin, &policy)
+            .expect("elevated admin may call host.shutdown");
+        verify_rpc_method_policy(rpc_methods::SHUTDOWN, &sample_system_caller(), &policy)
+            .expect("LocalSystem may call host.shutdown");
+
+        // Allowlisted secondary user (not the primary console user) cannot invoke SendSAS.
+        let mut secondary = user.clone();
+        secondary.user_sid = "S-1-5-21-1111111111-2222222222-3333333333-1099".to_string();
+        let mut policy_with_secondary = policy.clone();
+        policy_with_secondary
+            .allowed_user_sids
+            .push(secondary.user_sid.clone());
+        verify_rpc_method_policy(rpc_methods::GET_STATUS, &secondary, &policy_with_secondary)
+            .expect("allowlisted secondary user may read status");
+        assert!(matches!(
+            verify_rpc_method_policy(rpc_methods::SEND_SAS, &secondary, &policy_with_secondary),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+
+        // Explicit per-method denylist blocks targeted RPC.
+        let mut deny_policy = policy.clone();
+        deny_policy
+            .denied_methods
+            .push(rpc_methods::ISSUE_OTP.to_string());
+        assert!(matches!(
+            verify_rpc_method_policy(rpc_methods::ISSUE_OTP, &user, &deny_policy),
+            Err(HostControlError::PermissionDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rpc_stream_with_caller_enforces_per_method_authorization() {
+        let handler: Arc<dyn HostControlContract> =
+            Arc::new(linkpulse_core::NoopHostControl::default());
+        let user = sample_console_user();
+        let policy = PipeAuthPolicy::production_default(Some(1), Some(user.user_sid.clone()));
+
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(serve_rpc_stream_with_caller(
+            server_io,
+            handler,
+            user,
+            policy,
+            MAX_RPC_FRAME_BYTES,
+            Duration::from_secs(2),
+        ));
+
+        // Allowed method succeeds.
+        let st: linkpulse_proto::HostRuntimeStatus =
+            call_rpc_stream(&mut client_io, rpc_methods::GET_STATUS, json!({}))
+                .await
+                .expect("get_status allowed for console user");
+        assert_eq!(st.contract_version, linkpulse_proto::HOST_CONTRACT_VERSION);
+
+        // Privileged `host.shutdown` is rejected with PermissionDenied for Medium-IL user.
+        let shutdown_err = call_rpc_stream::<_, Value>(&mut client_io, rpc_methods::SHUTDOWN, json!({}))
+            .await
+            .expect_err("Medium-IL user must be denied host.shutdown");
+        assert!(matches!(shutdown_err, HostControlError::PermissionDenied(_)));
+
+        drop(client_io);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn current_process_token_extracts_valid_windows_user_sid_and_session() {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        let id = inspect_process_token_identity(unsafe { GetCurrentProcess() }, std::process::id())
+            .expect("inspect current process identity");
+        assert!(
+            id.user_sid.starts_with("S-1-"),
+            "expected valid Windows SID, got {}",
+            id.user_sid
+        );
+        assert!(!is_disallowed_user_sid(&id.user_sid));
+        assert!(!id.is_app_container);
+        assert!(id.integrity_rid >= SECURITY_MANDATORY_MEDIUM_RID);
+        assert_eq!(current_process_user_sid().expect("current sid"), id.user_sid);
     }
 }

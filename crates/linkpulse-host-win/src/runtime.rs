@@ -11,9 +11,13 @@ use linkpulse_core::{
         detect_primary_lan_ipv4,
     },
     storage::{CredentialStore, FileCredentialStore, DEFAULT_SERVER_URL},
-    AuthSessionState, EngineConfig, EngineEvent, LinkPulseEngine,
+    AuthSessionState, EngineConfig, EngineEvent, HostControlContract, HostControlError,
+    LinkPulseEngine,
 };
-use linkpulse_proto::{ConnectionState, LocalHostState, SignalingMessage};
+use linkpulse_proto::{
+    ConnectionState, HostDegradationCode, HostRuntimeStatus, LinkPulsePermission, LocalHostState,
+    SignalingMessage,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{broadcast, watch},
@@ -124,10 +128,13 @@ pub struct ResolvedHostConfig {
     pub enable_mdns: bool,
 }
 
-/// Running LinkPulse Windows Host runtime wiring `LinkPulseEngine` with `ApolloSupervisor`.
+/// Running LinkPulse Windows Host runtime wiring `LinkPulseEngine` with `ApolloSupervisor`
+/// and optional [`HostControlContract`] fail-closed engine gate / revoke isolation controls.
 pub struct HostRuntime {
     engine: Arc<LinkPulseEngine>,
     apollo: Arc<ApolloSupervisor>,
+    host_control: Option<Arc<dyn HostControlContract>>,
+    isolated_reason: Arc<std::sync::Mutex<Option<String>>>,
     resolved: ResolvedHostConfig,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -369,10 +376,98 @@ impl HostRuntime {
         Ok(Self {
             engine,
             apollo,
+            host_control: None,
+            isolated_reason: Arc::new(std::sync::Mutex::new(None)),
             resolved,
             shutdown_tx,
             tasks,
         })
+    }
+
+    /// Attaches a [`HostControlContract`] supervisor (e.g. `ServiceHostController` or
+    /// `WindowsHostControlClient`) to enable verified permission updates and fail-closed
+    /// engine isolation on revocation failures.
+    pub fn with_host_control(mut self, host_control: Arc<dyn HostControlContract>) -> Self {
+        self.host_control = Some(host_control);
+        self
+    }
+
+    pub fn host_control(&self) -> Option<&Arc<dyn HostControlContract>> {
+        self.host_control.as_ref()
+    }
+
+    /// Returns `Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure)` if this runtime
+    /// has isolated the local media engine after a failed revocation.
+    pub fn isolation_degradation(&self) -> Option<HostDegradationCode> {
+        self.isolated_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|_| HostDegradationCode::EngineIsolatedAfterRevokeFailure)
+    }
+
+    /// Writes `perm` to the host controller and enforces mandatory live `verify_client_permission`
+    /// read-back verification before returning `Ok(())`.
+    pub async fn apply_and_verify_client_permission(
+        &self,
+        uuid: &str,
+        perm: LinkPulsePermission,
+        always_vdisp: bool,
+    ) -> Result<(), HostControlError> {
+        let Some(ctrl) = self.host_control.as_ref() else {
+            return Err(HostControlError::Unavailable(
+                "HostRuntime 未绑定 HostControlContract，无法写入并复核客户端权限".to_string(),
+            ));
+        };
+        enforce_client_permission_with_readback(ctrl.as_ref(), uuid, perm, always_vdisp).await
+    }
+
+    /// Revokes `uuid` via the attached [`HostControlContract`]; if revocation or disconnect fails
+    /// (for anything other than confirmed `ClientNotFound`), immediately isolates the streaming
+    /// engine & managed Apollo process Fail-Closed and records `EngineIsolatedAfterRevokeFailure`.
+    pub async fn revoke_client_fail_closed(&self, uuid: &str) -> Result<(), HostControlError> {
+        let Some(ctrl) = self.host_control.as_ref() else {
+            return Err(HostControlError::Unavailable(
+                "HostRuntime 未绑定 HostControlContract，无法执行受控撤权".to_string(),
+            ));
+        };
+        match revoke_client_with_fail_closed_isolation(ctrl.as_ref(), uuid).await {
+            Ok(()) => Ok(()),
+            Err(HostControlError::ClientNotFound(id)) => Err(HostControlError::ClientNotFound(id)),
+            Err(err) => {
+                if let Ok(mut guard) = self.isolated_reason.lock() {
+                    *guard = Some(err.to_string());
+                }
+                self.apollo.stop_managed_apollo().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Explicitly isolates and stops the local media engine Fail-Closed, reporting
+    /// `HostDegradationCode::EngineIsolatedAfterRevokeFailure`.
+    pub async fn isolate_engine(&self, reason: &str) -> Result<HostRuntimeStatus, HostControlError> {
+        let normalized = if reason.trim().is_empty() {
+            "撤权失败触发 Fail-Closed 隔离".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        if let Ok(mut guard) = self.isolated_reason.lock() {
+            *guard = Some(normalized.clone());
+        }
+        self.apollo.stop_managed_apollo().await;
+        if let Some(ctrl) = self.host_control.as_ref() {
+            let mut st = ctrl.isolate_engine(&normalized).await?;
+            if !st.engine_running {
+                st.degradation = Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure);
+            }
+            return Ok(st);
+        }
+        let mut fallback = HostRuntimeStatus::unsupported(format!(
+            "因撤权失败已触发 Fail-Closed 隔离，被控引擎已停止（{normalized}）"
+        ));
+        fallback.degradation = Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure);
+        Ok(fallback)
     }
 
     pub fn engine(&self) -> &Arc<LinkPulseEngine> {
@@ -942,7 +1037,7 @@ fn build_sudovda_guidance(apollo_env: &crate::apollo::ApolloEnvironment) -> Vec<
     }
 
     tips.push(
-        "安装 Apollo 时保持勾选内置已签名 SudoVDA 虚拟显示器驱动，即可在合盖/无外接显示器或匹配 MacBook Retina 分辨率时自动创建虚拟屏"
+        "如需在合盖/无外接显示器或匹配 MacBook Retina 分辨率时使用虚拟屏，可在安装程序组件页按需勾选开源 SudoVDA 虚拟显示器驱动（CN=sudovda@su.mk 自签证书，默认不勾选）"
             .to_string(),
     );
     tips.push(
@@ -955,6 +1050,47 @@ fn build_sudovda_guidance(apollo_env: &crate::apollo::ApolloEnvironment) -> Vec<
     );
 
     tips
+}
+
+/// Enforces the P0 engine permission gate: applies `update_client_permission` and immediately
+/// calls `verify_client_permission` (live `list_clients` read-back) to confirm the exact expected
+/// permission bitmask took effect on the host engine.
+pub async fn enforce_client_permission_with_readback(
+    ctrl: &dyn HostControlContract,
+    uuid: &str,
+    perm: LinkPulsePermission,
+    always_vdisp: bool,
+) -> Result<(), HostControlError> {
+    ctrl.update_client_permission(uuid, perm, always_vdisp)
+        .await?;
+    let verified = ctrl.verify_client_permission(uuid, perm).await?;
+    if !verified {
+        return Err(HostControlError::Internal(format!(
+            "客户端 {uuid} 权限读回复核失败：引擎实际权限位掩码与预期 0x{:08x} 不一致",
+            perm.to_apollo_bits()
+        )));
+    }
+    Ok(())
+}
+
+/// Executes Fail-Closed client revocation against `ctrl`: if `revoke_client` fails for any reason
+/// other than a confirmed `ClientNotFound`, immediately invokes `ctrl.isolate_engine(...)` so the
+/// revoked peer can never continue connecting to the media engine.
+pub async fn revoke_client_with_fail_closed_isolation(
+    ctrl: &dyn HostControlContract,
+    uuid: &str,
+) -> Result<(), HostControlError> {
+    match ctrl.revoke_client(uuid).await {
+        Ok(()) => Ok(()),
+        Err(HostControlError::ClientNotFound(id)) => Err(HostControlError::ClientNotFound(id)),
+        Err(err) => {
+            let reason = format!("撤销客户端 {uuid} 失败: {err}");
+            let _ = ctrl.isolate_engine(&reason).await;
+            Err(HostControlError::Internal(format!(
+                "{reason}；已隔离停止引擎 (EngineIsolatedAfterRevokeFailure)"
+            )))
+        }
+    }
 }
 
 async fn wait_for_shutdown_signal() -> Result<(), WinHostError> {

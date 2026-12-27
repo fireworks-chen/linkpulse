@@ -24,8 +24,8 @@ use linkpulse_host_win::{
     ServiceHostController, WindowsDpapiVault,
 };
 use linkpulse_proto::{
-    apollo_perm_bits, EngineOtpTicket, HostRuntimeStatus, HostSupportLevel, LinkPulsePermission,
-    PairedEngineClient, PermissionKind, PermissionPreset, VideoCodec,
+    apollo_perm_bits, EngineOtpTicket, HostDegradationCode, HostRuntimeStatus, HostSupportLevel,
+    LinkPulsePermission, PairedEngineClient, PermissionKind, PermissionPreset, VideoCodec,
     DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
     DEFAULT_LINKPULSE_RTSP_PORT, HOST_CONTRACT_VERSION,
 };
@@ -51,6 +51,10 @@ struct MockEngineInner {
     submitted_pins: Vec<(String, String)>,
     issued_otps: Vec<(String, String)>,
     quit_called: bool,
+    ignore_permission_updates: bool,
+    fail_disconnect: bool,
+    fail_unpair: bool,
+    lie_on_unpair: bool,
 }
 
 #[derive(Clone)]
@@ -205,6 +209,10 @@ async fn mock_clients_update(
         .unwrap_or(false);
 
     let mut inner = state.inner.lock().unwrap();
+    if inner.ignore_permission_updates {
+        inner.events.push(format!("update_ignored:{uuid}:{perm}"));
+        return (StatusCode::OK, Json(json!({ "status": true })));
+    }
     if let Some(client) = inner.clients.iter_mut().find(|c| c.uuid == uuid) {
         client.name = name.to_string();
         client.perm = perm;
@@ -225,6 +233,17 @@ async fn mock_clients_unpair(
     }
     let uuid = body.get("uuid").and_then(Value::as_str).unwrap_or_default();
     let mut inner = state.inner.lock().unwrap();
+    if inner.fail_unpair {
+        inner.events.push(format!("unpair_failed:{uuid}"));
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": false, "error": "simulated unpair failure" })),
+        );
+    }
+    if inner.lie_on_unpair {
+        inner.events.push(format!("unpair_lied:{uuid}"));
+        return (StatusCode::OK, Json(json!({ "status": true })));
+    }
     let before = inner.clients.len();
     inner.clients.retain(|c| c.uuid != uuid);
     let removed = inner.clients.len() < before;
@@ -244,6 +263,13 @@ async fn mock_clients_disconnect(
     }
     let uuid = body.get("uuid").and_then(Value::as_str).unwrap_or_default();
     let mut inner = state.inner.lock().unwrap();
+    if inner.fail_disconnect {
+        inner.events.push(format!("disconnect_failed:{uuid}"));
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": false, "error": "simulated disconnect failure" })),
+        );
+    }
     let mut disconnected_count = 0u32;
     for client in &mut inner.clients {
         if client.uuid == uuid && client.connected {
@@ -614,19 +640,29 @@ async fn json_rpc_stream_covers_all_12_host_contract_methods() {
 #[test]
 fn dpapi_secret_vault_persists_across_reopen() {
     let dir = std::env::temp_dir().join(format!("lp-dpapi-it-{}", Uuid::new_v4()));
+    #[cfg(target_os = "windows")]
+    {
+        {
+            let vault = WindowsDpapiVault::new(&dir);
+            vault
+                .set_secret("identity_key", b"pkcs8-private-key-material")
+                .expect("store secret");
+        }
+        {
+            let reopened = WindowsDpapiVault::new(&dir);
+            let loaded = reopened
+                .get_secret("identity_key")
+                .expect("load secret")
+                .expect("secret exists");
+            assert_eq!(loaded, b"pkcs8-private-key-material");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
     {
         let vault = WindowsDpapiVault::new(&dir);
-        vault
+        assert!(vault
             .set_secret("identity_key", b"pkcs8-private-key-material")
-            .expect("store secret");
-    }
-    {
-        let reopened = WindowsDpapiVault::new(&dir);
-        let loaded = reopened
-            .get_secret("identity_key")
-            .expect("load secret")
-            .expect("secret exists");
-        assert_eq!(loaded, b"pkcs8-private-key-material");
+            .is_err());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -781,6 +817,357 @@ async fn non_console_session_change_does_not_kill_running_console_engine() {
     let st = manager.status().await.unwrap();
     assert!(st.engine_running);
     assert!(!mock_state.inner.lock().unwrap().quit_called);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn permission_readback_gate_rejects_stubborn_engine_and_verifies_exact_bits() {
+    let (ready, token, mock_state) = spawn_mock_core_engine().await;
+    let tmp = std::env::temp_dir().join(format!("lp-perm-gate-{}", Uuid::new_v4()));
+    let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+        binary_path: None,
+        data_dir: tmp.join("engine"),
+        log_dir: tmp.join("logs"),
+        run_in_session_0_service: false,
+        ..Default::default()
+    }));
+    manager.attach_external_engine(ready, token).await.unwrap();
+    let ctrl = ServiceHostController::new(Arc::clone(&manager));
+
+    // Initial state: client-1 has full_control.
+    assert!(ctrl
+        .verify_client_permission("client-1", LinkPulsePermission::full_control())
+        .await
+        .expect("verify full_control"));
+    assert!(!ctrl
+        .verify_client_permission("client-1", LinkPulsePermission::view_only())
+        .await
+        .expect("verify view_only mismatch"));
+
+    // Simulate a buggy/stubborn engine that returns {"status": true} for /api/clients/update
+    // without actually revoking input permission bits.
+    mock_state.inner.lock().unwrap().ignore_permission_updates = true;
+    let err = ctrl
+        .update_client_permission("client-1", LinkPulsePermission::view_only(), false)
+        .await
+        .expect_err("read-back mismatch MUST fail update_client_permission");
+    assert!(matches!(err, HostControlError::Internal(_)));
+    assert!(!ctrl
+        .verify_client_permission("client-1", LinkPulsePermission::view_only())
+        .await
+        .unwrap());
+
+    // Once the engine honors the write, both update and verify_client_permission pass.
+    mock_state.inner.lock().unwrap().ignore_permission_updates = false;
+    linkpulse_host_win::runtime::enforce_client_permission_with_readback(
+        &ctrl,
+        "client-1",
+        LinkPulsePermission::view_only(),
+        false,
+    )
+    .await
+    .expect("read-back verified view_only update");
+    assert!(ctrl
+        .verify_client_permission("client-1", LinkPulsePermission::view_only())
+        .await
+        .unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn revoke_client_failures_isolate_engine_fail_closed_and_report_degradation() {
+    for mode in ["disconnect_500", "unpair_500", "unpair_lied"] {
+        let (ready, token, mock_state) = spawn_mock_core_engine().await;
+        {
+            let mut inner = mock_state.inner.lock().unwrap();
+            match mode {
+                "disconnect_500" => inner.fail_disconnect = true,
+                "unpair_500" => inner.fail_unpair = true,
+                "unpair_lied" => inner.lie_on_unpair = true,
+                _ => unreachable!(),
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("lp-revoke-iso-{mode}-{}", Uuid::new_v4()));
+        let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+            binary_path: None,
+            data_dir: tmp.join("engine"),
+            log_dir: tmp.join("logs"),
+            run_in_session_0_service: false,
+            ..Default::default()
+        }));
+        manager.attach_external_engine(ready, token).await.unwrap();
+        let ctrl = ServiceHostController::new(Arc::clone(&manager));
+
+        let err = ctrl
+            .revoke_client("client-1")
+            .await
+            .expect_err("revoke failure must return explicit error");
+        assert!(
+            matches!(err, HostControlError::Internal(_)),
+            "mode={mode}: unexpected err={err:?}"
+        );
+
+        let st = ctrl.status().await.expect("status after isolation");
+        assert!(!st.engine_running, "mode={mode}: engine must be stopped");
+        assert!(!st.allow_remote, "mode={mode}: allow_remote must be false");
+        assert_eq!(
+            st.degradation,
+            Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure),
+            "mode={mode}: degradation must report EngineIsolatedAfterRevokeFailure"
+        );
+        assert!(
+            mock_state.inner.lock().unwrap().quit_called,
+            "mode={mode}: engine /api/quit must have been invoked during isolation"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn named_pipe_verify_permission_and_isolate_engine_roundtrip() {
+    use linkpulse_host_win::{
+        serve_named_pipe, WindowsHostControlClient, WindowsHostControlConfig,
+    };
+    use tokio::sync::watch;
+
+    let (ready, token, mock_state) = spawn_mock_core_engine().await;
+    let tmp = std::env::temp_dir().join(format!("lp-win-pipe-iso-{}", Uuid::new_v4()));
+    let manager = Arc::new(EngineProcessManager::new(EngineProcessConfig {
+        binary_path: None,
+        data_dir: tmp.join("engine"),
+        log_dir: tmp.join("logs"),
+        run_in_session_0_service: false,
+        ..Default::default()
+    }));
+    manager.attach_external_engine(ready, token).await.unwrap();
+    let handler: Arc<dyn HostControlContract> = Arc::new(ServiceHostController::new(manager));
+
+    let pipe_name = format!(r"\\.\pipe\LinkPulse.IsoTest.{}", Uuid::new_v4().simple());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let pipe_for_server = pipe_name.clone();
+    let server_handle = tokio::spawn(async move {
+        serve_named_pipe(pipe_for_server, handler, shutdown_rx).await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let client = WindowsHostControlClient::with_config(WindowsHostControlConfig {
+        pipe_name,
+        data_dir: tmp.join("client"),
+        allow_direct_dev_fallback: false,
+        engine_binary_override: None,
+    });
+
+    assert!(client
+        .verify_client_permission("client-1", LinkPulsePermission::full_control())
+        .await
+        .expect("pipe verify full_control"));
+    assert!(!client
+        .verify_client_permission("client-1", LinkPulsePermission::view_only())
+        .await
+        .expect("pipe verify view_only"));
+
+    let isolated = client
+        .isolate_engine("revoke_failed_in_desktop")
+        .await
+        .expect("pipe isolate_engine");
+    assert!(!isolated.engine_running);
+    assert!(!isolated.allow_remote);
+    assert_eq!(
+        isolated.degradation,
+        Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure)
+    );
+    assert!(mock_state.inner.lock().unwrap().quit_called);
+
+    // Subsequent status() reflects sticky isolation degradation until recovery.
+    let status_after = client.status().await.expect("status after pipe isolate");
+    assert_eq!(
+        status_after.degradation,
+        Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure)
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_handle).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn direct_engine_launch_delivers_token_via_stdin_and_acl_file_without_env_and_rejects_legacy_engine() {
+    let tmp = std::env::temp_dir().join(format!("lp-win-token-handoff-{}", Uuid::new_v4()));
+    let data_dir = tmp.join("engine");
+    let log_dir = tmp.join("logs");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
+
+    // 1. Mock loopback server that validates the token captured by the secure test engine script.
+    let captured_token_path = tmp.join("captured_token.txt");
+    let captured_for_srv = captured_token_path.clone();
+    let app = Router::new().route(
+        "/api/status",
+        get(move |headers: HeaderMap| {
+            let token_path = captured_for_srv.clone();
+            async move {
+                let expected = std::fs::read_to_string(&token_path)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if expected.is_empty() || auth != format!("Bearer {expected}") {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "status": false })));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "vdisplay_ready": true,
+                        "encoders": { "h264": true, "hevc": true },
+                        "active_sessions": 0,
+                        "http_port": DEFAULT_LINKPULSE_HTTP_PORT,
+                        "https_port": DEFAULT_LINKPULSE_HTTPS_PORT,
+                        "rtsp_port": DEFAULT_LINKPULSE_RTSP_PORT,
+                        "spki_sha256": "spki-secure-token-handoff-verified"
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Secure fake engine (.cmd):
+    // - Aborts with exit 42 if LINKPULSE_CORE_TOKEN is present in env
+    // - Verifies LINKPULSE_CORE_TOKEN_FILE exists and matches stdin line `LINKPULSE_CORE_TOKEN=<hex>`
+    // - Writes verified token to captured_token_path and prints LINKPULSE_CORE_READY
+    let secure_script = tmp.join("secure-engine.cmd");
+    let script_body = format!(
+        "@echo off\r\n\
+         if defined LINKPULSE_CORE_TOKEN exit /b 42\r\n\
+         if not defined LINKPULSE_CORE_TOKEN_FILE exit /b 43\r\n\
+         set /p FILE_TOKEN=<\"%LINKPULSE_CORE_TOKEN_FILE%\"\r\n\
+         set /p STDIN_LINE=\r\n\
+         if not \"%STDIN_LINE%\"==\"LINKPULSE_CORE_TOKEN=%FILE_TOKEN%\" exit /b 44\r\n\
+         >\"{captured}\" echo %FILE_TOKEN%\r\n\
+         echo LINKPULSE_CORE_READY {{\"port\":{port},\"pid\":9999,\"http_port\":{http},\"https_port\":{https},\"spki_sha256\":\"spki-secure-token-handoff-verified\"}}\r\n\
+         ping -n 6 127.0.0.1 >nul\r\n",
+        captured = captured_token_path.display(),
+        port = mock_port,
+        http = DEFAULT_LINKPULSE_HTTP_PORT,
+        https = DEFAULT_LINKPULSE_HTTPS_PORT,
+    );
+    std::fs::write(&secure_script, script_body).unwrap();
+
+    let manager = EngineProcessManager::new(EngineProcessConfig {
+        binary_path: Some(secure_script),
+        data_dir: data_dir.clone(),
+        log_dir: log_dir.clone(),
+        run_in_session_0_service: false,
+        ready_timeout: std::time::Duration::from_secs(8),
+        ..Default::default()
+    });
+
+    let status = manager
+        .set_allow_remote(true)
+        .await
+        .expect("secure engine reading stdin + ACL token file must start cleanly");
+    assert!(status.engine_running);
+    assert_eq!(
+        status.host_spki_sha256.as_deref(),
+        Some("spki-secure-token-handoff-verified")
+    );
+    // Verify ephemeral token file has been wiped and removed from data_dir.
+    let leftover_secrets: Vec<_> = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.contains(".core-token-") && n.ends_with(".secret"))
+        })
+        .collect();
+    assert!(
+        leftover_secrets.is_empty(),
+        "ephemeral core token file must be wiped & deleted after READY: {leftover_secrets:?}"
+    );
+    manager.shutdown().await;
+
+    // 2. Legacy env-only engine (exits immediately because LINKPULSE_CORE_TOKEN is absent)
+    //    MUST fail closed and report HostDegradationCode::EngineUpgradeRequired.
+    let legacy_script = tmp.join("legacy-env-only-engine.cmd");
+    std::fs::write(
+        &legacy_script,
+        "@echo off\r\nif not defined LINKPULSE_CORE_TOKEN exit /b 1\r\necho LINKPULSE_CORE_READY {\"port\":1,\"pid\":1}\r\n",
+    )
+    .unwrap();
+
+    let legacy_mgr = EngineProcessManager::new(EngineProcessConfig {
+        binary_path: Some(legacy_script),
+        data_dir: tmp.join("legacy-engine"),
+        log_dir: tmp.join("legacy-logs"),
+        run_in_session_0_service: false,
+        ready_timeout: std::time::Duration::from_secs(5),
+        ..Default::default()
+    });
+    let err = legacy_mgr
+        .set_allow_remote(true)
+        .await
+        .expect_err("legacy env-only engine must be refused");
+    assert!(matches!(err, HostControlError::Unavailable(_)));
+    let legacy_st = legacy_mgr.status().await.unwrap();
+    assert!(!legacy_st.engine_running);
+    assert_eq!(
+        legacy_st.degradation,
+        Some(HostDegradationCode::EngineUpgradeRequired)
+    );
+
+    // 3. Engine that emits LINKPULSE_CORE_READY but rejects the secure token with HTTP 401
+    //    MUST also be killed and report HostDegradationCode::EngineUpgradeRequired.
+    let reject_app = Router::new().route(
+        "/api/status",
+        get(|| async { (StatusCode::UNAUTHORIZED, Json(json!({ "status": false }))) }),
+    );
+    let reject_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reject_port = reject_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(reject_listener, reject_app).await.unwrap();
+    });
+
+    let bad_auth_script = tmp.join("bad-auth-engine.cmd");
+    std::fs::write(
+        &bad_auth_script,
+        format!(
+            "@echo off\r\n\
+             echo LINKPULSE_CORE_READY {{\"port\":{reject_port},\"pid\":8888,\"http_port\":{DEFAULT_LINKPULSE_HTTP_PORT},\"https_port\":{DEFAULT_LINKPULSE_HTTPS_PORT},\"spki_sha256\":\"spki-bad\"}}\r\n\
+             ping -n 6 127.0.0.1 >nul\r\n"
+        ),
+    )
+    .unwrap();
+
+    let bad_auth_mgr = EngineProcessManager::new(EngineProcessConfig {
+        binary_path: Some(bad_auth_script),
+        data_dir: tmp.join("bad-auth-engine"),
+        log_dir: tmp.join("bad-auth-logs"),
+        run_in_session_0_service: false,
+        ready_timeout: std::time::Duration::from_secs(5),
+        ..Default::default()
+    });
+    assert!(bad_auth_mgr.set_allow_remote(true).await.is_err());
+    let bad_st = bad_auth_mgr.status().await.unwrap();
+    assert!(!bad_st.engine_running);
+    assert_eq!(
+        bad_st.degradation,
+        Some(HostDegradationCode::EngineUpgradeRequired)
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
