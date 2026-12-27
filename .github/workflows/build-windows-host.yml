@@ -42,6 +42,13 @@ jobs:
       - name: Stage Windows host bundle
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            if (-not (Test-Path $complianceFile) -or (Get-Item $complianceFile).Length -le 0) {
+              throw "COMPLIANCE GATE BLOCKED: Required GPLv3 file '$complianceFile' is missing or empty!"
+            }
+          }
+
           $stage = "dist/LinkPulse-Windows-Host-x64"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -53,6 +60,12 @@ jobs:
           Copy-Item "scripts/windows/3_环境自检.bat" "$stage/3_环境自检.bat"
           Copy-Item "LICENSE" "$stage/LICENSE"
           Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
+
+          foreach ($complianceFile in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            if (-not (Test-Path "$stage/$complianceFile") -or (Get-Item "$stage/$complianceFile").Length -le 0) {
+              throw "COMPLIANCE GATE BLOCKED: Failed to stage required GPLv3 file '$complianceFile'!"
+            }
+          }
 
           $zipPath = "dist/LinkPulse-Windows-Host-x64.zip"
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }

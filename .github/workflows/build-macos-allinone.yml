@@ -38,6 +38,69 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Enforce formal release security and compliance gates
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_FULL: ${{ github.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ inputs.allow_unverified_engine_sha == true && '1' || '0' }}
+        run: |
+          set -euo pipefail
+
+          is_truthy() {
+            case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+              1|true|yes|on) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          IS_FORMAL_RELEASE=0
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$REF_TYPE" == "tag" || "$REF_FULL" == refs/tags/* || "$INPUT_RELEASE_TAG" =~ ^v[0-9] ]]; then
+            IS_FORMAL_RELEASE=1
+          fi
+
+          if [[ "$IS_FORMAL_RELEASE" == "1" ]]; then
+            if is_truthy "$ALLOW_MISSING_ENGINE"; then
+              echo "ERROR: RELEASE GATE BLOCKED — allow_missing_engine is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)!" >&2
+              exit 1
+            fi
+            if is_truthy "$ALLOW_UNVERIFIED_ENGINE_SHA"; then
+              echo "ERROR: RELEASE GATE BLOCKED — allow_unverified_engine_sha is strictly forbidden on formal tag/release builds (allowed ONLY on non-tag workflow_dispatch debug runs)!" >&2
+              exit 1
+            fi
+          fi
+
+          for compliance_file in LICENSE THIRD_PARTY_NOTICES.md; do
+            if [[ ! -s "$compliance_file" ]]; then
+              echo "ERROR: COMPLIANCE GATE BLOCKED — required GPLv3 file '$compliance_file' is missing or empty!" >&2
+              exit 1
+            fi
+          done
+
+          INFO_PLIST_SRC="apps/desktop/src-tauri/Info.plist"
+          if [[ ! -s "$INFO_PLIST_SRC" ]]; then
+            echo "ERROR: COMPLIANCE GATE BLOCKED — required macOS Info.plist missing: $INFO_PLIST_SRC" >&2
+            exit 1
+          fi
+          if grep -q "NSMicrophoneUsageDescription" "$INFO_PLIST_SRC"; then
+            echo "ERROR: COMPLIANCE GATE BLOCKED — $INFO_PLIST_SRC MUST NOT declare NSMicrophoneUsageDescription!" >&2
+            exit 1
+          fi
+
+          ENTITLEMENTS_SRC="apps/desktop/src-tauri/Entitlements.mac.plist"
+          if [[ -f "$ENTITLEMENTS_SRC" ]] && grep -Eq "com\.apple\.security\.device\.(audio-input|microphone)" "$ENTITLEMENTS_SRC"; then
+            echo "ERROR: COMPLIANCE GATE BLOCKED — $ENTITLEMENTS_SRC MUST NOT request microphone/audio-input entitlements!" >&2
+            exit 1
+          fi
+
+          {
+            echo "IS_FORMAL_RELEASE=${IS_FORMAL_RELEASE}"
+            echo "FORMAL_RELEASE=${IS_FORMAL_RELEASE}"
+          } >> "$GITHUB_ENV"
+          echo "Release & compliance gate verified: event=${EVENT_NAME} ref_type=${REF_TYPE} ref=${REF_FULL} is_formal_release=${IS_FORMAL_RELEASE}"
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
@@ -98,10 +161,29 @@ jobs:
           # GITHUB_TOKEN alone is scoped to the current repository.
           GH_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
           ENGINE_TAG: ${{ inputs.engine_release_tag || 'v0.1.0-mac-engine' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_FULL: ${{ github.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           ALLOW_MISSING: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
           ALLOW_UNVERIFIED_SHA: ${{ inputs.allow_unverified_engine_sha == true && '1' || '0' }}
         run: |
           set -euo pipefail
+          IS_FORMAL_RELEASE="${FORMAL_RELEASE:-0}"
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$REF_TYPE" == "tag" || "$REF_FULL" == refs/tags/* || "$INPUT_RELEASE_TAG" =~ ^v[0-9] ]]; then
+            IS_FORMAL_RELEASE=1
+          fi
+          if [[ "$IS_FORMAL_RELEASE" == "1" ]]; then
+            if [[ "$ALLOW_MISSING" == "1" ]]; then
+              echo "ERROR: RELEASE GATE BLOCKED — Formal tag/release builds MUST NOT enable allow_missing_engine!" >&2
+              exit 1
+            fi
+            if [[ "$ALLOW_UNVERIFIED_SHA" == "1" ]]; then
+              echo "ERROR: RELEASE GATE BLOCKED — Formal tag/release builds MUST NOT enable allow_unverified_engine_sha!" >&2
+              exit 1
+            fi
+          fi
+
           ENGINE_STAGE="$PWD/dist/mac-engine"
           mkdir -p "$ENGINE_STAGE"
 
@@ -126,10 +208,10 @@ jobs:
               (cd "$ENGINE_STAGE" && grep "linkpulse-mac-engine-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -)
               echo "Verified SHA-256 via SHA256SUMS.txt"
             else
-              if [[ "$ALLOW_UNVERIFIED_SHA" == "1" ]]; then
-                echo "::warning::External macOS engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because allow_unverified_engine_sha=true was explicitly passed."
+              if [[ "$IS_FORMAL_RELEASE" != "1" && "$EVENT_NAME" == "workflow_dispatch" && "$ALLOW_UNVERIFIED_SHA" == "1" ]]; then
+                echo "::warning::External macOS engine .sha256 / SHA256SUMS.txt missing; continuing ONLY because non-tag workflow_dispatch debug switch allow_unverified_engine_sha=true was explicitly passed."
               else
-                echo "ERROR: Missing linkpulse-mac-engine-arm64.tar.gz.sha256 (or SHA256SUMS.txt) checksum file! Formal builds require strict SHA-256 verification." >&2
+                echo "ERROR: Missing linkpulse-mac-engine-arm64.tar.gz.sha256 (or SHA256SUMS.txt) checksum file! Formal tag/release builds ALWAYS require strict SHA-256 verification." >&2
                 exit 1
               fi
             fi
@@ -144,11 +226,11 @@ jobs:
             echo "engine_bin=$FOUND_BIN" >> "$GITHUB_OUTPUT"
             echo "Downloaded and verified linkpulse-mac-engine ($ENGINE_TAG): $FOUND_BIN"
           else
-            if [[ "$ALLOW_MISSING" == "1" ]]; then
-              echo "WARNING: Could not download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG; continuing with allow_missing_engine=true."
+            if [[ "$IS_FORMAL_RELEASE" != "1" && "$EVENT_NAME" == "workflow_dispatch" && "$ALLOW_MISSING" == "1" ]]; then
+              echo "::warning::Could not download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG; continuing ONLY because non-tag workflow_dispatch debug switch allow_missing_engine=true was explicitly passed."
               echo "engine_bin=" >> "$GITHUB_OUTPUT"
             else
-              echo "ERROR: Failed to download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG. Note: cross-repo downloads require an accessible token (configure secrets.ENGINE_REPO_TOKEN with contents:read on fireworks-chen/linkpulse-engine-mac if private)." >&2
+              echo "ERROR: Failed to download fireworks-chen/linkpulse-engine-mac@$ENGINE_TAG. Formal tag/release builds require a verified engine archive (allow_missing_engine is strictly limited to non-tag workflow_dispatch debug runs)." >&2
               exit 1
             fi
           fi
@@ -188,7 +270,9 @@ jobs:
         id: package_dmg
         env:
           ENGINE_BIN: ${{ steps.fetch_engine.outputs.engine_bin }}
-          ALLOW_MISSING_ENGINE: ${{ inputs.allow_missing_engine == true && '1' || '0' }}
+          FORMAL_RELEASE: ${{ env.FORMAL_RELEASE }}
+          ALLOW_MISSING_ENGINE: ${{ env.FORMAL_RELEASE == '1' && '0' || (inputs.allow_missing_engine == true && '1' || '0') }}
+          ALLOW_UNVERIFIED_ENGINE_SHA: ${{ env.FORMAL_RELEASE == '1' && '0' || (inputs.allow_unverified_engine_sha == true && '1' || '0') }}
           ENTITLEMENTS_PATH: ${{ github.workspace }}/apps/desktop/src-tauri/Entitlements.mac.plist
           OUT_DMG: ${{ github.workspace }}/dist/LinkPulse-macOS-arm64.dmg
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -221,6 +305,7 @@ jobs:
           INPUT_TAG: ${{ inputs.release_tag }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          ENGINE_BIN: ${{ steps.fetch_engine.outputs.engine_bin }}
           SIGN_STATUS: ${{ steps.package_dmg.outputs.sign_status }}
           NOTARIZATION_STATUS: ${{ steps.package_dmg.outputs.notarization_status }}
           SIGN_MODE_LABEL: ${{ steps.package_dmg.outputs.sign_mode_label }}
@@ -242,6 +327,11 @@ jobs:
             else
               TAG="mac-allinone-latest"
             fi
+          fi
+
+          if [[ ("${IS_FORMAL_RELEASE:-0}" == "1" || "$TAG" =~ ^v[0-9]) && -z "$ENGINE_BIN" ]]; then
+            echo "ERROR: RELEASE GATE BLOCKED — Refusing to publish formal release '$TAG' without a SHA-256 verified bundled linkpulse-mac-engine!" >&2
+            exit 1
           fi
 
           DMG_PATH="dist/LinkPulse-macOS-arm64.dmg"

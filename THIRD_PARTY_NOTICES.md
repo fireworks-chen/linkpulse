@@ -1,26 +1,27 @@
 # Third-Party Notices and Open Source Licenses — 瞬连 LinkPulse
 
-This document provides copyright notices, license terms, provenance, and GNU GPL v3
-Corresponding Source offers for **瞬连 LinkPulse** and all third-party / bundled open-source
-components distributed in LinkPulse Windows and macOS installers.
+This document provides copyright notices, license terms, provenance, driver manifest disclosures,
+and GNU GPL v3 Corresponding Source offers for **瞬连 LinkPulse** and all third-party / bundled
+open-source components distributed in LinkPulse Windows and macOS installers (as well as FFI and
+mobile client source trees governed by pre-distribution compliance review).
 
 ---
 
-## 1. 瞬连 LinkPulse (Primary Application & Services)
+## 1. 瞬连 LinkPulse (Primary Application, Services & FFI)
 
 - **Repository**: <https://github.com/fireworks-chen/linkpulse>
 - **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`), see bundled `LICENSE`.
 - **Combined Distribution Notice**: Official LinkPulse all-in-one binary distributions bundle
-  components licensed under `GPL-3.0-only` (such as the headless streaming engines derived from
-  Apollo / Sunshine) and `GPLv3` (FFmpeg 7.1.1 shared decoder libraries). Accordingly, the combined
-  binary distribution as a whole is conveyed under the **GNU General Public License version 3
-  (GPL-3.0)**.
+  components licensed under `GPL-3.0-only` (the headless streaming engines derived from Apollo /
+  Sunshine) and `GPL-3.0` (Windows-bundled FFmpeg 7.1.1 shared decoder libraries). Accordingly,
+  each combined binary distribution as a whole is conveyed under the **GNU General Public License
+  version 3 (`GPL-3.0`)**.
 - **No Warranty**: Distributed WITHOUT ANY WARRANTY; without even the implied warranty of
   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE (GPL-3.0 §§15–16).
 
 ---
 
-## 2. Bundled Headless Streaming Engines (GPL-3.0-only)
+## 2. Bundled Headless Streaming Engines (GPL-3.0-only) & Corresponding Source Delivery
 
 ### 2.1 Windows Headless Streaming Engine (`linkpulse-engine.exe`)
 - **Corresponding Source Repository**: <https://github.com/fireworks-chen/linkpulse-engine-win>
@@ -34,20 +35,31 @@ components distributed in LinkPulse Windows and macOS installers.
 - **Corresponding Source Repository**: <https://github.com/fireworks-chen/linkpulse-engine-mac>
 - **Upstream Project**:
   - **LizardByte / Sunshine** (<https://github.com/LizardByte/Sunshine>) — GNU General Public License v3.0 only (`GPL-3.0-only`)
-- **Modifications**: Apple Silicon (`arm64`, macOS 25+) headless ScreenCaptureKit + VideoToolbox +
-  Core Audio Process Tap host engine embedded inside `LinkPulse.app/Contents/MacOS/`.
+- **Modifications**: Apple Silicon (`arm64`, macOS 25+ / macOS 26 Tahoe) headless ScreenCaptureKit +
+  VideoToolbox + Core Audio Process Tap host engine embedded inside `LinkPulse.app/Contents/MacOS/`.
+  System audio capture uses native Core Audio Process Tap with **zero virtual audio drivers** and
+  **zero microphone permission (`NSMicrophoneUsageDescription` is strictly forbidden)**.
 
-### 2.3 Written Offer for Corresponding Source (GNU GPL v3 §6)
+### 2.3 Mandatory Corresponding Source Delivery & Written Offer (GNU GPL v3 §6)
 
-In accordance with **GNU General Public License Version 3, Section 6(b) and Section 6(d)**:
+In accordance with **GNU General Public License Version 3, Section 6(b) and Section 6(d)**, every
+official Windows and macOS binary release MUST satisfy all of the following Corresponding Source
+and integrity requirements:
 
-1. **Free Network Download (§6(d))**: Complete machine-readable Corresponding Source for LinkPulse
-   and its bundled GPL-covered streaming engines — matching every released commit and version tag,
-   including build scripts and packaging definitions — is publicly available free of charge at:
+1. **Exact Version-Matched Corresponding Source (§6(d))**: Complete machine-readable Corresponding
+   Source for LinkPulse, the external Windows/macOS GPL-3.0-only streaming engines, and Windows
+   FFmpeg 7.1.1 — matching every released commit and version tag, including build scripts, CMake/Cargo
+   definitions, NSIS/DMG packaging scripts, and interface files — is publicly available free of charge at:
    - LinkPulse monorepo: <https://github.com/fireworks-chen/linkpulse>
    - Windows engine source: <https://github.com/fireworks-chen/linkpulse-engine-win>
    - macOS engine source: <https://github.com/fireworks-chen/linkpulse-engine-mac>
-2. **Three-Year Written Offer (§6(b))**: For at least **three (3) years** from the date you
+   - FFmpeg 7.1.1 source & build references: Section 4 below
+2. **Mandatory In-Package License & Notice Bundling**: Every Windows installer, Windows host bundle,
+   and macOS `.app`/`.dmg` bundle MUST include verbatim `LICENSE` and `THIRD_PARTY_NOTICES.md`
+   (and on Windows, `FFMPEG-LICENSE.txt` and `FFMPEG-README.txt`). Formal tag releases enforce
+   mandatory SHA-256 verification of all external engine archives and FFmpeg archives with zero
+   silent bypasses.
+3. **Three-Year Written Offer (§6(b))**: For at least **three (3) years** from the date you
    received a LinkPulse binary distribution (and for as long as LinkPulse provides updates or
    support for that release), LinkPulse Contributors offer to provide any third party who possesses
    the object code with a complete machine-readable copy of the Corresponding Source for all
@@ -61,16 +73,19 @@ In accordance with **GNU General Public License Version 3, Section 6(b) and Sect
 
 ## 3. Moonlight Streaming Protocol Libraries (`moonlight-common-c`)
 
-- **Component**: `moonlight-common-c` (bundled in `third_party/moonlight-common-c`)
+- **Component**: `moonlight-common-c` (vendored unmodified in `third_party/moonlight-common-c`)
 - **Upstream Repository**: <https://github.com/moonlight-stream/moonlight-common-c>
 - **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+- **Patch Hygiene**: `third_party/moonlight-common-c` carries **0 custom C network-layer patches**;
+  all LinkPulse signaling, authentication, HTTP/2/TLS host-bus, and session orchestration live in
+  Rust workspace crates.
 - **Subcomponents included inside `moonlight-common-c`**:
   - **ENet** (custom Moonlight fork, `third_party/moonlight-common-c/enet`) — MIT License
   - **nanors** Reed-Solomon FEC (`third_party/moonlight-common-c/nanors`) — ISC / MIT License
 
 ---
 
-## 4. FFmpeg 7.1.1 Shared Decoder Libraries (Windows Installer Only)
+## 4. FFmpeg 7.1.1 Shared Decoder Libraries (Windows Installer Only — GPL-3.0)
 
 The Windows all-in-one installer bundles unmodified precompiled shared libraries from FFmpeg 7.1.1
 (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`, `swscale-8.dll`) to enable hardware
@@ -85,64 +100,148 @@ D3D11VA HEVC 8/10-bit and AV1 decoding on clean Windows installations.
     (<https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1>)
   - Archive: `ffmpeg-7.1.1-full_build-shared.zip`
   - Pinned SHA-256: `9F28727E8B472A04C1D2E520AAA425DCA82721B995139B35710091130EA6E699`
-- **Corresponding Source Acquisition**:
+- **Corresponding Source Delivery Requirements (GPL-3.0 §6)**:
   - Official FFmpeg 7.1.1 source tarball: <https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz>
   - Official FFmpeg Git repository (tag `n7.1.1`): <https://git.ffmpeg.org/ffmpeg.git>
-  - GyanD build configuration, patches, and library source references:
+  - GyanD build configuration, patches, and third-party codec source references:
     <https://github.com/GyanD/codexffmpeg> and the bundled `FFMPEG-README.txt` /
     `FFMPEG-LICENSE.txt` installed in the LinkPulse application directory.
+  - Because LinkPulse redistributes these `GPL-3.0` FFmpeg binaries in its Windows installer, the
+    FFmpeg 7.1.1 Corresponding Source is also covered by LinkPulse's Section 2.3 three-year Written
+    Offer alongside the upstream archives above.
 - **Compliance Notice**: LinkPulse dynamically loads these FFmpeg shared libraries at runtime and
   distributes the verbatim `FFMPEG-LICENSE.txt` and `FFMPEG-README.txt` from the upstream GyanD
   archive alongside the DLLs.
 
 ---
 
-## 5. SudoVDA Virtual Display Driver & `nefconc.exe` (Windows Installer Only)
+## 5. Driver Manifest Audit: Optional Windows SudoVDA & Prohibited Third-Party Drivers
 
-- **SudoVDA Virtual Display Driver** (`SudoVDA.inf`, `SudoVDA.dll`, `sudovda.cat`)
+### 5.1 SudoVDA Virtual Display Driver & `nefconc.exe` (Windows Installer Only — Optional)
+- **Platform Scope & Default State**: **Windows-only optional component (`Section /o` in
+  `scripts/windows/installer.nsi`, unchecked by default)**. SudoVDA is NEVER bundled on macOS, iOS,
+  or Android. Users who leave SudoVDA unchecked continue using physical displays normally.
+- **SudoVDA Virtual Display Driver** (`SudoVDA.inf`, `SudoVDA.dll`, `sudovda.cat`, `sudovda.cer`)
   - **Upstream**: [ClassicOldSong/SudoVDA](https://github.com/ClassicOldSong/SudoVDA) / Apollo Virtual Display Driver
   - **License**: MIT License (and upstream virtual display driver attributions)
-  - **Integrity**: Bundled byte-for-byte unmodified to preserve its Authenticode / WHQL signature.
+  - **Signing & Trust Disclosure (非微软签名 / Self-Signed)**: SudoVDA is signed by the upstream
+    open-source SudoMaker **self-signed code-signing certificate (`CN=sudovda@su.mk`)** — it is
+    **NOT Microsoft-signed (非微软签名) and NOT WHQL-certified**. It loads on Windows 11 with
+    Secure Boot enabled (without Test Signing mode) because it is a user-mode UMDF 2.25
+    (`IddCx0102`) display driver whose inbox kernel reflector (`WUDFRd.sys`) is Microsoft-signed.
+  - **Integrity & Clean Uninstall**: The upstream SudoVDA files are bundled byte-for-byte unmodified
+    to preserve their `CN=sudovda@su.mk` signature integrity. When (and only when) a user explicitly
+    checks the optional `SEC_SUDOVDA` installer component, `LinkPulseService` verifies the
+    `CN=sudovda@su.mk` certificate fingerprint before importing/registering the driver, and
+    `Uninstall.exe` invokes `--cleanup-sudovda-cert` to remove imported certificates on uninstall.
 - **nefconc (`nefconc.exe`)**
   - **Upstream**: [nefarius/nefcon](https://github.com/nefarius/nefcon)
   - **License**: BSD-3-Clause License
 
----
-
-## 6. Core Rust Open-Source Components
-
-LinkPulse desktop, host service, native player, and signaling server crates depend on open-source
-Rust packages (complete dependency graph recorded in `Cargo.lock`), including:
-
-| Component | License | Upstream |
-| --- | --- | --- |
-| Tauri (`tauri`, `tauri-build`, `tauri-plugin-single-instance`) | MIT OR Apache-2.0 | <https://github.com/tauri-apps/tauri> |
-| Tokio (`tokio`) | MIT | <https://github.com/tokio-rs/tokio> |
-| Axum (`axum`, `tower-http`) | MIT | <https://github.com/tokio-rs/axum> |
-| Reqwest (`reqwest`) | MIT OR Apache-2.0 | <https://github.com/seanmonstar/reqwest> |
-| Rustls (`rustls`, `tokio-rustls`, `webpki-roots`) | Apache-2.0 OR ISC OR MIT | <https://github.com/rustls/rustls> |
-| Ring (`ring`) | ISC / OpenSSL / BoringSSL | <https://github.com/briansmith/ring> |
-| OpenSSL (`openssl`, `openssl-sys` vendored OpenSSL 3) | Apache-2.0 | <https://github.com/openssl/openssl> |
-| Serde (`serde`, `serde_json`) | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
-| Windows bindings (`windows`, `windows-core`, `windows-service`) | MIT OR Apache-2.0 | <https://github.com/microsoft/windows-rs> |
-| Rusqlite & bundled SQLite (`rusqlite`, `libsqlite3-sys`) | MIT / Public Domain | <https://github.com/rusqlite/rusqlite> |
-| mDNS-SD (`mdns-sd`) | MIT OR Apache-2.0 | <https://github.com/keepsimple1/mdns-sd> |
-| Mousiki pure-Rust Opus decoder (`mousiki`) | MIT / BSD-3-Clause | <https://crates.io/crates/mousiki> |
-| Cryptography & Auth (`argon2`, `jsonwebtoken`, `sha2`) | MIT OR Apache-2.0 | <https://github.com/RustCrypto> |
-| Utilities (`chrono`, `uuid`, `thiserror`, `tracing`, `if-addrs`, `window-vibrancy`) | MIT OR Apache-2.0 | <https://crates.io> |
+### 5.2 Strictly Prohibited Third-Party & Proprietary Drivers
+LinkPulse **strictly prohibits bundling, downloading, silently installing, or embedding packaging
+logic** for any of the following drivers across all platforms:
+- **`ViGEmBus`** (virtual gamepad kernel driver) — **PROHIBITED**
+- **`VB-Cable` / `VBCABLE`** (proprietary virtual audio cable driver) — **PROHIBITED**
+- **Steam proprietary audio drivers** (`Steam Streaming Speakers`, `Steam Streaming Microphone`, or
+  any Valve proprietary audio driver) — **PROHIBITED**
+- Any other closed-source/proprietary kernel driver or virtual audio driver — **PROHIBITED**
 
 ---
 
-## 7. Core JavaScript / TypeScript Frontend Components
+## 6. Mobile / FFI Pre-Distribution GPLv3 Compliance Gate
 
-The LinkPulse desktop user interface (`apps/desktop`) uses open-source frontend packages (complete
-dependency lockfile in `pnpm-lock.yaml`), including:
+LinkPulse includes a frozen Rust C-ABI FFI crate (`crates/linkpulse-ffi`, header
+`crates/linkpulse-ffi/include/linkpulse_ffi.h`) and native mobile controller projects (`apps/ios`,
+`apps/android`).
 
-| Component | License | Upstream |
+- **Mandatory Pre-Distribution Review**: See [`docs/compliance/ios_gplv3_review.md`](docs/compliance/ios_gplv3_review.md)
+  (`PRE_DISTRIBUTION_REVIEW_REQUIRED`).
+- **Combined Work Reality**: Linking `linkpulse-core` / `moonlight-common-c` (`GPL-3.0-or-later`)
+  into a mobile application across a C-ABI or JNI FFI boundary creates a single Combined Work under
+  GPLv3; an FFI layer does **not** exempt the application from GPLv3 §6/§7 obligations or resolve
+  Apple App Store FairPlay DRM / further-restriction conflicts.
+- **Distribution Hold**: **No binary distribution to any public app store or external channel**
+  (including Apple App Store, TestFlight, AltStore/sideloaded IPA, Apple Enterprise/Ad-Hoc, Google
+  Play, or GitHub Releases APK) is permitted until channel-by-channel compliance review and written
+  sign-off is completed in accordance with `docs/compliance/ios_gplv3_review.md`.
+
+---
+
+## 7. Core Rust Open-Source Components (Wave 0–Wave 2 Audit)
+
+All direct Rust dependencies used across the LinkPulse workspace (`Cargo.toml` / `Cargo.lock`) are
+**permissive open-source licenses compatible with GNU GPL-3.0**. Transitive dependencies locked in
+`Cargo.lock` have also been audited and consist exclusively of GPL-3.0-compatible permissive
+licenses (MIT, Apache-2.0, ISC, BSD-2/3-Clause, Zlib, BSL-1.0, CDLA-Permissive-2.0, Unicode-3.0,
+Unlicense, CC0-1.0, 0BSD) plus five transitive Tauri/CSS crates under `MPL-2.0` (compatible with
+GPL-3.0 under MPL-2.0 §3.3), with zero GPL-2.0-only or proprietary dependencies.
+
+### 7.1 TLS, Certificates, HTTP/2 Transport, Signaling & Host-Bus Crates (Wave 0–Wave 2)
+
+| Component | SPDX License | Upstream |
 | --- | --- | --- |
-| React & React DOM (`react`, `react-dom`) | MIT | <https://github.com/facebook/react> |
-| `@tauri-apps/api` | MIT OR Apache-2.0 | <https://github.com/tauri-apps/tauri> |
-| Motion (`motion`) | MIT | <https://github.com/motiondivision/motion> |
-| Material Symbols (`material-symbols`) | Apache-2.0 | <https://github.com/google/material-design-icons> |
-| `uqr` | MIT | <https://github.com/unjs/uqr> |
-| Vite (`vite`), TypeScript (`typescript`), Tailwind CSS (`tailwindcss`) | MIT / Apache-2.0 | Respective upstream projects |
+| `rustls` | `Apache-2.0 OR ISC OR MIT` | <https://github.com/rustls/rustls> |
+| `tokio-rustls` | `MIT OR Apache-2.0` | <https://github.com/rustls/tokio-rustls> |
+| `rustls-pemfile` | `Apache-2.0 OR ISC OR MIT` | <https://github.com/rustls/pemfile> |
+| `rcgen` | `MIT OR Apache-2.0` | <https://github.com/rustls/rcgen> |
+| `webpki-roots` | `CDLA-Permissive-2.0` | <https://github.com/rustls/webpki-roots> |
+| `hyper` | `MIT` | <https://github.com/hyperium/hyper> |
+| `hyper-util` | `MIT` | <https://github.com/hyperium/hyper-util> |
+| `h2` | `MIT` | <https://github.com/hyperium/h2> |
+| `http` | `MIT OR Apache-2.0` | <https://github.com/hyperium/http> |
+| `http-body-util` | `MIT` | <https://github.com/hyperium/http-body> |
+| `tokio-tungstenite` | `MIT` | <https://github.com/snapview/tokio-tungstenite> |
+
+### 7.2 Host Tools & System Integration Crates (Wave 0–Wave 2)
+
+| Component | SPDX License | Upstream |
+| --- | --- | --- |
+| `portable-pty` | `MIT` | <https://github.com/wez/wezterm> |
+| `arboard` | `MIT OR Apache-2.0` | <https://github.com/1Password/arboard> |
+| `windows`, `windows-core` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
+| `windows-service` | `MIT OR Apache-2.0` | <https://github.com/mullvad/windows-service-rs> |
+| `window-vibrancy` | `Apache-2.0 OR MIT` | <https://github.com/tauri-apps/tauri-plugin-vibrancy> |
+| `mdns-sd` | `Apache-2.0 OR MIT` | <https://github.com/keepsimple1/mdns-sd> |
+| `if-addrs` | `MIT OR BSD-3-Clause` | <https://github.com/messense/if-addrs> |
+| `hostname` | `MIT` | <https://github.com/djc/hostname> |
+| `mac_address` | `MIT OR Apache-2.0` | <https://github.com/repnop/mac_address> |
+
+### 7.3 Desktop Runtime, Networking, Crypto, Storage & Core Utilities
+
+| Component | SPDX License | Upstream |
+| --- | --- | --- |
+| Tauri (`tauri`, `tauri-build`, `tauri-plugin-single-instance`) | `Apache-2.0 OR MIT` | <https://github.com/tauri-apps/tauri> |
+| Tokio (`tokio`) | `MIT` | <https://github.com/tokio-rs/tokio> |
+| Axum & Tower HTTP (`axum`, `tower-http`) | `MIT` | <https://github.com/tokio-rs/axum> |
+| Reqwest (`reqwest`) | `MIT OR Apache-2.0` | <https://github.com/seanmonstar/reqwest> |
+| Ring (`ring`) | `Apache-2.0 AND ISC` | <https://github.com/briansmith/ring> |
+| OpenSSL bindings (`openssl`, `openssl-sys`, vendored OpenSSL 3) | `Apache-2.0` / `MIT` | <https://github.com/rust-openssl/rust-openssl> / <https://github.com/openssl/openssl> |
+| Cryptography & Auth (`argon2`, `sha2`) | `MIT OR Apache-2.0` | <https://github.com/RustCrypto> |
+| JWT (`jsonwebtoken`) | `MIT` | <https://github.com/Keats/jsonwebtoken> |
+| Rusqlite & bundled SQLite (`rusqlite`, `libsqlite3-sys`) | `MIT` / Public Domain | <https://github.com/rusqlite/rusqlite> |
+| Mousiki pure-Rust Opus decoder (`mousiki`) | `MIT` | <https://github.com/cijiugechu/mousiki> |
+| Serialization (`serde`, `serde_json`) | `MIT OR Apache-2.0` | <https://github.com/serde-rs/serde> |
+| Async & Byte Buffers (`bytes`, `base64`, `futures-util`, `async-trait`) | `MIT` / `MIT OR Apache-2.0` | <https://crates.io> |
+| Diagnostics & Build (`chrono`, `uuid`, `thiserror`, `tracing`, `tracing-subscriber`, `cc`) | `MIT` / `MIT OR Apache-2.0` | <https://crates.io> |
+
+---
+
+## 8. Core JavaScript / TypeScript Frontend & Test Components (Wave 0–Wave 2 Audit)
+
+The LinkPulse desktop user interface (`apps/desktop`) depends exclusively on permissive open-source
+frontend runtime and test packages (complete dependency graph recorded in `pnpm-lock.yaml`), all
+compatible with `GPL-3.0`:
+
+| Component | SPDX License | Upstream |
+| --- | --- | --- |
+| React & React DOM (`react`, `react-dom`) | `MIT` | <https://github.com/facebook/react> |
+| Tauri JS API & CLI (`@tauri-apps/api`, `@tauri-apps/cli`) | `Apache-2.0 OR MIT` | <https://github.com/tauri-apps/tauri> |
+| Darwin UI (`@pikoloo/darwin-ui`) | `MIT` | <https://github.com/surajmandalcell/darwin-ui> |
+| Lucide Icons (`lucide-react`) | `ISC` | <https://github.com/lucide-icons/lucide> |
+| Motion (`motion`) | `MIT` | <https://github.com/motiondivision/motion> |
+| Material Symbols (`material-symbols`) | `Apache-2.0` | <https://github.com/marella/material-symbols> |
+| `uqr` | `MIT` | <https://github.com/unjs/uqr> |
+| Vitest (`vitest`, dev/test runner) | `MIT` | <https://github.com/vitest-dev/vitest> |
+| Vite (`vite`), Tailwind CSS (`tailwindcss`, `@tailwindcss/forms`), PostCSS (`postcss`, `autoprefixer`) | `MIT` | Respective upstream projects |
+| TypeScript (`typescript`) | `Apache-2.0` | <https://github.com/microsoft/TypeScript> |
