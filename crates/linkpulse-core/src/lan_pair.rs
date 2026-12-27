@@ -13,26 +13,36 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use linkpulse_proto::{
     DeviceOs, EncryptedOtpEnvelope, HostCapabilities, LanHostBanner, LanPairDecision,
     LanPairRequest, LanPairRequestResponse, LanPairStatus, LanPairStatusResponse, LanRedeemRequest,
     LanRedeemResponse, LanTrustCodeTicket, LinkPulsePermission, PermissionPreset, RemoteAuthPolicy,
-    DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
-    HOST_CONTRACT_VERSION,
+    BUS_ALPN_H2, DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
+    DEFAULT_LINKPULSE_LAN_CTRL_PORT, HOST_CONTRACT_VERSION,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
 use crate::{
     auth_policy::{AccountDirectoryProvider, AuthDecision, AuthGate, AuthGateError},
+    foundation::tls::{
+        extract_peer_spki_sha256, normalize_spki_sha256, parse_identity_cert_and_key,
+        tls_server_name, verify_spki_sha256_constant_time, verify_tls13_h2_negotiated,
+        BusTlsClientConfig, BusTlsServerConfig,
+    },
     host_control::{HostControlContract, HostControlError},
     trust_store::{
         compute_spki_sha256_id_from_cert_pem, TrustOrigin, TrustStore, TrustedControllerRecord,
@@ -83,8 +93,87 @@ pub enum LanPairError {
     Cipher(String),
     #[error("局域网配对网络请求失败: {0}")]
     Network(String),
+    #[error("对端证书 SPKI 指纹校验失败（疑似中间人攻击）: {0}")]
+    SpkiMismatch(String),
     #[error("对端拒绝请求 ({status}): {message}")]
     Remote { status: u16, message: String },
+}
+
+/// Parsed `linkpulse://pair?...` QR payload with strictly validated full SPKI SHA-256 fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPairQrUri {
+    pub host_device_id: String,
+    pub host: String,
+    pub port: u16,
+    pub code: String,
+    pub host_spki_sha256: String,
+}
+
+/// Parses a `linkpulse://pair?v=1&id=...&host=...&port=...&code=...&fp=...` QR URI and enforces
+/// presence of a complete 64-hex SPKI SHA-256 fingerprint (`fp`) before any pairing request is sent.
+pub fn parse_pair_qr_uri(qr_uri: &str) -> Result<ParsedPairQrUri, LanPairError> {
+    let trimmed = qr_uri.trim();
+    let query = trimmed
+        .strip_prefix("linkpulse://pair?")
+        .ok_or_else(|| LanPairError::InvalidRequest("配对二维码 URI 格式无效".to_string()))?;
+
+    let mut host_device_id = None;
+    let mut host = None;
+    let mut port = None;
+    let mut code = None;
+    let mut fp = None;
+
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "id" => host_device_id = Some(v.trim().to_string()),
+            "host" => host = Some(v.trim().to_string()),
+            "port" => {
+                let parsed = v.trim().parse::<u16>().map_err(|_| {
+                    LanPairError::InvalidRequest("配对二维码端口字段无效".to_string())
+                })?;
+                if parsed == 0 {
+                    return Err(LanPairError::InvalidRequest(
+                        "配对二维码端口不能为 0".to_string(),
+                    ));
+                }
+                port = Some(parsed);
+            }
+            "code" => code = Some(normalize_trust_code(v)),
+            "fp" => fp = Some(v.trim().to_string()),
+            _ => {}
+        }
+    }
+
+    let host_device_id = host_device_id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LanPairError::InvalidRequest("配对二维码缺少主机设备标识 id".to_string()))?;
+    let host = host
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LanPairError::InvalidRequest("配对二维码缺少主机地址 host".to_string()))?;
+    let port = port
+        .ok_or_else(|| LanPairError::InvalidRequest("配对二维码缺少端口 port".to_string()))?;
+    let code = code
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| LanPairError::InvalidRequest("配对二维码缺少 6 位信任码 code".to_string()))?;
+    let raw_fp = fp.filter(|s| !s.is_empty()).ok_or_else(|| {
+        LanPairError::InvalidRequest(
+            "配对二维码缺少服务端 SPKI 指纹 fp，拒绝在未验指纹前发送信任码".to_string(),
+        )
+    })?;
+    let host_spki_sha256 = normalize_spki_sha256(&raw_fp).map_err(|err| {
+        LanPairError::InvalidRequest(format!("配对二维码 SPKI 指纹无效: {err}"))
+    })?;
+
+    Ok(ParsedPairQrUri {
+        host_device_id,
+        host,
+        port,
+        code,
+        host_spki_sha256,
+    })
 }
 
 /// Computes the deterministic 6-digit Short Authentication String (SAS) shown on both
@@ -808,6 +897,182 @@ impl LanPairingServer {
             account_provider,
             incoming_tx,
         )
+    }
+
+    /// Starts the LAN pairing server over strict **TLS 1.3 + ALPN `h2`** on
+    /// `0.0.0.0:{preferred_port}` (falling back to an ephemeral port if occupied).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_tls(
+        preferred_port: u16,
+        tls: BusTlsServerConfig,
+        meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let listener = match TcpListener::bind(("0.0.0.0", preferred_port)).await {
+            Ok(l) => l,
+            Err(err) if preferred_port != 0 => {
+                tracing::warn!(
+                    preferred_port,
+                    error = %err,
+                    "TLS LAN pairing control port busy; falling back to ephemeral port"
+                );
+                TcpListener::bind("0.0.0.0:0")
+                    .await
+                    .map_err(|e| LanPairError::Unavailable(e.to_string()))?
+            }
+            Err(err) => return Err(LanPairError::Unavailable(err.to_string())),
+        };
+        Self::start_tls_with_listener(
+            listener,
+            tls,
+            meta,
+            trust_store,
+            host_control,
+            cipher,
+            account_provider,
+            incoming_tx,
+        )
+    }
+
+    /// Binds a strict **TLS 1.3 + ALPN `h2`** LAN pairing server to an exact [`SocketAddr`].
+    ///
+    /// Clients connecting via [`redeem_lan_trust_code_pinned`] verify this server's SPKI SHA-256
+    /// during the TLS 1.3 handshake before a single byte of the trust code is sent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_tls(
+        bind_addr: SocketAddr,
+        tls: BusTlsServerConfig,
+        meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|err| LanPairError::Unavailable(err.to_string()))?;
+        Self::start_tls_with_listener(
+            listener,
+            tls,
+            meta,
+            trust_store,
+            host_control,
+            cipher,
+            account_provider,
+            incoming_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_tls_with_listener(
+        listener: TcpListener,
+        tls: BusTlsServerConfig,
+        mut meta: LanPairHostMetadata,
+        trust_store: Arc<TrustStore>,
+        host_control: Arc<dyn HostControlContract>,
+        cipher: Option<Arc<dyn OtpEnvelopeCipher>>,
+        account_provider: Option<Arc<dyn AccountDirectoryProvider>>,
+        incoming_tx: Option<mpsc::UnboundedSender<LanPairIncomingEvent>>,
+    ) -> Result<Arc<Self>, LanPairError> {
+        let (_, _, cert_spki) = parse_identity_cert_and_key(&tls.identity)
+            .map_err(|err| LanPairError::InvalidRequest(err.to_string()))?;
+        if !meta.host_spki_sha256.trim().is_empty()
+            && !verify_spki_sha256_constant_time(&meta.host_spki_sha256, &cert_spki)
+        {
+            return Err(LanPairError::InvalidRequest(
+                "配对元数据 host_spki_sha256 与 TLS 服务端证书指纹不一致".to_string(),
+            ));
+        }
+        meta.host_spki_sha256 = cert_spki;
+
+        let rustls_cfg = tls
+            .build_server_config()
+            .map_err(|err| LanPairError::Unavailable(err.to_string()))?;
+        let acceptor = TlsAcceptor::from(rustls_cfg);
+
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| LanPairError::Unavailable(err.to_string()))?;
+        meta.lan_ctrl_port = local_addr.port();
+        meta.capabilities.lan_ctrl_port = local_addr.port();
+        meta.capabilities.stream_http_port = meta.stream_http_port;
+        meta.capabilities.stream_https_port = meta.stream_https_port;
+
+        let cipher = cipher.unwrap_or_else(|| Arc::new(Sha256StreamOtpCipher::new()));
+        let state = Arc::new(LanPairState {
+            inner: RwLock::new(PairingInner {
+                meta,
+                account_provider,
+                requests: HashMap::new(),
+                trust_codes: HashMap::new(),
+                pending_promotions: HashMap::new(),
+                redeem_limiter: FailureTracker::default(),
+                ip_rate_limiters: HashMap::new(),
+                spki_rate_limiters: HashMap::new(),
+                ip_failure_limiters: HashMap::new(),
+                spki_failure_limiters: HashMap::new(),
+            }),
+            trust_store,
+            host_control,
+            cipher,
+            incoming_tx,
+        });
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let state_loop = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let (tcp_stream, peer_addr) = match accept_res {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "TLS LAN pairing accept failed");
+                                continue;
+                            }
+                        };
+                        let _ = tcp_stream.set_nodelay(true);
+                        let acceptor_c = acceptor.clone();
+                        let state_c = Arc::clone(&state_loop);
+                        tokio::spawn(async move {
+                            let Ok(tls_stream) = acceptor_c.accept(tcp_stream).await else {
+                                return;
+                            };
+                            if verify_tls13_h2_negotiated(tls_stream.get_ref().1).is_err() {
+                                return;
+                            }
+                            let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let st = Arc::clone(&state_c);
+                                async move {
+                                    Ok::<_, std::convert::Infallible>(
+                                        dispatch_tls_h2_pair_request(st, peer_addr, req).await,
+                                    )
+                                }
+                            });
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(tls_stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        tracing::info!(%local_addr, "Started LinkPulse TLS 1.3 + HTTP/2 LAN pairing control server");
+
+        Ok(Arc::new(Self {
+            local_addr,
+            state,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            task: Mutex::new(Some(task)),
+        }))
     }
 
     fn start_with_listener(
@@ -2040,7 +2305,13 @@ pub async fn poll_lan_pair_status(
     decode_lan_response(resp).await
 }
 
-/// Redeems a host-issued 6-digit trust code / QR URI via `POST /lp/v1/pair/redeem` (`.no_proxy()`).
+/// Redeems a host-issued 6-digit trust code / QR URI via legacy plaintext `POST /lp/v1/pair/redeem` (`.no_proxy()`).
+///
+/// **Security warning**: This legacy compatibility function does NOT verify the server's TLS SPKI
+/// fingerprint prior to transmitting `req.code`. Whenever a host SPKI fingerprint is known (e.g.
+/// from QR `fp=` or TrustStore), callers MUST use [`redeem_lan_trust_code_pinned`] so that the
+/// server's TLS 1.3 certificate SPKI is verified in constant time BEFORE any trust code bytes leave
+/// the controller.
 pub async fn redeem_lan_trust_code(
     host: &str,
     lan_ctrl_port: u16,
@@ -2055,6 +2326,398 @@ pub async fn redeem_lan_trust_code(
         .await
         .map_err(|err| LanPairError::Network(err.to_string()))?;
     decode_lan_response(resp).await
+}
+
+/// Strictly verifies a pairing server's TLS 1.3 + ALPN `h2` certificate SPKI SHA-256 in constant
+/// time WITHOUT transmitting any HTTP request or trust code bytes.
+pub async fn verify_host_tls_spki_before_redeem(
+    host: &str,
+    lan_ctrl_port: u16,
+    expected_host_spki_sha256: &str,
+) -> Result<String, LanPairError> {
+    let (_, verified_spki, conn_task) =
+        connect_pinned_pairing_h2(host, lan_ctrl_port, expected_host_spki_sha256).await?;
+    conn_task.abort();
+    Ok(verified_spki)
+}
+
+/// Fetches `GET /lp/v1/info` over a **TLS 1.3 + ALPN `h2` SPKI-pinned** tunnel, verifying the
+/// server's certificate SPKI in constant time before sending any HTTP data.
+pub async fn fetch_lan_host_banner_pinned(
+    host: &str,
+    lan_ctrl_port: u16,
+    expected_host_spki_sha256: &str,
+) -> Result<LanHostBanner, LanPairError> {
+    let (mut sender, verified_spki, conn_task) =
+        connect_pinned_pairing_h2(host, lan_ctrl_port, expected_host_spki_sha256).await?;
+    let res = send_pinned_h2_request::<(), LanHostBanner>(
+        &mut sender,
+        hyper::Method::GET,
+        "/lp/v1/info",
+        None,
+    )
+    .await;
+    conn_task.abort();
+    let banner = res?;
+    if !verify_spki_sha256_constant_time(&banner.host_spki_sha256, &verified_spki) {
+        return Err(LanPairError::SpkiMismatch(format!(
+            "主机响应中的 host_spki_sha256 ({}) 与已验证的 TLS 证书指纹 ({}) 不一致",
+            banner.host_spki_sha256, verified_spki
+        )));
+    }
+    Ok(banner)
+}
+
+/// Initiates Track A interactive SAS pairing over a **TLS 1.3 + ALPN `h2` SPKI-pinned** tunnel.
+pub async fn request_lan_pair_pinned(
+    host: &str,
+    lan_ctrl_port: u16,
+    expected_host_spki_sha256: &str,
+    req: &LanPairRequest,
+) -> Result<LanPairRequestResponse, LanPairError> {
+    let (mut sender, verified_spki, conn_task) =
+        connect_pinned_pairing_h2(host, lan_ctrl_port, expected_host_spki_sha256).await?;
+    let res = send_pinned_h2_request(
+        &mut sender,
+        hyper::Method::POST,
+        "/lp/v1/pair/request",
+        Some(req),
+    )
+    .await;
+    conn_task.abort();
+    let body: LanPairRequestResponse = res?;
+    if !verify_spki_sha256_constant_time(&body.host_spki_sha256, &verified_spki) {
+        return Err(LanPairError::SpkiMismatch(format!(
+            "主机响应中的 host_spki_sha256 ({}) 与已验证的 TLS 证书指纹 ({}) 不一致",
+            body.host_spki_sha256, verified_spki
+        )));
+    }
+    Ok(body)
+}
+
+/// Polls `GET /lp/v1/pair/status/{request_id}` over a **TLS 1.3 + ALPN `h2` SPKI-pinned** tunnel.
+pub async fn poll_lan_pair_status_pinned(
+    host: &str,
+    lan_ctrl_port: u16,
+    expected_host_spki_sha256: &str,
+    request_id: Uuid,
+) -> Result<LanPairStatusResponse, LanPairError> {
+    let (mut sender, verified_spki, conn_task) =
+        connect_pinned_pairing_h2(host, lan_ctrl_port, expected_host_spki_sha256).await?;
+    let path = format!("/lp/v1/pair/status/{request_id}");
+    let res =
+        send_pinned_h2_request::<(), LanPairStatusResponse>(&mut sender, hyper::Method::GET, &path, None)
+            .await;
+    conn_task.abort();
+    let body = res?;
+    if !verify_spki_sha256_constant_time(&body.host_spki_sha256, &verified_spki) {
+        return Err(LanPairError::SpkiMismatch(format!(
+            "主机响应中的 host_spki_sha256 ({}) 与已验证的 TLS 证书指纹 ({}) 不一致",
+            body.host_spki_sha256, verified_spki
+        )));
+    }
+    Ok(body)
+}
+
+/// Redeems a host-issued 6-digit trust code over **TLS 1.3 + ALPN `h2`**, strictly verifying the
+/// server's X.509 certificate SPKI SHA-256 against `expected_host_spki_sha256` in constant time
+/// **BEFORE** serializing or transmitting a single byte of `req.code`.
+///
+/// Never falls back to plaintext HTTP: any MITM certificate or plaintext downgrade aborts during
+/// the TLS 1.3 handshake with zero leakage of the 6-digit trust code.
+pub async fn redeem_lan_trust_code_pinned(
+    host: &str,
+    lan_ctrl_port: u16,
+    expected_host_spki_sha256: &str,
+    req: &LanRedeemRequest,
+) -> Result<LanRedeemResponse, LanPairError> {
+    // Step 1: Complete TLS 1.3 + ALPN h2 + constant-time SPKI verification BEFORE sending code.
+    let (mut sender, verified_spki, conn_task) =
+        connect_pinned_pairing_h2(host, lan_ctrl_port, expected_host_spki_sha256).await?;
+
+    // Step 2: Only after server identity & private-key possession are proven, send redeem request.
+    let res = send_pinned_h2_request(
+        &mut sender,
+        hyper::Method::POST,
+        "/lp/v1/pair/redeem",
+        Some(req),
+    )
+    .await;
+    conn_task.abort();
+
+    let redeemed: LanRedeemResponse = res?;
+    if !verify_spki_sha256_constant_time(&redeemed.host_spki_sha256, &verified_spki) {
+        return Err(LanPairError::SpkiMismatch(format!(
+            "兑换响应中的 host_spki_sha256 ({}) 与已验证的 TLS 证书指纹 ({}) 不一致",
+            redeemed.host_spki_sha256, verified_spki
+        )));
+    }
+    Ok(redeemed)
+}
+
+const MAX_PAIR_H2_BODY_BYTES: usize = 64 * 1024;
+
+async fn connect_pinned_pairing_h2(
+    host: &str,
+    lan_ctrl_port: u16,
+    expected_host_spki_sha256: &str,
+) -> Result<
+    (
+        hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+        String,
+        JoinHandle<()>,
+    ),
+    LanPairError,
+> {
+    let expected_norm = normalize_spki_sha256(expected_host_spki_sha256).map_err(|err| {
+        LanPairError::InvalidRequest(format!("缺少或无效的服务端预期 SPKI 指纹: {err}"))
+    })?;
+
+    let (tls_cfg, verifier) = BusTlsClientConfig::build_first_pair_client_config(
+        &expected_norm,
+        vec![BUS_ALPN_H2.to_vec()],
+    )
+    .map_err(|err| LanPairError::InvalidRequest(err.to_string()))?;
+
+    let dial_addr = format_pair_dial_addr(host, lan_ctrl_port);
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&dial_addr))
+        .await
+        .map_err(|_| LanPairError::Network(format!("连接配对服务端 {dial_addr} 超时")))?
+        .map_err(|err| LanPairError::Network(format!("连接配对服务端失败: {err}")))?;
+    let _ = tcp.set_nodelay(true);
+
+    let connector = TlsConnector::from(tls_cfg);
+    let tls_stream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(tls_server_name(host), tcp),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(io_err)) => {
+            if let Some(mismatch) = verifier.take_mismatch() {
+                return Err(LanPairError::SpkiMismatch(mismatch.to_string()));
+            }
+            return Err(LanPairError::Network(format!(
+                "TLS 1.3 握手失败（未发送任何配对信任码）: {io_err}"
+            )));
+        }
+        Err(_) => {
+            return Err(LanPairError::Network(
+                "TLS 1.3 配对握手超时（未发送任何配对信任码）".to_string(),
+            ));
+        }
+    };
+
+    let (_, client_conn) = tls_stream.get_ref();
+    verify_tls13_h2_negotiated(client_conn)
+        .map_err(|err| LanPairError::Network(err.to_string()))?;
+    let verified_spki = extract_peer_spki_sha256(client_conn)
+        .map_err(|err| LanPairError::Network(err.to_string()))?
+        .or_else(|| verifier.verified_spki())
+        .ok_or_else(|| LanPairError::SpkiMismatch("无法提取服务端 TLS 证书指纹".to_string()))?;
+
+    if !verify_spki_sha256_constant_time(&verified_spki, &expected_norm) {
+        return Err(LanPairError::SpkiMismatch(format!(
+            "预期 {expected_norm}，实际 {verified_spki}"
+        )));
+    }
+
+    let (sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+            .await
+            .map_err(|err| LanPairError::Network(format!("HTTP/2 配对握手失败: {err}")))?;
+
+    let conn_task = tokio::spawn(async move {
+        if let Err(err) = conn.await {
+            tracing::debug!(error = %err, "Pinned TLS pairing HTTP/2 connection ended");
+        }
+    });
+
+    Ok((sender, verified_spki, conn_task))
+}
+
+async fn send_pinned_h2_request<Req: Serialize, Resp: DeserializeOwned>(
+    sender: &mut hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    method: hyper::Method,
+    path: &str,
+    body: Option<&Req>,
+) -> Result<Resp, LanPairError> {
+    let payload = match body {
+        Some(val) => Bytes::from(
+            serde_json::to_vec(val)
+                .map_err(|err| LanPairError::InvalidRequest(format!("序列化配对请求失败: {err}")))?,
+        ),
+        None => Bytes::new(),
+    };
+
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(format!("https://linkpulse.local{path}"));
+    if !payload.is_empty() {
+        builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
+    }
+    let req = builder
+        .body(Full::new(payload))
+        .map_err(|err| LanPairError::InvalidRequest(format!("构造配对请求失败: {err}")))?;
+
+    let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+        .await
+        .map_err(|_| LanPairError::Network("等待配对响应超时".to_string()))?
+        .map_err(|err| LanPairError::Network(format!("发送配对请求失败: {err}")))?;
+
+    let status = resp.status();
+    let collected = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| LanPairError::Network(format!("读取配对响应体失败: {err}")))?
+        .to_bytes();
+
+    if status.is_success() {
+        return serde_json::from_slice::<Resp>(&collected)
+            .map_err(|err| LanPairError::Network(format!("解析局域网配对响应失败: {err}")));
+    }
+
+    let status_u16 = status.as_u16();
+    let parsed_err = serde_json::from_slice::<LanErrorBody>(&collected).ok();
+    let code = parsed_err.as_ref().and_then(|e| e.code.as_deref());
+    let message = parsed_err
+        .as_ref()
+        .map(|e| e.error.clone())
+        .unwrap_or_else(|| format!("对端返回 HTTP {status_u16}"));
+
+    match (status_u16, code) {
+        (429, _) | (_, Some("rate_limited")) => Err(LanPairError::RateLimited),
+        (_, Some("invalid_trust_code")) => Err(LanPairError::InvalidTrustCode),
+        (404 | 410, _) | (_, Some("not_found_or_expired")) => Err(LanPairError::NotFoundOrExpired),
+        _ => Err(LanPairError::Remote {
+            status: status_u16,
+            message,
+        }),
+    }
+}
+
+async fn dispatch_tls_h2_pair_request(
+    state: Arc<LanPairState>,
+    peer_addr: SocketAddr,
+    req: hyper::Request<hyper::body::Incoming>,
+) -> hyper::Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    match (method, path.as_str()) {
+        (hyper::Method::GET, "/lp/v1/info") => {
+            let Json(banner) = handle_info(State(state)).await;
+            json_h2_response(StatusCode::OK, &banner)
+        }
+        (hyper::Method::POST, "/lp/v1/pair/request") => {
+            match read_h2_json_body::<LanPairRequest>(req).await {
+                Ok(payload) => {
+                    let mut ext = Extensions::new();
+                    ext.insert(ConnectInfo(peer_addr));
+                    match handle_pair_request(State(state), ext, Json(payload)).await {
+                        Ok(Json(body)) => json_h2_response(StatusCode::OK, &body),
+                        Err(err) => api_error_h2_response(err),
+                    }
+                }
+                Err(err) => api_error_h2_response(err),
+            }
+        }
+        (hyper::Method::GET, p) if p.starts_with("/lp/v1/pair/status/") => {
+            let id_str = &p["/lp/v1/pair/status/".len()..];
+            let Ok(request_id) = Uuid::parse_str(id_str) else {
+                return api_error_h2_response(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "无效的配对请求 ID",
+                ));
+            };
+            match handle_pair_status(State(state), Path(request_id)).await {
+                Ok(Json(body)) => json_h2_response(StatusCode::OK, &body),
+                Err(err) => api_error_h2_response(err),
+            }
+        }
+        (hyper::Method::POST, "/lp/v1/pair/redeem") => {
+            match read_h2_json_body::<LanRedeemRequest>(req).await {
+                Ok(payload) => {
+                    let mut ext = Extensions::new();
+                    ext.insert(ConnectInfo(peer_addr));
+                    match handle_pair_redeem(State(state), ext, Json(payload)).await {
+                        Ok(Json(body)) => json_h2_response(StatusCode::OK, &body),
+                        Err(err) => api_error_h2_response(err),
+                    }
+                }
+                Err(err) => api_error_h2_response(err),
+            }
+        }
+        _ => api_error_h2_response(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "未知的局域网配对路径",
+        )),
+    }
+}
+
+async fn read_h2_json_body<T: DeserializeOwned>(
+    req: hyper::Request<hyper::body::Incoming>,
+) -> Result<T, ApiError> {
+    let mut body = req.into_body();
+    let mut collected = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("读取请求体失败: {err}"),
+            )
+        })?;
+        if let Ok(data) = frame.into_data() {
+            if collected.len().saturating_add(data.len()) > MAX_PAIR_H2_BODY_BYTES {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request",
+                    "配对请求体超出大小上限",
+                ));
+            }
+            collected.extend_from_slice(&data);
+        }
+    }
+    serde_json::from_slice::<T>(&collected).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("解析配对请求 JSON 失败: {err}"),
+        )
+    })
+}
+
+fn json_h2_response<T: Serialize>(status: StatusCode, body: &T) -> hyper::Response<Full<Bytes>> {
+    let raw = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    hyper::Response::builder()
+        .status(status)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(raw)))
+        .expect("valid JSON HTTP/2 response")
+}
+
+fn api_error_h2_response(err: ApiError) -> hyper::Response<Full<Bytes>> {
+    json_h2_response(
+        err.status,
+        &LanErrorBody {
+            error: err.message,
+            code: Some(err.code.to_string()),
+        },
+    )
+}
+
+fn format_pair_dial_addr(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
 }
 
 fn build_lan_http_client() -> Result<reqwest::Client, LanPairError> {
@@ -3256,6 +3919,157 @@ mod tests {
             assert!(resp.otp_envelope.is_none());
             assert!(trust_store.get_controller_by_spki(&client_spki).is_none());
         }
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_pair_qr_uri_requires_valid_full_spki_fingerprint() {
+        let fp = "spki-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let uri = format!("linkpulse://pair?v=1&id=host-1&host=192.168.1.9&port=48191&code=123-456&fp={fp}");
+        let parsed = parse_pair_qr_uri(&uri).expect("valid qr uri");
+        assert_eq!(parsed.host_device_id, "host-1");
+        assert_eq!(parsed.host, "192.168.1.9");
+        assert_eq!(parsed.port, 48191);
+        assert_eq!(parsed.code, "123456");
+        assert_eq!(parsed.host_spki_sha256, fp);
+
+        // Missing or truncated fingerprint must be rejected before pairing begins.
+        assert!(parse_pair_qr_uri("linkpulse://pair?v=1&id=host-1&host=127.0.0.1&port=48191&code=123456").is_err());
+        assert!(parse_pair_qr_uri("linkpulse://pair?v=1&id=host-1&host=127.0.0.1&port=48191&code=123456&fp=spki-short").is_err());
+    }
+
+    #[tokio::test]
+    async fn tls_pinned_redeem_verifies_spki_before_sending_code_and_blocks_mitm() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+
+        use crate::foundation::tls::generate_self_signed_identity;
+
+        let dir = std::env::temp_dir().join(format!("lp-lan-tls-pin-{}", Uuid::new_v4()));
+        let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+        let legit_host =
+            generate_self_signed_identity("host-tls-legit", &["localhost", "127.0.0.1"]).unwrap();
+        let mitm_host =
+            generate_self_signed_identity("host-tls-mitm", &["localhost", "127.0.0.1"]).unwrap();
+        let client_id =
+            generate_self_signed_identity("ctrl-tls-pin", &["localhost", "127.0.0.1"]).unwrap();
+
+        let mock_host = Arc::new(MockHostControl::new(&legit_host.spki_sha256));
+        let meta = LanPairHostMetadata::new(
+            "host-tls-legit",
+            "TLS Host",
+            DeviceOs::Windows,
+            "127.0.0.1",
+            legit_host.spki_sha256.clone(),
+        );
+        let server = LanPairingServer::bind_tls(
+            "127.0.0.1:0".parse().unwrap(),
+            BusTlsServerConfig {
+                identity: legit_host.clone(),
+                require_client_auth: false,
+            },
+            meta,
+            Arc::clone(&trust_store),
+            mock_host,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bind TLS lan pair server");
+
+        let ticket = server
+            .create_trust_code(PermissionPreset::FullControl, None)
+            .expect("create trust code");
+        let parsed_qr = parse_pair_qr_uri(&ticket.qr_uri).expect("parse QR URI");
+
+        // Pre-flight SPKI verification succeeds against legit host and rejects wrong SPKI.
+        let verified =
+            verify_host_tls_spki_before_redeem("127.0.0.1", server.port(), &legit_host.spki_sha256)
+                .await
+                .expect("pre-flight verify legit host");
+        assert_eq!(verified, legit_host.spki_sha256);
+        assert!(matches!(
+            verify_host_tls_spki_before_redeem("127.0.0.1", server.port(), &mitm_host.spki_sha256)
+                .await,
+            Err(LanPairError::SpkiMismatch(_))
+        ));
+
+        // Active MITM with attacker cert MUST receive ZERO application bytes (no trust code leaked!).
+        let mitm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mitm_port = mitm_listener.local_addr().unwrap().port();
+        let mitm_acceptor = TlsAcceptor::from(
+            BusTlsServerConfig {
+                identity: mitm_host,
+                require_client_auth: false,
+            }
+            .build_server_config()
+            .unwrap(),
+        );
+        let mitm_bytes = Arc::new(AtomicUsize::new(0));
+        let mitm_bytes_c = Arc::clone(&mitm_bytes);
+        let mitm_task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = mitm_listener.accept().await {
+                if let Ok(mut tls_stream) = mitm_acceptor.accept(tcp).await {
+                    let mut buf = [0u8; 2048];
+                    if let Ok(n) = tls_stream.read(&mut buf).await {
+                        mitm_bytes_c.fetch_add(n, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let redeem_req = LanRedeemRequest {
+            code: parsed_qr.code.clone(),
+            client_device_id: client_id.device_id.clone(),
+            client_name: "TLS Controller".to_string(),
+            client_os: DeviceOs::Macos,
+            client_spki_sha256: client_id.spki_sha256.clone(),
+            client_cert_pem: client_id.cert_pem.clone().unwrap(),
+            account_assertion: None,
+        };
+        let mitm_err = redeem_lan_trust_code_pinned(
+            "127.0.0.1",
+            mitm_port,
+            &parsed_qr.host_spki_sha256,
+            &redeem_req,
+        )
+        .await;
+        assert!(matches!(mitm_err, Err(LanPairError::SpkiMismatch(_))));
+        let _ = tokio::time::timeout(Duration::from_secs(1), mitm_task).await;
+        assert_eq!(mitm_bytes.load(Ordering::SeqCst), 0);
+
+        // Legitimate TLS 1.3 pinned banner + redeem succeeds.
+        let banner = fetch_lan_host_banner_pinned(
+            "127.0.0.1",
+            server.port(),
+            &parsed_qr.host_spki_sha256,
+        )
+        .await
+        .expect("fetch pinned banner");
+        assert_eq!(banner.host_spki_sha256, legit_host.spki_sha256);
+
+        let redeemed = redeem_lan_trust_code_pinned(
+            "127.0.0.1",
+            server.port(),
+            &parsed_qr.host_spki_sha256,
+            &redeem_req,
+        )
+        .await
+        .expect("legitimate pinned redeem succeeds");
+        assert_eq!(redeemed.host_spki_sha256, legit_host.spki_sha256);
+        assert_eq!(
+            redeemed.granted_permission,
+            LinkPulsePermission::full_control()
+        );
+        let ctx = redeem_envelope_context(&ticket.code, &redeemed.host_spki_sha256);
+        let otp = Sha256StreamOtpCipher::new()
+            .open(&redeemed.otp_envelope, &client_id.spki_sha256, &ctx)
+            .expect("unseal OTP");
+        assert_eq!(otp.pin, "7391");
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

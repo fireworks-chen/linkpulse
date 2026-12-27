@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use linkpulse_proto::{
-    BusEnvelope, BusFrame, BusStreamKind, HostCapabilities, SessionPermission, TransferItem,
-    TransferRequest,
+    BusEnvelope, BusEventMessage, BusFrame, BusStreamKind, HostCapabilities, SessionPermission,
+    TransferItem, TransferRequest,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -32,6 +32,7 @@ impl TransferSink for NoopTransferSink {
 }
 
 /// Logical bidirectional stream handle passed to a [`BusinessModule`].
+#[derive(Debug)]
 pub struct BusStream {
     pub kind: BusStreamKind,
     pub tx: mpsc::Sender<BusFrame>,
@@ -55,6 +56,28 @@ impl BusStream {
                 rx: rx_b,
             },
         )
+    }
+
+    pub fn from_parts(
+        kind: BusStreamKind,
+        tx: mpsc::Sender<BusFrame>,
+        rx: mpsc::Receiver<BusFrame>,
+    ) -> Self {
+        Self { kind, tx, rx }
+    }
+
+    pub fn split(self) -> (BusStreamKind, mpsc::Sender<BusFrame>, mpsc::Receiver<BusFrame>) {
+        (self.kind, self.tx, self.rx)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn try_send(&self, frame: BusFrame) -> Result<(), FoundationError> {
+        self.tx
+            .try_send(frame)
+            .map_err(|_| FoundationError::Transport("业务逻辑流发送队列已满或已关闭".to_string()))
     }
 
     pub async fn send(&self, frame: BusFrame) -> Result<(), FoundationError> {
@@ -86,6 +109,37 @@ impl BusinessContext {
     /// Checks whether the session has been cancelled or revoked.
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_rx.borrow()
+    }
+
+    /// Resolves as soon as this session is cancelled, revoked, or its cancel broadcaster drops.
+    pub async fn cancelled(&self) {
+        let mut rx = self.cancel_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+
+    /// Emits a structured bus event onto this session's `Events` channel.
+    pub async fn emit_event(
+        &self,
+        seq: u64,
+        event: BusEventMessage,
+    ) -> Result<(), FoundationError> {
+        let envelope = BusEnvelope {
+            session_id: self.session_id,
+            attempt_id: self.attempt_id,
+            seq,
+            frame: BusFrame::Events(event),
+        };
+        self.event_tx
+            .send(envelope)
+            .await
+            .map_err(|_| FoundationError::Transport("事件总线通道已关闭".to_string()))
     }
 
     /// Checks whether this session authorizes the given logical bus stream.
@@ -134,6 +188,14 @@ impl BusinessRegistry {
 
     pub fn get(&self, kind: BusStreamKind) -> Option<Arc<dyn BusinessModule>> {
         self.modules.get(&kind).cloned()
+    }
+
+    pub fn contains(&self, kind: BusStreamKind) -> bool {
+        self.modules.contains_key(&kind)
+    }
+
+    pub fn registered_kinds(&self) -> Vec<BusStreamKind> {
+        self.modules.keys().copied().collect()
     }
 
     pub async fn dispatch(
