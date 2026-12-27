@@ -114,6 +114,7 @@ extern "C" {
     fn lp_player_release(handle: *mut LPPlayerHandle);
 
     fn lp_native_abi_version() -> u32;
+    fn lp_native_supports_av1_hardware_decode() -> bool;
     fn lp_native_probe_metal_pipeline(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_converter(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_decode(
@@ -166,9 +167,10 @@ extern "C" fn on_input_trampoline(user_data: *mut c_void, raw_ptr: *const LPRawI
             return;
         }
         let raw = unsafe { &*raw_ptr };
-        // Allow synthetic KEY_UP events to flush held keys even right as view_only engages.
-        let is_key_up = raw.kind == LP_INPUT_KEY && !raw.pressed;
-        if bridge.view_only.load(Ordering::Acquire) && !is_key_up {
+        // Allow synthetic KEY_UP / MOUSE_BUTTON_UP events to flush held inputs even right as view_only engages.
+        let is_synthetic_release =
+            (raw.kind == LP_INPUT_KEY || raw.kind == LP_INPUT_MOUSE_BUTTON) && !raw.pressed;
+        if bridge.view_only.load(Ordering::Acquire) && !is_synthetic_release {
             return;
         }
         let mapped = match raw.kind {
@@ -414,6 +416,12 @@ impl Drop for MacosPlayerInner {
 /// Returns the linked native macOS Objective-C library ABI version (`0x0001_0000`).
 pub fn native_abi_version() -> u32 {
     unsafe { lp_native_abi_version() }
+}
+
+/// Returns `true` when VideoToolbox reports hardware-accelerated AV1 decode support
+/// (`VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)`, available on Apple M3+ Silicon).
+pub fn supports_av1_hardware_decode() -> bool {
+    unsafe { lp_native_supports_av1_hardware_decode() }
 }
 
 /// Headless verification that Metal device initialization, inline NV12 MSL shader

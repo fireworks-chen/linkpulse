@@ -26,6 +26,8 @@ pub const MIN_MAJOR_ENV_VAR: &str = "LINKPULSE_MAC_HOST_MIN_MAJOR";
 pub struct HardwareOsInfo {
     pub arch: String,
     pub is_arm64: bool,
+    #[serde(default)]
+    pub is_rosetta: bool,
     pub os_major: u32,
     pub os_minor: u32,
     pub os_patch: u32,
@@ -119,15 +121,31 @@ pub fn evaluate_gate(
     min_major: u32,
     dev_override_active: bool,
 ) -> HostGateDecision {
-    let arch_ok = info.is_arm64 && info.arch == "arm64";
-    if !arch_ok {
+    if info.is_rosetta {
         return HostGateDecision::ControllerOnlyFallback {
             info: info.clone(),
             min_major_required: min_major,
-            reason: format!(
+            reason: "检测到当前进程正通过 Rosetta 2 转译运行（sysctl.proc_translated=1），请运行原生 Apple Silicon (arm64) 版本以启用 macOS 被控模式".to_string(),
+        };
+    }
+
+    let arch_ok = info.is_arm64 && (info.arch == "arm64" || info.arch == "aarch64");
+    if !arch_ok {
+        let reason = if info.is_arm64 {
+            format!(
+                "检测到当前进程架构为 {}（疑似通过 Rosetta 2 转译运行），请运行原生 Apple Silicon (arm64) 版本以启用 macOS 被控模式",
+                info.arch
+            )
+        } else {
+            format!(
                 "当前设备架构为 {}（非 Apple Silicon M1+），已自动降级为仅主控模式",
                 info.arch
-            ),
+            )
+        };
+        return HostGateDecision::ControllerOnlyFallback {
+            info: info.clone(),
+            min_major_required: min_major,
+            reason,
         };
     }
 
@@ -211,6 +229,7 @@ mod tests {
         HardwareOsInfo {
             arch: arch.to_string(),
             is_arm64,
+            is_rosetta: false,
             os_major,
             os_minor: 0,
             os_patch: 0,
@@ -295,5 +314,35 @@ mod tests {
         let hw = info("x86_64", true, 26, Some("Apple M2"));
         let decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
         assert!(!decision.is_eligible());
+        let status = decision.to_fallback_status();
+        assert_eq!(status.support_level, HostSupportLevel::ControllerOnlyFallback);
+        assert_eq!(
+            status.degradation,
+            Some(HostDegradationCode::UnsupportedHardwareOrOs)
+        );
+        assert!(status.summary.contains("arm64"));
+    }
+
+    #[test]
+    fn rosetta_proc_translated_rejected_with_native_arm64_guidance() {
+        // Under Rosetta 2, hw.optional.arm64 still returns 1, so sysctl.proc_translated == 1
+        // MUST reject hosting even if other fields look like Apple Silicon + macOS 26.
+        let mut hw = info("arm64", true, 26, Some("Apple M3 Max"));
+        hw.is_rosetta = true;
+        let decision = evaluate_gate(&hw, DEFAULT_MIN_MACOS_MAJOR, false);
+        assert!(!decision.is_eligible());
+        let status = decision.to_fallback_status();
+        assert_eq!(status.support_level, HostSupportLevel::ControllerOnlyFallback);
+        assert_eq!(
+            status.degradation,
+            Some(HostDegradationCode::UnsupportedHardwareOrOs)
+        );
+        assert!(status.summary.contains("Rosetta 2"));
+        assert!(status.summary.contains("arm64"));
+    }
+
+    #[test]
+    fn default_min_macos_major_is_25() {
+        assert_eq!(DEFAULT_MIN_MACOS_MAJOR, 25);
     }
 }

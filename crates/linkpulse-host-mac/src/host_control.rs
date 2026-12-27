@@ -27,8 +27,8 @@ use crate::display_guard::{DisplayGuard, DisplayGuardState};
 use crate::gate::{build_apple_silicon_capabilities, evaluate_with_adapter, HostGateDecision};
 use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter};
 use crate::permissions::{
-    evaluate_permissions, CaptureHealthSnapshot, PermissionTier,
-    DEFAULT_ACCESSIBILITY_POLL_INTERVAL,
+    evaluate_permissions, request_permission_with_adapter, CaptureHealthSnapshot, PermissionTier,
+    DEFAULT_ACCESSIBILITY_POLL_INTERVAL, DEFAULT_P0_HEALTH_POLL_INTERVAL,
 };
 use crate::supervisor::{EngineSpawner, EngineSupervisor};
 
@@ -42,6 +42,7 @@ pub struct MacHostConfig {
     pub engine_bin_override: Option<PathBuf>,
     pub min_major_override: Option<u32>,
     pub accessibility_poll_interval: Duration,
+    pub p0_monitor_interval: Duration,
     pub enable_virtual_display: bool,
     pub on_status_change: Option<HostStatusCallback>,
 }
@@ -53,6 +54,7 @@ impl MacHostConfig {
             engine_bin_override: None,
             min_major_override: None,
             accessibility_poll_interval: DEFAULT_ACCESSIBILITY_POLL_INTERVAL,
+            p0_monitor_interval: DEFAULT_P0_HEALTH_POLL_INTERVAL,
             enable_virtual_display: false,
             on_status_change: None,
         }
@@ -70,6 +72,11 @@ impl MacHostConfig {
 
     pub fn with_accessibility_poll_interval(mut self, interval: Duration) -> Self {
         self.accessibility_poll_interval = interval;
+        self
+    }
+
+    pub fn with_p0_monitor_interval(mut self, interval: Duration) -> Self {
+        self.p0_monitor_interval = interval;
         self
     }
 
@@ -153,6 +160,12 @@ impl MacHostController {
         }
     }
 
+    /// Triggers the interactive macOS TCC permission request for `kind`
+    /// (`lp_mac_request_screen_capture` / `lp_mac_request_accessibility`).
+    pub fn request_permission(&self, kind: PermissionKind) -> bool {
+        request_permission_with_adapter(self.inner.adapter.as_ref(), kind)
+    }
+
     fn emit_status(&self, status: &HostRuntimeStatus) {
         if let Some(cb) = &self.inner.config.on_status_change {
             cb(status.clone());
@@ -166,14 +179,17 @@ impl MacHostController {
         )
     }
 
-    async fn stop_accessibility_watcher(&self) {
+    async fn stop_runtime_monitor(&self) {
         let mut st = self.inner.state.lock().await;
         if let Some(tx) = st.watcher_cancel.take() {
             let _ = tx.send(true);
         }
     }
 
-    async fn ensure_accessibility_watcher_running(&self) {
+    /// Starts the continuous background runtime monitor for BOTH P1 (fast 1.5s Accessibility
+    /// hot-upgrade polling) and P0 (lightweight 5s polling for Screen Recording revocation,
+    /// Accessibility revocation, engine crashes, and SCK/audio capture health transitions).
+    async fn ensure_runtime_monitor_running(&self, initial_view_only: bool) {
         let mut st = self.inner.state.lock().await;
         if st.watcher_cancel.is_some() {
             return;
@@ -183,35 +199,42 @@ impl MacHostController {
         drop(st);
 
         let inner = Arc::clone(&self.inner);
-        let interval = inner.config.accessibility_poll_interval;
+        let p1_interval = inner.config.accessibility_poll_interval;
+        let p0_interval = inner.config.p0_monitor_interval;
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            // First tick fires immediately; consume it so we wait one full interval before polling.
-            ticker.tick().await;
+            let mut in_p1 = initial_view_only;
+            let mut consecutive_health_failures: u32 = 0;
 
             loop {
+                let wait_dur = if in_p1 { p1_interval } else { p0_interval };
                 tokio::select! {
                     changed = rx.changed() => {
                         if changed.is_err() || *rx.borrow() {
                             break;
                         }
                     }
-                    _ = ticker.tick() => {
+                    _ = tokio::time::sleep(wait_dur) => {
                         if *rx.borrow() {
                             break;
                         }
                         let perms = inner.adapter.preflight_permissions();
+
+                        // 1. Runtime Screen Recording revocation (works in both P1 and P0).
                         if !perms.screen_recording {
-                            // Screen Recording was revoked mid-flight -> stop engine cleanly.
                             let _op = inner.op_lock.lock().await;
-                            let allow_remote = inner.state.lock().await.allow_remote;
-                            if !allow_remote {
+                            if *rx.borrow() || !inner.state.lock().await.allow_remote {
                                 break;
                             }
+                            tracing::warn!(
+                                "macOS Screen Recording revoked at runtime: stopping engine cleanly"
+                            );
                             inner.supervisor.stop_engine().await;
                             inner.display_guard.release();
+                            inner.state.lock().await.last_health = None;
                             let status = build_live_status(&inner, true, None).await;
-                            inner.state.lock().await.watcher_cancel = None;
+                            if !*rx.borrow() {
+                                inner.state.lock().await.watcher_cancel = None;
+                            }
                             drop(_op);
                             if let Some(cb) = &inner.config.on_status_change {
                                 cb(status);
@@ -219,32 +242,57 @@ impl MacHostController {
                             break;
                         }
 
-                        if perms.accessibility {
-                            // P1 -> P0 hot upgrade without restarting or disconnecting stream!
+                        // 2. Check engine process liveness (detects unexpected child crash/exit).
+                        let Some((client, _)) = inner.supervisor.active_client().await else {
                             let _op = inner.op_lock.lock().await;
-                            let allow_remote = inner.state.lock().await.allow_remote;
-                            if !allow_remote {
+                            if *rx.borrow() || !inner.state.lock().await.allow_remote {
                                 break;
                             }
-                            if let Some((client, _)) = inner.supervisor.active_client().await {
-                                match client.set_input_mode(false).await {
+                            if inner.supervisor.active_client().await.is_none() {
+                                tracing::warn!(
+                                    "macOS host engine exited unexpectedly; releasing display guard and reporting EngineNotRunning"
+                                );
+                                inner.display_guard.release();
+                                inner.state.lock().await.last_health = None;
+                                let status = build_live_status(&inner, true, None).await;
+                                if !*rx.borrow() {
+                                    inner.state.lock().await.watcher_cancel = None;
+                                }
+                                drop(_op);
+                                if let Some(cb) = &inner.config.on_status_change {
+                                    cb(status);
+                                }
+                                break;
+                            }
+                            continue;
+                        };
+
+                        // 3. P1 -> P0 live hot-upgrade (and stay alive in lightweight P0 monitor!).
+                        if in_p1 && perms.accessibility {
+                            let _op = inner.op_lock.lock().await;
+                            if *rx.borrow() || !inner.state.lock().await.allow_remote {
+                                break;
+                            }
+                            if let Some((live_client, _)) = inner.supervisor.active_client().await {
+                                match live_client.set_input_mode(false).await {
                                     Ok(()) => {
                                         tracing::info!(
-                                            "macOS Accessibility granted: hot-upgraded engine from P1 view-only to P0 full control"
+                                            "macOS Accessibility granted: hot-upgraded engine from P1 view-only to P0 full control (continuing lightweight P0 monitor)"
                                         );
-                                        let health = client
+                                        in_p1 = false;
+                                        consecutive_health_failures = 0;
+                                        let health = live_client
                                             .health()
                                             .await
                                             .ok()
                                             .map(|h| h.to_capture_health());
                                         inner.state.lock().await.last_health = health.clone();
                                         let status = build_live_status(&inner, true, health).await;
-                                        inner.state.lock().await.watcher_cancel = None;
                                         drop(_op);
                                         if let Some(cb) = &inner.config.on_status_change {
                                             cb(status);
                                         }
-                                        break;
+                                        continue;
                                     }
                                     Err(err) => {
                                         tracing::warn!(
@@ -254,8 +302,123 @@ impl MacHostController {
                                     }
                                 }
                             } else {
-                                inner.state.lock().await.watcher_cancel = None;
+                                inner.display_guard.release();
+                                inner.state.lock().await.last_health = None;
+                                let status = build_live_status(&inner, true, None).await;
+                                if !*rx.borrow() {
+                                    inner.state.lock().await.watcher_cancel = None;
+                                }
+                                drop(_op);
+                                if let Some(cb) = &inner.config.on_status_change {
+                                    cb(status);
+                                }
                                 break;
+                            }
+                        }
+
+                        // 4. P0 -> P1 runtime Accessibility revocation downgrade.
+                        if !in_p1 && !perms.accessibility {
+                            let _op = inner.op_lock.lock().await;
+                            if *rx.borrow() || !inner.state.lock().await.allow_remote {
+                                break;
+                            }
+                            if let Some((live_client, _)) = inner.supervisor.active_client().await {
+                                match live_client.set_input_mode(true).await {
+                                    Ok(()) => {
+                                        tracing::warn!(
+                                            "macOS Accessibility revoked at runtime: downgraded engine to P1 view-only"
+                                        );
+                                        in_p1 = true;
+                                        let health = live_client
+                                            .health()
+                                            .await
+                                            .ok()
+                                            .map(|h| h.to_capture_health());
+                                        inner.state.lock().await.last_health = health.clone();
+                                        let status = build_live_status(&inner, true, health).await;
+                                        drop(_op);
+                                        if let Some(cb) = &inner.config.on_status_change {
+                                            cb(status);
+                                        }
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(
+                                            error = %err,
+                                            "failed to enforce P1 view-only after runtime Accessibility revocation; stopping engine fail-closed"
+                                        );
+                                        inner.supervisor.stop_engine().await;
+                                        inner.display_guard.release();
+                                        inner.state.lock().await.last_health = None;
+                                        let status = build_live_status(&inner, true, None).await;
+                                        if !*rx.borrow() {
+                                            inner.state.lock().await.watcher_cancel = None;
+                                        }
+                                        drop(_op);
+                                        if let Some(cb) = &inner.config.on_status_change {
+                                            cb(status);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 5. Lightweight periodic engine health probe (detects crashes, SCK -3801/-3817, A4 audio).
+                        match client.health().await {
+                            Ok(resp) => {
+                                consecutive_health_failures = 0;
+                                let snap = resp.to_capture_health();
+                                let changed = {
+                                    let mut st = inner.state.lock().await;
+                                    let prev = st.last_health.as_ref();
+                                    let is_diff = prev.map(|p| {
+                                        p.last_sc_error_code != snap.last_sc_error_code
+                                            || p.audio_degraded != snap.audio_degraded
+                                            || p.audio_state != snap.audio_state
+                                            || p.view_only_enforced != snap.view_only_enforced
+                                    }).unwrap_or(false);
+                                    st.last_health = Some(snap.clone());
+                                    is_diff
+                                };
+                                if changed {
+                                    let _op = inner.op_lock.lock().await;
+                                    if *rx.borrow() || !inner.state.lock().await.allow_remote {
+                                        break;
+                                    }
+                                    let status = build_live_status(&inner, true, Some(snap)).await;
+                                    drop(_op);
+                                    if let Some(cb) = &inner.config.on_status_change {
+                                        cb(status);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                consecutive_health_failures = consecutive_health_failures.saturating_add(1);
+                                let exited = inner.supervisor.active_client().await.is_none();
+                                if exited || consecutive_health_failures >= 2 {
+                                    let _op = inner.op_lock.lock().await;
+                                    if *rx.borrow() || !inner.state.lock().await.allow_remote {
+                                        break;
+                                    }
+                                    tracing::warn!(
+                                        error = %err,
+                                        consecutive_health_failures,
+                                        "macOS host engine health check failed repeatedly; tearing down and releasing display guard"
+                                    );
+                                    inner.supervisor.stop_engine().await;
+                                    inner.display_guard.release();
+                                    inner.state.lock().await.last_health = None;
+                                    let status = build_live_status(&inner, true, None).await;
+                                    if !*rx.borrow() {
+                                        inner.state.lock().await.watcher_cancel = None;
+                                    }
+                                    drop(_op);
+                                    if let Some(cb) = &inner.config.on_status_change {
+                                        cb(status);
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
@@ -268,7 +431,7 @@ impl MacHostController {
         let _op = self.inner.op_lock.lock().await;
         let gate = self.evaluate_gate();
         if !gate.is_eligible() {
-            self.stop_accessibility_watcher().await;
+            self.stop_runtime_monitor().await;
             self.inner.supervisor.stop_engine().await;
             self.inner.display_guard.release();
             {
@@ -283,7 +446,7 @@ impl MacHostController {
         }
 
         if !allow {
-            self.stop_accessibility_watcher().await;
+            self.stop_runtime_monitor().await;
             // Plan 00 §4.2 hard constraint: disconnect active sessions BEFORE stopping engine.
             self.inner.supervisor.stop_engine().await;
             self.inner.display_guard.release();
@@ -306,7 +469,7 @@ impl MacHostController {
         // Step 1: Check P0 / P1 / P2 permission tier without popping OS dialogs.
         let perms = self.inner.adapter.preflight_permissions();
         if perms.tier() == PermissionTier::P2Blocked {
-            self.stop_accessibility_watcher().await;
+            self.stop_runtime_monitor().await;
             self.inner.supervisor.stop_engine().await;
             self.inner.display_guard.release();
             let status = build_live_status(&self.inner, true, None).await;
@@ -315,30 +478,57 @@ impl MacHostController {
             return Ok(status);
         }
 
-        // Step 2: Check lock screen & active display (wake + optional CGVirtualDisplay).
-        let display_state = self.inner.display_guard.ensure_display_ready();
-        if !display_state.is_ready() {
-            self.stop_accessibility_watcher().await;
+        // Step 2: Check lock screen passively and verify bundled engine binary BEFORE acquiring
+        // any power assertion or creating virtual displays so missing binaries never leak assertions.
+        if self.inner.adapter.is_screen_locked() {
+            self.stop_runtime_monitor().await;
             self.inner.supervisor.stop_engine().await;
-            let status = build_live_status_with_display(&self.inner, true, None, display_state).await;
+            self.inner.display_guard.release();
+            let status = build_live_status_with_display(
+                &self.inner,
+                true,
+                None,
+                DisplayGuardState::ScreenLocked,
+            )
+            .await;
             drop(_op);
             self.emit_status(&status);
             return Ok(status);
         }
 
-        // Step 3: Ensure bundled engine binary is installed and running.
         if !self.inner.supervisor.is_installed() {
-            self.stop_accessibility_watcher().await;
-            let status = build_live_status_with_display(&self.inner, true, None, display_state).await;
+            self.stop_runtime_monitor().await;
+            self.inner.supervisor.stop_engine().await;
+            self.inner.display_guard.release();
+            let display_state = self.inner.display_guard.inspect();
+            let status =
+                build_live_status_with_display(&self.inner, true, None, display_state).await;
             drop(_op);
             self.emit_status(&status);
             return Ok(status);
         }
 
+        // Step 3: Prepare active display (wake + optional CGVirtualDisplay) WITHOUT acquiring
+        // the PreventUserIdleDisplaySleep assertion until the engine starts & configures cleanly.
+        let display_state = self.inner.display_guard.prepare_display_ready();
+        if !display_state.is_ready() {
+            self.stop_runtime_monitor().await;
+            self.inner.supervisor.stop_engine().await;
+            self.inner.display_guard.release();
+            let status =
+                build_live_status_with_display(&self.inner, true, None, display_state).await;
+            drop(_op);
+            self.emit_status(&status);
+            return Ok(status);
+        }
+
+        // Step 4: Start the bundled engine; release any virtual display immediately on failure.
         let (client, _handshake) = match self.inner.supervisor.ensure_started().await {
             Ok(started) => started,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to start linkpulse-mac-engine");
+                self.stop_runtime_monitor().await;
+                self.inner.display_guard.release();
                 let mut status =
                     build_live_status_with_display(&self.inner, true, None, display_state).await;
                 status.degradation = Some(HostDegradationCode::EngineNotRunning);
@@ -349,7 +539,7 @@ impl MacHostController {
             }
         };
 
-        // Step 4: If clamshell fallback created an experimental virtual display, inform the engine.
+        // Step 5: If clamshell fallback created an experimental virtual display, inform the engine.
         if let DisplayGuardState::Ready {
             used_virtual_display: true,
             virtual_display_id: Some(vd_id),
@@ -361,18 +551,38 @@ impl MacHostController {
             }
         }
 
-        // Step 5: Enforce P1 view-only mode (and spawn 1.5s hot-upgrade watcher) or P0 full control.
+        // Step 6: Enforce P1 view-only mode or P0 full control on the engine.
+        // Fail-closed: NEVER swallow `/internal/input-mode` failures and pretend view_only_enforced
+        // is active — stop the engine, release display guard, emit truthful status, and return Err.
         let enforce_view_only = perms.tier() == PermissionTier::P1ViewOnly;
         if let Err(err) = client.set_input_mode(enforce_view_only).await {
-            tracing::warn!(error = %err, enforce_view_only, "failed to sync /internal/input-mode");
-        }
-        if enforce_view_only {
-            self.ensure_accessibility_watcher_running().await;
-        } else {
-            self.stop_accessibility_watcher().await;
+            tracing::error!(
+                error = %err,
+                enforce_view_only,
+                "failed to sync /internal/input-mode; stopping engine fail-closed"
+            );
+            self.stop_runtime_monitor().await;
+            self.inner.supervisor.stop_engine().await;
+            self.inner.display_guard.release();
+            self.inner.state.lock().await.last_health = None;
+            let mut status =
+                build_live_status_with_display(&self.inner, true, None, display_state).await;
+            status.view_only_enforced = false;
+            status.degradation = Some(HostDegradationCode::EngineNotRunning);
+            status.summary = format!("无法同步 macOS 被控引擎输入权限模式，已安全停止引擎: {err}");
+            drop(_op);
+            self.emit_status(&status);
+            return Err(HostControlError::Ipc(format!(
+                "failed to sync /internal/input-mode (view_only_enforced={enforce_view_only}): {err}"
+            )));
         }
 
-        // Step 6: Query engine health to surface SCK -3801/-3817 or A4 audio degradation.
+        // Step 7: Engine is installed, running, and input mode is confirmed — NOW acquire the
+        // PreventUserIdleDisplaySleep assertion and keep continuous runtime monitoring active.
+        self.inner.display_guard.acquire_sleep_assertion();
+        self.ensure_runtime_monitor_running(enforce_view_only).await;
+
+        // Step 8: Query engine health to surface SCK -3801/-3817 or A4 audio degradation.
         let health = client.health().await.ok().map(|h| h.to_capture_health());
         self.inner.state.lock().await.last_health = health.clone();
 
@@ -533,11 +743,16 @@ async fn build_live_status_with_display(
         };
 
     let active_sessions = health.as_ref().map(|h| h.active_sessions).unwrap_or(0);
-    let view_only_enforced = perm_eval.enforce_view_only
-        || health
+    // Reflect the engine's actual confirmed `view_only_enforced` state rather than assuming
+    // `/internal/input-mode` took effect when the engine is stopped or unreachable.
+    let view_only_enforced = if engine_running {
+        health
             .as_ref()
             .map(|h| h.view_only_enforced)
-            .unwrap_or(false);
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     let capabilities = build_apple_silicon_capabilities(hw, support_level, audio_mode, vd_cap);
 
@@ -628,6 +843,9 @@ impl HostControlContract for MacHostController {
     }
 
     async fn open_permission_settings(&self, kind: PermissionKind) -> Result<(), HostControlError> {
+        // Trigger the matching macOS TCC request API first when missing so the app is registered
+        // inside System Settings -> Privacy & Security before opening the deep-link pane.
+        let _ = request_permission_with_adapter(self.inner.adapter.as_ref(), kind);
         if self.inner.adapter.open_permission_settings(kind) {
             Ok(())
         } else {
@@ -639,7 +857,7 @@ impl HostControlContract for MacHostController {
 
     async fn shutdown(&self) -> Result<(), HostControlError> {
         let _op = self.inner.op_lock.lock().await;
-        self.stop_accessibility_watcher().await;
+        self.stop_runtime_monitor().await;
         self.inner.supervisor.stop_engine().await;
         self.inner.display_guard.release();
         let mut st = self.inner.state.lock().await;
@@ -690,6 +908,10 @@ mod tests {
         vd_available: AtomicBool,
         vd_succeeds: AtomicBool,
         opened_panes: StdMutex<Vec<PermissionKind>>,
+        req_sc_calls: AtomicU32,
+        req_ax_calls: AtomicU32,
+        assertions_created: AtomicU32,
+        assertions_released: AtomicU32,
     }
 
     impl MockMacAdapter {
@@ -698,6 +920,7 @@ mod tests {
                 hw: StdMutex::new(HardwareOsInfo {
                     arch: "arm64".to_string(),
                     is_arm64: true,
+                    is_rosetta: false,
                     os_major: 26,
                     os_minor: 0,
                     os_patch: 0,
@@ -711,6 +934,10 @@ mod tests {
                 vd_available: AtomicBool::new(false),
                 vd_succeeds: AtomicBool::new(false),
                 opened_panes: StdMutex::new(Vec::new()),
+                req_sc_calls: AtomicU32::new(0),
+                req_ax_calls: AtomicU32::new(0),
+                assertions_created: AtomicU32::new(0),
+                assertions_released: AtomicU32::new(0),
             }
         }
     }
@@ -726,9 +953,11 @@ mod tests {
             }
         }
         fn request_screen_capture(&self) -> bool {
+            self.req_sc_calls.fetch_add(1, Ordering::SeqCst);
             self.screen_recording.load(Ordering::Acquire)
         }
         fn request_accessibility(&self) -> bool {
+            self.req_ax_calls.fetch_add(1, Ordering::SeqCst);
             self.accessibility.load(Ordering::Acquire)
         }
         fn open_permission_settings(&self, kind: PermissionKind) -> bool {
@@ -748,9 +977,11 @@ mod tests {
             true
         }
         fn create_display_sleep_assertion(&self, _reason: &str) -> u32 {
-            101
+            self.assertions_created.fetch_add(1, Ordering::SeqCst) + 101
         }
-        fn release_power_assertion(&self, _assertion_id: u32) {}
+        fn release_power_assertion(&self, _assertion_id: u32) {
+            self.assertions_released.fetch_add(1, Ordering::SeqCst);
+        }
         fn virtual_display_available(&self) -> bool {
             self.vd_available.load(Ordering::Acquire)
         }
@@ -777,6 +1008,8 @@ mod tests {
         expected_token: StdMutex<String>,
         call_log: StdMutex<Vec<String>>,
         view_only_enforced: AtomicBool,
+        fail_input_mode: AtomicBool,
+        fail_health: AtomicBool,
         active_sessions: AtomicU32,
         last_sc_error_code: StdMutex<Option<i32>>,
         audio_degraded: AtomicBool,
@@ -792,6 +1025,8 @@ mod tests {
                 expected_token: StdMutex::new(String::new()),
                 call_log: StdMutex::new(Vec::new()),
                 view_only_enforced: AtomicBool::new(false),
+                fail_input_mode: AtomicBool::new(false),
+                fail_health: AtomicBool::new(false),
                 active_sessions: AtomicU32::new(1),
                 last_sc_error_code: StdMutex::new(None),
                 audio_degraded: AtomicBool::new(false),
@@ -825,6 +1060,9 @@ mod tests {
         headers: HeaderMap,
     ) -> Result<Json<Value>, StatusCode> {
         verify_bearer(&headers, &st)?;
+        if st.fail_health.load(Ordering::Acquire) {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         let sc_err = *st.last_sc_error_code.lock().unwrap();
         let audio_state = st.audio_state.lock().unwrap().clone();
         Ok(Json(json!({
@@ -933,6 +1171,9 @@ mod tests {
         Json(body): Json<Value>,
     ) -> Result<Json<Value>, StatusCode> {
         verify_bearer(&headers, &st)?;
+        if st.fail_input_mode.load(Ordering::Acquire) {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         let vo = body
             .get("view_only_enforced")
             .and_then(|v| v.as_bool())
@@ -984,6 +1225,7 @@ mod tests {
 
     struct MockLoopbackEngineSpawner {
         installed: AtomicBool,
+        fail_spawn: AtomicBool,
         state: Arc<MockEngineState>,
         spawn_count: AtomicU32,
     }
@@ -992,6 +1234,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 installed: AtomicBool::new(true),
+                fail_spawn: AtomicBool::new(false),
                 state: Arc::new(MockEngineState::new()),
                 spawn_count: AtomicU32::new(0),
             }
@@ -1010,6 +1253,11 @@ mod tests {
             _data_dir: &Path,
         ) -> Result<SpawnedEngine, HostControlError> {
             self.spawn_count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_spawn.load(Ordering::Acquire) {
+                return Err(HostControlError::Unavailable(
+                    "simulated engine crash on startup".to_string(),
+                ));
+            }
             *self.state.expected_token.lock().unwrap() = token.to_string();
 
             let app = Router::new()
@@ -1048,6 +1296,7 @@ mod tests {
                             .to_string(),
                 },
                 child: None,
+                stdin_keepalive: None,
             })
         }
     }
@@ -1376,5 +1625,205 @@ mod tests {
         )
         .expect("build good client");
         assert!(good_client.health().await.expect("valid bearer ok").ok);
+    }
+
+    #[tokio::test]
+    async fn input_mode_sync_failure_returns_error_and_does_not_claim_view_only_enforced() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        // P1 mode: Screen Recording granted, Accessibility missing -> must enforce view_only=true.
+        adapter.screen_recording.store(true, Ordering::Release);
+        adapter.accessibility.store(false, Ordering::Release);
+
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        spawner.state.fail_input_mode.store(true, Ordering::Release);
+
+        let events: Arc<StdMutex<Vec<HostRuntimeStatus>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let config = MacHostConfig::new(temp_data_dir()).with_status_callback(Arc::new(move |st| {
+            events_cb.lock().unwrap().push(st);
+        }));
+
+        let ctrl = MacHostController::with_adapters(config, adapter.clone(), spawner.clone());
+
+        let err = ctrl
+            .set_allow_remote(true)
+            .await
+            .expect_err("/internal/input-mode failure must return an explicit error");
+        assert!(matches!(err, HostControlError::Ipc(_)));
+
+        // Fail-closed: engine was stopped, no sleep assertion leaked, and reported status
+        // MUST NOT claim view_only_enforced == true.
+        let last_status = events.lock().unwrap().last().cloned().expect("emitted status");
+        assert!(!last_status.engine_running);
+        assert!(!last_status.view_only_enforced);
+        assert_eq!(
+            last_status.degradation,
+            Some(HostDegradationCode::EngineNotRunning)
+        );
+        assert_eq!(
+            adapter.assertions_created.load(Ordering::SeqCst),
+            adapter.assertions_released.load(Ordering::SeqCst),
+            "display sleep assertion must not leak on input-mode failure"
+        );
+        assert_eq!(adapter.assertions_created.load(Ordering::SeqCst), 0);
+
+        let live = ctrl.status().await.expect("status");
+        assert!(!live.engine_running);
+        assert!(!live.view_only_enforced);
+    }
+
+    #[tokio::test]
+    async fn engine_missing_or_start_failure_never_leaks_display_sleep_assertion() {
+        // Case 1: Bundled engine binary missing -> zero sleep assertions created.
+        let adapter1 = Arc::new(MockMacAdapter::apple_silicon_26());
+        let spawner1 = Arc::new(MockLoopbackEngineSpawner::new());
+        spawner1.installed.store(false, Ordering::Release);
+        let ctrl1 = MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()),
+            adapter1.clone(),
+            spawner1.clone(),
+        );
+        let st1 = ctrl1.set_allow_remote(true).await.expect("missing status");
+        assert!(!st1.engine_running);
+        assert_eq!(st1.degradation, Some(HostDegradationCode::EngineMissing));
+        assert_eq!(adapter1.assertions_created.load(Ordering::SeqCst), 0);
+        assert_eq!(adapter1.assertions_released.load(Ordering::SeqCst), 0);
+
+        // Case 2: Engine binary installed, clamshell virtual display created, then spawn fails ->
+        // zero sleep assertions created and virtual display is released cleanly.
+        let adapter2 = Arc::new(MockMacAdapter::apple_silicon_26());
+        adapter2.active_displays.store(0, Ordering::Release);
+        adapter2.vd_available.store(true, Ordering::Release);
+        adapter2.vd_succeeds.store(true, Ordering::Release);
+        let spawner2 = Arc::new(MockLoopbackEngineSpawner::new());
+        spawner2.fail_spawn.store(true, Ordering::Release);
+        let ctrl2 = MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()).with_virtual_display_opt_in(true),
+            adapter2.clone(),
+            spawner2.clone(),
+        );
+        let st2 = ctrl2.set_allow_remote(true).await.expect("start failed status");
+        assert!(!st2.engine_running);
+        assert_eq!(
+            st2.degradation,
+            Some(HostDegradationCode::EngineNotRunning)
+        );
+        assert_eq!(adapter2.assertions_created.load(Ordering::SeqCst), 0);
+        assert_eq!(adapter2.assertions_released.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn p0_continuous_monitor_detects_screen_recording_revocation_and_engine_crash() {
+        // Subtest A: After starting in P0, revoking Screen Recording stops engine & releases assertion.
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let events: Arc<StdMutex<Vec<HostRuntimeStatus>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+
+        let config = MacHostConfig::new(temp_data_dir())
+            .with_accessibility_poll_interval(Duration::from_millis(20))
+            .with_p0_monitor_interval(Duration::from_millis(20))
+            .with_status_callback(Arc::new(move |st| {
+                events_cb.lock().unwrap().push(st);
+            }));
+
+        let ctrl = MacHostController::with_adapters(config, adapter.clone(), spawner.clone());
+        let started = ctrl.set_allow_remote(true).await.expect("start p0");
+        assert!(started.engine_running);
+        assert_eq!(adapter.assertions_created.load(Ordering::SeqCst), 1);
+
+        // Revoke Screen Recording at runtime while in P0.
+        adapter.screen_recording.store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if events.lock().unwrap().iter().any(|s| {
+                    !s.engine_running
+                        && s.degradation == Some(HostDegradationCode::PermissionScreenRecording)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("P0 monitor should detect runtime Screen Recording revocation");
+
+        assert_eq!(
+            adapter.assertions_released.load(Ordering::SeqCst),
+            1,
+            "display sleep assertion must be released on runtime revocation"
+        );
+        ctrl.shutdown().await.expect("shutdown a");
+
+        // Subtest B: After starting in P0, simulated engine health crash triggers teardown & status callback.
+        let adapter2 = Arc::new(MockMacAdapter::apple_silicon_26());
+        let spawner2 = Arc::new(MockLoopbackEngineSpawner::new());
+        let events2: Arc<StdMutex<Vec<HostRuntimeStatus>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events2_cb = Arc::clone(&events2);
+
+        let config2 = MacHostConfig::new(temp_data_dir())
+            .with_accessibility_poll_interval(Duration::from_millis(20))
+            .with_p0_monitor_interval(Duration::from_millis(20))
+            .with_status_callback(Arc::new(move |st| {
+                events2_cb.lock().unwrap().push(st);
+            }));
+
+        let ctrl2 = MacHostController::with_adapters(config2, adapter2.clone(), spawner2.clone());
+        let started2 = ctrl2.set_allow_remote(true).await.expect("start p0 b");
+        assert!(started2.engine_running);
+        assert_eq!(adapter2.assertions_created.load(Ordering::SeqCst), 1);
+
+        spawner2.state.fail_health.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if events2.lock().unwrap().iter().any(|s| {
+                    !s.engine_running
+                        && s.degradation == Some(HostDegradationCode::EngineNotRunning)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("P0 monitor should detect engine crash/health failure");
+
+        assert_eq!(
+            adapter2.assertions_released.load(Ordering::SeqCst),
+            1,
+            "display sleep assertion must be released when engine crashes"
+        );
+        ctrl2.shutdown().await.expect("shutdown b");
+    }
+
+    #[tokio::test]
+    async fn open_permission_settings_triggers_missing_tcc_requests_first() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        adapter.screen_recording.store(false, Ordering::Release);
+        adapter.accessibility.store(false, Ordering::Release);
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let ctrl = MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()),
+            adapter.clone(),
+            spawner,
+        );
+
+        ctrl.open_permission_settings(PermissionKind::ScreenRecording)
+            .await
+            .expect("open sc");
+        assert_eq!(adapter.req_sc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter.req_ax_calls.load(Ordering::SeqCst), 0);
+
+        ctrl.open_permission_settings(PermissionKind::Accessibility)
+            .await
+            .expect("open ax");
+        assert_eq!(adapter.req_ax_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *adapter.opened_panes.lock().unwrap(),
+            vec![
+                PermissionKind::ScreenRecording,
+                PermissionKind::Accessibility
+            ]
+        );
     }
 }

@@ -2,8 +2,18 @@
 //! `Contents/MacOS/linkpulse-mac-engine`.
 //!
 //! Security & lifecycle invariants (Plan 00 §4 & Plan 03 §二–三):
-//! - Generates a fresh 256-bit `LINKPULSE_CORE_TOKEN` per engine launch and sends it on
-//!   every `/internal/*` request via `Authorization: Bearer <token>`.
+//! - Generates a fresh 256-bit per-process Bearer token and sends it on every `/internal/*`
+//!   request via `Authorization: Bearer <token>`.
+//! - Hardened token transport (primary): delivers the token via a piped `stdin` line
+//!   (`LINKPULSE_CORE_TOKEN=<hex>\n`) AND an ephemeral `0600` owner-only credential file
+//!   (`LINKPULSE_CORE_TOKEN_FILE`, wiped and unlinked immediately after `LINKPULSE_CORE_READY`),
+//!   stripping `LINKPULSE_CORE_TOKEN` from child process environment variables so `ps eww` /
+//!   `KERN_PROCARGS2` cannot read the secret. The `stdin` write handle stays open for the child's
+//!   lifetime as a kernel-guaranteed parent-death EOF keepalive pipe alongside `LINKPULSE_PARENT_PID`.
+//! - Legacy binary compatibility: if a pre-hardening `v0.1.0-mac-engine` binary exits before
+//!   ready or rejects `/internal/health` auth (401/403) because it only reads
+//!   `getenv("LINKPULSE_CORE_TOKEN")`, the supervisor retries once in compatibility mode with a
+//!   warning log (disabled when `LINKPULSE_MAC_ENGINE_STRICT_TOKEN_TRANSPORT=1`).
 //! - Always builds the loopback `reqwest::Client` with `.no_proxy()` so local VPN/proxy
 //!   tools never intercept `127.0.0.1`.
 //! - Parses the stdout handshake `LINKPULSE_CORE_READY {"port":...,"pid":...,"http_port":48189,"https_port":48184,"spki_sha256":"spki-..."}`.
@@ -12,6 +22,7 @@
 //!   `/internal/shutdown` and terminating the child process.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -25,8 +36,8 @@ use linkpulse_proto::{
     DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT, ENGINE_READY_PREFIX,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -34,6 +45,16 @@ use crate::permissions::CaptureHealthSnapshot;
 
 /// Optional environment variable overriding the bundled `linkpulse-mac-engine` binary path.
 pub const ENGINE_BIN_ENV_VAR: &str = "LINKPULSE_MAC_ENGINE_BIN";
+
+/// Environment variable pointing to the ephemeral `0600` credential file carrying the core token.
+pub const CORE_TOKEN_FILE_ENV_VAR: &str = "LINKPULSE_CORE_TOKEN_FILE";
+
+/// Environment variable carrying the parent supervisor PID for orphan self-termination checks.
+pub const PARENT_PID_ENV_VAR: &str = "LINKPULSE_PARENT_PID";
+
+/// Set to `1` / `true` to forbid legacy `LINKPULSE_CORE_TOKEN` env fallback for older engine binaries.
+pub const ENGINE_STRICT_TOKEN_TRANSPORT_ENV_VAR: &str =
+    "LINKPULSE_MAC_ENGINE_STRICT_TOKEN_TRANSPORT";
 
 /// Default binary name placed inside `瞬连 LinkPulse.app/Contents/MacOS/`.
 pub const ENGINE_BINARY_NAME: &str = "linkpulse-mac-engine";
@@ -489,10 +510,93 @@ impl LoopbackEngineClient {
     }
 }
 
+/// Formats the newline-delimited stdin handshake line carrying the per-process Bearer token.
+pub fn format_stdin_token_line(token: &str) -> String {
+    format!("LINKPULSE_CORE_TOKEN={token}\n")
+}
+
+/// Returns `true` when `LINKPULSE_MAC_ENGINE_STRICT_TOKEN_TRANSPORT` disables legacy env fallback.
+pub fn is_strict_token_transport_enabled() -> bool {
+    std::env::var(ENGINE_STRICT_TOKEN_TRANSPORT_ENV_VAR)
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Ephemeral `0600` (owner-only on Unix) credential file wiped and unlinked on cleanup or `Drop`.
+pub(crate) struct EphemeralTokenFile {
+    path: PathBuf,
+    byte_len: usize,
+    cleaned: bool,
+}
+
+impl EphemeralTokenFile {
+    pub(crate) fn create(dir: &Path, token: &str) -> Result<Self, HostControlError> {
+        let _ = std::fs::create_dir_all(dir);
+        let file_name = format!(".core-token-{}.secret", Uuid::new_v4().simple());
+        let path = dir.join(file_name);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts.open(&path).map_err(|err| {
+            HostControlError::Internal(format!(
+                "failed to create ephemeral 0600 token file {}: {err}",
+                path.display()
+            ))
+        })?;
+        let bytes = token.as_bytes();
+        file.write_all(bytes).and_then(|_| file.flush()).map_err(|err| {
+            let _ = std::fs::remove_file(&path);
+            HostControlError::Internal(format!(
+                "failed to write ephemeral token file {}: {err}",
+                path.display()
+            ))
+        })?;
+
+        Ok(Self {
+            path,
+            byte_len: bytes.len(),
+            cleaned: false,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        // Best-effort zero-overwrite before unlinking so secret bytes do not linger on disk.
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            let zeros = vec![0u8; self.byte_len.max(64)];
+            let _ = f.write_all(&zeros);
+            let _ = f.flush();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for EphemeralTokenFile {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// Result returned by an [`EngineSpawner`] once the loopback engine is listening.
 pub struct SpawnedEngine {
     pub handshake: EngineReadyHandshake,
     pub child: Option<Child>,
+    /// Open write-end of the child's stdin pipe; dropping it (or parent crash/SIGKILL)
+    /// delivers kernel-guaranteed EOF to `linkpulse-mac-engine` for orphan self-termination.
+    pub stdin_keepalive: Option<ChildStdin>,
 }
 
 /// Strategy trait for launching `linkpulse-mac-engine` (real child process in production,
@@ -509,6 +613,11 @@ pub struct ProcessEngineSpawner {
     data_dir: PathBuf,
 }
 
+enum SpawnAttemptError {
+    LegacyEnvRequired(String),
+    Fatal(HostControlError),
+}
+
 impl ProcessEngineSpawner {
     pub fn new(data_dir: PathBuf, explicit_bin: Option<PathBuf>) -> Self {
         Self {
@@ -519,6 +628,150 @@ impl ProcessEngineSpawner {
 
     pub fn resolved_binary(&self) -> Option<PathBuf> {
         resolve_engine_binary(self.explicit_bin.as_deref(), &self.data_dir)
+    }
+
+    async fn spawn_attempt(
+        &self,
+        bin: &Path,
+        token: &str,
+        engine_data_dir: &Path,
+        legacy_env_token: bool,
+    ) -> Result<SpawnedEngine, SpawnAttemptError> {
+        let mut token_file = EphemeralTokenFile::create(engine_data_dir, token)
+            .map_err(SpawnAttemptError::Fatal)?;
+
+        let mut cmd = Command::new(bin);
+        // Never inherit any stray LINKPULSE_CORE_TOKEN from parent environment.
+        cmd.env_remove("LINKPULSE_CORE_TOKEN")
+            .env(CORE_TOKEN_FILE_ENV_VAR, token_file.path())
+            .env(PARENT_PID_ENV_VAR, std::process::id().to_string())
+            .env("LINKPULSE_ENGINE_DATA_DIR", engine_data_dir)
+            .env("LINKPULSE_HTTP_PORT", DEFAULT_LINKPULSE_HTTP_PORT.to_string())
+            .env(
+                "LINKPULSE_HTTPS_PORT",
+                DEFAULT_LINKPULSE_HTTPS_PORT.to_string(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if legacy_env_token {
+            // Backward-compatibility path for pre-v0.2 external `linkpulse-mac-engine` binaries
+            // that only read `getenv("LINKPULSE_CORE_TOKEN")` instead of stdin / 0600 token file.
+            cmd.env("LINKPULSE_CORE_TOKEN", token);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            SpawnAttemptError::Fatal(HostControlError::Unavailable(format!(
+                "failed to spawn {} ({}): {err}",
+                ENGINE_BINARY_NAME,
+                bin.display()
+            )))
+        })?;
+
+        // Deliver the Bearer token over the private stdin pipe and retain `ChildStdin`
+        // open so the OS delivers EOF to the child immediately if the parent crashes.
+        let mut stdin_keepalive = child.stdin.take();
+        if let Some(stdin) = stdin_keepalive.as_mut() {
+            let line = format_stdin_token_line(token);
+            if let Err(err) = stdin.write_all(line.as_bytes()).await {
+                tracing::debug!(error = %err, "writing core token to engine stdin pipe failed");
+            } else {
+                let _ = stdin.flush().await;
+            }
+        }
+
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "linkpulse_mac_engine", stderr = %line, "mac engine stderr");
+                }
+            });
+        }
+
+        let stdout = child.stdout.take().ok_or_else(|| {
+            SpawnAttemptError::Fatal(HostControlError::Internal(
+                "missing stdout pipe on linkpulse-mac-engine".to_string(),
+            ))
+        })?;
+
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = tokio::time::timeout(ENGINE_STARTUP_TIMEOUT, async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(handshake) = parse_engine_ready_line(&line) {
+                    return Ok(handshake);
+                }
+                tracing::debug!(target: "linkpulse_mac_engine", stdout = %line, "mac engine stdout");
+            }
+            Err("linkpulse-mac-engine exited before printing LINKPULSE_CORE_READY".to_string())
+        })
+        .await;
+
+        // Wipe and remove the ephemeral 0600 token file as soon as startup finishes/fails.
+        token_file.cleanup();
+
+        let handshake = match ready {
+            Ok(Ok(hs)) => hs,
+            Ok(Err(msg)) => {
+                drop(stdin_keepalive);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if !legacy_env_token {
+                    return Err(SpawnAttemptError::LegacyEnvRequired(msg));
+                }
+                return Err(SpawnAttemptError::Fatal(HostControlError::Unavailable(msg)));
+            }
+            Err(_) => {
+                drop(stdin_keepalive);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(SpawnAttemptError::Fatal(HostControlError::Unavailable(
+                    "timed out waiting for LINKPULSE_CORE_READY from linkpulse-mac-engine"
+                        .to_string(),
+                )));
+            }
+        };
+
+        // Keep draining stdout so the child process never blocks on a full OS pipe buffer.
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(target: "linkpulse_mac_engine", stdout = %line, "mac engine stdout");
+            }
+        });
+
+        // In hardened mode (no LINKPULSE_CORE_TOKEN in env), verify the engine accepted
+        // our stdin / 0600 file token by probing `/internal/health`. If it responds with
+        // 401/403, the external binary is a legacy build that requires env fallback.
+        if !legacy_env_token {
+            let probe_client = LoopbackEngineClient::new(handshake.port, token.to_string(), None)
+                .map_err(SpawnAttemptError::Fatal)?;
+            if let Err(err) = probe_client.health().await {
+                let err_msg = err.to_string();
+                if err_msg.contains("loopback auth rejected") {
+                    drop(stdin_keepalive);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(SpawnAttemptError::LegacyEnvRequired(err_msg));
+                }
+            }
+        }
+
+        tracing::info!(
+            port = handshake.port,
+            pid = handshake.pid,
+            http_port = handshake.http_port,
+            https_port = handshake.https_port,
+            legacy_env_token,
+            "linkpulse-mac-engine ready"
+        );
+
+        Ok(SpawnedEngine {
+            handshake,
+            child: Some(child),
+            stdin_keepalive,
+        })
     }
 }
 
@@ -538,90 +791,31 @@ impl EngineSpawner for ProcessEngineSpawner {
         let engine_data_dir = data_dir.join("host");
         let _ = std::fs::create_dir_all(&engine_data_dir);
 
-        let mut cmd = Command::new(&bin);
-        cmd.env("LINKPULSE_CORE_TOKEN", token)
-            .env("LINKPULSE_ENGINE_DATA_DIR", &engine_data_dir)
-            .env("LINKPULSE_HTTP_PORT", DEFAULT_LINKPULSE_HTTP_PORT.to_string())
-            .env(
-                "LINKPULSE_HTTPS_PORT",
-                DEFAULT_LINKPULSE_HTTPS_PORT.to_string(),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd.spawn().map_err(|err| {
-            HostControlError::Unavailable(format!(
-                "failed to spawn {} ({}): {err}",
-                ENGINE_BINARY_NAME,
-                bin.display()
-            ))
-        })?;
-
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: "linkpulse_mac_engine", stderr = %line, "mac engine stderr");
+        // Attempt 1 (Hardened): pass token ONLY via stdin pipe + ephemeral 0600 file
+        // (zero exposure in child env / `ps eww`).
+        match self.spawn_attempt(&bin, token, &engine_data_dir, false).await {
+            Ok(spawned) => Ok(spawned),
+            Err(SpawnAttemptError::Fatal(err)) => Err(err),
+            Err(SpawnAttemptError::LegacyEnvRequired(reason)) => {
+                if is_strict_token_transport_enabled() {
+                    return Err(HostControlError::Unavailable(format!(
+                        "linkpulse-mac-engine rejected hardened stdin/0600 token transport ({reason}) and {ENGINE_STRICT_TOKEN_TRANSPORT_ENV_VAR} forbids legacy env fallback"
+                    )));
                 }
-            });
+                tracing::warn!(
+                    reason = %reason,
+                    "linkpulse-mac-engine appears to be a legacy binary requiring LINKPULSE_CORE_TOKEN env; retrying once in compatibility mode (upgrade linkpulse-mac-engine to consume stdin or LINKPULSE_CORE_TOKEN_FILE to eliminate env exposure)"
+                );
+                self.spawn_attempt(&bin, token, &engine_data_dir, true)
+                    .await
+                    .map_err(|err| match err {
+                        SpawnAttemptError::Fatal(e) => e,
+                        SpawnAttemptError::LegacyEnvRequired(msg) => {
+                            HostControlError::Unavailable(msg)
+                        }
+                    })
+            }
         }
-
-        let stdout = child.stdout.take().ok_or_else(|| {
-            HostControlError::Internal("missing stdout pipe on linkpulse-mac-engine".to_string())
-        })?;
-
-        let mut lines = BufReader::new(stdout).lines();
-        let ready = tokio::time::timeout(ENGINE_STARTUP_TIMEOUT, async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(handshake) = parse_engine_ready_line(&line) {
-                    return Ok(handshake);
-                }
-                tracing::debug!(target: "linkpulse_mac_engine", stdout = %line, "mac engine stdout");
-            }
-            Err(HostControlError::Unavailable(
-                "linkpulse-mac-engine exited before printing LINKPULSE_CORE_READY".to_string(),
-            ))
-        })
-        .await;
-
-        let handshake = match ready {
-            Ok(Ok(hs)) => hs,
-            Ok(Err(err)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(err);
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(HostControlError::Unavailable(
-                    "timed out waiting for LINKPULSE_CORE_READY from linkpulse-mac-engine"
-                        .to_string(),
-                ));
-            }
-        };
-
-        // Keep draining stdout so the child process never blocks on a full OS pipe buffer.
-        tokio::spawn(async move {
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(target: "linkpulse_mac_engine", stdout = %line, "mac engine stdout");
-            }
-        });
-
-        tracing::info!(
-            port = handshake.port,
-            pid = handshake.pid,
-            http_port = handshake.http_port,
-            https_port = handshake.https_port,
-            "linkpulse-mac-engine ready"
-        );
-
-        Ok(SpawnedEngine {
-            handshake,
-            child: Some(child),
-        })
     }
 }
 
@@ -629,6 +823,7 @@ struct RunningEngine {
     handshake: EngineReadyHandshake,
     client: LoopbackEngineClient,
     child: Option<Child>,
+    stdin_keepalive: Option<ChildStdin>,
 }
 
 /// Supervises the lifecycle of the single headless `linkpulse-mac-engine` child process.
@@ -699,6 +894,7 @@ impl EngineSupervisor {
             handshake: spawned.handshake,
             client: client.clone(),
             child: spawned.child,
+            stdin_keepalive: spawned.stdin_keepalive,
         });
         Ok((client, handshake))
     }
@@ -724,6 +920,9 @@ impl EngineSupervisor {
         if let Err(err) = engine.client.shutdown().await {
             tracing::warn!(error = %err, "shutdown RPC during engine stop returned error");
         }
+
+        // Step 2.5: Close the stdin keepalive pipe so engines watching stdin EOF exit promptly.
+        drop(engine.stdin_keepalive.take());
 
         // Step 3: Wait briefly for child process exit, then force-kill if still alive.
         if let Some(mut child) = engine.child.take() {
@@ -778,5 +977,36 @@ mod tests {
 
         // Ignores unrelated lines.
         assert!(parse_engine_ready_line("starting ScreenCaptureKit...").is_none());
+    }
+
+    #[test]
+    fn ephemeral_token_file_writes_secret_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("lp-mac-token-test-{}", Uuid::new_v4()));
+        let token = generate_core_token();
+        let path;
+        {
+            let file = EphemeralTokenFile::create(&dir, &token).expect("create token file");
+            path = file.path().to_path_buf();
+            assert!(path.is_file());
+            let content = std::fs::read_to_string(&path).expect("read token file");
+            assert_eq!(content, token);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+        assert!(!path.exists(), "ephemeral token file must be deleted on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdin_token_line_has_expected_framing() {
+        let token = "abcdef0123456789";
+        assert_eq!(
+            format_stdin_token_line(token),
+            "LINKPULSE_CORE_TOKEN=abcdef0123456789\n"
+        );
     }
 }

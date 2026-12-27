@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Security/Security.h>
+#import <os/lock.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/sysctl.h>
@@ -59,13 +60,23 @@ void lp_mac_probe_system_info(LPMacSystemInfo *out_info) {
     }
     memset(out_info, 0, sizeof(LPMacSystemInfo));
 
+    // Detect Rosetta 2 translation explicitly first: `hw.optional.arm64` returns 1 even
+    // for x86_64 binaries running under Rosetta 2 on Apple Silicon.
+    int translated = 0;
+    size_t translatedSize = sizeof(translated);
+    if (sysctlbyname("sysctl.proc_translated", &translated, &translatedSize, NULL, 0) == 0) {
+        out_info->is_rosetta = (translated == 1);
+    } else {
+        out_info->is_rosetta = false;
+    }
+
     int arm64Flag = 0;
     size_t arm64Size = sizeof(arm64Flag);
     if (sysctlbyname("hw.optional.arm64", &arm64Flag, &arm64Size, NULL, 0) == 0) {
-        out_info->is_arm64 = (arm64Flag != 0);
+        out_info->is_arm64 = (arm64Flag != 0) && !out_info->is_rosetta;
     } else {
 #if defined(__arm64__) || defined(__aarch64__)
-        out_info->is_arm64 = true;
+        out_info->is_arm64 = !out_info->is_rosetta;
 #else
         out_info->is_arm64 = false;
 #endif
@@ -159,13 +170,48 @@ uint32_t lp_mac_active_display_count(void) {
     return count;
 }
 
+static os_unfair_lock s_wakeAssertionLock = OS_UNFAIR_LOCK_INIT;
+static IOPMAssertionID s_wakeAssertionID = kIOPMNullAssertionID;
+static uint64_t s_wakeAssertionGen = 0;
+
 bool lp_mac_wake_display(void) {
+    os_unfair_lock_lock(&s_wakeAssertionLock);
+    if (s_wakeAssertionID != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(s_wakeAssertionID);
+        s_wakeAssertionID = kIOPMNullAssertionID;
+    }
+
     IOPMAssertionID assertionID = kIOPMNullAssertionID;
     IOReturn ret = IOPMAssertionDeclareUserActivity(
         CFSTR("LinkPulse remote session display wake"),
         kIOPMUserActiveLocal,
         &assertionID
     );
+    uint64_t myGen = 0;
+    if (ret == kIOReturnSuccess && assertionID != kIOPMNullAssertionID) {
+        s_wakeAssertionID = assertionID;
+        s_wakeAssertionGen += 1;
+        myGen = s_wakeAssertionGen;
+    }
+    os_unfair_lock_unlock(&s_wakeAssertionLock);
+
+    // Automatically release the transient wake assertion after 5 seconds so repeated calls
+    // or clamshell wake failures never leak IOPMAssertionID entries in powerd.
+    if (myGen != 0) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+            ^{
+                os_unfair_lock_lock(&s_wakeAssertionLock);
+                if (s_wakeAssertionGen == myGen && s_wakeAssertionID != kIOPMNullAssertionID) {
+                    IOPMAssertionRelease(s_wakeAssertionID);
+                    s_wakeAssertionID = kIOPMNullAssertionID;
+                }
+                os_unfair_lock_unlock(&s_wakeAssertionLock);
+            }
+        );
+    }
+
     return (ret == kIOReturnSuccess);
 }
 

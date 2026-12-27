@@ -185,7 +185,10 @@ pub fn active_backend() -> NativeGpuBackend {
 pub fn supports_video_codec(codec: VideoCodec) -> bool {
     #[cfg(target_os = "macos")]
     {
-        matches!(codec, VideoCodec::H264 | VideoCodec::Hevc)
+        match codec {
+            VideoCodec::H264 | VideoCodec::Hevc => true,
+            VideoCodec::Av1 => sys_macos::supports_av1_hardware_decode(),
+        }
     }
     #[cfg(target_os = "windows")]
     {

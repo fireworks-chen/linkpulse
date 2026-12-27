@@ -35,14 +35,17 @@ pub use crate::host_control::{HostStatusCallback, MacHostConfig, MacHostControll
 pub use crate::keychain::{MacKeychainVault, KEYCHAIN_SERVICE_NAME};
 pub use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter, NativeVirtualDisplay};
 pub use crate::permissions::{
-    evaluate_permissions, is_sck_monthly_recheck_error, CaptureHealthSnapshot,
-    PermissionEvaluation, PermissionSnapshot, PermissionTier, DEFAULT_ACCESSIBILITY_POLL_INTERVAL,
-    SCK_ERROR_MONTHLY_RECHECK, SCK_ERROR_USER_DECLINED,
+    evaluate_permissions, is_sck_monthly_recheck_error, request_mac_permission,
+    request_permission_with_adapter, CaptureHealthSnapshot, PermissionEvaluation,
+    PermissionSnapshot, PermissionTier, DEFAULT_ACCESSIBILITY_POLL_INTERVAL,
+    DEFAULT_P0_HEALTH_POLL_INTERVAL, SCK_ERROR_MONTHLY_RECHECK, SCK_ERROR_USER_DECLINED,
 };
 pub use crate::supervisor::{
-    generate_core_token, parse_engine_ready_line, resolve_engine_binary, EngineHealthResponse,
-    EngineSpawner, EngineSupervisor, LoopbackEngineClient, ProcessEngineSpawner, SpawnedEngine,
-    ENGINE_BINARY_NAME, ENGINE_BIN_ENV_VAR,
+    format_stdin_token_line, generate_core_token, is_strict_token_transport_enabled,
+    parse_engine_ready_line, resolve_engine_binary, EngineHealthResponse, EngineSpawner,
+    EngineSupervisor, LoopbackEngineClient, ProcessEngineSpawner, SpawnedEngine,
+    CORE_TOKEN_FILE_ENV_VAR, ENGINE_BINARY_NAME, ENGINE_BIN_ENV_VAR,
+    ENGINE_STRICT_TOKEN_TRANSPORT_ENV_VAR, PARENT_PID_ENV_VAR,
 };
 pub use crate::virtual_display::{MacVirtualDisplayManager, ENABLE_VIRTUAL_DISPLAY_ENV_VAR};
 

@@ -8,6 +8,8 @@ use linkpulse_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter};
+
 /// ScreenCaptureKit error code: user declined or revoked capture permission.
 pub const SCK_ERROR_USER_DECLINED: i32 = -3801;
 
@@ -16,6 +18,9 @@ pub const SCK_ERROR_MONTHLY_RECHECK: i32 = -3817;
 
 /// Default polling interval while running in P1 (view-only) waiting for Accessibility grant.
 pub const DEFAULT_ACCESSIBILITY_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Default lightweight health & revocation polling interval once running in P0 full control.
+pub const DEFAULT_P0_HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Instantaneous snapshot of macOS privacy grants (read without prompting the user).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,9 +247,159 @@ pub fn evaluate_permissions(
     }
 }
 
+/// Triggers the corresponding macOS TCC interactive permission request via an injectable adapter
+/// (`CGRequestScreenCaptureAccess` / `CGRequestPostEventAccess`) so LinkPulse registers in the
+/// System Settings privacy list instead of opening an empty pane.
+///
+/// Returns `true` if the permission is already granted (or immediately granted by the OS).
+pub fn request_permission_with_adapter(
+    adapter: &dyn MacPlatformAdapter,
+    kind: PermissionKind,
+) -> bool {
+    let preflight = adapter.preflight_permissions();
+    match kind {
+        PermissionKind::ScreenRecording | PermissionKind::SystemAudio => {
+            if preflight.screen_recording {
+                true
+            } else {
+                adapter.request_screen_capture()
+            }
+        }
+        PermissionKind::Accessibility => {
+            if preflight.accessibility {
+                true
+            } else {
+                adapter.request_accessibility()
+            }
+        }
+        PermissionKind::LocalNetwork => true,
+    }
+}
+
+/// Triggers the live macOS TCC permission request for `kind` (`lp_mac_request_screen_capture`
+/// or `lp_mac_request_accessibility`).
+pub fn request_mac_permission(kind: PermissionKind) -> bool {
+    let adapter = LiveMacPlatformAdapter;
+    request_permission_with_adapter(&adapter, kind)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
     use super::*;
+    use crate::gate::HardwareOsInfo;
+    use crate::native_bridge::NativeVirtualDisplay;
+
+    struct MockPermAdapter {
+        screen_recording: AtomicBool,
+        accessibility: AtomicBool,
+        req_sc_calls: AtomicU32,
+        req_ax_calls: AtomicU32,
+    }
+
+    impl MockPermAdapter {
+        fn new(sc: bool, ax: bool) -> Self {
+            Self {
+                screen_recording: AtomicBool::new(sc),
+                accessibility: AtomicBool::new(ax),
+                req_sc_calls: AtomicU32::new(0),
+                req_ax_calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl MacPlatformAdapter for MockPermAdapter {
+        fn probe_system_info(&self) -> HardwareOsInfo {
+            HardwareOsInfo {
+                arch: "arm64".into(),
+                is_arm64: true,
+                is_rosetta: false,
+                os_major: 26,
+                os_minor: 0,
+                os_patch: 0,
+                chip_brand: None,
+            }
+        }
+        fn preflight_permissions(&self) -> PermissionSnapshot {
+            PermissionSnapshot {
+                screen_recording: self.screen_recording.load(Ordering::Acquire),
+                accessibility: self.accessibility.load(Ordering::Acquire),
+            }
+        }
+        fn request_screen_capture(&self) -> bool {
+            self.req_sc_calls.fetch_add(1, Ordering::SeqCst);
+            self.screen_recording.load(Ordering::Acquire)
+        }
+        fn request_accessibility(&self) -> bool {
+            self.req_ax_calls.fetch_add(1, Ordering::SeqCst);
+            self.accessibility.load(Ordering::Acquire)
+        }
+        fn open_permission_settings(&self, _kind: PermissionKind) -> bool {
+            true
+        }
+        fn is_screen_locked(&self) -> bool {
+            false
+        }
+        fn active_display_count(&self) -> u32 {
+            1
+        }
+        fn wake_display(&self) -> bool {
+            true
+        }
+        fn create_display_sleep_assertion(&self, _reason: &str) -> u32 {
+            1
+        }
+        fn release_power_assertion(&self, _assertion_id: u32) {}
+        fn virtual_display_available(&self) -> bool {
+            false
+        }
+        fn create_virtual_display(
+            &self,
+            _w: u32,
+            _h: u32,
+            _fps: u32,
+            _hidpi: bool,
+        ) -> Option<NativeVirtualDisplay> {
+            None
+        }
+    }
+
+    #[test]
+    fn request_permission_wires_screen_capture_and_accessibility_when_missing() {
+        let missing = MockPermAdapter::new(false, false);
+        assert!(!request_permission_with_adapter(
+            &missing,
+            PermissionKind::ScreenRecording
+        ));
+        assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 0);
+
+        assert!(!request_permission_with_adapter(
+            &missing,
+            PermissionKind::Accessibility
+        ));
+        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 1);
+
+        assert!(!request_permission_with_adapter(
+            &missing,
+            PermissionKind::SystemAudio
+        ));
+        assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 2);
+
+        // Already-granted permissions short-circuit without re-prompting.
+        let granted = MockPermAdapter::new(true, true);
+        assert!(request_permission_with_adapter(
+            &granted,
+            PermissionKind::ScreenRecording
+        ));
+        assert!(request_permission_with_adapter(
+            &granted,
+            PermissionKind::Accessibility
+        ));
+        assert_eq!(granted.req_sc_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(granted.req_ax_calls.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn idle_mode_never_reports_degradation_or_starts_engine() {

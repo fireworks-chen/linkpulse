@@ -4,7 +4,7 @@
     "active": true,
     "targets": ["app"],
     "macOS": {
-      "minimumSystemVersion": "15.0",
+      "minimumSystemVersion": "25.0",
       "hardenedRuntime": true,
       "entitlements": "Entitlements.mac.plist"
     }

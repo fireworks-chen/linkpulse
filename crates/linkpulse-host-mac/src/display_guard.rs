@@ -102,20 +102,18 @@ impl DisplayGuard {
         DisplayGuardState::NoActiveDisplay
     }
 
-    /// Active guard invoked when starting or maintaining remote host streaming:
-    /// 1. Rejects immediately if screen is locked (`ScreenLocked`).
-    /// 2. If 0 active displays (clamshell / display asleep), declares user activity to wake.
-    /// 3. If still 0 displays and virtual display is opted-in, attempts soft-reflected `CGVirtualDisplay`.
-    /// 4. If still 0 displays, returns `NoActiveDisplay`.
-    /// 5. Acquires display-sleep prevention assertion while ready.
-    pub fn ensure_display_ready(&self) -> DisplayGuardState {
+    /// Prepares display readiness (lock check, wake-on-demand, optional virtual display)
+    /// WITHOUT acquiring the `PreventUserIdleDisplaySleep` power assertion yet.
+    ///
+    /// Call [`acquire_sleep_assertion`](Self::acquire_sleep_assertion) once the streaming
+    /// engine has started successfully, or [`release`](Self::release) on failure.
+    pub fn prepare_display_ready(&self) -> DisplayGuardState {
         if self.adapter.is_screen_locked() {
             return DisplayGuardState::ScreenLocked;
         }
 
         let initial_count = self.adapter.active_display_count();
         if initial_count > 0 {
-            self.ensure_sleep_assertion();
             return DisplayGuardState::Ready {
                 active_displays: initial_count,
                 woke_display: false,
@@ -126,9 +124,20 @@ impl DisplayGuard {
 
         // Clamshell / sleeping display: attempt IOKit display wake first.
         let woke = self.adapter.wake_display();
-        let after_wake_count = self.adapter.active_display_count();
+        #[allow(unused_mut)]
+        let mut after_wake_count = self.adapter.active_display_count();
+        #[cfg(target_os = "macos")]
+        if woke && after_wake_count == 0 {
+            // Give CoreGraphics/WindowServer a short window to bring the woken panel online.
+            for _ in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                after_wake_count = self.adapter.active_display_count();
+                if after_wake_count > 0 {
+                    break;
+                }
+            }
+        }
         if after_wake_count > 0 {
-            self.ensure_sleep_assertion();
             return DisplayGuardState::Ready {
                 active_displays: after_wake_count,
                 woke_display: woke,
@@ -144,7 +153,6 @@ impl DisplayGuard {
             DEFAULT_FALLBACK_VD_FPS,
             false,
         ) {
-            self.ensure_sleep_assertion();
             return DisplayGuardState::Ready {
                 active_displays: 1,
                 woke_display: woke,
@@ -154,6 +162,25 @@ impl DisplayGuard {
         }
 
         DisplayGuardState::NoActiveDisplay
+    }
+
+    /// Acquires the `PreventUserIdleDisplaySleep` IOKit assertion (idempotent).
+    pub fn acquire_sleep_assertion(&self) {
+        self.ensure_sleep_assertion();
+    }
+
+    /// Active guard invoked when starting or maintaining remote host streaming:
+    /// 1. Rejects immediately if screen is locked (`ScreenLocked`).
+    /// 2. If 0 active displays (clamshell / display asleep), declares user activity to wake.
+    /// 3. If still 0 displays and virtual display is opted-in, attempts soft-reflected `CGVirtualDisplay`.
+    /// 4. If still 0 displays, returns `NoActiveDisplay`.
+    /// 5. Acquires display-sleep prevention assertion while ready.
+    pub fn ensure_display_ready(&self) -> DisplayGuardState {
+        let state = self.prepare_display_ready();
+        if state.is_ready() {
+            self.ensure_sleep_assertion();
+        }
+        state
     }
 
     fn ensure_sleep_assertion(&self) {
@@ -233,6 +260,7 @@ mod tests {
             HardwareOsInfo {
                 arch: "arm64".into(),
                 is_arm64: true,
+                is_rosetta: false,
                 os_major: 26,
                 os_minor: 0,
                 os_patch: 0,

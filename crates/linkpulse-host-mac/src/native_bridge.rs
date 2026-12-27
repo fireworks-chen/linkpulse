@@ -91,13 +91,17 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
                 .map(|&c| c as u8)
                 .collect();
             let brand = String::from_utf8_lossy(&brand_bytes).trim().to_string();
+            let native_arm64 = raw.is_arm64 && !raw.is_rosetta && cfg!(target_arch = "aarch64");
             HardwareOsInfo {
-                arch: if raw.is_arm64 {
+                arch: if raw.is_rosetta {
+                    "x86_64".to_string()
+                } else if native_arm64 {
                     "arm64".to_string()
                 } else {
                     std::env::consts::ARCH.to_string()
                 },
-                is_arm64: raw.is_arm64,
+                is_arm64: native_arm64,
+                is_rosetta: raw.is_rosetta,
                 os_major: raw.os_major.max(0) as u32,
                 os_minor: raw.os_minor.max(0) as u32,
                 os_patch: raw.os_patch.max(0) as u32,
@@ -109,6 +113,7 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
             HardwareOsInfo {
                 arch: std::env::consts::ARCH.to_string(),
                 is_arm64: false,
+                is_rosetta: false,
                 os_major: 0,
                 os_minor: 0,
                 os_patch: 0,
@@ -289,6 +294,7 @@ pub(crate) mod ffi {
     #[repr(C)]
     pub(crate) struct LPMacSystemInfo {
         pub is_arm64: bool,
+        pub is_rosetta: bool,
         pub os_major: i32,
         pub os_minor: i32,
         pub os_patch: i32,
@@ -299,6 +305,7 @@ pub(crate) mod ffi {
         fn default() -> Self {
             Self {
                 is_arm64: false,
+                is_rosetta: false,
                 os_major: 0,
                 os_minor: 0,
                 os_patch: 0,
