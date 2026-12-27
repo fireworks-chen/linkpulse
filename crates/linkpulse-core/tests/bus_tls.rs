@@ -2786,3 +2786,614 @@ async fn i16_scoped_session_revocation_cancels_only_target_session_and_preserves
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn n05_bus_connection_teardown_and_reauth_remove_grantless_authorization_records() {
+    use linkpulse_core::foundation::auth::DefaultSessionAuthority;
+    use linkpulse_core::{TrustOrigin, TrustedControllerRecord};
+
+    let dir = std::env::temp_dir().join(format!("lp-bus-n05-teardown-{}", Uuid::new_v4()));
+    let trust_store = Arc::new(TrustStore::open(&dir).expect("open trust store"));
+
+    let host_id =
+        generate_self_signed_identity("host-n05", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-n05", &["localhost", "127.0.0.1"]).unwrap();
+
+    trust_store
+        .upsert_controller_with_tools(
+            TrustedControllerRecord {
+                client_device_id: client_id.device_id.clone(),
+                client_name: "N05 Ctrl".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: client_id.spki_sha256.clone(),
+                engine_client_uuid: None,
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanInteractive,
+                account_id: None,
+                trusted_at: Utc::now() - ChronoDuration::seconds(10),
+                last_seen_at: None,
+            },
+            ToolPermission::all_enabled(),
+        )
+        .expect("seed trusted controller");
+
+    let authority = Arc::new(DefaultSessionAuthority::new(
+        host_id.device_id.clone(),
+        Arc::clone(&trust_store),
+    ));
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(BusinessRegistry::new()),
+    )
+    .with_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start bus server");
+
+    // 1. Grantless local-trust authorization records sid_1.
+    let conn = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .expect("connect client");
+    let mut ctrl = conn.open_stream(BusStreamKind::Control).await.unwrap();
+
+    let sid_1 = Uuid::new_v4();
+    let res_1 = conn
+        .authorize_session(&mut ctrl, sid_1, None, SessionPermission::control_only())
+        .await
+        .unwrap();
+    assert!(matches!(
+        res_1,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+    assert!(authority.has_authorized_session(sid_1));
+    assert_eq!(authority.tracked_authorized_session_count(), 1);
+
+    // 2. Re-authorizing the same connection with sid_2 removes sid_1 immediately.
+    let sid_2 = Uuid::new_v4();
+    let res_2 = conn
+        .authorize_session(&mut ctrl, sid_2, None, SessionPermission::control_only())
+        .await
+        .unwrap();
+    assert!(matches!(
+        res_2,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+    assert!(
+        !authority.has_authorized_session(sid_1),
+        "re-auth replacing sid_1 with sid_2 MUST invoke on_session_ended(sid_1)"
+    );
+    assert!(authority.has_authorized_session(sid_2));
+    assert_eq!(authority.tracked_authorized_session_count(), 1);
+
+    // 3. Connection teardown (dropping BusClient) invokes on_session_ended(sid_2).
+    drop(ctrl);
+    drop(conn);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && authority.tracked_authorized_session_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !authority.has_authorized_session(sid_2),
+        "connection teardown MUST remove sid_2 from DefaultSessionAuthority::authorized_sessions"
+    );
+    assert_eq!(authority.tracked_authorized_session_count(), 0);
+
+    // 4. Graceful ControlMessage::Disconnect also immediately cleans up sid_3.
+    let conn2 = BusClient::connect_pinned(
+        &prepared_loopback_route(handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .expect("connect second client");
+    let mut ctrl2 = conn2.open_stream(BusStreamKind::Control).await.unwrap();
+    let sid_3 = Uuid::new_v4();
+    conn2
+        .authorize_session(&mut ctrl2, sid_3, None, SessionPermission::control_only())
+        .await
+        .unwrap();
+    assert!(authority.has_authorized_session(sid_3));
+
+    conn2
+        .disconnect(&mut ctrl2, Some("graceful close".to_string()))
+        .await
+        .unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline2 && authority.has_authorized_session(sid_3) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !authority.has_authorized_session(sid_3),
+        "ControlMessage::Disconnect MUST remove sid_3 immediately"
+    );
+    assert_eq!(authority.tracked_authorized_session_count(), 0);
+
+    drop(ctrl2);
+    drop(conn2);
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn i14_bus_client_keeps_prepared_route_and_relay_lease_alive_until_drop() {
+    use std::sync::atomic::AtomicBool;
+    use linkpulse_core::foundation::p2p_relay::{
+        AuthenticatedRelayEndpoint, P2pRelayConfig, P2pRelayTransport, StaticRelayTicketProvider,
+        StaticRelayTicketVerifier, LEASE_LABEL_RELAY_BUS_BRIDGE,
+    };
+    use linkpulse_core::{RouteLease, RouteRequest, TransportLayer};
+    use linkpulse_proto::RelayTicket;
+
+    #[derive(Debug)]
+    struct TrackingRouteLease {
+        dropped: Arc<AtomicBool>,
+    }
+    impl RouteLease for TrackingRouteLease {
+        fn label(&self) -> &'static str {
+            "tracking-route-lease"
+        }
+    }
+    impl Drop for TrackingRouteLease {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let host_id =
+        generate_self_signed_identity("host-i14-lease", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-i14-lease", &["localhost", "127.0.0.1"]).unwrap();
+
+    let handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(BusinessRegistry::new()),
+    )
+    .with_authority(Arc::new(StaticAuthority::new(
+        SessionPermission::control_only(),
+    )))
+    .start()
+    .await
+    .expect("start bus server");
+
+    // Part A: Generic PreparedRoute lease transferred into BusClient via connect_pinned_route
+    // stays alive after PreparedRoute is consumed and drops ONLY when BusClient drops!
+    let lease_dropped = Arc::new(AtomicBool::new(false));
+    let tracked_route = PreparedRoute {
+        dial_host: handle.local_addr().ip().to_string(),
+        stream_http_port: 48189,
+        stream_https_port: 48184,
+        lan_ctrl_port: handle.local_addr().port(),
+        kind: RouteKind::LanDirect,
+        is_remote: false,
+        mtu_packet_size: 1392,
+        candidate: ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: handle.local_addr().to_string(),
+            priority: 100,
+        },
+        transport_name: "lan-direct-tracking",
+        lease: Box::new(TrackingRouteLease {
+            dropped: Arc::clone(&lease_dropped),
+        }),
+    };
+
+    let client = BusClient::connect_pinned_route(tracked_route, &client_id, &host_id.spki_sha256)
+        .await
+        .expect("connect_pinned_route");
+    assert!(client.has_route_lease());
+    assert_eq!(client.route_lease_label(), Some("tracking-route-lease"));
+    assert!(
+        !lease_dropped.load(Ordering::SeqCst),
+        "PreparedRoute lease MUST stay alive while BusClient is alive"
+    );
+
+    let mut ctrl = client.open_stream(BusStreamKind::Control).await.unwrap();
+    client
+        .authorize_session(
+            &mut ctrl,
+            Uuid::new_v4(),
+            None,
+            SessionPermission::control_only(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.ping(&mut ctrl, 1234).await.unwrap(),
+        ControlMessage::Pong {
+            sent_at_ms: 1234,
+            ..
+        }
+    ));
+    assert!(!lease_dropped.load(Ordering::SeqCst));
+
+    drop(ctrl);
+    drop(client);
+    assert!(
+        lease_dropped.load(Ordering::SeqCst),
+        "RouteLease MUST drop immediately when BusClient drops"
+    );
+
+    // Part B: Real RelayRouteLease from P2pRelayTransport + AuthenticatedRelayEndpoint stays alive
+    // inside BusClient after PreparedRoute is consumed, keeping live bridged Control traffic working
+    // until BusClient drops!
+    let ticket_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let base_ticket = RelayTicket {
+        ticket_id,
+        relay_url: String::new(),
+        session_id,
+        target_device_id: host_id.device_id.clone(),
+        controller_spki_sha256: client_id.spki_sha256.clone(),
+        token: "lpr1.i14-bus-client-lease-token".to_string(),
+        expires_at: Utc::now() + ChronoDuration::minutes(2),
+        supports_business_bus: true,
+        supports_media_direct: false,
+    };
+    let verifier = Arc::new(StaticRelayTicketVerifier::new());
+    let endpoint = AuthenticatedRelayEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        handle.local_addr(),
+        Arc::clone(&verifier) as Arc<dyn linkpulse_core::foundation::p2p_relay::RelayTicketVerifier>,
+    )
+    .await
+    .expect("start authenticated relay endpoint");
+
+    let mut ticket = base_ticket;
+    ticket.relay_url = endpoint.relay_url();
+    verifier.register_ticket(ticket.clone(), None);
+
+    let transport = P2pRelayTransport::new(P2pRelayConfig::default())
+        .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
+        .with_expected_server_spki(host_id.spki_sha256.clone())
+        .with_controller_spki(client_id.spki_sha256.clone());
+
+    let prepared_relay = transport
+        .prepare_route(&RouteRequest::new(&host_id.device_id, vec![]))
+        .await
+        .expect("prepare relay route");
+    let metrics = transport.last_relay_metrics().expect("relay metrics");
+    assert!(!metrics.is_closed());
+
+    // Transfer prepared_relay into BusClient (simulating helper returning BusClient while dropping
+    // its local PreparedRoute variable).
+    let relay_client =
+        BusClient::connect_pinned_route(prepared_relay, &client_id, &host_id.spki_sha256)
+            .await
+            .expect("connect_pinned_route over relay");
+    assert_eq!(
+        relay_client.route_lease_label(),
+        Some(LEASE_LABEL_RELAY_BUS_BRIDGE)
+    );
+    assert!(
+        !metrics.is_closed(),
+        "RelayBusBridge MUST remain open while BusClient owns RelayRouteLease"
+    );
+
+    let mut relay_ctrl = relay_client
+        .open_stream(BusStreamKind::Control)
+        .await
+        .expect("open Control over retained relay lease");
+    relay_client
+        .authorize_session(
+            &mut relay_ctrl,
+            session_id,
+            None,
+            SessionPermission::control_only(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        relay_client.ping(&mut relay_ctrl, 5678).await.unwrap(),
+        ControlMessage::Pong {
+            sent_at_ms: 5678,
+            ..
+        }
+    ));
+    assert!(!metrics.is_closed());
+
+    drop(relay_ctrl);
+    drop(relay_client);
+    assert!(
+        metrics.is_closed(),
+        "RelayBusBridge MUST close immediately once BusClient drops"
+    );
+
+    endpoint.shutdown();
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn i14_control_client_relay_provider_and_host_tunnel_end_to_end_over_ws_relay_tunnel() {
+    use std::collections::HashMap;
+    use axum::{
+        extract::{
+            ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
+            State,
+        },
+        http::HeaderMap as AxumHeaderMap,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use linkpulse_core::client::ControlClient;
+    use linkpulse_core::foundation::p2p_relay::{
+        parse_ws_relay_headers, ControlClientRelayTicketProvider, P2pRelayConfig,
+        P2pRelayTransport, RelayHostTunnel, RelayTicketVerifyRequest, RelayTicketVerifyResponse,
+    };
+    use linkpulse_core::{RouteRequest, TransportLayer};
+    use linkpulse_proto::{RelayTicket, RelayTicketRequest};
+    use tokio::sync::oneshot;
+
+    #[derive(Clone)]
+    struct MockRelayTunnelState {
+        tickets: Arc<Mutex<HashMap<Uuid, RelayTicket>>>,
+        waiting_peers: Arc<Mutex<HashMap<(Uuid, Uuid, String), oneshot::Sender<WebSocket>>>>,
+    }
+
+    async fn bridge_two_ws(mut a: WebSocket, mut b: WebSocket) {
+        let (mut a_tx, mut a_rx) = a.split();
+        let (mut b_tx, mut b_rx) = b.split();
+        let a2b = async {
+            while let Some(Ok(msg)) = a_rx.next().await {
+                match msg {
+                    AxumWsMsg::Binary(data) => {
+                        if b_tx.send(AxumWsMsg::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    AxumWsMsg::Close(_) => {
+                        let _ = b_tx.send(AxumWsMsg::Close(None)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let b2a = async {
+            while let Some(Ok(msg)) = b_rx.next().await {
+                match msg {
+                    AxumWsMsg::Binary(data) => {
+                        if a_tx.send(AxumWsMsg::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    AxumWsMsg::Close(_) => {
+                        let _ = a_tx.send(AxumWsMsg::Close(None)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let _ = tokio::join!(a2b, b2a);
+    }
+
+    let host_id =
+        generate_self_signed_identity("host-ws-tunnel", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-ws-tunnel", &["localhost", "127.0.0.1"]).unwrap();
+
+    let bus_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(BusinessRegistry::new()),
+    )
+    .with_authority(Arc::new(StaticAuthority::new(
+        SessionPermission::control_only(),
+    )))
+    .start()
+    .await
+    .expect("start bus server");
+
+    let tunnel_state = MockRelayTunnelState {
+        tickets: Arc::new(Mutex::new(HashMap::new())),
+        waiting_peers: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server_http_url = format!("http://{server_addr}");
+    let tunnel_ws_url = format!("ws://{server_addr}/api/v1/relay/tunnel");
+    let tunnel_ws_url_for_issue = tunnel_ws_url.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/v1/relay/ticket",
+            post(
+                move |State(st): State<MockRelayTunnelState>,
+                      Json(req): Json<RelayTicketRequest>| {
+                    let ws_url = tunnel_ws_url_for_issue.clone();
+                    async move {
+                        let ticket = RelayTicket {
+                            ticket_id: Uuid::new_v4(),
+                            relay_url: ws_url,
+                            session_id: req.session_id,
+                            target_device_id: req.target_device_id,
+                            controller_spki_sha256: req.controller_spki_sha256,
+                            token: format!("lpr1.{}", Uuid::new_v4().simple()),
+                            expires_at: Utc::now() + ChronoDuration::minutes(2),
+                            supports_business_bus: true,
+                            supports_media_direct: false,
+                        };
+                        st.tickets
+                            .lock()
+                            .unwrap()
+                            .insert(ticket.ticket_id, ticket.clone());
+                        Json(ticket)
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/relay/ticket/verify",
+            post(
+                |State(st): State<MockRelayTunnelState>,
+                 Json(req): Json<RelayTicketVerifyRequest>| async move {
+                    let valid = st
+                        .tickets
+                        .lock()
+                        .unwrap()
+                        .get(&req.ticket.ticket_id)
+                        .is_some_and(|stored| stored.token == req.ticket.token);
+                    Json(RelayTicketVerifyResponse {
+                        valid,
+                        ticket_id: req.ticket.ticket_id,
+                        session_id: req.ticket.session_id,
+                        target_device_id: req.ticket.target_device_id,
+                        controller_spki_sha256: req.ticket.controller_spki_sha256,
+                        expires_at: req.ticket.expires_at,
+                        supports_business_bus: req.ticket.supports_business_bus,
+                        supports_media_direct: req.ticket.supports_media_direct,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/relay/tunnel",
+            get(
+                |State(st): State<MockRelayTunnelState>,
+                 headers: AxumHeaderMap,
+                 ws: WebSocketUpgrade| async move {
+                    let parsed =
+                        parse_ws_relay_headers(&headers).expect("valid LP-RELAY-V1 WS headers");
+                    let role = headers
+                        .get("x-linkpulse-relay-role")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("controller")
+                        .to_string();
+                    let peer_role = if role == "host" {
+                        "controller".to_string()
+                    } else {
+                        "host".to_string()
+                    };
+                    let valid = st
+                        .tickets
+                        .lock()
+                        .unwrap()
+                        .get(&parsed.ticket_id)
+                        .is_some_and(|t| {
+                            t.token == parsed.token && t.session_id == parsed.session_id
+                        });
+                    assert!(valid, "relay tunnel ticket authentication must succeed");
+
+                    let my_key = (parsed.ticket_id, parsed.session_id, role);
+                    let peer_key = (parsed.ticket_id, parsed.session_id, peer_role);
+                    ws.on_upgrade(move |socket| async move {
+                        let maybe_peer_tx = st.waiting_peers.lock().unwrap().remove(&peer_key);
+                        if let Some(peer_tx) = maybe_peer_tx {
+                            let _ = peer_tx.send(socket);
+                        } else {
+                            let (tx, rx) = oneshot::channel();
+                            st.waiting_peers.lock().unwrap().insert(my_key, tx);
+                            if let Ok(peer_sock) = rx.await {
+                                bridge_two_ws(socket, peer_sock).await;
+                            }
+                        }
+                    })
+                    .into_response()
+                },
+            ),
+        )
+        .with_state(tunnel_state);
+
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Acquire ticket via production ControlClientRelayTicketProvider (verifying /ticket + /verify).
+    let session_id = Uuid::new_v4();
+    let provider = Arc::new(
+        ControlClientRelayTicketProvider::new(
+            ControlClient::new(&server_http_url).unwrap(),
+            "jwt-ws-tunnel",
+            &client_id.spki_sha256,
+        )
+        .expect("init ControlClientRelayTicketProvider")
+        .with_session_id(session_id),
+    );
+    assert_eq!(provider.default_relay_tunnel_url().unwrap(), tunnel_ws_url);
+
+    let transport = P2pRelayTransport::new(P2pRelayConfig::default())
+        .with_ticket_provider(Arc::clone(&provider) as Arc<dyn linkpulse_core::foundation::p2p_relay::RelayTicketProvider>)
+        .with_expected_server_spki(host_id.spki_sha256.clone())
+        .with_controller_spki(client_id.spki_sha256.clone());
+
+    let prepared = transport
+        .prepare_route(&RouteRequest::new(&host_id.device_id, vec![]))
+        .await
+        .expect("prepare route via ControlClientRelayTicketProvider");
+    let issued_ticket = provider.last_ticket().expect("issued ticket cached");
+    assert_eq!(issued_ticket.relay_url, tunnel_ws_url);
+
+    // Host joins /api/v1/relay/tunnel (role=host) forwarding opaque TLS 1.3 mTLS to local BusServer.
+    let host_tunnel = RelayHostTunnel::connect(
+        issued_ticket,
+        bus_handle.local_addr(),
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("host joins WS relay tunnel");
+
+    // Controller connects over prepared route via connect_pinned_route (retaining RelayRouteLease).
+    let client = BusClient::connect_pinned_route(prepared, &client_id, &host_id.spki_sha256)
+        .await
+        .expect("controller connects TLS 1.3 + h2 mTLS through WS relay tunnel");
+    let mut ctrl = client.open_stream(BusStreamKind::Control).await.unwrap();
+    let hello = client
+        .hello(&mut ctrl, HostCapabilities::default())
+        .await
+        .expect("Hello over WS relay tunnel");
+    assert!(matches!(
+        hello,
+        ControlMessage::Hello {
+            ref spki_sha256,
+            ..
+        } if spki_sha256 == &host_id.spki_sha256
+    ));
+    let auth = client
+        .authorize_session(&mut ctrl, session_id, None, SessionPermission::control_only())
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+    let pong = client.ping(&mut ctrl, 77_889).await.unwrap();
+    assert!(matches!(
+        pong,
+        ControlMessage::Pong {
+            sent_at_ms: 77_889,
+            ..
+        }
+    ));
+
+    drop(ctrl);
+    drop(client);
+    host_tunnel.shutdown();
+    bus_handle.shutdown();
+}

@@ -428,7 +428,7 @@ impl ControlClientRelayTicketProvider {
             )));
         }
 
-        let ticket: RelayTicket = resp.json().await.map_err(|err| {
+        let mut ticket: RelayTicket = resp.json().await.map_err(|err| {
             TransportError::DialFailed(format!("解析控制服务器中转票据失败: {err}"))
         })?;
 
@@ -463,8 +463,23 @@ impl ControlClientRelayTicketProvider {
                 .await?;
         }
 
+        ticket.relay_url = resolve_relay_url_against_control_base(
+            &ticket.relay_url,
+            self.control_client.base_url(),
+        )?;
+        let _ = RelayEndpoint::parse(&ticket.relay_url)?;
+
         *self.last_ticket.write().unwrap_or_else(|e| e.into_inner()) = Some(ticket.clone());
         Ok(ticket)
+    }
+
+    /// Derives the default production WebSocket business-bus relay tunnel URL
+    /// (`ws(s)://<control_host>/api/v1/relay/tunnel`) from the configured Control Server base URL.
+    pub fn default_relay_tunnel_url(&self) -> Result<String, TransportError> {
+        resolve_relay_url_against_control_base(
+            "/api/v1/relay/tunnel",
+            self.control_client.base_url(),
+        )
     }
 
     /// Verifies a [`RelayTicket`] against `POST /api/v1/relay/ticket/verify` on Control Server.
@@ -1456,6 +1471,92 @@ pub fn parse_lprelay_handshake(line: &str) -> Result<ParsedLpRelayHandshake, Tra
     })
 }
 
+/// Peer role presented during WebSocket business-bus relay tunnel upgrade
+/// (`/api/v1/relay/tunnel` or `/ws/relay`) so Control Server pairs host & controller ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPeerRole {
+    Controller,
+    Host,
+}
+
+impl RelayPeerRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Host => "host",
+        }
+    }
+}
+
+/// Builds an authenticated WebSocket client upgrade request carrying the mandatory `LP-RELAY-V1`
+/// ticket, session, target device, controller SPKI, and peer role headers expected by the
+/// production Control Server `/api/v1/relay/tunnel` endpoint.
+pub fn build_ws_relay_client_request(
+    url: &str,
+    ticket: &RelayTicket,
+    role: RelayPeerRole,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, TransportError> {
+    let mut ws_req = url
+        .into_client_request()
+        .map_err(|err| TransportError::DialFailed(format!("构造 WS 中继请求失败: {err}")))?;
+    let headers = ws_req.headers_mut();
+    let proto_val = HeaderValue::from_static(LP_RELAY_HANDSHAKE_PREFIX);
+    let auth_val = HeaderValue::from_str(&format!("Bearer {}", ticket.token))
+        .map_err(|err| TransportError::DialFailed(format!("构造中继令牌头失败: {err}")))?;
+    let relay_ticket_val = HeaderValue::from_str(&ticket.token)
+        .map_err(|err| TransportError::DialFailed(format!("构造中继票据头失败: {err}")))?;
+    let ticket_val = HeaderValue::from_str(&ticket.ticket_id.to_string())
+        .map_err(|err| TransportError::DialFailed(format!("构造票据 ID 头失败: {err}")))?;
+    let session_val = HeaderValue::from_str(&ticket.session_id.to_string())
+        .map_err(|err| TransportError::DialFailed(format!("构造会话 ID 头失败: {err}")))?;
+    let target_val = HeaderValue::from_str(&ticket.target_device_id)
+        .map_err(|err| TransportError::DialFailed(format!("构造目标设备头失败: {err}")))?;
+    let canonical_spki = normalize_spki_sha256(&ticket.controller_spki_sha256)
+        .map_err(|err| TransportError::DialFailed(format!("构造控制器 SPKI 头失败: {err}")))?;
+    let spki_val = HeaderValue::from_str(&canonical_spki)
+        .map_err(|err| TransportError::DialFailed(format!("构造控制器 SPKI 头失败: {err}")))?;
+    let role_val = HeaderValue::from_static(role.as_str());
+
+    headers.insert("x-linkpulse-protocol", proto_val);
+    headers.insert("authorization", auth_val);
+    headers.insert("x-linkpulse-relay-ticket", relay_ticket_val);
+    headers.insert("x-linkpulse-ticket-id", ticket_val);
+    headers.insert("x-linkpulse-session-id", session_val);
+    headers.insert("x-linkpulse-target-device-id", target_val);
+    headers.insert("x-linkpulse-controller-spki", spki_val);
+    headers.insert("x-linkpulse-relay-role", role_val);
+    Ok(ws_req)
+}
+
+/// Resolves a potentially relative relay path (e.g. `/api/v1/relay/tunnel`) against the Control
+/// Server HTTP(S) base URL into an explicit `ws://` / `wss://` endpoint while leaving full
+/// `lprelay://` / `ws://` / `wss://` URLs untouched.
+pub fn resolve_relay_url_against_control_base(
+    raw_relay_url: &str,
+    control_base_url: &str,
+) -> Result<String, TransportError> {
+    let trimmed = raw_relay_url.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::DialFailed(
+            "中转地址 relay_url 不能为空".to_string(),
+        ));
+    }
+    if trimmed.starts_with('/') {
+        let base = control_base_url.trim().trim_end_matches('/');
+        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            return Err(TransportError::DialFailed(format!(
+                "无法根据控制服务器地址解析相对中继路径: {base}"
+            )));
+        };
+        return Ok(format!("{ws_base}{trimmed}"));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Parses mandatory `LP-RELAY-V1` authentication headers from an incoming WebSocket relay upgrade
 /// request so WebSocket relay servers validate the exact same ticket/SPKI bindings as `lprelay://`.
 pub fn parse_ws_relay_headers(headers: &HeaderMap) -> Result<ParsedLpRelayHandshake, TransportError> {
@@ -1476,14 +1577,16 @@ pub fn parse_ws_relay_headers(headers: &HeaderMap) -> Result<ParsedLpRelayHandsh
             "不支持的 WebSocket 中继握手协议: {proto}"
         )));
     }
-    let auth = get_hdr("authorization")?;
-    let token = auth
-        .strip_prefix("Bearer ")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            TransportError::DialFailed("WebSocket 中继缺少 Bearer 票据令牌".to_string())
-        })?;
+    let token = if let Ok(auth) = get_hdr("authorization") {
+        auth.strip_prefix("Bearer ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TransportError::DialFailed("WebSocket 中继缺少 Bearer 票据令牌".to_string())
+            })?
+    } else {
+        get_hdr("x-linkpulse-relay-ticket")?
+    };
     let ticket_id = Uuid::parse_str(get_hdr("x-linkpulse-ticket-id")?)
         .map_err(|err| TransportError::DialFailed(format!("无效的 ticket_id 头: {err}")))?;
     let session_id = Uuid::parse_str(get_hdr("x-linkpulse-session-id")?)
@@ -1494,7 +1597,9 @@ pub fn parse_ws_relay_headers(headers: &HeaderMap) -> Result<ParsedLpRelayHandsh
         ));
     }
     let target_device_id = get_hdr("x-linkpulse-target-device-id")?.to_string();
-    let controller_spki_sha256 = normalize_spki_sha256(get_hdr("x-linkpulse-controller-spki")?)
+    let raw_spki = get_hdr("x-linkpulse-controller-spki")
+        .or_else(|_| get_hdr("x-linkpulse-controller-spki-sha256"))?;
+    let controller_spki_sha256 = normalize_spki_sha256(raw_spki)
         .map_err(|err| TransportError::DialFailed(format!("无效的控制器 SPKI 头: {err}")))?;
 
     Ok(ParsedLpRelayHandshake {
@@ -2346,29 +2451,7 @@ async fn relay_connection(
             .await
         }
         RelayEndpoint::WebSocket { url } => {
-            let mut ws_req = url
-                .into_client_request()
-                .map_err(|err| TransportError::DialFailed(format!("构造 WS 中继请求失败: {err}")))?;
-            let headers = ws_req.headers_mut();
-            let proto_val = HeaderValue::from_static(LP_RELAY_HANDSHAKE_PREFIX);
-            let auth_val = HeaderValue::from_str(&format!("Bearer {}", ticket.token))
-                .map_err(|err| TransportError::DialFailed(format!("构造中继令牌头失败: {err}")))?;
-            let ticket_val = HeaderValue::from_str(&ticket.ticket_id.to_string())
-                .map_err(|err| TransportError::DialFailed(format!("构造票据 ID 头失败: {err}")))?;
-            let session_val = HeaderValue::from_str(&ticket.session_id.to_string())
-                .map_err(|err| TransportError::DialFailed(format!("构造会话 ID 头失败: {err}")))?;
-            let target_val = HeaderValue::from_str(&ticket.target_device_id)
-                .map_err(|err| TransportError::DialFailed(format!("构造目标设备头失败: {err}")))?;
-            let canonical_spki = normalize_spki_sha256(&ticket.controller_spki_sha256)
-                .map_err(|err| TransportError::DialFailed(format!("构造控制器 SPKI 头失败: {err}")))?;
-            let spki_val = HeaderValue::from_str(&canonical_spki)
-                .map_err(|err| TransportError::DialFailed(format!("构造控制器 SPKI 头失败: {err}")))?;
-            headers.insert("x-linkpulse-protocol", proto_val);
-            headers.insert("authorization", auth_val);
-            headers.insert("x-linkpulse-ticket-id", ticket_val);
-            headers.insert("x-linkpulse-session-id", session_val);
-            headers.insert("x-linkpulse-target-device-id", target_val);
-            headers.insert("x-linkpulse-controller-spki", spki_val);
+            let ws_req = build_ws_relay_client_request(&url, &ticket, RelayPeerRole::Controller)?;
 
             let ws_stream = tokio::select! {
                 biased;
@@ -2445,6 +2528,166 @@ async fn relay_connection(
             }
             Ok(())
         }
+    }
+}
+
+/// Host-side RAII relay tunnel joining a Control Server WebSocket relay endpoint
+/// (`/api/v1/relay/tunnel` with `x-linkpulse-relay-role: host`) and forwarding opaque encrypted
+/// TLS 1.3 + HTTP/2 mTLS frames directly to the host's local `:48191` [`crate::foundation::BusServer`]
+/// without terminating TLS, bounded by `min(ticket.expires_at, grant_expires_at)`.
+pub struct RelayHostTunnel {
+    ticket_id: Uuid,
+    effective_expires_at: DateTime<Utc>,
+    closed: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for RelayHostTunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayHostTunnel")
+            .field("ticket_id", &self.ticket_id)
+            .field("effective_expires_at", &self.effective_expires_at)
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
+impl RelayHostTunnel {
+    pub async fn connect(
+        ticket: RelayTicket,
+        local_bus_addr: SocketAddr,
+        grant_expires_at: Option<DateTime<Utc>>,
+        dial_timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        let _ = format_lprelay_handshake(&ticket)?;
+        let effective_expires_at =
+            compute_effective_relay_deadline(ticket.expires_at, grant_expires_at);
+        let remaining = deadline_remaining(effective_expires_at)?;
+        let timeout = if dial_timeout.is_zero() {
+            DEFAULT_RELAY_DIAL_TIMEOUT
+        } else {
+            dial_timeout
+        }
+        .min(remaining);
+
+        let RelayEndpoint::WebSocket { url } = RelayEndpoint::parse(&ticket.relay_url)? else {
+            return Err(TransportError::DialFailed(
+                "RelayHostTunnel 仅支持鉴权 WebSocket 中继端点 (ws:// / wss://)".to_string(),
+            ));
+        };
+        let ws_req = build_ws_relay_client_request(&url, &ticket, RelayPeerRole::Host)?;
+
+        let (ws_stream, _) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(ws_req))
+            .await
+            .map_err(|_| TransportError::DialFailed("主机连接 WebSocket 业务中继超时".to_string()))?
+            .map_err(|err| {
+                TransportError::DialFailed(format!("主机连接 WebSocket 业务中继失败: {err}"))
+            })?;
+
+        let local_tcp = tokio::time::timeout(timeout, TcpStream::connect(local_bus_addr))
+            .await
+            .map_err(|_| TransportError::DialFailed("主机连接本地 :48191 总线超时".to_string()))?
+            .map_err(|err| {
+                TransportError::DialFailed(format!("主机连接本地 :48191 总线失败: {err}"))
+            })?;
+        let _ = local_tcp.set_nodelay(true);
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_loop = Arc::clone(&closed);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            let Ok(rem) = deadline_remaining(effective_expires_at) else {
+                closed_loop.store(true, Ordering::Release);
+                return;
+            };
+            let deadline_sleep = tokio::time::sleep(rem);
+            tokio::pin!(deadline_sleep);
+
+            let (mut ws_sink, mut ws_source) = ws_stream.split();
+            let (mut tcp_read, mut tcp_write) = local_tcp.into_split();
+            let mut buf = vec![0u8; WS_CHUNK_SIZE];
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut shutdown_rx) => {
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                    _ = &mut deadline_sleep => {
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                    read_res = tcp_read.read(&mut buf) => {
+                        match read_res {
+                            Ok(0) => {
+                                let _ = ws_sink.send(WsMessage::Close(None)).await;
+                                break;
+                            }
+                            Ok(n) => {
+                                if ws_sink.send(WsMessage::Binary(buf[..n].to_vec().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    ws_next = ws_source.next() => {
+                        match ws_next {
+                            Some(Ok(WsMessage::Binary(data))) => {
+                                if tcp_write.write_all(&data).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(WsMessage::Ping(payload))) => {
+                                let _ = ws_sink.send(WsMessage::Pong(payload)).await;
+                            }
+                            Some(Ok(WsMessage::Pong(_))) => {}
+                            Some(Ok(WsMessage::Close(_))) | None | Some(Ok(_)) | Some(Err(_)) => break,
+                        }
+                    }
+                }
+            }
+            closed_loop.store(true, Ordering::Release);
+        });
+
+        Ok(Self {
+            ticket_id: ticket.ticket_id,
+            effective_expires_at,
+            closed,
+            shutdown_tx,
+            task: Mutex::new(Some(task)),
+        })
+    }
+
+    pub fn ticket_id(&self) -> Uuid {
+        self.ticket_id
+    }
+
+    pub fn effective_expires_at(&self) -> DateTime<Utc> {
+        self.effective_expires_at
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.task.lock() {
+            if let Some(task) = guard.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+impl Drop for RelayHostTunnel {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -3315,5 +3558,79 @@ mod tests {
         );
         let parsed2 = parse_lprelay_handshake(&format_lprelay_handshake(&ticket2).unwrap()).unwrap();
         assert!(verifier2.verify_handshake(&parsed2).await.is_err());
+    }
+
+    #[test]
+    fn i14_ws_relay_headers_and_relative_url_resolution_match_server_tunnel_contract() {
+        let ticket = sample_ticket(Utc::now() + ChronoDuration::seconds(60));
+        let ctrl_req = build_ws_relay_client_request(
+            "ws://127.0.0.1:8787/api/v1/relay/tunnel",
+            &ticket,
+            RelayPeerRole::Controller,
+        )
+        .expect("build controller ws request");
+        assert_eq!(
+            ctrl_req
+                .headers()
+                .get("x-linkpulse-relay-role")
+                .and_then(|v| v.to_str().ok()),
+            Some("controller")
+        );
+        assert_eq!(
+            ctrl_req
+                .headers()
+                .get("x-linkpulse-relay-ticket")
+                .and_then(|v| v.to_str().ok()),
+            Some(ticket.token.as_str())
+        );
+        let parsed = parse_ws_relay_headers(ctrl_req.headers()).expect("parse ws relay headers");
+        assert_eq!(parsed.ticket_id, ticket.ticket_id);
+        assert_eq!(parsed.session_id, ticket.session_id);
+        assert_eq!(parsed.target_device_id, ticket.target_device_id);
+        assert_eq!(parsed.controller_spki_sha256, TEST_CTRL_SPKI);
+        assert_eq!(parsed.token, ticket.token);
+
+        // Host role request sets x-linkpulse-relay-role: host and also parses when Authorization
+        // is absent (using x-linkpulse-relay-ticket fallback).
+        let mut host_req = build_ws_relay_client_request(
+            "wss://ctrl.linkpulse.dev/api/v1/relay/tunnel",
+            &ticket,
+            RelayPeerRole::Host,
+        )
+        .expect("build host ws request");
+        assert_eq!(
+            host_req
+                .headers()
+                .get("x-linkpulse-relay-role")
+                .and_then(|v| v.to_str().ok()),
+            Some("host")
+        );
+        host_req.headers_mut().remove("authorization");
+        let parsed_ticket_hdr =
+            parse_ws_relay_headers(host_req.headers()).expect("parse x-linkpulse-relay-ticket");
+        assert_eq!(parsed_ticket_hdr.token, ticket.token);
+
+        // Relative relay paths resolve to ws(s):// against Control Server base URL.
+        assert_eq!(
+            resolve_relay_url_against_control_base("/api/v1/relay/tunnel", "http://127.0.0.1:8787")
+                .unwrap(),
+            "ws://127.0.0.1:8787/api/v1/relay/tunnel"
+        );
+        assert_eq!(
+            resolve_relay_url_against_control_base(
+                "/api/v1/relay/tunnel",
+                "https://control.linkpulse.dev/"
+            )
+            .unwrap(),
+            "wss://control.linkpulse.dev/api/v1/relay/tunnel"
+        );
+        assert_eq!(
+            resolve_relay_url_against_control_base(
+                "lprelay://127.0.0.1:48191",
+                "http://127.0.0.1:8787"
+            )
+            .unwrap(),
+            "lprelay://127.0.0.1:48191"
+        );
     }
 }

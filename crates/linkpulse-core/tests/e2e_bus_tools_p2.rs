@@ -2837,7 +2837,7 @@ async fn c01_production_engine_single_listener_runs_pairing_and_all_four_busines
     assert_eq!(&buf, b"unified-48191-ok");
     drop(tcp);
 
-    // (c) Clipboard: real FileOffer Ack
+    // (c) Clipboard: real FileOffer Ack + FileRequest handoff to shared TransferManager (C11 — NEVER NoopTransferSink!)
     let mut clip = bus_client
         .open_stream(BusStreamKind::Clipboard)
         .await
@@ -2857,6 +2857,36 @@ async fn c01_production_engine_single_listener_runs_pairing_and_all_four_busines
     .unwrap();
     let (clip_ack, _) = wait_for_clipboard_ack(&mut clip, 1, Duration::from_secs(3)).await;
     assert!(clip_ack);
+
+    clip.send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+        transfer_id: Uuid::new_v4(),
+        descriptor_ids: vec!["c01-f1".to_string()],
+    }))
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut file_req_ack = None;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, clip.recv()).await {
+            Ok(Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+                accepted,
+                reason,
+                ..
+            }))) => {
+                file_req_ack = Some((accepted, reason));
+                break;
+            }
+            Ok(Some(BusFrame::Clipboard(ClipboardMessage::TextUpdate { .. }))) => continue,
+            Ok(other) => panic!("unexpected Clipboard frame waiting for FileRequest Ack: {other:?}"),
+            Err(_) => break,
+        }
+    }
+    let (accepted, reason) = file_req_ack.expect("Clipboard FileRequest Ack timeout");
+    assert!(
+        accepted,
+        "C11: production LinkPulseEngine :48191 clipboard FileRequest MUST hand off to shared TransferManager (not NoopTransferSink), got reason={reason:?}"
+    );
 
     // (d) File Transfer: real Transfer stream ListDir request/response
     let mut transfer = bus_client

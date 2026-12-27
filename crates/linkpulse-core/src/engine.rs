@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     auth_policy::{AccountDirectoryProvider, ControlServerAccountDirectory},
-    business::{build_default_registry, default_tool_capabilities},
+    business::{build_default_registry_and_sink, default_tool_capabilities},
     client::{normalize_base_url, run_signaling_loop, ControlClient},
     discovery::{
         DeviceRole, DiscoveredPeer, LanBrowserBackend, LanDiscovery, LocalMdnsAnnouncement,
@@ -387,12 +387,20 @@ impl DeviceRegistry {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RelaySessionContext {
+    session_id: Uuid,
+    controller_spki_sha256: String,
+    grant_expires_at: Option<DateTime<Utc>>,
+}
+
 /// Production [`RelayTicketProvider`] backed by the engine's configured Control Server HTTP API
 /// (`POST /api/v1/relay/ticket`) whenever authenticated.
 struct ControlServerEngineRelayTicketProvider {
     shared: Arc<RwLock<SharedState>>,
     http: reqwest::Client,
-    session_contexts: RwLock<HashMap<String, (Uuid, String)>>,
+    http_no_proxy: reqwest::Client,
+    session_contexts: RwLock<HashMap<String, RelaySessionContext>>,
 }
 
 impl fmt::Debug for ControlServerEngineRelayTicketProvider {
@@ -408,10 +416,37 @@ impl ControlServerEngineRelayTicketProvider {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let http_no_proxy = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             shared,
             http,
+            http_no_proxy,
             session_contexts: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn http_for_url(&self, base_url: &str) -> &reqwest::Client {
+        let rest = base_url
+            .trim()
+            .strip_prefix("http://")
+            .or_else(|| base_url.trim().strip_prefix("https://"))
+            .unwrap_or(base_url.trim());
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = if let Some(inner) = authority.strip_prefix('[') {
+            inner.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        {
+            &self.http_no_proxy
+        } else {
+            &self.http
         }
     }
 
@@ -420,6 +455,7 @@ impl ControlServerEngineRelayTicketProvider {
         target_device_id: &str,
         session_id: Uuid,
         controller_spki_sha256: String,
+        grant_expires_at: Option<DateTime<Utc>>,
     ) {
         let target = target_device_id.trim();
         let spki = controller_spki_sha256.trim();
@@ -432,7 +468,14 @@ impl ControlServerEngineRelayTicketProvider {
                     guard.remove(&first);
                 }
             }
-            guard.insert(target.to_string(), (session_id, spki.to_string()));
+            guard.insert(
+                target.to_string(),
+                RelaySessionContext {
+                    session_id,
+                    controller_spki_sha256: spki.to_string(),
+                    grant_expires_at,
+                },
+            );
         }
     }
 
@@ -449,7 +492,7 @@ impl RelayTicketProvider for ControlServerEngineRelayTicketProvider {
         &self,
         req: &RouteRequest,
     ) -> Result<Option<RelayTicket>, TransportError> {
-        let (server_url, access_token, fallback_spki) = {
+        let (server_url, access_token) = {
             let guard = self.shared.read().unwrap_or_else(|e| e.into_inner());
             let Some(token) = guard
                 .persisted
@@ -459,37 +502,50 @@ impl RelayTicketProvider for ControlServerEngineRelayTicketProvider {
             else {
                 return Ok(None);
             };
-            (
-                guard.persisted.server_url.clone(),
-                token,
-                guard.host_spki_sha256.clone(),
-            )
+            (guard.persisted.server_url.clone(), token)
         };
 
         let base_url = normalize_base_url(&server_url)
             .map_err(|err| TransportError::DialFailed(format!("控制服务器地址无效: {err}")))?;
 
-        let (session_id, controller_spki_sha256) = {
+        // I14: NEVER fabricate a random session_id or substitute local host_spki_sha256.
+        // Require a real authorized session context registered via `prepare_route_with_session`
+        // or `register_relay_session_context`.
+        let ctx = {
             let guard = self
                 .session_contexts
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((sid, spki)) = guard.get(&req.target_device_id) {
-                (*sid, spki.clone())
-            } else if let Some(spki) = fallback_spki.filter(|s| !s.trim().is_empty()) {
-                (Uuid::new_v4(), spki)
-            } else {
-                return Ok(None);
-            }
+            guard.get(&req.target_device_id).cloned()
         };
+        let Some(ctx) = ctx else {
+            let has_relay_candidate = req
+                .candidates
+                .iter()
+                .any(|c| c.candidate_type == CandidateType::Relay);
+            if has_relay_candidate {
+                return Err(TransportError::DialFailed(
+                    "缺少已注册的授权会话上下文 (session_id / controller_spki)，请先调用 prepare_route_with_session 或 register_relay_session_context"
+                        .to_string(),
+                ));
+            }
+            return Ok(None);
+        };
+        if let Some(exp) = ctx.grant_expires_at {
+            if exp <= Utc::now() {
+                return Err(TransportError::DialFailed(
+                    "关联会话授权 Grant 已过期，拒绝向控制服务器申请中转票据".to_string(),
+                ));
+            }
+        }
 
         let payload = RelayTicketRequest {
-            session_id,
+            session_id: ctx.session_id,
             target_device_id: req.target_device_id.clone(),
-            controller_spki_sha256,
+            controller_spki_sha256: ctx.controller_spki_sha256,
         };
         let resp = self
-            .http
+            .http_for_url(&base_url)
             .post(format!("{base_url}/api/v1/relay/ticket"))
             .bearer_auth(&access_token)
             .json(&payload)
@@ -512,6 +568,21 @@ impl RelayTicketProvider for ControlServerEngineRelayTicketProvider {
         })?;
         Ok(Some(ticket))
     }
+
+    fn grant_expires_at(&self, req: &RouteRequest) -> Option<DateTime<Utc>> {
+        self.session_contexts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.target_device_id)
+            .and_then(|ctx| ctx.grant_expires_at)
+    }
+}
+
+fn should_require_grant_for_tools(
+    policy: RemoteAuthPolicy,
+    has_active_control_account: bool,
+) -> bool {
+    policy != RemoteAuthPolicy::LanLocalTrust || has_active_control_account
 }
 
 pub struct LinkPulseEngine {
@@ -636,12 +707,18 @@ impl LinkPulseEngine {
                 Arc::new(ControlServerGrantVerifier::new(Arc::clone(dir)))
                     as Arc<dyn SessionGrantVerifier>
             });
+        let has_active_control_account =
+            persisted.access_token.is_some() && persisted.user.is_some() && grant_verifier.is_some();
 
         let session_authority = Arc::new(
             DefaultSessionAuthority::new(local_device_id.clone(), Arc::clone(&trust_store))
                 .with_local_account(initial_account_id)
                 .with_account_provider(effective_account_provider.clone())
-                .with_grant_verifier(grant_verifier),
+                .with_grant_verifier(grant_verifier)
+                .with_require_grant_for_tools(should_require_grant_for_tools(
+                    effective_policy,
+                    has_active_control_account,
+                )),
         );
 
         let (pair_incoming_tx, mut pair_incoming_rx) =
@@ -710,10 +787,27 @@ impl LinkPulseEngine {
                 }
                 meta.capabilities.tools = default_tool_capabilities();
 
-                let bus_registry = config
-                    .business_registry
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(build_default_registry()));
+                // C11: Construct ONE shared BusinessRegistry + TransferSink (FileTransferModule::manager)
+                // whenever the caller did not supply a custom TransferSink so host clipboard file
+                // handoff on the production :48191 listener NEVER falls back to NoopTransferSink.
+                let (bus_registry, bus_transfer_sink) = match (
+                    config.business_registry.clone(),
+                    config.transfer_sink.clone(),
+                ) {
+                    (Some(registry), Some(sink)) => (registry, Some(sink)),
+                    (Some(registry), None) => {
+                        let (_, default_sink) = build_default_registry_and_sink();
+                        (registry, Some(default_sink))
+                    }
+                    (None, Some(sink)) => {
+                        let (registry, _) = build_default_registry_and_sink();
+                        (Arc::new(registry), Some(sink))
+                    }
+                    (None, None) => {
+                        let (registry, default_sink) = build_default_registry_and_sink();
+                        (Arc::new(registry), Some(default_sink))
+                    }
+                };
 
                 let tls_cfg = BusTlsServerConfig {
                     identity: tls_identity,
@@ -730,7 +824,7 @@ impl LinkPulseEngine {
                     Some(pair_incoming_tx),
                     Arc::clone(&session_authority) as Arc<dyn SessionAuthority>,
                     bus_registry,
-                    config.transfer_sink.clone(),
+                    bus_transfer_sink,
                 )
                 .await
                 {
@@ -976,8 +1070,32 @@ impl LinkPulseEngine {
         session_id: Uuid,
         controller_spki_sha256: String,
     ) {
+        self.register_relay_session_context_with_expiry(
+            target_device_id,
+            session_id,
+            controller_spki_sha256,
+            None,
+        );
+    }
+
+    /// Associates a verified `session_id`, `controller_spki_sha256`, and optional authoritative
+    /// `grant_expires_at` deadline with `target_device_id` so the built-in Control Server relay
+    /// ticket provider requests SPKI-bound relay tickets and caps tunnel lifetime to
+    /// `min(ticket.expires_at, grant_expires_at)`.
+    pub fn register_relay_session_context_with_expiry(
+        &self,
+        target_device_id: &str,
+        session_id: Uuid,
+        controller_spki_sha256: String,
+        grant_expires_at: Option<DateTime<Utc>>,
+    ) {
         self.default_relay_ticket_provider
-            .register_session_context(target_device_id, session_id, controller_spki_sha256);
+            .register_session_context(
+                target_device_id,
+                session_id,
+                controller_spki_sha256,
+                grant_expires_at,
+            );
     }
 
     /// Returns the embedded unified `:48191` [`BusServerHandle`] when hosting is active.
@@ -1104,6 +1222,21 @@ impl LinkPulseEngine {
         }
     }
 
+    fn sync_session_authority_tool_grant_policy(&self) {
+        let (policy, authenticated) = {
+            let guard = self.shared.read().expect("shared state poisoned");
+            (
+                guard.auth_policy,
+                guard.persisted.access_token.is_some() && guard.persisted.user.is_some(),
+            )
+        };
+        let has_active_control_account =
+            authenticated && self.default_account_directory.is_some();
+        self.session_authority.set_require_grant_for_tools(
+            should_require_grant_for_tools(policy, has_active_control_account),
+        );
+    }
+
     pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) -> Result<RemoteAuthPolicy, CoreError> {
         self.trust_store.set_auth_policy(policy)?;
         let ann = {
@@ -1111,6 +1244,7 @@ impl LinkPulseEngine {
             guard.auth_policy = policy;
             guard.build_announcement()
         };
+        self.sync_session_authority_tool_grant_policy();
         if let Some(ref server) = self.lan_pair_server {
             server.set_auth_policy(policy);
         }
@@ -1171,6 +1305,7 @@ impl LinkPulseEngine {
             }
             self.session_authority
                 .set_account_context(None, self.account_provider.clone());
+            self.sync_session_authority_tool_grant_policy();
             if let Some(ref server) = self.lan_pair_server {
                 server.set_account_context(None, None, self.account_provider.clone());
             }
@@ -1234,6 +1369,7 @@ impl LinkPulseEngine {
         }
         self.session_authority
             .set_account_context(None, self.account_provider.clone());
+        self.sync_session_authority_tool_grant_policy();
         if let Some(ref server) = self.lan_pair_server {
             server.set_account_context(None, None, self.account_provider.clone());
         }
@@ -1588,21 +1724,73 @@ impl LinkPulseEngine {
         self.prepare_lan_route(device_id).await
     }
 
-    /// Approves or rejects a pending incoming Track A LAN pairing request on this host.
-    pub async fn respond_lan_pair(
+    /// Registers the authorized `(session_id, controller_spki)` relay context BEFORE invoking
+    /// [`UnifiedRouteSelector::prepare_route`] so the built-in Control Server relay ticket
+    /// provider always binds relay tickets to the real authorized session (I14).
+    pub async fn prepare_route_with_session(
+        &self,
+        target_device_id: &str,
+        session_id: Uuid,
+        controller_spki: impl Into<String>,
+    ) -> Result<PreparedRoute, CoreError> {
+        let target = target_device_id.trim();
+        let spki = controller_spki.into();
+        let spki_trimmed = spki.trim();
+        if target.is_empty() || session_id.is_nil() || spki_trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "prepare_route_with_session 需要有效的 target_device_id、非零 session_id 和 controller_spki"
+                    .to_string(),
+            ));
+        }
+        self.register_relay_session_context(target, session_id, spki_trimmed.to_string());
+        self.prepare_lan_route(target).await
+    }
+
+    /// Approves or rejects a pending incoming Track A LAN pairing request on this host,
+    /// optionally provisioning explicit host-side [`ToolPermission`] consent in [`TrustStore`].
+    ///
+    /// When `tool_permission` is `None`, newly paired controllers strictly default to
+    /// [`ToolPermission::none`] until explicitly granted via [`Self::grant_controller_tool_permission`].
+    pub async fn approve_lan_pair(
         &self,
         request_id: Uuid,
         decision: LanPairDecision,
+        tool_permission: Option<ToolPermission>,
     ) -> Result<LanPairStatusResponse, CoreError> {
         let server = self.lan_pair_server.as_ref().ok_or_else(|| {
             CoreError::LanPair(LanPairError::Unavailable(
                 "当前设备处于仅主控模式，未启用局域网配对服务".to_string(),
             ))
         })?;
-        server
+        let pending_spki = server
+            .list_pending_requests()
+            .into_iter()
+            .find(|req| req.request_id == request_id)
+            .map(|req| req.client_spki_sha256);
+
+        let resp = server
             .respond_pair_request(request_id, decision)
             .await
-            .map_err(CoreError::LanPair)
+            .map_err(CoreError::LanPair)?;
+
+        if resp.status == linkpulse_proto::LanPairStatus::Approved {
+            if let Some(spki) = pending_spki {
+                let consented_tools = tool_permission.unwrap_or_else(ToolPermission::none);
+                self.trust_store
+                    .grant_controller_tool_permission(&spki, consented_tools)?;
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Approves or rejects a pending incoming Track A LAN pairing request on this host
+    /// (defaulting newly paired controllers strictly to [`ToolPermission::none`]).
+    pub async fn respond_lan_pair(
+        &self,
+        request_id: Uuid,
+        decision: LanPairDecision,
+    ) -> Result<LanPairStatusResponse, CoreError> {
+        self.approve_lan_pair(request_id, decision, None).await
     }
 
     /// Generates a 180-second 6-digit trust code and `linkpulse://pair?...` QR URI (Track B).
@@ -1719,10 +1907,11 @@ impl LinkPulseEngine {
             .clone()
             .or_else(|| req.controller_spki_sha256.clone())
         {
-            self.register_relay_session_context(
+            self.register_relay_session_context_with_expiry(
                 &req.target_device_id,
                 grant.session_id,
                 ctrl_spki,
+                Some(grant.expires_at),
             );
         }
 
@@ -1974,6 +2163,7 @@ impl LinkPulseEngine {
             Some(account_id.clone()),
             self.account_provider.clone(),
         );
+        self.sync_session_authority_tool_grant_policy();
         if let Some(ref server) = self.lan_pair_server {
             server.set_account_context(
                 Some(account_id),
@@ -3680,6 +3870,383 @@ mod tests {
             })
             .await
             .is_ok());
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c03_c11_i14_engine_tool_grant_policy_default_sink_and_prepare_route_with_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use axum::{routing::post, Json, Router};
+        use tokio::net::TcpListener;
+
+        // 1. Offline LanLocalTrust engine:
+        //    - starts with require_grant_for_tools == false
+        //    - switching to SameAccountPreferred / SameAccountRequired flips require_grant_for_tools == true
+        //    - production :48191 listener attaches real TransferManager sink (NEVER NoopTransferSink) (C11)
+        let dir = std::env::temp_dir().join(format!("lp-engine-w5-c03-c11-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = true;
+        cfg.lan_ctrl_port = 0;
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start offline engine");
+
+        assert!(
+            !engine.session_authority().require_grant_for_tools(),
+            "offline zero-account LanLocalTrust should not require Control Server grant"
+        );
+        engine
+            .set_auth_policy(RemoteAuthPolicy::SameAccountPreferred)
+            .expect("set SameAccountPreferred");
+        assert!(
+            engine.session_authority().require_grant_for_tools(),
+            "SameAccountPreferred must enable require_grant_for_tools"
+        );
+        engine
+            .set_auth_policy(RemoteAuthPolicy::SameAccountRequired)
+            .expect("set SameAccountRequired");
+        assert!(
+            engine.session_authority().require_grant_for_tools(),
+            "SameAccountRequired must enable require_grant_for_tools"
+        );
+        engine
+            .set_auth_policy(RemoteAuthPolicy::LanLocalTrust)
+            .expect("restore LanLocalTrust");
+        assert!(
+            !engine.session_authority().require_grant_for_tools(),
+            "unauthenticated LanLocalTrust restores offline consent mode"
+        );
+
+        // C11: default bus transfer_sink MUST be a real TransferManager, NOT NoopTransferSink!
+        let bus = engine.bus_handle().expect("unified :48191 bus handle");
+        let sink = bus.transfer_sink();
+        let enqueue_res = sink
+            .enqueue(linkpulse_proto::TransferRequest {
+                transfer_id: Uuid::new_v4(),
+                direction: linkpulse_proto::TransferDirection::Upload,
+                source_kind: linkpulse_proto::TransferSourceKind::ClipboardFile,
+                local_path: "c11-probe.txt".to_string(),
+                remote_dir: "clipboard".to_string(),
+                conflict_policy: linkpulse_proto::ConflictPolicy::Rename,
+            })
+            .await;
+        assert!(
+            enqueue_res.is_ok(),
+            "production engine :48191 default transfer_sink MUST enqueue via shared TransferManager (not NoopTransferSink), got {enqueue_res:?}"
+        );
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Authenticated engine:
+        //    - starts with require_grant_for_tools == true even under LanLocalTrust (C03)
+        //    - prepare_route WITHOUT registered session context fails closed & never fabricates Uuid::new_v4() (I14)
+        //    - prepare_route_with_session registers real (session_id, controller_spki) BEFORE prepare_route (I14)
+        let relay_hits = Arc::new(AtomicUsize::new(0));
+        let seen_req: Arc<std::sync::Mutex<Option<RelayTicketRequest>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let hits_c = Arc::clone(&relay_hits);
+        let seen_c = Arc::clone(&seen_req);
+        let app = Router::new().route(
+            "/api/v1/relay/ticket",
+            post(move |Json(req): Json<RelayTicketRequest>| {
+                let hits = Arc::clone(&hits_c);
+                let seen = Arc::clone(&seen_c);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    *seen.lock().unwrap() = Some(req.clone());
+                    Json(RelayTicket {
+                        ticket_id: Uuid::new_v4(),
+                        relay_url: "lprelay://127.0.0.1:49991".to_string(),
+                        session_id: req.session_id,
+                        target_device_id: req.target_device_id,
+                        controller_spki_sha256: req.controller_spki_sha256,
+                        token: "lpr1.i14-session-bound".to_string(),
+                        expires_at: Utc::now() + chrono::Duration::minutes(3),
+                        supports_business_bus: true,
+                        supports_media_direct: false,
+                    })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let auth_dir = std::env::temp_dir().join(format!("lp-engine-w5-i14-{}", Uuid::new_v4()));
+        let mut auth_cfg = EngineConfig::new(auth_dir.clone());
+        auth_cfg.server_url_override = Some(server_url.clone());
+        auth_cfg.enable_mdns = false;
+        auth_cfg.enable_udp_discovery = false;
+        auth_cfg.enable_lan_pair_server = false;
+
+        let mem_store = Arc::new(crate::storage::MemoryCredentialStore::default());
+        mem_store
+            .save(&PersistedState {
+                server_url,
+                device_id: "ctrl-w5-i14".to_string(),
+                device_name: Some("Ctrl W5".to_string()),
+                access_token: Some("jwt-w5".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-w5".to_string(),
+                    account: "w5@linkpulse.dev".to_string(),
+                    display_name: "W5".to_string(),
+                }),
+                quality: QualityPreset::Balanced,
+                allow_remote: false,
+            })
+            .unwrap();
+
+        let auth_engine = LinkPulseEngine::start_with_store(auth_cfg, mem_store)
+            .await
+            .expect("start authenticated engine");
+        assert!(
+            auth_engine.session_authority().require_grant_for_tools(),
+            "authenticated engine with active Control Server grant_verifier MUST enable require_grant_for_tools"
+        );
+
+        let host_spki =
+            "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ctrl_spki =
+            "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        auth_engine
+            .trust_store()
+            .upsert_host(TrustedHostRecord {
+                device_id: "relay-target-w5".to_string(),
+                name: "Relay Target".to_string(),
+                os: DeviceOs::Windows,
+                spki_sha256: host_spki.to_string(),
+                origin: TrustOrigin::LanInteractive,
+                last_known_addr: None,
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(48191),
+                mac_address: None,
+                account_id: Some("user-w5".to_string()),
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            })
+            .expect("seed remote host");
+
+        // Without session context registered, prepare_route MUST fail closed with ZERO relay HTTP calls.
+        assert!(
+            auth_engine.prepare_route("relay-target-w5").await.is_err(),
+            "prepare_route without registered session context must not fabricate a random session_id"
+        );
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 0);
+
+        // With prepare_route_with_session, the exact authorized (session_id, controller_spki) is sent!
+        let real_sid = Uuid::new_v4();
+        let route = auth_engine
+            .prepare_route_with_session("relay-target-w5", real_sid, ctrl_spki)
+            .await
+            .expect("prepare_route_with_session succeeds");
+        assert_eq!(route.kind, crate::transport::RouteKind::Relay);
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+        let recorded = seen_req.lock().unwrap().clone().expect("recorded request");
+        assert_eq!(recorded.session_id, real_sid);
+        assert_eq!(recorded.controller_spki_sha256, ctrl_spki);
+        assert_eq!(recorded.target_device_id, "relay-target-w5");
+
+        drop(route);
+        auth_engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&auth_dir);
+    }
+
+    #[tokio::test]
+    async fn c03_approve_lan_pair_defaults_to_none_and_supports_explicit_tool_consent() {
+        use crate::lan_pair::request_lan_pair_pinned;
+        use linkpulse_proto::{
+            EngineOtpTicket, HostSupportLevel, LanPairRequest, LanPairStatus, PairedEngineClient,
+            PermissionKind,
+        };
+
+        struct MockPairHostControl {
+            host_spki: String,
+        }
+
+        #[async_trait::async_trait]
+        impl HostControlContract for MockPairHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                let mut st = HostRuntimeStatus::unsupported("mock-pair");
+                st.support_level = HostSupportLevel::FullHost;
+                st.allow_remote = true;
+                st.engine_installed = true;
+                st.engine_running = true;
+                st.host_spki_sha256 = Some(self.host_spki.clone());
+                Ok(st)
+            }
+            async fn probe(&self, _allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(
+                &self,
+                _allow: bool,
+            ) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<EngineOtpTicket, HostControlError> {
+                Ok(EngineOtpTicket {
+                    pin: "4821".to_string(),
+                    passphrase: "c03-pair-otp-passphrase".to_string(),
+                    expires_at: Utc::now() + chrono::Duration::seconds(180),
+                    host_spki_sha256: Some(self.host_spki.clone()),
+                })
+            }
+            async fn submit_engine_pin(
+                &self,
+                _pin: &str,
+                _client_name: &str,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                Ok(Vec::new())
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _always_vdisp: bool,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _kind: PermissionKind,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-engine-c03-pair-{}", Uuid::new_v4()));
+        let host_id =
+            generate_self_signed_identity("host-c03-pair", &["localhost", "127.0.0.1"]).unwrap();
+        let ctrl_default =
+            generate_self_signed_identity("ctrl-c03-default", &["localhost", "127.0.0.1"]).unwrap();
+        let ctrl_consented =
+            generate_self_signed_identity("ctrl-c03-consent", &["localhost", "127.0.0.1"]).unwrap();
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = true;
+        cfg.lan_ctrl_port = 0;
+        cfg.lan_pair_tls_identity = Some(host_id.clone());
+        cfg.host_control = Arc::new(MockPairHostControl {
+            host_spki: host_id.spki_sha256.clone(),
+        });
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start host engine");
+        let port = engine.lan_ctrl_port().expect("lan ctrl port");
+        let host_spki = engine.lan_pair_tls_spki().expect("host tls spki");
+
+        // 1. Default approval (`tool_permission: None`) MUST leave controller at ToolPermission::none().
+        let req1_id = Uuid::new_v4();
+        let pair1 = request_lan_pair_pinned(
+            "127.0.0.1",
+            port,
+            &host_spki,
+            &LanPairRequest {
+                request_id: req1_id,
+                client_device_id: ctrl_default.device_id.clone(),
+                client_name: "Ctrl Default".to_string(),
+                client_os: DeviceOs::Windows,
+                client_spki_sha256: ctrl_default.spki_sha256.clone(),
+                client_cert_pem: ctrl_default.cert_pem.clone().unwrap(),
+                client_nonce: "nonce-default-1".to_string(),
+                requested_permission: PermissionPreset::FullControl,
+                account_assertion: None,
+            },
+        )
+        .await
+        .expect("submit Track A pair request 1");
+        assert_eq!(pair1.status, LanPairStatus::Pending);
+
+        let resp1 = engine
+            .approve_lan_pair(pair1.request_id, LanPairDecision::ApproveFullControl, None)
+            .await
+            .expect("approve pair 1 without tools");
+        assert_eq!(resp1.status, LanPairStatus::Approved);
+        assert_eq!(
+            engine.get_controller_tool_permission(&ctrl_default.spki_sha256),
+            ToolPermission::none(),
+            "newly paired controller must default to ToolPermission::none()"
+        );
+
+        // 2. Explicit host consent during approval persists the exact consented ToolPermission subset.
+        let req2_id = Uuid::new_v4();
+        let pair2 = request_lan_pair_pinned(
+            "127.0.0.1",
+            port,
+            &host_spki,
+            &LanPairRequest {
+                request_id: req2_id,
+                client_device_id: ctrl_consented.device_id.clone(),
+                client_name: "Ctrl Consented".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: ctrl_consented.spki_sha256.clone(),
+                client_cert_pem: ctrl_consented.cert_pem.clone().unwrap(),
+                client_nonce: "nonce-consent-2".to_string(),
+                requested_permission: PermissionPreset::FullControl,
+                account_assertion: None,
+            },
+        )
+        .await
+        .expect("submit Track A pair request 2");
+        assert_eq!(pair2.status, LanPairStatus::Pending);
+
+        let consented_subset = ToolPermission {
+            clipboard_read: true,
+            clipboard_write: false,
+            file_upload: true,
+            file_download: false,
+            terminal: true,
+            port_mapping: false,
+        };
+        let resp2 = engine
+            .approve_lan_pair(
+                pair2.request_id,
+                LanPairDecision::ApproveFullControl,
+                Some(consented_subset),
+            )
+            .await
+            .expect("approve pair 2 with explicit tool consent");
+        assert_eq!(resp2.status, LanPairStatus::Approved);
+        assert_eq!(
+            engine.get_controller_tool_permission(&ctrl_consented.spki_sha256),
+            consented_subset,
+            "approve_lan_pair must persist explicit host tool consent"
+        );
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

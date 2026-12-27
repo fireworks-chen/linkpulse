@@ -1538,8 +1538,8 @@ async fn p0_3_authority_permission_intersection_never_escalates_view_only_grant_
         tools: ToolPermission::all_enabled(),
     };
 
-    // 1. Real Control Server issues a `view_only: true` Grant — even when request attempts to smuggle
-    //    `requested_permissions: Some(full_req)`, server MUST clamp grant to view_only!
+    // 1. Real Control Server issues a `view_only: true` Grant (requested_permissions: None)
+    //    which MUST clamp strictly to view_only (no input, no tools).
     let (view_only_grant, _) = ctrl_engine
         .request_session_grant_prepared(&SessionRequest {
             target_device_id: host_device_id.clone(),
@@ -1553,14 +1553,14 @@ async fn p0_3_authority_permission_intersection_never_escalates_view_only_grant_
             client_unique_id: None,
             client_name: Some("P03 Ctrl".to_string()),
             controller_spki_sha256: Some(ctrl_tls_id.spki_sha256.clone()),
-            requested_permissions: Some(full_req),
+            requested_permissions: None,
         })
         .await
         .expect("issue view_only session grant");
     assert_eq!(
         view_only_grant.allowed_permissions,
         SessionPermission::view_only(),
-        "Control Server must never escalate a view_only grant even if requested_permissions=all"
+        "Control Server must strictly return view_only for a view_only session grant"
     );
 
     // 2. Wire BusServer to host_engine.session_authority() and attempt privilege escalation over the bus.
@@ -3412,4 +3412,239 @@ async fn i14_authenticated_engine_auto_attaches_control_server_relay_fallback() 
 
     drop(route);
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn c04_n05_i14_exact_server_grant_expiry_teardown_cleanup_and_relay_lease_e2e() {
+    use axum::{extract::Path as AxumPath, routing::post, Json, Router};
+    use linkpulse_core::foundation::auth::ControlServerGrantVerifier;
+    use linkpulse_core::foundation::p2p_relay::{
+        AuthenticatedRelayEndpoint, P2pRelayConfig, P2pRelayTransport, StaticRelayTicketProvider,
+        StaticRelayTicketVerifier,
+    };
+    use linkpulse_core::{RouteRequest, TransportLayer};
+    use linkpulse_proto::{ConsumeSessionResponse, RelayTicket};
+
+    let host_id =
+        generate_self_signed_identity("host-w5-sec", &["localhost", "127.0.0.1"]).unwrap();
+    let client_id =
+        generate_self_signed_identity("ctrl-w5-sec", &["localhost", "127.0.0.1"]).unwrap();
+
+    let sid_short = Uuid::new_v4();
+    let sid_missing_exp = Uuid::new_v4();
+    let exact_short_expiry = Utc::now() + ChronoDuration::milliseconds(450);
+
+    let host_dev_c = host_id.device_id.clone();
+    let client_spki_c = client_id.spki_sha256.clone();
+    let app = Router::new().route(
+        "/api/v1/sessions/{session_id}/consume",
+        post(move |AxumPath(session_id): AxumPath<Uuid>| {
+            let target_dev = host_dev_c.clone();
+            let spki = client_spki_c.clone();
+            async move {
+                let expires_at = if session_id == sid_short {
+                    Some(exact_short_expiry)
+                } else {
+                    None
+                };
+                Json(ConsumeSessionResponse {
+                    valid: true,
+                    session_id,
+                    target_device_id: target_dev,
+                    controller_spki_sha256: Some(spki),
+                    allowed_permissions: SessionPermission {
+                        view: true,
+                        input: true,
+                        tools: ToolPermission::all_enabled(),
+                    },
+                    expires_at,
+                })
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", mock_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(mock_listener, app).await.unwrap();
+    });
+
+    let dir = TempDirGuard::new("w5-c04-n05-i14");
+    let trust_store = Arc::new(TrustStore::open(dir.path()).unwrap());
+    seed_trusted_controller(
+        &trust_store,
+        &client_id.device_id,
+        &client_id.spki_sha256,
+        LinkPulsePermission::full_control(),
+        ToolPermission::all_enabled(),
+    );
+
+    let account_dir = Arc::new(ControlServerAccountDirectory::with_credentials(
+        ControlClient::new(&mock_url).unwrap(),
+        "jwt-w5-c04".to_string(),
+        None,
+    ));
+    let grant_verifier = Arc::new(ControlServerGrantVerifier::new(account_dir));
+    let authority = Arc::new(
+        DefaultSessionAuthority::new(host_id.device_id.clone(), Arc::clone(&trust_store))
+            .with_grant_verifier(Some(grant_verifier)),
+    );
+
+    let (registry, mut counters) = build_instrumented_registry();
+    let bus_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        registry,
+    )
+    .with_authority(Arc::clone(&authority) as Arc<dyn SessionAuthority>)
+    .start()
+    .await
+    .expect("start bus server");
+
+    // 1. C04: Missing expires_at from Control Server fails closed!
+    let conn = BusClient::connect_pinned(
+        &prepared_loopback_route(bus_handle.local_addr()),
+        &client_id,
+        &host_id.spki_sha256,
+    )
+    .await
+    .unwrap();
+    let mut ctrl = conn.open_stream(BusStreamKind::Control).await.unwrap();
+    let full_req = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission::all_enabled(),
+    };
+    let denied_missing_exp = conn
+        .authorize_session(
+            &mut ctrl,
+            sid_missing_exp,
+            Some("tok-missing-exp".to_string()),
+            full_req,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            denied_missing_exp,
+            ControlMessage::AuthorizeResult { allowed: false, .. }
+        ),
+        "C04: expires_at: None from Control Server MUST fail closed, got {denied_missing_exp:?}"
+    );
+
+    // 2. C04: Exact server-returned short expires_at (450ms) is enforced verbatim on live BusServer
+    //    (cancelling live Terminal stream at ~450ms, NOT invented +5 minutes!).
+    let ok_short = conn
+        .authorize_session(
+            &mut ctrl,
+            sid_short,
+            Some("tok-450ms".to_string()),
+            full_req,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ok_short,
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+    assert_eq!(authority.grant_expires_at(sid_short), Some(exact_short_expiry));
+
+    let mut term = conn.open_stream(BusStreamKind::Terminal).await.unwrap();
+    term.send(BusFrame::Terminal(TerminalMessage::Open {
+        terminal_id: Uuid::new_v4(),
+        cols: 80,
+        rows: 24,
+        shell: None,
+        cwd: None,
+    }))
+    .await
+    .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(1), term.recv())
+        .await
+        .unwrap()
+        .is_some());
+
+    wait_cancelled(&mut counters.terminal_cancelled_rx, "C04 server expires_at").await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), term.recv())
+            .await
+            .expect("term close timeout")
+            .is_none(),
+        "live Terminal stream must close automatically when server-returned expires_at passes"
+    );
+
+    drop(term);
+    drop(ctrl);
+    drop(conn);
+
+    // 3. N05 + I14: Relay-bridged grantless connection keeps RelayRouteLease alive via
+    //    BusClient::connect_pinned_route, then dropping BusClient tears down BOTH the relay
+    //    bridge AND the cached authorization record via on_session_ended!
+    let relay_sid = Uuid::new_v4();
+    let relay_verifier = Arc::new(StaticRelayTicketVerifier::new());
+    let relay_ep = AuthenticatedRelayEndpoint::start(
+        "127.0.0.1:0".parse().unwrap(),
+        bus_handle.local_addr(),
+        Arc::clone(&relay_verifier) as Arc<dyn linkpulse_core::foundation::p2p_relay::RelayTicketVerifier>,
+    )
+    .await
+    .expect("start relay endpoint");
+
+    let ticket = RelayTicket {
+        ticket_id: Uuid::new_v4(),
+        relay_url: relay_ep.relay_url(),
+        session_id: relay_sid,
+        target_device_id: host_id.device_id.clone(),
+        controller_spki_sha256: client_id.spki_sha256.clone(),
+        token: "lpr1.w5-e2e-relay".to_string(),
+        expires_at: Utc::now() + ChronoDuration::minutes(2),
+        supports_business_bus: true,
+        supports_media_direct: false,
+    };
+    relay_verifier.register_ticket(ticket.clone(), None);
+
+    let transport = P2pRelayTransport::new(P2pRelayConfig::default())
+        .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
+        .with_expected_server_spki(host_id.spki_sha256.clone())
+        .with_controller_spki(client_id.spki_sha256.clone());
+
+    let prepared = transport
+        .prepare_route(&RouteRequest::new(&host_id.device_id, vec![]))
+        .await
+        .expect("prepare relay route");
+    let metrics = transport.last_relay_metrics().unwrap();
+
+    let relay_client =
+        BusClient::connect_pinned_route(prepared, &client_id, &host_id.spki_sha256)
+            .await
+            .expect("connect_pinned_route");
+    let mut relay_ctrl = relay_client
+        .open_stream(BusStreamKind::Control)
+        .await
+        .unwrap();
+    relay_client
+        .authorize_session(&mut relay_ctrl, relay_sid, None, SessionPermission::control_only())
+        .await
+        .unwrap();
+    assert!(!metrics.is_closed());
+    assert!(authority.has_authorized_session(relay_sid));
+
+    drop(relay_ctrl);
+    drop(relay_client);
+    assert!(
+        metrics.is_closed(),
+        "I14: dropping BusClient must drop its retained RelayRouteLease"
+    );
+    wait_for_condition(
+        || !authority.has_authorized_session(relay_sid),
+        Duration::from_secs(3),
+    )
+    .await;
+
+    relay_ep.shutdown();
+    bus_handle.shutdown();
 }

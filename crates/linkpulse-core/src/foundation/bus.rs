@@ -33,7 +33,7 @@ use crate::foundation::{
     BusStream, BusinessContext, BusinessRegistry, DeviceIdentityRef, FoundationError,
     NoopTransferSink, SessionAuthRequest, SessionAuthority, TransferSink,
 };
-use crate::transport::PreparedRoute;
+use crate::transport::{PreparedRoute, RouteLease};
 
 const HEADER_BUS_VERSION: &str = "x-linkpulse-bus-version";
 const HEADER_STREAM_KIND: &str = "x-linkpulse-stream-kind";
@@ -381,6 +381,10 @@ impl BusServerHandle {
         Arc::clone(&self.state.scheduler)
     }
 
+    pub fn transfer_sink(&self) -> Arc<dyn TransferSink> {
+        Arc::clone(&self.state.transfer_sink)
+    }
+
     pub fn active_session_count(&self) -> usize {
         self.state
             .sessions
@@ -448,11 +452,14 @@ impl BusServerHandle {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let sessions: Vec<Arc<ConnectionSession>> = {
-            let guard = self.state.sessions.read().unwrap_or_else(|e| e.into_inner());
-            guard.values().cloned().collect()
+            let mut guard = self.state.sessions.write().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, s)| s).collect()
         };
         for s in sessions {
             s.cancel_only();
+            if let Some(sid) = s.take_session_id() {
+                self.state.notify_session_ended(sid);
+            }
         }
         if let Ok(mut guard) = self.accept_task.lock() {
             if let Some(task) = guard.take() {
@@ -505,6 +512,24 @@ impl BusServerState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&session_id)
+    }
+
+    fn notify_session_ended(&self, session_id: Uuid) {
+        if session_id.is_nil() {
+            return;
+        }
+        let still_active_elsewhere = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|s| s.current_session_id() == Some(session_id));
+        if still_active_elsewhere {
+            return;
+        }
+        if let Some(ref auth) = self.authority {
+            auth.on_session_ended(session_id);
+        }
     }
 
     fn revoke_session_internal(
@@ -730,6 +755,14 @@ impl ConnectionSession {
             .session_id
     }
 
+    fn take_session_id(&self) -> Option<Uuid> {
+        self.auth_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id
+            .take()
+    }
+
     fn cancel_only(&self) {
         {
             let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -757,28 +790,34 @@ impl ConnectionSession {
     }
 
     /// Cancels all live streams belonging to the current authorization generation without tearing
-    /// down the underlying Control stream (used when a re-authorization fails).
-    fn invalidate_current_generation(&self) {
+    /// down the underlying Control stream (used when a re-authorization fails), returning any
+    /// previously bound `session_id` so the authority can clean up its cached session record.
+    fn invalidate_current_generation(&self) -> Option<Uuid> {
         self.authorized.store(false, Ordering::Release);
         let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
         guard.generation = guard.generation.saturating_add(1);
+        let previous_sid = guard.session_id.take();
         guard.effective_permissions = SessionPermission::deny_all();
         guard.grant_expires_at = None;
         let _ = guard.gen_cancel_tx.send(true);
         if let Some(task) = guard.expiry_task.take() {
             task.abort();
         }
+        previous_sid
     }
 
     /// Advances `auth_generation`, cancels every stream from the previous generation immediately,
     /// activates a fresh per-generation `watch::Sender<bool>`, and schedules a live expiration
     /// deadline timer whenever `grant_expires_at` is `Some`.
+    ///
+    /// Returns any previously bound `session_id` replaced by this authorization so the authority
+    /// can clean up the superseded session record when `old_sid != session_id`.
     fn activate_new_generation(
         self: &Arc<Self>,
         session_id: Uuid,
         effective_permissions: SessionPermission,
         grant_expires_at: Option<DateTime<Utc>>,
-    ) {
+    ) -> Option<Uuid> {
         let mut guard = self.auth_state.lock().unwrap_or_else(|e| e.into_inner());
         // Step 1: Immediately cancel all live streams from the prior authorization generation.
         let _ = guard.gen_cancel_tx.send(true);
@@ -789,8 +828,8 @@ impl ConnectionSession {
         // Step 2: Advance generation and install fresh cancellation channel.
         let new_gen = guard.generation.saturating_add(1);
         let (new_gen_cancel_tx, _) = watch::channel(false);
+        let previous_sid = guard.session_id.replace(session_id);
         guard.generation = new_gen;
-        guard.session_id = Some(session_id);
         guard.effective_permissions = effective_permissions;
         guard.grant_expires_at = grant_expires_at;
         guard.grant_expired = false;
@@ -802,7 +841,7 @@ impl ConnectionSession {
             self.authorized.store(false, Ordering::Release);
             guard.effective_permissions = SessionPermission::deny_all();
             let _ = guard.gen_cancel_tx.send(true);
-            return;
+            return previous_sid;
         }
 
         // Step 4: Spawn live grant-expiry timer task cancelling this generation at `deadline`.
@@ -825,6 +864,7 @@ impl ConnectionSession {
             });
             guard.expiry_task = Some(timer);
         }
+        previous_sid
     }
 
     fn expire_generation_if_current(&self, expected_gen: u64) {
@@ -908,6 +948,36 @@ impl ConnectionSession {
     }
 }
 
+/// RAII connection teardown guard guaranteeing that normal disconnect, transport error, task
+/// cancellation, or server shutdown ALWAYS removes the connection from `BusServerState::sessions`
+/// AND invokes `SessionAuthority::on_session_ended` for any bound `session_id` (N05).
+struct ConnectionCleanupGuard {
+    state: Arc<BusServerState>,
+    session: Arc<ConnectionSession>,
+    event_forwarder: Option<JoinHandle<()>>,
+}
+
+impl Drop for ConnectionCleanupGuard {
+    fn drop(&mut self) {
+        self.session.cancel_only();
+        if let Some(task) = self.event_forwarder.take() {
+            task.abort();
+        }
+        let ended_sid = self.session.take_session_id();
+        {
+            let mut guard = self
+                .state
+                .sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.session.conn_id);
+        }
+        if let Some(sid) = ended_sid {
+            self.state.notify_session_ended(sid);
+        }
+    }
+}
+
 /// Serves an already-accepted TLS 1.3 + ALPN `h2` connection on a unified `:48191` listener,
 /// routing `/lp/bus/v1/*` streams (fail-closed: mandatory verified TLS 1.3 client cert SPKI)
 /// into [`BusServerHandle`] and delegating non-bus paths (e.g. `/lp/v1/*` pairing) to
@@ -936,7 +1006,7 @@ where
         .await
         .map_err(|err| FoundationError::Transport(format!("HTTP/2 服务端握手失败: {err}")))?;
 
-    let mut session_and_forwarder: Option<(Arc<ConnectionSession>, JoinHandle<()>)> = None;
+    let mut cleanup_guard: Option<ConnectionCleanupGuard> = None;
     if let Some(ref spki) = tls_peer_spki {
         let (session, mut event_rx) = ConnectionSession::new(Some(spki.clone()));
         if state.is_spki_revoked(spki) {
@@ -966,7 +1036,11 @@ where
             let mut guard = state.sessions.write().unwrap_or_else(|e| e.into_inner());
             guard.insert(session.conn_id, Arc::clone(&session));
         }
-        session_and_forwarder = Some((session, event_forwarder));
+        cleanup_guard = Some(ConnectionCleanupGuard {
+            state: Arc::clone(&state),
+            session,
+            event_forwarder: Some(event_forwarder),
+        });
     }
 
     let mut shutdown_rx = state.shutdown_rx.clone();
@@ -982,9 +1056,9 @@ where
                     Some(Ok((req, respond))) => {
                         let path = req.uri().path();
                         if path.starts_with("/lp/bus/v1/") {
-                            if let Some((ref session, _)) = session_and_forwarder {
+                            if let Some(ref guard) = cleanup_guard {
                                 let state_c = Arc::clone(&state);
-                                let session_c = Arc::clone(session);
+                                let session_c = Arc::clone(&guard.session);
                                 tokio::spawn(async move {
                                     handle_incoming_h2_stream(state_c, session_c, peer_addr, req, respond).await;
                                 });
@@ -1012,12 +1086,7 @@ where
         }
     }
 
-    if let Some((session, event_forwarder)) = session_and_forwarder {
-        session.cancel_only();
-        event_forwarder.abort();
-        let mut guard = state.sessions.write().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&session.conn_id);
-    }
+    drop(cleanup_guard);
     Ok(())
 }
 
@@ -1080,6 +1149,11 @@ async fn serve_tls_h2_connection(
         let mut guard = state.sessions.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(session.conn_id, Arc::clone(&session));
     }
+    let cleanup_guard = ConnectionCleanupGuard {
+        state: Arc::clone(&state),
+        session: Arc::clone(&session),
+        event_forwarder: Some(event_forwarder),
+    };
 
     let mut shutdown_rx = state.shutdown_rx.clone();
     loop {
@@ -1108,12 +1182,7 @@ async fn serve_tls_h2_connection(
         }
     }
 
-    session.cancel_only();
-    event_forwarder.abort();
-    {
-        let mut guard = state.sessions.write().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&session.conn_id);
-    }
+    drop(cleanup_guard);
     Ok(())
 }
 
@@ -1543,7 +1612,9 @@ async fn run_control_stream(
                         || (!peer_spki.is_empty() && state.is_spki_revoked(&peer_spki))
                         || state.is_session_revoked(session_id)
                     {
-                        session.invalidate_current_generation();
+                        if let Some(old_sid) = session.invalidate_current_generation() {
+                            state.notify_session_ended(old_sid);
+                        }
                         let _ = send_control_reply(
                             &mut send_stream,
                             ControlMessage::AuthorizeResult {
@@ -1657,18 +1728,23 @@ async fn run_control_stream(
                     if allowed {
                         // Advance auth_generation, cancel all live streams from any prior
                         // authorization generation immediately, and arm the grant expiry timer.
-                        session.activate_new_generation(
+                        let previous_sid = session.activate_new_generation(
                             session_id,
                             effective_permissions,
                             grant_expires_at,
                         );
+                        if let Some(old_sid) = previous_sid {
+                            if old_sid != session_id {
+                                state.notify_session_ended(old_sid);
+                            }
+                        }
                         let _ = session.event_broadcast.send(
                             BusEventMessage::PermissionsUpdated {
                                 effective_permissions,
                             },
                         );
-                    } else {
-                        session.invalidate_current_generation();
+                    } else if let Some(old_sid) = session.invalidate_current_generation() {
+                        state.notify_session_ended(old_sid);
                     }
 
                     if send_control_reply(
@@ -1802,6 +1878,9 @@ async fn run_control_stream(
                 }
                 ControlMessage::Disconnect { .. } => {
                     session.cancel_only();
+                    if let Some(ended_sid) = session.take_session_id() {
+                        state.notify_session_ended(ended_sid);
+                    }
                     let _ = send_stream.send_data(Bytes::new(), true);
                     return;
                 }
@@ -2038,6 +2117,10 @@ pub struct BusClient {
     sender: h2::client::SendRequest<Bytes>,
     close_tx: watch::Sender<bool>,
     conn_task: Mutex<Option<JoinHandle<()>>>,
+    /// Optional RAII transport route lease (e.g., [`crate::foundation::p2p_relay::RelayRouteLease`])
+    /// kept alive for the entire lifetime of this [`BusClient`] and released only after this
+    /// client drops (I14).
+    route_lease: Option<Arc<dyn RouteLease>>,
 }
 
 impl fmt::Debug for BusClient {
@@ -2049,6 +2132,10 @@ impl fmt::Debug for BusClient {
             .field(
                 "negotiated_alpn",
                 &String::from_utf8_lossy(&self.negotiated_alpn),
+            )
+            .field(
+                "route_lease",
+                &self.route_lease.as_ref().map(|l| l.label()),
             )
             .finish()
     }
@@ -2085,6 +2172,17 @@ impl BusClient {
         Self::connect_with_sni(peer_addr, &route.dial_host, tls_config).await
     }
 
+    /// Connects to the peer's `:48191` TLS 1.3 + HTTP/2 host bus and takes ownership of
+    /// `route.lease` inside this [`BusClient`], ensuring relay/tunnel leases remain alive for
+    /// the entire lifetime of the client and its logical streams (I14).
+    pub async fn connect_route(
+        route: PreparedRoute,
+        tls_config: &BusTlsClientConfig,
+    ) -> Result<Self, FoundationError> {
+        let client = Self::connect(&route, tls_config).await?;
+        Ok(client.with_prepared_route(route))
+    }
+
     /// Convenience helper pinning an exact server SPKI SHA-256 over a [`PreparedRoute`].
     pub async fn connect_pinned(
         route: &PreparedRoute,
@@ -2096,6 +2194,53 @@ impl BusClient {
             expected_server_spki_sha256: Some(expected_server_spki_sha256.into()),
         };
         Self::connect(route, &cfg).await
+    }
+
+    /// Convenience helper pinning an exact server SPKI SHA-256 over an owned [`PreparedRoute`],
+    /// retaining `route.lease` inside this [`BusClient`] until the client is dropped (I14).
+    pub async fn connect_pinned_route(
+        route: PreparedRoute,
+        identity: &DeviceIdentityRef,
+        expected_server_spki_sha256: impl Into<String>,
+    ) -> Result<Self, FoundationError> {
+        let cfg = BusTlsClientConfig {
+            identity: identity.clone(),
+            expected_server_spki_sha256: Some(expected_server_spki_sha256.into()),
+        };
+        Self::connect_route(route, &cfg).await
+    }
+
+    /// Attaches an explicit [`RouteLease`] to this [`BusClient`] so it stays alive until drop.
+    pub fn with_route_lease(mut self, lease: Arc<dyn RouteLease>) -> Self {
+        self.route_lease = Some(lease);
+        self
+    }
+
+    /// Transfers ownership of `route.lease` into this [`BusClient`] so dropping the caller's
+    /// [`PreparedRoute`] never terminates an active relay bridge prematurely (I14).
+    pub fn with_prepared_route(mut self, route: PreparedRoute) -> Self {
+        let lease: Arc<dyn RouteLease> = Arc::from(route.lease);
+        self.route_lease = Some(lease);
+        self
+    }
+
+    /// Attaches an explicit [`RouteLease`] in place.
+    pub fn attach_route_lease(&mut self, lease: Arc<dyn RouteLease>) {
+        self.route_lease = Some(lease);
+    }
+
+    /// Transfers ownership of `route.lease` into this [`BusClient`] in place.
+    pub fn attach_prepared_route(&mut self, route: PreparedRoute) {
+        let lease: Arc<dyn RouteLease> = Arc::from(route.lease);
+        self.route_lease = Some(lease);
+    }
+
+    pub fn has_route_lease(&self) -> bool {
+        self.route_lease.is_some()
+    }
+
+    pub fn route_lease_label(&self) -> Option<&'static str> {
+        self.route_lease.as_ref().map(|l| l.label())
     }
 
     /// Connects directly to a [`SocketAddr`] using the SPKI-pinned [`BusTlsClientConfig`].
@@ -2176,6 +2321,7 @@ impl BusClient {
             sender,
             close_tx,
             conn_task: Mutex::new(Some(conn_task)),
+            route_lease: None,
         })
     }
 
