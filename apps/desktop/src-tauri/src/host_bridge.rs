@@ -1,8 +1,28 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use linkpulse_core::HostControlContract;
+use linkpulse_core::{HostControlContract, SecretVault};
 use tauri::AppHandle;
+
+/// Platform dispatch entrypoint returning the unified OS-backed [`SecretVault`].
+///
+/// - Windows: `WindowsDpapiVault` (`CryptProtectData` / `CryptUnprotectData`)
+/// - macOS: `MacKeychainVault` (`Security.framework` Keychain)
+/// - Other platforms: `FileSecretVault` (`0600` atomic file fallback)
+pub fn create_secret_vault(data_dir: &Path) -> Arc<dyn SecretVault> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::win_host::create_secret_vault(data_dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_host::create_secret_vault(data_dir)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Arc::new(linkpulse_core::FileSecretVault::new(data_dir))
+    }
+}
 
 /// Platform dispatch entrypoint returning the unified [`HostControlContract`] (v1) controller.
 ///

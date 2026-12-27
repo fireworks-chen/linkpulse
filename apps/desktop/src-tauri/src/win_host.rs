@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use linkpulse_core::{HostControlContract, LinkPulseEngine};
+use linkpulse_core::{HostControlContract, LinkPulseEngine, SecretVault};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use uuid::Uuid;
@@ -39,6 +39,19 @@ fn default_windows_host_control_config(data_dir: &Path) -> WindowsHostControlCon
     let mut cfg = WindowsHostControlConfig::new(data_dir.to_path_buf());
     cfg.allow_direct_dev_fallback = resolve_allow_direct_dev_fallback(cfg!(debug_assertions));
     cfg
+}
+
+/// Returns the Windows OS [`SecretVault`] backed by DPAPI (`CryptProtectData` /
+/// `CryptUnprotectData`), falling back to [`linkpulse_core::FileSecretVault`] on non-Windows.
+pub fn create_secret_vault(data_dir: &Path) -> Arc<dyn SecretVault> {
+    #[cfg(target_os = "windows")]
+    {
+        linkpulse_host_win::default_windows_secret_vault(data_dir)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Arc::new(linkpulse_core::FileSecretVault::new(data_dir))
+    }
 }
 
 /// Frozen v1 Windows [`HostControlContract`] factory invoked by `host_bridge.rs`.
@@ -380,5 +393,33 @@ mod tests {
             let cfg = default_windows_host_control_config(Path::new("test-data"));
             assert_eq!(cfg.allow_direct_dev_fallback, cfg!(debug_assertions));
         }
+    }
+
+    #[test]
+    fn windows_secret_vault_encrypts_and_roundtrips_without_plaintext_on_disk() {
+        let dir = std::env::temp_dir().join(format!("lp-win-vault-{}", Uuid::new_v4()));
+        let vault = create_secret_vault(&dir);
+
+        assert_eq!(vault.get_secret("jwt").expect("get missing"), None);
+        let secret = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig";
+        vault.set_secret("jwt", secret).expect("set secret");
+        assert_eq!(
+            vault.get_secret("jwt").expect("get secret").as_deref(),
+            Some(secret.as_slice())
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let dpapi_path = dir.join("linkpulse_secrets_dpapi.json");
+            let on_disk = std::fs::read_to_string(&dpapi_path).expect("read dpapi vault file");
+            assert!(
+                !on_disk.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"),
+                "WindowsDpapiVault must never store plaintext JWT on disk"
+            );
+        }
+
+        vault.delete_secret("jwt").expect("delete secret");
+        assert_eq!(vault.get_secret("jwt").expect("get deleted"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

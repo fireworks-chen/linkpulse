@@ -1,8 +1,22 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use linkpulse_core::HostControlContract;
+use linkpulse_core::{HostControlContract, SecretVault};
 use tauri::AppHandle;
+
+/// Returns the macOS OS [`SecretVault`] backed by `Security.framework` Keychain
+/// (`MacKeychainVault`), falling back to [`linkpulse_core::FileSecretVault`] on non-macOS.
+#[allow(dead_code)]
+pub fn create_secret_vault(data_dir: &Path) -> Arc<dyn SecretVault> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(linkpulse_host_mac::MacKeychainVault::new(data_dir))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(linkpulse_core::FileSecretVault::new(data_dir))
+    }
+}
 
 /// Frozen contract entrypoint for macOS (`HOST_CONTRACT_VERSION = 1`).
 ///
