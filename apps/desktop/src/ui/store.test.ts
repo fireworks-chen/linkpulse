@@ -30,6 +30,7 @@ import {
   favoriteAdd,
   fileTransferStart,
   getActiveSession,
+  getLastRedeemedAssist,
   isClientLockCorruptedError,
   isClientLockedError,
   isCommandUnavailableError,
@@ -52,18 +53,24 @@ import {
   SESSION_PERMISSION_VIEW_ONLY,
   TOOL_PERMISSION_ALL,
   TOOL_PERMISSION_NONE,
+  type AssistDeviceIdentity,
   type AssistRedeemRequest,
   type AssistRedeemResponse,
+  type AuthResponse,
+  type AuthSessionState,
   type DeviceInfo,
   type HostCapabilities,
   type HostRuntimeStatus,
   type NativeSessionDescriptor,
+  type PartnerFavorite,
   type SessionGrant,
   type SessionRequest,
+  type TrustedHostRecord,
 } from "../types";
 import {
   capabilitiesGate,
   createDesktopStore,
+  deriveAccountIdentityKey,
   extractSessionEventMeta,
   useDesktopSelector,
   useDesktopStore,
@@ -1231,6 +1238,513 @@ describe("TauriBridge 33+ commands, strict Tauri runtime semantics, and stream n
     expect(snap.clientLock?.corrupted).toBe(true);
     expect(snap.lastError).toContain("锁定状态文件损坏");
     expect(snap.notices[0]?.tone).toBe("error");
+
+    store.dispose();
+  });
+});
+
+describe("DesktopStore C15 account isolation, immediate clear on identity change, and stale response rejection", () => {
+  function makeAuthState(
+    userId: string | null,
+    serverUrl = DEFAULT_SERVER_URL
+  ): AuthSessionState {
+    if (!userId) {
+      return {
+        authenticated: false,
+        server_url: serverUrl,
+        user: null,
+        connection_state: "disconnected",
+      };
+    }
+    return {
+      authenticated: true,
+      server_url: serverUrl,
+      user: {
+        user_id: userId,
+        account: `${userId}@example.com`,
+        display_name: `User ${userId}`,
+      },
+      connection_state: "connected",
+    };
+  }
+
+  function makeAuthResponse(userId: string): AuthResponse {
+    return {
+      access_token: `token-${userId}`,
+      expires_at: "2027-01-01T00:00:00.000Z",
+      user: {
+        user_id: userId,
+        account: `${userId}@example.com`,
+        display_name: `User ${userId}`,
+      },
+    };
+  }
+
+  function makeDevice(deviceId: string, name: string): DeviceInfo {
+    return {
+      device_id: deviceId,
+      name,
+      os: "windows",
+      os_version: "Windows 11",
+      status: "online",
+      latency_ms: 5,
+      connection_label: "5ms · 直连",
+      display_label: "1920x1080",
+      codec_label: "HEVC",
+      capabilities: {
+        os: "windows",
+        max_resolution: "1920x1080",
+        max_fps: 60,
+        codecs: ["hevc", "h264"],
+        chroma_444: false,
+        virtual_display: false,
+      },
+      candidates: [],
+    };
+  }
+
+  function makeFavorite(deviceId: string, name: string, remark: string): PartnerFavorite {
+    return {
+      device_id: deviceId,
+      nine_digit_code: "123456789",
+      name,
+      remark,
+      os: "windows",
+      added_at: "2026-12-27T00:00:00.000Z",
+    };
+  }
+
+  it("derives stable server-scoped account identity keys and ignores connection_state churn", () => {
+    expect(deriveAccountIdentityKey(makeAuthState(null))).toBeNull();
+    expect(
+      deriveAccountIdentityKey({
+        authenticated: false,
+        server_url: DEFAULT_SERVER_URL,
+        user: { user_id: "alice", account: "alice@example.com", display_name: "Alice" },
+        connection_state: "disconnected",
+      })
+    ).toBeNull();
+
+    const keyA1 = deriveAccountIdentityKey(makeAuthState("alice", "https://ctrl.example.com/"));
+    const keyA2 = deriveAccountIdentityKey({
+      ...makeAuthState("alice", "https://ctrl.example.com"),
+      connection_state: "reconnecting",
+    });
+    const keyB = deriveAccountIdentityKey(makeAuthState("bob", "https://ctrl.example.com"));
+    const keyOtherServer = deriveAccountIdentityKey(
+      makeAuthState("alice", "https://other.example.com")
+    );
+
+    expect(keyA1).toBe("https://ctrl.example.com::alice");
+    expect(keyA1).toBe(keyA2);
+    expect(keyA1).not.toBe(keyB);
+    expect(keyA1).not.toBe(keyOtherServer);
+  });
+
+  it("immediately clears Account A favorites, remarks, devices, and redeemedAssist on Account A -> Account B switch even when Account B refreshes reject (C15)", async () => {
+    let currentAuth = makeAuthState("alice");
+    const favA = makeFavorite("partner-a", "Alice Partner", "Alice 收藏备注");
+    const devA = makeDevice("dev-a", "Alice Workstation");
+    const assistIdentityA: AssistDeviceIdentity = {
+      device_id: "local-1",
+      nine_digit_code: "111222333",
+      spki_sha256: "spki-local",
+      allow_assist: true,
+      code_mode: "temporary",
+    };
+    const sameAccountHostA: TrustedHostRecord = {
+      device_id: "dev-a",
+      name: "Alice Workstation",
+      os: "windows",
+      spki_sha256: "spki-a",
+      origin: "same_account",
+      account_id: "alice",
+      trusted_at: "2026-12-27T00:00:00.000Z",
+    };
+    const lanHost: TrustedHostRecord = {
+      device_id: "dev-lan",
+      name: "LAN Studio",
+      os: "macos",
+      spki_sha256: "spki-lan",
+      origin: "lan_interactive",
+      account_id: null,
+      trusted_at: "2026-12-27T00:00:00.000Z",
+    };
+
+    let seenClearedBeforeFavFetch = false;
+    let seenClearedBeforeRemarkFetch = false;
+
+    const favoriteListMock = vi.fn(async () => [favA]);
+    const remarkListMock = vi.fn(async (): Promise<Record<string, string>> => ({
+      "dev-a": "Alice 的主力机",
+    }));
+    const fetchDevicesMock = vi.fn(async () => [devA]);
+    const assistIdentityMock = vi.fn(async () => assistIdentityA);
+
+    const { bridge } = createMockBridge({
+      fetchAuthState: vi.fn(async () => currentAuth),
+      fetchDevices: fetchDevicesMock,
+      listTrustedHosts: vi.fn(async () => [sameAccountHostA, lanHost]),
+      favoriteList: favoriteListMock,
+      deviceRemarkList: remarkListMock,
+      assistGetIdentity: assistIdentityMock,
+    });
+
+    const store = createDesktopStore({ bridge });
+    await store.hydrate();
+
+    // Populate Account A redeemed assist & grant as well.
+    store.setRedeemedAssist({
+      assist_id: "assist-a-1",
+      target_device_id: "partner-a",
+      target_spki_sha256: "spki-partner-a",
+      grant: makeGrant({ session_id: "sess-a-1", target_device_id: "partner-a" }),
+    });
+
+    expect(store.getAccountGeneration()).toBe(1);
+    expect(store.getSnapshot().favorites).toEqual([favA]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({ "dev-a": "Alice 的主力机" });
+    expect(store.getSnapshot().devices).toEqual([devA]);
+    expect(store.getSnapshot().redeemedAssist?.assist_id).toBe("assist-a-1");
+    expect(store.getSnapshot().activeGrant?.session_id).toBe("sess-a-1");
+
+    // Now switch backend auth to Account B, and make Account B's favorites/remarks/assist fetches REJECT!
+    currentAuth = makeAuthState("bob");
+    favoriteListMock.mockImplementationOnce(async () => {
+      const snapDuringFetch = store.getSnapshot();
+      seenClearedBeforeFavFetch =
+        snapDuringFetch.favorites.length === 0 &&
+        Object.keys(snapDuringFetch.deviceRemarks).length === 0 &&
+        snapDuringFetch.redeemedAssist === null &&
+        snapDuringFetch.activeGrant === null &&
+        snapDuringFetch.assistIdentity === null &&
+        snapDuringFetch.trustedHosts.every((h) => h.origin !== "same_account");
+      throw new Error("Account B favorite_list storage I/O error");
+    });
+    remarkListMock.mockImplementationOnce(async () => {
+      const snapDuringFetch = store.getSnapshot();
+      seenClearedBeforeRemarkFetch =
+        snapDuringFetch.favorites.length === 0 &&
+        Object.keys(snapDuringFetch.deviceRemarks).length === 0;
+      throw new Error("Account B device_remark_list storage I/O error");
+    });
+    assistIdentityMock.mockRejectedValueOnce(new Error("Account B assist identity unavailable"));
+    fetchDevicesMock.mockResolvedValueOnce([]);
+
+    await store.hydrate();
+
+    // Account-bound state MUST have been cleared synchronously BEFORE Account B's fetches were issued!
+    expect(seenClearedBeforeFavFetch).toBe(true);
+    expect(seenClearedBeforeRemarkFetch).toBe(true);
+
+    // Even though Account B's refreshes rejected, Account A's data MUST NEVER be retained!
+    const snapB = store.getSnapshot();
+    expect(store.getAccountGeneration()).toBe(2);
+    expect(snapB.auth.user?.user_id).toBe("bob");
+    expect(snapB.favorites).toEqual([]);
+    expect(snapB.deviceRemarks).toEqual({});
+    expect(snapB.redeemedAssist).toBeNull();
+    expect(snapB.activeGrant).toBeNull();
+    expect(snapB.assistIdentity).toBeNull();
+    expect(snapB.devices).toEqual([]);
+
+    // Also verify switching to Account C when core fetchDevices throws still leaves previous data cleared!
+    // First populate Account B with data so we can prove B -> C clears immediately even on core hydrate throw.
+    favoriteListMock.mockResolvedValueOnce([makeFavorite("partner-b", "Bob Partner", "Bob 收藏")]);
+    remarkListMock.mockResolvedValueOnce({ "dev-b": "Bob PC" });
+    fetchDevicesMock.mockResolvedValueOnce([makeDevice("dev-b", "Bob PC")]);
+    await store.hydrate();
+    expect(store.getSnapshot().favorites).toHaveLength(1);
+    expect(store.getSnapshot().deviceRemarks).toEqual({ "dev-b": "Bob PC" });
+
+    currentAuth = makeAuthState("carol");
+    fetchDevicesMock.mockRejectedValueOnce(new Error("503 control server unreachable"));
+    await expect(store.hydrate()).rejects.toThrow("503 control server unreachable");
+
+    const snapC = store.getSnapshot();
+    expect(store.getAccountGeneration()).toBe(3);
+    expect(snapC.auth.user?.user_id).toBe("carol");
+    expect(snapC.favorites).toEqual([]);
+    expect(snapC.deviceRemarks).toEqual({});
+    expect(snapC.devices).toEqual([]);
+    expect(snapC.redeemedAssist).toBeNull();
+
+    store.dispose();
+  });
+
+  it("immediately clears account-bound state on logoutAccount and loginAccount switch even when subsequent refreshes reject (C15)", async () => {
+    const favA = makeFavorite("partner-a", "Alice Partner", "Alice 备注");
+    const devA = makeDevice("dev-a", "Alice Mac");
+
+    const favoriteListMock = vi.fn(async () => [favA]);
+    const remarkListMock = vi.fn(async (): Promise<Record<string, string>> => ({
+      "dev-a": "Alice 的 Mac",
+    }));
+    const refreshDevicesMock = vi.fn(async () => [devA]);
+
+    const { bridge } = createMockBridge({
+      fetchAuthState: vi.fn(async () => makeAuthState("alice")),
+      fetchDevices: vi.fn(async () => [devA]),
+      refreshDevices: refreshDevicesMock,
+      favoriteList: favoriteListMock,
+      deviceRemarkList: remarkListMock,
+      logoutAccount: vi.fn(async () => {}),
+      loginAccount: vi.fn(async (account: string) =>
+        makeAuthResponse(account.startsWith("bob") ? "bob" : "alice")
+      ),
+    });
+
+    const store = createDesktopStore({ bridge });
+    await store.hydrate();
+    store.setRedeemedAssist({
+      assist_id: "assist-alice",
+      target_device_id: "partner-a",
+      target_spki_sha256: "spki-a",
+      grant: makeGrant({ session_id: "sess-alice", target_device_id: "partner-a" }),
+    });
+
+    expect(store.getSnapshot().favorites).toEqual([favA]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({ "dev-a": "Alice 的 Mac" });
+    expect(store.getSnapshot().redeemedAssist?.assist_id).toBe("assist-alice");
+
+    // Logout while all offline-scope refreshes REJECT: state must be cleared synchronously beforehand!
+    let clearedBeforeLogoutRefresh = false;
+    favoriteListMock.mockImplementationOnce(async () => {
+      const snap = store.getSnapshot();
+      clearedBeforeLogoutRefresh =
+        !snap.auth.authenticated &&
+        snap.favorites.length === 0 &&
+        Object.keys(snap.deviceRemarks).length === 0 &&
+        snap.devices.length === 0 &&
+        snap.redeemedAssist === null &&
+        snap.activeGrant === null;
+      throw new Error("offline favorite_list failed");
+    });
+    remarkListMock.mockRejectedValueOnce(new Error("offline remark_list failed"));
+    refreshDevicesMock.mockRejectedValueOnce(new Error("offline refresh_devices failed"));
+
+    await store.logoutAccount();
+
+    expect(clearedBeforeLogoutRefresh).toBe(true);
+    expect(store.getSnapshot().auth.authenticated).toBe(false);
+    expect(store.getSnapshot().favorites).toEqual([]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({});
+    expect(store.getSnapshot().devices).toEqual([]);
+    expect(store.getSnapshot().redeemedAssist).toBeNull();
+    expect(store.getSnapshot().activeGrant).toBeNull();
+    expect(getLastRedeemedAssist()).toBeNull();
+
+    // Login as Alice, populate state, then directly loginAccount as Bob with failing refreshes.
+    favoriteListMock.mockResolvedValueOnce([favA]);
+    remarkListMock.mockResolvedValueOnce({ "dev-a": "Alice PC" });
+    refreshDevicesMock.mockResolvedValueOnce([devA]);
+    await store.loginAccount("alice@example.com", "pw");
+    expect(store.getSnapshot().favorites).toEqual([favA]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({ "dev-a": "Alice PC" });
+
+    favoriteListMock.mockRejectedValueOnce(new Error("Bob favorite_list rejected"));
+    remarkListMock.mockRejectedValueOnce(new Error("Bob device_remark_list rejected"));
+    refreshDevicesMock.mockRejectedValueOnce(new Error("Bob refresh_devices rejected"));
+
+    await store.loginAccount("bob@example.com", "pw");
+
+    expect(store.getSnapshot().auth.user?.user_id).toBe("bob");
+    expect(store.getSnapshot().favorites).toEqual([]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({});
+    expect(store.getSnapshot().devices).toEqual([]);
+
+    store.dispose();
+  });
+
+  it("silently discards delayed in-flight Account A responses (favorites, remarks, devices, assist) arriving after switching to Account B (C15)", async () => {
+    const favA = makeFavorite("partner-a", "Alice Partner", "Alice 收藏");
+    const favB = makeFavorite("partner-b", "Bob Partner", "Bob 收藏");
+    const devA = makeDevice("dev-a", "Alice Host");
+    const devB = makeDevice("dev-b", "Bob Host");
+
+    const deferredFavA = createDeferred<PartnerFavorite[]>();
+    const deferredRemarkA = createDeferred<Record<string, string>>();
+    const deferredDevA = createDeferred<DeviceInfo[]>();
+    const deferredAssistA = createDeferred<AssistRedeemResponse>();
+
+    const favoriteListMock = vi
+      .fn<() => Promise<PartnerFavorite[]>>()
+      .mockResolvedValueOnce([favA]) // Initial Account A hydrate
+      .mockImplementationOnce(() => deferredFavA.promise) // In-flight Account A refresh
+      .mockResolvedValueOnce([favB]); // Account B refresh
+
+    const remarkListMock = vi
+      .fn<() => Promise<Record<string, string>>>()
+      .mockResolvedValueOnce({ "dev-a": "Alice 初始备注" })
+      .mockImplementationOnce(() => deferredRemarkA.promise)
+      .mockResolvedValueOnce({ "dev-b": "Bob 备注" });
+
+    const refreshDevicesMock = vi
+      .fn<() => Promise<DeviceInfo[]>>()
+      .mockImplementationOnce(() => deferredDevA.promise)
+      .mockResolvedValueOnce([devB]);
+
+    const { bridge } = createMockBridge({
+      fetchAuthState: vi.fn(async () => makeAuthState("alice")),
+      fetchDevices: vi.fn(async () => [devA]),
+      refreshDevices: refreshDevicesMock,
+      favoriteList: favoriteListMock,
+      deviceRemarkList: remarkListMock,
+      assistRedeem: vi.fn(() => deferredAssistA.promise),
+    });
+
+    const store = createDesktopStore({ bridge });
+    await store.hydrate();
+    const genA = store.getAccountGeneration();
+    expect(genA).toBe(1);
+
+    // Kick off in-flight Account A requests (all still pending!).
+    const staleFavPromise = store.refreshPartnerFavorites();
+    const staleRemarkPromise = store.refreshDeviceRemarks();
+    const staleDevPromise = store.refreshDevices();
+    const staleAssistPromise = store.redeemAssistCode({
+      nine_digit_code: "111222333",
+      temp_code: "ABC123",
+      controller_device_id: "ctrl-a",
+      controller_spki_sha256: "spki-ctrl-a",
+      controller_name: "Alice Client",
+    });
+
+    // Switch to Account B BEFORE Account A's requests settle.
+    expect(store.setAuthState(makeAuthState("bob"))).toBe(true);
+    expect(store.getAccountGeneration()).toBe(genA + 1);
+    expect(store.getSnapshot().favorites).toEqual([]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({});
+    expect(store.getSnapshot().devices).toEqual([]);
+
+    // Account B loads its own data cleanly.
+    await Promise.all([
+      store.refreshPartnerFavorites(),
+      store.refreshDeviceRemarks(),
+      store.refreshDevices(),
+    ]);
+    const snapBeforeStaleResolve = store.getSnapshot();
+    expect(snapBeforeStaleResolve.favorites).toEqual([favB]);
+    expect(snapBeforeStaleResolve.deviceRemarks).toEqual({ "dev-b": "Bob 备注" });
+    expect(snapBeforeStaleResolve.devices).toEqual([devB]);
+
+    const notifySpy = vi.fn();
+    const unsub = store.subscribe(notifySpy);
+
+    // Now ALL delayed Account A responses arrive!
+    deferredFavA.resolve([makeFavorite("partner-a-late", "Stale Alice", "迟到的 Alice 收藏")]);
+    deferredRemarkA.resolve({ "dev-a": "迟到的 Alice 备注" });
+    deferredDevA.resolve([makeDevice("dev-a-late", "Stale Alice Host")]);
+    deferredAssistA.resolve({
+      assist_id: "assist-stale-a",
+      target_device_id: "partner-a",
+      target_spki_sha256: "spki-stale-a",
+      grant: makeGrant({ session_id: "sess-stale-a", target_device_id: "partner-a" }),
+    });
+
+    await Promise.all([staleFavPromise, staleRemarkPromise, staleDevPromise]);
+    await expect(staleAssistPromise).rejects.toThrow("已丢弃过期的远程协助授权");
+
+    // Zero mutations to Account B's snapshot!
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(store.getSnapshot()).toBe(snapBeforeStaleResolve);
+    expect(store.getSnapshot().favorites).toEqual([favB]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({ "dev-b": "Bob 备注" });
+    expect(store.getSnapshot().devices).toEqual([devB]);
+    expect(store.getSnapshot().redeemedAssist).toBeNull();
+    expect(store.getSnapshot().activeGrant).toBeNull();
+
+    unsub();
+    store.dispose();
+  });
+
+  it("discards a slow in-flight Account A hydrate() (both Phase 1 auth and Phase 2 v3 queries) after switching to Account B (C15)", async () => {
+    const favA = makeFavorite("partner-a", "Alice Partner", "Alice 收藏");
+    const favB = makeFavorite("partner-b", "Bob Partner", "Bob 收藏");
+    const devA = makeDevice("dev-a", "Alice PC");
+    const devB = makeDevice("dev-b", "Bob PC");
+
+    const favHydrateAStarted = createDeferred<void>();
+    const deferredFavHydrateA = createDeferred<PartnerFavorite[]>();
+    const deferredRemarkHydrateA = createDeferred<Record<string, string>>();
+    const deferredAuthSlow = createDeferred<AuthSessionState>();
+
+    let authCall = 0;
+    const fetchAuthStateMock = vi.fn(async () => {
+      authCall += 1;
+      if (authCall === 1) return makeAuthState("alice"); // Slow Phase-2 hydrate #1
+      if (authCall === 2) return makeAuthState("bob"); // Fast Account B hydrate #2
+      return deferredAuthSlow.promise; // Slow Phase-1 hydrate #3
+    });
+
+    let favCall = 0;
+    const favoriteListMock = vi.fn(async () => {
+      favCall += 1;
+      if (favCall === 1) {
+        favHydrateAStarted.resolve();
+        return deferredFavHydrateA.promise;
+      }
+      return [favB];
+    });
+
+    let remarkCall = 0;
+    const remarkListMock = vi.fn(async (): Promise<Record<string, string>> => {
+      remarkCall += 1;
+      if (remarkCall === 1) return deferredRemarkHydrateA.promise;
+      return { "dev-b": "Bob 设备备注" };
+    });
+
+    let devCall = 0;
+    const fetchDevicesMock = vi.fn(async () => {
+      devCall += 1;
+      return devCall === 1 ? [devA] : [devB];
+    });
+
+    const { bridge } = createMockBridge({
+      fetchAuthState: fetchAuthStateMock,
+      fetchDevices: fetchDevicesMock,
+      favoriteList: favoriteListMock,
+      deviceRemarkList: remarkListMock,
+    });
+
+    const store = createDesktopStore({ bridge });
+
+    // Start Account A hydrate #1 and deterministically wait until it enters Phase 2 (favoriteList).
+    const hydrateA = store.hydrate();
+    await favHydrateAStarted.promise;
+
+    // While hydrate #1 is in flight, switch to Account B and finish hydrate #2.
+    await store.hydrate();
+    expect(store.getSnapshot().auth.user?.user_id).toBe("bob");
+    expect(store.getSnapshot().favorites).toEqual([favB]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({ "dev-b": "Bob 设备备注" });
+    expect(store.getSnapshot().devices).toEqual([devB]);
+    expect(store.getSnapshot().loading).toBe(false);
+
+    // Delayed Phase 2 resolution from Account A hydrate #1 must be silently discarded!
+    deferredFavHydrateA.resolve([favA]);
+    deferredRemarkHydrateA.resolve({ "dev-a": "迟到的 Alice 备注" });
+    await hydrateA;
+
+    expect(store.getSnapshot().auth.user?.user_id).toBe("bob");
+    expect(store.getSnapshot().favorites).toEqual([favB]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({ "dev-b": "Bob 设备备注" });
+    expect(store.getSnapshot().devices).toEqual([devB]);
+
+    // Also test slow Phase 1 fetchAuthState superseded by setAuthState(Account C) -> stale authA discarded!
+    const slowHydrate = store.hydrate();
+    store.setAuthState(makeAuthState("carol"));
+    expect(store.getSnapshot().auth.user?.user_id).toBe("carol");
+    expect(store.getSnapshot().favorites).toEqual([]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({});
+
+    deferredAuthSlow.resolve(makeAuthState("alice"));
+    await slowHydrate;
+
+    expect(store.getSnapshot().auth.user?.user_id).toBe("carol");
+    expect(store.getSnapshot().favorites).toEqual([]);
+    expect(store.getSnapshot().deviceRemarks).toEqual({});
+    expect(store.getSnapshot().loading).toBe(false);
 
     store.dispose();
   });
