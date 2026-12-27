@@ -355,7 +355,11 @@ async fn full_phase1_control_plane_flow() {
         .unwrap();
     assert_eq!(cross_res.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // Same-account SessionGrant succeeds, pushes SilentPairCertificate, and is one-time consumable
+    // Same-account SessionGrant succeeds with valid X.509 cert, auto-binds SPKI, pushes SilentPairCertificate, and is one-time consumable
+    let phase1_cert_pem = make_test_x509_cert_pem(1);
+    let expected_phase1_spki =
+        linkpulse_server::auth::extract_cert_spki_sha256_if_valid_x509(&phase1_cert_pem)
+            .expect("phase1 test X.509 cert must have valid SPKI");
     let grant: SessionGrant = client
         .post(format!("{http_base}/api/v1/sessions"))
         .bearer_auth(&login_a.access_token)
@@ -367,7 +371,7 @@ async fn full_phase1_control_plane_flow() {
             client_width: 3840,
             client_height: 2160,
             client_fps: 120,
-            client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".to_string()),
+            client_cert_pem: Some(phase1_cert_pem),
             client_unique_id: Some("0123456789abcdef".to_string()),
             client_name: Some("MacBook Pro".to_string()),
             controller_spki_sha256: None,
@@ -382,6 +386,10 @@ async fn full_phase1_control_plane_flow() {
         .await
         .unwrap();
     assert_eq!(grant.target_device_id, "dev-win-2");
+    assert_eq!(
+        grant.controller_spki_sha256.as_deref(),
+        Some(expected_phase1_spki.as_str())
+    );
     assert!(!grant.candidates.is_empty());
 
     match recv_signal(&mut ws2).await {
@@ -399,7 +407,7 @@ async fn full_phase1_control_plane_flow() {
         .bearer_auth(&login_a.access_token)
         .json(&ConsumeSessionRequest {
             token: grant.token.clone(),
-            controller_spki_sha256: None,
+            controller_spki_sha256: Some(expected_phase1_spki.clone()),
         })
         .send()
         .await
@@ -420,7 +428,7 @@ async fn full_phase1_control_plane_flow() {
         .bearer_auth(&login_a.access_token)
         .json(&ConsumeSessionRequest {
             token: grant.token,
-            controller_spki_sha256: None,
+            controller_spki_sha256: Some(expected_phase1_spki),
         })
         .send()
         .await
@@ -1555,8 +1563,10 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
     ));
     assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
 
-    // Create a valid SessionGrant for Alice -> alice-host-1 (ttl = 2s on this test server).
-    let spki_a = "spki-2222222222222222222222222222222222222222222222222222222222222222";
+    // Create and consume a valid SessionGrant for Alice -> alice-host-1 (ttl = 2s on this test server).
+    let cert_a = make_test_x509_cert_pem(21);
+    let spki_a = linkpulse_server::auth::extract_cert_spki_sha256_if_valid_x509(&cert_a)
+        .expect("extract cert spki");
     let grant: SessionGrant = client
         .post(format!("{http_base}/api/v1/sessions"))
         .bearer_auth(&alice.access_token)
@@ -1568,10 +1578,10 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
             client_width: 1920,
             client_height: 1080,
             client_fps: 60,
-            client_cert_pem: None,
+            client_cert_pem: Some(cert_a.clone()),
             client_unique_id: Some("uid-alice-ctrl".to_string()),
             client_name: Some("Alice Ctrl".to_string()),
-            controller_spki_sha256: Some(spki_a.to_string()),
+            controller_spki_sha256: Some(spki_a.clone()),
             requested_permissions: None,
         })
         .send()
@@ -1581,6 +1591,23 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
         .unwrap()
         .json()
         .await
+        .unwrap();
+    let _ = recv_signal(&mut ws_a_host1).await; // SilentPairCertificate
+
+    client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: grant.token.clone(),
+            controller_spki_sha256: Some(spki_a.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
 
     // 3. Unbound same-account WS connection MUST be rejected even with a valid session_id.
@@ -1738,11 +1765,54 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
     let _ = recv_signal(&mut ws_a_host2).await;
     let _ = recv_signal(&mut ws_a_unbound).await;
 
-    // 7. Revoking grant immediately blocks subsequent SilentPairPinRequested.
+    // 7. Revoking a consumed grant immediately blocks SilentPairPinRequested.
+    let rev_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "alice-host-1".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(cert_a.clone()),
+            client_unique_id: Some("uid-alice-ctrl".to_string()),
+            client_name: Some("Alice Ctrl".to_string()),
+            controller_spki_sha256: Some(spki_a.clone()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = recv_signal(&mut ws_a_host1).await; // SilentPairCertificate
+
+    client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            rev_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: rev_grant.token.clone(),
+            controller_spki_sha256: Some(spki_a.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
     let revoke_resp = client
         .post(format!(
             "{http_base}/api/v1/sessions/{}/revoke",
-            grant.session_id
+            rev_grant.session_id
         ))
         .bearer_auth(&alice.access_token)
         .send()
@@ -1753,7 +1823,7 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
     ws_a_ctrl
         .send(Message::Text(
             serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
-                session_id: grant.session_id,
+                session_id: rev_grant.session_id,
                 target_device_id: "alice-host-1".to_string(),
                 pin: "9999".to_string(),
                 client_name: "Alice Ctrl".to_string(),
@@ -1774,7 +1844,7 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
     }
     assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
 
-    // 8. Expired grant blocks SilentPairPinRequested.
+    // 8. Expired consumed grant blocks SilentPairPinRequested.
     let exp_grant: SessionGrant = client
         .post(format!("{http_base}/api/v1/sessions"))
         .bearer_auth(&alice.access_token)
@@ -1786,10 +1856,10 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
             client_width: 1920,
             client_height: 1080,
             client_fps: 60,
-            client_cert_pem: None,
+            client_cert_pem: Some(cert_a),
             client_unique_id: Some("uid-alice-ctrl".to_string()),
             client_name: Some("Alice Ctrl".to_string()),
-            controller_spki_sha256: Some(spki_a.to_string()),
+            controller_spki_sha256: Some(spki_a.clone()),
             requested_permissions: None,
         })
         .send()
@@ -1799,6 +1869,23 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
         .unwrap()
         .json()
         .await
+        .unwrap();
+    let _ = recv_signal(&mut ws_a_host1).await; // SilentPairCertificate
+
+    client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            exp_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: exp_grant.token.clone(),
+            controller_spki_sha256: Some(spki_a),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
 
     tokio::time::sleep(Duration::from_millis(2200)).await;
@@ -1826,4 +1913,635 @@ async fn silent_pair_signaling_enforces_grant_account_and_device_binding() {
         other => panic!("expected failed SilentPairResult for expired grant, got {other:?}"),
     }
     assert_no_signal(&mut ws_a_host1, Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+async fn create_session_rejects_unparseable_client_cert_pem_and_binds_valid_cert_spki() {
+    let (http_base, ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-cert-strict@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice Cert".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws_host = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_host,
+        "dev-cert-host",
+        "Cert Host",
+        Some("AA:BB:CC:11:22:01"),
+    )
+    .await;
+
+    let valid_pem = make_test_x509_cert_pem(7);
+    let expected_spki = linkpulse_server::auth::extract_cert_spki_sha256_if_valid_x509(&valid_pem)
+        .expect("test X.509 cert must yield SPKI");
+    let other_spki = "spki-8888888888888888888888888888888888888888888888888888888888888888";
+
+    // 1. Placeholder / non-DER PEM with controller_spki_sha256=None -> 400 Bad Request, no SilentPairCertificate.
+    let bad_placeholder = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-cert-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".to_string(),
+            ),
+            client_unique_id: Some("uid-bad-1".to_string()),
+            client_name: Some("Bad Cert Ctrl".to_string()),
+            controller_spki_sha256: None,
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_placeholder.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "unparseable placeholder PEM must be rejected with 400"
+    );
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 2. Corrupt base64/DER PEM even when controller_spki_sha256 is supplied -> 400 Bad Request.
+    let bad_with_spki = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-cert-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nNOT_VALID_BASE64!!!\n-----END CERTIFICATE-----"
+                    .to_string(),
+            ),
+            client_unique_id: Some("uid-bad-2".to_string()),
+            client_name: Some("Bad Cert Ctrl".to_string()),
+            controller_spki_sha256: Some(expected_spki.clone()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_with_spki.status(),
+        reqwest::StatusCode::BAD_REQUEST,
+        "unparseable PEM with claimed SPKI must be rejected with 400"
+    );
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 3. Whitespace-only client_cert_pem -> 400 Bad Request.
+    let blank_cert = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-cert-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some("   ".to_string()),
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: None,
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blank_cert.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 3b. Concatenated multi-certificate PEM bundle -> 400 Bad Request (no cert smuggling).
+    let bundled_pem = format!("{}\n{}", valid_pem.trim(), make_test_x509_cert_pem(99).trim());
+    let multi_cert = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-cert-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(bundled_pem),
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(expected_spki.clone()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_cert.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 4. Valid X.509 PEM with controller_spki_sha256=None -> automatically binds cert SPKI!
+    let auto_bound_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-cert-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(valid_pem.clone()),
+            client_unique_id: Some("uid-valid-7".to_string()),
+            client_name: Some("Valid Ctrl".to_string()),
+            controller_spki_sha256: None,
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        auto_bound_grant.controller_spki_sha256.as_deref(),
+        Some(expected_spki.as_str()),
+        "valid client_cert_pem must auto-bind controller_spki_sha256 on issued grant"
+    );
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SilentPairCertificate { session_id, .. } => {
+            assert_eq!(session_id, auto_bound_grant.session_id);
+        }
+        other => panic!("expected SilentPairCertificate on host, got {other:?}"),
+    }
+
+    // Consuming auto-bound grant without SPKI or with mismatched SPKI must fail (403).
+    let consume_no_spki = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            auto_bound_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: auto_bound_grant.token.clone(),
+            controller_spki_sha256: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_no_spki.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let consume_wrong_spki = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            auto_bound_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: auto_bound_grant.token.clone(),
+            controller_spki_sha256: Some(other_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_wrong_spki.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Consuming with the cert-derived SPKI succeeds.
+    let consume_ok: ConsumeSessionResponse = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            auto_bound_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: auto_bound_grant.token.clone(),
+            controller_spki_sha256: Some(expected_spki.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(consume_ok.valid);
+    assert_eq!(
+        consume_ok.controller_spki_sha256.as_deref(),
+        Some(expected_spki.as_str())
+    );
+}
+
+#[tokio::test]
+async fn silent_pair_pin_requires_consumed_grant_and_blocks_replay_atomically() {
+    let (http_base, ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-pin-once@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice PinOnce".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws_host = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_host,
+        "alice-pin-host",
+        "Pin Host",
+        Some("AA:BB:CC:22:33:01"),
+    )
+    .await;
+
+    let mut ws_ctrl1 = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_ctrl1,
+        "alice-pin-ctrl-1",
+        "Pin Ctrl 1",
+        Some("AA:BB:CC:22:33:02"),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await;
+
+    let mut ws_ctrl2 = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_ctrl2,
+        "alice-pin-ctrl-2",
+        "Pin Ctrl 2",
+        Some("AA:BB:CC:22:33:03"),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await;
+    let _ = recv_signal(&mut ws_ctrl1).await;
+
+    let cert_pem = make_test_x509_cert_pem(11);
+    let cert_spki = linkpulse_server::auth::extract_cert_spki_sha256_if_valid_x509(&cert_pem)
+        .expect("extract cert spki");
+
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "alice-pin-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(cert_pem.clone()),
+            client_unique_id: Some("uid-pin-ctrl".to_string()),
+            client_name: Some("Pin Ctrl 1".to_string()),
+            controller_spki_sha256: Some(cert_spki.clone()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Drain SilentPairCertificate on host.
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SilentPairCertificate { session_id, .. } => {
+            assert_eq!(session_id, grant.session_id);
+        }
+        other => panic!("expected SilentPairCertificate, got {other:?}"),
+    }
+
+    // 1. Unconsumed grant MUST NOT forward SilentPairPinRequested.
+    ws_ctrl1
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-pin-host".to_string(),
+                pin: "1111".to_string(),
+                client_name: "Pin Ctrl 1".to_string(),
+                client_unique_id: "uid-pin-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_ctrl1).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult before consume, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 2. Unsolicited SilentPairResult before PIN claim MUST be rejected.
+    ws_host
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairResult {
+                session_id: grant.session_id,
+                target_device_id: "alice-pin-host".to_string(),
+                success: true,
+                method: "host_control_pin".to_string(),
+                error: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_signal(&mut ws_host).await,
+        SignalingMessage::Error { .. }
+    ));
+
+    // 3. Consume the grant, then send SilentPairPinRequested -> FIRST relay succeeds.
+    let consumed: ConsumeSessionResponse = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: grant.token.clone(),
+            controller_spki_sha256: Some(cert_spki.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(consumed.valid);
+
+    ws_ctrl1
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-pin-host".to_string(),
+                pin: "2468".to_string(),
+                client_name: "Pin Ctrl 1".to_string(),
+                client_unique_id: "uid-pin-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SilentPairPinRequested {
+            session_id, pin, ..
+        } => {
+            assert_eq!(session_id, grant.session_id);
+            assert_eq!(pin, "2468");
+        }
+        other => panic!("expected first SilentPairPinRequested on host, got {other:?}"),
+    }
+
+    // 4. Replaying SilentPairPinRequested with the same grant MUST be rejected!
+    ws_ctrl1
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+                session_id: grant.session_id,
+                target_device_id: "alice-pin-host".to_string(),
+                pin: "9999".to_string(),
+                client_name: "Pin Ctrl 1".to_string(),
+                client_unique_id: "uid-pin-ctrl".to_string(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match recv_signal(&mut ws_ctrl1).await {
+        SignalingMessage::SilentPairResult {
+            success,
+            error: Some(_),
+            ..
+        } => assert!(!success),
+        other => panic!("expected failed SilentPairResult on PIN replay, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
+
+    // 5. Concurrent SilentPairPinRequested race across two controller connections: ONLY ONE may win.
+    let race_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "alice-pin-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: Some(cert_pem),
+            client_unique_id: Some("uid-pin-ctrl".to_string()),
+            client_name: Some("Pin Race".to_string()),
+            controller_spki_sha256: Some(cert_spki.clone()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = recv_signal(&mut ws_host).await; // SilentPairCertificate
+
+    client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            race_grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: race_grant.token.clone(),
+            controller_spki_sha256: Some(cert_spki),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let msg1 = serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+        session_id: race_grant.session_id,
+        target_device_id: "alice-pin-host".to_string(),
+        pin: "3333".to_string(),
+        client_name: "Pin Ctrl 1".to_string(),
+        client_unique_id: "uid-pin-ctrl".to_string(),
+    })
+    .unwrap();
+    let msg2 = serde_json::to_string(&SignalingMessage::SilentPairPinRequested {
+        session_id: race_grant.session_id,
+        target_device_id: "alice-pin-host".to_string(),
+        pin: "4444".to_string(),
+        client_name: "Pin Ctrl 2".to_string(),
+        client_unique_id: "uid-pin-ctrl".to_string(),
+    })
+    .unwrap();
+    let (r1, r2) = tokio::join!(
+        ws_ctrl1.send(Message::Text(msg1.into())),
+        ws_ctrl2.send(Message::Text(msg2.into())),
+    );
+    r1.unwrap();
+    r2.unwrap();
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::SilentPairPinRequested { session_id, .. } => {
+            assert_eq!(session_id, race_grant.session_id);
+        }
+        other => panic!("expected exactly one relayed SilentPairPinRequested, got {other:?}"),
+    }
+    // Host must NOT receive a second SilentPairPinRequested for race_grant!
+    assert_no_signal(&mut ws_host, Duration::from_millis(250)).await;
+}
+
+#[tokio::test]
+async fn consume_session_grant_rejects_deleted_target_device() {
+    let (http_base, ws_base) = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    let alice: AuthResponse = client
+        .post(format!("{http_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            account: "alice-del-target@example.com".to_string(),
+            password: "password123".to_string(),
+            display_name: Some("Alice Del".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut ws_old = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_old,
+        "dev-del-old",
+        "Old Host Install",
+        Some("AA:BB:CC:DD:99:01"),
+    )
+    .await;
+
+    let spki = "spki-5555555555555555555555555555555555555555555555555555555555555555";
+    let grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&alice.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-del-old".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: None,
+            client_name: None,
+            controller_spki_sha256: Some(spki.to_string()),
+            requested_permissions: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Disconnect old install so it becomes offline.
+    ws_old.close(None).await.unwrap();
+    drop(ws_old);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Register a reinstalled device with the same (user_id, os, mac), which deletes offline dev-del-old.
+    let mut ws_new = connect_ws_bearer(&ws_base, &alice.access_token).await;
+    register_ws_device(
+        &mut ws_new,
+        "dev-del-new",
+        "New Host Install",
+        Some("AA:BB:CC:DD:99:01"),
+    )
+    .await;
+
+    // Verify dev-del-old is actually gone from the user's device list.
+    let devices: Vec<DeviceInfo> = client
+        .get(format!("{http_base}/api/v1/devices"))
+        .bearer_auth(&alice.access_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !devices.iter().any(|d| d.device_id == "dev-del-old"),
+        "dev-del-old should have been deleted by MAC reinstall dedup"
+    );
+
+    // Consuming the grant issued for the now-deleted dev-del-old MUST be rejected (403 Forbidden)!
+    let consume_resp = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            grant.session_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&ConsumeSessionRequest {
+            token: grant.token,
+            controller_spki_sha256: Some(spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        consume_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "consuming grant for a deleted target device must be rejected with 403 Forbidden"
+    );
 }

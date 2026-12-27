@@ -542,27 +542,41 @@ pub async fn create_session(
         ));
     }
 
-    let controller_spki_sha256 = match req.controller_spki_sha256.as_deref() {
+    let mut controller_spki_sha256 = match req.controller_spki_sha256.as_deref() {
         Some(raw) => Some(validate_spki_sha256(raw)?),
         None => None,
     };
 
     let validated_cert_pem = match req.client_cert_pem.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
+        Some(raw) => {
             let pem = validate_client_cert_pem(raw)?;
-            if let (Some(claimed_spki), Some(cert_spki)) = (
-                controller_spki_sha256.as_deref(),
-                extract_cert_spki_sha256_if_valid_x509(pem),
-            ) {
-                if !ct_eq_bytes(claimed_spki.as_bytes(), cert_spki.as_bytes()) {
-                    return Err(ApiError::Forbidden(
-                        "客户端证书公钥指纹与 controller_spki_sha256 不一致".to_string(),
-                    ));
+            if pem.matches("-----BEGIN CERTIFICATE-----").count() != 1
+                || pem.matches("-----END CERTIFICATE-----").count() != 1
+            {
+                return Err(ApiError::BadRequest(
+                    "客户端证书 PEM 必须仅包含单张 X.509 证书".to_string(),
+                ));
+            }
+            let cert_spki = extract_cert_spki_sha256_if_valid_x509(pem).ok_or_else(|| {
+                ApiError::BadRequest(
+                    "客户端证书 X.509/SPKI 解析失败，拒绝签发会话授权".to_string(),
+                )
+            })?;
+            match controller_spki_sha256.as_deref() {
+                Some(claimed_spki) => {
+                    if !ct_eq_bytes(claimed_spki.as_bytes(), cert_spki.as_bytes()) {
+                        return Err(ApiError::Forbidden(
+                            "客户端证书公钥指纹与 controller_spki_sha256 不一致".to_string(),
+                        ));
+                    }
+                }
+                None => {
+                    controller_spki_sha256 = Some(cert_spki);
                 }
             }
             Some(pem.to_string())
         }
-        _ => None,
+        None => None,
     };
 
     let allowed_permissions = resolve_session_permissions(&req)?;
@@ -669,7 +683,7 @@ pub async fn consume_session(
         }
         Err(ConsumeGrantError::TargetRemoteDisabled) => {
             return Err(ApiError::Forbidden(
-                "目标设备已关闭「允许本机被远程」开关".to_string(),
+                "目标设备不存在或已关闭「允许本机被远程」开关".to_string(),
             ));
         }
     };

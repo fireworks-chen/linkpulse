@@ -31,7 +31,7 @@ pub struct QrSessionRecord {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionGrantRecord {
     pub session_id: Uuid,
     pub user_id: String,
@@ -42,6 +42,7 @@ pub struct SessionGrantRecord {
     pub client_unique_id: Option<String>,
     pub consumed: bool,
     pub revoked: bool,
+    pub pin_pair_claimed: bool,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -58,6 +59,20 @@ pub enum ConsumeGrantError {
     Revoked,
     SpkiMissing,
     SpkiMismatch,
+    TargetRemoteDisabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimSilentPairPinError {
+    NotFound,
+    UserMismatch,
+    TargetMismatch,
+    Revoked,
+    Expired,
+    NotConsumed,
+    AlreadyClaimed,
+    SpkiUnbound,
+    ClientUniqueIdMismatch,
     TargetRemoteDisabled,
 }
 
@@ -139,6 +154,7 @@ impl Database {
                 client_unique_id TEXT,
                 consumed INTEGER NOT NULL DEFAULT 0,
                 revoked INTEGER NOT NULL DEFAULT 0,
+                pin_pair_claimed INTEGER NOT NULL DEFAULT 0,
                 expires_at TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -162,6 +178,7 @@ impl Database {
             "ALTER TABLE session_grants ADD COLUMN allowed_permissions_json TEXT",
             "ALTER TABLE session_grants ADD COLUMN client_unique_id TEXT",
             "ALTER TABLE session_grants ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE session_grants ADD COLUMN pin_pair_claimed INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(err) = conn.execute(ddl, []) {
                 let msg = err.to_string();
@@ -724,8 +741,9 @@ impl Database {
         conn.execute(
             "INSERT INTO session_grants (
                 session_id, user_id, target_device_id, token_hash, controller_spki_sha256,
-                allowed_permissions_json, client_unique_id, consumed, revoked, expires_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?9)",
+                allowed_permissions_json, client_unique_id, consumed, revoked, pin_pair_claimed,
+                expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, 0, ?8, ?9)",
             params![
                 session_id.to_string(),
                 user_id,
@@ -753,7 +771,8 @@ impl Database {
 
         conn.query_row(
             "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
-                    allowed_permissions_json, client_unique_id, consumed, revoked, expires_at
+                    allowed_permissions_json, client_unique_id, consumed, revoked,
+                    pin_pair_claimed, expires_at
              FROM session_grants
              WHERE session_id = ?1",
             params![session_id.to_string()],
@@ -785,7 +804,8 @@ impl Database {
         let record: Option<SessionGrantRecord> = tx
             .query_row(
                 "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
-                        allowed_permissions_json, client_unique_id, consumed, revoked, expires_at
+                        allowed_permissions_json, client_unique_id, consumed, revoked,
+                        pin_pair_claimed, expires_at
                  FROM session_grants
                  WHERE session_id = ?1",
                 params![session_id.to_string()],
@@ -829,7 +849,7 @@ impl Database {
             )
             .optional()
             .map_err(|err| ApiError::Database(err.to_string()))?;
-        if target_allow_remote == Some(0) {
+        if target_allow_remote != Some(1) {
             return Ok(Err(ConsumeGrantError::TargetRemoteDisabled));
         }
 
@@ -854,6 +874,118 @@ impl Database {
             controller_spki_sha256: record.controller_spki_sha256,
             allowed_permissions: record.allowed_permissions,
         }))
+    }
+
+    /// Atomically verifies that `session_id` belongs to `(user_id, target_device_id)`,
+    /// has already been consumed (`consumed = 1`), is neither revoked nor expired, has not
+    /// already claimed its one-time silent-pair PIN slot (`pin_pair_claimed = 0`), matches
+    /// any bound `client_unique_id`, and targets an existing device with `allow_remote = 1`,
+    /// then marks `pin_pair_claimed = 1` in a single `IMMEDIATE` transaction.
+    pub fn claim_silent_pair_pin(
+        &self,
+        session_id: Uuid,
+        user_id: &str,
+        target_device_id: &str,
+        client_unique_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Result<SessionGrantRecord, ClaimSilentPairPinError>, ApiError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| {
+                ApiError::Database(format!("begin claim silent pair tx failed: {err}"))
+            })?;
+
+        let record: Option<SessionGrantRecord> = tx
+            .query_row(
+                "SELECT user_id, target_device_id, token_hash, controller_spki_sha256,
+                        allowed_permissions_json, client_unique_id, consumed, revoked,
+                        pin_pair_claimed, expires_at
+                 FROM session_grants
+                 WHERE session_id = ?1",
+                params![session_id.to_string()],
+                |row| map_session_grant_row(session_id, row),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let Some(mut record) = record else {
+            return Ok(Err(ClaimSilentPairPinError::NotFound));
+        };
+
+        if record.user_id != user_id {
+            return Ok(Err(ClaimSilentPairPinError::UserMismatch));
+        }
+        if record.target_device_id != target_device_id {
+            return Ok(Err(ClaimSilentPairPinError::TargetMismatch));
+        }
+        if record.revoked {
+            return Ok(Err(ClaimSilentPairPinError::Revoked));
+        }
+        if record.expires_at <= now {
+            return Ok(Err(ClaimSilentPairPinError::Expired));
+        }
+        if !record.consumed {
+            return Ok(Err(ClaimSilentPairPinError::NotConsumed));
+        }
+        if record.pin_pair_claimed {
+            return Ok(Err(ClaimSilentPairPinError::AlreadyClaimed));
+        }
+        if record
+            .controller_spki_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Ok(Err(ClaimSilentPairPinError::SpkiUnbound));
+        }
+        if let Some(ref bound_uid) = record.client_unique_id {
+            if bound_uid != client_unique_id.trim() {
+                return Ok(Err(ClaimSilentPairPinError::ClientUniqueIdMismatch));
+            }
+        }
+
+        let target_allow_remote: Option<i64> = tx
+            .query_row(
+                "SELECT allow_remote FROM devices WHERE user_id = ?1 AND device_id = ?2",
+                params![user_id, target_device_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        if target_allow_remote != Some(1) {
+            return Ok(Err(ClaimSilentPairPinError::TargetRemoteDisabled));
+        }
+
+        let rows = tx
+            .execute(
+                "UPDATE session_grants
+                 SET pin_pair_claimed = 1
+                 WHERE session_id = ?1
+                   AND user_id = ?2
+                   AND target_device_id = ?3
+                   AND consumed = 1
+                   AND revoked = 0
+                   AND pin_pair_claimed = 0",
+                params![session_id.to_string(), user_id, target_device_id],
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        if rows != 1 {
+            return Ok(Err(ClaimSilentPairPinError::AlreadyClaimed));
+        }
+
+        tx.commit().map_err(|err| {
+            ApiError::Database(format!("commit claim silent pair tx failed: {err}"))
+        })?;
+
+        record.pin_pair_claimed = true;
+        Ok(Ok(record))
     }
 
     /// Marks a session grant owned by `user_id` as revoked. Returns `Ok(None)` if not found
@@ -909,7 +1041,7 @@ fn map_session_grant_row(
         .as_deref()
         .and_then(|raw| serde_json::from_str::<SessionPermission>(raw).ok())
         .unwrap_or_else(SessionPermission::view_only);
-    let expires_raw: String = row.get(8)?;
+    let expires_raw: String = row.get(9)?;
     let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now));
@@ -924,6 +1056,7 @@ fn map_session_grant_row(
         client_unique_id: row.get(5)?,
         consumed: row.get::<_, i64>(6)? != 0,
         revoked: row.get::<_, i64>(7)? != 0,
+        pin_pair_claimed: row.get::<_, i64>(8)? != 0,
         expires_at,
     })
 }
@@ -1170,6 +1303,13 @@ mod tests {
 
         let expired_grant = Uuid::new_v4();
         let active_grant = Uuid::new_v4();
+        db.upsert_device(
+            &user.user_id,
+            &test_payload("dev-1", DeviceOs::Windows, None),
+            &HashSet::new(),
+            now,
+        )
+        .expect("register dev-1 for grant consumption");
         db.insert_session_grant(
             expired_grant,
             &user.user_id,
@@ -1265,6 +1405,13 @@ mod tests {
 
         // Opening via Database::open must idempotently migrate and keep legacy grant fail-closed.
         let db = Database::open(&db_path).expect("open migrated database");
+        db.upsert_device(
+            "u-legacy",
+            &test_payload("dev-legacy", DeviceOs::Windows, None),
+            &HashSet::new(),
+            now,
+        )
+        .expect("register dev-legacy on migrated db");
         let legacy_consumed = db
             .consume_session_grant(legacy_session_id, "u-legacy", "tok-legacy", None, now)
             .expect("db ok")
@@ -1319,9 +1466,232 @@ mod tests {
             SessionPermission::control_only()
         );
 
+        // Migrated DB must also support atomic one-shot pin_pair_claimed on consumed grants.
+        let claimed = db
+            .claim_silent_pair_pin(new_session_id, "u-legacy", "dev-legacy", "uid-1", now)
+            .unwrap()
+            .expect("first pin_pair_claimed on migrated db must succeed");
+        assert!(claimed.pin_pair_claimed);
+        assert_eq!(
+            db.claim_silent_pair_pin(new_session_id, "u-legacy", "dev-legacy", "uid-1", now)
+                .unwrap(),
+            Err(ClaimSilentPairPinError::AlreadyClaimed)
+        );
+
         drop(db);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn consume_session_grant_requires_existing_device_with_allow_remote_enabled() {
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let user = db
+            .create_user("allow-remote@example.com", "AllowRemote", "hash")
+            .expect("create user");
+        let now = Utc::now();
+        let expires_at = now + Duration::minutes(5);
+
+        // 1. Target device does not exist in `devices` table -> MUST reject (None != Some(1)).
+        let missing_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            missing_sid,
+            &user.user_id,
+            "dev-nonexistent",
+            "tok-missing",
+            None,
+            &SessionPermission::control_only(),
+            None,
+            now,
+            expires_at,
+        )
+        .expect("insert grant for nonexistent device");
+        assert_eq!(
+            db.consume_session_grant(missing_sid, &user.user_id, "tok-missing", None, now)
+                .unwrap(),
+            Err(ConsumeGrantError::TargetRemoteDisabled),
+            "grant targeting nonexistent device must be rejected"
+        );
+
+        // 2. Target device exists with allow_remote = 0 -> MUST reject.
+        let mut disabled_payload = test_payload("dev-disabled", DeviceOs::Windows, None);
+        disabled_payload.allow_remote = false;
+        db.upsert_device(&user.user_id, &disabled_payload, &HashSet::new(), now)
+            .expect("upsert disabled device");
+        let disabled_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            disabled_sid,
+            &user.user_id,
+            "dev-disabled",
+            "tok-disabled",
+            None,
+            &SessionPermission::control_only(),
+            None,
+            now,
+            expires_at,
+        )
+        .expect("insert grant for disabled device");
+        assert_eq!(
+            db.consume_session_grant(disabled_sid, &user.user_id, "tok-disabled", None, now)
+                .unwrap(),
+            Err(ConsumeGrantError::TargetRemoteDisabled),
+            "grant targeting allow_remote=0 device must be rejected"
+        );
+
+        // 3. Target device existed at issuance (allow_remote=1) and was deleted before consume -> MUST reject.
+        db.upsert_device(
+            &user.user_id,
+            &test_payload("dev-deleted-old", DeviceOs::Windows, Some("AA:BB:CC:DD:EE:77")),
+            &HashSet::new(),
+            now,
+        )
+        .expect("upsert initial device");
+        let deleted_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            deleted_sid,
+            &user.user_id,
+            "dev-deleted-old",
+            "tok-deleted",
+            None,
+            &SessionPermission::control_only(),
+            None,
+            now,
+            expires_at,
+        )
+        .expect("insert grant for soon-deleted device");
+        // Trigger real deletion of offline dev-deleted-old via MAC reinstall deduplication.
+        db.upsert_device(
+            &user.user_id,
+            &test_payload("dev-deleted-new", DeviceOs::Windows, Some("AA:BB:CC:DD:EE:77")),
+            &HashSet::new(),
+            now + Duration::seconds(1),
+        )
+        .expect("replace offline duplicate device");
+        assert!(db
+            .get_device_for_user(&user.user_id, "dev-deleted-old")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.consume_session_grant(deleted_sid, &user.user_id, "tok-deleted", None, now)
+                .unwrap(),
+            Err(ConsumeGrantError::TargetRemoteDisabled),
+            "grant targeting deleted device must be rejected"
+        );
+
+        // 4. Target device exists with allow_remote = 1 -> MUST succeed.
+        let ok_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            ok_sid,
+            &user.user_id,
+            "dev-deleted-new",
+            "tok-ok",
+            None,
+            &SessionPermission::control_only(),
+            None,
+            now,
+            expires_at,
+        )
+        .expect("insert grant for enabled device");
+        let consumed = db
+            .consume_session_grant(ok_sid, &user.user_id, "tok-ok", None, now)
+            .unwrap()
+            .expect("grant targeting existing allow_remote=1 device must succeed");
+        assert_eq!(consumed.target_device_id, "dev-deleted-new");
+    }
+
+    #[test]
+    fn claim_silent_pair_pin_enforces_consumed_and_one_shot_invariant() {
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let user = db
+            .create_user("pin-claim@example.com", "PinClaim", "hash")
+            .expect("create user");
+        let now = Utc::now();
+        let expires_at = now + Duration::minutes(5);
+
+        db.upsert_device(
+            &user.user_id,
+            &test_payload("dev-pin-target", DeviceOs::Windows, None),
+            &HashSet::new(),
+            now,
+        )
+        .expect("upsert target device");
+
+        let sid = Uuid::new_v4();
+        db.insert_session_grant(
+            sid,
+            &user.user_id,
+            "dev-pin-target",
+            "tok-pin",
+            Some("spki-1111"),
+            &SessionPermission::control_only(),
+            Some("uid-ctrl"),
+            now,
+            expires_at,
+        )
+        .expect("insert grant");
+
+        // Unconsumed grant -> NotConsumed.
+        assert_eq!(
+            db.claim_silent_pair_pin(sid, &user.user_id, "dev-pin-target", "uid-ctrl", now)
+                .unwrap(),
+            Err(ClaimSilentPairPinError::NotConsumed)
+        );
+
+        // Consume grant first.
+        db.consume_session_grant(sid, &user.user_id, "tok-pin", Some("spki-1111"), now)
+            .unwrap()
+            .expect("consume grant");
+
+        // Wrong client_unique_id must fail without burning pin_pair_claimed.
+        assert_eq!(
+            db.claim_silent_pair_pin(sid, &user.user_id, "dev-pin-target", "uid-wrong", now)
+                .unwrap(),
+            Err(ClaimSilentPairPinError::ClientUniqueIdMismatch)
+        );
+
+        // First legitimate claim succeeds.
+        let claimed = db
+            .claim_silent_pair_pin(sid, &user.user_id, "dev-pin-target", "uid-ctrl", now)
+            .unwrap()
+            .expect("first claim after consume must succeed");
+        assert!(claimed.consumed);
+        assert!(claimed.pin_pair_claimed);
+
+        // Second claim MUST fail with AlreadyClaimed.
+        assert_eq!(
+            db.claim_silent_pair_pin(sid, &user.user_id, "dev-pin-target", "uid-ctrl", now)
+                .unwrap(),
+            Err(ClaimSilentPairPinError::AlreadyClaimed)
+        );
+
+        // Consumed grant lacking a bound controller SPKI MUST be rejected for silent pairing.
+        let unbound_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            unbound_sid,
+            &user.user_id,
+            "dev-pin-target",
+            "tok-unbound",
+            None,
+            &SessionPermission::control_only(),
+            Some("uid-ctrl"),
+            now,
+            expires_at,
+        )
+        .expect("insert unbound grant");
+        db.consume_session_grant(unbound_sid, &user.user_id, "tok-unbound", None, now)
+            .unwrap()
+            .expect("consume unbound grant");
+        assert_eq!(
+            db.claim_silent_pair_pin(
+                unbound_sid,
+                &user.user_id,
+                "dev-pin-target",
+                "uid-ctrl",
+                now
+            )
+            .unwrap(),
+            Err(ClaimSilentPairPinError::SpkiUnbound)
+        );
     }
 }

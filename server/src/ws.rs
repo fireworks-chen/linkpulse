@@ -27,7 +27,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
-use crate::{error::ApiError, AppState};
+use crate::{db::ClaimSilentPairPinError, error::ApiError, AppState};
 
 /// Bounded outbound signaling queue capacity per WebSocket connection.
 pub const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 256;
@@ -903,23 +903,43 @@ async fn authorize_silent_pair_pin(
         return Err("不能向当前设备自身发起静默配对".to_string());
     }
 
-    let grant = verify_active_grant_for_target(state, user_id, session_id, target_device_id)?;
-    if let Some(ref bound_uid) = grant.client_unique_id {
-        if bound_uid != client_unique_id.trim() {
-            return Err("主控端设备标识与会话授权不匹配，拒绝静默配对请求".to_string());
+    match state
+        .db
+        .claim_silent_pair_pin(session_id, user_id, target_device_id, client_unique_id, Utc::now())
+        .map_err(|err| format!("原子核验并领取静默配对资格失败: {err}"))?
+    {
+        Ok(_) => Ok(()),
+        Err(ClaimSilentPairPinError::NotFound) => {
+            Err("缺少有效的会话授权，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::UserMismatch) => {
+            Err("会话授权不属于当前账号，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::TargetMismatch) => {
+            Err("目标设备与会话授权不匹配，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::Revoked) => {
+            Err("会话授权已被撤销，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::Expired) => {
+            Err("会话授权已过期，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::NotConsumed) => {
+            Err("会话授权尚未完成消费核验，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::AlreadyClaimed) => {
+            Err("该会话授权的静默配对资格已被使用，禁止重复配对".to_string())
+        }
+        Err(ClaimSilentPairPinError::SpkiUnbound) => {
+            Err("会话授权未绑定主控端证书指纹，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::ClientUniqueIdMismatch) => {
+            Err("主控端设备标识与会话授权不匹配，拒绝静默配对请求".to_string())
+        }
+        Err(ClaimSilentPairPinError::TargetRemoteDisabled) => {
+            Err("目标设备不存在或已关闭「允许本机被远程」开关".to_string())
         }
     }
-
-    let target_device = state
-        .db
-        .get_device_for_user(user_id, target_device_id)
-        .map_err(|err| format!("校验目标设备失败: {err}"))?
-        .ok_or_else(|| "目标设备不存在或不属于当前账号".to_string())?;
-    if !target_device.allow_remote {
-        return Err("目标设备已关闭「允许本机被远程」开关".to_string());
-    }
-
-    Ok(())
 }
 
 fn verify_active_grant_for_target(
@@ -945,6 +965,9 @@ fn verify_active_grant_for_target(
     }
     if grant.expires_at <= Utc::now() {
         return Err("会话授权已过期，拒绝静默配对请求".to_string());
+    }
+    if !grant.consumed || !grant.pin_pair_claimed {
+        return Err("会话授权尚未领取静默配对资格，拒绝广播配对结果".to_string());
     }
     Ok(grant)
 }
