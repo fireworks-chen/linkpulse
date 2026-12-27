@@ -1,5 +1,6 @@
 //! Persistent GameStream / Apollo mTLS client identity (unique_id + RSA-2048 key + X.509 cert).
 
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,22 @@ const UNIQUE_ID_FILE: &str = "unique_id";
 const CLIENT_KEY_FILE: &str = "client_key.pem";
 const CLIENT_CERT_FILE: &str = "client_cert.pem";
 
+/// Canonical key identifier used when storing the PEM-encoded RSA private key inside an
+/// external OS secret vault (e.g., Windows DPAPI or macOS Keychain).
+pub const CLIENT_PRIVATE_KEY_SECRET_ID: &str = "linkpulse.client_identity.private_key_pem";
+
+/// Object-safe secret-storage interface allowing desktop/host callers to back `ClientIdentity`
+/// private keys with OS vaults (DPAPI / Keychain) without introducing a reverse dependency from
+/// `linkpulse-stream` on `linkpulse-core`.
+pub trait KeyMaterialStore: Send + Sync {
+    fn read_secret(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    fn write_secret(&self, key: &str, value: &[u8]) -> Result<(), String>;
+    fn delete_secret(&self, key: &str) -> Result<(), String> {
+        let _ = key;
+        Ok(())
+    }
+}
+
 const DEFAULT_CLIENT_CERT_CN: &str = "NVIDIA GameStream Client";
 const RSA_KEY_BITS: u32 = 2048;
 const CERT_BACKDATE_SECS: i64 = 2 * 24 * 60 * 60;
@@ -36,17 +53,41 @@ const RSA_OAEP_HYBRID_IV_LEN: usize = 12;
 const RSA_OAEP_HYBRID_TAG_LEN: usize = 16;
 
 /// Persistent client credentials used for GameStream / Apollo pairing and HTTPS mTLS.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientIdentity {
     unique_id: String,
     cert_pem: String,
     key_pem: String,
 }
 
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity")
+            .field("unique_id", &self.unique_id)
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl ClientIdentity {
+    /// Returns the legacy plaintext private-key file path (`<data_dir>/client_key.pem`).
+    pub fn legacy_plaintext_key_path(data_dir: impl AsRef<Path>) -> PathBuf {
+        data_dir.as_ref().join(CLIENT_KEY_FILE)
+    }
+
+    /// Returns `true` if a legacy plaintext `client_key.pem` file currently exists in `data_dir`.
+    pub fn has_legacy_plaintext_key(data_dir: impl AsRef<Path>) -> bool {
+        Self::legacy_plaintext_key_path(data_dir).exists()
+    }
+
     /// Loads existing `unique_id`, `client_key.pem`, and `client_cert.pem` from `data_dir`,
     /// or generates and atomically persists a fresh RSA-2048 self-signed identity if missing
     /// or corrupted.
+    ///
+    /// Prefer [`Self::load_or_generate_with_secret_store`] or
+    /// [`Self::load_or_generate_with_key_store`] in production desktop/host applications so
+    /// private key material is stored in DPAPI / Keychain instead of plaintext `client_key.pem`.
     pub fn load_or_generate(data_dir: impl AsRef<Path>) -> Result<Self, StreamError> {
         let dir = data_dir.as_ref();
         fs::create_dir_all(dir)?;
@@ -77,6 +118,141 @@ impl ClientIdentity {
         write_atomic(&cert_path, identity.cert_pem.as_bytes(), false)?;
 
         Ok(identity)
+    }
+
+    /// Loads or generates a `ClientIdentity` while storing `unique_id` and public
+    /// `client_cert.pem` in `data_dir` and delegating private-key persistence exclusively to
+    /// `read_key` / `write_key` (e.g., Windows DPAPI or macOS Keychain).
+    ///
+    /// Security & migration guarantees:
+    /// - Never writes plaintext `client_key.pem` to disk.
+    /// - Fail-closed on secret-store errors: if `read_key` or `write_key` fails, returns
+    ///   `Err(StreamError::Identity(_))` without clobbering existing credentials or falling back
+    ///   to plaintext disk storage.
+    /// - Seamless migration: if the secret store has no key yet (or holds an invalid/mismatched
+    ///   value) while a valid legacy plaintext `unique_id` + `client_cert.pem` + `client_key.pem`
+    ///   triplet exists on disk, migrates the existing private key into `write_key`, preserving
+    ///   the device's SPKI identity and all existing pairings, and then zero-overwrites and
+    ///   deletes `client_key.pem`.
+    /// - Residual cleanup: if a valid vaulted identity is loaded and a leftover plaintext
+    ///   `client_key.pem` still exists on disk, zero-overwrites and deletes the leftover file.
+    pub fn load_or_generate_with_secret_store<FRead, FWrite, ERead, EWrite>(
+        data_dir: impl AsRef<Path>,
+        read_key: FRead,
+        write_key: FWrite,
+    ) -> Result<Self, StreamError>
+    where
+        FRead: FnOnce() -> Result<Option<Vec<u8>>, ERead>,
+        FWrite: FnOnce(&[u8]) -> Result<(), EWrite>,
+        ERead: fmt::Display,
+        EWrite: fmt::Display,
+    {
+        let dir = data_dir.as_ref();
+        fs::create_dir_all(dir)?;
+
+        let uid_path = dir.join(UNIQUE_ID_FILE);
+        let cert_path = dir.join(CLIENT_CERT_FILE);
+        let legacy_key_path = dir.join(CLIENT_KEY_FILE);
+
+        // Step 1: Read private key from external secret store (fail-closed on vault error).
+        let vault_key_opt = read_key().map_err(|err| {
+            StreamError::Identity(format!(
+                "failed to read client private key from secret store: {err}"
+            ))
+        })?;
+
+        if let Some(vault_key_bytes) = vault_key_opt {
+            let parsed_vault_key = match String::from_utf8(vault_key_bytes) {
+                Ok(s) => Ok(s),
+                Err(err) => {
+                    let mut raw = err.into_bytes();
+                    zeroize_bytes(&mut raw);
+                    Err(())
+                }
+            };
+
+            if let Ok(key_pem) = parsed_vault_key {
+                if uid_path.exists() && cert_path.exists() {
+                    if let (Ok(uid_raw), Ok(cert_pem)) =
+                        (fs::read_to_string(&uid_path), fs::read_to_string(&cert_path))
+                    {
+                        if let Ok(loaded) =
+                            Self::from_pem(uid_raw.trim().to_string(), cert_pem, key_pem)
+                        {
+                            // Clean up any lingering legacy plaintext key file left behind by an
+                            // interrupted prior migration.
+                            if legacy_key_path.exists() {
+                                secure_remove_plaintext_file(&legacy_key_path)?;
+                            }
+                            return Ok(loaded);
+                        }
+                    }
+                }
+            }
+
+            tracing::warn!(
+                dir = %dir.display(),
+                "Vaulted client private key was unreadable or mismatched with client_cert.pem"
+            );
+        }
+
+        // Step 2: Migrate valid legacy plaintext `client_key.pem` into secret store, then wipe it.
+        if uid_path.exists() && cert_path.exists() && legacy_key_path.exists() {
+            if let Ok(legacy) = Self::try_load_files(&uid_path, &cert_path, &legacy_key_path) {
+                write_key(legacy.key_pem.as_bytes()).map_err(|err| {
+                    StreamError::Identity(format!(
+                        "failed to migrate client private key into secret store: {err}"
+                    ))
+                })?;
+                secure_remove_plaintext_file(&legacy_key_path)?;
+                tracing::info!(
+                    dir = %dir.display(),
+                    "Migrated legacy plaintext client_key.pem into secret store and securely removed plaintext file"
+                );
+                return Ok(legacy);
+            }
+            tracing::warn!(
+                dir = %dir.display(),
+                "Existing legacy client identity files were unreadable or mismatched; regenerating in secret store"
+            );
+        }
+
+        // Step 3: Generate fresh identity (preserving valid unique_id), persist key ONLY in vault.
+        let existing_uid = fs::read_to_string(&uid_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_unique_id(s));
+
+        let identity = Self::generate_with_unique_id(existing_uid)?;
+
+        write_key(identity.key_pem.as_bytes()).map_err(|err| {
+            StreamError::Identity(format!(
+                "failed to persist generated client private key into secret store: {err}"
+            ))
+        })?;
+
+        write_atomic(&uid_path, identity.unique_id.as_bytes(), false)?;
+        write_atomic(&cert_path, identity.cert_pem.as_bytes(), false)?;
+
+        // Ensure no stale or corrupted plaintext `client_key.pem` remains on disk.
+        if legacy_key_path.exists() {
+            secure_remove_plaintext_file(&legacy_key_path)?;
+        }
+
+        Ok(identity)
+    }
+
+    /// Convenience wrapper around [`Self::load_or_generate_with_secret_store`] backed by a
+    /// [`KeyMaterialStore`] implementation using [`CLIENT_PRIVATE_KEY_SECRET_ID`].
+    pub fn load_or_generate_with_key_store<S: KeyMaterialStore + ?Sized>(
+        data_dir: impl AsRef<Path>,
+        store: &S,
+    ) -> Result<Self, StreamError> {
+        Self::load_or_generate_with_secret_store(
+            data_dir,
+            || store.read_secret(CLIENT_PRIVATE_KEY_SECRET_ID),
+            |pem| store.write_secret(CLIENT_PRIVATE_KEY_SECRET_ID, pem),
+        )
     }
 
     /// Generates an in-memory identity without touching disk (useful for tests).
@@ -652,6 +828,35 @@ fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Best-effort zero-overwrites a legacy plaintext key file in place, syncs it, and unlinks it.
+fn secure_remove_plaintext_file(path: &Path) -> Result<(), StreamError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len() as usize;
+        if len > 0 {
+            if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+                let zeros = vec![0u8; len.min(64 * 1024)];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len());
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk;
+                }
+                let _ = file.sync_all();
+            }
+        }
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StreamError::Io(err)),
+    }
+}
+
 #[cfg(windows)]
 fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -987,5 +1192,137 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_redacts_private_key_material() {
+        let id = ClientIdentity::generate_ephemeral().expect("ephemeral");
+        let dbg = format!("{id:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+    }
+
+    #[test]
+    fn secret_store_loads_generates_migrates_and_fails_closed() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct InMemoryKeyStore {
+            secrets: Mutex<HashMap<String, Vec<u8>>>,
+        }
+
+        impl InMemoryKeyStore {
+            fn new() -> Self {
+                Self {
+                    secrets: Mutex::new(HashMap::new()),
+                }
+            }
+        }
+
+        impl KeyMaterialStore for InMemoryKeyStore {
+            fn read_secret(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(self.secrets.lock().unwrap().get(key).cloned())
+            }
+
+            fn write_secret(&self, key: &str, value: &[u8]) -> Result<(), String> {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), value.to_vec());
+                Ok(())
+            }
+        }
+
+        // 1. Fresh generation via KeyMaterialStore must NEVER write plaintext `client_key.pem`.
+        let dir = std::env::temp_dir().join(format!(
+            "linkpulse-identity-vault-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = InMemoryKeyStore::new();
+        let created = ClientIdentity::load_or_generate_with_key_store(&dir, &store)
+            .expect("generate via key store");
+        assert!(dir.join(UNIQUE_ID_FILE).exists());
+        assert!(dir.join(CLIENT_CERT_FILE).exists());
+        assert!(
+            !ClientIdentity::has_legacy_plaintext_key(&dir),
+            "plaintext client_key.pem must NEVER be created when using secret store"
+        );
+        assert!(store
+            .read_secret(CLIENT_PRIVATE_KEY_SECRET_ID)
+            .unwrap()
+            .is_some());
+
+        // Reload must return identical identity byte-for-byte.
+        let reloaded = ClientIdentity::load_or_generate_with_key_store(&dir, &store)
+            .expect("reload via key store");
+        assert_eq!(reloaded.unique_id(), created.unique_id());
+        assert_eq!(reloaded.cert_pem(), created.cert_pem());
+        assert_eq!(reloaded.key_pem(), created.key_pem());
+
+        // 2. Fail-closed on secret store read error (must NOT overwrite cert/key).
+        let read_err = ClientIdentity::load_or_generate_with_secret_store(
+            &dir,
+            || Err::<Option<Vec<u8>>, _>("keychain locked"),
+            |_| Ok::<(), String>(()),
+        )
+        .unwrap_err();
+        assert!(matches!(read_err, StreamError::Identity(_)));
+        assert_eq!(
+            fs::read_to_string(dir.join(CLIENT_CERT_FILE)).unwrap(),
+            created.cert_pem()
+        );
+
+        // 3. Fail-closed on secret store write error (must NOT fall back to plaintext disk).
+        let fresh_dir = std::env::temp_dir().join(format!(
+            "linkpulse-identity-vault-failwrite-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let write_err = ClientIdentity::load_or_generate_with_secret_store(
+            &fresh_dir,
+            || Ok::<Option<Vec<u8>>, String>(None),
+            |_| Err::<(), _>("dpapi protect failed"),
+        )
+        .unwrap_err();
+        assert!(matches!(write_err, StreamError::Identity(_)));
+        assert!(!ClientIdentity::has_legacy_plaintext_key(&fresh_dir));
+        assert!(!fresh_dir.join(CLIENT_CERT_FILE).exists());
+
+        // 4. Legacy plaintext migration preserves exact SPKI & unique_id, then deletes plaintext key.
+        let legacy_dir = std::env::temp_dir().join(format!(
+            "linkpulse-identity-legacy-migrate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let legacy = ClientIdentity::load_or_generate(&legacy_dir).expect("create legacy");
+        assert!(ClientIdentity::has_legacy_plaintext_key(&legacy_dir));
+
+        let migrated_store = InMemoryKeyStore::new();
+        let migrated =
+            ClientIdentity::load_or_generate_with_key_store(&legacy_dir, &migrated_store)
+                .expect("migrate legacy identity");
+        assert_eq!(migrated.unique_id(), legacy.unique_id());
+        assert_eq!(migrated.cert_pem(), legacy.cert_pem());
+        assert_eq!(migrated.key_pem(), legacy.key_pem());
+        assert_eq!(
+            migrated.spki_sha256().unwrap(),
+            legacy.spki_sha256().unwrap()
+        );
+        assert!(
+            !ClientIdentity::has_legacy_plaintext_key(&legacy_dir),
+            "legacy plaintext client_key.pem must be deleted after migration"
+        );
+
+        // 5. Corrupted `client_cert.pem` recovers cleanly into secret store while preserving
+        //    `unique_id` and NEVER creating plaintext `client_key.pem`.
+        fs::write(dir.join(CLIENT_CERT_FILE), "corrupted cert pem").expect("corrupt cert");
+        let recovered = ClientIdentity::load_or_generate_with_key_store(&dir, &store)
+            .expect("recover corrupted cert via key store");
+        assert_eq!(recovered.unique_id(), created.unique_id());
+        assert_ne!(recovered.cert_pem(), created.cert_pem());
+        assert!(!ClientIdentity::has_legacy_plaintext_key(&dir));
+        assert!(recovered.reqwest_identity().is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&fresh_dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
     }
 }

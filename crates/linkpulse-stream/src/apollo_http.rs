@@ -96,11 +96,101 @@ pub fn server_spki_sha256_from_pem(cert_pem: &str) -> Result<String, StreamError
 }
 
 /// Computes canonical `"spki-<64 lowercase hex>"` from a DER-encoded X.509 certificate using OpenSSL
-/// (`X509::public_key()` -> `public_key_to_der()` -> SHA-256).
+/// (`X509::public_key()` -> `public_key_to_der()` -> SHA-256), enforcing strict DER outer
+/// SEQUENCE framing with zero trailing bytes.
 pub fn server_spki_sha256_from_der(cert_der: &[u8]) -> Result<String, StreamError> {
+    verify_exact_der_sequence_framing(cert_der)?;
     let cert = X509::from_der(cert_der)
         .map_err(|e| StreamError::Crypto(format!("failed to parse X.509 DER: {e}")))?;
     spki_sha256_from_x509(&cert)
+}
+
+fn verify_exact_der_sequence_framing(der: &[u8]) -> Result<(), StreamError> {
+    if der.len() < 2 || der[0] != 0x30 {
+        return Err(StreamError::Crypto(
+            "invalid X.509 DER: expected top-level SEQUENCE (0x30)".into(),
+        ));
+    }
+    let len_byte = der[1];
+    let (header_len, content_len) = if (len_byte & 0x80) == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_octets = (len_byte & 0x7F) as usize;
+        if num_octets == 0 || num_octets > 4 || der.len() < 2 + num_octets {
+            return Err(StreamError::Crypto(
+                "invalid X.509 DER: malformed definite length encoding".into(),
+            ));
+        }
+        if der[2] == 0 {
+            return Err(StreamError::Crypto(
+                "invalid X.509 DER: non-minimal length encoding".into(),
+            ));
+        }
+        let mut len = 0usize;
+        for &b in &der[2..2 + num_octets] {
+            len = (len << 8) | (b as usize);
+        }
+        (2 + num_octets, len)
+    };
+    let total_len = header_len
+        .checked_add(content_len)
+        .ok_or_else(|| StreamError::Crypto("invalid X.509 DER: length overflow".into()))?;
+    if total_len != der.len() {
+        return Err(StreamError::Crypto(format!(
+            "invalid X.509 DER: expected exactly {total_len} bytes, got {}",
+            der.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and canonicalizes a full 256-bit SPKI SHA-256 fingerprint (`"spki-<64 hex>"`).
+///
+/// Rejects truncated prefixes, missing `"spki-"` prefixes, or non-hexadecimal characters.
+pub fn normalize_spki_sha256(raw: &str) -> Result<String, StreamError> {
+    normalize_and_validate_spki(raw)
+}
+
+/// Verifies in constant time that two canonical full 256-bit SPKI SHA-256 fingerprints
+/// (`"spki-<64 hex>"`) match identically.
+///
+/// Both arguments MUST be full 64-hex SPKI fingerprints; truncated prefixes are rejected with
+/// [`StreamError::InvalidArgument`].
+pub fn verify_full_spki_sha256(actual_spki: &str, expected_spki: &str) -> Result<(), StreamError> {
+    let expected_norm = normalize_and_validate_spki(expected_spki)?;
+    let actual_norm = normalize_and_validate_spki(actual_spki)?;
+    if constant_time_eq_bytes(actual_norm.as_bytes(), expected_norm.as_bytes()) {
+        Ok(())
+    } else {
+        Err(StreamError::CertificatePinMismatch {
+            expected: expected_norm,
+            actual: actual_norm,
+        })
+    }
+}
+
+/// Parses a PEM-encoded X.509 server certificate and verifies its full 256-bit SPKI SHA-256
+/// fingerprint against `expected_spki` in constant time, returning the canonical fingerprint.
+pub fn verify_server_cert_pem_spki(
+    cert_pem: &str,
+    expected_spki: &str,
+) -> Result<String, StreamError> {
+    let expected_norm = normalize_and_validate_spki(expected_spki)?;
+    let actual_spki = server_spki_sha256_from_pem(cert_pem)?;
+    verify_full_spki_sha256(&actual_spki, &expected_norm)?;
+    Ok(actual_spki)
+}
+
+/// Parses a DER-encoded X.509 server certificate (rejecting trailing bytes) and verifies its
+/// full 256-bit SPKI SHA-256 fingerprint against `expected_spki` in constant time.
+pub fn verify_server_cert_der_spki(
+    cert_der: &[u8],
+    expected_spki: &str,
+) -> Result<String, StreamError> {
+    let expected_norm = normalize_and_validate_spki(expected_spki)?;
+    let actual_spki = server_spki_sha256_from_der(cert_der)?;
+    verify_full_spki_sha256(&actual_spki, &expected_norm)?;
+    Ok(actual_spki)
 }
 
 fn spki_sha256_from_x509(cert: &X509) -> Result<String, StreamError> {
@@ -110,6 +200,9 @@ fn spki_sha256_from_x509(cert: &X509) -> Result<String, StreamError> {
     let spki_der = pubkey
         .public_key_to_der()
         .map_err(|e| StreamError::Crypto(format!("failed to encode SPKI DER: {e}")))?;
+    if spki_der.is_empty() {
+        return Err(StreamError::Crypto("encoded SPKI DER is empty".into()));
+    }
     let digest = hash(MessageDigest::sha256(), &spki_der)
         .map_err(|e| StreamError::Crypto(format!("SHA-256 over SPKI DER failed: {e}")))?;
     Ok(format!("spki-{}", hex_encode(&digest)))
@@ -131,6 +224,7 @@ fn normalize_and_validate_spki(raw: &str) -> Result<String, StreamError> {
 }
 
 fn spki_matches_prefix(actual_spki: &str, expected_prefix: &str) -> Result<bool, StreamError> {
+    let actual_norm = normalize_and_validate_spki(actual_spki)?;
     let trimmed = expected_prefix.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
         return Err(StreamError::InvalidArgument(
@@ -146,8 +240,13 @@ fn spki_matches_prefix(actual_spki: &str, expected_prefix: &str) -> Result<bool,
             "invalid SPKI prefix: {expected_prefix}"
         )));
     }
-    let actual_hex = actual_spki.strip_prefix("spki-").unwrap_or(actual_spki);
-    Ok(actual_hex.starts_with(hex_prefix))
+    let actual_hex = actual_norm
+        .strip_prefix("spki-")
+        .unwrap_or(actual_norm.as_str());
+    Ok(constant_time_eq_bytes(
+        &actual_hex.as_bytes()[..hex_prefix.len()],
+        hex_prefix.as_bytes(),
+    ))
 }
 
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -651,6 +750,18 @@ impl ApolloClient {
         self
     }
 
+    /// Validating builder variant of [`Self::with_pinned_server_spki`] that immediately rejects
+    /// malformed or truncated SPKI pins (requiring full 64-hex `"spki-<64hex>"`).
+    pub fn try_with_pinned_server_spki(
+        mut self,
+        spki: impl AsRef<str>,
+    ) -> Result<Self, StreamError> {
+        let normalized = normalize_and_validate_spki(spki.as_ref())?;
+        self.pinned_server_spki = Arc::new(RwLock::new(Some(normalized)));
+        self.cached_https_client = Arc::new(RwLock::new(None));
+        Ok(self)
+    }
+
     /// Sets and validates the pinned server SPKI SHA-256 fingerprint on an existing client.
     pub fn set_pinned_server_spki(&self, spki: impl AsRef<str>) -> Result<(), StreamError> {
         let normalized = normalize_and_validate_spki(spki.as_ref())?;
@@ -837,6 +948,43 @@ impl ApolloClient {
         Fut: Future<Output = Result<(), E>>,
         E: Display,
     {
+        if let Some(existing_pin) = self.pinned_server_spki() {
+            let _ = normalize_and_validate_spki(&existing_pin)?;
+        }
+        self.pair_with_pin_callback_inner(None, pin_dispatcher).await
+    }
+
+    /// Executes the 4-step GameStream `/pair` protocol + mTLS `pairchallenge` while strictly
+    /// enforcing a mandatory full 256-bit SPKI SHA-256 pin (`"spki-<64hex>"`) on the server's
+    /// `plaincert` and HTTPS handshake before pairing succeeds.
+    pub async fn pair_with_pin_callback_strict<F, Fut, E>(
+        &self,
+        expected_full_spki: &str,
+        pin_dispatcher: F,
+    ) -> Result<PairingResult, StreamError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), E>>,
+        E: Display,
+    {
+        let expected_norm = normalize_and_validate_spki(expected_full_spki)?;
+        if let Some(existing_pin) = self.pinned_server_spki() {
+            verify_full_spki_sha256(&expected_norm, &existing_pin)?;
+        }
+        self.pair_with_pin_callback_inner(Some(&expected_norm), pin_dispatcher)
+            .await
+    }
+
+    async fn pair_with_pin_callback_inner<F, Fut, E>(
+        &self,
+        expected_full_spki: Option<&str>,
+        pin_dispatcher: F,
+    ) -> Result<PairingResult, StreamError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), E>>,
+        E: Display,
+    {
         let pin = PairingCrypto::generate_pin()?;
         let salt = PairingCrypto::random_bytes::<16>()?;
         let aes_key = PairingCrypto::derive_aes_key(&salt, &pin)?;
@@ -879,13 +1027,38 @@ impl ApolloClient {
 
         // From this point on, the host has started a pairing state machine; clean up with `/unpair` on error.
         let result = self
-            .complete_pairing_after_getservercert(&step1_body, &aes_key, &pin, None)
+            .complete_pairing_after_getservercert(
+                &step1_body,
+                &aes_key,
+                &pin,
+                expected_full_spki,
+                expected_full_spki.is_some(),
+            )
             .await;
 
         if result.is_err() {
             let _ = self.unpair().await;
         }
         result
+    }
+
+    /// Executes Apollo's one-time-password (OTP) zero-restart pairing flow while strictly
+    /// requiring a full 256-bit server SPKI SHA-256 fingerprint (`"spki-<64hex>"`).
+    ///
+    /// Rejects truncated prefixes upfront before sending any network traffic, verifies the
+    /// server's `plaincert` SPKI in constant time, and pins the verified SPKI for mTLS.
+    pub async fn pair_with_otp_strict(
+        &self,
+        pin: &str,
+        passphrase: &str,
+        expected_full_spki: &str,
+    ) -> Result<PairingResult, StreamError> {
+        let expected_norm = normalize_and_validate_spki(expected_full_spki)?;
+        if let Some(existing_pin) = self.pinned_server_spki() {
+            verify_full_spki_sha256(&expected_norm, &existing_pin)?;
+        }
+        self.pair_with_otp_inner(pin, passphrase, Some(&expected_norm), true)
+            .await
     }
 
     /// Executes Apollo's one-time-password (OTP) zero-restart pairing flow using a host-issued
@@ -895,11 +1068,42 @@ impl ApolloClient {
     /// `src/nvhttp.cpp`, validates the server certificate's SPKI against `expected_spki_prefix`
     /// (and any already-pinned SPKI on this client), completes the 4-step GameStream pairing
     /// exchange plus SPKI-pinned mTLS `pairchallenge`, and pins the verified server SPKI on success.
+    ///
+    /// Prefer [`Self::pair_with_otp_strict`] with a full 64-hex `"spki-<64hex>"` fingerprint
+    /// whenever the host SPKI is known.
     pub async fn pair_with_otp(
         &self,
         pin: &str,
         passphrase: &str,
         expected_spki_prefix: Option<&str>,
+    ) -> Result<PairingResult, StreamError> {
+        if let Some(existing_pin) = self.pinned_server_spki() {
+            let _ = normalize_and_validate_spki(&existing_pin)?;
+        }
+        if let Some(prefix) = expected_spki_prefix {
+            let trimmed = prefix.trim();
+            let hex_len = trimmed
+                .strip_prefix("spki-")
+                .or_else(|| trimmed.strip_prefix("SPKI-"))
+                .unwrap_or(trimmed)
+                .len();
+            if hex_len < 64 {
+                tracing::warn!(
+                    prefix_hex_len = hex_len,
+                    "OTP pairing using truncated SPKI prefix; prefer full 64-hex SPKI via pair_with_otp_strict"
+                );
+            }
+        }
+        self.pair_with_otp_inner(pin, passphrase, expected_spki_prefix, false)
+            .await
+    }
+
+    async fn pair_with_otp_inner(
+        &self,
+        pin: &str,
+        passphrase: &str,
+        expected_spki: Option<&str>,
+        require_full_spki: bool,
     ) -> Result<PairingResult, StreamError> {
         if pin.is_empty() {
             return Err(StreamError::InvalidArgument(
@@ -911,12 +1115,16 @@ impl ApolloClient {
                 "OTP pairing passphrase must not be empty".into(),
             ));
         }
-        if let Some(prefix) = expected_spki_prefix {
-            // Validate prefix syntax upfront before touching the network.
-            let _ = spki_matches_prefix(
-                "spki-0000000000000000000000000000000000000000000000000000000000000000",
-                prefix,
-            )?;
+        if let Some(spec) = expected_spki {
+            if require_full_spki {
+                let _ = normalize_and_validate_spki(spec)?;
+            } else {
+                // Validate prefix syntax upfront before touching the network.
+                let _ = spki_matches_prefix(
+                    "spki-0000000000000000000000000000000000000000000000000000000000000000",
+                    spec,
+                )?;
+            }
         }
 
         let salt = PairingCrypto::random_bytes::<16>()?;
@@ -947,7 +1155,13 @@ impl ApolloClient {
         };
 
         let result = self
-            .complete_pairing_after_getservercert(&step1_body, &aes_key, pin, expected_spki_prefix)
+            .complete_pairing_after_getservercert(
+                &step1_body,
+                &aes_key,
+                pin,
+                expected_spki,
+                require_full_spki,
+            )
             .await;
 
         if result.is_err() {
@@ -961,7 +1175,8 @@ impl ApolloClient {
         step1_body: &str,
         aes_key: &[u8; 16],
         pin: &str,
-        expected_spki_prefix: Option<&str>,
+        expected_spki: Option<&str>,
+        require_full_spki: bool,
     ) -> Result<PairingResult, StreamError> {
         // Parse Step 1 response: <paired>1</paired><plaincert>...</plaincert>
         let step1 = parse_xml_root(step1_body)?;
@@ -980,22 +1195,18 @@ impl ApolloClient {
         })?;
         let server_spki = spki_sha256_from_x509(&server_cert)?;
 
-        // Enforce any pre-configured SPKI pin before continuing pairing.
+        // Enforce any pre-configured full SPKI pin before continuing pairing.
         if let Some(expected_pin) = self.pinned_server_spki() {
-            let expected_norm = normalize_and_validate_spki(&expected_pin)?;
-            if !constant_time_eq_bytes(server_spki.as_bytes(), expected_norm.as_bytes()) {
-                return Err(StreamError::CertificatePinMismatch {
-                    expected: expected_norm,
-                    actual: server_spki,
-                });
-            }
+            verify_full_spki_sha256(&server_spki, &expected_pin)?;
         }
 
-        // Enforce caller-supplied SAS / QR SPKI prefix if provided.
-        if let Some(prefix) = expected_spki_prefix {
-            if !spki_matches_prefix(&server_spki, prefix)? {
+        // Enforce caller-supplied full SPKI or SAS/QR prefix if provided.
+        if let Some(expected) = expected_spki {
+            if require_full_spki {
+                verify_full_spki_sha256(&server_spki, expected)?;
+            } else if !spki_matches_prefix(&server_spki, expected)? {
                 return Err(StreamError::CertificatePinMismatch {
-                    expected: prefix.trim().to_ascii_lowercase(),
+                    expected: expected.trim().to_ascii_lowercase(),
                     actual: server_spki,
                 });
             }
@@ -1539,6 +1750,14 @@ fn map_pinned_send_error(
     err: reqwest::Error,
     failure_slot: &Arc<Mutex<Option<PinVerifyFailure>>>,
 ) -> StreamError {
+    // Prefer the per-request TLS error chain so concurrent requests sharing a cached
+    // pinned HTTPS client never race on the verifier's shared `failure_slot`.
+    if let Some(pin_err) = extract_tls_pin_mismatch(&err) {
+        if let Ok(mut slot) = failure_slot.lock() {
+            *slot = None;
+        }
+        return pin_err;
+    }
     if let Ok(mut slot) = failure_slot.lock() {
         if let Some(failure) = slot.take() {
             return match failure {
@@ -2363,7 +2582,7 @@ mod tests {
         assert_eq!(http_hits.load(Ordering::SeqCst), 1);
 
         // 4. Unpinned client (pre-pairing discovery) still falls back to HTTP.
-        let unpinned = ApolloClient::new("127.0.0.1", http_port, https_port, client_id)
+        let unpinned = ApolloClient::new("127.0.0.1", http_port, https_port, client_id.clone())
             .expect("unpinned client");
         let discovery_info = unpinned
             .server_info()
@@ -2371,5 +2590,21 @@ mod tests {
             .expect("unpinned client should fall back to HTTP");
         assert_eq!(discovery_info.hostname, "HTTP-FALLBACK");
         assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+
+        // 5. Malformed/truncated SPKI pin MUST fail closed without downgrading to plain HTTP.
+        let truncated_pin =
+            ApolloClient::new("127.0.0.1", http_port, https_port, client_id)
+                .expect("client")
+                .with_pinned_server_spki(&actual_spki[..17]);
+        let invalid_err = truncated_pin
+            .server_info()
+            .await
+            .expect_err("truncated SPKI pin must abort server_info()");
+        assert!(matches!(invalid_err, StreamError::InvalidArgument(_)));
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            2,
+            "plain HTTP /serverinfo MUST NOT be contacted when configured SPKI pin is truncated/malformed"
+        );
     }
 }

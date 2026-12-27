@@ -6,11 +6,12 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_short, c_uchar, c_uint, c_void, CString};
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use linkpulse_proto::{InputEvent, QualityPreset, VideoCodec};
+use serde::{Deserialize, Serialize};
 
 use crate::apollo_http::{PairingCrypto, ServerInfo};
 use crate::ffi;
@@ -382,6 +383,73 @@ pub struct StreamTelemetry {
     pub bitrate_kbps: u32,
 }
 
+/// Safe read-only snapshot of `moonlight-common-c`'s `RTP_VIDEO_STATS` (`LiGetRTPVideoStats`).
+///
+/// Important upstream fidelity note (`third_party/moonlight-common-c/src/RtpVideoQueue.c` and
+/// `VideoStream.c`):
+/// - Populated by upstream C code: `packet_count_video`, `packet_count_fec`,
+///   `packet_count_fec_invalid`, and `byte_count_received` (wrapping `u32`).
+/// - Always `0` in unpatched upstream `moonlight-common-c`: `packet_count_fec_recovered`,
+///   `packet_count_fec_failed`, `packet_count_oos`, and `packet_count_invalid`.
+///   Never derive synthetic congestion or ABR loss ratios from those unpopulated counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtpVideoStatsSnapshot {
+    pub packet_count_video: u32,
+    pub packet_count_fec: u32,
+    pub packet_count_fec_recovered: u32,
+    pub packet_count_fec_failed: u32,
+    pub packet_count_oos: u32,
+    pub packet_count_invalid: u32,
+    pub packet_count_fec_invalid: u32,
+    pub byte_count_received: u32,
+}
+
+impl From<ffi::RtpVideoStats> for RtpVideoStatsSnapshot {
+    fn from(raw: ffi::RtpVideoStats) -> Self {
+        Self {
+            packet_count_video: raw.packet_count_video,
+            packet_count_fec: raw.packet_count_fec,
+            packet_count_fec_recovered: raw.packet_count_fec_recovered,
+            packet_count_fec_failed: raw.packet_count_fec_failed,
+            packet_count_oos: raw.packet_count_oos,
+            packet_count_invalid: raw.packet_count_invalid,
+            packet_count_fec_invalid: raw.packet_count_fec_invalid,
+            byte_count_received: raw.byte_count_received,
+        }
+    }
+}
+
+/// Safe read-only snapshot of `moonlight-common-c`'s `RTP_AUDIO_STATS` (`LiGetRTPAudioStats`).
+///
+/// Upstream `RtpAudioQueue.c` + `AudioStream.c` populate all eight counters (note
+/// `byte_count_received` wraps at `u32::MAX`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtpAudioStatsSnapshot {
+    pub packet_count_audio: u32,
+    pub packet_count_fec: u32,
+    pub packet_count_fec_recovered: u32,
+    pub packet_count_fec_failed: u32,
+    pub packet_count_oos: u32,
+    pub packet_count_invalid: u32,
+    pub packet_count_fec_invalid: u32,
+    pub byte_count_received: u32,
+}
+
+impl From<ffi::RtpAudioStats> for RtpAudioStatsSnapshot {
+    fn from(raw: ffi::RtpAudioStats) -> Self {
+        Self {
+            packet_count_audio: raw.packet_count_audio,
+            packet_count_fec: raw.packet_count_fec,
+            packet_count_fec_recovered: raw.packet_count_fec_recovered,
+            packet_count_fec_failed: raw.packet_count_fec_failed,
+            packet_count_oos: raw.packet_count_oos,
+            packet_count_invalid: raw.packet_count_invalid,
+            packet_count_fec_invalid: raw.packet_count_fec_invalid,
+            byte_count_received: raw.byte_count_received,
+        }
+    }
+}
+
 /// Sink receiving reassembled Annex-B video decode units from `moonlight-common-c`.
 pub trait VideoFrameSink: Send + Sync {
     fn setup(&self, _info: VideoSetupInfo) -> i32 {
@@ -484,10 +552,45 @@ impl SessionLifecycle {
 // `moonlight-common-c` maintains process-global stream state, so at most one
 // active `MoonlightSession` may exist at a time.
 static SESSION_GUARD: Mutex<bool> = Mutex::new(false);
+// Ensures `LiSetLoggingCallback` is registered at most once when no session is active
+// (matching `Limelight.h`'s requirement not to call it concurrently with other `Li*` calls).
+static LOGGING_BRIDGE_INSTALLED: AtomicBool = AtomicBool::new(false);
 // Monotonically increasing epoch bound to each started session so delayed callbacks
 // from `Connection.c`'s detached `AsyncTerm` thread cannot terminate a newer session.
 static ACTIVE_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CALLBACKS: RwLock<Option<Arc<ActiveCallbacks>>> = RwLock::new(None);
+
+/// Installs the `moonlight-common-c` -> `tracing` logging bridge via `LiSetLoggingCallback`.
+///
+/// Safe and idempotent: once installed, subsequent calls return `Ok(())` immediately without
+/// mutating C state. If called for the first time while a session is already active, returns
+/// [`StreamError::SessionAlreadyActive`] to honor `Limelight.h`'s concurrency contract.
+///
+/// [`MoonlightSession::start`] automatically installs this bridge before `LiStartConnection`.
+pub fn install_moonlight_tracing_logger() -> Result<(), StreamError> {
+    if LOGGING_BRIDGE_INSTALLED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let guard = SESSION_GUARD
+        .lock()
+        .map_err(|_| StreamError::ConnectionFailed("session mutex poisoned".into()))?;
+    if LOGGING_BRIDGE_INSTALLED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if *guard {
+        return Err(StreamError::SessionAlreadyActive);
+    }
+    unsafe {
+        ffi::LiSetLoggingCallback(Some(cb_moonlight_log_message));
+    }
+    LOGGING_BRIDGE_INSTALLED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Returns `true` if the `moonlight-common-c` -> `tracing` logging callback has been installed.
+pub fn is_moonlight_tracing_logger_installed() -> bool {
+    LOGGING_BRIDGE_INSTALLED.load(Ordering::Acquire)
+}
 
 const TERMINATION_SLOT_COUNT: usize = 64;
 const ZERO_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -606,6 +709,14 @@ impl MoonlightSession {
                 .map_err(|_| StreamError::ConnectionFailed("session mutex poisoned".into()))?;
             if *guard {
                 return Err(StreamError::SessionAlreadyActive);
+            }
+            // Install the C -> tracing logging bridge while holding SESSION_GUARD and before
+            // starting any moonlight-common-c threads (`Limelight.h` concurrency contract).
+            if !LOGGING_BRIDGE_INSTALLED.load(Ordering::Acquire) {
+                unsafe {
+                    ffi::LiSetLoggingCallback(Some(cb_moonlight_log_message));
+                }
+                LOGGING_BRIDGE_INSTALLED.store(true, Ordering::Release);
             }
             *guard = true;
         }
@@ -787,6 +898,54 @@ impl MoonlightSession {
             .flatten()
     }
 
+    /// Returns a read-only snapshot of `moonlight-common-c`'s RTP video statistics
+    /// (`LiGetRTPVideoStats`), or `None` if the session is no longer active.
+    ///
+    /// Note: upstream `RtpVideoQueue.c` only increments `packet_count_video`, `packet_count_fec`,
+    /// `packet_count_fec_invalid`, and `byte_count_received`; do not derive congestion/ABR loss
+    /// metrics from the unpopulated FEC recovery/failure/OOS/invalid counters.
+    pub fn rtp_video_stats(&self) -> Option<RtpVideoStatsSnapshot> {
+        self.lifecycle
+            .with_active(|| {
+                let mut raw = ffi::RtpVideoStats::default();
+                unsafe {
+                    ffi::LiGetRTPVideoStats(&mut raw);
+                }
+                RtpVideoStatsSnapshot::from(raw)
+            })
+            .ok()
+    }
+
+    /// Returns a read-only snapshot of `moonlight-common-c`'s RTP audio statistics
+    /// (`LiGetRTPAudioStats`), or `None` if the session is no longer active.
+    pub fn rtp_audio_stats(&self) -> Option<RtpAudioStatsSnapshot> {
+        self.lifecycle
+            .with_active(|| {
+                let mut raw = ffi::RtpAudioStats::default();
+                unsafe {
+                    ffi::LiGetRTPAudioStats(&mut raw);
+                }
+                RtpAudioStatsSnapshot::from(raw)
+            })
+            .ok()
+    }
+
+    /// Returns the number of queued video frames awaiting delivery (`LiGetPendingVideoFrames`),
+    /// or `None` if the session is not active.
+    pub fn pending_video_frames(&self) -> Option<u32> {
+        self.lifecycle
+            .with_active(|| unsafe { ffi::LiGetPendingVideoFrames().max(0) as u32 })
+            .ok()
+    }
+
+    /// Returns pending queued audio duration in milliseconds (`LiGetPendingAudioDuration`),
+    /// or `None` if the session is not active.
+    pub fn pending_audio_duration_ms(&self) -> Option<u32> {
+        self.lifecycle
+            .with_active(|| unsafe { ffi::LiGetPendingAudioDuration().max(0) as u32 })
+            .ok()
+    }
+
     /// Requests an IDR keyframe from the host.
     pub fn request_idr_frame(&self) {
         let _ = self.lifecycle.with_active(|| unsafe {
@@ -890,6 +1049,31 @@ impl MoonlightSession {
             ffi::LiSendKeyboardEvent(vk as c_short, action, modifiers as c_char)
         })?;
         map_input_rc("LiSendKeyboardEvent", rc)
+    }
+
+    /// Sends a Win32 Virtual Key (`VK_*`) keyboard event with Sunshine protocol extension flags
+    /// (`LiSendKeyboardEvent2`, e.g., `ffi::SS_KBE_FLAG_NON_NORMALIZED as u8`).
+    pub fn send_keyboard_event2(
+        &self,
+        key_code: i16,
+        pressed: bool,
+        modifiers: u8,
+        flags: u8,
+    ) -> Result<(), StreamError> {
+        let action = if pressed {
+            ffi::KEY_ACTION_DOWN
+        } else {
+            ffi::KEY_ACTION_UP
+        };
+        let rc = self.lifecycle.with_active(|| unsafe {
+            ffi::LiSendKeyboardEvent2(
+                key_code as c_short,
+                action,
+                modifiers as c_char,
+                flags as c_char,
+            )
+        })?;
+        map_input_rc("LiSendKeyboardEvent2", rc)
     }
 
     /// Sends a UTF-8 text input event (`LiSendUtf8TextEvent`).
@@ -1166,6 +1350,42 @@ unsafe extern "C" fn cb_connection_terminated_slot<const SLOT: usize>(error_code
 }
 
 // --- C callback trampolines (all panic-shielded via `catch_unwind`) ---
+
+fn is_warning_log_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("warning")
+        || lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("terminating connection")
+        || lower.contains("unable to")
+        || lower.contains("unrecoverable")
+        || lower.contains("rejecting")
+        || lower.contains("corrupt")
+        || lower.contains("overflow")
+        || lower.contains("dropped")
+        || lower.contains("unsupported")
+        || lower.contains("invalid")
+}
+
+fn emit_moonlight_tracing_log(raw: &str) {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return;
+    }
+    if is_warning_log_message(trimmed) {
+        tracing::warn!(target: "moonlight_common_c", "{trimmed}");
+    } else {
+        tracing::debug!(target: "moonlight_common_c", "{trimmed}");
+    }
+}
+
+unsafe extern "C" fn cb_moonlight_log_message(format: *const c_char, ap: ...) {
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        if let Some(formatted) = ffi::format_c_varargs(format, ap) {
+            emit_moonlight_tracing_log(&formatted);
+        }
+    }));
+}
 
 unsafe extern "C" fn cb_video_setup(
     video_format: c_int,
@@ -1701,6 +1921,10 @@ mod tests {
         assert!(!session.is_active());
         assert_eq!(session.estimated_rtt_info(), None);
         assert_eq!(session.estimated_rtt_ms(), None);
+        assert_eq!(session.rtp_video_stats(), None);
+        assert_eq!(session.rtp_audio_stats(), None);
+        assert_eq!(session.pending_video_frames(), None);
+        assert_eq!(session.pending_audio_duration_ms(), None);
         assert_eq!(session.host_feature_flags(), 0);
         session.request_idr_frame();
         assert!(matches!(
@@ -1728,6 +1952,10 @@ mod tests {
             Err(StreamError::SessionNotActive)
         ));
         assert!(matches!(
+            session.send_keyboard_event2(0x41, true, 0, ffi::SS_KBE_FLAG_NON_NORMALIZED as u8),
+            Err(StreamError::SessionNotActive)
+        ));
+        assert!(matches!(
             session.send_utf8_text("hi"),
             Err(StreamError::SessionNotActive)
         ));
@@ -1749,5 +1977,129 @@ mod tests {
         ));
         // Calling stop() on an already-stopped session must be a safe no-op.
         session.stop();
+    }
+
+    #[test]
+    fn rtp_stats_snapshots_map_fields_faithfully() {
+        let raw_video = ffi::RtpVideoStats {
+            packet_count_video: 1200,
+            packet_count_fec: 240,
+            packet_count_fec_recovered: 0,
+            packet_count_fec_failed: 0,
+            packet_count_oos: 0,
+            packet_count_invalid: 0,
+            packet_count_fec_invalid: 1,
+            byte_count_received: 1_500_000,
+        };
+        let v_snap = RtpVideoStatsSnapshot::from(raw_video);
+        assert_eq!(v_snap.packet_count_video, 1200);
+        assert_eq!(v_snap.packet_count_fec, 240);
+        assert_eq!(v_snap.packet_count_fec_recovered, 0);
+        assert_eq!(v_snap.packet_count_fec_failed, 0);
+        assert_eq!(v_snap.packet_count_oos, 0);
+        assert_eq!(v_snap.packet_count_invalid, 0);
+        assert_eq!(v_snap.packet_count_fec_invalid, 1);
+        assert_eq!(v_snap.byte_count_received, 1_500_000);
+
+        let raw_audio = ffi::RtpAudioStats {
+            packet_count_audio: 500,
+            packet_count_fec: 100,
+            packet_count_fec_recovered: 3,
+            packet_count_fec_failed: 1,
+            packet_count_oos: 2,
+            packet_count_invalid: 0,
+            packet_count_fec_invalid: 0,
+            byte_count_received: 64_000,
+        };
+        let a_snap = RtpAudioStatsSnapshot::from(raw_audio);
+        assert_eq!(a_snap.packet_count_audio, 500);
+        assert_eq!(a_snap.packet_count_fec, 100);
+        assert_eq!(a_snap.packet_count_fec_recovered, 3);
+        assert_eq!(a_snap.packet_count_fec_failed, 1);
+        assert_eq!(a_snap.packet_count_oos, 2);
+        assert_eq!(a_snap.byte_count_received, 64_000);
+    }
+
+    #[test]
+    fn moonlight_log_callback_formats_c_varargs_into_tracing() {
+        use std::sync::atomic::AtomicUsize;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Id, Level, Metadata, Subscriber};
+
+        struct CaptureSubscriber {
+            events: Arc<Mutex<Vec<(Level, String, String)>>>,
+            next_id: AtomicUsize,
+        }
+
+        struct MsgVisitor(String);
+        impl Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+        }
+
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> Id {
+                Id::from_u64((self.next_id.fetch_add(1, Ordering::Relaxed) + 1) as u64)
+            }
+            fn record(&self, _span: &Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut visitor = MsgVisitor(String::new());
+                event.record(&mut visitor);
+                self.events.lock().unwrap().push((
+                    *event.metadata().level(),
+                    event.metadata().target().to_string(),
+                    visitor.0,
+                ));
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            events: Arc::clone(&captured),
+            next_id: AtomicUsize::new(0),
+        };
+
+        tracing::subscriber::with_default(subscriber, || unsafe {
+            cb_moonlight_log_message(
+                c"Received first video packet after %d ms (host=%s)\n".as_ptr(),
+                12 as c_int,
+                c"192.168.1.88".as_ptr(),
+            );
+            cb_moonlight_log_message(
+                c"Failed to decrypt audio packet (sequence number: %u)\n".as_ptr(),
+                42u32,
+            );
+            // Null format pointer must be ignored safely without panicking.
+            cb_moonlight_log_message(std::ptr::null());
+        });
+
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, Level::DEBUG);
+        assert_eq!(events[0].1, "moonlight_common_c");
+        assert_eq!(
+            events[0].2,
+            "Received first video packet after 12 ms (host=192.168.1.88)"
+        );
+        assert_eq!(events[1].0, Level::WARN);
+        assert_eq!(events[1].1, "moonlight_common_c");
+        assert_eq!(
+            events[1].2,
+            "Failed to decrypt audio packet (sequence number: 42)"
+        );
     }
 }

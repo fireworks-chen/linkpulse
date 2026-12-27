@@ -70,6 +70,15 @@ fn moonlight_common_c_ffi_symbols_link_cleanly() {
         ffi::LiSendHighResHScrollEvent;
     let _kbd: unsafe extern "C" fn(std::ffi::c_short, c_char, c_char) -> std::ffi::c_int =
         ffi::LiSendKeyboardEvent;
+    let _kbd2: unsafe extern "C" fn(
+        std::ffi::c_short,
+        c_char,
+        c_char,
+        c_char,
+    ) -> std::ffi::c_int = ffi::LiSendKeyboardEvent2;
+    let _log_cb: unsafe extern "C" fn(ffi::LiLogMessage) = ffi::LiSetLoggingCallback;
+    let _rtp_video_stats: unsafe extern "C" fn(*mut ffi::RtpVideoStats) = ffi::LiGetRTPVideoStats;
+    let _rtp_audio_stats: unsafe extern "C" fn(*mut ffi::RtpAudioStats) = ffi::LiGetRTPAudioStats;
     let _utf8: unsafe extern "C" fn(*const c_char, std::ffi::c_uint) -> std::ffi::c_int =
         ffi::LiSendUtf8TextEvent;
     let _touch: unsafe extern "C" fn(u8, u32, f32, f32, f32, f32, f32, u16) -> std::ffi::c_int =
@@ -113,6 +122,10 @@ fn moonlight_common_c_ffi_symbols_link_cleanly() {
     assert_ne!(_scroll as usize, 0);
     assert_ne!(_hscroll as usize, 0);
     assert_ne!(_kbd as usize, 0);
+    assert_ne!(_kbd2 as usize, 0);
+    assert_ne!(_log_cb as usize, 0);
+    assert_ne!(_rtp_video_stats as usize, 0);
+    assert_ne!(_rtp_audio_stats as usize, 0);
     assert_ne!(_utf8 as usize, 0);
     assert_ne!(_touch as usize, 0);
     assert_ne!(_pen as usize, 0);
@@ -135,6 +148,37 @@ fn moonlight_common_c_ffi_symbols_link_cleanly() {
     let t1 = unsafe { ffi::LiGetMicroseconds() };
     let t2 = unsafe { ffi::LiGetMicroseconds() };
     assert!(t2 >= t1);
+
+    // Verify RTP stats C struct ABI layout and safe read-only invocation while disconnected.
+    assert_eq!(std::mem::size_of::<ffi::RtpVideoStats>(), 8 * std::mem::size_of::<u32>());
+    assert_eq!(std::mem::size_of::<ffi::RtpAudioStats>(), 8 * std::mem::size_of::<u32>());
+
+    let mut vstats = ffi::RtpVideoStats {
+        packet_count_video: 0xDEAD_BEEF,
+        packet_count_fec: 0xDEAD_BEEF,
+        packet_count_fec_recovered: 0xDEAD_BEEF,
+        packet_count_fec_failed: 0xDEAD_BEEF,
+        packet_count_oos: 0xDEAD_BEEF,
+        packet_count_invalid: 0xDEAD_BEEF,
+        packet_count_fec_invalid: 0xDEAD_BEEF,
+        byte_count_received: 0xDEAD_BEEF,
+    };
+    let mut astats = ffi::RtpAudioStats {
+        packet_count_audio: 0xDEAD_BEEF,
+        packet_count_fec: 0xDEAD_BEEF,
+        packet_count_fec_recovered: 0xDEAD_BEEF,
+        packet_count_fec_failed: 0xDEAD_BEEF,
+        packet_count_oos: 0xDEAD_BEEF,
+        packet_count_invalid: 0xDEAD_BEEF,
+        packet_count_fec_invalid: 0xDEAD_BEEF,
+        byte_count_received: 0xDEAD_BEEF,
+    };
+    unsafe {
+        ffi::LiGetRTPVideoStats(&mut vstats);
+        ffi::LiGetRTPAudioStats(&mut astats);
+    }
+    assert_eq!(vstats, ffi::RtpVideoStats::default());
+    assert_eq!(astats, ffi::RtpAudioStats::default());
 }
 
 #[test]
@@ -1422,4 +1466,339 @@ async fn apollo_client_pair_with_otp_and_clipboard_mtls_roundtrip() {
         .await
         .expect("get_clipboard_text");
     assert_eq!(read_back, sample_text);
+}
+
+// ============================================================================
+// 6. P0 secret-store key injection, full SPKI verification & Limelight C log bridge
+// ============================================================================
+
+#[test]
+fn client_identity_secret_store_avoids_plaintext_disk_and_cleans_legacy_key() {
+    use std::collections::HashMap;
+    use linkpulse_stream::identity::{KeyMaterialStore, CLIENT_PRIVATE_KEY_SECRET_ID};
+
+    struct VaultMock(Mutex<HashMap<String, Vec<u8>>>);
+    impl KeyMaterialStore for VaultMock {
+        fn read_secret(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn write_secret(&self, key: &str, value: &[u8]) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+    }
+
+    // 1. New identity via secret store never writes `client_key.pem`.
+    let fresh_dir = temp_test_dir("vault-fresh");
+    let vault = VaultMock(Mutex::new(HashMap::new()));
+    let id = ClientIdentity::load_or_generate_with_key_store(&fresh_dir, &vault)
+        .expect("generate via KeyMaterialStore");
+    assert!(!ClientIdentity::has_legacy_plaintext_key(&fresh_dir));
+    assert!(fresh_dir.join("client_cert.pem").exists());
+    assert!(fresh_dir.join("unique_id").exists());
+    assert!(vault
+        .read_secret(CLIENT_PRIVATE_KEY_SECRET_ID)
+        .unwrap()
+        .is_some());
+
+    // Reload returns exact same identity & SPKI.
+    let reloaded = ClientIdentity::load_or_generate_with_key_store(&fresh_dir, &vault)
+        .expect("reload via KeyMaterialStore");
+    assert_eq!(reloaded.spki_sha256().unwrap(), id.spki_sha256().unwrap());
+    assert_eq!(reloaded.key_pem(), id.key_pem());
+
+    // 2. Legacy plaintext migration: preserves exact SPKI and deletes `client_key.pem`,
+    //    and preserves legacy file if vault write fails.
+    let legacy_dir = temp_test_dir("vault-legacy");
+    let legacy = ClientIdentity::load_or_generate(&legacy_dir).expect("create legacy plaintext");
+    assert!(ClientIdentity::has_legacy_plaintext_key(&legacy_dir));
+
+    let failed_migrate = ClientIdentity::load_or_generate_with_secret_store(
+        &legacy_dir,
+        || Ok::<Option<Vec<u8>>, String>(None),
+        |_| Err::<(), String>("vault unavailable".into()),
+    );
+    assert!(matches!(failed_migrate, Err(StreamError::Identity(_))));
+    assert!(
+        ClientIdentity::has_legacy_plaintext_key(&legacy_dir),
+        "legacy key must NOT be deleted when vault migration write fails"
+    );
+
+    let migrate_vault = VaultMock(Mutex::new(HashMap::new()));
+    let migrated = ClientIdentity::load_or_generate_with_key_store(&legacy_dir, &migrate_vault)
+        .expect("migrate legacy plaintext key into vault");
+    assert_eq!(migrated.unique_id(), legacy.unique_id());
+    assert_eq!(migrated.cert_pem(), legacy.cert_pem());
+    assert_eq!(migrated.key_pem(), legacy.key_pem());
+    assert!(!ClientIdentity::has_legacy_plaintext_key(&legacy_dir));
+
+    // 3. Leftover plaintext `client_key.pem` alongside an already-vaulted key is cleaned up on load.
+    std::fs::write(
+        ClientIdentity::legacy_plaintext_key_path(&legacy_dir),
+        migrated.key_pem(),
+    )
+    .expect("recreate lingering plaintext key");
+    assert!(ClientIdentity::has_legacy_plaintext_key(&legacy_dir));
+    let cleaned = ClientIdentity::load_or_generate_with_key_store(&legacy_dir, &migrate_vault)
+        .expect("load vaulted identity and clean lingering plaintext key");
+    assert_eq!(cleaned.spki_sha256().unwrap(), legacy.spki_sha256().unwrap());
+    assert!(!ClientIdentity::has_legacy_plaintext_key(&legacy_dir));
+
+    let _ = std::fs::remove_dir_all(&fresh_dir);
+    let _ = std::fs::remove_dir_all(&legacy_dir);
+}
+
+#[tokio::test]
+async fn full_spki_verification_and_strict_pairing_reject_truncated_or_mismatched_pins() {
+    use linkpulse_stream::apollo_http::{
+        normalize_spki_sha256, verify_full_spki_sha256, verify_server_cert_der_spki,
+        verify_server_cert_pem_spki,
+    };
+
+    let (server_cert_pem, server_cert, server_key) = generate_mock_server_cert();
+    let (other_cert_pem, _other_cert, _other_key) = generate_mock_server_cert();
+    let expected_spki =
+        ApolloClient::server_spki_sha256_from_pem(&server_cert_pem).expect("expected spki");
+    let other_spki =
+        ApolloClient::server_spki_sha256_from_pem(&other_cert_pem).expect("other spki");
+    assert_ne!(expected_spki, other_spki);
+
+    // 1. Canonicalization & full 256-bit SPKI verification helpers.
+    assert_eq!(
+        normalize_spki_sha256(&format!("  {}  ", expected_spki.to_ascii_uppercase())).unwrap(),
+        expected_spki
+    );
+    assert!(matches!(
+        normalize_spki_sha256(&expected_spki[..17]),
+        Err(StreamError::InvalidArgument(_))
+    ));
+    verify_full_spki_sha256(&expected_spki, &expected_spki.to_ascii_uppercase())
+        .expect("identical full SPKI must verify");
+    assert!(matches!(
+        verify_full_spki_sha256(&expected_spki, &expected_spki[..17]),
+        Err(StreamError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        verify_full_spki_sha256(&expected_spki, &other_spki),
+        Err(StreamError::CertificatePinMismatch { .. })
+    ));
+
+    // PEM & DER verification + trailing-byte DER smuggling rejection.
+    assert_eq!(
+        verify_server_cert_pem_spki(&server_cert_pem, &expected_spki).unwrap(),
+        expected_spki
+    );
+    let cert_der = server_cert.to_der().expect("server cert der");
+    assert_eq!(
+        verify_server_cert_der_spki(&cert_der, &expected_spki).unwrap(),
+        expected_spki
+    );
+    let mut smuggled_der = cert_der.clone();
+    smuggled_der.push(0x00);
+    assert!(matches!(
+        verify_server_cert_der_spki(&smuggled_der, &expected_spki),
+        Err(StreamError::Crypto(_))
+    ));
+
+    // Validating builder rejects truncated pins upfront.
+    let id = ClientIdentity::generate_ephemeral().expect("id");
+    assert!(matches!(
+        ApolloClient::with_default_ports("127.0.0.1", id.clone())
+            .unwrap()
+            .try_with_pinned_server_spki(&expected_spki[..17]),
+        Err(StreamError::InvalidArgument(_))
+    ));
+
+    // 2. Strict OTP and PIN pairing against mock Apollo host.
+    let state = new_mock_state(server_cert_pem.clone(), server_cert, server_key);
+    let (http_port, https_port) = spawn_mock_apollo_servers(Arc::clone(&state));
+
+    // Truncated prefix MUST be rejected by `pair_with_otp_strict` BEFORE touching network.
+    let client_strict = ApolloClient::new("127.0.0.1", http_port, https_port, id.clone())
+        .expect("client_strict");
+    assert!(matches!(
+        client_strict
+            .pair_with_otp_strict("7391", "secret-pass", &expected_spki[..17])
+            .await,
+        Err(StreamError::InvalidArgument(_))
+    ));
+    assert_eq!(state.0.lock().unwrap().unpair_count, 0);
+
+    // Mismatched full SPKI MUST fail with CertificatePinMismatch and call /unpair.
+    {
+        let mut st = state.0.lock().unwrap();
+        st.otp_ticket = Some(("7391".into(), "secret-pass-strict".into()));
+    }
+    let mismatch_err = client_strict
+        .pair_with_otp_strict("7391", "secret-pass-strict", &other_spki)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        mismatch_err,
+        StreamError::CertificatePinMismatch { ref expected, ref actual }
+            if expected == &other_spki && actual == &expected_spki
+    ));
+    assert!(state.0.lock().unwrap().unpair_count >= 1);
+
+    // Exact full 64-hex SPKI succeeds and pins the client.
+    {
+        let mut st = state.0.lock().unwrap();
+        st.otp_ticket = Some(("7391".into(), "secret-pass-strict-ok".into()));
+    }
+    let ok_pair = client_strict
+        .pair_with_otp_strict("7391", "secret-pass-strict-ok", &expected_spki)
+        .await
+        .expect("pair_with_otp_strict must succeed on exact full SPKI");
+    assert_eq!(ok_pair.server_spki_sha256, expected_spki);
+    assert_eq!(
+        client_strict.pinned_server_spki().as_deref(),
+        Some(expected_spki.as_str())
+    );
+
+    // Strict PIN callback pairing rejects truncated SPKI upfront and succeeds on exact full SPKI.
+    let id_pin = ClientIdentity::generate_ephemeral().expect("id_pin");
+    let client_pin = ApolloClient::new("127.0.0.1", http_port, https_port, id_pin)
+        .expect("client_pin")
+        .with_pin_dispatch_delay(Duration::from_millis(20));
+    assert!(matches!(
+        client_pin
+            .pair_with_pin_callback_strict(&expected_spki[..17], |_| async {
+                Ok::<(), String>(())
+            })
+            .await,
+        Err(StreamError::InvalidArgument(_))
+    ));
+
+    let pin_state = Arc::clone(&state);
+    let pin_pair = client_pin
+        .pair_with_pin_callback_strict(&expected_spki, move |pin| async move {
+            let (lock, cvar) = &*pin_state;
+            let mut st = lock.lock().unwrap();
+            st.pin_submitted = Some(pin);
+            cvar.notify_all();
+            Ok::<(), String>(())
+        })
+        .await
+        .expect("pair_with_pin_callback_strict should succeed");
+    assert_eq!(pin_pair.server_spki_sha256, expected_spki);
+}
+
+#[test]
+fn moonlight_common_c_limelog_bridges_end_to_end_into_tracing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use linkpulse_stream::session::{
+        install_moonlight_tracing_logger, is_moonlight_tracing_logger_installed,
+    };
+    use linkpulse_stream::{MoonlightSession, ServerInfo, VideoFrameSink, VideoFrameType, DR_OK};
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Id, Level, Metadata, Subscriber};
+
+    struct NoopSink;
+    impl VideoFrameSink for NoopSink {
+        fn submit_decode_unit(&self, _: i32, _: VideoFrameType, _: &[u8], _: u64) -> i32 {
+            DR_OK
+        }
+    }
+
+    struct CaptureSub {
+        logs: Arc<Mutex<Vec<(Level, String, String)>>>,
+        next_id: AtomicUsize,
+    }
+    struct MsgVis(String);
+    impl Visit for MsgVis {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_string();
+            }
+        }
+    }
+    impl Subscriber for CaptureSub {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> Id {
+            Id::from_u64((self.next_id.fetch_add(1, Ordering::Relaxed) + 1) as u64)
+        }
+        fn record(&self, _: &Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut v = MsgVis(String::new());
+            event.record(&mut v);
+            self.logs.lock().unwrap().push((
+                *event.metadata().level(),
+                event.metadata().target().to_string(),
+                v.0,
+            ));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    install_moonlight_tracing_logger().expect("install logging bridge");
+    assert!(is_moonlight_tracing_logger_installed());
+    // Idempotent second call must also succeed.
+    install_moonlight_tracing_logger().expect("idempotent logging bridge install");
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let sub = CaptureSub {
+        logs: Arc::clone(&logs),
+        next_id: AtomicUsize::new(0),
+    };
+
+    // Trigger a genuine `Limelog("Unsupported server version: %s\n", ...)` inside
+    // `third_party/moonlight-common-c/src/Connection.c` without opening sockets or threads.
+    let bad_server = ServerInfo {
+        hostname: "OLD-HOST".into(),
+        appversion: "1.0.0.0".into(),
+        gfeversion: "1.0.0.0".into(),
+        unique_id: "0123456789ABCDEF".into(),
+        mac: "00:00:00:00:00:00".into(),
+        local_ip: "127.0.0.1".into(),
+        https_port: 48184,
+        external_port: None,
+        pair_status: true,
+        current_game: 0,
+        state: "IDLE".into(),
+        server_codec_mode_support: ffi::SCM_H264,
+        max_luma_pixels_hevc: None,
+        permission: None,
+        virtual_display_capable: None,
+        virtual_display_driver_ready: None,
+        current_game_uuid: None,
+    };
+    let cfg = StreamConfig::from_preset("127.0.0.1".into(), QualityPreset::Smooth);
+    let err = tracing::subscriber::with_default(sub, || {
+        MoonlightSession::start(
+            &bad_server,
+            None,
+            &cfg,
+            [0x11u8; 16],
+            1,
+            Arc::new(NoopSink),
+            None,
+            None,
+        )
+    })
+    .err()
+    .expect("unsupported server version must fail LiStartConnection");
+    assert!(matches!(err, StreamError::ConnectionFailed(_)));
+
+    let recorded = logs.lock().unwrap();
+    assert!(
+        recorded.iter().any(|(lvl, target, msg)| {
+            *lvl == Level::WARN
+                && target == "moonlight_common_c"
+                && msg.contains("Unsupported server version: 1.0.0.0")
+        }),
+        "expected real C Limelog message bridged to tracing, got: {:?}",
+        *recorded
+    );
 }
