@@ -343,6 +343,24 @@ impl SecretVault for FileSecretVault {
     }
 }
 
+/// Computes the canonical LinkPulse SPKI identity `"spki-<64 lowercase hex>"` strictly from a
+/// PEM-encoded X.509 certificate (`-----BEGIN CERTIFICATE-----`).
+///
+/// Rejects empty input, non-certificate PEM blocks (such as bare `PUBLIC KEY`), malformed Base64,
+/// and invalid ASN.1 DER structures.
+pub fn compute_spki_sha256_id_from_cert_pem(cert_pem: &str) -> Result<String, TrustStoreError> {
+    let (label, der) = decode_pem(cert_pem)?;
+    match label.as_str() {
+        "CERTIFICATE" | "TRUSTED CERTIFICATE" | "X509 CERTIFICATE" => {
+            let spki_der = extract_spki_der_from_cert_der(&der)?;
+            Ok(format_spki_sha256_id(spki_der))
+        }
+        other => Err(TrustStoreError::InvalidPem(format!(
+            "expected X.509 CERTIFICATE PEM block, got: {other}"
+        ))),
+    }
+}
+
 /// Computes the canonical LinkPulse SPKI identity `"spki-<64 lowercase hex>"` from a PEM-encoded
 /// X.509 certificate (`-----BEGIN CERTIFICATE-----`) or SPKI public key (`-----BEGIN PUBLIC KEY-----`).
 ///
@@ -688,7 +706,56 @@ fn hex_nibble(b: u8) -> Result<u8, TrustStoreError> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `src_wide` and `dst_wide` are valid null-terminated UTF-16 slices alive across the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), TrustStoreError> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -704,7 +771,11 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), TrustSt
     };
     let tmp_path = path.with_file_name(tmp_name);
 
-    fs::write(&tmp_path, serialized)?;
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+    }
 
     #[cfg(unix)]
     {
@@ -712,13 +783,10 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), TrustSt
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        // Windows fs::rename does not overwrite an existing destination file.
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp_path, path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(TrustStoreError::Io(err));
-        }
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        // Never remove or corrupt the existing target file on atomic replace failure.
+        let _ = fs::remove_file(&tmp_path);
+        return Err(TrustStoreError::Io(err));
     }
     Ok(())
 }
@@ -871,10 +939,97 @@ mod tests {
             compute_spki_sha256_id(&pubkey_pem).expect("public key spki"),
             expected
         );
+        // Certificate-only parser must reject bare PUBLIC KEY PEM blocks.
+        assert!(compute_spki_sha256_id_from_cert_pem(&pubkey_pem).is_err());
+        assert_eq!(
+            compute_spki_sha256_id_from_cert_pem(&cert_v3_pem).expect("v3 cert pem"),
+            expected
+        );
 
         // 4. Reject invalid PEM and truncated DER
         assert!(compute_spki_sha256_id("not a pem").is_err());
+        assert!(compute_spki_sha256_id_from_cert_pem("not a pem").is_err());
         assert!(compute_spki_sha256_id_from_der_cert(&cert_v3_der[..10]).is_err());
+    }
+
+    #[test]
+    fn write_json_atomic_overwrites_cleanly_and_preserves_target_on_failure() {
+        let dir = std::env::temp_dir().join(format!("linkpulse-atomic-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("linkpulse_trust.json");
+
+        // Initial write + repeated overwrite should succeed atomically without leaving tmp files.
+        let snap1 = TrustStoreSnapshot {
+            auth_policy: RemoteAuthPolicy::LanLocalTrust,
+            ..TrustStoreSnapshot::default()
+        };
+        write_json_atomic(&target, &snap1).expect("first atomic write");
+
+        let snap2 = TrustStoreSnapshot {
+            auth_policy: RemoteAuthPolicy::SameAccountRequired,
+            ..TrustStoreSnapshot::default()
+        };
+        write_json_atomic(&target, &snap2).expect("overwrite existing target atomically");
+
+        let reloaded: TrustStoreSnapshot =
+            serde_json::from_str(&fs::read_to_string(&target).expect("read target"))
+                .expect("parse overwritten json");
+        assert_eq!(reloaded.auth_policy, RemoteAuthPolicy::SameAccountRequired);
+
+        // When target cannot be replaced (e.g. destination is a directory), write fails without deleting target or leaking tmp files.
+        let blocking_dir = dir.join("cannot_replace_dir");
+        fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        let sentinel = blocking_dir.join("sentinel.txt");
+        fs::write(&sentinel, "preserve-me").expect("write sentinel");
+
+        assert!(
+            write_json_atomic(&blocking_dir, &snap2).is_err(),
+            "replacing a directory must fail"
+        );
+        assert!(
+            sentinel.exists(),
+            "failed atomic replace must never delete existing destination"
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed atomic write must clean up temp files"
+        );
+
+        // On Windows, verify MoveFileExW failure against an exclusively locked file never deletes it.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&target)
+                .expect("lock target exclusively");
+            let snap3 = TrustStoreSnapshot {
+                auth_policy: RemoteAuthPolicy::SameAccountPreferred,
+                ..TrustStoreSnapshot::default()
+            };
+            assert!(
+                write_json_atomic(&target, &snap3).is_err(),
+                "MoveFileExW must fail while destination is exclusively locked"
+            );
+            drop(locked_handle);
+            assert!(
+                target.exists(),
+                "original trust store file must remain intact after failed atomic replace"
+            );
+            let intact: TrustStoreSnapshot =
+                serde_json::from_str(&fs::read_to_string(&target).expect("read intact target"))
+                    .expect("parse intact json");
+            assert_eq!(intact.auth_policy, RemoteAuthPolicy::SameAccountRequired);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

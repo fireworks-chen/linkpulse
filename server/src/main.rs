@@ -1,5 +1,6 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
+use chrono::Utc;
 use linkpulse_server::{build_router, db::Database, AppState};
 use tracing_subscriber::EnvFilter;
 
@@ -22,22 +23,41 @@ async fn main() {
 
     let db = Database::open(&db_path).expect("failed to initialize SQLite database");
 
-    let jwt_secret = match std::env::var("LINKPULSE_JWT_SECRET") {
-        Ok(secret) if secret.len() >= 16 => secret,
-        Ok(secret) if !secret.is_empty() => {
+    let env_secret = std::env::var("LINKPULSE_JWT_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let jwt_secret = match env_secret {
+        Some(secret) if secret.len() >= 16 => secret,
+        Some(secret) => {
             tracing::warn!(
                 "LINKPULSE_JWT_SECRET is shorter than 16 chars; set a strong secret in production"
             );
             secret
         }
-        _ => {
+        None => {
             tracing::info!(
-                "LINKPULSE_JWT_SECRET not set; using persistent secret stored in SQLite"
+                "LINKPULSE_JWT_SECRET not set; using persistent random secret stored in SQLite"
             );
             db.get_or_init_jwt_secret()
                 .expect("failed to initialize persistent jwt secret")
         }
     };
+
+    let cleanup_db = db.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let now = Utc::now();
+            let qr_cutoff = now - chrono::Duration::seconds(60);
+            if let Err(err) = cleanup_db.cleanup_expired_auth_records(qr_cutoff, now) {
+                tracing::warn!(error = %err, "Background cleanup of expired auth records failed");
+            }
+        }
+    });
 
     let state = AppState::new(db, jwt_secret);
     let app = build_router(state);

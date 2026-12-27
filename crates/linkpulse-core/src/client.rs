@@ -10,9 +10,19 @@ use linkpulse_proto::{
 use reqwest::StatusCode;
 use serde::{de::DeserializeOwned, Deserialize};
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::{header::AUTHORIZATION, HeaderValue},
+        Message,
+    },
+};
 
 use crate::CoreError;
+
+/// HTTP header carrying the creator-bound secret credential for polling QR login status.
+pub const QR_POLL_TOKEN_HEADER: &str = "x-linkpulse-qr-token";
 
 #[derive(Debug, Clone)]
 pub struct ControlClient {
@@ -39,7 +49,7 @@ impl ControlClient {
         &self.base_url
     }
 
-    pub fn ws_signal_url(&self, token: &str) -> String {
+    pub fn ws_signal_endpoint(&self) -> String {
         let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = self.base_url.strip_prefix("http://") {
@@ -47,7 +57,11 @@ impl ControlClient {
         } else {
             format!("ws://{}", self.base_url)
         };
-        format!("{ws_base}/ws/v1/signal?token={token}")
+        format!("{ws_base}/ws/v1/signal")
+    }
+
+    pub fn ws_signal_url(&self, token: &str) -> String {
+        format!("{}?token={token}", self.ws_signal_endpoint())
     }
 
     pub async fn health(&self) -> Result<(), CoreError> {
@@ -101,19 +115,46 @@ impl ControlClient {
     }
 
     pub async fn create_qr(&self) -> Result<QrSessionCreateResponse, CoreError> {
+        let (body, _) = self.create_qr_with_token().await?;
+        Ok(body)
+    }
+
+    pub async fn create_qr_with_token(
+        &self,
+    ) -> Result<(QrSessionCreateResponse, Option<String>), CoreError> {
         let resp = self
             .http
             .post(format!("{}/api/v1/auth/qr", self.base_url))
             .send()
             .await
             .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
-        decode_response(resp).await
+        let poll_token = resp
+            .headers()
+            .get(QR_POLL_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let body = decode_response(resp).await?;
+        Ok((body, poll_token))
     }
 
     pub async fn poll_qr(&self, qr_id: &str) -> Result<QrSessionStatusResponse, CoreError> {
-        let resp = self
+        self.poll_qr_with_token(qr_id, None).await
+    }
+
+    pub async fn poll_qr_with_token(
+        &self,
+        qr_id: &str,
+        poll_token: Option<&str>,
+    ) -> Result<QrSessionStatusResponse, CoreError> {
+        let mut req = self
             .http
-            .get(format!("{}/api/v1/auth/qr/{qr_id}", self.base_url))
+            .get(format!("{}/api/v1/auth/qr/{qr_id}", self.base_url));
+        if let Some(token) = poll_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(QR_POLL_TOKEN_HEADER, token);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| CoreError::Network(format!("无法连接控制服务器: {err}")))?;
@@ -218,14 +259,29 @@ async fn decode_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result
     })
 }
 
+fn try_send_state(tx: &mpsc::Sender<ConnectionState>, state: ConnectionState) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(state) {
+        tracing::warn!(?state, "Dropping signaling state transition: channel full");
+    }
+}
+
+fn try_send_inbound(tx: &mpsc::Sender<SignalingMessage>, msg: SignalingMessage) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
+        tracing::warn!("Dropping inbound signaling message: channel full");
+    }
+}
+
 /// Runs a persistent WebSocket signaling loop with exponential-backoff reconnection and heartbeats.
+///
+/// Authenticates via `Authorization: Bearer <token>` header on `/ws/v1/signal` so tokens are never
+/// placed into request URLs or access logs.
 pub async fn run_signaling_loop<F>(
     client: ControlClient,
     token: String,
     register_payload_fn: F,
-    mut outbound_rx: mpsc::UnboundedReceiver<SignalingMessage>,
-    inbound_tx: mpsc::UnboundedSender<SignalingMessage>,
-    state_tx: mpsc::UnboundedSender<ConnectionState>,
+    mut outbound_rx: mpsc::Receiver<SignalingMessage>,
+    inbound_tx: mpsc::Sender<SignalingMessage>,
+    state_tx: mpsc::Sender<ConnectionState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     F: Fn() -> DeviceRegisterPayload + Send + Sync + 'static,
@@ -238,15 +294,37 @@ pub async fn run_signaling_loop<F>(
             break;
         }
 
-        let _ = state_tx.send(if has_connected_once {
-            ConnectionState::Reconnecting
-        } else {
-            ConnectionState::Connecting
-        });
+        try_send_state(
+            &state_tx,
+            if has_connected_once {
+                ConnectionState::Reconnecting
+            } else {
+                ConnectionState::Connecting
+            },
+        );
 
-        let ws_url = client.ws_signal_url(&token);
+        let ws_endpoint = client.ws_signal_endpoint();
+        let ws_request = match ws_endpoint.into_client_request() {
+            Ok(mut req) => {
+                match HeaderValue::from_str(&format!("Bearer {token}")) {
+                    Ok(val) => {
+                        req.headers_mut().insert(AUTHORIZATION, val);
+                        req
+                    }
+                    Err(_) => {
+                        tracing::warn!("Control Server WS auth token contains invalid header characters");
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to build Control Server WS request");
+                break;
+            }
+        };
+
         let connect_result = tokio::select! {
-            res = connect_async(&ws_url) => res,
+            res = connect_async(ws_request) => res,
             _ = shutdown_rx.changed() => break,
         };
 
@@ -254,7 +332,7 @@ pub async fn run_signaling_loop<F>(
             Ok((ws_stream, _)) => {
                 backoff_secs = 1;
                 has_connected_once = true;
-                let _ = state_tx.send(ConnectionState::Connected);
+                try_send_state(&state_tx, ConnectionState::Connected);
                 tracing::info!("Connected to Control Server WebSocket signaling channel");
 
                 let (mut ws_tx, mut ws_rx) = ws_stream.split();
@@ -275,7 +353,7 @@ pub async fn run_signaling_loop<F>(
                     tokio::select! {
                         _ = shutdown_rx.changed() => {
                             let _ = ws_tx.send(Message::Close(None)).await;
-                            let _ = state_tx.send(ConnectionState::Disconnected);
+                            try_send_state(&state_tx, ConnectionState::Disconnected);
                             return;
                         }
                         _ = heartbeat.tick() => {
@@ -300,7 +378,7 @@ pub async fn run_signaling_loop<F>(
                             match incoming {
                                 Some(Ok(Message::Text(text))) => {
                                     if let Ok(msg) = serde_json::from_str::<SignalingMessage>(&text) {
-                                        let _ = inbound_tx.send(msg);
+                                        try_send_inbound(&inbound_tx, msg);
                                     }
                                 }
                                 Some(Ok(Message::Ping(data))) => {
@@ -327,7 +405,7 @@ pub async fn run_signaling_loop<F>(
             break;
         }
 
-        let _ = state_tx.send(ConnectionState::Reconnecting);
+        try_send_state(&state_tx, ConnectionState::Reconnecting);
         let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
         tokio::select! {
             _ = sleep => {}
@@ -336,5 +414,5 @@ pub async fn run_signaling_loop<F>(
         backoff_secs = (backoff_secs * 2).min(30);
     }
 
-    let _ = state_tx.send(ConnectionState::Disconnected);
+    try_send_state(&state_tx, ConnectionState::Disconnected);
 }

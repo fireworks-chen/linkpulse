@@ -102,6 +102,8 @@ impl CredentialStore for FileCredentialStore {
     }
 
     fn save(&self, state: &PersistedState) -> Result<(), CoreError> {
+        use std::io::Write as _;
+
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -110,9 +112,21 @@ impl CredentialStore for FileCredentialStore {
         }
         let serialized = serde_json::to_string_pretty(state)
             .map_err(|err| CoreError::Storage(format!("serialize state failed: {err}")))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, serialized)
-            .map_err(|err| CoreError::Storage(format!("write temp state failed: {err}")))?;
+        let unique = Uuid::new_v4().simple().to_string();
+        let tmp_name = match self.path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => format!("{name}.tmp.{}.{unique}", std::process::id()),
+            None => format!("linkpulse_state.tmp.{}.{unique}", std::process::id()),
+        };
+        let tmp_path = self.path.with_file_name(tmp_name);
+
+        {
+            let mut file = fs::File::create(&tmp_path)
+                .map_err(|err| CoreError::Storage(format!("write temp state failed: {err}")))?;
+            file.write_all(serialized.as_bytes())
+                .map_err(|err| CoreError::Storage(format!("write temp state failed: {err}")))?;
+            file.sync_all()
+                .map_err(|err| CoreError::Storage(format!("sync temp state failed: {err}")))?;
+        }
 
         #[cfg(unix)]
         {
@@ -120,8 +134,10 @@ impl CredentialStore for FileCredentialStore {
             let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
         }
 
-        fs::rename(&tmp_path, &self.path)
-            .map_err(|err| CoreError::Storage(format!("rename state failed: {err}")))?;
+        if let Err(err) = crate::trust_store::replace_file_atomic(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Storage(format!("rename state failed: {err}")));
+        }
         Ok(())
     }
 }
