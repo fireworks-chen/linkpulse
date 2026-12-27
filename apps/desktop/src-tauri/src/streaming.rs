@@ -14,7 +14,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use linkpulse_core::{
     compute_account_hash, compute_sas_code, fetch_lan_host_banner,
-    foundation::{NoopTransferSink, SessionLifecycleTracker, TransferSink, UnifiedRouteSelector},
+    foundation::{SessionLifecycleTracker, TransferSink, UnifiedRouteSelector},
     network::{classify_ipv4_addr, EndpointKind},
     poll_lan_pair_status, request_lan_pair, sas_envelope_context,
     storage::{CredentialStore, MemoryCredentialStore},
@@ -529,10 +529,187 @@ async fn shutdown_active_session(sess: ActiveStreamSession, cancel_host_if_owned
     }
 }
 
+/// Unified startup cleanup guard for a remote host session launched during `start_session`.
+///
+/// Tracks whether this startup attempt owns the host session (`owns_host_session`) and actually
+/// created a fresh host session via `/launch` (`fresh_host_launch`).
+///
+/// - Calling [`disarm`] transfers lifecycle ownership to `ActiveStreamSession` once committed.
+/// - Calling [`cleanup_now`] deterministically awaits remote `/cancel` iff
+///   `armed && owns_host_session && fresh_host_launch`.
+/// - Dropping while still armed (e.g. early `?`, panic, or cancelled parent future) automatically
+///   spawns remote `/cancel` on the current Tokio runtime so newly launched owned host sessions
+///   never leak, while `owns_host_session == false` (view-only) or resumed sessions are never killed.
+struct HostLaunchCleanupGuard<CancelFn>
+where
+    CancelFn: FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static,
+{
+    armed: bool,
+    owns_host_session: bool,
+    fresh_host_launch: bool,
+    cancel_fn: Option<CancelFn>,
+}
+
+impl<CancelFn> HostLaunchCleanupGuard<CancelFn>
+where
+    CancelFn: FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static,
+{
+    fn new(owns_host_session: bool, cancel_fn: CancelFn) -> Self {
+        Self {
+            armed: false,
+            owns_host_session,
+            fresh_host_launch: false,
+            cancel_fn: Some(cancel_fn),
+        }
+    }
+
+    fn mark_fresh_launch_started(&mut self) {
+        if self.owns_host_session {
+            self.fresh_host_launch = true;
+            self.armed = true;
+        }
+    }
+
+    fn mark_launch_succeeded(&mut self, resumed: bool) {
+        if self.owns_host_session && !resumed {
+            self.fresh_host_launch = true;
+            self.armed = true;
+        } else {
+            self.fresh_host_launch = false;
+            self.armed = false;
+        }
+    }
+
+    fn should_cancel(&self) -> bool {
+        self.armed && self.owns_host_session && self.fresh_host_launch
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.cancel_fn = None;
+    }
+
+    async fn cleanup_now(&mut self) {
+        if self.should_cancel() {
+            self.armed = false;
+            if let Some(cancel_fn) = self.cancel_fn.take() {
+                cancel_fn().await;
+            }
+        } else {
+            self.armed = false;
+            self.cancel_fn = None;
+        }
+    }
+}
+
+impl<CancelFn> Drop for HostLaunchCleanupGuard<CancelFn>
+where
+    CancelFn: FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static,
+{
+    fn drop(&mut self) {
+        if self.should_cancel() {
+            self.armed = false;
+            if let Some(cancel_fn) = self.cancel_fn.take() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(cancel_fn());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ViewOnlyToggleCommit {
+    Applied { view_only: bool, message: String },
+    Rejected(String),
+    Superseded,
+}
+
+/// Monotonic, serialized coordinator for runtime `ToggleViewOnly` transitions (Important #9).
+///
+/// Guarantees:
+/// - Every toggle receives a strictly monotonic sequence number (`seq`) synchronously.
+/// - Locking to `view_only = true` immediately sets `view_only_flag = true` synchronously.
+/// - Host persistence/verification RPCs and state commits are serialized under `commit_lock`,
+///   discarding any stale task (`seq != latest_seq`) before or after async execution so a slow
+///   unlock task can NEVER overwrite a newer lock-to-view-only request.
+/// - Enforces `session_permission_cap` so a view-only grant or local trust cap can NEVER be
+///   unlocked to control mode at runtime.
+struct ViewOnlyToggleCoordinator {
+    latest_seq: AtomicU64,
+    commit_lock: tokio::sync::Mutex<()>,
+    session_permission_cap: SessionPermission,
+}
+
+impl ViewOnlyToggleCoordinator {
+    fn new(session_permission_cap: SessionPermission) -> Self {
+        Self {
+            latest_seq: AtomicU64::new(0),
+            commit_lock: tokio::sync::Mutex::new(()),
+            session_permission_cap,
+        }
+    }
+
+    fn begin_toggle(&self, requested_view_only: bool, view_only_flag: &AtomicBool) -> u64 {
+        let seq = self.latest_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if requested_view_only {
+            view_only_flag.store(true, Ordering::Release);
+        }
+        seq
+    }
+
+    fn is_latest(&self, seq: u64) -> bool {
+        self.latest_seq.load(Ordering::Acquire) == seq
+    }
+
+    async fn commit_toggle<F, Fut>(
+        &self,
+        seq: u64,
+        requested_view_only: bool,
+        view_only_flag: &AtomicBool,
+        apply_fn: F,
+    ) -> ViewOnlyToggleCommit
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: Future<Output = Result<String, String>>,
+    {
+        let _guard = self.commit_lock.lock().await;
+        if !self.is_latest(seq) {
+            return ViewOnlyToggleCommit::Superseded;
+        }
+
+        if !requested_view_only && !self.session_permission_cap.input {
+            view_only_flag.store(true, Ordering::Release);
+            return ViewOnlyToggleCommit::Rejected(
+                "当前会话授权上限仅允许仅观看模式，禁止解除输入锁定".to_string(),
+            );
+        }
+
+        let res = apply_fn(requested_view_only).await;
+        if !self.is_latest(seq) {
+            return ViewOnlyToggleCommit::Superseded;
+        }
+
+        match res {
+            Ok(message) => {
+                view_only_flag.store(requested_view_only, Ordering::Release);
+                ViewOnlyToggleCommit::Applied {
+                    view_only: requested_view_only,
+                    message,
+                }
+            }
+            Err(err) => {
+                view_only_flag.store(true, Ordering::Release);
+                ViewOnlyToggleCommit::Rejected(err)
+            }
+        }
+    }
+}
+
 pub struct LiveStreamingController {
     identity: Arc<ClientIdentity>,
     credential_store: Arc<dyn CredentialStore>,
-    transfer_sink: Arc<dyn TransferSink>,
+    transfer_sink: Option<Arc<dyn TransferSink>>,
     route_selector: Arc<UnifiedRouteSelector>,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
     pending_attempt: Arc<Mutex<Option<Arc<AttemptCancelToken>>>>,
@@ -545,7 +722,7 @@ impl LiveStreamingController {
     pub fn new(
         identity: Arc<ClientIdentity>,
         credential_store: Arc<dyn CredentialStore>,
-        transfer_sink: Arc<dyn TransferSink>,
+        transfer_sink: Option<Arc<dyn TransferSink>>,
     ) -> Self {
         Self {
             identity,
@@ -560,11 +737,35 @@ impl LiveStreamingController {
 
     #[allow(dead_code)]
     pub fn from_identity(identity: Arc<ClientIdentity>) -> Self {
-        Self::new(
-            identity,
-            Arc::new(MemoryCredentialStore::default()),
-            Arc::new(NoopTransferSink),
-        )
+        Self::new(identity, Arc::new(MemoryCredentialStore::default()), None)
+    }
+
+    #[allow(dead_code)]
+    pub fn file_drop_enabled(&self) -> bool {
+        self.transfer_sink.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_pending_attempt(
+        &self,
+        target_device_id: &str,
+        target_spki: Option<&str>,
+    ) {
+        let token = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            target_device_id.to_string(),
+        ));
+        token.set_target_spki(target_spki.map(ToOwned::to_owned));
+        self.register_pending_attempt(token);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_test_pending_attempt_cancelled(&self) -> bool {
+        self.pending_attempt
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|t| t.is_cancelled()))
+            .unwrap_or(false)
     }
 
     #[allow(dead_code)]
@@ -866,6 +1067,13 @@ impl LiveStreamingController {
         let prepared_route = route_prep.route;
         let has_control_signaling = route_prep.has_control_signaling;
         let verified_grant = route_prep.verified_grant;
+        let grant_allowed_permissions = verified_grant.as_ref().map(|g| g.allowed_permissions);
+        let initial_effective_perm = route_prep.effective_permission;
+        if !initial_effective_perm.view {
+            let msg = "当前会话授权交集不允许观看该设备，已中止远程连接".to_string();
+            emitter.emit_ended(msg.clone(), None);
+            return Err(msg);
+        }
         emitter.bind_session(session_id);
 
         let host_ip = prepared_route.dial_host.clone();
@@ -1075,7 +1283,7 @@ impl LiveStreamingController {
                     &apollo,
                     &self.identity,
                     &local_host,
-                    &request,
+                    !initial_effective_perm.input,
                     &device_name,
                     &host_ip,
                     &prepared_route,
@@ -1302,21 +1510,50 @@ impl LiveStreamingController {
             return Err("远程会话在建立完成前已取消".to_string());
         }
 
-        // Security invariant (P0 pre-stream view-only / permission verification):
-        // Persist & verify via `HostControlContract::verify_client_permission` when targeting
-        // a host managed by `host_control`, and always verify live mTLS `server_info.permission`.
+        // Security invariant (Important #5 + P0 pre-stream view-only / permission verification):
+        // Intersect requested permissions, consumed Grant `allowed_permissions`, local TrustStore
+        // controller cap (when targeting local host), and host capability before persisting &
+        // verifying via `HostControlContract::verify_client_permission` and mTLS `server_info`.
         let host_support_level = host_banner.as_ref().map(|b| b.capabilities.support_level);
-        if let Some((local_client_uuid, always_vdisp)) = find_local_host_client_uuid_for_target(
+        let local_target_match = find_local_host_client_uuid_for_target(
             host_control.as_ref(),
             &verified_target_spki,
             &client_spki,
         )
-        .await
-        {
+        .await;
+        let local_trust_cap = if local_target_match.is_some() {
+            trust_store.controller_session_permission_cap(&client_spki)
+        } else {
+            None
+        };
+        let requested_perm = requested_session_permission(&request);
+        let mut session_permission_cap = compute_effective_session_permission(
+            SessionPermission::control_only(),
+            grant_allowed_permissions,
+            local_trust_cap,
+        );
+        if host_support_level == Some(HostSupportLevel::ViewOnlyHost) {
+            session_permission_cap =
+                session_permission_cap.intersect(&SessionPermission::view_only());
+        }
+        let effective_session_permission = compute_effective_session_permission(
+            requested_perm,
+            grant_allowed_permissions,
+            local_trust_cap,
+        )
+        .intersect(&session_permission_cap);
+        if !effective_session_permission.view {
+            let msg = "当前会话授权交集不允许观看目标设备，已中止远程连接".to_string();
+            emitter.emit_ended(msg.clone(), None);
+            return Err(msg);
+        }
+        let effective_requested_view_only = !effective_session_permission.input;
+
+        if let Some((local_client_uuid, always_vdisp)) = local_target_match {
             if let Err(err) = enforce_and_verify_host_client_permission(
                 host_control.as_ref(),
                 &local_client_uuid,
-                request.view_only,
+                effective_requested_view_only,
                 always_vdisp,
             )
             .await
@@ -1330,7 +1567,7 @@ impl LiveStreamingController {
         }
 
         let (effective_view_only, view_only_notice) = match verify_effective_view_only_from_engine(
-            request.view_only,
+            effective_requested_view_only,
             server_info.permission,
             host_support_level,
         ) {
@@ -1342,6 +1579,11 @@ impl LiveStreamingController {
         };
         if let Some(notice) = view_only_notice {
             emitter.emit_status("view_only", notice);
+        } else if !request.view_only && effective_requested_view_only {
+            emitter.emit_status(
+                "view_only",
+                "会话授权上限仅允许观看模式，已自动锁定为仅观看模式".to_string(),
+            );
         }
 
         emitter.emit_status(
@@ -1470,6 +1712,15 @@ impl LiveStreamingController {
             server_info.virtual_display_capable,
         );
 
+        let apollo_for_cleanup = apollo.clone();
+        let mut launch_cleanup_guard = HostLaunchCleanupGuard::new(owns_host_session, move || {
+            Box::pin(async move {
+                let _ = apollo_for_cleanup.cancel_session().await;
+            })
+        });
+        let fresh_launch_dispatched = Arc::new(AtomicBool::new(false));
+        let fresh_launch_dispatched_in_fut = Arc::clone(&fresh_launch_dispatched);
+
         let launch_fut = async {
             match launch_plan {
                 HostLaunchPlan::CancelAndLaunch => {
@@ -1483,9 +1734,13 @@ impl LiveStreamingController {
                     );
                     let _ = apollo.cancel_session().await;
                     tokio::time::sleep(Duration::from_millis(350)).await;
+                    fresh_launch_dispatched_in_fut.store(true, Ordering::Release);
                     apollo.launch(app_id, &stream_cfg, &rikey, rikey_id).await
                 }
                 HostLaunchPlan::LaunchOrResume => {
+                    if server_info.current_game == 0 {
+                        fresh_launch_dispatched_in_fut.store(true, Ordering::Release);
+                    }
                     match apollo
                         .launch_or_resume(app_id, &stream_cfg, &rikey, rikey_id)
                         .await
@@ -1500,6 +1755,7 @@ impl LiveStreamingController {
                             );
                             let _ = apollo.cancel_session().await;
                             tokio::time::sleep(Duration::from_millis(350)).await;
+                            fresh_launch_dispatched_in_fut.store(true, Ordering::Release);
                             apollo.launch(app_id, &stream_cfg, &rikey, rikey_id).await
                         }
                         Err(err) => Err(err),
@@ -1509,13 +1765,20 @@ impl LiveStreamingController {
         };
 
         let launch = match run_cancellable(&mut cancel_rx, launch_fut).await {
-            Ok(Ok(res)) => res,
+            Ok(Ok(res)) => {
+                launch_cleanup_guard.mark_launch_succeeded(res.resumed);
+                res
+            }
             Ok(Err(err)) => {
                 let msg = format!("启动远程桌面会话失败: {err}");
                 emitter.emit_ended(msg.clone(), None);
                 return Err(msg);
             }
             Err(()) => {
+                if fresh_launch_dispatched.load(Ordering::Acquire) {
+                    launch_cleanup_guard.mark_fresh_launch_started();
+                }
+                launch_cleanup_guard.cleanup_now().await;
                 emitter.emit_ended("远程会话在建立完成前已取消".to_string(), None);
                 return Err("远程会话在建立完成前已取消".to_string());
             }
@@ -1607,6 +1870,8 @@ impl LiveStreamingController {
             }
         });
 
+        let toggle_coordinator = Arc::new(ViewOnlyToggleCoordinator::new(session_permission_cap));
+        let toggle_coord_for_ctrl = Arc::clone(&toggle_coordinator);
         let active_for_ctrl = Arc::clone(&self.active);
         let audio_for_ctrl = Arc::clone(&audio_enabled);
         let view_only_for_ctrl = Arc::clone(&view_only_flag);
@@ -1649,16 +1914,20 @@ impl LiveStreamingController {
                     }
                 }
                 PlayerControlEvent::ToggleViewOnly(requested_view_only) => {
-                    // Security invariant (P0): NEVER unlock control locally without persisting
-                    // and verifying the permission on the host/engine first! When switching TO
-                    // view-only, lock local input immediately (fail-closed) while verifying host.
+                    // Security invariant (P0 + Important #9):
+                    // Assign a strictly monotonic sequence number synchronously; immediately lock
+                    // local input when switching TO view-only; serialize async host verification
+                    // and discard any superseded stale toggle so concurrent clicks can NEVER
+                    // overwrite the latest state or unlock control out of order.
+                    let toggle_seq =
+                        toggle_coord_for_ctrl.begin_toggle(requested_view_only, &view_only_for_ctrl);
                     if requested_view_only {
-                        view_only_for_ctrl.store(true, Ordering::Release);
                         if let Some(player) = player_for_ctrl.get().and_then(Weak::upgrade) {
                             player.set_view_only(true);
                         }
                     }
 
+                    let toggle_coord = Arc::clone(&toggle_coord_for_ctrl);
                     let view_only_slot = Arc::clone(&view_only_for_ctrl);
                     let player_weak_slot = Arc::clone(&player_for_ctrl);
                     let active_ref = Arc::clone(&active_for_ctrl);
@@ -1669,37 +1938,47 @@ impl LiveStreamingController {
                     let client_spki = client_spki_for_ctrl.clone();
 
                     tauri::async_runtime::spawn(async move {
-                        let toggle_res = apply_runtime_view_only_toggle(
-                            requested_view_only,
-                            hc.as_ref(),
-                            &apollo_ref,
-                            &target_spki,
-                            &client_spki,
-                            host_support_level,
-                        )
-                        .await;
+                        let commit = toggle_coord
+                            .commit_toggle(
+                                toggle_seq,
+                                requested_view_only,
+                                &view_only_slot,
+                                move |want_view_only| async move {
+                                    apply_runtime_view_only_toggle(
+                                        want_view_only,
+                                        hc.as_ref(),
+                                        &apollo_ref,
+                                        &target_spki,
+                                        &client_spki,
+                                        host_support_level,
+                                    )
+                                    .await
+                                },
+                            )
+                            .await;
 
-                        match toggle_res {
-                            Ok(msg) => {
-                                view_only_slot.store(requested_view_only, Ordering::Release);
+                        match commit {
+                            ViewOnlyToggleCommit::Superseded => {
+                                // A newer toggle superseded this task; do not touch UI/state.
+                            }
+                            ViewOnlyToggleCommit::Applied { view_only, message } => {
                                 if let Some(player) =
                                     player_weak_slot.get().and_then(Weak::upgrade)
                                 {
-                                    player.set_view_only(requested_view_only);
+                                    player.set_view_only(view_only);
                                 }
                                 if let Ok(mut guard) = active_ref.lock() {
                                     if let Some(sess) = guard.as_mut() {
                                         if sess.descriptor.session_id == session_id {
                                             // Only update UI descriptor; `sess.owns_host_session` stays immutable.
-                                            sess.descriptor.view_only = requested_view_only;
+                                            sess.descriptor.view_only = view_only;
                                         }
                                     }
                                 }
-                                emitter_toggle.emit_status("view_only", msg);
+                                emitter_toggle.emit_status("view_only", message);
                             }
-                            Err(err) => {
+                            ViewOnlyToggleCommit::Rejected(err) => {
                                 // Fail-closed: keep local input locked when verification fails.
-                                view_only_slot.store(true, Ordering::Release);
                                 if let Some(player) =
                                     player_weak_slot.get().and_then(Weak::upgrade)
                                 {
@@ -1806,76 +2085,81 @@ impl LiveStreamingController {
             }
         });
 
-        // Wire NativePlayerConfig.on_file_drop into DesktopState's unified TransferSink.
-        let transfer_sink_for_drop = Arc::clone(&self.transfer_sink);
-        let view_only_for_drop = Arc::clone(&view_only_flag);
-        let emitter_for_drop = emitter.clone();
-        let on_file_drop: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync> = Arc::new(move |paths| {
-            if paths.is_empty() {
-                return;
-            }
-            if !should_forward_input(&view_only_for_drop) {
-                emitter_for_drop.emit_status(
-                    "notice",
-                    "当前为仅观看模式，已禁止拖拽上传文件".to_string(),
-                );
-                return;
-            }
-            let requests = build_window_drop_transfer_requests(paths);
-            if requests.is_empty() {
-                return;
-            }
-            let sink = Arc::clone(&transfer_sink_for_drop);
-            let emitter_task = emitter_for_drop.clone();
-            tauri::async_runtime::spawn(async move {
-                for req in requests {
-                    let local_path = req.local_path.clone();
-                    match sink.enqueue(req).await {
-                        Ok(item) => {
-                            emitter_task.emit_status(
-                                "file_drop_enqueued",
-                                format!("已加入文件上传队列：{}", item.file_name),
-                            );
-                        }
-                        Err(err) => {
-                            tracing::info!(
-                                %local_path,
-                                error = %err,
-                                "Window file drop enqueue returned non-ready status"
-                            );
-                            emitter_task.emit_status(
-                                "notice",
-                                format!("拖拽文件暂未开始传输（{err}）"),
-                            );
-                        }
+        // Wire NativePlayerConfig.on_file_drop ONLY when a real TransferSink is enabled
+        // (pass `None` while placeholder `NoopTransferSink` is active so users never hit `Unsupported`).
+        let on_file_drop: Option<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>> = self
+            .transfer_sink
+            .as_ref()
+            .map(|active_sink| {
+                let transfer_sink_for_drop = Arc::clone(active_sink);
+                let view_only_for_drop = Arc::clone(&view_only_flag);
+                let emitter_for_drop = emitter.clone();
+                Arc::new(move |paths: Vec<PathBuf>| {
+                    if paths.is_empty() {
+                        return;
                     }
-                }
+                    if !should_forward_input(&view_only_for_drop) {
+                        emitter_for_drop.emit_status(
+                            "notice",
+                            "当前为仅观看模式，已禁止拖拽上传文件".to_string(),
+                        );
+                        return;
+                    }
+                    let requests = build_window_drop_transfer_requests(paths);
+                    if requests.is_empty() {
+                        return;
+                    }
+                    let sink = Arc::clone(&transfer_sink_for_drop);
+                    let emitter_task = emitter_for_drop.clone();
+                    tauri::async_runtime::spawn(async move {
+                        for req in requests {
+                            let local_path = req.local_path.clone();
+                            match sink.enqueue(req).await {
+                                Ok(item) => {
+                                    emitter_task.emit_status(
+                                        "file_drop_enqueued",
+                                        format!("已加入文件上传队列：{}", item.file_name),
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::info!(
+                                        %local_path,
+                                        error = %err,
+                                        "Window file drop enqueue returned non-ready status"
+                                    );
+                                    emitter_task.emit_status(
+                                        "notice",
+                                        format!("拖拽文件暂未开始传输（{err}）"),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }) as Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>
             });
-        });
 
         if cancel_token.is_cancelled() {
-            if owns_host_session && !launch.resumed {
-                let _ = apollo.cancel_session().await;
-            }
+            launch_cleanup_guard.cleanup_now().await;
             emitter.emit_ended("远程会话在建立完成前已取消".to_string(), None);
             return Err("远程会话在建立完成前已取消".to_string());
         }
 
-        let player = Arc::new(
-            NativePlayerWindow::open(NativePlayerConfig {
-                session_id,
-                device_name: device_name.clone(),
-                width: stream_cfg.width,
-                height: stream_cfg.height,
-                fps: stream_cfg.fps,
-                codec: native_codec,
-                view_only: effective_view_only,
-                virtual_display: stream_cfg.virtual_display,
-                on_input,
-                on_control,
-                on_file_drop: Some(on_file_drop),
-            })
-            .map_err(|err| {
+        let player = match NativePlayerWindow::open(NativePlayerConfig {
+            session_id,
+            device_name: device_name.clone(),
+            width: stream_cfg.width,
+            height: stream_cfg.height,
+            fps: stream_cfg.fps,
+            codec: native_codec,
+            view_only: effective_view_only,
+            virtual_display: stream_cfg.virtual_display,
+            on_input,
+            on_control,
+            on_file_drop,
+        }) {
+            Ok(win) => Arc::new(win),
+            Err(err) => {
+                launch_cleanup_guard.cleanup_now().await;
                 let msg = match err {
                     NativePlayerError::UnsupportedPlatform(_) => {
                         "当前平台的原生 GPU 串流窗口尚未就绪，请检查平台驱动或安装完整版客户端"
@@ -1884,9 +2168,9 @@ impl LiveStreamingController {
                     other => format!("创建原生 GPU 串流窗口失败: {other}"),
                 };
                 emitter.emit_ended(msg.clone(), None);
-                msg
-            })?,
-        );
+                return Err(msg);
+            }
+        };
         let _ = player_slot.set(Arc::downgrade(&player));
 
         let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {
@@ -1913,7 +2197,7 @@ impl LiveStreamingController {
         let server_info_owned = server_info.clone();
         let rtsp_url = launch.session_url.clone();
         let stream_cfg_for_start = stream_cfg.clone();
-        let started = tokio::task::spawn_blocking(move || {
+        let started = match tokio::task::spawn_blocking(move || {
             MoonlightSession::start(
                 &server_info_owned,
                 Some(&rtsp_url),
@@ -1926,16 +2210,24 @@ impl LiveStreamingController {
             )
         })
         .await
-        .map_err(|err| format!("启动串流线程异常: {err}"))?;
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let player_for_close = Arc::clone(&player);
+                let _ = tokio::task::spawn_blocking(move || player_for_close.close()).await;
+                launch_cleanup_guard.cleanup_now().await;
+                let msg = format!("启动串流线程异常: {err}");
+                emitter.emit_ended(msg.clone(), None);
+                return Err(msg);
+            }
+        };
 
         let moonlight = match started {
             Ok(session) => session,
             Err(err) => {
                 let player_for_close = Arc::clone(&player);
                 let _ = tokio::task::spawn_blocking(move || player_for_close.close()).await;
-                if owns_host_session && !launch.resumed {
-                    let _ = apollo.cancel_session().await;
-                }
+                launch_cleanup_guard.cleanup_now().await;
                 let hint = RecoveryHint {
                     signal: "connection_timeout",
                     action: "check_firewall_or_reconnect",
@@ -1964,9 +2256,7 @@ impl LiveStreamingController {
                 player_for_close.close();
             })
             .await;
-            if owns_host_session && !launch.resumed {
-                let _ = apollo.cancel_session().await;
-            }
+            launch_cleanup_guard.cleanup_now().await;
             emitter.emit_ended("远程会话在建立完成前已取消".to_string(), None);
             return Err("远程会话在建立完成前已取消".to_string());
         }
@@ -2079,6 +2369,7 @@ impl LiveStreamingController {
                     Some(candidate_session)
                 } else {
                     *guard = Some(candidate_session);
+                    launch_cleanup_guard.disarm();
                     None
                 }
             } else {
@@ -2087,7 +2378,8 @@ impl LiveStreamingController {
         };
 
         if let Some(sess) = aborted_session {
-            shutdown_active_session(sess, true).await;
+            shutdown_active_session(sess, false).await;
+            launch_cleanup_guard.cleanup_now().await;
             emitter.emit_ended("远程会话在建立完成前已取消".to_string(), None);
             return Err("远程会话在建立完成前已取消".to_string());
         }
@@ -2119,6 +2411,7 @@ struct VerifiedConsumedGrant {
     controller_spki_sha256: String,
     expires_at: DateTime<Utc>,
     proof_signature: String,
+    allowed_permissions: SessionPermission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2138,6 +2431,39 @@ struct PreparedSessionRoute {
     route: PreparedRoute,
     has_control_signaling: bool,
     verified_grant: Option<VerifiedConsumedGrant>,
+    effective_permission: SessionPermission,
+}
+
+fn requested_session_permission(request: &SessionRequest) -> SessionPermission {
+    let base = request.requested_permissions.unwrap_or_else(|| {
+        if request.view_only {
+            SessionPermission::view_only()
+        } else {
+            SessionPermission::control_only()
+        }
+    });
+    if request.view_only {
+        base.intersect(&SessionPermission::view_only())
+    } else {
+        base
+    }
+}
+
+/// Computes the effective session permission strictly as the intersection of:
+/// `requested ∩ grant_allowed (if present) ∩ local_trust_cap (if present)`.
+fn compute_effective_session_permission(
+    requested: SessionPermission,
+    grant_allowed: Option<SessionPermission>,
+    local_trust_cap: Option<SessionPermission>,
+) -> SessionPermission {
+    let mut effective = requested;
+    if let Some(grant_perm) = grant_allowed {
+        effective = effective.intersect(&grant_perm);
+    }
+    if let Some(cap) = local_trust_cap {
+        effective = effective.intersect(&cap);
+    }
+    effective
 }
 
 /// Computes the stricter effective [`RemoteAuthPolicy`] across controller local policy and
@@ -2157,12 +2483,53 @@ fn resolve_effective_auth_policy(
     }
 }
 
+/// Returns `true` ONLY for explicit network/transport connectivity unreachability errors,
+/// strictly excluding response parse/decode/JSON/TLS/protocol errors (Important #8).
+fn is_explicit_network_unreachable_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    let is_protocol_or_parse = reason.contains("解析")
+        || reason.contains("协议")
+        || lower.contains("decode")
+        || lower.contains("deserialize")
+        || lower.contains("json")
+        || lower.contains("invalid")
+        || lower.contains("protocol")
+        || lower.contains("tls")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("redirect")
+        || lower.contains("status")
+        || lower.contains("body");
+    if is_protocol_or_parse {
+        return false;
+    }
+
+    lower.contains("connection refused")
+        || lower.contains("connect")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dns")
+        || lower.contains("lookup")
+        || lower.contains("unreachable")
+        || lower.contains("host is down")
+        || lower.contains("no route")
+        || lower.contains("10061")
+        || lower.contains("10060")
+        || lower.contains("10051")
+        || lower.contains("11001")
+        || reason.contains("无法连接")
+        || reason.contains("连接超时")
+        || reason.contains("连接被拒绝")
+        || reason.contains("网络不可达")
+}
+
 /// Explicitly distinguishes Control Server network unreachability from server denial /
-/// expiration / policy conflicts.
+/// protocol parse error / expiration / policy conflicts.
 ///
-/// Security invariant (P0):
-/// - Explicit server rejection (`401`/`403`/`404`/`409`/`410`/any HTTP error), auth gate errors,
-///   unauthenticated errors, and invalid config NEVER fall back to LAN!
+/// Security invariant (P0 + Important #8):
+/// - Explicit server rejection (`401`/`403`/`404`/`409`/`410`/any HTTP error), response/JSON
+///   protocol parse errors, auth gate errors, unauthenticated errors, and invalid config NEVER
+///   fall back to LAN!
 /// - Under `RemoteAuthPolicy::SameAccountRequired`, even network unreachability MUST NOT fall
 ///   back to LAN!
 fn classify_session_grant_failure(
@@ -2171,6 +2538,11 @@ fn classify_session_grant_failure(
 ) -> GrantFallbackDecision {
     match err {
         CoreError::Network(reason) => {
+            if !is_explicit_network_unreachable_reason(reason) {
+                return GrantFallbackDecision::Reject(format!(
+                    "控制服务器响应解析或协议异常（禁止回退局域网）: {reason}"
+                ));
+            }
             if effective_policy == RemoteAuthPolicy::SameAccountRequired {
                 GrantFallbackDecision::Reject(format!(
                     "当前策略要求同账号强校验，但控制服务器网络不可达（禁止回退局域网直连）: {reason}"
@@ -2223,6 +2595,10 @@ struct ServerApiErrorBody {
     error: String,
 }
 
+fn is_reqwest_connect_unreachable(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout()
+}
+
 async fn consume_session_grant_http(
     server_url: &str,
     access_token: &str,
@@ -2235,7 +2611,7 @@ async fn consume_session_grant_http(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
-        .map_err(|err| CoreError::Network(err.to_string()))?;
+        .map_err(|err| CoreError::InvalidConfig(format!("初始化控制服务器 HTTP 客户端失败: {err}")))?;
 
     let resp = client
         .post(&url)
@@ -2246,14 +2622,23 @@ async fn consume_session_grant_http(
         })
         .send()
         .await
-        .map_err(|err| CoreError::Network(format!("无法连接控制服务器核销会话令牌: {err}")))?;
+        .map_err(|err| {
+            if is_reqwest_connect_unreachable(&err) {
+                CoreError::Network(format!("无法连接控制服务器核销会话令牌: {err}"))
+            } else {
+                CoreError::Transport(format!("控制服务器会话核销协议/传输异常: {err}"))
+            }
+        })?;
 
     let status = resp.status();
     if status.is_success() {
         return resp
             .json::<ConsumeSessionResponse>()
             .await
-            .map_err(|err| CoreError::Network(format!("解析会话核销响应失败: {err}")));
+            .map_err(|err| CoreError::Server {
+                status: status.as_u16(),
+                message: format!("控制服务器会话核销响应协议解析失败: {err}"),
+            });
     }
 
     let status_u16 = status.as_u16();
@@ -2486,13 +2871,22 @@ fn verify_remote_view_only_toggle(
         if host_support_level == Some(HostSupportLevel::ViewOnlyHost) {
             return Err("被控端当前仅支持仅观看模式（缺少辅助功能/输入控制权限），无法切换至完整控制".to_string());
         }
-        if let Some(bits) = live_permission_bits {
-            let actual = LinkPulsePermission::from_apollo_bits(bits);
-            if !actual.has_any_input() {
-                return Err(
-                    "被控端引擎未向本设备授予键鼠输入权限，无法解除仅观看锁定".to_string(),
-                );
-            }
+        // Fail-Closed (Important #9): if remote engine permission bits are missing/unknown,
+        // NEVER unlock input control.
+        let Some(bits) = live_permission_bits else {
+            return Err(
+                "被控端未返回有效权限位（远端权限未知），按 Fail-Closed 策略继续保持仅观看锁定"
+                    .to_string(),
+            );
+        };
+        let actual = LinkPulsePermission::from_apollo_bits(bits);
+        if !actual.view {
+            return Err("被控端引擎未授予观看权限，无法恢复控制模式".to_string());
+        }
+        if !actual.has_any_input() {
+            return Err(
+                "被控端引擎未向本设备授予键鼠输入权限，无法解除仅观看锁定".to_string(),
+            );
         }
         return Ok("已核验被控端引擎权限并恢复控制模式".to_string());
     }
@@ -2624,6 +3018,15 @@ async fn prepare_session_route(
                             }
                         }
 
+                        let grant_allowed = grant
+                            .allowed_permissions
+                            .intersect(&consumed.allowed_permissions);
+                        if !grant_allowed.view {
+                            return Err(
+                                "控制服务器核销的会话授权未包含观看权限，已拒绝连接".to_string()
+                            );
+                        }
+
                         session_id = grant.session_id;
                         has_control_signaling = true;
                         candidates.extend(grant.candidates.clone());
@@ -2634,6 +3037,7 @@ async fn prepare_session_route(
                             controller_spki_sha256: client_spki.to_string(),
                             expires_at: grant.expires_at,
                             proof_signature: format!("consumed:{}:{}", grant.session_id, client_spki),
+                            allowed_permissions: grant_allowed,
                         });
                     }
                     Err(consume_err) => {
@@ -2723,11 +3127,18 @@ async fn prepare_session_route(
         .await
         .map_err(|err| format!("无法为 {device_name} 准备可用连接路由: {err}"))?;
 
+    let effective_permission = compute_effective_session_permission(
+        requested_session_permission(request),
+        verified_grant.as_ref().map(|g| g.allowed_permissions),
+        None,
+    );
+
     Ok(PreparedSessionRoute {
         session_id,
         route: prepared,
         has_control_signaling,
         verified_grant,
+        effective_permission,
     })
 }
 
@@ -2890,7 +3301,7 @@ async fn run_lan_interactive_sas_pairing(
     apollo: &ApolloClient,
     identity: &Arc<ClientIdentity>,
     local_host: &linkpulse_proto::LocalHostState,
-    request: &SessionRequest,
+    effective_view_only: bool,
     device_name: &str,
     host_ip: &str,
     prepared_route: &PreparedRoute,
@@ -2902,7 +3313,7 @@ async fn run_lan_interactive_sas_pairing(
         .map_err(|err| format!("计算本机证书指纹失败: {err}"))?;
     let pair_request_id = Uuid::new_v4();
     let client_nonce = Uuid::new_v4().simple().to_string();
-    let requested_permission = if request.view_only {
+    let requested_permission = if effective_view_only {
         PermissionPreset::ViewOnly
     } else {
         PermissionPreset::FullControl
@@ -4121,6 +4532,7 @@ mod tests {
             controller_spki_sha256: spki.to_string(),
             expires_at: now + chrono::Duration::minutes(5),
             proof_signature: format!("consumed:{}:{spki}", valid_grant.session_id),
+            allowed_permissions: SessionPermission::control_only(),
         };
         assert_eq!(
             evaluate_session_with_auth_gate(
@@ -4500,7 +4912,7 @@ mod tests {
 
     #[tokio::test]
     async fn window_file_drop_builds_upload_requests_and_hooks_into_transfer_sink() {
-        use linkpulse_core::foundation::FoundationError;
+        use linkpulse_core::foundation::{FoundationError, NoopTransferSink};
         use linkpulse_proto::{TransferItem, TransferState};
 
         struct RecordingTransferSink {
@@ -4557,5 +4969,355 @@ mod tests {
         let item = sink.enqueue(requests[0].clone()).await.expect("enqueue");
         assert_eq!(item.file_name, "report.pdf");
         assert_eq!(sink.recorded.lock().unwrap().len(), 1);
+
+        // Minor #15: placeholder controller leaves file drop disabled (`None`), while attaching a
+        // real TransferSink enables `on_file_drop`.
+        let id = Arc::new(ClientIdentity::generate_ephemeral().expect("id"));
+        let placeholder_ctrl = LiveStreamingController::from_identity(Arc::clone(&id));
+        assert!(!placeholder_ctrl.file_drop_enabled());
+        let active_ctrl = LiveStreamingController::new(
+            id,
+            Arc::new(MemoryCredentialStore::default()),
+            Some(sink as Arc<dyn TransferSink>),
+        );
+        assert!(active_ctrl.file_drop_enabled());
+    }
+
+    #[tokio::test]
+    async fn consume_session_grant_protocol_parse_error_never_falls_back_to_lan() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let spki = "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sid = Uuid::new_v4();
+
+        // HTTP 200 with malformed JSON body -> protocol/parse error, MUST NOT fall back to LAN!
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let broken_body = r#"{"valid": true, "broken_json""#;
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                broken_body.len(),
+                broken_body
+            );
+            sock.write_all(http.as_bytes()).await.unwrap();
+        });
+
+        let err = consume_session_grant_http(
+            &format!("http://{addr}"),
+            "jwt-secret-1",
+            sid,
+            "lpg_tok",
+            spki,
+        )
+        .await
+        .expect_err("malformed 200 JSON must error");
+        assert!(
+            !matches!(err, CoreError::Network(_)),
+            "response JSON parse error must NOT be classified as CoreError::Network, got: {err:?}"
+        );
+        for policy in [
+            RemoteAuthPolicy::LanLocalTrust,
+            RemoteAuthPolicy::SameAccountPreferred,
+            RemoteAuthPolicy::SameAccountRequired,
+        ] {
+            assert!(
+                matches!(
+                    classify_session_grant_failure(&err, policy),
+                    GrantFallbackDecision::Reject(_)
+                ),
+                "parse error must NEVER fall back to LAN under policy {policy:?}"
+            );
+        }
+        srv.await.unwrap();
+
+        // Even if CoreError::Network wraps a decode/parse message from upstream, reject fallback!
+        let parse_wrapped = CoreError::Network("解析服务器响应失败: expected `,` or `}`".to_string());
+        assert!(matches!(
+            classify_session_grant_failure(&parse_wrapped, RemoteAuthPolicy::LanLocalTrust),
+            GrantFallbackDecision::Reject(_)
+        ));
+
+        // Genuine connection refused on an unbound closed loopback port IS classified as
+        // CoreError::Network and falls back only when SameAccountRequired is NOT active.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind temp");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+        let conn_err = consume_session_grant_http(
+            &format!("http://{closed_addr}"),
+            "jwt-secret-1",
+            sid,
+            "lpg_tok",
+            spki,
+        )
+        .await
+        .expect_err("closed port must fail");
+        assert!(
+            matches!(conn_err, CoreError::Network(_)),
+            "explicit connection refused must classify as CoreError::Network, got: {conn_err:?}"
+        );
+        assert_eq!(
+            classify_session_grant_failure(&conn_err, RemoteAuthPolicy::LanLocalTrust),
+            GrantFallbackDecision::AllowLanFallback
+        );
+        assert!(matches!(
+            classify_session_grant_failure(&conn_err, RemoteAuthPolicy::SameAccountRequired),
+            GrantFallbackDecision::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn remote_view_only_toggle_fails_closed_when_permission_bits_missing() {
+        // Missing/unknown remote permission bits MUST reject unlocking control mode even on FullHost.
+        assert!(
+            verify_remote_view_only_toggle(false, None, Some(HostSupportLevel::FullHost)).is_err(),
+            "missing permission bits must fail closed and refuse to unlock control"
+        );
+        assert!(
+            verify_remote_view_only_toggle(false, None, None).is_err(),
+            "unknown permission bits and unknown support level must refuse to unlock control"
+        );
+        // Switching TO view-only (tightening lock) remains permitted even when bits are missing.
+        assert!(verify_remote_view_only_toggle(true, None, None).is_ok());
+
+        // Explicit control bits on FullHost allow unlocking.
+        let control_bits = desired_media_permission(false).to_apollo_bits();
+        assert!(
+            verify_remote_view_only_toggle(false, Some(control_bits), Some(HostSupportLevel::FullHost))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn consumed_grant_permissions_intersect_with_requested_and_local_trust_cap() {
+        // Control requested, but consumed grant only allows view_only -> stays view_only!
+        let eff_view = compute_effective_session_permission(
+            SessionPermission::control_only(),
+            Some(SessionPermission::view_only()),
+            Some(SessionPermission::control_only()),
+        );
+        assert!(eff_view.view && !eff_view.input);
+
+        // Control requested + control grant, but local TrustStore caps at view_only -> stays view_only!
+        let eff_local_cap = compute_effective_session_permission(
+            SessionPermission::control_only(),
+            Some(SessionPermission::control_only()),
+            Some(SessionPermission::view_only()),
+        );
+        assert!(eff_local_cap.view && !eff_local_cap.input);
+
+        // View-only requested + control grant -> stays view_only!
+        let eff_req_view = compute_effective_session_permission(
+            SessionPermission::view_only(),
+            Some(SessionPermission::control_only()),
+            None,
+        );
+        assert!(eff_req_view.view && !eff_req_view.input);
+
+        // Revoked/deny_all grant -> view = false (aborts session)!
+        let eff_deny = compute_effective_session_permission(
+            SessionPermission::control_only(),
+            Some(SessionPermission::deny_all()),
+            None,
+        );
+        assert!(!eff_deny.view && !eff_deny.input);
+
+        // Both grant and request allow control -> control_only (tools remain disabled)!
+        let eff_ctrl = compute_effective_session_permission(
+            SessionPermission::control_only(),
+            Some(SessionPermission::control_only()),
+            None,
+        );
+        assert!(eff_ctrl.view && eff_ctrl.input && !eff_ctrl.tools.has_any());
+    }
+
+    #[tokio::test]
+    async fn view_only_toggle_coordinator_serializes_concurrent_toggles_and_prevents_stale_unlock() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        // 1. Slow unlock (seq=1) raced by newer lock-to-view-only (seq=2):
+        //    seq=1 MUST NOT overwrite seq=2 and unlock input!
+        let coord = Arc::new(ViewOnlyToggleCoordinator::new(
+            SessionPermission::control_only(),
+        ));
+        let view_only_flag = Arc::new(AtomicBool::new(true));
+        let started_t1 = Arc::new(Notify::new());
+        let release_t1 = Arc::new(Notify::new());
+        let host_state = Arc::new(Mutex::new(Vec::<bool>::new()));
+
+        let seq1 = coord.begin_toggle(false, &view_only_flag);
+        assert_eq!(seq1, 1);
+        // Unlocking must NOT prematurely clear `view_only_flag` before host verification.
+        assert!(view_only_flag.load(Ordering::Acquire));
+
+        let coord1 = Arc::clone(&coord);
+        let flag1 = Arc::clone(&view_only_flag);
+        let started_c = Arc::clone(&started_t1);
+        let release_c = Arc::clone(&release_t1);
+        let host_c1 = Arc::clone(&host_state);
+        let task1 = tokio::spawn(async move {
+            coord1
+                .commit_toggle(seq1, false, &flag1, move |want_vo| async move {
+                    started_c.notify_one();
+                    release_c.notified().await;
+                    host_c1.lock().unwrap().push(want_vo);
+                    Ok("unlocked".to_string())
+                })
+                .await
+        });
+
+        // Wait until task1 is inside the async host RPC holding commit_lock.
+        started_t1.notified().await;
+
+        // Enqueue seq2 = lock to view-only! Local flag must stay locked immediately.
+        let seq2 = coord.begin_toggle(true, &view_only_flag);
+        assert_eq!(seq2, 2);
+        assert!(view_only_flag.load(Ordering::Acquire));
+
+        let coord2 = Arc::clone(&coord);
+        let flag2 = Arc::clone(&view_only_flag);
+        let host_c2 = Arc::clone(&host_state);
+        let task2 = tokio::spawn(async move {
+            coord2
+                .commit_toggle(seq2, true, &flag2, move |want_vo| async move {
+                    host_c2.lock().unwrap().push(want_vo);
+                    Ok("locked".to_string())
+                })
+                .await
+        });
+
+        // Release slow task1 -> task1 finishes first, MUST see Superseded and NOT unlock flag!
+        release_t1.notify_one();
+        let res1 = task1.await.unwrap();
+        let res2 = task2.await.unwrap();
+
+        assert_eq!(res1, ViewOnlyToggleCommit::Superseded);
+        assert_eq!(
+            res2,
+            ViewOnlyToggleCommit::Applied {
+                view_only: true,
+                message: "locked".to_string(),
+            }
+        );
+        assert!(
+            view_only_flag.load(Ordering::Acquire),
+            "stale unlock task must NEVER overwrite newer view_only=true lock"
+        );
+        // Host RPCs executed serially in order: [false, true], leaving host locked in view_only.
+        assert_eq!(*host_state.lock().unwrap(), vec![false, true]);
+
+        // 2. View-only session permission cap blocks unlock Fail-Closed without invoking RPC!
+        let capped_coord = ViewOnlyToggleCoordinator::new(SessionPermission::view_only());
+        let capped_flag = AtomicBool::new(true);
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_c = Arc::clone(&rpc_calls);
+        let seq = capped_coord.begin_toggle(false, &capped_flag);
+        let capped_res = capped_coord
+            .commit_toggle(seq, false, &capped_flag, move |_| async move {
+                rpc_c.fetch_add(1, Ordering::SeqCst);
+                Ok("should not run".to_string())
+            })
+            .await;
+        assert!(matches!(capped_res, ViewOnlyToggleCommit::Rejected(_)));
+        assert!(capped_flag.load(Ordering::Acquire));
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn host_launch_cleanup_guard_cancels_only_owned_fresh_sessions_on_all_exit_paths() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Owned fresh launch (`owns=true, resumed=false`) -> explicit cleanup_now cancels once.
+        let cancels_1 = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&cancels_1);
+        let mut g1 = HostLaunchCleanupGuard::new(true, move || {
+            Box::pin(async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        g1.mark_launch_succeeded(false);
+        g1.cleanup_now().await;
+        drop(g1);
+        assert_eq!(cancels_1.load(Ordering::SeqCst), 1);
+
+        // 2. Owned fresh launch dropped without disarm (e.g. `?` or panic) -> Drop spawns cancel once.
+        let cancels_2 = Arc::new(AtomicUsize::new(0));
+        let notify_2 = Arc::new(tokio::sync::Notify::new());
+        let c2 = Arc::clone(&cancels_2);
+        let n2 = Arc::clone(&notify_2);
+        {
+            let mut g2 = HostLaunchCleanupGuard::new(true, move || {
+                Box::pin(async move {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    n2.notify_one();
+                })
+            });
+            g2.mark_launch_succeeded(false);
+            // Dropped here without calling disarm() or cleanup_now()
+        }
+        tokio::time::timeout(Duration::from_secs(2), notify_2.notified())
+            .await
+            .expect("Drop must spawn async /cancel for leaked owned fresh launch");
+        assert_eq!(cancels_2.load(Ordering::SeqCst), 1);
+
+        // 3. Owned fresh launch cancelled mid-flight (`mark_fresh_launch_started`) -> cancels once.
+        let cancels_3 = Arc::new(AtomicUsize::new(0));
+        let c3 = Arc::clone(&cancels_3);
+        let mut g3 = HostLaunchCleanupGuard::new(true, move || {
+            Box::pin(async move {
+                c3.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        g3.mark_fresh_launch_started();
+        g3.cleanup_now().await;
+        assert_eq!(cancels_3.load(Ordering::SeqCst), 1);
+
+        // 4. Disarmed owned fresh launch (committed into active session) -> 0 cancels.
+        let cancels_4 = Arc::new(AtomicUsize::new(0));
+        let c4 = Arc::clone(&cancels_4);
+        {
+            let mut g4 = HostLaunchCleanupGuard::new(true, move || {
+                Box::pin(async move {
+                    c4.fetch_add(1, Ordering::SeqCst);
+                })
+            });
+            g4.mark_launch_succeeded(false);
+            g4.disarm();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(cancels_4.load(Ordering::SeqCst), 0);
+
+        // 5. Owned resumed session (`resumed=true`) -> NEVER kills pre-existing host session (0 cancels).
+        let cancels_5 = Arc::new(AtomicUsize::new(0));
+        let c5 = Arc::clone(&cancels_5);
+        let mut g5 = HostLaunchCleanupGuard::new(true, move || {
+            Box::pin(async move {
+                c5.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        g5.mark_launch_succeeded(true);
+        g5.cleanup_now().await;
+        assert_eq!(cancels_5.load(Ordering::SeqCst), 0);
+
+        // 6. Non-owning view-only session (`owns=false`) -> NEVER kills host session (0 cancels).
+        let cancels_6 = Arc::new(AtomicUsize::new(0));
+        let c6 = Arc::clone(&cancels_6);
+        {
+            let mut g6 = HostLaunchCleanupGuard::new(false, move || {
+                Box::pin(async move {
+                    c6.fetch_add(1, Ordering::SeqCst);
+                })
+            });
+            g6.mark_fresh_launch_started();
+            g6.mark_launch_succeeded(false);
+            g6.cleanup_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(cancels_6.load(Ordering::SeqCst), 0);
     }
 }

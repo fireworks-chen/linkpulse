@@ -21,9 +21,10 @@ use std::{
 
 use chrono::Utc;
 use linkpulse_core::{
-    compute_spki_sha256_id_from_cert_pem, fetch_lan_host_banner,
+    compute_spki_sha256_id_from_cert_pem,
     foundation::{NoopTransferSink, TransferSink},
-    redeem_envelope_context, redeem_lan_trust_code,
+    lan_pair::{fetch_lan_host_banner_pinned, redeem_lan_trust_code_pinned},
+    redeem_envelope_context,
     storage::{CredentialStore, FileCredentialStore, PersistedState},
     AuthSessionState, CoreError, EngineConfig, EngineEvent, HostControlContract, HostControlError,
     LanPairIncomingEvent, LinkPulseEngine, OtpEnvelopeCipher, OtpEnvelopePayload, SecretVault,
@@ -31,11 +32,12 @@ use linkpulse_core::{
 };
 use linkpulse_player_native::NativeSessionDescriptor;
 use linkpulse_proto::{
-    AuthResponse, DeviceInfo, DeviceOs, HostDegradationCode, HostRuntimeStatus, LanPairDecision,
-    LanRedeemRequest, LanTrustCodeTicket, LinkPulsePermission, LocalHostState, PairedEngineClient,
-    PermissionKind, PermissionPreset, QrSessionConfirmResponse, QrSessionCreateResponse,
-    QrSessionStatusResponse, QualityPreset, RemoteAuthPolicy, SessionPermission, SessionRequest,
-    SignalingMessage, WakeDeviceResponse, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    AuthResponse, DeviceInfo, DeviceOs, HostDegradationCode, HostRuntimeStatus, HostSupportLevel,
+    LanPairDecision, LanRedeemRequest, LanTrustCodeTicket, LinkPulsePermission, LocalHostState,
+    PairedEngineClient, PermissionKind, PermissionPreset, QrSessionConfirmResponse,
+    QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset, RemoteAuthPolicy,
+    SessionPermission, SessionRequest, SignalingMessage, WakeDeviceResponse,
+    DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use linkpulse_stream::{ApolloClient, ClientIdentity};
 use serde::Serialize;
@@ -225,50 +227,63 @@ pub(crate) fn load_or_generate_vault_client_identity(
         .filter(|s| is_valid_client_unique_id(s));
     let existing_cert = fs::read_to_string(&cert_path).ok();
 
-    // 1. Primary path: load private key from OS Vault + public cert/uid from disk.
-    if let (Some(uid), Some(cert_pem)) = (existing_uid.as_ref(), existing_cert.as_ref()) {
-        if let Ok(Some(vault_key_bytes)) = vault.get_secret(VAULT_KEY_CLIENT_PRIVATE_KEY) {
-            if let Ok(key_pem) = String::from_utf8(vault_key_bytes) {
-                if let Ok(identity) =
-                    ClientIdentity::from_pem(uid.clone(), cert_pem.clone(), key_pem)
-                {
-                    scrub_legacy_plaintext_key_file(&legacy_key_path);
-                    return Ok(identity);
-                }
-            }
-        }
+    // 1. Primary path: strictly query OS Vault FIRST and fail closed on ANY vault error!
+    // Never fall back to reading legacy plaintext `client_key.pem` or regenerating a new identity
+    // when the OS Vault is locked, unreachable, or returns an error.
+    let vault_key = vault.get_secret(VAULT_KEY_CLIENT_PRIVATE_KEY).map_err(|err| {
+        format!("读取 OS Vault 客户端私钥失败（已按 Fail-Closed 中止，未回退明文或覆盖既有身份）: {err}")
+    })?;
+
+    if let Some(vault_key_bytes) = vault_key {
+        let (Some(uid), Some(cert_pem)) = (existing_uid, existing_cert) else {
+            return Err(
+                "OS Vault 中已存在客户端私钥，但本地 unique_id 或 client_cert.pem 缺失，为防止覆盖既有身份已中止"
+                    .to_string(),
+            );
+        };
+        let key_pem = String::from_utf8(vault_key_bytes).map_err(|err| {
+            format!("OS Vault 客户端私钥编码损坏（非有效 UTF-8 PEM），已中止以防覆盖既有身份: {err}")
+        })?;
+        let identity = ClientIdentity::from_pem(uid, cert_pem, key_pem).map_err(|err| {
+            format!("OS Vault 客户端私钥与本地证书不匹配或已损坏，已中止以防覆盖既有身份: {err}")
+        })?;
+        scrub_legacy_plaintext_key_file(&legacy_key_path);
+        return Ok(identity);
     }
 
-    // 2. One-time seamless migration from legacy plaintext `client_key.pem` -> OS Vault.
-    if let (Some(uid), Some(cert_pem)) = (existing_uid.as_ref(), existing_cert.as_ref()) {
-        if legacy_key_path.exists() {
-            if let Ok(legacy_key_pem) = fs::read_to_string(&legacy_key_path) {
-                if let Ok(identity) =
-                    ClientIdentity::from_pem(uid.clone(), cert_pem.clone(), legacy_key_pem.clone())
-                {
-                    vault
-                        .set_secret(VAULT_KEY_CLIENT_PRIVATE_KEY, legacy_key_pem.as_bytes())
-                        .map_err(|err| {
-                            format!("迁移客户端私钥至 OS Vault 失败: {err}")
-                        })?;
-                    let roundtrip = vault
-                        .get_secret(VAULT_KEY_CLIENT_PRIVATE_KEY)
-                        .map_err(|err| format!("回读校验 OS Vault 客户端私钥失败: {err}"))?;
-                    if roundtrip.as_deref() != Some(legacy_key_pem.as_bytes()) {
-                        return Err("OS Vault 客户端私钥迁移回读校验不一致".to_string());
-                    }
-                    scrub_legacy_plaintext_key_file(&legacy_key_path);
-                    tracing::info!(
-                        dir = %data_dir.display(),
-                        "Migrated legacy plaintext client_key.pem into OS SecretVault"
-                    );
-                    return Ok(identity);
-                }
-            }
+    // 2. Vault explicitly confirmed `Ok(None)`: one-time seamless migration from legacy plaintext
+    //    `client_key.pem` -> OS Vault. Fail closed if legacy key exists but cannot be parsed.
+    if legacy_key_path.exists() {
+        let (Some(uid), Some(cert_pem)) = (existing_uid.as_ref(), existing_cert.as_ref()) else {
+            return Err(
+                "检测到旧版明文私钥 client_key.pem，但缺少对应的 unique_id 或 client_cert.pem，已中止迁移以防覆盖既有身份"
+                    .to_string(),
+            );
+        };
+        let legacy_key_pem = fs::read_to_string(&legacy_key_path)
+            .map_err(|err| format!("读取旧版客户端私钥文件失败: {err}"))?;
+        let identity =
+            ClientIdentity::from_pem(uid.clone(), cert_pem.clone(), legacy_key_pem.clone())
+                .map_err(|err| format!("解析旧版客户端私钥或证书失败，已中止迁移以防覆盖: {err}"))?;
+        vault
+            .set_secret(VAULT_KEY_CLIENT_PRIVATE_KEY, legacy_key_pem.as_bytes())
+            .map_err(|err| format!("迁移客户端私钥至 OS Vault 失败: {err}"))?;
+        let roundtrip = vault
+            .get_secret(VAULT_KEY_CLIENT_PRIVATE_KEY)
+            .map_err(|err| format!("回读校验 OS Vault 客户端私钥失败: {err}"))?;
+        if roundtrip.as_deref() != Some(legacy_key_pem.as_bytes()) {
+            return Err("OS Vault 客户端私钥迁移回读校验不一致".to_string());
         }
+        scrub_legacy_plaintext_key_file(&legacy_key_path);
+        tracing::info!(
+            dir = %data_dir.display(),
+            "Migrated legacy plaintext client_key.pem into OS SecretVault"
+        );
+        return Ok(identity);
     }
 
-    // 3. Fresh RSA-2048 identity generation: private key goes ONLY to OS Vault, never disk.
+    // 3. Vault confirmed `Ok(None)` and no legacy plaintext key exists: generate fresh RSA-2048
+    //    identity with private key stored ONLY in OS Vault, never disk.
     let ephemeral = ClientIdentity::generate_ephemeral()
         .map_err(|err| format!("生成客户端 RSA-2048 身份证书失败: {err}"))?;
     let identity = if let Some(uid) = existing_uid {
@@ -569,13 +584,16 @@ async fn update_client_permission(
 struct RevokeAtomicFailure {
     message: String,
     isolated_status: Option<HostRuntimeStatus>,
+    disable_remote_requested: bool,
 }
 
 /// Atomic fail-closed revocation pipeline:
-/// 1. Synchronously removes all matching controller records via `TrustStore::remove_controller_by_spki()`.
-/// 2. Cancels associated active/pending desktop sessions.
+/// 1. Cancels and blocks associated active/pending desktop sessions FIRST.
+/// 2. Purges all matching controller records via `TrustStore::remove_controller_by_spki()`,
+///    recording any persistence error WITHOUT returning early.
 /// 3. Disconnects active media session on the host engine.
-/// 4. Revokes the client certificate on the host engine; if revocation fails, IMMEDIATELY invokes
+/// 4. Revokes the client certificate on the host engine.
+/// 5. If EITHER engine revocation OR TrustStore persistence failed, IMMEDIATELY invokes
 ///    `host_control.isolate_engine(...)` fail-closed and returns an explicit error.
 async fn revoke_client_atomic(
     uuid: &str,
@@ -588,6 +606,7 @@ async fn revoke_client_atomic(
         return Err(RevokeAtomicFailure {
             message: "无效的客户端标识".to_string(),
             isolated_status: None,
+            disable_remote_requested: false,
         });
     }
 
@@ -646,21 +665,26 @@ async fn revoke_client_atomic(
         }
     }
 
-    // Step 1: Synchronously purge local TrustStore BEFORE disconnecting or revoking engine cert.
-    for spki in &matched_spkis {
-        if let Err(err) = trust_store.remove_controller_by_spki(spki) {
-            return Err(RevokeAtomicFailure {
-                message: format!("同步清理本地信任库失败（spki={spki}）: {err}"),
-                isolated_status: None,
-            });
-        }
-    }
-
-    // Step 2: Cancel associated active or in-flight sessions.
+    // Step 1: Cancel & block associated active or in-flight sessions FIRST so traffic halts
+    // immediately even if TrustStore disk persistence later fails.
     if let Some(stream_ctrl) = streaming {
         let _ = stream_ctrl
             .stop_session_if_matching_peer(&matched_device_ids, &matched_spkis)
             .await;
+    }
+
+    // Step 2: Purge local TrustStore, recording any persistence failure WITHOUT returning early
+    // so disconnect_session, revoke_client, and Fail-Closed isolate_engine ALWAYS execute.
+    let mut trust_store_errors: Vec<String> = Vec::new();
+    for spki in &matched_spkis {
+        if let Err(err) = trust_store.remove_controller_by_spki(spki) {
+            tracing::error!(
+                %spki,
+                error = %err,
+                "Failed to persist TrustStore controller removal during revoke; continuing to disconnect/revoke/isolate fail-closed"
+            );
+            trust_store_errors.push(format!("spki={spki}: {err}"));
+        }
     }
 
     // Step 3: Disconnect active media session on the host engine.
@@ -675,15 +699,33 @@ async fn revoke_client_atomic(
         );
     }
 
-    // Step 4: Revoke engine client certificate; FAIL-CLOSED via isolate_engine on any error!
-    if let Err(revoke_err) = host_control.revoke_client(&resolved_engine_uuid).await {
-        let iso_reason = format!(
-            "revoke_client failed for {resolved_engine_uuid}: {revoke_err}"
-        );
+    // Step 4: Revoke engine client certificate.
+    let revoke_err = host_control
+        .revoke_client(&resolved_engine_uuid)
+        .await
+        .err()
+        .map(|err| err.to_string());
+
+    // Step 5: Fail-Closed isolation on EITHER engine revocation failure OR TrustStore write failure!
+    if revoke_err.is_some() || !trust_store_errors.is_empty() {
+        let mut reason_parts: Vec<String> = Vec::new();
+        let mut user_parts: Vec<String> = Vec::new();
+        if let Some(ref err) = revoke_err {
+            reason_parts.push(format!("revoke_client({resolved_engine_uuid}) failed: {err}"));
+            user_parts.push(format!("撤销被控引擎客户端证书失败（{err}）"));
+        }
+        if !trust_store_errors.is_empty() {
+            let joined = trust_store_errors.join("; ");
+            reason_parts.push(format!("TrustStore persistence failed: {joined}"));
+            user_parts.push(format!("本地信任库撤权持久化失败（{joined}）"));
+        }
+        let iso_reason = reason_parts.join("; ");
+        let failure_summary = user_parts.join("；");
+
         tracing::error!(
             uuid = %resolved_engine_uuid,
-            error = %revoke_err,
-            "Engine certificate revocation failed; triggering fail-closed isolate_engine()"
+            reason = %iso_reason,
+            "Revocation pipeline encountered critical failure; triggering fail-closed isolate_engine()"
         );
         match host_control.isolate_engine(&iso_reason).await {
             Ok(mut isolated_status) => {
@@ -691,17 +733,19 @@ async fn revoke_client_atomic(
                     Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure);
                 return Err(RevokeAtomicFailure {
                     message: format!(
-                        "撤销被控引擎客户端证书失败（{revoke_err}）；已立即触发 Fail-Closed 隔离并停止被控引擎以阻断未授权直连"
+                        "{failure_summary}；已立即触发 Fail-Closed 隔离并停止被控引擎以阻断未授权直连"
                     ),
                     isolated_status: Some(isolated_status),
+                    disable_remote_requested: true,
                 });
             }
             Err(iso_err) => {
                 return Err(RevokeAtomicFailure {
                     message: format!(
-                        "撤销被控引擎客户端证书失败（{revoke_err}），且 Fail-Closed 引擎隔离亦失败（{iso_err}），请立即手动停止本机被控服务"
+                        "{failure_summary}，且 Fail-Closed 引擎隔离亦失败（{iso_err}），请立即手动停止本机被控服务"
                     ),
                     isolated_status: None,
+                    disable_remote_requested: true,
                 });
             }
         }
@@ -726,9 +770,11 @@ async fn revoke_client(
     {
         Ok(()) => Ok(()),
         Err(failure) => {
-            if let Some(status) = failure.isolated_status {
+            if failure.disable_remote_requested {
                 let _ = state.engine.set_allow_remote(false).await;
                 let _ = state.engine.refresh_host_status().await;
+            }
+            if let Some(status) = failure.isolated_status {
                 let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
             }
             let _ = app_handle.emit("linkpulse://host-notice", &failure.message);
@@ -847,41 +893,63 @@ fn normalize_full_spki(raw: &str) -> Result<String, String> {
         return Err(format!("无效的主机证书指纹格式: {raw}"));
     };
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("主机证书指纹长度或字符无效: {raw}"));
+        return Err(format!("主机证书指纹长度或字符无效（要求完整 64 位 hex）: {raw}"));
     }
     Ok(norm)
 }
 
-fn spki_matches_expected_qr_prefix(full_spki: &str, expected_qr_prefix: &str) -> Result<bool, String> {
-    let norm_expected = expected_qr_prefix.trim().to_ascii_lowercase();
-    let hex_prefix = norm_expected
-        .strip_prefix("spki-")
-        .unwrap_or(&norm_expected);
-    if hex_prefix.len() < 8
-        || hex_prefix.len() > 64
-        || !hex_prefix.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(
-            "配对二维码中的主机证书指纹前缀过短或格式非法，已拒绝继续配对".to_string(),
-        );
+/// Resolves and strictly validates the **complete 64-hex SPKI SHA-256 fingerprint prior** required
+/// before opening a TLS 1.3 + ALPN `h2` connection to redeem a 6-digit trust code.
+///
+/// Security invariant (Critical #1):
+/// - Rejects missing SPKI priors and rejects truncated SPKI prefixes (< 64 hex chars).
+/// - If both QR `fp` and a local `TrustStore` pinned SPKI exist, they MUST match identically.
+fn resolve_pinned_spki_for_redeem(
+    expected_qr_spki: Option<&str>,
+    pinned_trust_spki: Option<&str>,
+) -> Result<String, String> {
+    let qr_norm = match expected_qr_spki.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(normalize_full_spki(raw).map_err(|_| {
+            "配对二维码中的主机证书指纹不完整或格式无效（必须为完整 64 位 spki-<64hex> 指纹），已拒绝发送信任码"
+                .to_string()
+        })?),
+        None => None,
+    };
+
+    let pinned_norm = match pinned_trust_spki.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(normalize_full_spki(raw)?),
+        None => None,
+    };
+
+    match (qr_norm, pinned_norm) {
+        (Some(qr), Some(pinned)) => {
+            if qr != pinned {
+                return Err(
+                    "配对二维码中的主机证书指纹与本地已固定信任记录不一致，疑似中间人攻击，已中止兑换信任码"
+                        .to_string(),
+                );
+            }
+            Ok(qr)
+        }
+        (Some(qr), None) => Ok(qr),
+        (None, Some(pinned)) => Ok(pinned),
+        (None, None) => Err(
+            "首次局域网配对必须携带完整的 64 位主机证书 SPKI 指纹（请扫描或粘贴完整 linkpulse://pair 二维码），未校验 TLS 指纹前禁止发送 6 位信任码"
+                .to_string(),
+        ),
     }
-    let full_hex = full_spki.strip_prefix("spki-").unwrap_or(full_spki);
-    Ok(full_hex.starts_with(hex_prefix))
 }
 
-/// Cryptographically validates target host SPKI identity BEFORE redeeming a 6-digit trust code.
-///
-/// Security invariant (P0): prevents leaking or burning a one-time 6-digit trust code to a LAN
-/// MITM by verifying:
-/// 1. Live TLS handshake certificate SPKI (`probed_tls_spki`) matches `:48191` banner SPKI;
-/// 2. If QR code carries `fp`, BOTH banner and live TLS SPKI match `expected_qr_spki` (>= 8 hex);
-/// 3. If the host is already trusted in `TrustStore`, live TLS SPKI matches the pinned SPKI.
+/// Cryptographically validates full 64-hex target host SPKI identity before redeeming a 6-digit
+/// trust code (strictly rejecting truncated prefixes, missing priors, or banner/TLS mismatches).
+#[cfg_attr(not(test), allow(dead_code))]
 fn verify_host_fingerprint_before_redeem(
     expected_qr_spki: Option<&str>,
     pinned_trust_spki: Option<&str>,
     banner_spki: &str,
     probed_tls_spki: &str,
 ) -> Result<String, String> {
+    let expected_prior = resolve_pinned_spki_for_redeem(expected_qr_spki, pinned_trust_spki)?;
     let norm_banner = normalize_full_spki(banner_spki)
         .map_err(|_| "目标主机广播的证书指纹无效，已中止配对".to_string())?;
     let norm_probed = normalize_full_spki(probed_tls_spki)
@@ -894,21 +962,11 @@ fn verify_host_fingerprint_before_redeem(
         );
     }
 
-    if let Some(qr_fp) = expected_qr_spki {
-        if !spki_matches_expected_qr_prefix(&norm_probed, qr_fp)? {
-            return Err(
-                "目标主机 TLS 证书指纹与二维码不匹配，已中止配对（未发送 6 位信任码）".to_string(),
-            );
-        }
-    }
-
-    if let Some(pinned) = pinned_trust_spki {
-        let norm_pinned = normalize_full_spki(pinned)?;
-        if norm_probed != norm_pinned {
-            return Err(
-                "目标主机 TLS 证书指纹与本地已固定信任记录不匹配，已中止兑换信任码".to_string(),
-            );
-        }
+    if norm_probed != expected_prior {
+        return Err(
+            "目标主机 TLS 证书指纹与预期 64 位 SPKI 指纹先验不匹配，已中止配对（未发送 6 位信任码）"
+                .to_string(),
+        );
     }
 
     Ok(norm_probed)
@@ -924,6 +982,119 @@ fn validate_redeem_otp_payload(otp: &OtpEnvelopePayload) -> Result<(), String> {
     Ok(())
 }
 
+fn lookup_existing_pinned_spki_for_redeem(
+    trust_store: &TrustStore,
+    parsed: &ParsedPairInput,
+) -> Option<String> {
+    if let Some(ref host_id) = parsed.host_device_id {
+        if let Some(rec) = trust_store.get_host(host_id) {
+            if !rec.spki_sha256.trim().is_empty() {
+                return Some(rec.spki_sha256);
+            }
+        }
+    }
+    let matches: Vec<String> = trust_store
+        .list_hosts()
+        .into_iter()
+        .filter(|h| {
+            h.last_known_addr.as_deref().is_some_and(|addr| {
+                split_host_and_port(addr, DEFAULT_LINKPULSE_LAN_CTRL_PORT)
+                    .0
+                    .eq_ignore_ascii_case(&parsed.host)
+            }) && !h.spki_sha256.trim().is_empty()
+        })
+        .map(|h| h.spki_sha256)
+        .collect();
+    if matches.len() == 1 {
+        return matches.into_iter().next();
+    }
+    None
+}
+
+async fn execute_pinned_lan_redeem(
+    target_addr: Option<&str>,
+    code: &str,
+    trust_store: &TrustStore,
+    local_device_id: &str,
+    local_device_name: &str,
+    identity: &ClientIdentity,
+) -> Result<(ParsedPairInput, String, DeviceOs, linkpulse_proto::LanRedeemResponse), String> {
+    let parsed = parse_pair_input(target_addr, code)?;
+    let cert_pem = identity.cert_pem().to_string();
+    let client_spki = identity
+        .spki_sha256()
+        .map_err(|err| format!("计算本机证书指纹失败: {err}"))?;
+
+    let existing_pinned_spki = lookup_existing_pinned_spki_for_redeem(trust_store, &parsed);
+    let expected_spki = resolve_pinned_spki_for_redeem(
+        parsed.expected_spki.as_deref(),
+        existing_pinned_spki.as_deref(),
+    )?;
+
+    // Security invariant (Critical #1): verify the pairing server's TLS 1.3 + ALPN `h2`
+    // certificate SPKI in constant time BEFORE transmitting a single byte of the 6-digit trust code.
+    // Never fall back to plaintext HTTP `fetch_lan_host_banner` or `redeem_lan_trust_code`.
+    let banner = fetch_lan_host_banner_pinned(&parsed.host, parsed.lan_ctrl_port, &expected_spki)
+        .await
+        .map_err(|err| {
+            format!("通过 TLS 1.3 指纹先验获取目标主机配对信息失败（未发送信任码）: {err}")
+        })?;
+
+    if let Some(existing) = trust_store.get_host(&banner.device_id) {
+        if !existing.spki_sha256.trim().is_empty() {
+            let norm_existing = normalize_full_spki(&existing.spki_sha256)?;
+            if norm_existing != expected_spki {
+                return Err(
+                    "目标主机 TLS 证书指纹与本地已固定信任记录不匹配，已中止兑换信任码（未发送 6 位信任码）"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let req_body = LanRedeemRequest {
+        code: parsed.code.clone(),
+        client_device_id: local_device_id.to_string(),
+        client_name: local_device_name.to_string(),
+        client_os: current_device_os(),
+        client_spki_sha256: client_spki,
+        client_cert_pem: cert_pem,
+        account_assertion: None,
+    };
+
+    let redeemed = redeem_lan_trust_code_pinned(
+        &parsed.host,
+        parsed.lan_ctrl_port,
+        &expected_spki,
+        &req_body,
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+
+    let redeemed_spki = normalize_full_spki(&redeemed.host_spki_sha256)
+        .map_err(|_| "配对响应返回的证书指纹格式无效，已中止配对".to_string())?;
+    if redeemed_spki != expected_spki {
+        return Err(
+            "配对兑换响应的主机证书指纹与 TLS 1.3 握手先验指纹不一致，已中止配对以防中间人攻击"
+                .to_string(),
+        );
+    }
+
+    if let Some(existing) = trust_store.get_host(&redeemed.host_device_id) {
+        if !existing.spki_sha256.trim().is_empty() {
+            let norm_existing = normalize_full_spki(&existing.spki_sha256)?;
+            if norm_existing != expected_spki {
+                return Err(
+                    "目标设备 ID 对应的本地已固定信任指纹与本次配对指纹不一致，已中止配对"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok((parsed, expected_spki, banner.os, redeemed))
+}
+
 #[tauri::command]
 async fn redeem_lan_pair_code(
     target_addr: Option<String>,
@@ -931,80 +1102,21 @@ async fn redeem_lan_pair_code(
     app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<TrustedHostRecord, String> {
-    let parsed = parse_pair_input(target_addr.as_deref(), &code)?;
     let local = state.engine.local_host_state();
     let identity = state.streaming.client_identity();
-    let cert_pem = identity.cert_pem().to_string();
     let client_spki = identity
         .spki_sha256()
         .map_err(|err| format!("计算本机证书指纹失败: {err}"))?;
 
-    // Security invariant (P0): Fetch host banner AND cryptographically probe live TLS server SPKI
-    // BEFORE transmitting the 6-digit trust code to `/lp/v1/pair/redeem`.
-    let banner = fetch_lan_host_banner(&parsed.host, parsed.lan_ctrl_port)
-        .await
-        .map_err(|err| format!("无法获取目标主机配对信息与证书指纹（已中止兑换）: {err}"))?;
-
-    let existing_pinned_spki = state
-        .trust_store
-        .get_host(&banner.device_id)
-        .map(|h| h.spki_sha256)
-        .filter(|s| !s.trim().is_empty());
-
-    // Early QR prefix validation before even opening a TLS probe socket.
-    if let Some(expected_fp) = parsed.expected_spki.as_deref() {
-        let norm_banner = normalize_full_spki(&banner.host_spki_sha256)
-            .map_err(|_| "目标主机尚未生成有效证书指纹，已中止兑换".to_string())?;
-        if !spki_matches_expected_qr_prefix(&norm_banner, expected_fp)? {
-            return Err("目标主机证书指纹与二维码不匹配，已中止配对以防中间人攻击".to_string());
-        }
-    }
-
-    let probe_apollo = ApolloClient::new(
-        &parsed.host,
-        banner.stream_http_port,
-        banner.stream_https_port,
-        (*identity).clone(),
+    let (parsed, pre_verified_spki, host_os, redeemed) = execute_pinned_lan_redeem(
+        target_addr.as_deref(),
+        &code,
+        &state.trust_store,
+        &local.device_id,
+        &local.device_name,
+        identity.as_ref(),
     )
-    .map_err(|err| format!("初始化主机指纹探测客户端失败: {err}"))?
-    .with_device_name(&local.device_name);
-
-    let (probed_tls_spki, _probed_cert_pem) = probe_apollo
-        .probe_unpaired_server_spki()
-        .await
-        .map_err(|err| {
-            format!("兑换信任码前校验目标主机 TLS 证书指纹失败（未发送信任码）: {err}")
-        })?;
-
-    let pre_verified_spki = verify_host_fingerprint_before_redeem(
-        parsed.expected_spki.as_deref(),
-        existing_pinned_spki.as_deref(),
-        &banner.host_spki_sha256,
-        &probed_tls_spki,
-    )?;
-
-    let req_body = LanRedeemRequest {
-        code: parsed.code.clone(),
-        client_device_id: local.device_id,
-        client_name: local.device_name.clone(),
-        client_os: current_device_os(),
-        client_spki_sha256: client_spki.clone(),
-        client_cert_pem: cert_pem,
-        account_assertion: None,
-    };
-
-    let redeemed = redeem_lan_trust_code(&parsed.host, parsed.lan_ctrl_port, &req_body)
-        .await
-        .map_err(|err| err.to_string())?;
-
-    let redeemed_spki = normalize_full_spki(&redeemed.host_spki_sha256)
-        .map_err(|_| "配对响应返回的证书指纹格式无效，已中止配对".to_string())?;
-    if redeemed_spki != pre_verified_spki {
-        return Err(
-            "配对兑换响应的主机证书指纹与预校验 TLS 指纹不一致，已中止配对以防中间人攻击"
-                .to_string(),
-        );
-    }
+    .await?;
 
     // Unseal the one-time OTP envelope using production RSA-OAEP-SHA256 + AES-256-GCM
     // (strictly rejecting weak legacy algorithms) and execute real mTLS pairing.
@@ -1040,7 +1152,6 @@ async fn redeem_lan_pair_code(
         return Err("mTLS 证书配对完成后的主机指纹与预校验指纹不一致，已中止信任落盘".to_string());
     }
 
-    let host_os = banner.os;
     let existing_mac = state
         .engine
         .devices()
@@ -1245,10 +1356,20 @@ fn resolve_engine_config(app: &tauri::App) -> EngineConfig {
 const SILENT_PAIR_SPKI_TTL: Duration = Duration::from_secs(300);
 const MAX_SILENT_PAIR_SPKI_ENTRIES: usize = 64;
 
-fn record_silent_pair_spki(
-    cache: &Mutex<HashMap<Uuid, (String, Instant)>>,
+#[derive(Debug, Clone)]
+struct SilentPairPendingEntry {
+    spki_sha256: String,
+    grant_allowed_permissions: Option<SessionPermission>,
+    requested_permissions: Option<SessionPermission>,
+    recorded_at: Instant,
+}
+
+fn record_silent_pair_entry(
+    cache: &Mutex<HashMap<Uuid, SilentPairPendingEntry>>,
     session_id: Uuid,
     client_cert_pem: &str,
+    grant_allowed_permissions: Option<SessionPermission>,
+    requested_permissions: Option<SessionPermission>,
 ) {
     let Ok(spki) = compute_spki_sha256_id_from_cert_pem(client_cert_pem) else {
         tracing::warn!(
@@ -1261,27 +1382,198 @@ fn record_silent_pair_spki(
         return;
     };
     let now = Instant::now();
-    guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= SILENT_PAIR_SPKI_TTL);
+    guard.retain(|_, entry| now.saturating_duration_since(entry.recorded_at) <= SILENT_PAIR_SPKI_TTL);
     if guard.len() >= MAX_SILENT_PAIR_SPKI_ENTRIES {
         if let Some(oldest_key) = guard
             .iter()
-            .min_by_key(|(_, (_, ts))| *ts)
+            .min_by_key(|(_, entry)| entry.recorded_at)
             .map(|(k, _)| *k)
         {
             guard.remove(&oldest_key);
         }
     }
-    guard.insert(session_id, (spki, now));
+    guard.insert(
+        session_id,
+        SilentPairPendingEntry {
+            spki_sha256: spki,
+            grant_allowed_permissions,
+            requested_permissions,
+            recorded_at: now,
+        },
+    );
 }
 
-fn take_silent_pair_spki(
-    cache: &Mutex<HashMap<Uuid, (String, Instant)>>,
+fn take_silent_pair_entry(
+    cache: &Mutex<HashMap<Uuid, SilentPairPendingEntry>>,
     session_id: Uuid,
-) -> Option<String> {
+) -> Option<SilentPairPendingEntry> {
     let mut guard = cache.lock().ok()?;
     let now = Instant::now();
-    guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= SILENT_PAIR_SPKI_TTL);
-    guard.remove(&session_id).map(|(spki, _)| spki)
+    guard.retain(|_, entry| now.saturating_duration_since(entry.recorded_at) <= SILENT_PAIR_SPKI_TTL);
+    guard.remove(&session_id)
+}
+
+/// Resolves the fail-closed media permission for same-account post-pair promotion by intersecting:
+/// 1. Least-privilege ceiling (`SessionPermission::control_only()` — never `server_cmd`/engine `file_transfer`),
+/// 2. Grant-allowed permissions (defaults Fail-Closed to `SessionPermission::view_only()` when
+///    explicit grant scope is absent so a view-only grant can NEVER be escalated to control),
+/// 3. Requested session permissions (if present),
+/// 4. Local `TrustStore` controller permission ceiling (if already present),
+/// 5. Host runtime capability (`HostSupportLevel::ViewOnlyHost` caps to `view_only()`).
+fn resolve_same_account_promotion_permission(
+    grant_allowed: Option<SessionPermission>,
+    requested: Option<SessionPermission>,
+    local_trust_cap: Option<SessionPermission>,
+    host_support_level: Option<HostSupportLevel>,
+) -> SessionPermission {
+    let mut effective = SessionPermission::control_only();
+    let grant_scope = grant_allowed.unwrap_or_else(SessionPermission::view_only);
+    effective = effective.intersect(&grant_scope);
+    if let Some(req) = requested {
+        effective = effective.intersect(&req);
+    }
+    if let Some(cap) = local_trust_cap {
+        effective = effective.intersect(&cap);
+    }
+    if host_support_level == Some(HostSupportLevel::ViewOnlyHost) {
+        effective = effective.intersect(&SessionPermission::view_only());
+    }
+    effective
+}
+
+#[derive(Debug)]
+struct SilentPairPinOutcome {
+    success: bool,
+    error: Option<String>,
+    accepted_entry: Option<SilentPairPendingEntry>,
+    known_engine_uuid: Option<String>,
+}
+
+/// Handles an incoming `SilentPairPinRequested` strictly Fail-Closed (Critical #4):
+/// - If `silent_pair_spkis` has NO matching expected SPKI entry for `session_id` (missing,
+///   expired, invalid cert, or already consumed), IMMEDIATELY rejects WITHOUT submitting the PIN!
+/// - Rejects when `allow_remote == false`.
+async fn process_silent_pair_pin_request(
+    cache: &Mutex<HashMap<Uuid, SilentPairPendingEntry>>,
+    session_id: Uuid,
+    pin: &str,
+    client_name: &str,
+    allow_remote: bool,
+    trust_store: &TrustStore,
+    host_control: &dyn HostControlContract,
+) -> SilentPairPinOutcome {
+    let Some(pending) = take_silent_pair_entry(cache, session_id) else {
+        tracing::warn!(
+            %session_id,
+            %client_name,
+            "Rejected SilentPairPinRequested: no matching expected SPKI recorded for session_id"
+        );
+        return SilentPairPinOutcome {
+            success: false,
+            error: Some(
+                "未找到与本次会话匹配的预期客户端证书指纹，已拒绝静默配对提交 PIN".to_string(),
+            ),
+            accepted_entry: None,
+            known_engine_uuid: None,
+        };
+    };
+
+    if !allow_remote {
+        return SilentPairPinOutcome {
+            success: false,
+            error: Some("目标设备已关闭「允许本机被远程」".to_string()),
+            accepted_entry: None,
+            known_engine_uuid: None,
+        };
+    }
+
+    let known_engine_uuid = trust_store
+        .get_controller_by_spki(&pending.spki_sha256)
+        .and_then(|rec| rec.engine_client_uuid)
+        .filter(|u| !u.trim().is_empty());
+
+    match host_control.submit_engine_pin(pin, client_name).await {
+        Ok(()) => SilentPairPinOutcome {
+            success: true,
+            error: None,
+            accepted_entry: Some(pending),
+            known_engine_uuid,
+        },
+        Err(err) => SilentPairPinOutcome {
+            success: false,
+            error: Some(err.to_string()),
+            accepted_entry: None,
+            known_engine_uuid: None,
+        },
+    }
+}
+
+/// Promotes and verifies a newly same-account-paired engine client strictly by exact verified SPKI
+/// or known engine UUID, applying the intersected permission (never unconditionally escalating to
+/// `control_only`) and verifying read-back via `verify_client_permission`.
+async fn promote_and_verify_same_account_client(
+    host_control: &dyn HostControlContract,
+    trust_store: &TrustStore,
+    pending: &SilentPairPendingEntry,
+    known_engine_uuid: Option<&str>,
+) -> Result<Option<LinkPulsePermission>, String> {
+    let clients = host_control
+        .list_clients()
+        .await
+        .map_err(|err| format!("查询被控引擎客户端列表失败: {err}"))?;
+    let Some(matched) = find_client_for_same_account_promotion(
+        &clients,
+        Some(&pending.spki_sha256),
+        known_engine_uuid,
+    ) else {
+        return Ok(None);
+    };
+
+    let local_trust_cap = trust_store.controller_session_permission_cap(&pending.spki_sha256);
+    let host_support_level = host_control
+        .status()
+        .await
+        .ok()
+        .map(|st| st.capabilities.support_level);
+    let effective = resolve_same_account_promotion_permission(
+        pending.grant_allowed_permissions,
+        pending.requested_permissions,
+        local_trust_cap,
+        host_support_level,
+    );
+    let target_perm = effective.to_media_permission();
+    let always_vdisp = trust_store
+        .get_controller_by_spki(&pending.spki_sha256)
+        .map(|rec| rec.always_use_virtual_display)
+        .unwrap_or(false);
+
+    host_control
+        .update_client_permission(&matched.uuid, target_perm, always_vdisp)
+        .await
+        .map_err(|err| format!("写入同账号配对客户端权限失败: {err}"))?;
+
+    let verified = host_control
+        .verify_client_permission(&matched.uuid, target_perm)
+        .await
+        .map_err(|err| format!("核验同账号配对客户端权限落盘状态失败: {err}"))?;
+    if !verified {
+        return Err("同账号配对客户端权限落盘核验返回 false".to_string());
+    }
+
+    if let Some(mut rec) = trust_store.get_controller_by_spki(&pending.spki_sha256) {
+        rec.engine_client_uuid = Some(matched.uuid.clone());
+        rec.permission = target_perm;
+        rec.last_seen_at = Some(Utc::now());
+        let _ = trust_store.upsert_controller(rec);
+    }
+
+    tracing::info!(
+        uuid = %matched.uuid,
+        spki = ?matched.spki_sha256,
+        view_only = target_perm.is_view_only(),
+        "Applied intersected same-account paired client permission and verified read-back"
+    );
+    Ok(Some(target_perm))
 }
 
 /// Strictly selects a paired engine client for same-account post-pair permission promotion.
@@ -1372,6 +1664,7 @@ fn current_device_os() -> DeviceOs {
 }
 
 struct ParsedPairInput {
+    host_device_id: Option<String>,
     host: String,
     lan_ctrl_port: u16,
     code: String,
@@ -1381,6 +1674,7 @@ struct ParsedPairInput {
 fn parse_pair_input(target_addr: Option<&str>, raw_code: &str) -> Result<ParsedPairInput, String> {
     let trimmed_code = raw_code.trim();
     if let Some(query) = trimmed_code.strip_prefix("linkpulse://pair?") {
+        let mut host_device_id = None;
         let mut ip = None;
         let mut cp = DEFAULT_LINKPULSE_LAN_CTRL_PORT;
         let mut code = None;
@@ -1389,6 +1683,7 @@ fn parse_pair_input(target_addr: Option<&str>, raw_code: &str) -> Result<ParsedP
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 match k {
+                    "id" if !v.trim().is_empty() => host_device_id = Some(v.trim().to_string()),
                     "host" | "ip" if !v.trim().is_empty() => ip = Some(v.trim().to_string()),
                     "port" | "cp" => {
                         if let Ok(port) = v.trim().parse::<u16>() {
@@ -1411,6 +1706,7 @@ fn parse_pair_input(target_addr: Option<&str>, raw_code: &str) -> Result<ParsedP
             code.ok_or_else(|| "配对二维码中缺少 6 位信任码".to_string())?;
 
         return Ok(ParsedPairInput {
+            host_device_id,
             host,
             lan_ctrl_port: cp,
             code: final_code,
@@ -1430,11 +1726,21 @@ fn parse_pair_input(target_addr: Option<&str>, raw_code: &str) -> Result<ParsedP
 
     let (host, port) = split_host_and_port(raw_target, DEFAULT_LINKPULSE_LAN_CTRL_PORT);
     Ok(ParsedPairInput {
+        host_device_id: None,
         host,
         lan_ctrl_port: port,
         code: digits,
         expected_spki: None,
     })
+}
+
+/// Builds the desktop `TransferSink` wiring:
+/// - Keeps `DesktopState.transfer_sink` populated (`NoopTransferSink`) ready for Wave 2 activation;
+/// - Passes `None` to `LiveStreamingController` while the placeholder sink is active so
+///   `NativePlayerConfig.on_file_drop` stays `None` and never exposes a broken drop target.
+fn build_desktop_transfer_wiring() -> (Arc<dyn TransferSink>, Option<Arc<dyn TransferSink>>) {
+    let state_sink: Arc<dyn TransferSink> = Arc::new(NoopTransferSink);
+    (state_sink, None)
 }
 
 fn split_host_and_port(raw: &str, default_port: u16) -> (String, u16) {
@@ -1507,11 +1813,11 @@ pub fn run() {
                 Arc::clone(&credential_store),
             ))
             .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
-            let transfer_sink: Arc<dyn TransferSink> = Arc::new(NoopTransferSink);
+            let (transfer_sink, active_file_drop_sink) = build_desktop_transfer_wiring();
             let streaming = Arc::new(LiveStreamingController::new(
                 client_identity,
                 credential_store,
-                Arc::clone(&transfer_sink),
+                active_file_drop_sink,
             ));
             let trust_store = engine.trust_store();
 
@@ -1544,7 +1850,7 @@ pub fn run() {
             let engine_for_events = Arc::clone(&engine);
             let host_control_for_events = Arc::clone(&host_control);
             let trust_store_for_events = Arc::clone(&trust_store);
-            let silent_pair_spkis: Arc<Mutex<HashMap<Uuid, (String, Instant)>>> =
+            let silent_pair_spkis: Arc<Mutex<HashMap<Uuid, SilentPairPendingEntry>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -1575,10 +1881,12 @@ pub fn run() {
                             client_cert_pem,
                             ..
                         }) => {
-                            record_silent_pair_spki(
+                            record_silent_pair_entry(
                                 &silent_pair_spkis,
                                 session_id,
                                 &client_cert_pem,
+                                None,
+                                None,
                             );
                             let _ = handle.emit("linkpulse://silent-pair", session_id.to_string());
                         }
@@ -1592,96 +1900,64 @@ pub fn run() {
                             let hc = Arc::clone(&host_control_for_events);
                             let eng = Arc::clone(&engine_for_events);
                             let ts = Arc::clone(&trust_store_for_events);
-                            let expected_spki = take_silent_pair_spki(&silent_pair_spkis, session_id);
-                            let known_engine_uuid = expected_spki.as_deref().and_then(|spki| {
-                                ts.get_controller_by_spki(spki)
-                                    .and_then(|rec| rec.engine_client_uuid)
-                                    .filter(|u| !u.trim().is_empty())
-                            });
+                            let spki_cache = Arc::clone(&silent_pair_spkis);
                             let h = handle.clone();
                             tauri::async_runtime::spawn(async move {
-                                let (success, error) = if !eng.local_host_state().allow_remote {
-                                    (false, Some("目标设备已关闭「允许本机被远程」".to_string()))
-                                } else {
-                                    match hc.submit_engine_pin(&pin, &client_name).await {
-                                        Ok(()) => {
-                                            // Security invariant (P0-6): promote only by verified SPKI or
-                                            // known engine UUID; never match by spoofable client_name.
-                                            if expected_spki.is_some() || known_engine_uuid.is_some()
-                                            {
-                                                let hc_promo = Arc::clone(&hc);
-                                                let promo_spki = expected_spki.clone();
-                                                let promo_uuid = known_engine_uuid.clone();
-                                                tauri::async_runtime::spawn(async move {
-                                                    for delay_ms in [1000u64, 2000, 3500, 5000] {
-                                                        tokio::time::sleep(Duration::from_millis(
-                                                            delay_ms,
-                                                        ))
-                                                        .await;
-                                                        if let Ok(clients) =
-                                                            hc_promo.list_clients().await
-                                                        {
-                                                            if let Some(matched) =
-                                                                find_client_for_same_account_promotion(
-                                                                    &clients,
-                                                                    promo_spki.as_deref(),
-                                                                    promo_uuid.as_deref(),
-                                                                )
-                                                            {
-                                                                // Security invariant (P0): least-privilege control_only
-                                                                // media mask — NEVER grant full_control()/server_cmd/
-                                                                // engine file_transfer automatically on same-account pair.
-                                                                let target_perm =
-                                                                    same_account_default_media_permission();
-                                                                if hc_promo
-                                                                    .update_client_permission(
-                                                                        &matched.uuid,
-                                                                        target_perm,
-                                                                        false,
-                                                                    )
-                                                                    .await
-                                                                    .is_ok()
-                                                                    && hc_promo
-                                                                        .verify_client_permission(
-                                                                            &matched.uuid,
-                                                                            target_perm,
-                                                                        )
-                                                                        .await
-                                                                        .unwrap_or(false)
-                                                                {
-                                                                    tracing::info!(
-                                                                        uuid = %matched.uuid,
-                                                                        spki = ?matched.spki_sha256,
-                                                                        "Promoted same-account paired client to least-privilege control_only media permission and verified read-back"
-                                                                    );
-                                                                    break;
-                                                                }
-                                                            }
-                                                        }
+                                let allow_remote = eng.local_host_state().allow_remote;
+                                let outcome = process_silent_pair_pin_request(
+                                    &spki_cache,
+                                    session_id,
+                                    &pin,
+                                    &client_name,
+                                    allow_remote,
+                                    &ts,
+                                    hc.as_ref(),
+                                )
+                                .await;
+
+                                if outcome.success {
+                                    if let Some(pending) = outcome.accepted_entry {
+                                        let hc_promo = Arc::clone(&hc);
+                                        let ts_promo = Arc::clone(&ts);
+                                        let known_uuid = outcome.known_engine_uuid;
+                                        tauri::async_runtime::spawn(async move {
+                                            for delay_ms in [1000u64, 2000, 3500, 5000] {
+                                                tokio::time::sleep(Duration::from_millis(delay_ms))
+                                                    .await;
+                                                match promote_and_verify_same_account_client(
+                                                    hc_promo.as_ref(),
+                                                    &ts_promo,
+                                                    &pending,
+                                                    known_uuid.as_deref(),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Some(_)) => break,
+                                                    Ok(None) => continue,
+                                                    Err(err) => {
+                                                        tracing::warn!(
+                                                            %session_id,
+                                                            error = %err,
+                                                            "Same-account post-pair permission promotion attempt failed"
+                                                        );
                                                     }
-                                                });
-                                            } else {
-                                                tracing::warn!(
-                                                    %session_id,
-                                                    "Skipping same-account automatic permission promotion: no verified SPKI or known engine UUID available"
-                                                );
+                                                }
                                             }
-                                            let _ = h.emit(
-                                                "linkpulse://host-notice",
-                                                format!("已完成与 {client_name} 的自动配对"),
-                                            );
-                                            (true, None)
-                                        }
-                                        Err(err) => (false, Some(err.to_string())),
+                                        });
                                     }
-                                };
+                                    let _ = h.emit(
+                                        "linkpulse://host-notice",
+                                        format!("已完成与 {client_name} 的自动配对"),
+                                    );
+                                }
+
                                 let _ = eng
                                     .send_signaling(SignalingMessage::SilentPairResult {
                                         session_id,
                                         target_device_id,
-                                        success,
+                                        success: outcome.success,
                                         method: "host_control_pin".to_string(),
-                                        error,
+                                        error: outcome.error,
                                     })
                                     .await;
                             });
@@ -2355,35 +2631,53 @@ mod tests {
         let mitm_spki =
             "spki-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
-        // Matching banner + live TLS probe + QR prefix passes.
+        // Complete 64-hex SPKI prior matching banner + live TLS probe passes.
         let verified = verify_host_fingerprint_before_redeem(
+            Some(host_spki),
+            None,
+            host_spki,
+            host_spki,
+        )
+        .expect("matching full 64-hex SPKI should verify before redeem");
+        assert_eq!(verified, host_spki);
+
+        // Missing prior SPKI (neither QR nor TrustStore) -> REJECTED!
+        assert!(verify_host_fingerprint_before_redeem(
+            None,
+            None,
+            host_spki,
+            host_spki,
+        )
+        .is_err());
+
+        // Truncated 16-hex QR prefix -> REJECTED (Critical #1 requires full 64-hex SPKI prior)!
+        assert!(verify_host_fingerprint_before_redeem(
             Some("spki-0123456789abcdef"),
             None,
             host_spki,
             host_spki,
         )
-        .expect("matching SPKI should verify before redeem");
-        assert_eq!(verified, host_spki);
+        .is_err());
 
-        // Plaintext :48191 banner spoofed to match QR while TLS cert belongs to MITM -> REJECTED!
+        // Banner spoofed to match QR while TLS cert belongs to MITM -> REJECTED!
         assert!(verify_host_fingerprint_before_redeem(
-            Some("spki-0123456789abcdef"),
+            Some(host_spki),
             None,
             host_spki,
             mitm_spki,
         )
         .is_err());
 
-        // QR prefix mismatch -> REJECTED!
+        // QR full SPKI mismatch -> REJECTED!
         assert!(verify_host_fingerprint_before_redeem(
-            Some("spki-fedcba98765432"),
+            Some(mitm_spki),
             None,
             host_spki,
             host_spki,
         )
         .is_err());
 
-        // Degenerate short QR prefix (too few hex chars) -> REJECTED!
+        // Degenerate short QR prefix -> REJECTED!
         assert!(verify_host_fingerprint_before_redeem(
             Some("spki-01"),
             None,
@@ -2400,6 +2694,9 @@ mod tests {
             host_spki,
         )
         .is_err());
+
+        // QR full SPKI conflicting with pinned TrustStore host -> REJECTED!
+        assert!(resolve_pinned_spki_for_redeem(Some(host_spki), Some(mitm_spki)).is_err());
     }
 
     #[test]
@@ -2483,5 +2780,669 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&legacy_dir);
+    }
+
+    #[test]
+    fn vault_error_fails_closed_without_reading_legacy_key_or_regenerating_identity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use linkpulse_core::TrustStoreError;
+
+        struct FailingSecretVault {
+            set_calls: AtomicUsize,
+        }
+
+        impl SecretVault for FailingSecretVault {
+            fn get_secret(&self, _key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+                Err(TrustStoreError::Vault("OS Keychain locked".to_string()))
+            }
+            fn set_secret(&self, _key: &str, _value: &[u8]) -> Result<(), TrustStoreError> {
+                self.set_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn delete_secret(&self, _key: &str) -> Result<(), TrustStoreError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-vault-err-fc-{}", Uuid::new_v4()));
+        let orig = ClientIdentity::load_or_generate(&dir).expect("create initial legacy identity");
+        let orig_uid = std::fs::read_to_string(dir.join(CLIENT_UNIQUE_ID_FILE)).unwrap();
+        let orig_cert = std::fs::read_to_string(dir.join(CLIENT_CERT_FILE)).unwrap();
+        let orig_key = std::fs::read_to_string(dir.join(LEGACY_CLIENT_KEY_FILE)).unwrap();
+        assert_eq!(orig.unique_id(), orig_uid.trim());
+
+        let failing_vault = FailingSecretVault {
+            set_calls: AtomicUsize::new(0),
+        };
+        let err = load_or_generate_vault_client_identity(&dir, &failing_vault)
+            .expect_err("Vault Err must fail closed and never fall back to legacy plaintext or regenerate");
+        assert!(!err.is_empty());
+        assert_eq!(
+            failing_vault.set_calls.load(Ordering::SeqCst),
+            0,
+            "must never write/overwrite vault on get_secret Err"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(CLIENT_UNIQUE_ID_FILE)).unwrap(),
+            orig_uid
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(CLIENT_CERT_FILE)).unwrap(),
+            orig_cert
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LEGACY_CLIENT_KEY_FILE)).unwrap(),
+            orig_key,
+            "legacy key must remain untouched when vault errors"
+        );
+
+        // Also test corrupt vault value (`Ok(Some(corrupt))`) fails closed without overwriting disk/vault.
+        struct CorruptSecretVault {
+            set_calls: AtomicUsize,
+        }
+        impl SecretVault for CorruptSecretVault {
+            fn get_secret(&self, _key: &str) -> Result<Option<Vec<u8>>, TrustStoreError> {
+                Ok(Some(b"NOT A VALID PRIVATE KEY".to_vec()))
+            }
+            fn set_secret(&self, _key: &str, _value: &[u8]) -> Result<(), TrustStoreError> {
+                self.set_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn delete_secret(&self, _key: &str) -> Result<(), TrustStoreError> {
+                Ok(())
+            }
+        }
+        let corrupt_vault = CorruptSecretVault {
+            set_calls: AtomicUsize::new(0),
+        };
+        assert!(load_or_generate_vault_client_identity(&dir, &corrupt_vault).is_err());
+        assert_eq!(corrupt_vault.set_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(CLIENT_CERT_FILE)).unwrap(),
+            orig_cert
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_pinned_lan_redeem_enforces_tls13_spki_and_never_leaks_code_over_plaintext() {
+        use std::net::SocketAddr;
+        use linkpulse_core::{
+            foundation::tls::{generate_self_signed_identity, BusTlsServerConfig},
+            LanPairHostMetadata, LanPairingServer,
+        };
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        struct MockOtpHostControl;
+        #[async_trait::async_trait]
+        impl HostControlContract for MockOtpHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                Ok(HostRuntimeStatus::unsupported("test"))
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+                Ok(linkpulse_proto::EngineOtpTicket {
+                    pin: "4829".to_string(),
+                    passphrase: "strong-tls-pinned-passphrase".to_string(),
+                    expires_at: Utc::now() + chrono::Duration::seconds(180),
+                    host_spki_sha256: None,
+                })
+            }
+            async fn submit_engine_pin(&self, _pin: &str, _client_name: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                Ok(Vec::new())
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _always_vdisp: bool,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(&self, _kind: PermissionKind) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-pinned-redeem-{}", Uuid::new_v4()));
+        let host_trust = Arc::new(TrustStore::open(dir.join("host")).expect("host trust store"));
+        let ctrl_trust = TrustStore::open(dir.join("ctrl")).expect("ctrl trust store");
+        let client_identity = Arc::new(ClientIdentity::generate_ephemeral().expect("client id"));
+
+        let legit_tls_id =
+            generate_self_signed_identity("win-legit", &["127.0.0.1", "localhost"]).unwrap();
+        let mitm_tls_id =
+            generate_self_signed_identity("win-mitm", &["127.0.0.1", "localhost"]).unwrap();
+        let legit_spki = legit_tls_id.spki_sha256.clone();
+
+        let mut meta = LanPairHostMetadata::new(
+            "win-legit",
+            "Legit Host",
+            DeviceOs::Windows,
+            "127.0.0.1",
+            legit_spki.clone(),
+        );
+        meta.allow_remote = true;
+
+        let cipher: Arc<dyn OtpEnvelopeCipher> =
+            Arc::new(RsaOaepOtpCipher::new(Arc::clone(&client_identity)));
+        let legit_srv = LanPairingServer::bind_tls(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            BusTlsServerConfig {
+                identity: legit_tls_id,
+                require_client_auth: false,
+            },
+            meta.clone(),
+            Arc::clone(&host_trust),
+            Arc::new(MockOtpHostControl),
+            Some(Arc::clone(&cipher)),
+            None,
+            None,
+        )
+        .await
+        .expect("start legit TLS pairing server");
+
+        let ticket = legit_srv
+            .create_trust_code(PermissionPreset::FullControl, Some(same_account_default_media_permission()))
+            .expect("create trust code");
+        let secret_code = ticket.code.clone();
+
+        // 1. Plaintext HTTP downgrade trap -> TLS 1.3 handshake fails and NEVER leaks the 6-digit code!
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_port = trap_listener.local_addr().unwrap().port();
+        let secret_for_trap = secret_code.clone();
+        let trap_task = tokio::spawn(async move {
+            let (mut sock, _) = trap_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
+            let seen = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                !seen.contains(&secret_for_trap) && !seen.contains("/lp/v1/pair/redeem"),
+                "plaintext trap must NEVER receive trust code or plaintext HTTP request"
+            );
+        });
+        let trap_qr = format!(
+            "linkpulse://pair?v=1&id=win-legit&host=127.0.0.1&port={trap_port}&code={secret_code}&fp={legit_spki}"
+        );
+        assert!(execute_pinned_lan_redeem(
+            None,
+            &trap_qr,
+            &ctrl_trust,
+            "ctrl-1",
+            "MacBook",
+            client_identity.as_ref(),
+        )
+        .await
+        .is_err());
+        let _ = trap_task.await;
+
+        // 2. MITM TLS 1.3 server with wrong certificate -> rejected in TLS handshake before sending code!
+        let mut mitm_meta = meta.clone();
+        mitm_meta.host_spki_sha256 = mitm_tls_id.spki_sha256.clone();
+        let mitm_srv = LanPairingServer::bind_tls(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            BusTlsServerConfig {
+                identity: mitm_tls_id,
+                require_client_auth: false,
+            },
+            mitm_meta,
+            Arc::new(TrustStore::open(dir.join("mitm")).unwrap()),
+            Arc::new(MockOtpHostControl),
+            Some(Arc::clone(&cipher)),
+            None,
+            None,
+        )
+        .await
+        .expect("start mitm TLS server");
+        let mitm_qr = format!(
+            "linkpulse://pair?v=1&id=win-legit&host=127.0.0.1&port={}&code={secret_code}&fp={legit_spki}",
+            mitm_srv.port()
+        );
+        assert!(execute_pinned_lan_redeem(
+            None,
+            &mitm_qr,
+            &ctrl_trust,
+            "ctrl-1",
+            "MacBook",
+            client_identity.as_ref(),
+        )
+        .await
+        .is_err());
+
+        // 3. Missing SPKI or short prefix -> rejected immediately before any network traffic!
+        assert!(execute_pinned_lan_redeem(
+            Some(&format!("127.0.0.1:{}", legit_srv.port())),
+            &secret_code,
+            &ctrl_trust,
+            "ctrl-1",
+            "MacBook",
+            client_identity.as_ref(),
+        )
+        .await
+        .is_err());
+
+        // 4. Legitimate TLS 1.3 + ALPN h2 server with matching full 64-hex SPKI succeeds and unseals OTP!
+        let (parsed, verified_spki, host_os, redeemed) = execute_pinned_lan_redeem(
+            None,
+            &ticket.qr_uri,
+            &ctrl_trust,
+            "ctrl-1",
+            "MacBook",
+            client_identity.as_ref(),
+        )
+        .await
+        .expect("legitimate pinned TLS 1.3 redeem must succeed");
+        assert_eq!(parsed.code, secret_code);
+        assert_eq!(verified_spki, legit_spki);
+        assert_eq!(host_os, DeviceOs::Windows);
+        assert_eq!(redeemed.host_device_id, "win-legit");
+
+        let client_spki = client_identity.spki_sha256().unwrap();
+        let otp_ctx = redeem_envelope_context(&parsed.code, &verified_spki);
+        let otp = RsaOaepOtpCipher::new(Arc::clone(&client_identity))
+            .open(&redeemed.otp_envelope, &client_spki, &otp_ctx)
+            .expect("open sealed OTP envelope");
+        assert_eq!(otp.pin, "4829");
+        assert_eq!(otp.passphrase, "strong-tls-pinned-passphrase");
+        assert!(!otp.fallback_pin_only);
+
+        mitm_srv.shutdown();
+        legit_srv.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn silent_pair_pin_rejects_missing_or_replayed_spki_and_respects_intersected_permissions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use linkpulse_core::TrustedControllerRecord;
+
+        struct MockSilentPairHostControl {
+            submit_pin_calls: AtomicUsize,
+            support_level: Mutex<HostSupportLevel>,
+            clients: Mutex<Vec<PairedEngineClient>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostControlContract for MockSilentPairHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                let mut st = HostRuntimeStatus::unsupported("mock");
+                st.engine_running = true;
+                st.allow_remote = true;
+                st.capabilities.support_level = *self.support_level.lock().unwrap();
+                Ok(st)
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+                Err(HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(&self, _pin: &str, _client_name: &str) -> Result<(), HostControlError> {
+                self.submit_pin_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(
+                &self,
+                uuid: &str,
+                perm: LinkPulsePermission,
+                always_vdisp: bool,
+            ) -> Result<(), HostControlError> {
+                let mut guard = self.clients.lock().unwrap();
+                let c = guard
+                    .iter_mut()
+                    .find(|c| c.uuid == uuid)
+                    .ok_or_else(|| HostControlError::ClientNotFound(uuid.to_string()))?;
+                c.permission = perm;
+                c.always_use_virtual_display = always_vdisp;
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(&self, _kind: PermissionKind) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-silent-pair-c4-i5-{}", Uuid::new_v4()));
+        let trust_store = TrustStore::open(&dir).expect("open trust store");
+        let cache: Mutex<HashMap<Uuid, SilentPairPendingEntry>> = Mutex::new(HashMap::new());
+        let client_id = ClientIdentity::generate_ephemeral().expect("gen client cert");
+        let client_spki = client_id.spki_sha256().expect("spki");
+
+        let hc = MockSilentPairHostControl {
+            submit_pin_calls: AtomicUsize::new(0),
+            support_level: Mutex::new(HostSupportLevel::FullHost),
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-silent-1".to_string(),
+                name: "MacBook".to_string(),
+                permission: LinkPulsePermission::from_apollo_bits(
+                    linkpulse_proto::apollo_perm_bits::VIEW | linkpulse_proto::apollo_perm_bits::LIST,
+                ),
+                always_use_virtual_display: false,
+                connected: false,
+                spki_sha256: Some(client_spki.clone()),
+                paired_at: None,
+            }]),
+        };
+
+        // 1. Critical #4: Missing expected SPKI for session_id MUST reject immediately WITHOUT submitting PIN!
+        let unknown_sid = Uuid::new_v4();
+        let rejected = process_silent_pair_pin_request(
+            &cache,
+            unknown_sid,
+            "1234",
+            "Attacker",
+            true,
+            &trust_store,
+            &hc,
+        )
+        .await;
+        assert!(!rejected.success);
+        assert!(rejected.error.is_some());
+        assert_eq!(hc.submit_pin_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Critical #4: Invalid PEM in SilentPairReceived must NOT record SPKI and must still reject PIN!
+        let bad_pem_sid = Uuid::new_v4();
+        record_silent_pair_entry(&cache, bad_pem_sid, "NOT A PEM CERT", None, None);
+        let bad_res = process_silent_pair_pin_request(
+            &cache,
+            bad_pem_sid,
+            "1234",
+            "BadCert",
+            true,
+            &trust_store,
+            &hc,
+        )
+        .await;
+        assert!(!bad_res.success);
+        assert_eq!(hc.submit_pin_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Critical #4: Valid SilentPairReceived allows single PIN submission; replay is rejected!
+        let sid_view = Uuid::new_v4();
+        record_silent_pair_entry(
+            &cache,
+            sid_view,
+            client_id.cert_pem(),
+            Some(SessionPermission::view_only()),
+            Some(SessionPermission::control_only()),
+        );
+        let ok_res = process_silent_pair_pin_request(
+            &cache,
+            sid_view,
+            "5678",
+            "MacBook",
+            true,
+            &trust_store,
+            &hc,
+        )
+        .await;
+        assert!(ok_res.success);
+        assert_eq!(hc.submit_pin_calls.load(Ordering::SeqCst), 1);
+
+        let replay = process_silent_pair_pin_request(
+            &cache,
+            sid_view,
+            "5678",
+            "MacBook",
+            true,
+            &trust_store,
+            &hc,
+        )
+        .await;
+        assert!(!replay.success, "replayed SilentPairPinRequested must be rejected");
+        assert_eq!(hc.submit_pin_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Important #5: Grant with view_only MUST NOT be escalated to control_only on promotion!
+        let pending_view = ok_res.accepted_entry.expect("accepted entry");
+        let applied_view = promote_and_verify_same_account_client(&hc, &trust_store, &pending_view, None)
+            .await
+            .expect("promote should succeed")
+            .expect("matched client");
+        assert!(
+            applied_view.is_view_only(),
+            "view_only grant must remain view_only and never escalate to control_only"
+        );
+        assert!(!applied_view.has_any_input());
+        assert!(applied_view.launch, "should still have launch so viewing works");
+
+        // 5. Important #5: Missing/unknown grant scope (`None`) fails closed to view_only!
+        let pending_unknown = SilentPairPendingEntry {
+            spki_sha256: client_spki.clone(),
+            grant_allowed_permissions: None,
+            requested_permissions: None,
+            recorded_at: Instant::now(),
+        };
+        let applied_unknown =
+            promote_and_verify_same_account_client(&hc, &trust_store, &pending_unknown, None)
+                .await
+                .expect("promote unknown grant")
+                .expect("matched client");
+        assert!(
+            applied_unknown.is_view_only(),
+            "missing grant permissions must fail closed to view_only"
+        );
+
+        // 6. Important #5: Local TrustStore view_only cap restricts even a control_only grant!
+        trust_store
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "mac-1".to_string(),
+                client_name: "MacBook".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_spki.clone(),
+                engine_client_uuid: Some("eng-silent-1".to_string()),
+                permission: LinkPulsePermission::view_only(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::SameAccount,
+                account_id: Some("alice".to_string()),
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .expect("persist view_only controller cap");
+        let pending_ctrl = SilentPairPendingEntry {
+            spki_sha256: client_spki.clone(),
+            grant_allowed_permissions: Some(SessionPermission::control_only()),
+            requested_permissions: Some(SessionPermission::control_only()),
+            recorded_at: Instant::now(),
+        };
+        let applied_capped = promote_and_verify_same_account_client(
+            &hc,
+            &trust_store,
+            &pending_ctrl,
+            Some("eng-silent-1"),
+        )
+        .await
+        .expect("promote capped")
+        .expect("matched client");
+        assert!(
+            applied_capped.is_view_only(),
+            "local TrustStore view_only cap must prevent escalation to control_only"
+        );
+
+        // 7. Important #5: Explicit control_only grant + control_only local cap + FullHost -> control_only (no server_cmd)!
+        trust_store
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "mac-1".to_string(),
+                client_name: "MacBook".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: client_spki.clone(),
+                engine_client_uuid: Some("eng-silent-1".to_string()),
+                permission: same_account_default_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::SameAccount,
+                account_id: Some("alice".to_string()),
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .expect("update controller cap to control_only");
+        let applied_ctrl = promote_and_verify_same_account_client(
+            &hc,
+            &trust_store,
+            &pending_ctrl,
+            Some("eng-silent-1"),
+        )
+        .await
+        .expect("promote control_only")
+        .expect("matched client");
+        assert_eq!(applied_ctrl, SessionPermission::control_only().to_media_permission());
+        assert!(!applied_ctrl.server_cmd && !applied_ctrl.file_transfer);
+
+        // 8. ViewOnlyHost capability still caps to view_only!
+        *hc.support_level.lock().unwrap() = HostSupportLevel::ViewOnlyHost;
+        let applied_vo_host = promote_and_verify_same_account_client(
+            &hc,
+            &trust_store,
+            &pending_ctrl,
+            Some("eng-silent-1"),
+        )
+        .await
+        .expect("promote view_only host")
+        .expect("matched client");
+        assert!(applied_vo_host.is_view_only());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_transfer_wiring_disables_file_drop_while_noop_placeholder_is_active() {
+        let (state_sink, streaming_drop_sink) = build_desktop_transfer_wiring();
+        assert!(
+            streaming_drop_sink.is_none(),
+            "Minor #15: placeholder NoopTransferSink must not enable NativePlayerConfig.on_file_drop"
+        );
+        let id = Arc::new(ClientIdentity::generate_ephemeral().expect("id"));
+        let ctrl = LiveStreamingController::new(
+            id,
+            Arc::new(linkpulse_core::storage::MemoryCredentialStore::default()),
+            streaming_drop_sink,
+        );
+        assert!(!ctrl.file_drop_enabled());
+        // Keep DesktopState.transfer_sink intact for Wave 2 activation.
+        let _retained: Arc<dyn TransferSink> = state_sink;
+    }
+
+    #[tokio::test]
+    async fn revoke_client_atomic_isolates_engine_even_when_trust_store_write_fails() {
+        use std::sync::atomic::AtomicBool;
+        use linkpulse_core::TrustedControllerRecord;
+
+        let dir = std::env::temp_dir().join(format!("lp-revoke-ts-fail-{}", Uuid::new_v4()));
+        let trust_store = TrustStore::open(&dir).expect("open trust store");
+        let spki = "spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        trust_store
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "mac-ts-fail".to_string(),
+                client_name: "Mac TS Fail".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: spki.to_string(),
+                engine_client_uuid: Some("eng-uuid-ts-fail".to_string()),
+                permission: same_account_default_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .expect("insert controller");
+
+        // Replace linkpulse_trust.json with a directory so atomic replace deterministically fails.
+        let trust_file = trust_store.path().to_path_buf();
+        std::fs::remove_file(&trust_file).expect("remove trust json file");
+        std::fs::create_dir_all(&trust_file).expect("create blocking directory at trust json path");
+
+        let hc = MockAtomicRevokeHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-uuid-ts-fail".to_string(),
+                name: "Mac TS Fail".to_string(),
+                permission: same_account_default_media_permission(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: Some(spki.to_string()),
+                paired_at: None,
+            }]),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        };
+
+        // Also register an in-flight connection attempt matching the revoked peer to verify
+        // Step 1 cancels it BEFORE TrustStore write failure / disconnect / revoke / isolate!
+        let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        stream_ctrl.register_test_pending_attempt("mac-ts-fail", Some(spki));
+        assert!(!stream_ctrl.is_test_pending_attempt_cancelled());
+
+        let failure = revoke_client_atomic("eng-uuid-ts-fail", &trust_store, &hc, Some(&stream_ctrl))
+            .await
+            .expect_err("TrustStore write failure must fail closed and isolate engine");
+        assert!(
+            stream_ctrl.is_test_pending_attempt_cancelled(),
+            "matching in-flight session attempt MUST be cancelled even when TrustStore write fails"
+        );
+        let iso_status = failure
+            .isolated_status
+            .expect("must return isolated status when TrustStore persistence fails");
+        assert!(!iso_status.engine_running);
+        assert_eq!(
+            iso_status.degradation,
+            Some(HostDegradationCode::EngineIsolatedAfterRevokeFailure)
+        );
+
+        let calls = hc.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3, "must still disconnect, revoke, and isolate: {calls:?}");
+        assert_eq!(calls[0], "disconnect:Some(\"eng-uuid-ts-fail\")");
+        assert_eq!(calls[1], "revoke:eng-uuid-ts-fail");
+        assert!(calls[2].starts_with("isolate_engine:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
