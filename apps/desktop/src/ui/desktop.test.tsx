@@ -1,0 +1,1280 @@
+import { createElement, Fragment, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const { invokeMock, listenMock, showToastMock, onDragDropMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  listenMock: vi.fn(),
+  showToastMock: vi.fn(),
+  onDragDropMock: vi.fn(async () => () => {}),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: listenMock,
+}));
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: onDragDropMock,
+  }),
+}));
+
+vi.mock("@pikoloo/darwin-ui", () => {
+  const PassThrough = ({ children }: { children?: ReactNode }) =>
+    createElement(Fragment, null, children);
+  return {
+    AlertProvider: PassThrough,
+    OverlayProvider: PassThrough,
+    ToastProvider: PassThrough,
+    TooltipProvider: PassThrough,
+    useToast: () => ({ showToast: showToastMock }),
+    Badge: ({ children }: { children?: ReactNode }) =>
+      createElement("span", { "data-badge": "true" }, children),
+    Button: ({
+      children,
+      loading,
+      loadingText,
+      variant: _variant,
+      size: _size,
+      fullWidth: _fullWidth,
+      ...rest
+    }: Record<string, unknown> & {
+      children?: ReactNode;
+      loading?: boolean;
+      loadingText?: string;
+    }) => createElement("button", rest, loading && loadingText ? loadingText : children),
+    Card: ({ children, ...rest }: Record<string, unknown> & { children?: ReactNode }) =>
+      createElement("div", rest, children),
+    Input: (props: Record<string, unknown>) => createElement("input", props),
+    Select: ({
+      value,
+      options,
+    }: {
+      value?: string;
+      options?: Array<{ value: string; label: string }>;
+    }) =>
+      createElement(
+        "select",
+        { value, readOnly: true },
+        (options ?? []).map((opt) =>
+          createElement("option", { key: opt.value, value: opt.value }, opt.label)
+        )
+      ),
+    Switch: ({
+      checked,
+      disabled,
+      "aria-label": ariaLabel,
+    }: {
+      checked?: boolean;
+      disabled?: boolean;
+      "aria-label"?: string;
+    }) =>
+      createElement("input", {
+        type: "checkbox",
+        checked: Boolean(checked),
+        disabled: Boolean(disabled),
+        readOnly: true,
+        "aria-label": ariaLabel,
+      }),
+    Popover: PassThrough,
+    PopoverTrigger: PassThrough,
+    PopoverContent: ({ children }: { children?: ReactNode }) =>
+      createElement("div", { "data-popover": "true" }, children),
+    Tooltip: PassThrough,
+    TooltipTrigger: PassThrough,
+    TooltipContent: ({ children }: { children?: ReactNode }) =>
+      createElement("span", { "data-tooltip": "true" }, children),
+    DropdownMenu: PassThrough,
+    DropdownMenuTrigger: PassThrough,
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) =>
+      createElement("div", { "data-menu": "true" }, children),
+    DropdownMenuItem: ({ children }: { children?: ReactNode }) =>
+      createElement("div", { role: "menuitem" }, children),
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+      open ? createElement("div", { role: "dialog" }, children) : null,
+    DialogBody: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
+    DialogClose: () => null,
+    DialogContent: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
+    DialogHeader: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
+    DialogTitle: ({ children }: { children?: ReactNode }) => createElement("h2", null, children),
+    Tabs: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
+    TabsList: ({ children }: { children?: ReactNode }) =>
+      createElement("div", { role: "tablist" }, children),
+    TabsTrigger: ({ children, value }: { children?: ReactNode; value?: string }) =>
+      createElement("button", { role: "tab", "data-value": value }, children),
+  };
+});
+
+import { AlertProvider, OverlayProvider, ToastProvider, TooltipProvider } from "@pikoloo/darwin-ui";
+
+import { App } from "../App";
+import { DesktopLogin } from "../components/DesktopLogin";
+import { DiagnosticBanner } from "../components/DiagnosticBanner";
+import { LanPairAddDialog } from "../components/LanPairAddDialog";
+import { LanPairConfirmDialog } from "../components/LanPairConfirmDialog";
+import { SettingsDialog } from "../components/SettingsDialog";
+import {
+  DEFAULT_LOCAL_HOST,
+  DEFAULT_SERVER_URL,
+  EXISTING_TAURI_COMMANDS,
+  isTauriRuntime,
+  resetBrowserPreviewState,
+  V3_TAURI_COMMANDS,
+  type DesktopBridge,
+  type EngineEventHandlers,
+} from "../lib/tauriBridge";
+import {
+  FULL_CONTROL_PERMISSION,
+  TOOL_PERMISSION_ALL,
+  VIEW_ONLY_PERMISSION,
+  type HostCapabilities,
+  type HostDegradationCode,
+  type HostRuntimeStatus,
+  type NativeSessionDescriptor,
+  type PairedEngineClient,
+  type SessionGrant,
+  type SessionRequest,
+  type TrustedHostRecord,
+} from "../types";
+import { DesktopScene } from "./DesktopScene";
+import {
+  AUTH_POLICY_OPTIONS,
+  buildQrSvgPath,
+  degradationInfo,
+  DesktopUiContext,
+  formatSixDigitCode,
+  HostDegradationBanner,
+  HostDiagnosticsPanel,
+  PERMISSION_META,
+  PERMISSION_ORDER,
+  TccPermissionsCard,
+  type DesktopUiContextValue,
+} from "./OsIcon";
+import SendFloatDefault, { SendFloat } from "./SendFloat";
+import { createDesktopStore } from "./store";
+import type { AppNavActions, MockDevice } from "./types";
+import { ConnectionOverlays, StartAssistPage } from "./pages/AssistConnectPages";
+import { DeviceDetailPage } from "./pages/DevicePages";
+import {
+  RemoteSessionPage,
+  shouldRenderWebViewSessionPreview,
+} from "./pages/SessionToolsPages";
+import { LoginAccountPage, SettingsPage } from "./pages/SettingsAuthMobilePages";
+
+// Static raw source snapshots evaluated by Vite/Vitest without needing @types/node.
+const PRODUCTION_DESKTOP_SOURCES = import.meta.glob<string>(
+  ["../**/*.ts", "../**/*.tsx", "!../**/*.test.ts", "!../**/*.test.tsx"],
+  { query: "?raw", import: "default", eager: true }
+);
+
+const MOCK_DATA_CANDIDATES = import.meta.glob<string>(["./mockData.*"], {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+const TAURI_RUST_LIB_SOURCES = import.meta.glob<string>(["../../src-tauri/src/lib.rs"], {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG & Test Helpers
+// ---------------------------------------------------------------------------
+
+function createXorShift32(seed: number): () => number {
+  let state = seed >>> 0 || 0x12345678;
+  return () => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return state >>> 0;
+  };
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function setTauriWindowMock(enabled: boolean, search = "") {
+  const g = globalThis as Record<string, unknown>;
+  if (enabled) {
+    g.window = {
+      __TAURI_INTERNALS__: {},
+      location: { search },
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      matchMedia: () => ({
+        matches: false,
+        media: "",
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    };
+  } else {
+    delete g.window;
+  }
+}
+
+function makeHostCaps(overrides: Partial<HostCapabilities> = {}): HostCapabilities {
+  return {
+    contract_version: 1,
+    support_level: "full_host",
+    virtual_display: "ready",
+    audio_capture: "wasapi_loopback",
+    codecs: ["hevc", "av1", "h264"],
+    supports_hevc_10bit: true,
+    supports_av1: true,
+    supports_yuv444: true,
+    supports_sas: true,
+    supports_per_client_virtual_display: true,
+    max_width: 3840,
+    max_height: 2160,
+    max_fps: 120,
+    stream_http_port: 48189,
+    stream_https_port: 48184,
+    lan_ctrl_port: 48191,
+    rtsp_port: 48210,
+    gpu_adapter: "NVIDIA RTX 4080",
+    tools: {
+      bus_tls_h2: true,
+      terminal: true,
+      port_mapping: true,
+      clipboard_text: true,
+      clipboard_files: true,
+      file_transfer: true,
+      drag_drop: true,
+      host_send_float: true,
+    },
+    ...overrides,
+  };
+}
+
+function makeHostStatus(overrides: Partial<HostRuntimeStatus> = {}): HostRuntimeStatus {
+  return {
+    contract_version: 1,
+    support_level: "full_host",
+    allow_remote: true,
+    engine_installed: true,
+    engine_running: true,
+    view_only_enforced: false,
+    active_sessions: 0,
+    host_spki_sha256: "spki-11223344556677889900aabbccddeeff0011223344556677889900aabbccdd",
+    degradation: null,
+    missing_permissions: [],
+    capabilities: makeHostCaps(),
+    summary: "本机被控服务运行中",
+    updated_at: "2026-12-27T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeDescriptor(
+  sessionId: string,
+  targetDeviceId = "workstation"
+): NativeSessionDescriptor {
+  return {
+    session_id: sessionId,
+    target_device_id: targetDeviceId,
+    quality: "original",
+    backend: "windows_d3d11_hardware",
+    view_only: false,
+    virtual_display: false,
+  };
+}
+
+function makeRequest(targetDeviceId = "workstation", viewOnly = false): SessionRequest {
+  return {
+    target_device_id: targetDeviceId,
+    quality: "original",
+    view_only: viewOnly,
+    virtual_display: false,
+    client_width: 1920,
+    client_height: 1080,
+    client_fps: 60,
+  };
+}
+
+function makeGrant(overrides: Partial<SessionGrant> = {}): SessionGrant {
+  return {
+    session_id: "sess-reg-1",
+    target_device_id: "workstation",
+    token: "grant-reg-token",
+    expires_at: "2027-01-01T00:00:00.000Z",
+    candidates: [],
+    controller_spki_sha256: "spki-controller",
+    allowed_permissions: {
+      view: true,
+      input: true,
+      tools: { ...TOOL_PERMISSION_ALL },
+    },
+    revoked: false,
+    ...overrides,
+  };
+}
+
+function makeDevice(overrides: Partial<MockDevice> = {}): MockDevice {
+  return {
+    id: "workstation",
+    name: "主力工作站",
+    os: "windows",
+    category: "computer",
+    online: true,
+    ip: "192.168.1.88",
+    deviceCode: "641 730 578",
+    resolution: "3840 × 2160 · 120Hz",
+    systemVersion: "Windows 11 24H2",
+    lastSeen: "在线",
+    quality: "原画",
+    ...overrides,
+  };
+}
+
+function makeNav(overrides: Partial<AppNavActions> = {}): AppNavActions {
+  const device = makeDevice();
+  return {
+    prefs: {
+      allowRemote: true,
+      allowAssist: true,
+      allowAccount: true,
+      allowFiles: false,
+      verification: "临时验证码",
+      code: "",
+      customCode: "",
+      autoStart: false,
+      awake: true,
+      update: true,
+      wake: true,
+      dragFile: true,
+      detect: false,
+      receivePath: "~/Downloads/LinkPulse",
+      closeAction: "后台运行",
+      proxy: "不使用代理",
+      host: "127.0.0.1",
+      port: "",
+      server: DEFAULT_SERVER_URL,
+      shortcuts: [],
+      localKeys: [],
+      winKey: "Command",
+      altKey: "Option",
+      lock: "",
+    },
+    configure: vi.fn(),
+    updateDevice: vi.fn(),
+    account: "",
+    setAccount: vi.fn(),
+    incoming: null,
+    setIncoming: vi.fn(),
+    target: () => device,
+    assist: vi.fn(),
+    connected: vi.fn(),
+    rules: {},
+    setRules: vi.fn(),
+    route: { kind: "device", deviceId: device.id },
+    navigate: vi.fn(),
+    devices: [device],
+    favorites: [],
+    recentAssistIds: [],
+    theme: "light",
+    setTheme: vi.fn(),
+    openOverlay: vi.fn(),
+    closeOverlay: vi.fn(),
+    overlay: null,
+    startConnectDevice: vi.fn(),
+    addFavorite: vi.fn(),
+    removeFavorite: vi.fn(),
+    clearRecentAssist: vi.fn(),
+    removeRecentAssist: vi.fn(),
+    ...overrides,
+  };
+}
+
+function makeUiContext(overrides: Partial<DesktopUiContextValue> = {}): DesktopUiContextValue {
+  const pairedClients: PairedEngineClient[] = [
+    {
+      uuid: "client-mac-1",
+      name: "MacBook Pro",
+      permission: { ...FULL_CONTROL_PERMISSION },
+      always_use_virtual_display: true,
+      connected: true,
+      spki_sha256: "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      paired_at: "2026-12-27T00:00:00.000Z",
+    },
+    {
+      uuid: "client-ipad-1",
+      name: "iPad Pro",
+      permission: { ...VIEW_ONLY_PERMISSION },
+      always_use_virtual_display: false,
+      connected: false,
+      spki_sha256: "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      paired_at: "2026-12-27T00:00:00.000Z",
+    },
+  ];
+  const trustedHosts: TrustedHostRecord[] = [
+    {
+      device_id: "workstation",
+      name: "主力工作站",
+      os: "windows",
+      spki_sha256: "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      origin: "lan_otp_qr",
+      last_known_addr: "192.168.1.88",
+      stream_http_port: 48189,
+      stream_https_port: 48184,
+      lan_ctrl_port: 48191,
+      trusted_at: "2026-12-27T00:00:00.000Z",
+    },
+  ];
+
+  return {
+    rawDevices: [],
+    getRawDevice: () => undefined,
+    preferVirtualDisplay: false,
+    setPreferVirtualDisplay: vi.fn(),
+    hostStatusState: makeHostStatus(),
+    authPolicyState: "lan_local_trust",
+    qualityPresetState: "original",
+    trustedClientsState: pairedClients,
+    trustedHostsState: trustedHosts,
+    favoritesState: [],
+    remarksState: {},
+    assistIdentityState: {
+      device_id: "local-host",
+      nine_digit_code: "641730578",
+      spki_sha256: "spki-11223344556677889900aabbccddeeff0011223344556677889900aabbccdd",
+      allow_assist: true,
+      code_mode: "temporary",
+    },
+    assistTicketState: null,
+    desktopPrefsState: null,
+    clientLockState: { enabled: false, locked: false, algorithm: "none", updated_at: null },
+    lanPairModal: { open: false, tab: "share" },
+    openLanPairModal: vi.fn(),
+    closeLanPairModal: vi.fn(),
+    lanPairIncomingHidden: false,
+    setLanPairIncomingHidden: vi.fn(),
+    refreshDevicesList: vi.fn(async () => {}),
+    refreshTrustedLists: vi.fn(async () => {}),
+    recheckHostStatus: vi.fn(async () => makeHostStatus()),
+    toggleAllowRemote: vi.fn(async () => {}),
+    selectQualityPreset: vi.fn(async () => {}),
+    selectAuthPolicy: vi.fn(async () => {}),
+    updateServerUrl: vi.fn(async () => {}),
+    syncAuthAndHydrate: vi.fn(async () => {}),
+    wakeDevice: vi.fn(async () => ({
+      target_device_id: "workstation",
+      relayed_agents: 0,
+      message: "sent",
+    })),
+    saveDeviceRemark: vi.fn(async () => {}),
+    clearDeviceRemark: vi.fn(async () => {}),
+    addPartnerFavorite: vi.fn(async () => {}),
+    removePartnerFavorite: vi.fn(async () => {}),
+    updateTrustedClientPerm: vi.fn(async () => {}),
+    revokeTrustedClient: vi.fn(async () => {}),
+    removeTrustedHostRecord: vi.fn(async () => {}),
+    disconnectActiveHostSession: vi.fn(async () => {}),
+    openHostPermissionSettings: vi.fn(async () => {}),
+    updateAssistConfig: vi.fn(async () => {}),
+    createAssistCodeTicket: vi.fn(async () => ({
+      assist_id: "assist-1",
+      device_id: "local-host",
+      nine_digit_code: "641730578",
+      temp_code: "AB12CD",
+      expires_at: "2027-01-01T00:00:00.000Z",
+      allowed_permissions: {
+        view: true,
+        input: false,
+        tools: {
+          clipboard_read: false,
+          clipboard_write: false,
+          file_upload: false,
+          file_download: false,
+          terminal: false,
+          port_mapping: false,
+        },
+      },
+      max_duration_secs: 1800,
+    })),
+    revokeAssistCodeTicket: vi.fn(async () => {}),
+    redeemAssistCode: vi.fn(async () => ({
+      assist_id: "assist-1",
+      target_device_id: "workstation",
+      grant: makeGrant(),
+    })),
+    updateDesktopPrefs: vi.fn(async () => {}),
+    setClientLockPassword: vi.fn(async () => {}),
+    verifyClientLockPassword: vi.fn(async () => true),
+    clearClientLockPassword: vi.fn(async () => {}),
+    lockClientNow: vi.fn(async () => {}),
+    connectToDevice: vi.fn(async () => {}),
+    retryLastConnection: vi.fn(async () => {}),
+    sendCtrlAltDel: vi.fn(async () => {}),
+    ...overrides,
+  };
+}
+
+function createMockBridge(overrides: Partial<DesktopBridge> = {}) {
+  let capturedHandlers: EngineEventHandlers | null = null;
+  const unlistenSpy = vi.fn();
+
+  const bridge: DesktopBridge = {
+    isTauriRuntime: vi.fn(() => true),
+    fetchAuthState: vi.fn(async () => ({
+      authenticated: false,
+      server_url: DEFAULT_SERVER_URL,
+      user: null,
+      connection_state: "disconnected" as const,
+    })),
+    saveServerUrl: vi.fn(),
+    loginAccount: vi.fn(),
+    registerAccount: vi.fn(),
+    logoutAccount: vi.fn(),
+    createQrLogin: vi.fn(),
+    pollQrLogin: vi.fn(),
+    confirmQrLogin: vi.fn(),
+    fetchDevices: vi.fn(async () => []),
+    refreshDevices: vi.fn(async () => []),
+    fetchLocalHostState: vi.fn(async () => ({ ...DEFAULT_LOCAL_HOST })),
+    updateAllowRemote: vi.fn(),
+    fetchHostStatus: vi.fn(async () => makeHostStatus()),
+    recheckHost: vi.fn(),
+    listTrustedClients: vi.fn(async () => []),
+    updateClientPermission: vi.fn(),
+    revokeClient: vi.fn(),
+    disconnectHostSession: vi.fn(),
+    sendHostSas: vi.fn(async () => {}),
+    openPermissionSettings: vi.fn(),
+    fetchAuthPolicy: vi.fn(async () => "lan_local_trust" as const),
+    updateAuthPolicy: vi.fn(),
+    listTrustedHosts: vi.fn(async () => []),
+    removeTrustedHost: vi.fn(),
+    createLanPairCode: vi.fn(),
+    redeemLanPairCode: vi.fn(),
+    respondLanPair: vi.fn(async () => {}),
+    fetchQualityPreset: vi.fn(async () => "original" as const),
+    updateQualityPreset: vi.fn(),
+    getActiveSession: vi.fn(async () => null),
+    startRemoteSession: vi.fn(async (req: SessionRequest) =>
+      makeDescriptor(`sess-${req.target_device_id}`, req.target_device_id)
+    ),
+    stopRemoteSession: vi.fn(async () => {}),
+    sendWakeOnLan: vi.fn(),
+    terminalOpen: vi.fn(),
+    terminalWrite: vi.fn(),
+    terminalResize: vi.fn(),
+    terminalClose: vi.fn(),
+    portForwardList: vi.fn(async () => []),
+    portForwardUpsert: vi.fn(),
+    portForwardRemove: vi.fn(),
+    clipboardGetState: vi.fn(),
+    clipboardSyncText: vi.fn(),
+    clipboardOfferFiles: vi.fn(),
+    clipboardRequestFiles: vi.fn(),
+    fileTransferListDir: vi.fn(async () => []),
+    fileTransferListQueue: vi.fn(async () => []),
+    fileTransferStart: vi.fn(),
+    fileTransferPause: vi.fn(),
+    fileTransferResume: vi.fn(),
+    fileTransferCancel: vi.fn(),
+    assistGetIdentity: vi.fn(),
+    assistSetConfig: vi.fn(),
+    assistCreateTicket: vi.fn(),
+    assistRedeem: vi.fn(),
+    assistRevokeTicket: vi.fn(),
+    favoriteList: vi.fn(async () => []),
+    favoriteAdd: vi.fn(),
+    favoriteRemove: vi.fn(),
+    deviceRemarkList: vi.fn(async () => ({})),
+    deviceRemarkSet: vi.fn(),
+    deviceRemarkRemove: vi.fn(),
+    desktopPrefsGet: vi.fn(),
+    desktopPrefsUpdate: vi.fn(),
+    clientLockStatus: vi.fn(async () => ({
+      enabled: false,
+      locked: false,
+      algorithm: "none" as const,
+    })),
+    clientLockSetPassword: vi.fn(),
+    clientLockVerify: vi.fn(),
+    clientLockClear: vi.fn(),
+    clientLockNow: vi.fn(),
+    subscribeEngineEvents: vi.fn(async (handlers: EngineEventHandlers) => {
+      capturedHandlers = handlers;
+      return unlistenSpy;
+    }),
+    ...overrides,
+  };
+
+  return {
+    bridge,
+    unlistenSpy,
+    getHandlers: () => {
+      if (!capturedHandlers) throw new Error("subscribeEngineEvents was not invoked");
+      return capturedHandlers;
+    },
+  };
+}
+
+function renderWithProviders(
+  element: ReactElement,
+  uiCtx: DesktopUiContextValue = makeUiContext()
+): string {
+  return renderToStaticMarkup(
+    createElement(
+      OverlayProvider,
+      null,
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(
+          AlertProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(DesktopUiContext.Provider, { value: uiCtx }, element)
+          )
+        )
+      )
+    )
+  );
+}
+
+afterEach(() => {
+  invokeMock.mockReset();
+  listenMock.mockReset();
+  showToastMock.mockReset();
+  onDragDropMock.mockClear();
+  setTauriWindowMock(false);
+  resetBrowserPreviewState();
+});
+
+// ===========================================================================
+// 1. Static Source Guard Tests (Zero-Mock Audit & 33+37 Tauri Command Coverage)
+// ===========================================================================
+
+describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IPC coverage", () => {
+  it("confirms apps/desktop/src/ui/mockData.ts is deleted and zero legacy mock symbols remain in production src", () => {
+    expect(Object.keys(MOCK_DATA_CANDIDATES)).toHaveLength(0);
+
+    const sourceEntries = Object.entries(PRODUCTION_DESKTOP_SOURCES);
+    expect(sourceEntries.length).toBeGreaterThan(15);
+
+    const forbiddenSymbols = [
+      ["INITIAL", "MOCK", "DEVICES"].join("_"),
+      ["PARTNER", "CODE"].join("_"),
+      ["LOCAL", "MOCK", "FILES"].join("_"),
+      ["mock", "Data"].join(""),
+    ];
+
+    const violations: string[] = [];
+    for (const [filePath, content] of sourceEntries) {
+      if (filePath.toLowerCase().includes(["mock", "data"].join(""))) {
+        violations.push(`forbidden file present: ${filePath}`);
+      }
+      for (const token of forbiddenSymbols) {
+        if (content.includes(token)) {
+          violations.push(`${filePath} references forbidden legacy token "${token}"`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it("verifies 100% 1:1 coverage of all 33 existing + 37 v3 = 70 Tauri commands across lib.rs, tauriBridge.ts, and SendFloat.tsx", () => {
+    const rustLibSource = Object.values(TAURI_RUST_LIB_SOURCES)[0];
+    expect(rustLibSource).toBeTruthy();
+
+    const handlerMatch = rustLibSource.match(
+      /invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\)/
+    );
+    expect(handlerMatch).not.toBeNull();
+
+    const registeredRaw = (handlerMatch?.[1] ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !s.startsWith("//"));
+
+    const rustExisting = registeredRaw.filter((entry) => !entry.startsWith("business_commands::"));
+    const rustV3 = registeredRaw
+      .filter((entry) => entry.startsWith("business_commands::"))
+      .map((entry) => entry.replace(/^business_commands::/, ""));
+
+    expect(rustExisting).toHaveLength(33);
+    expect(rustV3).toHaveLength(37);
+    expect(rustExisting.length + rustV3.length).toBe(70);
+
+    const bridgeSource = PRODUCTION_DESKTOP_SOURCES["../lib/tauriBridge.ts"];
+    const sendFloatSource = PRODUCTION_DESKTOP_SOURCES["./SendFloat.tsx"];
+    expect(bridgeSource).toBeTruthy();
+    expect(sendFloatSource).toBeTruthy();
+
+    // All 33 existing commands must exist in EXISTING_TAURI_COMMANDS and be invoked in tauriBridge.ts.
+    expect(EXISTING_TAURI_COMMANDS).toHaveLength(33);
+    for (const cmd of rustExisting) {
+      expect(EXISTING_TAURI_COMMANDS).toContain(cmd);
+      expect(bridgeSource).toContain(`"${cmd}"`);
+      expect(bridgeSource).toMatch(new RegExp(`invokeTauriCommand(?:<[^()]+>)?\\(\\s*"${cmd}"`));
+    }
+
+    // All 35 core v3 commands must exist in V3_TAURI_COMMANDS and be invoked in tauriBridge.ts;
+    // the 2 host-side floating window commands (`send_float_*`) are directly wired in SendFloat.tsx.
+    const sendFloatV3Commands = ["send_float_set_visible", "send_float_enqueue_drop"] as const;
+    const coreV3Rust = rustV3.filter(
+      (cmd) => !(sendFloatV3Commands as readonly string[]).includes(cmd)
+    );
+    expect(coreV3Rust).toHaveLength(35);
+    expect(V3_TAURI_COMMANDS).toHaveLength(35);
+
+    for (const cmd of coreV3Rust) {
+      expect(V3_TAURI_COMMANDS).toContain(cmd);
+      expect(bridgeSource).toContain(`"${cmd}"`);
+      expect(bridgeSource).toMatch(new RegExp(`invokeTauriCommand(?:<[^()]+>)?\\(\\s*"${cmd}"`));
+    }
+
+    for (const cmd of sendFloatV3Commands) {
+      expect(rustV3).toContain(cmd);
+      expect(sendFloatSource).toContain(`"${cmd}"`);
+    }
+
+    // Total unique commands bridged across tauriBridge.ts (33 + 35) + SendFloat.tsx (2) == 70 (33 + 37).
+    const allFrontendCommands = new Set<string>([
+      ...EXISTING_TAURI_COMMANDS,
+      ...V3_TAURI_COMMANDS,
+      ...sendFloatV3Commands,
+    ]);
+    expect(allFrontendCommands.size).toBe(70);
+    for (const cmd of [...rustExisting, ...rustV3]) {
+      expect(allFrontendCommands.has(cmd)).toBe(true);
+    }
+  });
+});
+
+// ===========================================================================
+// 2. Runtime Store 100x Stress & Lifecycle Convergence Tests
+// ===========================================================================
+
+describe("DesktopStore 100x stress: startConnection, cancelConnection, out-of-order & stale attempt_id", () => {
+  it("converges 100% cleanly across 100 consecutive connect/cancel/out-of-order/stale-attempt cycles", async () => {
+    const nextRand = createXorShift32(0x20261227);
+    const pendingDeferreds: Array<{
+      attemptId: string;
+      sessionId: string;
+      targetId: string;
+      deferred: ReturnType<typeof createDeferred<NativeSessionDescriptor>>;
+    }> = [];
+
+    const stopSpy = vi.fn(async () => {});
+    const startSpy = vi.fn((req: SessionRequest) => {
+      const deferred = createDeferred<NativeSessionDescriptor>();
+      const idx = pendingDeferreds.length;
+      pendingDeferreds.push({
+        attemptId: `att-${idx}`,
+        sessionId: `sess-${idx}`,
+        targetId: req.target_device_id,
+        deferred,
+      });
+      return deferred.promise;
+    });
+
+    const { bridge, getHandlers, unlistenSpy } = createMockBridge({
+      startRemoteSession: startSpy,
+      stopRemoteSession: stopSpy,
+    });
+
+    const store = createDesktopStore({ bridge });
+    await store.start();
+    const handlers = getHandlers();
+
+    const retiredAttempts: Array<{ attemptId: string; sessionId: string; targetId: string }> = [];
+    let cancelledCount = 0;
+    let presentedCount = 0;
+
+    for (let i = 0; i < 100; i += 1) {
+      const targetId = i % 2 === 0 ? "workstation" : "studio-mac";
+      const attemptId = `stress-att-${i}`;
+      const sessionId = `stress-sess-${i}`;
+      const mode = nextRand() % 4; // 0: mid-flight cancel + late resolve, 1: mid-flight cancel + late reject, 2: full connect + first_frame + disconnect, 3: out-of-order & duplicate storm
+
+      const startPromise = store.startConnection(makeRequest(targetId, i % 3 === 0), {
+        attemptId,
+      });
+      // Allow any preliminary stopRemoteSession microtask to flush so startRemoteSession is invoked.
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(store.getSnapshot().connection?.overlayVisible).toBe(true);
+      expect(store.getSnapshot().connection?.firstFramePresented).toBe(false);
+
+      // Blast stale events from an older retired attempt (with higher seq=999!) before proceeding.
+      if (retiredAttempts.length > 0) {
+        const stale = retiredAttempts[nextRand() % retiredAttempts.length];
+        expect(
+          store.handleSessionStatus({
+            attempt_id: stale.attemptId,
+            session_id: stale.sessionId,
+            seq: 999,
+            target_device_id: stale.targetId,
+            phase: "first_frame_presented",
+            message: "旧 attempt 迟到高序号首帧事件",
+          })
+        ).toEqual({ accepted: false, reason: "stale_attempt" });
+        expect(
+          store.handleSessionEnded({
+            attempt_id: stale.attemptId,
+            session_id: stale.sessionId,
+            seq: 1000,
+            target_device_id: stale.targetId,
+            reason: "旧 attempt 迟到结束事件",
+          })
+        ).toEqual({ accepted: false, reason: "stale_attempt" });
+        // Active attempt MUST remain intact and overlay must stay open.
+        expect(store.getSnapshot().connection?.backendAttemptId).toBe(attemptId);
+        expect(store.getSnapshot().connection?.overlayVisible).toBe(true);
+      }
+
+      const activeDeferred = pendingDeferreds[pendingDeferreds.length - 1];
+
+      // Emit initial status seq=1.
+      expect(
+        store.handleSessionStatus({
+          attempt_id: attemptId,
+          session_id: sessionId,
+          seq: 1,
+          target_device_id: targetId,
+          phase: "connecting",
+          message: `cycle ${i} connecting`,
+        })
+      ).toEqual({ accepted: true });
+
+      if (mode === 0 || mode === 1) {
+        await store.cancelConnection();
+        expect(store.getSnapshot().connection).toBeNull();
+        expect(store.getSnapshot().activeSession).toBeNull();
+
+        // Late resolution or late rejection after cancel MUST NOT pollute state.
+        if (mode === 0) {
+          activeDeferred.deferred.resolve(makeDescriptor(sessionId, targetId));
+        } else {
+          activeDeferred.deferred.reject(new Error(`cancelled-cycle-${i}`));
+        }
+        expect(await startPromise).toBeNull();
+        expect(store.getSnapshot().connection).toBeNull();
+        expect(store.getSnapshot().activeSession).toBeNull();
+        expect(store.getSnapshot().lastError).toBeNull();
+        cancelledCount += 1;
+      } else {
+        // Complete handshake, verify out-of-order/duplicate rejection and first_frame_presented overlay close.
+        activeDeferred.deferred.resolve(makeDescriptor(sessionId, targetId));
+        const desc = await startPromise;
+        expect(desc?.session_id).toBe(sessionId);
+        expect(store.getSnapshot().activeSession?.session_id).toBe(sessionId);
+        expect(store.getSnapshot().connection?.overlayVisible).toBe(true);
+
+        // Jump to seq=4 first_frame_presented -> closes connecting overlay.
+        handlers.onSessionStatus?.({
+          attempt_id: attemptId,
+          session_id: sessionId,
+          seq: 4,
+          target_device_id: targetId,
+          phase: "first_frame_presented",
+          message: "首帧画面已呈现",
+        });
+        expect(store.getSnapshot().connection?.firstFramePresented).toBe(true);
+        expect(store.getSnapshot().connection?.overlayVisible).toBe(false);
+        expect(store.getSnapshot().connection?.stage).toBe("presented");
+
+        // Delayed lower seq=2 and duplicate seq=4 MUST be rejected and NEVER reopen overlay.
+        expect(
+          store.handleSessionStatus({
+            attempt_id: attemptId,
+            session_id: sessionId,
+            seq: 2,
+            target_device_id: targetId,
+            phase: "launching",
+            message: "乱序延迟消息",
+          })
+        ).toEqual({ accepted: false, reason: "out_of_order_seq" });
+        expect(
+          store.handleSessionStatus({
+            attempt_id: attemptId,
+            session_id: sessionId,
+            seq: 4,
+            target_device_id: targetId,
+            phase: "streaming",
+            message: "重复序号消息",
+          })
+        ).toEqual({ accepted: false, reason: "duplicate_seq" });
+        expect(store.getSnapshot().connection?.overlayVisible).toBe(false);
+
+        // Clean end of session.
+        expect(
+          store.handleSessionEnded({
+            attempt_id: attemptId,
+            session_id: sessionId,
+            seq: 5,
+            target_device_id: targetId,
+            reason: "已断开远程会话",
+          })
+        ).toEqual({ accepted: true });
+        expect(store.getSnapshot().activeSession).toBeNull();
+        expect(store.getSnapshot().connection?.stage).toBe("ended");
+        expect(store.getSnapshot().connection?.overlayVisible).toBe(false);
+        presentedCount += 1;
+      }
+
+      retiredAttempts.push({ attemptId, sessionId, targetId });
+    }
+
+    expect(cancelledCount + presentedCount).toBe(100);
+    expect(cancelledCount).toBeGreaterThan(25);
+    expect(presentedCount).toBeGreaterThan(25);
+
+    // Final cancel guarantees 100% clean resting state and listener release.
+    await store.cancelConnection();
+    const finalSnap = store.getSnapshot();
+    expect(finalSnap.activeSession).toBeNull();
+    expect(finalSnap.activeGrant).toBeNull();
+    expect(finalSnap.connection).toBeNull();
+    expect(finalSnap.lastError).toBeNull();
+
+    store.dispose();
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes connecting overlay immediately upon first_frame_presented and keeps it closed", async () => {
+    const { bridge, getHandlers } = createMockBridge();
+    const store = createDesktopStore({ bridge });
+    await store.start();
+    const handlers = getHandlers();
+
+    const p = store.startConnection(makeRequest("workstation"), { attemptId: "att-ff" });
+    expect(store.getSnapshot().connection?.overlayVisible).toBe(true);
+    await p;
+    expect(store.getSnapshot().connection?.overlayVisible).toBe(true);
+
+    handlers.onSessionStatus?.({
+      attempt_id: "att-ff",
+      session_id: "sess-workstation",
+      seq: 2,
+      target_device_id: "workstation",
+      phase: "first_frame_presented",
+      message: "首帧已渲染",
+    });
+
+    const snap = store.getSnapshot();
+    expect(snap.connection?.firstFramePresented).toBe(true);
+    expect(snap.connection?.overlayVisible).toBe(false);
+    expect(snap.connection?.stage).toBe("presented");
+
+    store.dispose();
+  });
+});
+
+// ===========================================================================
+// 3. Tauri Runtime Native GPU Window Red-Line Guard Tests
+// ===========================================================================
+
+describe("Tauri runtime red-line: clicking connect never navigates into WebView static DesktopScene", () => {
+  it("disables WebView session preview and interactive DesktopScene when __TAURI_INTERNALS__ is present", () => {
+    setTauriWindowMock(true);
+    expect(isTauriRuntime()).toBe(true);
+    expect(shouldRenderWebViewSessionPreview(true)).toBe(false);
+    expect(shouldRenderWebViewSessionPreview(false)).toBe(true);
+
+    // Even if forced with interactive + session props, DesktopScene MUST NOT render interactive Finder in Tauri.
+    const sceneHtml = renderToStaticMarkup(
+      createElement(DesktopScene, { os: "macos", interactive: true, session: true })
+    );
+    expect(sceneHtml).toContain('aria-hidden="true"');
+    expect(sceneHtml).not.toContain("finder-panel");
+
+    // RemoteSessionPage in Tauri runtime refuses WebView DesktopScene and surfaces native GPU status card.
+    const { bridge } = createMockBridge();
+    const store = createDesktopStore({ bridge });
+    const sessionHtml = renderWithProviders(
+      createElement(RemoteSessionPage, {
+        device: makeDevice(),
+        nav: makeNav({ route: { kind: "session", deviceId: "workstation" } }),
+        store,
+        bridge,
+        hostCapabilities: makeHostCaps(),
+        sessionGrant: makeGrant(),
+      })
+    );
+    expect(sessionHtml).toContain('data-testid="native-session-summary"');
+    expect(sessionHtml).toContain("原生会话控制摘要");
+    expect(sessionHtml).not.toContain("finder-panel");
+  });
+
+  it("blocks ?page=session deep-link in Tauri runtime and keeps App + DeviceDetailPage off WebView session route", () => {
+    setTauriWindowMock(true, "?page=session&device=workstation");
+    expect(isTauriRuntime()).toBe(true);
+
+    // Booting App with ?page=session in Tauri runtime MUST redirect away from WebView DesktopScene.
+    const appHtml = renderToStaticMarkup(createElement(App));
+    expect(appHtml).toContain("我的设备");
+    expect(appHtml).not.toContain("finder-panel");
+
+    // App.tsx source guards both `connected()` and `navigate()` against entering WebView session in Tauri runtime.
+    const appSource = PRODUCTION_DESKTOP_SOURCES["../App.tsx"];
+    expect(appSource).toContain('if (next.kind === "session" && isTauriRuntime())');
+    expect(appSource).toContain("if (!isTauriRuntime()) {");
+    expect(appSource).toContain('if (route.kind === "session" && !isTauriRuntime())');
+
+    // DeviceDetailPage wires primary connect button directly to ui.connectToDevice (never nav.navigate("session")).
+    const devicePagesSource = PRODUCTION_DESKTOP_SOURCES["./pages/DevicePages.tsx"];
+    expect(devicePagesSource).toContain("ui.connectToDevice(d.id, { viewOnly: false })");
+    expect(devicePagesSource).toContain("ui.connectToDevice(d.id, { viewOnly: true })");
+    expect(devicePagesSource).not.toContain('kind: "session"');
+
+    const detailHtml = renderWithProviders(
+      createElement(DeviceDetailPage, {
+        device: makeDevice(),
+        nav: makeNav(),
+      }),
+      makeUiContext({
+        rawDevices: [
+          {
+            device_id: "workstation",
+            name: "主力工作站",
+            os: "windows",
+            os_version: "Windows 11",
+            status: "online",
+            latency_ms: 3,
+            connection_label: "3ms · 局域网直连",
+            display_label: "4K 120Hz",
+            codec_label: "HEVC 硬件",
+            capabilities: {
+              os: "windows",
+              max_resolution: "3840x2160",
+              max_fps: 120,
+              codecs: ["hevc", "av1", "h264"],
+              chroma_444: true,
+              virtual_display: true,
+            },
+            candidates: [{ type: "lan_ipv4", addr: "192.168.1.88:48189", priority: 100 }],
+            allow_remote: true,
+            is_self: false,
+            is_trusted: true,
+            trust_origin: "lan_otp_qr",
+          },
+        ],
+        getRawDevice: (id) =>
+          id === "workstation"
+            ? {
+                device_id: "workstation",
+                name: "主力工作站",
+                os: "windows",
+                os_version: "Windows 11",
+                status: "online",
+                latency_ms: 3,
+                connection_label: "3ms · 局域网直连",
+                display_label: "4K 120Hz",
+                codec_label: "HEVC 硬件",
+                capabilities: {
+                  os: "windows",
+                  max_resolution: "3840x2160",
+                  max_fps: 120,
+                  codecs: ["hevc", "av1", "h264"],
+                  chroma_444: true,
+                  virtual_display: true,
+                },
+                candidates: [{ type: "lan_ipv4", addr: "192.168.1.88:48189", priority: 100 }],
+                allow_remote: true,
+                is_self: false,
+                is_trusted: true,
+                trust_origin: "lan_otp_qr",
+              }
+            : undefined,
+      })
+    );
+    expect(detailHtml).toContain("进入桌面");
+    expect(detailHtml).toContain("观看模式");
+  });
+});
+
+// ===========================================================================
+// 4. All 6 Restored Admin Surface Components + SendFloat.tsx Exports & Renders
+// ===========================================================================
+
+describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts", () => {
+  it("① Host degradation diagnostics: covers all 16 HostDegradationCode values and renders banner + panel", () => {
+    const all16Codes: HostDegradationCode[] = [
+      "unsupported_hardware_or_os",
+      "permission_screen_recording",
+      "permission_accessibility",
+      "sck_monthly_recheck_required",
+      "audio_capture_degraded",
+      "screen_locked",
+      "no_active_display",
+      "service_not_installed",
+      "service_unavailable",
+      "engine_missing",
+      "engine_not_running",
+      "virtual_display_driver_missing",
+      "firewall_blocked",
+      "codec_fallback_hevc",
+      "engine_upgrade_required",
+      "engine_isolated_after_revoke_failure",
+    ];
+    for (const code of all16Codes) {
+      const info = degradationInfo(code);
+      expect(info, `missing degradationInfo for ${code}`).not.toBeNull();
+      expect(info?.title.length).toBeGreaterThan(0);
+      expect(info?.message.length).toBeGreaterThan(0);
+    }
+
+    const isolatedUi = makeUiContext({
+      hostStatusState: makeHostStatus({
+        engine_running: false,
+        degradation: "engine_isolated_after_revoke_failure",
+      }),
+    });
+    const bannerHtml = renderWithProviders(
+      createElement(HostDegradationBanner, { onOpenSecuritySettings: vi.fn() }),
+      isolatedUi
+    );
+    expect(bannerHtml).toContain("撤权安全隔离已触发");
+    expect(bannerHtml).toContain("重新检测");
+
+    const panelHtml = renderWithProviders(createElement(HostDiagnosticsPanel), isolatedUi);
+    expect(panelHtml).toContain("撤权安全隔离已触发");
+    expect(panelHtml).toContain("48189");
+    expect(typeof DiagnosticBanner).toBe("function");
+  });
+
+  it("② macOS TCC 4-permission guide card renders P1 → P0 guidance and all 4 permissions", () => {
+    expect(PERMISSION_ORDER).toEqual([
+      "screen_recording",
+      "accessibility",
+      "system_audio",
+      "local_network",
+    ]);
+    for (const kind of PERMISSION_ORDER) {
+      expect(PERMISSION_META[kind].label.length).toBeGreaterThan(0);
+    }
+
+    const p1Ui = makeUiContext({
+      hostStatusState: makeHostStatus({
+        support_level: "view_only_host",
+        view_only_enforced: true,
+        degradation: "permission_accessibility",
+        missing_permissions: ["accessibility"],
+      }),
+    });
+    const html = renderWithProviders(createElement(TccPermissionsCard), p1Ui);
+    expect(html).toContain("P1 → P0");
+    expect(html).toContain("屏幕录制");
+    expect(html).toContain("辅助功能");
+    expect(html).toContain("系统音频录制");
+    expect(html).toContain("本地网络");
+    expect(html).toContain("前往开启辅助功能权限");
+  });
+
+  it("③ Trusted clients/hosts revocation & ⑥ 3-tier RemoteAuthPolicy render in SettingsPage(security)", () => {
+    expect(AUTH_POLICY_OPTIONS.map((o) => o.value)).toEqual([
+      "lan_local_trust",
+      "same_account_preferred",
+      "same_account_required",
+    ]);
+
+    const securityHtml = renderWithProviders(
+      createElement(SettingsPage, {
+        nav: makeNav({ route: { kind: "settings", tab: "security" } }),
+        initialTab: "security",
+      })
+    );
+
+    // ③ Trusted clients & hosts revocation surface
+    expect(securityHtml).toContain("已信任设备管理");
+    expect(securityHtml).toContain("MacBook Pro");
+    expect(securityHtml).toContain("解除信任");
+    expect(securityHtml).toContain("主力工作站");
+    expect(securityHtml).toContain("移除信任");
+    expect(typeof SettingsDialog).toBe("function");
+
+    // ⑥ 3-tier RemoteAuthPolicy radiogroup
+    expect(securityHtml).toContain('role="radiogroup"');
+    expect(securityHtml).toContain("局域网本地信任");
+    expect(securityHtml).toContain("同账号优先（兼容局域网信任）");
+    expect(securityHtml).toContain("仅同账号可远程（强鉴权）");
+  });
+
+  it("④ LAN QR / 6-digit trust code modal & SAS confirmation overlay render and generate QR SVG", () => {
+    const qr = buildQrSvgPath(
+      "linkpulse://pair?v=1&id=win-1&host=192.168.1.88&port=48191&code=482910&fp=spki-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    expect(qr.size).toBeGreaterThan(20);
+    expect(qr.path).toContain("M");
+    expect(formatSixDigitCode("482910")).toBe("482-910");
+
+    const overlaysHtml = renderWithProviders(
+      createElement(ConnectionOverlays, { nav: makeNav() }),
+      makeUiContext({ lanPairModal: { open: true, tab: "redeem" } })
+    );
+    expect(overlaysHtml).toContain("局域网设备配对与信任码");
+
+    const assistHtml = renderWithProviders(
+      createElement(StartAssistPage, { nav: makeNav({ route: { kind: "start-assist" } }) })
+    );
+    expect(assistHtml).toContain("本设备 9 位协助 ID");
+    expect(assistHtml).toContain("641 730 578");
+    expect(typeof LanPairAddDialog).toBe("function");
+    expect(typeof LanPairConfirmDialog).toBe("function");
+  });
+
+  it("⑤ Login / Register mode switch exports cleanly and renders account/register/QR surfaces", () => {
+    const loginHtml = renderWithProviders(
+      createElement(LoginAccountPage, { nav: makeNav({ route: { kind: "login" } }) })
+    );
+    expect(loginHtml).toContain("账号登录");
+    expect(loginHtml).toContain("扫码登录");
+    expect(loginHtml).toContain("没有账号？注册账号");
+    expect(loginHtml).toContain("仅使用局域网");
+    expect(typeof DesktopLogin).toBe("function");
+
+    const authPageSource = PRODUCTION_DESKTOP_SOURCES["./pages/SettingsAuthMobilePages.tsx"];
+    expect(authPageSource).toContain("registerAccount(");
+    expect(authPageSource).toContain("loginAccount(");
+    expect(authPageSource).toContain("logoutAccount(");
+    expect(authPageSource).toContain("createQrLogin(");
+    expect(authPageSource).toContain("pollQrLogin(");
+  });
+
+  it("SendFloat.tsx exports both named & default component and renders cleanly without TS errors", () => {
+    expect(typeof SendFloat).toBe("function");
+    expect(SendFloatDefault).toBe(SendFloat);
+
+    const html = renderToStaticMarkup(createElement(SendFloat, { peerName: "主力工作站" }));
+    expect(html).toContain("发送给 主力工作站");
+    expect(html).toContain("拖拽文件到此处直接发送给主控端");
+    expect(html).toContain(":48191");
+    expect(html).toContain('aria-label="关闭发送浮窗"');
+  });
+});
