@@ -12,10 +12,7 @@ use axum::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
         Path as AxumPath, Query, State,
     },
-    http::{
-        header::{AUTHORIZATION, HOST},
-        HeaderMap, StatusCode,
-    },
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     response::Response,
     routing::{get, post},
     Extension, Json, Router,
@@ -47,7 +44,6 @@ pub const RELAY_TARGET_DEVICE_HEADER: &str = "x-linkpulse-target-device-id";
 pub const RELAY_CONTROLLER_SPKI_HEADER: &str = "x-linkpulse-controller-spki";
 pub const RELAY_ROLE_HEADER: &str = "x-linkpulse-relay-role";
 
-const DEFAULT_RELAY_URL: &str = "wss://relay.linkpulse.local/api/v1/relay/tunnel";
 const DEFAULT_RELAY_TICKET_TTL_SECS: i64 = 180;
 const MAX_RELAY_TICKET_TTL_SECS: i64 = 300;
 const DEFAULT_CANDIDATES_TTL_SECS: i64 = 600;
@@ -619,7 +615,6 @@ async fn issue_relay_ticket(
     State(state): State<AppState>,
     Extension(slot): Extension<RelayStoreSlot>,
     AuthenticatedUser(user): AuthenticatedUser,
-    headers: HeaderMap,
     Json(req): Json<RelayTicketRequest>,
 ) -> Result<(StatusCode, Json<RelayTicket>), ApiError> {
     let store = slot.resolve(&state.db)?;
@@ -648,14 +643,15 @@ async fn issue_relay_ticket(
         DateTime::from_timestamp(now.timestamp(), now.timestamp_subsec_millis() * 1_000_000)
             .unwrap_or(now);
     let requested_expires_at = issued_at + Duration::seconds(ttl_secs);
-    // Security invariant (I15): relay ticket lifetime MUST NEVER exceed its associated SessionGrant.
+    // Security invariant (I15 + N09): relay ticket lifetime MUST NEVER exceed its associated
+    // SessionGrant (nor its parent assist grant, already capped in `authorize_relay_target`).
     let expires_at = requested_expires_at.min(grant.expires_at);
     if expires_at <= now {
         return Err(ApiError::Forbidden(
             "关联会话授权已过期，拒绝签发中转票据".to_string(),
         ));
     }
-    let relay_url = resolve_relay_tunnel_url(&headers);
+    let relay_url = resolve_relay_tunnel_url();
 
     // Honest architectural boundary: the Control Server business relay carries ONLY
     // the encrypted `:48191` host business bus (`supports_business_bus = true`) and
@@ -816,7 +812,40 @@ pub fn verify_relay_ticket_for_state(
         }
     }
 
-    let effective_expires_at = ticket.expires_at.min(grant.expires_at);
+    // Security invariant (N09): if `grant` is a secondary child grant, ALSO verify its parent
+    // grant exists, is non-revoked, and is unexpired, capping effective expiry to
+    // `min(ticket.expires_at, grant.expires_at, parent.expires_at)`.
+    let mut effective_grant_expires_at = grant.expires_at;
+    if let Some(parent_id) = grant.parent_session_id {
+        if parent_id.is_nil() {
+            return Err(ApiError::Unauthorized(
+                "关联父级会话授权无效，中转票据失效".to_string(),
+            ));
+        }
+        let Some(parent) = state.db.get_session_grant(parent_id)? else {
+            return Err(ApiError::Unauthorized(
+                "关联父级会话授权不存在或已过期，中转票据失效".to_string(),
+            ));
+        };
+        if parent.revoked {
+            return Err(ApiError::Forbidden(
+                "关联父级会话授权已被撤销，中转票据失效".to_string(),
+            ));
+        }
+        if parent.expires_at <= now {
+            return Err(ApiError::Unauthorized(
+                "关联父级会话授权已过期，中转票据失效".to_string(),
+            ));
+        }
+        if parent.user_id != grant.user_id || parent.target_device_id != grant.target_device_id {
+            return Err(ApiError::Forbidden(
+                "关联父级会话授权与中转票据目标不匹配".to_string(),
+            ));
+        }
+        effective_grant_expires_at = effective_grant_expires_at.min(parent.expires_at);
+    }
+
+    let effective_expires_at = ticket.expires_at.min(effective_grant_expires_at);
     if effective_expires_at <= now {
         return Err(ApiError::Unauthorized("中转票据或会话授权已过期".to_string()));
     }
@@ -958,6 +987,7 @@ async fn ws_relay_tunnel(
     // Subscribe to revocation broadcasts BEFORE WebSocket upgrade to avoid any race window.
     let revocation_rx = state.db.subscribe_session_revocations();
     let effective_expires_at = verified.expires_at;
+    let parent_session_id = grant.parent_session_id;
     let role = creds.role;
 
     Ok(ws.on_upgrade(move |socket| {
@@ -967,6 +997,7 @@ async fn ws_relay_tunnel(
             store,
             hub,
             slot_key,
+            parent_session_id,
             role,
             effective_expires_at,
             revocation_rx,
@@ -981,11 +1012,14 @@ async fn handle_relay_tunnel_socket(
     store: RelayStore,
     hub: RelayTunnelHub,
     slot_key: RelaySlotKey,
+    parent_session_id: Option<Uuid>,
     role: RelayPeerRole,
     effective_expires_at: DateTime<Utc>,
     mut revocation_rx: broadcast::Receiver<Uuid>,
 ) {
     let (ticket_id, session_id) = slot_key;
+    let is_matching_revocation =
+        |revoked_sid: Uuid| revoked_sid == session_id || parent_session_id == Some(revoked_sid);
 
     if !is_relay_session_still_live(&state, &store, ticket_id, session_id, effective_expires_at) {
         let _ = socket.send(WsMessage::Close(None)).await;
@@ -1034,7 +1068,7 @@ async fn handle_relay_tunnel_socket(
             }
             rev = revocation_rx.recv() => {
                 match rev {
-                    Ok(revoked_sid) if revoked_sid == session_id => {
+                    Ok(revoked_sid) if is_matching_revocation(revoked_sid) => {
                         let _ = shutdown_tx.send(true);
                         break;
                     }
@@ -1093,7 +1127,7 @@ async fn handle_relay_tunnel_socket(
                                 }
                                 rev = revocation_rx.recv() => {
                                     match rev {
-                                        Ok(revoked_sid) if revoked_sid == session_id => break false,
+                                        Ok(revoked_sid) if is_matching_revocation(revoked_sid) => break false,
                                         Ok(_) => {
                                             payload = Some(to_send);
                                         }
@@ -1164,7 +1198,21 @@ fn is_relay_session_still_live(
     let Ok(Some(grant)) = state.db.get_session_grant(session_id) else {
         return false;
     };
-    !grant.revoked && grant.expires_at > now
+    if grant.revoked || grant.expires_at <= now {
+        return false;
+    }
+    if let Some(parent_id) = grant.parent_session_id {
+        if parent_id.is_nil() {
+            return false;
+        }
+        let Ok(Some(parent)) = state.db.get_session_grant(parent_id) else {
+            return false;
+        };
+        if parent.revoked || parent.expires_at <= now {
+            return false;
+        }
+    }
+    true
 }
 
 fn extract_relay_tunnel_credentials(
@@ -1377,15 +1425,18 @@ fn extract_relay_tunnel_credentials(
     })
 }
 
-fn resolve_relay_tunnel_url(headers: &HeaderMap) -> String {
-    if let Ok(explicit) = std::env::var("LINKPULSE_RELAY_URL") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-
-    for env_key in ["LINKPULSE_PUBLIC_URL", "LINKPULSE_SERVER_URL"] {
+/// Resolves the relay tunnel URL strictly from trusted server-side environment configuration,
+/// NEVER from caller-controlled HTTP headers (`Host`, `X-Forwarded-Proto`, etc.) (N10).
+///
+/// When no trusted server env URL is configured, returns the strict relative path
+/// [`RELAY_TUNNEL_PATH`] (`"/api/v1/relay/tunnel"`), which hosts and controllers resolve
+/// exclusively against their own already-configured trusted `server_url` origin.
+fn resolve_relay_tunnel_url() -> String {
+    for env_key in [
+        "LINKPULSE_RELAY_URL",
+        "LINKPULSE_PUBLIC_URL",
+        "LINKPULSE_SERVER_URL",
+    ] {
         if let Ok(base) = std::env::var(env_key) {
             if let Some(url) = build_ws_tunnel_url_from_base(&base) {
                 return url;
@@ -1393,33 +1444,7 @@ fn resolve_relay_tunnel_url(headers: &HeaderMap) -> String {
         }
     }
 
-    if let Some(host) = headers
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| {
-            !h.is_empty()
-                && !h
-                    .bytes()
-                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@'))
-        })
-    {
-        let forwarded_proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .unwrap_or("");
-        let scheme = if forwarded_proto.eq_ignore_ascii_case("https")
-            || forwarded_proto.eq_ignore_ascii_case("wss")
-        {
-            "wss"
-        } else {
-            "ws"
-        };
-        return format!("{scheme}://{host}{RELAY_TUNNEL_PATH}");
-    }
-
-    DEFAULT_RELAY_URL.to_string()
+    RELAY_TUNNEL_PATH.to_string()
 }
 
 fn build_ws_tunnel_url_from_base(raw: &str) -> Option<String> {
@@ -1427,15 +1452,21 @@ fn build_ws_tunnel_url_from_base(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("wss", rest)
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
-        trimmed.to_string()
+        ("ws", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        ("wss", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        ("ws", rest)
     } else {
         return None;
     };
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    let ws_base = format!("{scheme}://{rest}");
     if ws_base.ends_with(RELAY_TUNNEL_PATH) || ws_base.ends_with(RELAY_TUNNEL_WS_ALIAS_PATH) {
         Some(ws_base)
     } else {
@@ -1522,6 +1553,37 @@ async fn get_candidates(
     Ok(Json(response))
 }
 
+fn validate_parent_grant_for_authorize(
+    state: &AppState,
+    grant: &mut SessionGrantRecord,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    if let Some(parent_id) = grant.parent_session_id {
+        if parent_id.is_nil() {
+            return Err(ApiError::Forbidden(
+                "父级会话授权无效，拒绝签发中转票据".to_string(),
+            ));
+        }
+        let Some(parent) = state.db.get_session_grant(parent_id)? else {
+            return Err(ApiError::Forbidden(
+                "父级会话授权不存在或已失效，拒绝签发中转票据".to_string(),
+            ));
+        };
+        if parent.revoked || parent.expires_at <= now {
+            return Err(ApiError::Forbidden(
+                "父级会话授权已撤销或已过期，拒绝签发中转票据".to_string(),
+            ));
+        }
+        if parent.user_id != grant.user_id || parent.target_device_id != grant.target_device_id {
+            return Err(ApiError::Forbidden(
+                "父级会话授权与目标设备或账号不匹配，拒绝签发中转票据".to_string(),
+            ));
+        }
+        grant.expires_at = grant.expires_at.min(parent.expires_at);
+    }
+    Ok(())
+}
+
 fn authorize_relay_target(
     state: &AppState,
     user_id: &str,
@@ -1536,7 +1598,7 @@ fn authorize_relay_target(
                 "目标设备已关闭「允许本机被远程」开关".to_string(),
             ));
         }
-        let Some(grant) = state.db.get_session_grant(session_id)? else {
+        let Some(mut grant) = state.db.get_session_grant(session_id)? else {
             return Err(ApiError::Forbidden(
                 "缺少有效的关联会话授权，拒绝签发中转票据".to_string(),
             ));
@@ -1561,6 +1623,7 @@ fn authorize_relay_target(
                 "请求 SPKI 与会话授权绑定的主控端 SPKI 不一致".to_string(),
             ));
         }
+        validate_parent_grant_for_authorize(state, &mut grant, now)?;
         return Ok(grant);
     }
 
@@ -1568,7 +1631,7 @@ fn authorize_relay_target(
     // unexpired, non-revoked SessionGrant exists targeting `target_device_id`, explicitly
     // bound to BOTH `redeemer_user_id == user_id` and `controller_spki_sha256`, and the host
     // device still has `allow_remote = true`.
-    if let Some(grant) = state.db.get_session_grant(session_id)? {
+    if let Some(mut grant) = state.db.get_session_grant(session_id)? {
         if grant.target_device_id == target_device_id
             && grant
                 .redeemer_user_id
@@ -1602,6 +1665,7 @@ fn authorize_relay_target(
                     "请求 SPKI 与会话授权绑定的主控端 SPKI 不一致".to_string(),
                 ));
             }
+            validate_parent_grant_for_authorize(state, &mut grant, now)?;
             return Ok(grant);
         }
     }
@@ -1874,7 +1938,7 @@ mod tests {
         let key = derive_relay_key_from_secret("server-secret-alpha");
         let mut ticket = RelayTicket {
             ticket_id: Uuid::new_v4(),
-            relay_url: DEFAULT_RELAY_URL.to_string(),
+            relay_url: RELAY_TUNNEL_PATH.to_string(),
             session_id: Uuid::new_v4(),
             target_device_id: "dev-win-1".to_string(),
             controller_spki_sha256: "spki-1111222233334444".to_string(),
@@ -1945,7 +2009,7 @@ mod tests {
         let make_signed_ticket = |session_id: Uuid, ticket_expires_at: DateTime<Utc>| {
             let mut ticket = RelayTicket {
                 ticket_id: Uuid::new_v4(),
-                relay_url: DEFAULT_RELAY_URL.to_string(),
+                relay_url: RELAY_TUNNEL_PATH.to_string(),
                 session_id,
                 target_device_id: "dev-unit-1".to_string(),
                 controller_spki_sha256: spki.to_string(),
@@ -2048,5 +2112,226 @@ mod tests {
         .await
         .expect_err("revoked relay ticket MUST be rejected");
         assert!(matches!(rev_ticket_err, ApiError::Forbidden(_)));
+    }
+
+    #[test]
+    fn n10_build_ws_tunnel_url_and_relative_default() {
+        assert_eq!(
+            build_ws_tunnel_url_from_base("https://relay.example.com"),
+            Some("wss://relay.example.com/api/v1/relay/tunnel".to_string())
+        );
+        assert_eq!(
+            build_ws_tunnel_url_from_base("http://127.0.0.1:8080/"),
+            Some("ws://127.0.0.1:8080/api/v1/relay/tunnel".to_string())
+        );
+        assert_eq!(
+            build_ws_tunnel_url_from_base("wss://relay.example.com/ws/relay"),
+            Some("wss://relay.example.com/ws/relay".to_string())
+        );
+        assert_eq!(build_ws_tunnel_url_from_base("ftp://bad.example.com"), None);
+        assert_eq!(build_ws_tunnel_url_from_base("ws://"), None);
+        assert_eq!(build_ws_tunnel_url_from_base("wss:///path"), None);
+        assert_eq!(build_ws_tunnel_url_from_base(""), None);
+        if std::env::var_os("LINKPULSE_RELAY_URL").is_none()
+            && std::env::var_os("LINKPULSE_PUBLIC_URL").is_none()
+            && std::env::var_os("LINKPULSE_SERVER_URL").is_none()
+        {
+            assert_eq!(resolve_relay_tunnel_url(), RELAY_TUNNEL_PATH);
+        }
+    }
+
+    #[test]
+    fn n09_relay_authorize_and_verify_revalidate_parent_grant_and_cap_expiry() {
+        use linkpulse_proto::{
+            DeviceCapabilities, DeviceOs, DeviceRegisterPayload, SessionPermission, ToolPermission,
+        };
+        use std::collections::HashSet;
+
+        let db = crate::db::Database::open_in_memory().expect("in-memory db");
+        let alice = db
+            .create_user("n09-relay-alice@example.com", "Alice", "hash")
+            .expect("create alice");
+        let bob = db
+            .create_user("n09-relay-bob@example.com", "Bob", "hash")
+            .expect("create bob");
+        let now = Utc::now();
+        db.upsert_device(
+            &alice.user_id,
+            &DeviceRegisterPayload {
+                device_id: "dev-n09-relay".to_string(),
+                name: "N09 Relay Host".to_string(),
+                os: DeviceOs::Windows,
+                os_version: "Windows 11".to_string(),
+                display_label: "1080p".to_string(),
+                codec_label: "HEVC".to_string(),
+                capabilities: DeviceCapabilities {
+                    os: DeviceOs::Windows,
+                    max_resolution: "1920x1080".to_string(),
+                    max_fps: 60,
+                    codecs: vec![],
+                    chroma_444: false,
+                    virtual_display: false,
+                },
+                candidates: vec![],
+                mac_address: None,
+                allow_remote: true,
+                probe_port: None,
+                apollo_http_port: None,
+                apollo_https_port: None,
+            },
+            &HashSet::new(),
+            now,
+        )
+        .expect("upsert host device");
+
+        let state = AppState::new(db.clone(), "n09-relay-secret-0123456789".to_string());
+        let store = RelayStore::from_database(&db).expect("shared relay store");
+        let signing_key = derive_server_relay_signing_key(&state).expect("signing key");
+        let spki = "spki-0909090909090909090909090909090909090909090909090909090909090909";
+
+        // Parent expires in 30s; child row has a longer 180s expiry to verify capping.
+        let parent_sid = Uuid::new_v4();
+        let parent_exp = now + Duration::seconds(30);
+        db.insert_session_grant_with_redeemer(
+            parent_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            "dev-n09-relay",
+            "tok-p",
+            Some(spki),
+            &SessionPermission {
+                view: true,
+                input: false,
+                tools: ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                },
+            },
+            Some("dev-bob"),
+            now,
+            parent_exp,
+        )
+        .expect("insert parent grant");
+
+        let child_sid = Uuid::new_v4();
+        db.insert_session_grant_with_parent(
+            child_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            Some(parent_sid),
+            "dev-n09-relay",
+            "tok-c",
+            Some(spki),
+            &SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            Some("dev-bob"),
+            now,
+            now + Duration::seconds(180),
+        )
+        .expect("insert child grant");
+
+        // 1. authorize_relay_target succeeds while parent is live AND caps grant.expires_at to parent_exp.
+        let authorized = authorize_relay_target(
+            &state,
+            &bob.user_id,
+            "dev-n09-relay",
+            spki,
+            child_sid,
+            now,
+        )
+        .expect("child relay target authorized while parent is live");
+        assert_eq!(authorized.expires_at, parent_exp);
+
+        // 2. verify_relay_ticket_for_state caps effective_expires_at to parent_exp even when ticket & child are +180s.
+        let mut child_ticket = RelayTicket {
+            ticket_id: Uuid::new_v4(),
+            relay_url: RELAY_TUNNEL_PATH.to_string(),
+            session_id: child_sid,
+            target_device_id: "dev-n09-relay".to_string(),
+            controller_spki_sha256: spki.to_string(),
+            token: String::new(),
+            expires_at: now + Duration::seconds(180),
+            supports_business_bus: true,
+            supports_media_direct: false,
+        };
+        child_ticket.token = sign_relay_ticket(&signing_key, &child_ticket);
+        store
+            .record_ticket(&bob.user_id, &child_ticket, now)
+            .expect("record child ticket");
+
+        let (verified, _) = verify_relay_ticket_for_state(
+            &state,
+            &store,
+            &child_ticket,
+            Some(spki),
+            Some("dev-n09-relay"),
+            Some(child_sid),
+            now,
+        )
+        .expect("child relay ticket verifies while parent is live");
+        assert_eq!(verified.expires_at, parent_exp);
+
+        // 3. Once parent expires (t = parent_exp + 1s), BOTH authorize and verify fail closed!
+        let after_parent_exp = parent_exp + Duration::seconds(1);
+        assert!(matches!(
+            authorize_relay_target(
+                &state,
+                &bob.user_id,
+                "dev-n09-relay",
+                spki,
+                child_sid,
+                after_parent_exp,
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            verify_relay_ticket_for_state(
+                &state,
+                &store,
+                &child_ticket,
+                Some(spki),
+                Some("dev-n09-relay"),
+                Some(child_sid),
+                after_parent_exp,
+            ),
+            Err(ApiError::Unauthorized(_))
+        ));
+
+        // 4. Mark ONLY parent revoked in SQLite (child.revoked remains 0): BOTH authorize and verify fail closed (Forbidden)!
+        {
+            let conn = db.shared_connection();
+            let guard = conn.lock().unwrap();
+            guard
+                .execute(
+                    "UPDATE session_grants SET revoked = 1 WHERE session_id = ?1",
+                    params![parent_sid.to_string()],
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            authorize_relay_target(
+                &state,
+                &bob.user_id,
+                "dev-n09-relay",
+                spki,
+                child_sid,
+                now,
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            verify_relay_ticket_for_state(
+                &state,
+                &store,
+                &child_ticket,
+                Some(spki),
+                Some("dev-n09-relay"),
+                Some(child_sid),
+                now,
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
     }
 }

@@ -28,7 +28,7 @@ use crate::{
         ct_eq_bytes, extract_cert_spki_sha256_if_valid_x509, hash_grant_token, hash_password,
         validate_client_cert_pem, validate_spki_sha256, verify_password, AuthenticatedUser,
     },
-    db::{normalize_account, ConsumeGrantError},
+    db::{normalize_account, ConsumeGrantError, InsertSecondaryGrantError},
     error::ApiError,
     ws::apply_online_status,
     AppState,
@@ -572,14 +572,7 @@ pub async fn create_session(
     let now = Utc::now();
     let default_expires_at = now + Duration::seconds(state.grant_ttl_secs.max(1));
 
-    let (
-        host_owner_user_id,
-        redeemer_user_id,
-        parent_session_id,
-        device,
-        allowed_permissions,
-        expires_at,
-    ) = if let Some(device) = state
+    if let Some(device) = state
         .db
         .get_device_for_user(&user.user_id, &req.target_device_id)?
     {
@@ -597,127 +590,154 @@ pub async fn create_session(
                 "目标设备已关闭「允许本机被远程」开关".to_string(),
             ));
         }
-        (
-            user.user_id.clone(),
+
+        let session_id = Uuid::new_v4();
+        let token = format!("lpg_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let token_hash = hash_grant_token(&token);
+
+        state.db.insert_session_grant_with_parent(
+            session_id,
+            &user.user_id,
             None,
             None,
-            device,
-            requested_permissions,
+            &device.device_id,
+            &token_hash,
+            controller_spki_sha256.as_deref(),
+            &requested_permissions,
+            client_unique_id.as_deref(),
+            now,
             default_expires_at,
-        )
-    } else {
-        // C12 cross-account media-first -> tool-open secondary grant path:
-        // Strictly tool-only (`view == false && input == false`), SPKI-bound, intersected with
-        // an active unexpired non-revoked parent assist SessionGrant redeemed by `user.user_id`,
-        // capped to `parent_grant.expires_at`, and linked via `parent_session_id` so parent
-        // revocation cascades atomically to all derived tool grants.
-        if requested_permissions.view
-            || requested_permissions.input
-            || !requested_permissions.tools.has_any()
-        {
-            return Err(ApiError::NotFound(
-                "目标设备不存在或不属于当前账号".to_string(),
-            ));
+        )?;
+
+        // Push SilentPairCertificate ONLY for media-capable grants (`allowed_permissions.view == true`)
+        // and ONLY after persisting an unexpired, account- and device-bound grant (N07).
+        // Tool-only grants (`view == false`) never need Apollo/Sunshine media pairing certificates and
+        // must not trigger host-side media pairing or hosted-media registration.
+        if requested_permissions.view {
+            if let Some(client_cert_pem) = validated_cert_pem {
+                let _ = state
+                    .hub
+                    .send_to_device(
+                        &user.user_id,
+                        &device.device_id,
+                        SignalingMessage::SilentPairCertificate {
+                            session_id,
+                            client_cert_pem,
+                            client_unique_id: client_unique_id.clone(),
+                            client_name: req.client_name.clone(),
+                            expires_at: default_expires_at,
+                        },
+                    )
+                    .await;
+            }
         }
-        let Some(spki) = controller_spki_sha256.as_deref() else {
-            return Err(ApiError::Forbidden(
-                "跨账号协助工具授权必须绑定主控端 SPKI 指纹".to_string(),
-            ));
-        };
-        let Some((parent_grant, host_device)) = state
-            .db
-            .find_active_cross_account_assist_grant(&user.user_id, &req.target_device_id, spki, now)?
-        else {
-            return Err(ApiError::NotFound(
-                "目标设备不存在或不属于当前账号".to_string(),
-            ));
-        };
-        if !state
-            .hub
-            .is_device_online(&parent_grant.user_id, &host_device.device_id)
-            .await
-        {
-            return Err(ApiError::Conflict(
-                "目标设备当前离线，可先尝试局域网唤醒".to_string(),
-            ));
-        }
-        if !host_device.allow_remote {
-            return Err(ApiError::Forbidden(
-                "目标设备已关闭「允许本机被远程」开关".to_string(),
-            ));
-        }
-        let intersected = requested_permissions.intersect(&parent_grant.allowed_permissions);
-        let scoped_tools = SessionPermission::tools_only(intersected.tools);
-        if !scoped_tools.tools.has_any() {
-            return Err(ApiError::Forbidden(
-                "当前远程协助授权未授予请求的工具权限，已按最小权限原则拒绝".to_string(),
-            ));
-        }
-        let bounded_expires_at = default_expires_at.min(parent_grant.expires_at);
-        if bounded_expires_at <= now {
-            return Err(ApiError::Forbidden(
-                "关联远程协助授权已过期，拒绝签发工具会话授权".to_string(),
-            ));
-        }
-        (
-            parent_grant.user_id,
-            Some(user.user_id.clone()),
-            Some(parent_grant.session_id),
-            host_device,
-            scoped_tools,
-            bounded_expires_at,
-        )
+
+        return Ok(Json(SessionGrant {
+            session_id,
+            target_device_id: device.device_id,
+            token,
+            expires_at: default_expires_at,
+            candidates: device.candidates,
+            controller_spki_sha256,
+            allowed_permissions: requested_permissions,
+            revoked: false,
+        }));
+    }
+
+    // C12 + N09 cross-account media-first -> tool-open secondary grant path:
+    // Strictly tool-only (`view == false && input == false`), SPKI-bound, atomically verified
+    // and inserted inside ONE SQLite `BEGIN IMMEDIATE` transaction so concurrent parent assist
+    // revocation can NEVER leave an unrevoked or consumable child grant behind.
+    if requested_permissions.view
+        || requested_permissions.input
+        || !requested_permissions.tools.has_any()
+    {
+        return Err(ApiError::NotFound(
+            "目标设备不存在或不属于当前账号".to_string(),
+        ));
+    }
+    let Some(spki) = controller_spki_sha256.as_deref() else {
+        return Err(ApiError::Forbidden(
+            "跨账号协助工具授权必须绑定主控端 SPKI 指纹".to_string(),
+        ));
     };
+    let Some((parent_grant, host_device)) = state
+        .db
+        .find_active_cross_account_assist_grant(&user.user_id, &req.target_device_id, spki, now)?
+    else {
+        return Err(ApiError::NotFound(
+            "目标设备不存在或不属于当前账号".to_string(),
+        ));
+    };
+    if !state
+        .hub
+        .is_device_online(&parent_grant.user_id, &host_device.device_id)
+        .await
+    {
+        return Err(ApiError::Conflict(
+            "目标设备当前离线，可先尝试局域网唤醒".to_string(),
+        ));
+    }
+    if !host_device.allow_remote {
+        return Err(ApiError::Forbidden(
+            "目标设备已关闭「允许本机被远程」开关".to_string(),
+        ));
+    }
 
     let session_id = Uuid::new_v4();
     let token = format!("lpg_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let token_hash = hash_grant_token(&token);
+    let atomic_now = Utc::now();
+    let requested_expires_at = atomic_now + Duration::seconds(state.grant_ttl_secs.max(1));
 
-    state.db.insert_session_grant_with_parent(
+    let inserted = match state.db.insert_secondary_tool_grant_atomic(
         session_id,
-        &host_owner_user_id,
-        redeemer_user_id.as_deref(),
-        parent_session_id,
-        &device.device_id,
+        parent_grant.session_id,
+        &user.user_id,
+        &host_device.device_id,
         &token_hash,
-        controller_spki_sha256.as_deref(),
-        &allowed_permissions,
+        spki,
+        &requested_permissions,
         client_unique_id.as_deref(),
-        now,
-        expires_at,
-    )?;
-
-    // Push SilentPairCertificate ONLY for media-capable grants (`allowed_permissions.view == true`)
-    // and ONLY after persisting an unexpired, account- and device-bound grant (N07).
-    // Tool-only grants (`view == false`) never need Apollo/Sunshine media pairing certificates and
-    // must not trigger host-side media pairing or hosted-media registration.
-    if allowed_permissions.view {
-        if let Some(client_cert_pem) = validated_cert_pem {
-            let _ = state
-                .hub
-                .send_to_device(
-                    &host_owner_user_id,
-                    &device.device_id,
-                    SignalingMessage::SilentPairCertificate {
-                        session_id,
-                        client_cert_pem,
-                        client_unique_id: client_unique_id.clone(),
-                        client_name: req.client_name.clone(),
-                        expires_at,
-                    },
-                )
-                .await;
+        atomic_now,
+        requested_expires_at,
+    )? {
+        Ok(inserted) => inserted,
+        Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid) => {
+            return Err(ApiError::NotFound(
+                "目标设备不存在或不属于当前账号".to_string(),
+            ));
         }
-    }
+        Err(InsertSecondaryGrantError::ParentRevoked) => {
+            return Err(ApiError::Forbidden(
+                "关联远程协助授权已被撤销，拒绝签发工具会话授权".to_string(),
+            ));
+        }
+        Err(InsertSecondaryGrantError::ParentExpired) => {
+            return Err(ApiError::Forbidden(
+                "关联远程协助授权已过期，拒绝签发工具会话授权".to_string(),
+            ));
+        }
+        Err(InsertSecondaryGrantError::TargetRemoteDisabled) => {
+            return Err(ApiError::Forbidden(
+                "目标设备已关闭「允许本机被远程」开关".to_string(),
+            ));
+        }
+        Err(InsertSecondaryGrantError::PermissionsNotGranted) => {
+            return Err(ApiError::Forbidden(
+                "当前远程协助授权未授予请求的工具权限，已按最小权限原则拒绝".to_string(),
+            ));
+        }
+    };
 
     Ok(Json(SessionGrant {
-        session_id,
-        target_device_id: device.device_id,
+        session_id: inserted.session_id,
+        target_device_id: inserted.target_device_id,
         token,
-        expires_at,
-        candidates: device.candidates,
+        expires_at: inserted.expires_at,
+        candidates: inserted.candidates,
         controller_spki_sha256,
-        allowed_permissions,
+        allowed_permissions: inserted.allowed_permissions,
         revoked: false,
     }))
 }
