@@ -3035,19 +3035,25 @@ async fn handle_session_grant_revoked_event(
     //    Primary path: `disconnect_session(session_id, reason_text)` cancels ONLY the matching
     //    pending attempt OR matching active session for this exact `session_id`, without ever
     //    collaterally cancelling an unrelated replacement attempt.
-    //    Fallback: if nothing matched by `session_id`, atomically cancel ONLY a currently-
-    //    sessionless pending handshake matching `target_device_id` (synchronized against
-    //    `set_session_id`). This fallback NEVER inspects or removes `self.active` and NEVER
-    //    cancels a pending attempt bound to another `session_id`.
+    //    Fallback: if nothing matched by `session_id`, atomically cancel ONLY a pending attempt
+    //    that has since bound `session_id` OR is still sessionless and matches `target_device_id`
+    //    (synchronized against `set_session_id`). This fallback NEVER inspects or removes
+    //    `self.active` and NEVER cancels a pending attempt bound to another `session_id`.
     let disconnected_by_sid = streaming.disconnect_session(session_id, reason_text).await;
     if !disconnected_by_sid {
-        let trimmed_target = target_device_id.trim();
-        if !trimmed_target.is_empty() {
-            let _ = streaming.cancel_sessionless_pending_if_matching_peer(
-                &[trimmed_target.to_string()],
-                &[],
-            );
-        }
+        let target_ids: Vec<String> = {
+            let trimmed = target_device_id.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        };
+        let _ = streaming.cancel_pending_for_revoked_session_or_sessionless_peer(
+            session_id,
+            &target_ids,
+            &[],
+        );
     }
 
     // 4. Targeted host-side media session teardown (C13 + N07) + `send-float` teardown.

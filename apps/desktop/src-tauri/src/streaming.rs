@@ -417,16 +417,25 @@ impl AttemptCancelToken {
         id_match || spki_match
     }
 
-    /// Atomically cancels this pending attempt ONLY if it currently has NO non-nil
-    /// `session_id` AND matches `device_ids` / `spkis`, synchronized under `self.session_id`
-    /// against concurrent `set_session_id(...)` (C13).
-    fn cancel_if_sessionless_and_matching_peer(
+    /// Atomically cancels this pending attempt under `self.session_id` lock if EITHER:
+    /// - it is already bound to `revoked_session_id` (closing the `disconnect_session(A) ->
+    ///   set_session_id(Some(A)) -> fallback` interleaving atomically!), OR
+    /// - it currently has NO non-nil `session_id` AND matches `device_ids` / `spkis`.
+    ///
+    /// Any pending attempt bound to a different non-nil `session_id` (such as a same-peer
+    /// replacement session B) is NEVER cancelled (C13).
+    fn cancel_if_session_or_sessionless_matching_peer(
         &self,
+        revoked_session_id: Uuid,
         device_ids: &[String],
         spkis: &[String],
     ) -> bool {
         let guard = self.session_id.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some_and(|sid| !sid.is_nil()) {
+        if let Some(bound_sid) = (*guard).filter(|sid| !sid.is_nil()) {
+            if !revoked_session_id.is_nil() && bound_sid == revoked_session_id {
+                self.cancel();
+                return true;
+            }
             return false;
         }
         if !self.matches_peer(device_ids, spkis) {
@@ -448,6 +457,24 @@ impl AttemptCancelToken {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || *self.tx.borrow()
     }
+}
+
+/// Publishes `session_id` on `cancel_token` and immediately checks `is_revoked(session_id)`
+/// (C13). Because `LinkPulseEngine` records revocations in `RevokedSessionJournal` BEFORE
+/// broadcasting `SessionGrantRevoked`, any revocation racing with route preparation or session
+/// binding is guaranteed to be observed either by the revocation handler (after `set_session_id`)
+/// or immediately here before the attempt can proceed!
+fn bind_session_id_and_check_revoked(
+    cancel_token: &AttemptCancelToken,
+    session_id: Uuid,
+    is_revoked: impl FnOnce(Uuid) -> bool,
+) -> bool {
+    cancel_token.set_session_id(Some(session_id));
+    if cancel_token.is_cancelled() || (!session_id.is_nil() && is_revoked(session_id)) {
+        cancel_token.cancel();
+        return false;
+    }
+    true
 }
 
 async fn run_cancellable<T, F>(cancel_rx: &mut watch::Receiver<bool>, fut: F) -> Result<T, ()>
@@ -1175,24 +1202,31 @@ impl LiveStreamingController {
         )
     }
 
-    /// Atomically cancels ONLY a currently-sessionless pending handshake matching
-    /// `device_ids` / `spkis`, synchronized against `set_session_id` (C13).
+    /// Atomically cancels ONLY a pending attempt matching `revoked_session_id` OR a
+    /// currently-sessionless pending handshake matching `device_ids` / `spkis`, synchronized
+    /// against `set_session_id` (C13).
     ///
     /// NEVER inspects or removes `self.active` and NEVER cancels any pending attempt
-    /// that already carries a non-nil `session_id`, closing check-then-act races against
-    /// same-peer replacement sessions and concurrent pending->active promotion.
-    pub(crate) fn cancel_sessionless_pending_if_matching_peer(
+    /// bound to a different non-nil `session_id`, closing both the same-peer replacement
+    /// check-then-act race AND the `disconnect_session(A) -> set_session_id(Some(A)) -> fallback`
+    /// interleaving.
+    pub(crate) fn cancel_pending_for_revoked_session_or_sessionless_peer(
         &self,
+        revoked_session_id: Uuid,
         device_ids: &[String],
         spkis: &[String],
     ) -> bool {
-        if device_ids.is_empty() && spkis.is_empty() {
+        if revoked_session_id.is_nil() && device_ids.is_empty() && spkis.is_empty() {
             return false;
         }
         if let Ok(guard) = self.pending_attempt.lock() {
             if let Some(ref token) = *guard {
                 if !token.is_cancelled()
-                    && token.cancel_if_sessionless_and_matching_peer(device_ids, spkis)
+                    && token.cancel_if_session_or_sessionless_matching_peer(
+                        revoked_session_id,
+                        device_ids,
+                        spkis,
+                    )
                 {
                     return true;
                 }
@@ -1630,7 +1664,13 @@ impl LiveStreamingController {
             emitter.emit_ended(msg.clone(), None);
             return Err(msg);
         }
-        cancel_token.set_session_id(Some(session_id));
+        if !bind_session_id_and_check_revoked(&cancel_token, session_id, |sid| {
+            engine.is_session_revoked(sid)
+        }) {
+            let msg = "关联会话授权已被撤销，已中止远程连接".to_string();
+            emitter.emit_ended(msg.clone(), None);
+            return Err(msg);
+        }
         emitter.bind_session(session_id);
 
         let host_ip = prepared_route.dial_host.clone();
@@ -2967,11 +3007,16 @@ impl LiveStreamingController {
             telemetry_task,
         };
 
-        // Re-check cancellation under `self.active` lock so a disconnect racing right between
-        // handshake completion and slot insertion can never leave a zombie session behind.
+        // Re-check cancellation AND recorded revocation state under `self.active` lock so a
+        // disconnect or revocation racing right between handshake completion and slot insertion
+        // can never promote a revoked or cancelled session into `self.active` (C13).
         let aborted_session = {
             if let Ok(mut guard) = self.active.lock() {
-                if cancel_token.is_cancelled() || candidate_session.player.is_closed() {
+                if cancel_token.is_cancelled()
+                    || engine.is_session_revoked(session_id)
+                    || candidate_session.player.is_closed()
+                {
+                    cancel_token.cancel();
                     Some(candidate_session)
                 } else {
                     *guard = Some(candidate_session);
@@ -7191,16 +7236,24 @@ mod tests {
 
         // 1. Genuinely sessionless pending attempt targeting `same_peer` IS cancelled.
         ctrl.register_test_pending_attempt_with_session(same_peer, None, None);
-        assert!(ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]));
+        assert!(ctrl.cancel_pending_for_revoked_session_or_sessionless_peer(
+            sid_a_revoked,
+            &[same_peer.to_string()],
+            &[]
+        ));
         assert!(ctrl.is_test_pending_attempt_cancelled());
 
         // 2. Same-peer replacement attempt bound to `sid_b_replacement` is NEVER cancelled.
         ctrl.register_test_pending_attempt_with_session(same_peer, Some(sid_b_replacement), None);
         // Holding `ctrl.active.lock()` on this thread also proves at runtime that
-        // `cancel_sessionless_pending_if_matching_peer` NEVER locks or touches `self.active`!
+        // `cancel_pending_for_revoked_session_or_sessionless_peer` NEVER locks or touches `self.active`!
         {
             let _active_guard = ctrl.active.lock().unwrap();
-            assert!(!ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]));
+            assert!(!ctrl.cancel_pending_for_revoked_session_or_sessionless_peer(
+                sid_a_revoked,
+                &[same_peer.to_string()],
+                &[]
+            ));
         }
         assert!(!ctrl.is_test_pending_attempt_cancelled());
 
@@ -7211,7 +7264,11 @@ mod tests {
             same_peer.to_string(),
         ));
         tok_bound_first.set_session_id(Some(sid_b_replacement));
-        assert!(!tok_bound_first.cancel_if_sessionless_and_matching_peer(&[same_peer.to_string()], &[]));
+        assert!(!tok_bound_first.cancel_if_session_or_sessionless_matching_peer(
+            sid_a_revoked,
+            &[same_peer.to_string()],
+            &[]
+        ));
         assert!(!tok_bound_first.is_cancelled());
 
         //    (b) Fallback before `set_session_id(Some(B))` -> cancels while genuinely sessionless.
@@ -7219,13 +7276,18 @@ mod tests {
             Uuid::new_v4(),
             same_peer.to_string(),
         ));
-        assert!(tok_cancel_first.cancel_if_sessionless_and_matching_peer(&[same_peer.to_string()], &[]));
+        assert!(tok_cancel_first.cancel_if_session_or_sessionless_matching_peer(
+            sid_a_revoked,
+            &[same_peer.to_string()],
+            &[]
+        ));
         assert!(tok_cancel_first.is_cancelled());
         tok_cancel_first.set_session_id(Some(sid_b_replacement));
         assert!(tok_cancel_first.is_cancelled());
 
         //    (c) 200-trial concurrent race between `set_session_id(Some(B))` and
-        //        `cancel_sessionless_pending_if_matching_peer`: atomic mutual exclusion holds every time!
+        //        `cancel_pending_for_revoked_session_or_sessionless_peer(sid_a)`: atomic mutual
+        //        exclusion holds on every trial!
         for _ in 0..200 {
             let sid_race = Uuid::new_v4();
             let token = Arc::new(AttemptCancelToken::new(
@@ -7243,8 +7305,11 @@ mod tests {
             });
 
             barrier.wait();
-            let cancelled =
-                ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]);
+            let cancelled = ctrl.cancel_pending_for_revoked_session_or_sessionless_peer(
+                sid_a_revoked,
+                &[same_peer.to_string()],
+                &[],
+            );
             setter.join().unwrap();
 
             if cancelled {
@@ -7300,11 +7365,15 @@ mod tests {
         promo_done_rx.recv().unwrap();
         promoter.join().unwrap();
 
-        // Step 3: Run atomic sessionless fallback while holding `ctrl.active` lock to prove
+        // Step 3: Run atomic fallback while holding `ctrl.active` lock to prove
         // active state is completely untouched and replacement B survives unscathed.
         {
             let _active_guard = ctrl.active.lock().unwrap();
-            assert!(!ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]));
+            assert!(!ctrl.cancel_pending_for_revoked_session_or_sessionless_peer(
+                sid_a_revoked,
+                &[same_peer.to_string()],
+                &[]
+            ));
         }
         assert!(!token_b.is_cancelled());
         assert_eq!(
@@ -7312,5 +7381,103 @@ mod tests {
             Some((sid_b_replacement, same_peer.to_string())),
             "C13: same-peer replacement session B promoted between fallback checks MUST remain intact"
         );
+    }
+
+    #[tokio::test]
+    async fn w15_c13_disconnect_bind_revoked_a_fallback_cancels_a_and_preserves_replacement_b() {
+        use linkpulse_core::engine::EngineConfig;
+        use std::sync::Arc;
+
+        let identity = Arc::new(ClientIdentity::generate_ephemeral().expect("gen identity"));
+        let ctrl = LiveStreamingController::from_identity(identity);
+        let same_peer = "same-peer-w15-bind-race";
+        let sid_a_revoked = Uuid::new_v4();
+        let sid_b_replacement = Uuid::new_v4();
+
+        // Part 1: Deterministic `disconnect_session(A) -> bind(A) -> fallback` interleaving:
+        // Pending attempt starts sessionless -> `disconnect_session(A)` misses -> attempt binds
+        // exact revoked `sid_a_revoked` -> fallback atomically cancels it!
+        let tok_a = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            same_peer.to_string(),
+        ));
+        ctrl.register_pending_attempt(Arc::clone(&tok_a));
+        assert!(!ctrl.disconnect_session(sid_a_revoked, "revoked").await);
+        tok_a.set_session_id(Some(sid_a_revoked));
+        assert!(
+            ctrl.cancel_pending_for_revoked_session_or_sessionless_peer(
+                sid_a_revoked,
+                &[same_peer.to_string()],
+                &[]
+            ),
+            "C13: fallback MUST cancel pending attempt that acquired exact revoked session_id A between disconnect_session(A) and fallback!"
+        );
+        assert!(tok_a.is_cancelled());
+
+        // Part 2: Deterministic `disconnect_session(A) -> bind(B) -> fallback` interleaving:
+        // Pending attempt starts sessionless -> `disconnect_session(A)` misses -> attempt binds
+        // replacement `sid_b_replacement` for the EXACT SAME PEER -> fallback MUST preserve B!
+        let tok_b = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            same_peer.to_string(),
+        ));
+        ctrl.register_pending_attempt(Arc::clone(&tok_b));
+        assert!(!ctrl.disconnect_session(sid_a_revoked, "revoked").await);
+        tok_b.set_session_id(Some(sid_b_replacement));
+        assert!(
+            !ctrl.cancel_pending_for_revoked_session_or_sessionless_peer(
+                sid_a_revoked,
+                &[same_peer.to_string()],
+                &[]
+            ),
+            "C13: fallback MUST NOT cancel same-peer replacement B that bound between disconnect_session(A) and fallback!"
+        );
+        assert!(!tok_b.is_cancelled());
+
+        // Part 3: Real `LinkPulseEngine` post-bind revocation check (`bind_session_id_and_check_revoked`):
+        // Even if the ENTIRE revocation event completed BEFORE `start_session` bound `sid_a_revoked`,
+        // `bind_session_id_and_check_revoked` immediately observes `engine.is_session_revoked(A)`,
+        // cancels the token, and refuses to proceed — while unrevoked replacement B succeeds!
+        let dir = std::env::temp_dir().join(format!("lp-w15-c13-bind-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+
+        engine.record_and_broadcast_session_grant_revoked(
+            sid_a_revoked,
+            same_peer.to_string(),
+            None,
+            Some("revoked before bind".to_string()),
+        );
+
+        let tok_late_a = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            same_peer.to_string(),
+        ));
+        assert!(
+            !bind_session_id_and_check_revoked(&tok_late_a, sid_a_revoked, |s| {
+                engine.is_session_revoked(s)
+            }),
+            "C13: post-bind revocation check MUST abort attempt when engine already recorded sid_a_revoked!"
+        );
+        assert!(tok_late_a.is_cancelled());
+
+        let tok_live_b = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            same_peer.to_string(),
+        ));
+        assert!(
+            bind_session_id_and_check_revoked(&tok_live_b, sid_b_replacement, |s| {
+                engine.is_session_revoked(s)
+            }),
+            "C13: unrevoked same-peer replacement B MUST proceed cleanly past post-bind check!"
+        );
+        assert!(!tok_live_b.is_cancelled());
+        assert_eq!(tok_live_b.session_id(), Some(sid_b_replacement));
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
