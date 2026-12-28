@@ -322,6 +322,28 @@ pub enum ClipboardMessage {
     },
 }
 
+impl ClipboardMessage {
+    /// High-bit tag reserving `seq` values `>= 2^63` exclusively for `FileRequest` ACK
+    /// correlation, completely disjoint from monotonic `TextUpdate`/`FileOffer` sequence
+    /// numbers (`1..2^63`) and strictly non-zero (N08).
+    pub const FILE_REQUEST_ACK_SEQ_BIT: u64 = 1u64 << 63;
+
+    /// Derives a collision-resistant, deterministic, non-zero `Ack.seq` correlation token for
+    /// `ClipboardMessage::FileRequest { transfer_id, .. }` so a delayed ACK from a timed-out
+    /// request can NEVER match or corrupt a subsequent `FileRequest` (N08).
+    pub fn file_request_ack_seq(transfer_id: Uuid) -> u64 {
+        let b = transfer_id.as_bytes();
+        let lo = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let hi = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        Self::FILE_REQUEST_ACK_SEQ_BIT | ((lo ^ hi) & !Self::FILE_REQUEST_ACK_SEQ_BIT)
+    }
+
+    /// Returns `true` if `seq` carries the `FileRequest` correlation tag bit.
+    pub const fn is_file_request_ack_seq(seq: u64) -> bool {
+        (seq & Self::FILE_REQUEST_ACK_SEQ_BIT) != 0
+    }
+}
+
 /// Unified typed frame carried on any logical `:48191` host bus stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "stream", content = "payload", rename_all = "snake_case")]

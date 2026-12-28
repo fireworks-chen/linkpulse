@@ -298,6 +298,7 @@ pub fn build_apple_silicon_capabilities_with_display(
             .chip_brand
             .clone()
             .or_else(|| Some("Apple Silicon".to_string())),
+        media_spki_sha256: None,
         tools: Default::default(),
     }
 }

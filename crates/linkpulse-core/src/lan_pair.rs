@@ -1476,10 +1476,15 @@ impl LanPairingServer {
             .inner
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        let normalized_media_spki = spki_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         // When running over TLS 1.3, the socket's actual TLS certificate SPKI is immutable and
         // authoritative so SPKI-pinned clients never observe banner/redeem fingerprint drift.
         if self.state.tls_cert_spki.is_none() {
-            if let Some(spki) = spki_sha256.filter(|s| !s.trim().is_empty()) {
+            if let Some(spki) = normalized_media_spki.clone() {
                 guard.meta.host_spki_sha256 = spki;
             }
         }
@@ -1488,9 +1493,16 @@ impl LanPairingServer {
             if self.state.bus_enabled {
                 caps.tools = default_tool_capabilities();
             }
+            if caps.media_spki_sha256.is_none() {
+                caps.media_spki_sha256 = normalized_media_spki
+                    .clone()
+                    .or_else(|| guard.meta.capabilities.media_spki_sha256.clone());
+            }
             guard.meta.stream_http_port = caps.stream_http_port;
             guard.meta.stream_https_port = caps.stream_https_port;
             guard.meta.capabilities = caps;
+        } else if let Some(media_spki) = normalized_media_spki {
+            guard.meta.capabilities.media_spki_sha256 = Some(media_spki);
         }
         if let Some(ip) = local_ip.filter(|s| !s.trim().is_empty()) {
             guard.meta.local_ip = ip;

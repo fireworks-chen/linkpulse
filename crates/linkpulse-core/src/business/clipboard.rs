@@ -463,6 +463,7 @@ struct RemoteFileOfferEntry {
     owner: ClipboardSessionKey,
     #[allow(dead_code)]
     origin_device_id: String,
+    #[allow(dead_code)]
     offer_seq: u64,
     descriptor: ClipboardFileDescriptor,
 }
@@ -1266,9 +1267,14 @@ impl ClipboardModule {
         transfer_id: Uuid,
         descriptor_ids: Vec<String>,
     ) -> ClipboardMessage {
+        // N08: Correlate EVERY `FileRequest` reply (accept AND every rejection path) with a
+        // unique high-bit-tagged `Ack.seq` derived from `transfer_id` so delayed ACKs from timed-
+        // out requests can never corrupt subsequent requests (zero `seq: 0` ambiguity).
+        let req_ack_seq = ClipboardMessage::file_request_ack_seq(transfer_id);
+
         if ctx.is_cancelled() {
             return ClipboardMessage::Ack {
-                seq: 0,
+                seq: req_ack_seq,
                 accepted: false,
                 reason: Some("剪贴板同步会话已断开或撤销".to_string()),
             };
@@ -1276,7 +1282,7 @@ impl ClipboardModule {
 
         if !self.is_enabled() {
             return ClipboardMessage::Ack {
-                seq: 0,
+                seq: req_ack_seq,
                 accepted: false,
                 reason: Some("剪贴板同步已关闭，已拒绝文件剪贴板拉取".to_string()),
             };
@@ -1284,7 +1290,7 @@ impl ClipboardModule {
 
         if descriptor_ids.is_empty() {
             return ClipboardMessage::Ack {
-                seq: 0,
+                seq: req_ack_seq,
                 accepted: false,
                 reason: Some("文件剪贴板请求 descriptor_ids 不能为空".to_string()),
             };
@@ -1292,7 +1298,7 @@ impl ClipboardModule {
 
         if descriptor_ids.len() > self.config.max_file_descriptors {
             return ClipboardMessage::Ack {
-                seq: 0,
+                seq: req_ack_seq,
                 accepted: false,
                 reason: Some(format!(
                     "文件剪贴板请求数量超出上限 ({} > {})",
@@ -1303,23 +1309,22 @@ impl ClipboardModule {
         }
 
         let session_key = ClipboardSessionKey::from_context(ctx);
-        let (ack_seq, planned_requests) = {
+        let planned_requests = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = state.sessions.get(&session_key) else {
                 return ClipboardMessage::Ack {
-                    seq: 0,
+                    seq: req_ack_seq,
                     accepted: false,
                     reason: Some("未找到当前会话对应的剪贴板文件描述符".to_string()),
                 };
             };
             let mut reqs = Vec::with_capacity(descriptor_ids.len());
             let mut seen_ids = HashSet::with_capacity(descriptor_ids.len());
-            let mut offer_seq: Option<u64> = None;
 
             for (idx, id) in descriptor_ids.iter().enumerate() {
                 if !seen_ids.insert(id.as_str()) {
                     return ClipboardMessage::Ack {
-                        seq: 0,
+                        seq: req_ack_seq,
                         accepted: false,
                         reason: Some(format!("文件剪贴板请求包含重复的 descriptor_id: {id}")),
                     };
@@ -1327,7 +1332,7 @@ impl ClipboardModule {
                 if let Some(local_entry) = session.local_file_offers.get(id) {
                     if local_entry.owner != session_key {
                         return ClipboardMessage::Ack {
-                            seq: 0,
+                            seq: req_ack_seq,
                             accepted: false,
                             reason: Some(format!(
                                 "权限不足：剪贴板文件描述符 {id} 不属于当前认证会话"
@@ -1336,7 +1341,7 @@ impl ClipboardModule {
                     }
                     if !ctx.effective_permissions.tools.file_download {
                         return ClipboardMessage::Ack {
-                            seq: 0,
+                            seq: req_ack_seq,
                             accepted: false,
                             reason: Some(
                                 "当前会话未授予文件下载权限 (file_download)".to_string(),
@@ -1354,7 +1359,7 @@ impl ClipboardModule {
                 } else if let Some(remote_entry) = session.remote_file_offers.get(id) {
                     if remote_entry.owner != session_key {
                         return ClipboardMessage::Ack {
-                            seq: 0,
+                            seq: req_ack_seq,
                             accepted: false,
                             reason: Some(format!(
                                 "权限不足：剪贴板文件描述符 {id} 不属于当前认证会话"
@@ -1363,18 +1368,13 @@ impl ClipboardModule {
                     }
                     if !ctx.effective_permissions.tools.file_upload {
                         return ClipboardMessage::Ack {
-                            seq: remote_entry.offer_seq,
+                            seq: req_ack_seq,
                             accepted: false,
                             reason: Some(
                                 "当前会话未授予文件上传权限 (file_upload)".to_string(),
                             ),
                         };
                     }
-                    offer_seq = match offer_seq {
-                        None => Some(remote_entry.offer_seq),
-                        Some(prev) if prev == remote_entry.offer_seq => Some(prev),
-                        Some(_) => Some(0),
-                    };
                     reqs.push(TransferRequest {
                         transfer_id: if idx == 0 { transfer_id } else { Uuid::new_v4() },
                         direction: TransferDirection::Upload,
@@ -1385,20 +1385,20 @@ impl ClipboardModule {
                     });
                 } else {
                     return ClipboardMessage::Ack {
-                        seq: 0,
+                        seq: req_ack_seq,
                         accepted: false,
                         reason: Some(format!("未找到当前会话对应的剪贴板文件描述符: {id}")),
                     };
                 }
             }
 
-            (offer_seq.unwrap_or(0), reqs)
+            reqs
         };
 
         for req in planned_requests {
             if let Err(err) = ctx.transfer_sink.enqueue(req).await {
                 return ClipboardMessage::Ack {
-                    seq: ack_seq,
+                    seq: req_ack_seq,
                     accepted: false,
                     reason: Some(format!("转交文件传输队列失败: {err}")),
                 };
@@ -1406,7 +1406,7 @@ impl ClipboardModule {
         }
 
         ClipboardMessage::Ack {
-            seq: ack_seq,
+            seq: req_ack_seq,
             accepted: true,
             reason: None,
         }

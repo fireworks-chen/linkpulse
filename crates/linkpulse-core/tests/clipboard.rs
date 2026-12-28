@@ -1025,15 +1025,16 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
             }))
             .await
             .unwrap();
+        let expected_req_seq = ClipboardMessage::file_request_ack_seq(req_transfer_id);
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), peer2.recv())
                 .await
                 .unwrap(),
             Some(BusFrame::Clipboard(ClipboardMessage::Ack {
-                seq: 2,
+                seq,
                 accepted: true,
                 reason: None,
-            }))
+            })) if seq == expected_req_seq
         ));
 
         let recorded = sink2.recorded();
@@ -1219,8 +1220,10 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
             }))
         ));
 
+        let fail_tid = Uuid::new_v4();
+        let expected_fail_seq = ClipboardMessage::file_request_ack_seq(fail_tid);
         peer.send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
-            transfer_id: Uuid::new_v4(),
+            transfer_id: fail_tid,
             descriptor_ids: vec![desc1.id.clone()],
         }))
         .await
@@ -1230,10 +1233,10 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
                 .await
                 .unwrap(),
             Some(BusFrame::Clipboard(ClipboardMessage::Ack {
-                seq: 1,
+                seq,
                 accepted: false,
                 reason: Some(ref r),
-            })) if r.contains("转交文件传输队列失败")
+            })) if seq == expected_fail_seq && r.contains("转交文件传输队列失败")
         ));
 
         drop(peer);
@@ -1412,15 +1415,16 @@ async fn bus_server_h2_end_to_end_and_default_registry_compatibility() {
         }))
         .await
         .unwrap();
+    let expected_tid_seq = ClipboardMessage::file_request_ack_seq(tid);
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), clip_stream.recv())
             .await
             .unwrap(),
         Some(BusFrame::Clipboard(ClipboardMessage::Ack {
-            seq: 2,
+            seq,
             accepted: true,
             reason: None,
-        }))
+        })) if seq == expected_tid_seq
     ));
     let enqueued = sink.recorded();
     assert_eq!(enqueued.len(), 1);

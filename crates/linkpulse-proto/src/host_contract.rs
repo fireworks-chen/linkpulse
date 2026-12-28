@@ -184,6 +184,10 @@ pub struct HostCapabilities {
     pub rtsp_port: u16,
     #[serde(default)]
     pub gpu_adapter: Option<String>,
+    /// Optional SHA-256 SPKI pin (`spki-<64hex>`) of the host's Apollo/Sunshine `:48184` HTTPS
+    /// media engine when it uses a separate certificate from the `:48191` business bus (C17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_spki_sha256: Option<String>,
     #[serde(default)]
     pub tools: ToolCapabilities,
 }
@@ -209,6 +213,7 @@ impl Default for HostCapabilities {
             lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
             rtsp_port: DEFAULT_LINKPULSE_RTSP_PORT,
             gpu_adapter: None,
+            media_spki_sha256: None,
             tools: ToolCapabilities::default(),
         }
     }

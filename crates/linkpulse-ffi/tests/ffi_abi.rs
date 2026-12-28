@@ -330,6 +330,24 @@ impl TestHostBus {
         stream_https_port: u16,
         rtsp_port: u16,
     ) -> Self {
+        Self::start_with_identities_and_stream_ports(
+            host_device_id,
+            host_identity,
+            None,
+            stream_http_port,
+            stream_https_port,
+            rtsp_port,
+        )
+    }
+
+    fn start_with_identities_and_stream_ports(
+        host_device_id: &str,
+        host_identity: DeviceIdentityRef,
+        media_spki_sha256: Option<String>,
+        stream_http_port: u16,
+        stream_https_port: u16,
+        rtsp_port: u16,
+    ) -> Self {
         let host_dir = TempDirGuard::new("bus-host");
         let transfer_root = host_dir.path.join("host_transfers");
         fs::create_dir_all(&transfer_root).expect("create host transfer root");
@@ -368,6 +386,7 @@ impl TestHostBus {
         host_caps.stream_http_port = stream_http_port;
         host_caps.stream_https_port = stream_https_port;
         host_caps.rtsp_port = rtsp_port;
+        host_caps.media_spki_sha256 = media_spki_sha256;
 
         let server = rt
             .block_on(async {
@@ -3249,6 +3268,158 @@ fn c17_real_pinned_apollo_https_negotiation_and_moonlight_rtsp_handshake() {
                 "fallback must occur AFTER attempting real Apollo negotiation, not before"
             );
 
+            lp_ffi_client_destroy(handle);
+        }
+    }
+}
+
+/// C17 split-cert regression: real desktop hosts run `:48191` business bus and `:48184` Apollo
+/// HTTPS with DISTINCT TLS certificates. Mobile pins `:48191` to `host_spki_sha256` (Cert A),
+/// receives `HostCapabilities.media_spki_sha256` (Cert B) over the authenticated TLS 1.3 bus,
+/// pins Apollo `:48184` strictly to Cert B (succeeding `/serverinfo` -> `/applist` -> `/launch`),
+/// and STILL fails closed on a MITM Cert C even with bus-only fallback enabled!
+#[test]
+fn c17_split_cert_bus_and_apollo_uses_authenticated_media_spki_and_rejects_mitm() {
+    let client_dir = TempDirGuard::new("c17-split-cert");
+
+    let bus_id =
+        generate_self_signed_identity("host-split", &["localhost", "127.0.0.1"]).unwrap();
+    let apollo_id =
+        generate_self_signed_identity("host-split-apollo", &["localhost", "127.0.0.1"]).unwrap();
+    let mitm_id =
+        generate_self_signed_identity("host-split-mitm", &["localhost", "127.0.0.1"]).unwrap();
+    assert_ne!(bus_id.spki_sha256, apollo_id.spki_sha256);
+    assert_ne!(apollo_id.spki_sha256, mitm_id.spki_sha256);
+
+    let rtsp_probe = MockRtspProbeListener::start();
+    let unused_http_port = alloc_unused_port();
+
+    // 1. Authentic split-cert desktop host: Bus uses `bus_id` and advertises `apollo_id.spki_sha256`
+    //    in authenticated `Hello.capabilities.media_spki_sha256`; Apollo HTTPS serves `apollo_id`.
+    {
+        let split_apollo = MockApolloHttpsServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: true,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let host_bus = TestHostBus::start_with_identities_and_stream_ports(
+            "host-split",
+            bus_id.clone(),
+            Some(apollo_id.spki_sha256.clone()),
+            unused_http_port,
+            split_apollo.port,
+            rtsp_probe.port,
+        );
+        host_bus.seed_client_trust(&client_dir.path);
+
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+            let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+            host_bus.trust_controller(
+                &ctrl_dev_id,
+                &ctrl_spki,
+                LinkPulsePermission::full_control(),
+                ToolPermission::all_enabled(),
+            );
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+
+            let req = make_mobile_session_request_json(
+                "host-split",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut desc_ptr: *mut c_char = ptr::null_mut();
+            let st = lp_ffi_start_session_json(handle, req.as_ptr(), &mut desc_ptr);
+            assert_eq!(
+                st,
+                LpFfiStatus::Ok,
+                "split-cert start_session failed; events={:?}",
+                collector.snapshot()
+            );
+            let _ = take_owned_json(desc_ptr);
+
+            let reqs = split_apollo.recorded_requests();
+            assert!(
+                reqs.iter().any(|r| r.starts_with("/serverinfo")),
+                "split-cert mobile client must reach /serverinfo using authenticated media_spki_sha256, got {reqs:?}"
+            );
+            assert!(
+                reqs.iter().any(|r| r.starts_with("/applist")),
+                "split-cert mobile client must reach /applist, got {reqs:?}"
+            );
+            assert!(
+                reqs.iter().any(|r| r.starts_with("/launch")),
+                "split-cert mobile client must reach /launch, got {reqs:?}"
+            );
+            lp_ffi_client_destroy(handle);
+        }
+    }
+
+    // 2. MITM on Apollo `:48184` serving `mitm_id` while Bus advertises `apollo_id.spki_sha256`
+    //    MUST STILL fail closed with `ErrUnauthorized` and ZERO HTTP requests sent to MITM!
+    {
+        let mitm_apollo = MockApolloHttpsServer::start(
+            mitm_id.cert_pem.as_deref().unwrap(),
+            mitm_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: true,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let host_bus = TestHostBus::start_with_identities_and_stream_ports(
+            "host-split",
+            bus_id.clone(),
+            Some(apollo_id.spki_sha256.clone()),
+            unused_http_port,
+            mitm_apollo.port,
+            rtsp_probe.port,
+        );
+        host_bus.seed_client_trust(&client_dir.path);
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert!(!handle.is_null());
+            let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+            host_bus.trust_controller(
+                &ctrl_dev_id,
+                &ctrl_spki,
+                LinkPulsePermission::full_control(),
+                ToolPermission::all_enabled(),
+            );
+
+            let req = make_mobile_session_request_json(
+                "host-split",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(handle, req.as_ptr(), &mut desc_ptr),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(desc_ptr.is_null());
+            assert!(
+                mitm_apollo.recorded_requests().is_empty(),
+                "MITM Apollo server must receive ZERO requests when split-cert media_spki_sha256 fails"
+            );
             lp_ffi_client_destroy(handle);
         }
     }

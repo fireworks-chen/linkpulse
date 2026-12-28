@@ -983,6 +983,62 @@ impl Database {
         Ok(Some((grant, device)))
     }
 
+    /// Returns the host owner's `user_id` if `redeemer_user_id` holds an active, unexpired,
+    /// non-revoked cross-account assist [`SessionGrantRecord`] targeting `target_device_id`
+    /// whose host device still has `allow_remote = true`.
+    pub fn find_active_cross_account_assist_owner(
+        &self,
+        redeemer_user_id: &str,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>, ApiError> {
+        let owner_user_id = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT user_id, expires_at
+                     FROM session_grants
+                     WHERE redeemer_user_id = ?1
+                       AND target_device_id = ?2
+                       AND revoked = 0",
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            let rows = stmt
+                .query_map(params![redeemer_user_id, target_device_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            let mut found: Option<String> = None;
+            for row in rows {
+                let (uid, exp_raw) = row.map_err(|err| ApiError::Database(err.to_string()))?;
+                let expires_at = DateTime::parse_from_rfc3339(&exp_raw)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| {
+                        DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now)
+                    });
+                if expires_at > now {
+                    found = Some(uid);
+                    break;
+                }
+            }
+            found
+        };
+
+        let Some(owner_uid) = owner_user_id else {
+            return Ok(None);
+        };
+        let Some(device) = self.get_device_for_user(&owner_uid, target_device_id)? else {
+            return Ok(None);
+        };
+        if !device.allow_remote {
+            return Ok(None);
+        }
+        Ok(Some(owner_uid))
+    }
+
     pub fn get_session_grant(
         &self,
         session_id: Uuid,

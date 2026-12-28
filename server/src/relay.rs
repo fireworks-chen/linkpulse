@@ -1493,15 +1493,26 @@ async fn get_candidates(
 ) -> Result<Json<RelayCandidatesResponse>, ApiError> {
     let store = slot.resolve(&state.db)?;
     let device_id = validate_device_id(&device_id)?;
-    let Some(_) = state.db.get_device_for_user(&user.user_id, &device_id)? else {
+    let now = Utc::now();
+    let owner_user_id = if state
+        .db
+        .get_device_for_user(&user.user_id, &device_id)?
+        .is_some()
+    {
+        user.user_id.clone()
+    } else if let Some(host_owner) = state
+        .db
+        .find_active_cross_account_assist_owner(&user.user_id, &device_id, now)?
+    {
+        host_owner
+    } else {
         return Err(ApiError::NotFound(
             "目标设备不存在或不属于当前账号".to_string(),
         ));
     };
 
-    let now = Utc::now();
     let response = store
-        .get_candidates(&user.user_id, &device_id, now)?
+        .get_candidates(&owner_user_id, &device_id, now)?
         .unwrap_or(RelayCandidatesResponse {
             device_id,
             candidates: Vec::new(),

@@ -2591,6 +2591,7 @@ impl EngineProcessManager {
             lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
             rtsp_port,
             gpu_adapter: api_status.and_then(|s| s.gpu_adapter),
+            media_spki_sha256: host_spki_sha256.clone(),
             tools: Default::default(),
         };
 

@@ -854,6 +854,14 @@ impl LinkPulseEngine {
                     if st.engine_installed || st.engine_running {
                         meta.capabilities = st.capabilities.clone();
                     }
+                    if meta.capabilities.media_spki_sha256.is_none() {
+                        meta.capabilities.media_spki_sha256 = st
+                            .host_spki_sha256
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                    }
                 }
                 meta.capabilities.tools = default_tool_capabilities();
 

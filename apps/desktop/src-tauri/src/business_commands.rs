@@ -3116,7 +3116,7 @@ struct ClipboardAckReply {
 
 /// Correlated pending waiter for an in-flight `ClipboardMessage::FileRequest` (N08).
 struct PendingFileRequestWaiter {
-    expected_seq: Option<u64>,
+    request_ack_seq: u64,
     tx: oneshot::Sender<ClipboardAckReply>,
 }
 
@@ -3601,24 +3601,22 @@ impl DesktopClipboardManager {
                                             .unwrap_or_else(|e| e.into_inner())
                                             .contains(&seq);
                                     if !is_prior_outbound_seq {
-                                        // 3. Correlate strictly against the pending FileRequest waiter
-                                        //    by (request_id, expected_seq):
-                                        //    - Non-zero `seq` MUST match `waiter.expected_seq == Some(seq)`.
-                                        //    - Zero `seq` matches the serialized active FileRequest waiter
-                                        //      (standard `ClipboardModule` reply for `local_file_offers` / errors).
-                                        let matched = {
+                                        // 3. Correlate STRICTLY against the pending FileRequest waiter
+                                        //    by its exact high-bit-tagged `request_ack_seq` derived
+                                        //    from `transfer_id` (`ClipboardMessage::file_request_ack_seq`),
+                                        //    rejecting `seq == 0` wildcards and delayed stale ACKs
+                                        //    from previously timed-out requests (N08).
+                                        let matched = if ClipboardMessage::is_file_request_ack_seq(seq) {
                                             let mut guard = file_req_acks_ref
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
-                                            let matched_id = if seq == 0 {
-                                                guard.keys().next().copied()
-                                            } else {
-                                                guard
-                                                    .iter()
-                                                    .find(|(_, w)| w.expected_seq == Some(seq))
-                                                    .map(|(req_id, _)| *req_id)
-                                            };
+                                            let matched_id = guard
+                                                .iter()
+                                                .find(|(_, w)| w.request_ack_seq == seq)
+                                                .map(|(req_id, _)| *req_id);
                                             matched_id.and_then(|id| guard.remove(&id))
+                                        } else {
+                                            None
                                         };
                                         if let Some(file_waiter) = matched {
                                             let _ = file_waiter
@@ -3724,25 +3722,6 @@ impl DesktopClipboardManager {
         }
     }
 
-    fn expected_offer_seq_for_descriptors(
-        &self,
-        target_device_id: &str,
-        descriptor_ids: &[String],
-    ) -> Option<u64> {
-        let guard = self.peers.read().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(target_device_id.trim())?;
-        let mut common: Option<u64> = None;
-        for id in descriptor_ids {
-            let seq = *entry.remote_offer_seqs.get(id.trim())?;
-            match common {
-                None => common = Some(seq),
-                Some(prev) if prev == seq => {}
-                Some(_) => return None,
-            }
-        }
-        common
-    }
-
     #[cfg(test)]
     pub(crate) fn pending_file_request_waiter_count(&self, target_device_id: &str) -> usize {
         let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
@@ -3797,7 +3776,7 @@ impl DesktopClipboardManager {
         // `_waiter_guard` guarantees LIFO drop removes the waiter BEFORE unlocking the next request.
         let _peer_guard = peer_lock.lock().await;
 
-        let expected_seq = self.expected_offer_seq_for_descriptors(target, &descriptor_ids);
+        let request_ack_seq = ClipboardMessage::file_request_ack_seq(transfer_id);
         let request_id = Uuid::new_v4();
 
         let (tx, waiters_ref, ack_rx) = {
@@ -3815,7 +3794,7 @@ impl DesktopClipboardManager {
                 .insert(
                     request_id,
                     PendingFileRequestWaiter {
-                        expected_seq,
+                        request_ack_seq,
                         tx: ack_tx,
                     },
                 );
@@ -7357,9 +7336,10 @@ async fn refresh_live_send_float_gate(state: &DesktopState, app_handle: &AppHand
     }
 
     let clients = state.host_control.list_clients().await.unwrap_or_default();
-    // I18: Read strictly from verified live hosted sessions (populated by Control-Server-pushed
-    // `EngineEvent::AssistSessionActivated` or confirmed redemption), NEVER unredeemed local tickets!
-    let live_sessions: Vec<HostedSendFloatSession> = state
+    // I18: Read strictly from verified live hosted sessions (Control-Server-pushed
+    // `EngineEvent::AssistSessionActivated` AND live authorized `:48191` bus sessions via
+    // `state.engine.active_hosted_bus_sessions()`), NEVER unredeemed local tickets!
+    let mut live_sessions: Vec<HostedSendFloatSession> = state
         .business
         .assist
         .active_hosted_sessions(Utc::now())
@@ -7372,6 +7352,21 @@ async fn refresh_live_send_float_gate(state: &DesktopState, app_handle: &AppHand
             verified_source: a.source,
         })
         .collect();
+    for bus_sess in state.engine.active_hosted_bus_sessions() {
+        if !bus_sess.session_id.is_nil()
+            && !live_sessions
+                .iter()
+                .any(|existing| existing.session_id == bus_sess.session_id)
+        {
+            live_sessions.push(HostedSendFloatSession {
+                session_id: bus_sess.session_id,
+                peer_device_id: bus_sess.peer_device_id,
+                peer_spki_sha256: bus_sess.peer_spki_sha256,
+                effective_permissions: bus_sess.effective_permissions,
+                verified_source: HostedSendFloatSessionSource::LiveAuthorizedBus,
+            });
+        }
+    }
     let decision =
         evaluate_hosted_send_float_file_upload_grant(&clients, &state.trust_store, &live_sessions);
 
@@ -11691,30 +11686,34 @@ mod tests {
 
         // 1. Peer REJECTS FileRequest (`Ack { accepted: false }`) -> MUST return Err and enqueue ZERO downloads!
         let peer_responder = tokio::spawn(async move {
-            // Request 1: reject
+            // Request 1: reject with exact correlated FileRequest ack seq
             let f1 = peer_stream.recv().await.unwrap();
-            assert!(matches!(
-                f1,
-                BusFrame::Clipboard(ClipboardMessage::FileRequest { .. })
-            ));
+            let tid1 = match f1 {
+                BusFrame::Clipboard(ClipboardMessage::FileRequest { transfer_id, .. }) => {
+                    transfer_id
+                }
+                other => panic!("expected FileRequest 1, got {other:?}"),
+            };
             peer_stream
                 .send(BusFrame::Clipboard(ClipboardMessage::Ack {
-                    seq: 0,
+                    seq: ClipboardMessage::file_request_ack_seq(tid1),
                     accepted: false,
                     reason: Some("当前会话未授予 file_download 权限".to_string()),
                 }))
                 .await
                 .unwrap();
 
-            // Request 2: accept
+            // Request 2: accept with exact correlated FileRequest ack seq
             let f2 = peer_stream.recv().await.unwrap();
-            assert!(matches!(
-                f2,
-                BusFrame::Clipboard(ClipboardMessage::FileRequest { .. })
-            ));
+            let tid2 = match f2 {
+                BusFrame::Clipboard(ClipboardMessage::FileRequest { transfer_id, .. }) => {
+                    transfer_id
+                }
+                other => panic!("expected FileRequest 2, got {other:?}"),
+            };
             peer_stream
                 .send(BusFrame::Clipboard(ClipboardMessage::Ack {
-                    seq: 0,
+                    seq: ClipboardMessage::file_request_ack_seq(tid2),
                     accepted: true,
                     reason: None,
                 }))
@@ -13041,10 +13040,11 @@ mod tests {
         text_fut.await.unwrap();
 
         // Request 1 times out (peer never replies in 80ms) -> RAII guard MUST immediately remove waiter!
+        let r1_tid = Uuid::new_v4();
         let req1_err = clip
             .send_file_request_and_await_ack_with_timeout(
                 "peer-n08",
-                Uuid::new_v4(),
+                r1_tid,
                 vec!["file-a".to_string()],
                 Duration::from_millis(80),
             )
@@ -13054,7 +13054,7 @@ mod tests {
         let f1 = peer_stream.recv().await.unwrap();
         assert!(matches!(
             f1,
-            BusFrame::Clipboard(ClipboardMessage::FileRequest { .. })
+            BusFrame::Clipboard(ClipboardMessage::FileRequest { transfer_id, .. }) if transfer_id == r1_tid
         ));
         assert_eq!(
             clip.pending_file_request_waiter_count("peer-n08"),
@@ -13096,9 +13096,11 @@ mod tests {
             BusFrame::Clipboard(ClipboardMessage::FileRequest { transfer_id, .. }) if transfer_id == r2_tid
         ));
 
-        // Peer injects TWO unrelated/corrupting ACKs while Request 2 is waiting:
+        // Peer injects FOUR unrelated/corrupting ACKs while Request 2 is waiting:
         // (a) Late TextUpdate Ack { seq: 11, accepted: false } -> MUST BE IGNORED!
         // (b) Out-of-order unrelated offer Ack { seq: 99, accepted: false } -> MUST BE IGNORED!
+        // (c) Delayed ACK from timed-out Request 1 (`file_request_ack_seq(r1_tid)`) -> MUST BE IGNORED!
+        // (d) Uncorrelated wildcard `seq: 0` ACK -> MUST BE IGNORED!
         peer_stream
             .send(BusFrame::Clipboard(ClipboardMessage::Ack {
                 seq: 11,
@@ -13115,16 +13117,32 @@ mod tests {
             }))
             .await
             .unwrap();
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: ClipboardMessage::file_request_ack_seq(r1_tid),
+                accepted: true,
+                reason: None,
+            }))
+            .await
+            .unwrap();
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq: 0,
+                accepted: true,
+                reason: None,
+            }))
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(
             !req2_task.is_finished(),
-            "N08 violation: unrelated TextUpdate/wrong-seq ACKs corrupted in-flight FileRequest!"
+            "N08 violation: stale/delayed/seq=0 ACKs corrupted in-flight FileRequest 2!"
         );
 
-        // Now send the REAL correlated ACK matching `offer_seq == 10` -> satisfies Request 2!
+        // Now send the REAL correlated ACK matching `r2_tid` -> satisfies Request 2!
         peer_stream
             .send(BusFrame::Clipboard(ClipboardMessage::Ack {
-                seq: 10,
+                seq: ClipboardMessage::file_request_ack_seq(r2_tid),
                 accepted: true,
                 reason: None,
             }))
@@ -13133,9 +13151,9 @@ mod tests {
         req2_task
             .await
             .unwrap()
-            .expect("Request 2 must succeed on correlated offer_seq ACK");
+            .expect("Request 2 must succeed on exact correlated transfer_id ACK");
 
-        // Now Request 3 is released and transmitted cleanly -> reply with `seq: 0, accepted: true`.
+        // Now Request 3 is released and transmitted cleanly -> reply with exact correlated `r3_tid` ACK.
         let f3 = peer_stream.recv().await.unwrap();
         assert!(matches!(
             f3,
@@ -13143,7 +13161,7 @@ mod tests {
         ));
         peer_stream
             .send(BusFrame::Clipboard(ClipboardMessage::Ack {
-                seq: 0,
+                seq: ClipboardMessage::file_request_ack_seq(r3_tid),
                 accepted: true,
                 reason: None,
             }))

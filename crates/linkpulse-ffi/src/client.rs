@@ -274,6 +274,10 @@ struct MobileSessionRequest {
     host_addr: Option<String>,
     #[serde(default)]
     host_spki_sha256: Option<String>,
+    /// Optional explicit SHA-256 SPKI pin (`spki-<64hex>`) for the host's Apollo/Sunshine `:48184`
+    /// HTTPS media engine when separate from the `:48191` bus certificate (C17).
+    #[serde(default)]
+    media_spki_sha256: Option<String>,
     #[serde(default)]
     grant_token: Option<String>,
     #[serde(default)]
@@ -919,6 +923,7 @@ impl MobileClient {
             lan_ctrl_port: DEFAULT_LINKPULSE_LAN_CTRL_PORT,
             rtsp_port: DEFAULT_LINKPULSE_RTSP_PORT,
             gpu_adapter: None,
+            media_spki_sha256: None,
             tools: ToolCapabilities {
                 bus_tls_h2: true,
                 terminal: true,
@@ -1279,7 +1284,45 @@ impl MobileClient {
         } else {
             let media_view_only = req.base.view_only || !effective_permissions.input;
             let dial_host_for_media = dial_host.clone();
-            let spki_for_media = verified_spki.clone();
+            // C17: Resolve Apollo `:48184` HTTPS SPKI pin cleanly for BOTH split-cert desktop
+            // hosts (where `:48191` bus and `:48184` Apollo have distinct certificates) and
+            // co-located single-cert hosts:
+            //   1) Explicit caller-supplied `req.media_spki_sha256` (validated & normalized),
+            //   2) Authenticated `:48191` Hello `host_caps.media_spki_sha256` (trusted over the
+            //      already-SPKI-pinned TLS 1.3 bus!),
+            //   3) Verified `:48191` bus SPKI (`verified_spki`) fallback for single-cert hosts.
+            let spki_for_media = match req
+                .media_spki_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    host_caps
+                        .media_spki_sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                }) {
+                Some(raw_media_spki) => match normalize_spki_sha256(raw_media_spki) {
+                    Ok(norm) => norm,
+                    Err(_) => {
+                        self.disconnect_uninstalled_bus(
+                            bus_client,
+                            control_stream,
+                            "invalid_media_spki_pin",
+                        );
+                        drop(events_stream);
+                        self.emit_media_negotiation_failure(
+                            &tracker,
+                            &target_device_id,
+                            "invalid_media_spki_pin",
+                            "目标主机媒体通道 SPKI 指纹格式无效，已按 Fail-Closed 拒绝",
+                        );
+                        return Err(LpFfiStatus::ErrUnauthorized);
+                    }
+                },
+                None => verified_spki.clone(),
+            };
             let stream_identity_for_media = self.stream_identity.clone();
             let device_name_for_media = self.device_name.clone();
             let req_base_for_media = req.base.clone();
@@ -3178,6 +3221,7 @@ mod tests {
             grant_session_id: None,
             host_addr: None,
             host_spki_sha256: None,
+            media_spki_sha256: None,
             grant_token: Some("tok-123".to_string()),
             allow_business_bus_only_fallback: false,
             stream_http_port: None,

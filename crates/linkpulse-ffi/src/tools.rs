@@ -568,10 +568,10 @@ impl ClipboardSessionHandle {
                                     }))
                                     .await;
                             }
-                            ClipboardMessage::FileRequest { .. } => {
+                            ClipboardMessage::FileRequest { transfer_id, .. } => {
                                 let _ = stream
                                     .send(BusFrame::Clipboard(ClipboardMessage::Ack {
-                                        seq: 0,
+                                        seq: ClipboardMessage::file_request_ack_seq(transfer_id),
                                         accepted: false,
                                         reason: Some("移动端仅支持主动文件传输".to_string()),
                                     }))

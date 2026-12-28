@@ -3676,7 +3676,50 @@ async fn cross_account_assist_media_first_secondary_tool_grant_relay_and_cascade
     // Tool-only secondary grant MUST NEVER push SilentPairCertificate to host!
     assert_no_signal(&mut ws_host, Duration::from_millis(150)).await;
 
-    // 6. Cross-account Bob can mint a business-bus relay ticket for S2, pushing RelayTunnelRequested to Alice's host WS!
+    // 6. Cross-account Bob can fetch Alice's reported relay candidates AND mint a business-bus
+    //    relay ticket for S2, pushing RelayTunnelRequested to Alice's host WS!
+    let cand_report = client
+        .post(format!("{http_base}/api/v1/relay/candidates"))
+        .bearer_auth(&alice.access_token)
+        .json(&ReportRelayCandidatesRequest {
+            device_id: "dev-c12-host".to_string(),
+            candidates: vec![ConnectionCandidate {
+                candidate_type: CandidateType::LanIpv4,
+                addr: "192.168.50.10:48189".to_string(),
+                priority: 100,
+            }],
+            ttl_secs: Some(300),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cand_report.status(), StatusCode::OK);
+    let bob_cands = client
+        .get(format!("{http_base}/api/v1/relay/candidates/dev-c12-host"))
+        .bearer_auth(&bob.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_cands.status(),
+        StatusCode::OK,
+        "active cross-account assist redeemer should be able to fetch target host candidates"
+    );
+    let bob_cands_body: RelayCandidatesResponse = bob_cands.json().await.unwrap();
+    assert_eq!(bob_cands_body.candidates.len(), 1);
+    let charlie = register_user(&client, &http_base, "c12-charlie@example.com", "Charlie").await;
+    let charlie_cands = client
+        .get(format!("{http_base}/api/v1/relay/candidates/dev-c12-host"))
+        .bearer_auth(&charlie.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        charlie_cands.status(),
+        StatusCode::NOT_FOUND,
+        "unrelated third-party account MUST be denied host candidates"
+    );
+
     let relay_resp = client
         .post(format!("{http_base}/api/v1/relay/ticket"))
         .bearer_auth(&bob.access_token)
