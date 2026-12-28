@@ -4584,3 +4584,520 @@ async fn c09_staging_cleanup_refuses_reparse_or_symlink_and_preserves_external_t
     assert_eq!(std::fs::read(&outside_secret).unwrap(), secret_bytes);
     let _ = std::fs::remove_dir(&parent_dir).or_else(|_| std::fs::remove_file(&parent_dir));
 }
+
+#[tokio::test]
+async fn c11_resume_rejects_source_kind_mismatch_for_upload_and_download() {
+    let host_root = TempTestDir::new("c11-resume-src-kind");
+    let full_payload = make_deterministic_payload(160 * 1024 + 19, 61);
+    let expected_sha = sha256_hex(&full_payload);
+    let split = DEFAULT_CHUNK_SIZE_BYTES;
+
+    let dl_clip_payload = make_deterministic_payload(160 * 1024 + 37, 73);
+    let dl_clip_sha = sha256_hex(&dl_clip_payload);
+    std::fs::create_dir_all(host_root.path().join("clipboard")).unwrap();
+    std::fs::write(
+        host_root.path().join("clipboard").join("clip_dl.bin"),
+        &dl_clip_payload,
+    )
+    .unwrap();
+
+    let dl_fm_payload = make_deterministic_payload(160 * 1024 + 53, 89);
+    let dl_fm_sha = sha256_hex(&dl_fm_payload);
+    std::fs::write(host_root.path().join("fm_dl.bin"), &dl_fm_payload).unwrap();
+
+    let cfg = TransferConfig::with_root(host_root.path())
+        .with_chunk_size(16 * 1024)
+        .with_rate_limit(256 * 1024, 16 * 1024);
+    let module = Arc::new(FileTransferModule::with_config(cfg));
+    let spki = "b".repeat(64);
+    let sid = Uuid::new_v4();
+    let tools = ToolPermission {
+        file_upload: true,
+        file_download: true,
+        ..ToolPermission::none()
+    };
+
+    // --- 1. In-memory Upload resume: ClipboardFile paused -> FileManager / WindowDrop rejected ---
+    let up_clip_id = Uuid::new_v4();
+    {
+        let (ctx, _cancel) =
+            build_test_context_with_identity(Arc::clone(&module.manager), "ctrl-c11", &spki, sid, tools);
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let m = Arc::clone(&module);
+        let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: up_clip_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "clip_up.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, resume_offset: 0, .. }
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: up_clip_id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[..split]),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Progress { state: TransferState::Active, .. }
+        ));
+        // Close stream mid-upload -> transitions entry to Paused with preserved `.lp.part`.
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    let paused_item = module.manager.get_item(up_clip_id).expect("paused upload");
+    assert_eq!(paused_item.state, TransferState::Paused);
+    assert_eq!(paused_item.source_kind, TransferSourceKind::ClipboardFile);
+
+    // Attempt upload resume with wrong source_kind (FileManager and WindowDrop) -> REJECTED,
+    // and `existing.source_kind` MUST remain `ClipboardFile` (never overwritten)!
+    {
+        let (ctx, _cancel) =
+            build_test_context_with_identity(Arc::clone(&module.manager), "ctrl-c11", &spki, sid, tools);
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let m = Arc::clone(&module);
+        let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+        for wrong_kind in [TransferSourceKind::FileManager, TransferSourceKind::WindowDrop] {
+            s.send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: up_clip_id,
+                direction: TransferDirection::Upload,
+                source_kind: wrong_kind,
+                file_name: "clip_up.bin".to_string(),
+                remote_dir: "clipboard".to_string(),
+                total_bytes: full_payload.len() as u64,
+                resume_offset: split as u64,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    recv_transfer_msg(&mut s).await,
+                    TransferMessage::Accept { transfer_id, accepted: false, .. }
+                        if transfer_id == up_clip_id
+                ),
+                "resuming paused ClipboardFile upload as {wrong_kind:?} must be rejected"
+            );
+            let still_paused = module.manager.get_item(up_clip_id).unwrap();
+            assert_eq!(still_paused.state, TransferState::Paused);
+            assert_eq!(
+                still_paused.source_kind,
+                TransferSourceKind::ClipboardFile,
+                "existing.source_kind must NEVER be overwritten on rejected resume"
+            );
+        }
+
+        // Resuming with matching ClipboardFile source_kind succeeds cleanly!
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: up_clip_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "clip_up.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: split as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, resume_offset, .. }
+                if resume_offset == split as u64
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: up_clip_id,
+            expected_sha256: expected_sha.clone(),
+        }))
+        .await
+        .unwrap();
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: up_clip_id,
+            offset: split as u64,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[split..]),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Progress { .. }
+        ));
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Complete { transfer_id, ref sha256, .. }
+                if transfer_id == up_clip_id && sha256 == &expected_sha
+        ));
+        assert_eq!(
+            module.manager.get_item(up_clip_id).unwrap().source_kind,
+            TransferSourceKind::ClipboardFile
+        );
+
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- 2. Vice versa: Paused FileManager upload -> ClipboardFile rejected; disk-backed restart
+    //        resume also enforces persisted source_kind equality ---
+    let up_fm_id = Uuid::new_v4();
+    {
+        let (ctx, _cancel) =
+            build_test_context_with_identity(Arc::clone(&module.manager), "ctrl-c11", &spki, sid, tools);
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let m = Arc::clone(&module);
+        let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: up_fm_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "fm_up.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, .. }
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: up_fm_id,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[..split]),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await;
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // Fresh module instance simulating host restart reading `.lp.part.meta` from disk:
+    let restarted_module = Arc::new(FileTransferModule::with_root(host_root.path()));
+    let sid_after_restart = Uuid::new_v4();
+    restarted_module
+        .manager
+        .authorize_restart_resume(up_fm_id, &spki, sid, sid_after_restart)
+        .expect("authorize restart resume for FileManager upload");
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&restarted_module.manager),
+            "ctrl-c11",
+            &spki,
+            sid_after_restart,
+            tools,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let m = Arc::clone(&restarted_module);
+        let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+        // Mismatched ClipboardFile on disk-backed resume MUST be rejected!
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: up_fm_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "fm_up.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: split as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { transfer_id, accepted: false, .. }
+                if transfer_id == up_fm_id
+        ));
+
+        // Matching FileManager completes cleanly on disk-backed resume!
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: up_fm_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "fm_up.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: full_payload.len() as u64,
+            resume_offset: split as u64,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, resume_offset, .. }
+                if resume_offset == split as u64
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::VerifyUpload {
+            transfer_id: up_fm_id,
+            expected_sha256: expected_sha.clone(),
+        }))
+        .await
+        .unwrap();
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: up_fm_id,
+            offset: split as u64,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&full_payload[split..]),
+            eof: true,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await;
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Complete { transfer_id, ref sha256, .. }
+                if transfer_id == up_fm_id && sha256 == &expected_sha
+        ));
+
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- 3. Download resume: BOTH ClipboardFile -> FileManager/WindowDrop AND FileManager ->
+    //        ClipboardFile MUST be rejected without overwriting `existing.source_kind`! ---
+    for (orig_kind, wrong_kinds, remote_dir, file_name, expected_bytes, expected_dl_sha) in [
+        (
+            TransferSourceKind::ClipboardFile,
+            vec![TransferSourceKind::FileManager, TransferSourceKind::WindowDrop],
+            "clipboard",
+            "clip_dl.bin",
+            dl_clip_payload.as_slice(),
+            dl_clip_sha.as_str(),
+        ),
+        (
+            TransferSourceKind::FileManager,
+            vec![TransferSourceKind::ClipboardFile, TransferSourceKind::WindowDrop],
+            "",
+            "fm_dl.bin",
+            dl_fm_payload.as_slice(),
+            dl_fm_sha.as_str(),
+        ),
+    ] {
+        let dl_id = Uuid::new_v4();
+        let mut received = Vec::new();
+        {
+            let (ctx, _cancel) = build_test_context_with_identity(
+                Arc::clone(&module.manager),
+                "ctrl-c11",
+                &spki,
+                sid,
+                tools,
+            );
+            let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+            let m = Arc::clone(&module);
+            let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+            s.send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: dl_id,
+                direction: TransferDirection::Download,
+                source_kind: orig_kind,
+                file_name: file_name.to_string(),
+                remote_dir: remote_dir.to_string(),
+                total_bytes: 0,
+                resume_offset: 0,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_transfer_msg(&mut s).await,
+                TransferMessage::Accept { accepted: true, resume_offset: 0, .. }
+            ));
+
+            // Receive first chunk, then close stream so download transitions to Paused on host.
+            loop {
+                match recv_transfer_msg(&mut s).await {
+                    TransferMessage::Chunk {
+                        transfer_id,
+                        offset,
+                        data_b64,
+                        eof,
+                    } if transfer_id == dl_id => {
+                        assert_eq!(offset, received.len() as u64);
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64)
+                            .unwrap();
+                        received.extend_from_slice(&bytes);
+                        assert!(!eof, "expected multi-chunk download before pause");
+                        break;
+                    }
+                    TransferMessage::Progress { .. } => continue,
+                    other => panic!("unexpected frame before pause: {other:?}"),
+                }
+            }
+            drop(s);
+            task.await.unwrap().unwrap();
+        }
+
+        let paused_dl = module.manager.get_item(dl_id).expect("paused download");
+        assert_eq!(paused_dl.state, TransferState::Paused);
+        assert_eq!(paused_dl.source_kind, orig_kind);
+
+        // Resume on a new stream with mismatched source_kind -> REJECTED; matching -> SUCCEEDS!
+        {
+            let (ctx, _cancel) = build_test_context_with_identity(
+                Arc::clone(&module.manager),
+                "ctrl-c11",
+                &spki,
+                sid,
+                tools,
+            );
+            let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+            let m = Arc::clone(&module);
+            let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+            let resume_off = received.len() as u64;
+            for wrong_kind in wrong_kinds {
+                s.send(BusFrame::Transfer(TransferMessage::Start {
+                    transfer_id: dl_id,
+                    direction: TransferDirection::Download,
+                    source_kind: wrong_kind,
+                    file_name: file_name.to_string(),
+                    remote_dir: remote_dir.to_string(),
+                    total_bytes: 0,
+                    resume_offset: resume_off,
+                    conflict_policy: ConflictPolicy::Overwrite,
+                }))
+                .await
+                .unwrap();
+                assert!(
+                    matches!(
+                        recv_transfer_msg(&mut s).await,
+                        TransferMessage::Accept { transfer_id, accepted: false, .. }
+                            if transfer_id == dl_id
+                    ),
+                    "resuming paused {orig_kind:?} download as {wrong_kind:?} must be rejected"
+                );
+                let intact = module.manager.get_item(dl_id).unwrap();
+                assert_eq!(intact.state, TransferState::Paused);
+                assert_eq!(
+                    intact.source_kind, orig_kind,
+                    "download existing.source_kind must NEVER be overwritten on rejected resume"
+                );
+            }
+
+            // Matching source_kind resumes cleanly and delivers verified SHA-256!
+            s.send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: dl_id,
+                direction: TransferDirection::Download,
+                source_kind: orig_kind,
+                file_name: file_name.to_string(),
+                remote_dir: remote_dir.to_string(),
+                total_bytes: 0,
+                resume_offset: resume_off,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_transfer_msg(&mut s).await,
+                TransferMessage::Accept { accepted: true, resume_offset, .. }
+                    if resume_offset == resume_off
+            ));
+
+            loop {
+                match recv_transfer_msg(&mut s).await {
+                    TransferMessage::Chunk {
+                        transfer_id,
+                        offset,
+                        data_b64,
+                        ..
+                    } if transfer_id == dl_id => {
+                        assert_eq!(offset, received.len() as u64);
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data_b64)
+                            .unwrap();
+                        received.extend_from_slice(&bytes);
+                    }
+                    TransferMessage::Progress { .. } => continue,
+                    TransferMessage::Complete {
+                        transfer_id,
+                        sha256,
+                        ..
+                    } if transfer_id == dl_id => {
+                        assert_eq!(sha256, expected_dl_sha);
+                        break;
+                    }
+                    other => panic!("unexpected frame during download resume: {other:?}"),
+                }
+            }
+            assert_eq!(received, expected_bytes);
+            assert_eq!(
+                module.manager.get_item(dl_id).unwrap().source_kind,
+                orig_kind
+            );
+
+            drop(s);
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    // --- 4. Pending queue start also rejects reverse mismatch (FileManager -> ClipboardFile) ---
+    let pending_fm_id = Uuid::new_v4();
+    module
+        .manager
+        .enqueue_for_session(
+            TransferRequest {
+                transfer_id: pending_fm_id,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::FileManager,
+                local_path: "pending_fm.bin".to_string(),
+                remote_dir: String::new(),
+                conflict_policy: ConflictPolicy::Overwrite,
+            },
+            sid,
+            &spki,
+        )
+        .await
+        .unwrap();
+    {
+        let (ctx, _cancel) =
+            build_test_context_with_identity(Arc::clone(&module.manager), "ctrl-c11", &spki, sid, tools);
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let m = Arc::clone(&module);
+        let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: pending_fm_id,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "pending_fm.bin".to_string(),
+            remote_dir: String::new(),
+            total_bytes: 8,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { transfer_id, accepted: false, .. }
+                if transfer_id == pending_fm_id
+        ));
+        let still_pending = module.manager.get_item(pending_fm_id).unwrap();
+        assert_eq!(still_pending.state, TransferState::Pending);
+        assert_eq!(still_pending.source_kind, TransferSourceKind::FileManager);
+
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+}

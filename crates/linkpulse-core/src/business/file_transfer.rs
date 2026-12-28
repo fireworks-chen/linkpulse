@@ -2291,6 +2291,8 @@ struct PersistedStagingMeta {
     #[serde(default)]
     manager_instance_id: Option<Uuid>,
     direction: TransferDirection,
+    #[serde(default)]
+    source_kind: Option<TransferSourceKind>,
     file_name: String,
     remote_dir: String,
     wire_rel_path: String,
@@ -2304,6 +2306,8 @@ struct PersistedStagingMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedControllerUploadMeta {
     transfer_id: Uuid,
+    #[serde(default)]
+    source_kind: Option<TransferSourceKind>,
     local_path: String,
     file_name: String,
     remote_dir: String,
@@ -2316,6 +2320,8 @@ struct PersistedControllerUploadMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedControllerDownloadMeta {
     transfer_id: Uuid,
+    #[serde(default)]
+    source_kind: Option<TransferSourceKind>,
     remote_file_name: String,
     remote_dir: String,
     local_rel_path: String,
@@ -3659,6 +3665,12 @@ impl TransferManager {
                                 existing.item.state
                             )));
                         }
+                        if existing.item.source_kind != item.source_kind {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "续传来源类型与原始传输任务 {id} 不一致（预期 {:?}，收到 {:?}）",
+                                existing.item.source_kind, item.source_kind
+                            )));
+                        }
                         if existing.original_file_name != original_file_name
                             || existing.original_remote_dir != original_remote_dir
                             || existing.item.conflict_policy != item.conflict_policy
@@ -3676,11 +3688,10 @@ impl TransferManager {
                                 "传输任务 ID 已存在且不可重复启动: {id}"
                             )));
                         }
-                        if existing.item.source_kind == TransferSourceKind::ClipboardFile
-                            && item.source_kind != TransferSourceKind::ClipboardFile
-                        {
+                        if existing.item.source_kind != item.source_kind {
                             return Err(FoundationError::InvalidInput(format!(
-                                "传输任务 {id} 来源类型与待执行剪贴板队列记录不匹配"
+                                "传输任务 {id} 来源类型与待执行队列记录不匹配（预期 {:?}，收到 {:?}）",
+                                existing.item.source_kind, item.source_kind
                             )));
                         }
                         if !existing.original_file_name.is_empty()
@@ -3705,7 +3716,8 @@ impl TransferManager {
                         existing.owner = owner;
                     }
                     existing.item.direction = item.direction;
-                    existing.item.source_kind = item.source_kind;
+                    // C11: Never overwrite `existing.item.source_kind` on start/resume; equality
+                    // has already been enforced above.
                     existing.item.file_name = item.file_name;
                     if !item.local_path.is_empty() && existing.item.local_path.is_empty() {
                         existing.item.local_path = item.local_path;
@@ -3993,12 +4005,14 @@ impl TransferManager {
 
     /// Looks up in-memory resume metadata for `transfer_id`, strictly verifying authenticated
     /// `owner` `(owner_spki_sha256, session_id)` (or an explicitly authorized one-time
-    /// restart-resume grant via [`Self::authorize_restart_resume`]), direction, file name, remote
-    /// dir, size, and conflict policy (C10).
+    /// restart-resume grant via [`Self::authorize_restart_resume`]), direction, source kind (C11),
+    /// file name, remote dir, size, and conflict policy (C10).
+    #[allow(clippy::too_many_arguments)]
     fn lookup_owned_resume_upload(
         &self,
         owner: &TransferOwner,
         transfer_id: Uuid,
+        source_kind: TransferSourceKind,
         clean_name: &str,
         normalized_remote_dir: &str,
         total_bytes: u64,
@@ -4047,6 +4061,12 @@ impl TransferManager {
             return Err(FoundationError::InvalidInput(format!(
                 "传输任务 {transfer_id} 当前状态 {:?} 不允许续传",
                 entry.item.state
+            )));
+        }
+        if entry.item.source_kind != source_kind {
+            return Err(FoundationError::InvalidInput(format!(
+                "续传来源类型与原始上传任务 {transfer_id} 不一致（预期 {:?}，收到 {:?}）",
+                entry.item.source_kind, source_kind
             )));
         }
         if entry.original_file_name != clean_name
@@ -4102,11 +4122,10 @@ impl TransferManager {
                     existing.item.state
                 )));
             }
-            if existing.item.source_kind == TransferSourceKind::ClipboardFile
-                && source_kind != TransferSourceKind::ClipboardFile
-            {
+            if existing.item.source_kind != source_kind {
                 return Err(FoundationError::InvalidInput(format!(
-                    "传输任务 {transfer_id} 来源类型与待执行剪贴板队列记录不匹配"
+                    "传输任务 {transfer_id} 来源类型与待执行队列记录不匹配（预期 {:?}，收到 {:?}）",
+                    existing.item.source_kind, source_kind
                 )));
             }
             if !existing.original_file_name.is_empty() && existing.original_file_name != clean_name {
@@ -4241,6 +4260,12 @@ impl TransferManager {
             if let Some(existing) = guard.entries.get(&req.transfer_id) {
                 match existing.item.state {
                     TransferState::Paused => {
+                        if existing.item.source_kind != req.source_kind {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "上传续传来源类型与原暂停任务不一致（预期 {:?}，收到 {:?}）",
+                                existing.item.source_kind, req.source_kind
+                            )));
+                        }
                         if existing.original_file_name != file_name
                             || existing.original_remote_dir != clean_remote_dir
                             || (existing.original_total_bytes > 0
@@ -4253,7 +4278,15 @@ impl TransferManager {
                         }
                         (true, existing.item.transferred_bytes)
                     }
-                    TransferState::Pending => (false, 0),
+                    TransferState::Pending => {
+                        if existing.item.source_kind != req.source_kind {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "上传任务 {} 来源类型与待执行队列记录不一致（预期 {:?}，收到 {:?}）",
+                                req.transfer_id, existing.item.source_kind, req.source_kind
+                            )));
+                        }
+                        (false, 0)
+                    }
                     other => {
                         return Err(FoundationError::InvalidInput(format!(
                             "传输任务 {} 当前状态 {:?} 不可启动或续传",
@@ -4278,13 +4311,14 @@ impl TransferManager {
             in_memory_offset
         } else if let Some(ref pm) = persisted_meta {
             if pm.transfer_id != req.transfer_id
+                || pm.source_kind.is_some_and(|saved| saved != req.source_kind)
                 || pm.file_name != file_name
                 || pm.remote_dir != clean_remote_dir
                 || pm.total_bytes != total_bytes
                 || pm.conflict_policy != req.conflict_policy
             {
                 return Err(FoundationError::InvalidInput(
-                    "持久化的上传续传元数据或冲突策略与当前请求不匹配".to_string(),
+                    "持久化的上传续传元数据、来源类型或冲突策略与当前请求不匹配".to_string(),
                 ));
             }
             pm.transferred_bytes
@@ -4515,6 +4549,7 @@ impl TransferManager {
                                 mp,
                                 &PersistedControllerUploadMeta {
                                     transfer_id: req.transfer_id,
+                                    source_kind: Some(req.source_kind),
                                     local_path: local_trimmed.to_string(),
                                     file_name: file_name.clone(),
                                     remote_dir: clean_remote_dir.clone(),
@@ -4788,6 +4823,12 @@ impl TransferManager {
             if let Some(existing) = guard.entries.get(&req.transfer_id) {
                 match existing.item.state {
                     TransferState::Paused => {
+                        if existing.item.source_kind != req.source_kind {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "下载续传来源类型与原暂停任务不一致（预期 {:?}，收到 {:?}）",
+                                existing.item.source_kind, req.source_kind
+                            )));
+                        }
                         if existing.original_file_name != clean_remote_name
                             || existing.original_remote_dir != clean_remote_dir
                             || existing.item.conflict_policy != req.conflict_policy
@@ -4798,7 +4839,15 @@ impl TransferManager {
                         }
                         Some((existing.final_path.clone(), existing.part_path.clone()))
                     }
-                    TransferState::Pending => None,
+                    TransferState::Pending => {
+                        if existing.item.source_kind != req.source_kind {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "下载任务 {} 来源类型与待执行队列记录不一致（预期 {:?}，收到 {:?}）",
+                                req.transfer_id, existing.item.source_kind, req.source_kind
+                            )));
+                        }
+                        None
+                    }
                     other => {
                         return Err(FoundationError::InvalidInput(format!(
                             "下载任务 {} 当前状态 {:?} 不允许启动或续传",
@@ -4845,13 +4894,14 @@ impl TransferManager {
                     )));
                 };
                 if pm.transfer_id != req.transfer_id
+                    || pm.source_kind.is_some_and(|saved| saved != req.source_kind)
                     || pm.remote_file_name != clean_remote_name
                     || pm.remote_dir != clean_remote_dir
                     || pm.local_rel_path != dest_rel
                     || pm.conflict_policy != req.conflict_policy
                 {
                     return Err(FoundationError::InvalidInput(
-                        "持久化下载续传元数据或冲突策略与请求参数不匹配".to_string(),
+                        "持久化下载续传元数据、来源类型或冲突策略与请求参数不匹配".to_string(),
                     ));
                 }
                 let final_p = PathBuf::from(&pm.final_path);
@@ -5090,6 +5140,7 @@ impl TransferManager {
             &meta_path,
             &PersistedControllerDownloadMeta {
                 transfer_id: req.transfer_id,
+                source_kind: Some(req.source_kind),
                 remote_file_name: clean_remote_name.clone(),
                 remote_dir: clean_remote_dir.clone(),
                 local_rel_path: dest_rel.clone(),
@@ -5489,6 +5540,7 @@ impl TransferSink for TransferManager {
 
 struct ActiveUpload {
     owner: TransferOwner,
+    source_kind: TransferSourceKind,
     canonical_root: PathBuf,
     final_path: PathBuf,
     part_path: PathBuf,
@@ -5653,11 +5705,12 @@ impl FileTransferModule {
         // I12: Expire abandoned paused entries & clean up their staging files before resume/start.
         self.manager.expire_paused_transfers();
 
-        // 2. C10: Validate ownership & metadata BEFORE touching capacity or disk!
+        // 2. C10 + C11: Validate ownership, source_kind & metadata BEFORE touching capacity or disk!
         let in_memory_resume = if resume_offset > 0 {
             match self.manager.lookup_owned_resume_upload(
                 &caller_owner,
                 transfer_id,
+                source_kind,
                 &clean_name,
                 &normalized_remote_dir,
                 total_bytes,
@@ -5828,6 +5881,7 @@ impl FileTransferModule {
                         &caller_owner.owner_spki_sha256,
                     )
                     || persisted.direction != TransferDirection::Upload
+                    || persisted.source_kind.is_some_and(|saved| saved != source_kind)
                     || persisted.file_name != clean_name
                     || persisted.remote_dir != normalized_remote_dir
                     || persisted.wire_rel_path != candidate_wire_rel
@@ -5840,7 +5894,7 @@ impl FileTransferModule {
                         transfer_id,
                         0,
                         None,
-                        "权限不足或续传元数据（会话/所有权/目标/冲突策略）与原上传记录不匹配，已拒绝续传"
+                        "权限不足或续传元数据（会话/所有权/来源类型/目标/冲突策略）与原上传记录不匹配，已拒绝续传"
                             .to_string(),
                     )
                     .await;
@@ -6114,6 +6168,7 @@ impl FileTransferModule {
                 session_id: caller_owner.session_id,
                 manager_instance_id: Some(self.manager.instance_id),
                 direction: TransferDirection::Upload,
+                source_kind: Some(source_kind),
                 file_name: clean_name.clone(),
                 remote_dir: normalized_remote_dir.clone(),
                 wire_rel_path: wire_rel_path.clone(),
@@ -6152,6 +6207,7 @@ impl FileTransferModule {
             transfer_id,
             ActiveUpload {
                 owner: caller_owner,
+                source_kind,
                 canonical_root,
                 final_path,
                 part_path,
@@ -6247,101 +6303,96 @@ impl FileTransferModule {
         self.manager.expire_paused_transfers();
 
         // Check ownership / duplicate / resume validity BEFORE acquiring permit or opening file.
-        let resume_check: Result<bool, FoundationError> = {
+        // C11: Strictly enforce `existing.item.source_kind == source_kind` on BOTH Pending start
+        // and Paused resume.
+        // I09: For owner-verified pre-enqueued `ClipboardFile` downloads, extract the exact
+        // host-offered local path so files offered outside `root_dir/clipboard/` can be served
+        // safely via `open_confined_file(&canonical_parent, ...)` strictly to that owner.
+        let resume_check: Result<(bool, Option<PathBuf>), FoundationError> = (|| {
             let guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.entries.get(&transfer_id) {
-                if let Some(ref existing_owner) = existing.owner {
-                    if !existing_owner.matches(&caller_owner) {
-                        Err(FoundationError::Unauthorized(format!(
-                            "权限不足：下载任务 {transfer_id} 归属于其他会话或对等端"
-                        )))
-                    } else if existing.item.direction != TransferDirection::Download {
-                        Err(FoundationError::InvalidInput(format!(
-                            "传输任务 {transfer_id} 方向不匹配"
-                        )))
+            let Some(existing) = guard.entries.get(&transfer_id) else {
+                return Ok((false, None));
+            };
+            let owner_verified = if let Some(ref existing_owner) = existing.owner {
+                if !existing_owner.matches(&caller_owner) {
+                    return Err(FoundationError::Unauthorized(format!(
+                        "权限不足：下载任务 {transfer_id} 归属于其他会话或对等端"
+                    )));
+                }
+                true
+            } else {
+                false
+            };
+            if existing.item.direction != TransferDirection::Download {
+                return Err(FoundationError::InvalidInput(format!(
+                    "传输任务 {transfer_id} 方向不匹配"
+                )));
+            }
+            let is_resume = match existing.item.state {
+                TransferState::Paused => {
+                    if existing.item.source_kind != source_kind {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "下载续传来源类型与原始任务 {transfer_id} 不一致（预期 {:?}，收到 {:?}）",
+                            existing.item.source_kind, source_kind
+                        )));
+                    }
+                    if existing.original_file_name != clean_name
+                        || existing.original_remote_dir != normalized_remote_dir
+                        || existing.item.conflict_policy != conflict_policy
+                    {
+                        return Err(FoundationError::InvalidInput(
+                            "下载续传目标或冲突策略与原始任务不一致".to_string(),
+                        ));
+                    }
+                    true
+                }
+                TransferState::Pending => {
+                    if existing.item.source_kind != source_kind {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "下载任务 {transfer_id} 来源类型与待执行队列记录不匹配（预期 {:?}，收到 {:?}）",
+                            existing.item.source_kind, source_kind
+                        )));
+                    }
+                    if !existing.original_file_name.is_empty()
+                        && existing.original_file_name != clean_name
+                    {
+                        return Err(FoundationError::InvalidInput(format!(
+                            "下载任务 {transfer_id} 文件名与待执行队列记录不匹配（预期 {}，收到 {}）",
+                            existing.original_file_name, clean_name
+                        )));
+                    }
+                    false
+                }
+                other => {
+                    return Err(FoundationError::InvalidInput(format!(
+                        "下载任务 {transfer_id} 当前状态 {other:?} 不允许重复启动"
+                    )));
+                }
+            };
+
+            let offered_local_path = if owner_verified
+                && existing.item.source_kind == TransferSourceKind::ClipboardFile
+                && existing.item.direction == TransferDirection::Download
+                && existing.original_file_name == clean_name
+            {
+                let trimmed_local = existing.item.local_path.trim();
+                if !trimmed_local.is_empty() {
+                    let candidate = PathBuf::from(trimmed_local);
+                    if candidate.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+                        Some(candidate)
                     } else {
-                        match existing.item.state {
-                            TransferState::Paused => {
-                                if existing.original_file_name != clean_name
-                                    || existing.original_remote_dir != normalized_remote_dir
-                                    || existing.item.conflict_policy != conflict_policy
-                                {
-                                    Err(FoundationError::InvalidInput(
-                                        "下载续传目标或冲突策略与原始任务不一致".to_string(),
-                                    ))
-                                } else {
-                                    Ok(true)
-                                }
-                            }
-                            TransferState::Pending => {
-                                if existing.item.source_kind == TransferSourceKind::ClipboardFile
-                                    && source_kind != TransferSourceKind::ClipboardFile
-                                {
-                                    Err(FoundationError::InvalidInput(format!(
-                                        "下载任务 {transfer_id} 来源类型与待执行剪贴板队列记录不匹配"
-                                    )))
-                                } else if !existing.original_file_name.is_empty()
-                                    && existing.original_file_name != clean_name
-                                {
-                                    Err(FoundationError::InvalidInput(format!(
-                                        "下载任务 {transfer_id} 文件名与待执行队列记录不匹配（预期 {}，收到 {}）",
-                                        existing.original_file_name, clean_name
-                                    )))
-                                } else {
-                                    Ok(false)
-                                }
-                            }
-                            other => Err(FoundationError::InvalidInput(format!(
-                                "下载任务 {transfer_id} 当前状态 {other:?} 不允许重复启动"
-                            ))),
-                        }
+                        None
                     }
-                } else if existing.item.direction != TransferDirection::Download {
-                    Err(FoundationError::InvalidInput(format!(
-                        "传输任务 {transfer_id} 方向不匹配"
-                    )))
                 } else {
-                    match existing.item.state {
-                        TransferState::Paused => {
-                            if existing.original_file_name != clean_name
-                                || existing.original_remote_dir != normalized_remote_dir
-                                || existing.item.conflict_policy != conflict_policy
-                            {
-                                Err(FoundationError::InvalidInput(
-                                    "下载续传目标或冲突策略与原始任务不一致".to_string(),
-                                ))
-                            } else {
-                                Ok(true)
-                            }
-                        }
-                        TransferState::Pending => {
-                            if existing.item.source_kind == TransferSourceKind::ClipboardFile
-                                && source_kind != TransferSourceKind::ClipboardFile
-                            {
-                                Err(FoundationError::InvalidInput(format!(
-                                    "下载任务 {transfer_id} 来源类型与待执行剪贴板队列记录不匹配"
-                                )))
-                            } else if !existing.original_file_name.is_empty()
-                                && existing.original_file_name != clean_name
-                            {
-                                Err(FoundationError::InvalidInput(format!(
-                                    "下载任务 {transfer_id} 文件名与待执行队列记录不匹配（预期 {}，收到 {}）",
-                                    existing.original_file_name, clean_name
-                                )))
-                            } else {
-                                Ok(false)
-                            }
-                        }
-                        other => Err(FoundationError::InvalidInput(format!(
-                            "下载任务 {transfer_id} 当前状态 {other:?} 不允许重复启动"
-                        ))),
-                    }
+                    None
                 }
             } else {
-                Ok(false)
-            }
-        };
-        let is_in_memory_resume = match resume_check {
+                None
+            };
+
+            Ok((is_resume, offered_local_path))
+        })();
+        let (is_in_memory_resume, offered_local_path) = match resume_check {
             Ok(v) => v,
             Err(err) => {
                 send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
@@ -6355,28 +6406,94 @@ impl FileTransferModule {
             format!("{normalized_remote_dir}/{clean_name}")
         };
 
-        let root_dir = self.manager.root_dir();
-        let canonical_root = match std::fs::canonicalize(root_dir) {
-            Ok(r) if r.is_dir() => r,
-            _ => {
+        let (open_root, resolved_file, wire_rel_path) = if let Some(offered) = offered_local_path {
+            if offered.file_name().and_then(|n| n.to_str()) != Some(clean_name.as_str())
+                || offered
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
                 send_accept_rejected(
                     tx,
                     transfer_id,
                     0,
                     None,
-                    "传输根目录不可访问".to_string(),
+                    format!("剪贴板通告本地路径与下载文件名不一致或包含非法父目录段: {clean_name}"),
                 )
                 .await;
                 return;
             }
-        };
-
-        let resolved_file = match resolve_safe_path(root_dir, &rel_path) {
-            Ok(p) => p,
-            Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+            let Some(parent_dir) = offered.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    "剪贴板通告本地路径缺少有效父目录".to_string(),
+                )
+                .await;
                 return;
-            }
+            };
+            let canonical_parent = match std::fs::canonicalize(parent_dir) {
+                Ok(p) if p.is_dir() => p,
+                Ok(_) => {
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        "剪贴板通告源父目录无效".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                Err(err) => {
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        format!("剪贴板通告源父目录不可访问: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let confined_offered = canonical_parent.join(&clean_name);
+            (canonical_parent, confined_offered, rel_path)
+        } else {
+            let root_dir = self.manager.root_dir();
+            let canonical_root = match std::fs::canonicalize(root_dir) {
+                Ok(r) if r.is_dir() => r,
+                _ => {
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        "传输根目录不可访问".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let resolved_file = match resolve_safe_path(root_dir, &rel_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    return;
+                }
+            };
+
+            let wire_rel_path = match to_wire_relative_path(&canonical_root, &resolved_file) {
+                Ok(rel) => rel,
+                Err(err) => {
+                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    return;
+                }
+            };
+
+            (canonical_root, resolved_file, wire_rel_path)
         };
 
         // Acquire concurrency permit BEFORE opening file handle!
@@ -6388,10 +6505,10 @@ impl FileTransferModule {
             }
         };
 
-        // C09: Open target file ONCE with no-follow + post-open handle verification and pass
+        // C09 + I09: Open target file ONCE with no-follow + post-open handle verification and pass
         // that exact verified `File` handle straight to `run_download_task` (zero TOCTOU!).
         let (mut file, meta) =
-            match open_confined_file(&canonical_root, &resolved_file, true, false, false) {
+            match open_confined_file(&open_root, &resolved_file, true, false, false) {
                 Ok(pair) => pair,
                 Err(err) => {
                     drop(permit);
@@ -6427,16 +6544,6 @@ impl FileTransferModule {
             }
         } else {
             Sha256::new()
-        };
-
-        let wire_rel_path = match to_wire_relative_path(&canonical_root, &resolved_file) {
-            Ok(rel) => rel,
-            Err(err) => {
-                drop(file);
-                drop(permit);
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
-                return;
-            }
         };
 
         let (control_rx, _) = match self.manager.reserve_transfer_slot(
@@ -7563,6 +7670,7 @@ impl FileTransferModule {
                         session_id: upload.owner.session_id,
                         manager_instance_id: Some(self.manager.instance_id),
                         direction: TransferDirection::Upload,
+                        source_kind: Some(upload.source_kind),
                         file_name: upload.file_name.clone(),
                         remote_dir: upload.remote_dir.clone(),
                         wire_rel_path: upload.wire_rel_path.clone(),
@@ -8619,6 +8727,7 @@ mod tests {
 
         let sample_meta = PersistedControllerUploadMeta {
             transfer_id: Uuid::new_v4(),
+            source_kind: Some(TransferSourceKind::FileManager),
             local_path: "a.bin".to_string(),
             file_name: "a.bin".to_string(),
             remote_dir: String::new(),
@@ -8948,6 +9057,7 @@ mod tests {
                 session_id: sid_orig,
                 manager_instance_id: Some(Uuid::new_v4()),
                 direction: TransferDirection::Upload,
+                source_kind: Some(TransferSourceKind::FileManager),
                 file_name: "archive.bin".to_string(),
                 remote_dir: "vault".to_string(),
                 wire_rel_path: "vault/archive.bin".to_string(),

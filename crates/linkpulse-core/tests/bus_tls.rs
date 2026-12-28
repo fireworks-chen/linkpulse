@@ -3062,6 +3062,7 @@ async fn i14_bus_client_keeps_prepared_route_and_relay_lease_alive_until_drop() 
 
     let transport = P2pRelayTransport::new(P2pRelayConfig::default())
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
+        .with_allowed_relay_origins(vec![endpoint.relay_url()])
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -3339,6 +3340,7 @@ async fn i14_control_client_relay_provider_and_host_tunnel_end_to_end_over_ws_re
 
     let transport = P2pRelayTransport::new(P2pRelayConfig::default())
         .with_ticket_provider(Arc::clone(&provider) as Arc<dyn linkpulse_core::foundation::p2p_relay::RelayTicketProvider>)
+        .with_trusted_server_url(server_http_url.clone())
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -4032,6 +4034,7 @@ async fn w6_i14_c13_i18_production_engine_signaling_relay_tunnel_requested_spawn
             Arc::clone(&provider)
                 as Arc<dyn linkpulse_core::foundation::p2p_relay::RelayTicketProvider>,
         )
+        .with_trusted_server_url(server_http_url.clone())
         .with_expected_server_spki(host_tls_spki.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -4487,6 +4490,37 @@ async fn n10_relay_endpoint_origin_pinning_blocks_untrusted_downgrade_and_relati
                 .await
                 .is_err(),
             "P2pRelayTransport MUST reject untrusted relay_url {bad_url:?}"
+        );
+    }
+
+    // 5c-bis. Standalone P2pRelayTransport with NEITHER trusted_server_url NOR allowed_relay_origins
+    // MUST fail closed on arbitrary absolute ws:// and lprelay:// URLs with 0 outbound dials (N10).
+    for unanchored_url in [
+        evil_ws_url.clone(),
+        format!("lprelay://{evil_addr}"),
+        "/api/v1/relay/tunnel".to_string(),
+    ] {
+        let unanchored_ticket = RelayTicket {
+            ticket_id: Uuid::new_v4(),
+            relay_url: unanchored_url.clone(),
+            session_id: Uuid::new_v4(),
+            target_device_id: host_dev_id.clone(),
+            controller_spki_sha256: client_id.spki_sha256.clone(),
+            token: format!("lpr1.{}", Uuid::new_v4().simple()),
+            expires_at: Utc::now() + ChronoDuration::minutes(2),
+            supports_business_bus: true,
+            supports_media_direct: false,
+        };
+        let unanchored_transport = P2pRelayTransport::default()
+            .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(unanchored_ticket)))
+            .with_expected_server_spki(host_tls_spki.clone())
+            .with_controller_spki(client_id.spki_sha256.clone());
+        assert!(
+            unanchored_transport
+                .prepare_route(&RouteRequest::new(&host_dev_id, vec![]))
+                .await
+                .is_err(),
+            "standalone unanchored P2pRelayTransport MUST fail closed for {unanchored_url:?}"
         );
     }
 
