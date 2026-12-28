@@ -889,6 +889,9 @@ impl D3d11Renderer {
             return PresentOutcome::DeviceResetNeedIdr;
         };
 
+        let top_offset_px = hud_state.video_top_offset_px(height, dpi);
+        let video_h = height.saturating_sub(top_offset_px).max(1);
+
         let mut video_drawn = false;
         unsafe {
             gpu.context
@@ -899,16 +902,16 @@ impl D3d11Renderer {
 
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
-                TopLeftY: 0.0,
+                TopLeftY: top_offset_px as f32,
                 Width: width as f32,
-                Height: height as f32,
+                Height: video_h as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             gpu.context.RSSetViewports(Some(&[viewport]));
 
             if let Some(video) = frame {
-                video_drawn = Self::draw_video_frame(gpu, width, height, video);
+                video_drawn = Self::draw_video_frame(gpu, width, video_h, video);
             }
 
             // Unbind RTV before Direct2D draws onto the same DXGI backbuffer surface.
@@ -916,8 +919,9 @@ impl D3d11Renderer {
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
         }
 
-        // Direct2D 1.1 HUD drawn directly on the same SwapChain backbuffer (0 cost when collapsed).
-        gpu.hud.draw(hud_state, width, dpi);
+        // Direct2D 1.1 HUD (34px UU top bar + bottom-right stats overlay) drawn directly on the
+        // same SwapChain backbuffer (0 cost when both overlays are inactive).
+        gpu.hud.draw(hud_state, width, height, dpi);
 
         let present_flags = if gpu.allow_tearing {
             DXGI_PRESENT_ALLOW_TEARING

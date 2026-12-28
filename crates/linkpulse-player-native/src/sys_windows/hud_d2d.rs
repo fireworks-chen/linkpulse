@@ -1,13 +1,24 @@
-//! Direct2D 1.1 + DirectWrite native HUD capsule drawn directly onto the D3D11 SwapChain
-//! backbuffer.
+//! Direct2D 1.1 + DirectWrite native UU-style streaming window HUD drawn directly onto the D3D11
+//! SwapChain backbuffer.
+//!
+//! Layout & visual design (1:1 UU Remote, zero VIP/commercial items):
+//! 1. **Top 34px Light-Gray Bar (`#F4F6F9`, bottom 1px hairline `#E5E7EC`)**:
+//!    - Windowed (unlocked): always docked at top (`y = 0..34 DIP`), offsetting video viewport below.
+//!    - Fullscreen / mouse-locked: overlaid smoothly on top-edge hover via `HudHoverController`,
+//!      preserving zero Direct2D draw overhead when collapsed (and stats overlay disabled).
+//!    - Left: blue LinkPulse mini badge + device name + white rounded `显示屏 1` tab + 3-bar signal
+//!      strength indicator + monospace elapsed duration (`HH:MM:SS`).
+//!    - Right: (mouse-lock pill when locked) + audio quick-toggle + `控制中心` pill button (opens
+//!      native cascading Win32 `TrackPopupMenuEx`) + hairline divider + fullscreen toggle + `退出`.
+//! 2. **Bottom-Right Network Stats Overlay (`StatisticsBall`, default visible, toggled via `控制中心 -> 更多`)**:
+//!    - Compact dark translucent monospace card (`rgba(18, 20, 26, 0.78)`, `6px` radius, `14 DIP`
+//!      from bottom-right corner, `Consolas` `11 DIP`), completely click-through so it never steals
+//!      remote mouse input.
 //!
 //! Architectural invariants:
-//! - NEVER creates a `WS_EX_LAYERED` child/floating window (which breaks DWM DirectFlip /
-//!   Independent Flip and adds compositor latency).
+//! - NEVER creates a `WS_EX_LAYERED` child/floating window (preserves DWM DirectFlip / Independent Flip).
 //! - NEVER uses WebView2.
-//! - Zero draw overhead when collapsed (`opacity <= 0.001` returns before `BeginDraw`).
-//! - Driven by `WM_TIMER` (~60 Hz while visible/animating) so hover expand/collapse remains
-//!   responsive even when the remote desktop stream is completely static (0 FPS).
+//! - Zero Direct2D `BeginDraw` overhead when both top bar and stats overlay are inactive.
 
 use std::mem::ManuallyDrop;
 
@@ -25,7 +36,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -47,15 +59,51 @@ pub fn escape_shortcut_badge() -> String {
     format!("逃生({})", ESCAPE_SHORTCUT.label)
 }
 
-/// Top-edge hover trigger band height in DIPs when the HUD pill is collapsed.
+/// Formats session elapsed seconds as UU-style `HH:MM:SS` (e.g. `00:02:41`).
+pub fn format_elapsed_duration(elapsed_secs: u64) -> String {
+    let hours = elapsed_secs / 3600;
+    let mins = (elapsed_secs % 3600) / 60;
+    let secs = elapsed_secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
+}
+
+/// Formats stream dimensions in UU `StatisticsBall` style (`1080P`, `1440P`, `2160P`, or `{w}×{h}`).
+pub fn format_resolution_badge(width: u32, height: u32) -> String {
+    match height {
+        480 | 720 | 900 | 1080 | 1200 | 1440 | 1600 | 2160 => format!("{height}P"),
+        h if h > 0 && width > 0 => format!("{width}×{height}"),
+        h if h > 0 => format!("{h}P"),
+        _ => "--".to_string(),
+    }
+}
+
+/// Converts the 34 DIP UU top bar height into physical client pixels clamped safely below `client_h_px`.
+#[inline]
+pub fn compute_top_bar_offset_px(client_h_px: u32, dpi: f32) -> u32 {
+    if client_h_px <= 1 {
+        return 0;
+    }
+    let px = (UU_TOP_BAR_HEIGHT_DIP * dpi.max(96.0) / 96.0).round() as u32;
+    px.min(client_h_px.saturating_sub(1))
+}
+
+/// Height of the UU-style top control bar in DIPs.
+pub const UU_TOP_BAR_HEIGHT_DIP: f32 = 34.0;
+
+/// Top-edge hover trigger band height in DIPs when the top bar is collapsed in fullscreen.
 pub const HUD_TRIGGER_ZONE_DIP: f32 = 14.0;
 
-/// Expanded hover keep-open band height in DIPs.
-pub const HUD_KEEP_OPEN_ZONE_DIP: f32 = 76.0;
+/// Expanded hover keep-open band height in DIPs in fullscreen.
+pub const HUD_KEEP_OPEN_ZONE_DIP: f32 = 52.0;
 
-/// Interactive buttons inside the floating Direct2D capsule HUD.
+/// Margin from the bottom-right viewport edges for the `StatisticsBall` network stats overlay.
+pub const STATS_OVERLAY_MARGIN_DIP: f32 = 14.0;
+
+/// Interactive buttons inside the native Direct2D top bar (plus legacy action variants retained
+/// for direct testability and action dispatch compatibility).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudButton {
+    ControlCenter,
     AudioToggle,
     ViewOnlyToggle,
     MouseLockToggle,
@@ -85,8 +133,28 @@ impl HudRect {
     }
 
     #[inline]
+    pub const fn empty() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+
+    #[inline]
+    pub fn width(&self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    #[inline]
+    pub fn height(&self) -> f32 {
+        (self.bottom - self.top).max(0.0)
+    }
+
+    #[inline]
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+        !self.is_empty() && x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
     }
 
     #[inline]
@@ -100,7 +168,7 @@ impl HudRect {
     }
 }
 
-/// Snapshot of runtime state rendered by the native capsule HUD.
+/// Snapshot of runtime state rendered by the native UU Direct2D HUD + network stats overlay.
 #[derive(Debug, Clone)]
 pub struct HudRenderState {
     pub device_name: String,
@@ -114,6 +182,9 @@ pub struct HudRenderState {
     pub mouse_locked: bool,
     pub opacity: f32,
     pub hovered_button: Option<HudButton>,
+    pub show_stats: bool,
+    pub elapsed_secs: u64,
+    pub menu_open: bool,
 }
 
 impl HudRenderState {
@@ -130,9 +201,54 @@ impl HudRenderState {
             mouse_locked: false,
             opacity: 0.0,
             hovered_button: None,
+            show_stats: true,
+            elapsed_secs: 0,
+            menu_open: false,
         }
     }
 
+    /// Returns `true` when the 34px top bar is permanently docked above the video viewport
+    /// (windowed mode while mouse is not locked).
+    #[inline]
+    pub fn is_bar_docked(&self) -> bool {
+        !self.fullscreen && !self.mouse_locked
+    }
+
+    /// Effective top-bar opacity: always `1.0` when docked or when the native Control Center
+    /// menu is open, otherwise smoothly driven by `HudHoverController` (`self.opacity`).
+    #[inline]
+    pub fn effective_bar_opacity(&self) -> f32 {
+        if self.is_bar_docked() || self.menu_open {
+            1.0
+        } else {
+            self.opacity.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Returns `true` if the 34px top bar should be rendered and receive pointer hit-testing.
+    #[inline]
+    pub fn is_bar_visible(&self) -> bool {
+        self.effective_bar_opacity() > 0.001
+    }
+
+    /// Returns `true` if either the 34px top bar or the bottom-right stats card needs drawing.
+    #[inline]
+    pub fn has_visible_overlay(&self) -> bool {
+        self.is_bar_visible() || self.show_stats
+    }
+
+    /// Vertical pixel offset reserved for the docked 34px top bar above the D3D11 video viewport.
+    /// Returns `0` in fullscreen or mouse-locked mode so video fills 100% of the surface.
+    #[inline]
+    pub fn video_top_offset_px(&self, client_h_px: u32, dpi: f32) -> u32 {
+        if self.is_bar_docked() {
+            compute_top_bar_offset_px(client_h_px, dpi)
+        } else {
+            0
+        }
+    }
+
+    /// Compact single-line telemetry summary string (also preserves shortcut contract assertions).
     pub fn telemetry_text(&self) -> String {
         let rtt = if self.rtt_ms == 0 {
             "--ms".to_string()
@@ -155,135 +271,254 @@ impl HudRenderState {
             )
         }
     }
+
+    /// Compact readout displayed next to the signal bars inside the 34px top bar.
+    pub fn bar_status_text(&self) -> String {
+        let elapsed = format_elapsed_duration(self.elapsed_secs);
+        if self.mouse_locked {
+            format!("{elapsed} · {}", mouse_lock_shortcut_badge())
+        } else if self.view_only {
+            format!("{elapsed} · 仅观看")
+        } else {
+            elapsed
+        }
+    }
+
+    /// Vertical UU `StatisticsBall` readout lines rendered in the bottom-right translucent card.
+    pub fn stats_overlay_lines(&self) -> Vec<String> {
+        let rtt = if self.rtt_ms == 0 {
+            "-- ms".to_string()
+        } else {
+            format!("{} ms", self.rtt_ms)
+        };
+        let mut lines = vec![
+            format_elapsed_duration(self.elapsed_secs),
+            "UDP P2P".to_string(),
+            format!("{} fps", self.fps),
+            rtt,
+            format_resolution_badge(self.video_width, self.video_height),
+        ];
+        if self.mouse_locked {
+            lines.push(mouse_lock_shortcut_badge());
+        }
+        lines
+    }
 }
 
-/// Pure DIP geometry of the capsule HUD and its buttons (shared between rendering & hit-testing).
+/// Pure DIP geometry of the 34px UU top bar and its interactive buttons (shared between
+/// Direct2D rendering and Win32 pointer hit-testing).
 #[derive(Debug, Clone, Copy)]
 pub struct HudLayout {
+    /// Full 34px top bar bounds `(0, 0, dip_width, 34)` (alias kept as `capsule` for compatibility).
     pub capsule: HudRect,
-    pub dot_center_x: f32,
-    pub dot_center_y: f32,
+    /// Blue LinkPulse mini badge on the far left.
+    pub badge_rect: HudRect,
+    /// Device name text rect beside the mini badge.
+    pub device_name_rect: HudRect,
+    /// Active white rounded display tab (`显示屏 1`).
+    pub display_tab_rect: HudRect,
+    /// 3-bar signal strength icon rect.
+    pub signal_rect: HudRect,
+    /// Elapsed time (and mouse-lock shortcut badge when locked) rect.
     pub telemetry_rect: HudRect,
+    /// Hairline vertical divider between `控制中心` and window quick-actions.
     pub separator_x: f32,
-    pub audio_btn: HudRect,
-    pub view_only_btn: HudRect,
+    /// Active mouse-lock unlock pill (visible when `mouse_locked == true`).
     pub mouse_lock_btn: HudRect,
-    pub cad_btn: HudRect,
+    /// Audio quick-toggle pill.
+    pub audio_btn: HudRect,
+    /// `控制中心` pill button opening the native Win32 cascading menu.
+    pub control_center_btn: HudRect,
+    /// Fullscreen / windowed quick-toggle pill.
     pub fullscreen_btn: HudRect,
+    /// `退出` disconnect button.
     pub disconnect_btn: HudRect,
 }
 
 impl HudLayout {
-    /// Computes centered top-edge capsule layout in DIPs for a viewport of width `dip_width`.
+    /// Computes the 34px UU top bar layout in DIPs for a viewport of width `dip_width`.
     pub fn compute(dip_width: f32, mouse_locked: bool) -> Self {
-        const PILL_HEIGHT: f32 = 40.0;
-        const PILL_TOP: f32 = 12.0;
-        const PAD_X: f32 = 14.0;
-        const BTN_HEIGHT: f32 = 28.0;
+        const BAR_H: f32 = UU_TOP_BAR_HEIGHT_DIP;
+        const PAD_X: f32 = 10.0;
+        const BTN_H: f32 = 24.0;
+        const BTN_TOP: f32 = (BAR_H - BTN_H) * 0.5;
+        const BTN_BOTTOM: f32 = BTN_TOP + BTN_H;
         const BTN_GAP: f32 = 6.0;
 
-        let telemetry_w: f32 = if mouse_locked { 324.0 } else { 196.0 };
-        let audio_w: f32 = 64.0;
-        let view_only_w: f32 = 70.0;
-        let mouse_lock_w: f32 = 64.0;
-        let cad_w: f32 = 96.0;
-        let fullscreen_w: f32 = 54.0;
-        let disconnect_w: f32 = 58.0;
+        let safe_w = dip_width.max(320.0);
+        let capsule = HudRect::new(0.0, 0.0, safe_w, BAR_H);
 
-        let total_w = PAD_X
-            + 8.0 // status dot
-            + 8.0 // dot gap
-            + telemetry_w
-            + 10.0 // pre-sep
-            + 1.0  // separator
-            + 10.0 // post-sep
-            + audio_w
-            + BTN_GAP
-            + view_only_w
-            + BTN_GAP
-            + mouse_lock_w
-            + BTN_GAP
-            + cad_w
-            + BTN_GAP
-            + fullscreen_w
-            + BTN_GAP
-            + disconnect_w
-            + PAD_X;
+        // Right-aligned button cluster (laid out right-to-left).
+        let disconnect_w = 48.0;
+        let fullscreen_w = 48.0;
+        let control_center_w = 88.0;
+        let audio_w = 54.0;
+        let mouse_lock_w = 66.0;
 
-        let left = ((dip_width - total_w) * 0.5).max(8.0);
-        let top = PILL_TOP;
-        let right = left + total_w;
-        let bottom = top + PILL_HEIGHT;
+        let mut right_cursor = safe_w - PAD_X;
+        let disconnect_btn = HudRect::new(
+            right_cursor - disconnect_w,
+            BTN_TOP,
+            right_cursor,
+            BTN_BOTTOM,
+        );
+        right_cursor = disconnect_btn.left - BTN_GAP;
 
-        let btn_top = top + (PILL_HEIGHT - BTN_HEIGHT) * 0.5;
-        let btn_bottom = btn_top + BTN_HEIGHT;
+        let fullscreen_btn = HudRect::new(
+            right_cursor - fullscreen_w,
+            BTN_TOP,
+            right_cursor,
+            BTN_BOTTOM,
+        );
+        let separator_x = fullscreen_btn.left - 8.0;
 
-        let dot_center_x = left + PAD_X + 4.0;
-        let dot_center_y = top + PILL_HEIGHT * 0.5;
+        right_cursor = separator_x - 8.0;
+        let control_center_btn = HudRect::new(
+            right_cursor - control_center_w,
+            BTN_TOP,
+            right_cursor,
+            BTN_BOTTOM,
+        );
+        right_cursor = control_center_btn.left - BTN_GAP;
 
-        let tel_left = dot_center_x + 12.0;
-        let tel_right = tel_left + telemetry_w;
-        let separator_x = tel_right + 10.0;
+        let audio_btn = HudRect::new(right_cursor - audio_w, BTN_TOP, right_cursor, BTN_BOTTOM);
 
-        let mut cursor_x = separator_x + 11.0;
-        let audio_btn = HudRect::new(cursor_x, btn_top, cursor_x + audio_w, btn_bottom);
-        cursor_x += audio_w + BTN_GAP;
+        let (mouse_lock_btn, right_cluster_left) = if mouse_locked {
+            let ml_right = audio_btn.left - BTN_GAP;
+            let ml = HudRect::new(ml_right - mouse_lock_w, BTN_TOP, ml_right, BTN_BOTTOM);
+            (ml, ml.left)
+        } else {
+            (HudRect::empty(), audio_btn.left)
+        };
 
-        let view_only_btn = HudRect::new(cursor_x, btn_top, cursor_x + view_only_w, btn_bottom);
-        cursor_x += view_only_w + BTN_GAP;
+        // Left-aligned identity, display tab, signal indicator, and elapsed duration.
+        let badge_rect = HudRect::new(PAD_X, 8.0, PAD_X + 18.0, 26.0);
+        let name_left = badge_rect.right + 7.0;
 
-        let mouse_lock_btn = HudRect::new(cursor_x, btn_top, cursor_x + mouse_lock_w, btn_bottom);
-        cursor_x += mouse_lock_w + BTN_GAP;
+        let tab_w = 82.0;
+        let signal_w = 14.0;
+        let desired_tel_w = if mouse_locked { 236.0 } else { 108.0 };
 
-        let cad_btn = HudRect::new(cursor_x, btn_top, cursor_x + cad_w, btn_bottom);
-        cursor_x += cad_w + BTN_GAP;
+        // Shrink device_name gracefully on narrow windows so it never collides with right controls.
+        let fixed_after_name = 10.0 + tab_w + 10.0 + signal_w + 6.0 + desired_tel_w + 8.0;
+        let max_name_w = (right_cluster_left - name_left - fixed_after_name).clamp(0.0, 128.0);
+        let device_name_rect = if max_name_w >= 24.0 {
+            HudRect::new(name_left, 0.0, name_left + max_name_w, BAR_H)
+        } else {
+            HudRect::empty()
+        };
 
-        let fullscreen_btn = HudRect::new(cursor_x, btn_top, cursor_x + fullscreen_w, btn_bottom);
-        cursor_x += fullscreen_w + BTN_GAP;
+        let tab_left = if device_name_rect.is_empty() {
+            name_left + 2.0
+        } else {
+            device_name_rect.right + 10.0
+        };
+        let tab_right = (tab_left + tab_w).min((right_cluster_left - 8.0).max(tab_left));
+        let display_tab_rect = if tab_right - tab_left >= 40.0 {
+            HudRect::new(tab_left, BTN_TOP, tab_right, BTN_BOTTOM)
+        } else {
+            HudRect::empty()
+        };
 
-        let disconnect_btn = HudRect::new(cursor_x, btn_top, cursor_x + disconnect_w, btn_bottom);
+        let sig_left = if display_tab_rect.is_empty() {
+            tab_left
+        } else {
+            display_tab_rect.right + 10.0
+        };
+        let signal_rect = if sig_left + signal_w <= right_cluster_left - 8.0 {
+            HudRect::new(sig_left, 10.0, sig_left + signal_w, 24.0)
+        } else {
+            HudRect::empty()
+        };
+
+        let tel_left = if signal_rect.is_empty() {
+            sig_left
+        } else {
+            signal_rect.right + 6.0
+        };
+        let tel_right = (tel_left + desired_tel_w).min((right_cluster_left - 8.0).max(tel_left));
+        let telemetry_rect = HudRect::new(tel_left, 0.0, tel_right, BAR_H);
 
         Self {
-            capsule: HudRect::new(left, top, right, bottom),
-            dot_center_x,
-            dot_center_y,
-            telemetry_rect: HudRect::new(tel_left, top, tel_right, bottom),
+            capsule,
+            badge_rect,
+            device_name_rect,
+            display_tab_rect,
+            signal_rect,
+            telemetry_rect,
             separator_x,
-            audio_btn,
-            view_only_btn,
             mouse_lock_btn,
-            cad_btn,
+            audio_btn,
+            control_center_btn,
             fullscreen_btn,
             disconnect_btn,
         }
     }
 
-    /// Hit-tests a pointer coordinate `(dip_x, dip_y)` against HUD buttons.
+    /// Hit-tests a pointer coordinate `(dip_x, dip_y)` against interactive top-bar buttons.
     pub fn hit_test_button(&self, dip_x: f32, dip_y: f32) -> Option<HudButton> {
-        if self.disconnect_btn.contains(dip_x, dip_y) {
-            Some(HudButton::Disconnect)
+        if self.control_center_btn.contains(dip_x, dip_y) {
+            Some(HudButton::ControlCenter)
         } else if self.audio_btn.contains(dip_x, dip_y) {
             Some(HudButton::AudioToggle)
-        } else if self.view_only_btn.contains(dip_x, dip_y) {
-            Some(HudButton::ViewOnlyToggle)
-        } else if self.mouse_lock_btn.contains(dip_x, dip_y) {
-            Some(HudButton::MouseLockToggle)
-        } else if self.cad_btn.contains(dip_x, dip_y) {
-            Some(HudButton::SendCtrlAltDel)
         } else if self.fullscreen_btn.contains(dip_x, dip_y) {
             Some(HudButton::FullscreenToggle)
+        } else if self.disconnect_btn.contains(dip_x, dip_y) {
+            Some(HudButton::Disconnect)
+        } else if self.mouse_lock_btn.contains(dip_x, dip_y) {
+            Some(HudButton::MouseLockToggle)
         } else {
             None
         }
     }
 
-    /// Returns `true` if `(dip_x, dip_y)` lies inside the capsule pill.
+    /// Returns `true` if `(dip_x, dip_y)` lies inside the 34px top bar (excludes bottom edge
+    /// boundary `dip_y >= 34.0` so row 0 of the video area right below never overlaps the bar).
     pub fn contains_capsule(&self, dip_x: f32, dip_y: f32) -> bool {
-        self.capsule.contains(dip_x, dip_y)
+        !self.capsule.is_empty()
+            && dip_x >= self.capsule.left
+            && dip_x <= self.capsule.right
+            && dip_y >= self.capsule.top
+            && dip_y < self.capsule.bottom
     }
 }
 
-/// Manages top-edge hover expansion, dwell delay, and smooth opacity animation.
+/// Pure DIP geometry for the bottom-right `StatisticsBall` network stats overlay.
+#[derive(Debug, Clone, Copy)]
+pub struct StatsOverlayLayout {
+    pub card: HudRect,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub line_height: f32,
+}
+
+impl StatsOverlayLayout {
+    pub fn compute(dip_width: f32, dip_height: f32, mouse_locked: bool, line_count: usize) -> Self {
+        const PAD_X: f32 = 10.0;
+        const PAD_Y: f32 = 7.0;
+        const LINE_H: f32 = 15.5;
+
+        let card_w = if mouse_locked { 194.0 } else { 98.0 };
+        let card_h = PAD_Y * 2.0 + (line_count.max(1) as f32) * LINE_H;
+
+        let right = (dip_width - STATS_OVERLAY_MARGIN_DIP).max(card_w + 4.0);
+        let left = (right - card_w).max(4.0);
+        let bottom =
+            (dip_height - STATS_OVERLAY_MARGIN_DIP).max(UU_TOP_BAR_HEIGHT_DIP + card_h + 4.0);
+        let top = (bottom - card_h).max(UU_TOP_BAR_HEIGHT_DIP + 4.0);
+
+        Self {
+            card: HudRect::new(left, top, right, bottom),
+            pad_x: PAD_X,
+            pad_y: PAD_Y,
+            line_height: LINE_H,
+        }
+    }
+}
+
+/// Manages top-edge hover expansion, dwell delay, and smooth opacity animation (used in
+/// fullscreen and mouse-locked modes so the 34px bar slides in smoothly on top-edge hover and
+/// collapses to zero draw cost when unused).
 #[derive(Debug, Clone)]
 pub struct HudHoverController {
     expanded: bool,
@@ -308,14 +543,22 @@ impl HudHoverController {
         }
     }
 
-    /// Forces the HUD briefly visible (e.g., after an escape chord or state change).
+    /// Forces the top bar briefly visible (e.g., after an escape chord or mode change).
     pub fn nudge_reveal(&mut self, dwell_secs: f32) {
         self.expanded = true;
         self.dwell_remaining_secs = self.dwell_remaining_secs.max(dwell_secs);
     }
 
+    /// Resets hover animation state to collapsed (e.g. when switching back to docked windowed mode).
+    pub fn reset_collapsed(&mut self) {
+        self.expanded = false;
+        self.pointer_inside_zone = false;
+        self.dwell_remaining_secs = 0.0;
+        self.opacity = 0.0;
+    }
+
     /// Updates hover state from a client pointer coordinate in DIPs.
-    /// Returns `true` if visibility/animation state changed and requires a repaint/timer.
+    /// Returns `true` if expansion state toggled and requires scheduling a timer/repaint.
     pub fn on_pointer_move(
         &mut self,
         dip_x: f32,
@@ -329,32 +572,23 @@ impl HudHoverController {
             return false;
         }
 
-        let layout = HudLayout::compute(dip_width, false);
-        let in_capsule_band = dip_x >= (layout.capsule.left - 24.0)
-            && dip_x <= (layout.capsule.right + 24.0)
-            && dip_y >= 0.0
-            && dip_y <= HUD_KEEP_OPEN_ZONE_DIP;
+        let in_x = dip_x >= 0.0 && dip_x <= dip_width.max(1.0);
+        let in_keep_open_band = in_x && dip_y >= 0.0 && dip_y <= HUD_KEEP_OPEN_ZONE_DIP;
 
         let was_expanded = self.expanded;
         if self.expanded {
-            if in_capsule_band {
+            if in_keep_open_band {
                 self.pointer_inside_zone = true;
                 self.dwell_remaining_secs = 0.35;
             } else {
                 self.pointer_inside_zone = false;
             }
-        } else if dip_y >= 0.0
-            && dip_y <= HUD_TRIGGER_ZONE_DIP
-            && dip_x >= (layout.capsule.left - 32.0)
-            && dip_x <= (layout.capsule.right + 32.0)
-        {
+        } else if in_x && dip_y >= 0.0 && dip_y <= HUD_TRIGGER_ZONE_DIP {
             self.expanded = true;
             self.pointer_inside_zone = true;
             self.dwell_remaining_secs = 0.35;
         }
 
-        // Only signal a state change when expansion toggles; continuous fade animation is driven
-        // by the 60 Hz WM_TIMER so high-rate WM_MOUSEMOVE never triggers redundant D3D11 presents.
         was_expanded != self.expanded
     }
 
@@ -406,8 +640,11 @@ pub(crate) struct HudD2d {
     _d2d_device: ID2D1Device,
     dc: ID2D1DeviceContext,
     _dwrite_factory: IDWriteFactory,
-    telemetry_format: IDWriteTextFormat,
+    badge_format: IDWriteTextFormat,
+    title_format: IDWriteTextFormat,
+    tab_format: IDWriteTextFormat,
     button_format: IDWriteTextFormat,
+    mono_format: IDWriteTextFormat,
     brush: ID2D1SolidColorBrush,
     target_bitmap: Option<ID2D1Bitmap1>,
 }
@@ -440,17 +677,40 @@ impl HudD2d {
                     NativePlayerError::InitFailed(format!("DWriteCreateFactory failed: {e}"))
                 })?;
 
-            let telemetry_format = create_text_format(
+            let badge_format = create_text_format(
                 &dwrite_factory,
+                w!("Segoe UI"),
+                9.5,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let title_format = create_text_format(
+                &dwrite_factory,
+                w!("Segoe UI"),
                 12.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            )?;
+            let tab_format = create_text_format(
+                &dwrite_factory,
+                w!("Segoe UI"),
+                11.5,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
             let button_format = create_text_format(
                 &dwrite_factory,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                w!("Segoe UI"),
+                11.5,
+                DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
+            let mono_format = create_text_format(
+                &dwrite_factory,
+                w!("Consolas"),
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
 
             let init_color = rgba(1.0, 1.0, 1.0, 1.0);
@@ -463,8 +723,11 @@ impl HudD2d {
                 _d2d_device: d2d_device,
                 dc,
                 _dwrite_factory: dwrite_factory,
-                telemetry_format,
+                badge_format,
+                title_format,
+                tab_format,
                 button_format,
+                mono_format,
                 brush,
                 target_bitmap: None,
             })
@@ -522,180 +785,367 @@ impl HudD2d {
         self.target_bitmap = None;
     }
 
-    /// Draws the floating obsidian `#12141A` capsule HUD directly onto the SwapChain backbuffer.
-    /// Zero draw cost when `state.opacity <= 0.001`.
-    pub(crate) fn draw(&self, state: &HudRenderState, client_w_px: u32, dpi: f32) {
-        if state.opacity <= 0.001 || self.target_bitmap.is_none() || client_w_px == 0 {
+    /// Draws the 34px UU light-gray top bar and/or bottom-right `StatisticsBall` network stats
+    /// overlay directly onto the SwapChain backbuffer.
+    /// Zero Direct2D draw cost when both overlays are inactive.
+    pub(crate) fn draw(
+        &self,
+        state: &HudRenderState,
+        client_w_px: u32,
+        client_h_px: u32,
+        dpi: f32,
+    ) {
+        let bar_alpha = state.effective_bar_opacity();
+        let draw_bar = bar_alpha > 0.001;
+        let draw_stats = state.show_stats;
+
+        if (!draw_bar && !draw_stats)
+            || self.target_bitmap.is_none()
+            || client_w_px == 0
+            || client_h_px == 0
+        {
             return;
         }
 
-        let alpha = state.opacity.clamp(0.0, 1.0);
         let safe_dpi = dpi.max(96.0);
-        let dip_w = client_w_px as f32 * 96.0 / safe_dpi;
-        let layout = HudLayout::compute(dip_w, state.mouse_locked);
+        let scale = 96.0 / safe_dpi;
+        let dip_w = client_w_px as f32 * scale;
+        let dip_h = client_h_px as f32 * scale;
 
         unsafe {
             self.dc.SetDpi(safe_dpi, safe_dpi);
             self.dc.BeginDraw();
 
-            // 1. High-contrast obsidian capsule background (#12141A @ 95% alpha) for crisp
-            //    legibility even over bright white webpages.
-            let capsule_rr = D2D1_ROUNDED_RECT {
-                rect: layout.capsule.to_d2d(),
-                radiusX: 20.0,
-                radiusY: 20.0,
-            };
-            self.set_color(rgba(18.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, 0.95 * alpha));
-            self.dc.FillRoundedRectangle(&capsule_rr, &self.brush);
-
-            // Crisp 1px specular border
-            self.set_color(rgba(1.0, 1.0, 1.0, 0.22 * alpha));
-            self.dc
-                .DrawRoundedRectangle(&capsule_rr, &self.brush, 1.0, None::<&ID2D1StrokeStyle>);
-
-            // 2. Live status dot (green #34C759 when interactive, blue #0A84FF in view-only)
-            let dot_r = 4.0;
-            let dot_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: layout.dot_center_x - dot_r,
-                    top: layout.dot_center_y - dot_r,
-                    right: layout.dot_center_x + dot_r,
-                    bottom: layout.dot_center_y + dot_r,
-                },
-                radiusX: dot_r,
-                radiusY: dot_r,
-            };
-            if state.view_only {
-                self.set_color(rgba(10.0 / 255.0, 132.0 / 255.0, 1.0, alpha));
-            } else {
-                self.set_color(rgba(52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0, alpha));
+            if draw_bar {
+                self.draw_top_bar(state, dip_w, bar_alpha);
             }
-            self.dc.FillRoundedRectangle(&dot_rr, &self.brush);
 
-            // 3. Telemetry readout text
-            let telemetry_utf16: Vec<u16> = state.telemetry_text().encode_utf16().collect();
-            self.set_color(rgba(242.0 / 255.0, 242.0 / 255.0, 247.0 / 255.0, 0.94 * alpha));
-            let tel_d2d = layout.telemetry_rect.to_d2d();
-            self.dc.DrawText(
-                &telemetry_utf16,
-                &self.telemetry_format,
-                &tel_d2d,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-
-            // 4. Vertical hairline separator
-            let sep_rect = D2D_RECT_F {
-                left: layout.separator_x,
-                top: layout.capsule.top + 10.0,
-                right: layout.separator_x + 1.0,
-                bottom: layout.capsule.bottom - 10.0,
-            };
-            self.set_color(rgba(1.0, 1.0, 1.0, 0.16 * alpha));
-            self.dc.FillRectangle(&sep_rect, &self.brush);
-
-            // 5. Action buttons
-            let audio_label = if state.audio_enabled { "音频开" } else { "已静音" };
-            self.draw_pill_button(
-                layout.audio_btn,
-                audio_label,
-                state.hovered_button == Some(HudButton::AudioToggle),
-                !state.audio_enabled,
-                false,
-                alpha,
-            );
-
-            let view_label = if state.view_only { "仅观看" } else { "操控中" };
-            self.draw_pill_button(
-                layout.view_only_btn,
-                view_label,
-                state.hovered_button == Some(HudButton::ViewOnlyToggle),
-                state.view_only,
-                false,
-                alpha,
-            );
-
-            let lock_label = if state.mouse_locked { "已锁定" } else { "锁鼠标" };
-            self.draw_pill_button(
-                layout.mouse_lock_btn,
-                lock_label,
-                state.hovered_button == Some(HudButton::MouseLockToggle),
-                state.mouse_locked,
-                false,
-                alpha,
-            );
-
-            self.draw_pill_button(
-                layout.cad_btn,
-                "Ctrl+Alt+Del",
-                state.hovered_button == Some(HudButton::SendCtrlAltDel),
-                false,
-                false,
-                alpha,
-            );
-
-            let fs_label = if state.fullscreen { "窗口" } else { "全屏" };
-            self.draw_pill_button(
-                layout.fullscreen_btn,
-                fs_label,
-                state.hovered_button == Some(HudButton::FullscreenToggle),
-                state.fullscreen,
-                false,
-                alpha,
-            );
-
-            self.draw_pill_button(
-                layout.disconnect_btn,
-                "断开",
-                state.hovered_button == Some(HudButton::Disconnect),
-                false,
-                true,
-                alpha,
-            );
+            if draw_stats {
+                self.draw_stats_overlay(state, dip_w, dip_h);
+            }
 
             let _ = self.dc.EndDraw(None, None);
         }
     }
 
-    unsafe fn draw_pill_button(
+    unsafe fn draw_top_bar(&self, state: &HudRenderState, dip_w: f32, alpha: f32) {
+        let layout = HudLayout::compute(dip_w, state.mouse_locked);
+
+        // 1. Top 34px light-gray bar background (#F4F6F9) + bottom 1px hairline (#E5E7EC).
+        self.set_color(rgb_hex(0xF4, 0xF6, 0xF9, alpha));
+        let bar_d2d = layout.capsule.to_d2d();
+        self.dc.FillRectangle(&bar_d2d, &self.brush);
+
+        self.set_color(rgb_hex(0xE5, 0xE7, 0xEC, alpha));
+        let hairline = D2D_RECT_F {
+            left: 0.0,
+            top: UU_TOP_BAR_HEIGHT_DIP - 1.0,
+            right: dip_w,
+            bottom: UU_TOP_BAR_HEIGHT_DIP,
+        };
+        self.dc.FillRectangle(&hairline, &self.brush);
+
+        // 2. LinkPulse mini blue badge (#266EFF, radius 4.5, crisp white "LP").
+        let badge_rr = D2D1_ROUNDED_RECT {
+            rect: layout.badge_rect.to_d2d(),
+            radiusX: 4.5,
+            radiusY: 4.5,
+        };
+        self.set_color(rgb_hex(0x26, 0x6E, 0xFF, alpha));
+        self.dc.FillRoundedRectangle(&badge_rr, &self.brush);
+
+        let lp_utf16: Vec<u16> = "LP".encode_utf16().collect();
+        self.set_color(rgba(1.0, 1.0, 1.0, 0.98 * alpha));
+        let badge_d2d = layout.badge_rect.to_d2d();
+        self.dc.DrawText(
+            &lp_utf16,
+            &self.badge_format,
+            &badge_d2d,
+            &self.brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+
+        // 3. Device name (#1F2329).
+        if !layout.device_name_rect.is_empty() {
+            let name = if state.device_name.is_empty() {
+                "瞬连 LinkPulse"
+            } else {
+                state.device_name.as_str()
+            };
+            let name_utf16: Vec<u16> = name.encode_utf16().collect();
+            self.set_color(rgb_hex(0x1F, 0x23, 0x29, alpha));
+            let name_d2d = layout.device_name_rect.to_d2d();
+            self.dc.DrawText(
+                &name_utf16,
+                &self.title_format,
+                &name_d2d,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // 4. White rounded active display tab `显示屏 1` (#FFFFFF, 1px #E5E7EC, radius 6px).
+        if !layout.display_tab_rect.is_empty() {
+            let tab_rr = D2D1_ROUNDED_RECT {
+                rect: layout.display_tab_rect.to_d2d(),
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            self.set_color(rgba(1.0, 1.0, 1.0, alpha));
+            self.dc.FillRoundedRectangle(&tab_rr, &self.brush);
+
+            self.set_color(rgb_hex(0xE5, 0xE7, 0xEC, alpha));
+            self.dc
+                .DrawRoundedRectangle(&tab_rr, &self.brush, 1.0, None::<&ID2D1StrokeStyle>);
+
+            // Crisp miniature monitor icon on left edge of tab.
+            let icon_color = if state.view_only {
+                rgb_hex(0x26, 0x6E, 0xFF, alpha)
+            } else {
+                rgb_hex(0x1F, 0x23, 0x29, 0.85 * alpha)
+            };
+            self.set_color(icon_color);
+            let mon_left = layout.display_tab_rect.left + 8.0;
+            let mon_top = layout.display_tab_rect.top + 6.5;
+            let screen_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: mon_left,
+                    top: mon_top,
+                    right: mon_left + 11.0,
+                    bottom: mon_top + 8.0,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            self.dc
+                .DrawRoundedRectangle(&screen_rr, &self.brush, 1.15, None::<&ID2D1StrokeStyle>);
+            let stand_base = D2D_RECT_F {
+                left: mon_left + 2.5,
+                top: mon_top + 10.0,
+                right: mon_left + 8.5,
+                bottom: mon_top + 11.1,
+            };
+            self.dc.FillRectangle(&stand_base, &self.brush);
+
+            let tab_label_rect = D2D_RECT_F {
+                left: mon_left + 15.0,
+                top: layout.display_tab_rect.top,
+                right: layout.display_tab_rect.right - 4.0,
+                bottom: layout.display_tab_rect.bottom,
+            };
+            let tab_utf16: Vec<u16> = "显示屏 1".encode_utf16().collect();
+            self.set_color(rgb_hex(0x1F, 0x23, 0x29, alpha));
+            self.dc.DrawText(
+                &tab_utf16,
+                &self.tab_format,
+                &tab_label_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // 5. Compact 3-bar signal strength indicator.
+        if !layout.signal_rect.is_empty() {
+            let (active_bars, active_color) = if state.rtt_ms == 0 || state.rtt_ms < 50 {
+                (3usize, rgb_hex(0x22, 0xC5, 0x5E, alpha))
+            } else if state.rtt_ms < 120 {
+                (2usize, rgb_hex(0xF5, 0x9E, 0x0B, alpha))
+            } else {
+                (1usize, rgb_hex(0xEF, 0x44, 0x44, alpha))
+            };
+            let muted_color = rgb_hex(0xCB, 0xD5, 0xE1, alpha);
+            let heights = [4.5f32, 7.5f32, 10.5f32];
+            let bottom = layout.signal_rect.bottom - 1.5;
+            for (idx, h) in heights.iter().enumerate() {
+                let x = layout.signal_rect.left + (idx as f32) * 4.2;
+                let bar_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: bottom - *h,
+                        right: x + 2.6,
+                        bottom,
+                    },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                };
+                self.set_color(if idx < active_bars {
+                    active_color
+                } else {
+                    muted_color
+                });
+                self.dc.FillRoundedRectangle(&bar_rr, &self.brush);
+            }
+        }
+
+        // 6. Monospace elapsed duration (+ mouse-lock / view-only hint when active).
+        if !layout.telemetry_rect.is_empty() {
+            let status_utf16: Vec<u16> = state.bar_status_text().encode_utf16().collect();
+            let text_color = if state.mouse_locked || state.view_only {
+                rgb_hex(0x26, 0x6E, 0xFF, alpha)
+            } else {
+                rgb_hex(0x55, 0x5C, 0x68, alpha)
+            };
+            self.set_color(text_color);
+            let tel_d2d = layout.telemetry_rect.to_d2d();
+            self.dc.DrawText(
+                &status_utf16,
+                &self.mono_format,
+                &tel_d2d,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // 7. Right-side action controls.
+        // 7a. Mouse-lock unlock pill (only visible when mouse lock is active).
+        if !layout.mouse_lock_btn.is_empty() {
+            let hovered = state.hovered_button == Some(HudButton::MouseLockToggle);
+            self.draw_light_button(
+                layout.mouse_lock_btn,
+                "解锁鼠标",
+                if hovered {
+                    rgb_hex(0xD6, 0xE6, 0xFF, alpha)
+                } else {
+                    rgb_hex(0xE8, 0xF2, 0xFF, alpha)
+                },
+                Some(rgb_hex(0x93, 0xBB, 0xFF, alpha)),
+                rgb_hex(0x26, 0x6E, 0xFF, alpha),
+            );
+        }
+
+        // 7b. Audio quick-toggle pill.
+        let audio_hovered = state.hovered_button == Some(HudButton::AudioToggle);
+        let (audio_label, audio_bg, audio_border, audio_fg) = if state.audio_enabled {
+            (
+                "声音",
+                if audio_hovered {
+                    rgb_hex(0xE5, 0xE9, 0xF0, alpha)
+                } else {
+                    rgba(0.0, 0.0, 0.0, 0.0)
+                },
+                None,
+                rgb_hex(0x1F, 0x23, 0x29, alpha),
+            )
+        } else {
+            (
+                "静音",
+                if audio_hovered {
+                    rgb_hex(0xFA, 0xDA, 0xDA, alpha)
+                } else {
+                    rgb_hex(0xFE, 0xE2, 0xE2, alpha)
+                },
+                Some(rgb_hex(0xF5, 0xB8, 0xB8, alpha)),
+                rgb_hex(0xDC, 0x26, 0x26, alpha),
+            )
+        };
+        self.draw_light_button(
+            layout.audio_btn,
+            audio_label,
+            audio_bg,
+            audio_border,
+            audio_fg,
+        );
+
+        // 7c. `控制中心` pill button (primary UU control hub).
+        let cc_active =
+            state.menu_open || state.hovered_button == Some(HudButton::ControlCenter);
+        let (cc_bg, cc_border, cc_fg) = if cc_active {
+            (
+                rgb_hex(0xE8, 0xF2, 0xFF, alpha),
+                Some(rgb_hex(0x93, 0xBB, 0xFF, alpha)),
+                rgb_hex(0x26, 0x6E, 0xFF, alpha),
+            )
+        } else {
+            (
+                rgba(1.0, 1.0, 1.0, alpha),
+                Some(rgb_hex(0xDC, 0xE1, 0xEA, alpha)),
+                rgb_hex(0x1F, 0x23, 0x29, alpha),
+            )
+        };
+        self.draw_light_button(layout.control_center_btn, "控制中心 ▾", cc_bg, cc_border, cc_fg);
+
+        // 7d. Vertical hairline divider.
+        self.set_color(rgb_hex(0xD8, 0xDD, 0xE6, alpha));
+        let sep_rect = D2D_RECT_F {
+            left: layout.separator_x,
+            top: 9.0,
+            right: layout.separator_x + 1.0,
+            bottom: UU_TOP_BAR_HEIGHT_DIP - 9.0,
+        };
+        self.dc.FillRectangle(&sep_rect, &self.brush);
+
+        // 7e. Fullscreen / windowed quick-toggle pill.
+        let fs_hovered = state.hovered_button == Some(HudButton::FullscreenToggle);
+        let (fs_label, fs_bg, fs_border, fs_fg) = if state.fullscreen {
+            (
+                "窗口",
+                if fs_hovered {
+                    rgb_hex(0xD6, 0xE6, 0xFF, alpha)
+                } else {
+                    rgb_hex(0xE8, 0xF2, 0xFF, alpha)
+                },
+                Some(rgb_hex(0xBD, 0xD4, 0xFA, alpha)),
+                rgb_hex(0x26, 0x6E, 0xFF, alpha),
+            )
+        } else {
+            (
+                "全屏",
+                if fs_hovered {
+                    rgb_hex(0xE5, 0xE9, 0xF0, alpha)
+                } else {
+                    rgba(0.0, 0.0, 0.0, 0.0)
+                },
+                None,
+                rgb_hex(0x1F, 0x23, 0x29, alpha),
+            )
+        };
+        self.draw_light_button(layout.fullscreen_btn, fs_label, fs_bg, fs_border, fs_fg);
+
+        // 7f. `退出` Disconnect pill.
+        let disc_hovered = state.hovered_button == Some(HudButton::Disconnect);
+        let (disc_bg, disc_fg) = if disc_hovered {
+            (
+                rgb_hex(0xFE, 0xE2, 0xE2, alpha),
+                rgb_hex(0xDC, 0x26, 0x26, alpha),
+            )
+        } else {
+            (rgba(0.0, 0.0, 0.0, 0.0), rgb_hex(0x55, 0x5C, 0x68, alpha))
+        };
+        self.draw_light_button(layout.disconnect_btn, "退出", disc_bg, None, disc_fg);
+    }
+
+    unsafe fn draw_light_button(
         &self,
         rect: HudRect,
         label: &str,
-        hovered: bool,
-        active: bool,
-        destructive: bool,
-        alpha: f32,
+        bg: D2D1_COLOR_F,
+        border: Option<D2D1_COLOR_F>,
+        fg: D2D1_COLOR_F,
     ) {
+        if rect.is_empty() {
+            return;
+        }
         let rr = D2D1_ROUNDED_RECT {
             rect: rect.to_d2d(),
-            radiusX: 14.0,
-            radiusY: 14.0,
+            radiusX: 6.0,
+            radiusY: 6.0,
         };
-
-        let bg = if destructive {
-            if hovered {
-                rgba(1.0, 69.0 / 255.0, 58.0 / 255.0, 0.96 * alpha)
-            } else {
-                rgba(1.0, 59.0 / 255.0, 48.0 / 255.0, 0.88 * alpha)
-            }
-        } else if active {
-            if hovered {
-                rgba(30.0 / 255.0, 148.0 / 255.0, 1.0, 0.94 * alpha)
-            } else {
-                rgba(10.0 / 255.0, 132.0 / 255.0, 1.0, 0.85 * alpha)
-            }
-        } else if hovered {
-            rgba(1.0, 1.0, 1.0, 0.26 * alpha)
-        } else {
-            rgba(1.0, 1.0, 1.0, 0.14 * alpha)
-        };
-
-        self.set_color(bg);
-        self.dc.FillRoundedRectangle(&rr, &self.brush);
+        if bg.a > 0.001 {
+            self.set_color(bg);
+            self.dc.FillRoundedRectangle(&rr, &self.brush);
+        }
+        if let Some(border_color) = border {
+            self.set_color(border_color);
+            self.dc
+                .DrawRoundedRectangle(&rr, &self.brush, 1.0, None::<&ID2D1StrokeStyle>);
+        }
 
         let text_utf16: Vec<u16> = label.encode_utf16().collect();
-        self.set_color(rgba(1.0, 1.0, 1.0, 0.96 * alpha));
+        self.set_color(fg);
         let d2d_rect = rect.to_d2d();
         self.dc.DrawText(
             &text_utf16,
@@ -707,6 +1157,49 @@ impl HudD2d {
         );
     }
 
+    unsafe fn draw_stats_overlay(&self, state: &HudRenderState, dip_w: f32, dip_h: f32) {
+        let lines = state.stats_overlay_lines();
+        let layout = StatsOverlayLayout::compute(dip_w, dip_h, state.mouse_locked, lines.len());
+
+        // Dark translucent card (`rgba(18, 20, 26, 0.78)`, `6px` radius).
+        let card_rr = D2D1_ROUNDED_RECT {
+            rect: layout.card.to_d2d(),
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        self.set_color(rgba(18.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, 0.78));
+        self.dc.FillRoundedRectangle(&card_rr, &self.brush);
+
+        self.set_color(rgba(1.0, 1.0, 1.0, 0.10));
+        self.dc
+            .DrawRoundedRectangle(&card_rr, &self.brush, 1.0, None::<&ID2D1StrokeStyle>);
+
+        for (idx, line) in lines.iter().enumerate() {
+            let row_top = layout.card.top + layout.pad_y + (idx as f32) * layout.line_height;
+            let row_rect = D2D_RECT_F {
+                left: layout.card.left + layout.pad_x,
+                top: row_top,
+                right: layout.card.right - layout.pad_x,
+                bottom: row_top + layout.line_height,
+            };
+            let is_lock_hint = state.mouse_locked && idx + 1 == lines.len();
+            if is_lock_hint {
+                self.set_color(rgba(125.0 / 255.0, 211.0 / 255.0, 252.0 / 255.0, 0.96));
+            } else {
+                self.set_color(rgba(242.0 / 255.0, 244.0 / 255.0, 248.0 / 255.0, 0.94));
+            }
+            let text_utf16: Vec<u16> = line.encode_utf16().collect();
+            self.dc.DrawText(
+                &text_utf16,
+                &self.mono_format,
+                &row_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     #[inline]
     unsafe fn set_color(&self, color: D2D1_COLOR_F) {
         self.brush.SetColor(&color);
@@ -715,13 +1208,14 @@ impl HudD2d {
 
 unsafe fn create_text_format(
     factory: &IDWriteFactory,
+    font_family: windows::core::PCWSTR,
     size_dip: f32,
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     alignment: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat, NativePlayerError> {
     let fmt = factory
         .CreateTextFormat(
-            w!("Segoe UI"),
+            font_family,
             None::<&IDWriteFontCollection>,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
@@ -741,7 +1235,18 @@ const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-/// Headless verification that Direct2D 1.1 factory and DirectWrite text format initialize cleanly.
+#[inline]
+const fn rgb_hex(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
+}
+
+/// Headless verification that Direct2D 1.1 factory and DirectWrite text formats (UI + Consolas)
+/// initialize cleanly.
 pub fn probe_d2d_hud_resources() -> Result<(), NativePlayerError> {
     unsafe {
         let _d2d_factory: ID2D1Factory1 =
@@ -752,11 +1257,19 @@ pub fn probe_d2d_hud_resources() -> Result<(), NativePlayerError> {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| {
                 NativePlayerError::InitFailed(format!("DWriteCreateFactory failed: {e}"))
             })?;
-        let _fmt = create_text_format(
+        let _ui_fmt = create_text_format(
             &dwrite,
+            w!("Segoe UI"),
             12.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let _mono_fmt = create_text_format(
+            &dwrite,
+            w!("Consolas"),
+            11.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         // Also ensure Interface trait stays actively validated.
         let _ = _d2d_factory.as_raw();

@@ -24,8 +24,9 @@
 //!   jitter ring buffer, in-band Opus PLC, zero-drop fractional-phase `LinearStereoResampler`,
 //!   `THREAD_PRIORITY_TIME_CRITICAL`, WASAPI `IAudioClient3` / 10ms OS-SRC fallback, and
 //!   `WakeupEventSlot` mutex-guarded `IMMNotificationClient` device hot-swap.
-//! - `hud_d2d`: Direct2D 1.1 + DirectWrite high-contrast obsidian `#12141A` capsule drawn on the
-//!   same SwapChain with mouse-lock button and click/wheel interception.
+//! - `hud_d2d`: Direct2D 1.1 + DirectWrite 34px UU-style `#F4F6F9` top bar, native Win32
+//!   cascading `控制中心` popup menu, and click-through bottom-right `StatisticsBall` overlay
+//!   drawn on the same SwapChain without breaking DirectFlip.
 
 pub mod audio_wasapi;
 pub mod d3d11;
@@ -262,8 +263,10 @@ mod tests {
         AV_CODEC_FLAG2_SHOW_ALL, AV_CODEC_FLAG_OUTPUT_CORRUPT, FF_THREAD_SLICE,
     };
     use super::hud_d2d::{
-        escape_shortcut_badge, mouse_lock_shortcut_badge, probe_d2d_hud_resources, HudButton,
-        HudHoverController, HudLayout, HudRenderState, HUD_TRIGGER_ZONE_DIP,
+        compute_top_bar_offset_px, escape_shortcut_badge, format_elapsed_duration,
+        format_resolution_badge, mouse_lock_shortcut_badge, probe_d2d_hud_resources, HudButton,
+        HudHoverController, HudLayout, HudRenderState, StatsOverlayLayout, HUD_TRIGGER_ZONE_DIP,
+        STATS_OVERLAY_MARGIN_DIP, UU_TOP_BAR_HEIGHT_DIP,
     };
     use super::input_raw::{
         is_altgr_paired_rmenu, is_altgr_synthetic_lctrl_ll, is_wm_key_repeat, normalize_win32_vk,
@@ -271,12 +274,16 @@ mod tests {
         Win32InputManager, ESCAPE_SHORTCUT, MOUSE_LOCK_SHORTCUT,
     };
     use super::window::{
-        compute_desired_cursor, compute_initial_client_size, compute_initial_window_rect,
-        decide_dpi_change_rect, decide_escape_chord_outcome, extract_paths_with_query,
-        parse_hdrop_double_nul_utf16_list, parse_utf16_drop_path, post_ui_message,
-        query_hdrop_paths, should_install_keyboard_hook, spawn_win32_ui_thread,
-        AbsoluteMouseState, DesiredCursor, EscapeChordOutcome, FileDropBackend,
-        SharedWindowState, WM_APP_CLOSE, WM_APP_PRESENT,
+        build_control_center_menu_items, compute_desired_cursor, compute_initial_client_size,
+        compute_initial_window_rect, decide_dpi_change_rect, decide_escape_chord_outcome,
+        extract_paths_with_query, parse_hdrop_double_nul_utf16_list, parse_utf16_drop_path,
+        post_ui_message, probe_control_center_popup_menu, query_hdrop_paths,
+        should_install_keyboard_hook, spawn_win32_ui_thread, AbsoluteMouseState,
+        ControlCenterCommand, ControlCenterMenuItem, ControlCenterMenuSnapshot, DesiredCursor,
+        EscapeChordOutcome, FileDropBackend, SharedWindowState, MENU_CMD_CYCLE_QUALITY,
+        MENU_CMD_DISCONNECT, MENU_CMD_DISPLAY_INFO, MENU_CMD_SEND_CTRL_ALT_DEL,
+        MENU_CMD_TOGGLE_AUDIO, MENU_CMD_TOGGLE_FULLSCREEN, MENU_CMD_TOGGLE_MOUSE_LOCK,
+        MENU_CMD_TOGGLE_SHOW_STATS, MENU_CMD_TOGGLE_VIEW_ONLY, WM_APP_CLOSE, WM_APP_PRESENT,
     };
     use crate::{
         NativePlayerConfig, NativePlayerError, NativeVideoCodec, PlayerControlEvent,
@@ -453,17 +460,31 @@ mod tests {
             other => panic!("unexpected mapped event: {other:?}"),
         }
 
-        // 5. Direct2D HUD layout, hit-testing, and hover animation
+        // 5. Direct2D 34px UU top bar layout, hit-testing, and hover animation
         let layout = HudLayout::compute(1280.0, false);
         let cx = (layout.disconnect_btn.left + layout.disconnect_btn.right) * 0.5;
         let cy = (layout.disconnect_btn.top + layout.disconnect_btn.bottom) * 0.5;
         assert_eq!(layout.hit_test_button(cx, cy), Some(HudButton::Disconnect));
 
-        let cad_x = (layout.cad_btn.left + layout.cad_btn.right) * 0.5;
-        let cad_y = (layout.cad_btn.top + layout.cad_btn.bottom) * 0.5;
+        let cc_x = (layout.control_center_btn.left + layout.control_center_btn.right) * 0.5;
+        let cc_y = (layout.control_center_btn.top + layout.control_center_btn.bottom) * 0.5;
         assert_eq!(
-            layout.hit_test_button(cad_x, cad_y),
-            Some(HudButton::SendCtrlAltDel)
+            layout.hit_test_button(cc_x, cc_y),
+            Some(HudButton::ControlCenter)
+        );
+
+        let audio_x = (layout.audio_btn.left + layout.audio_btn.right) * 0.5;
+        let audio_y = (layout.audio_btn.top + layout.audio_btn.bottom) * 0.5;
+        assert_eq!(
+            layout.hit_test_button(audio_x, audio_y),
+            Some(HudButton::AudioToggle)
+        );
+
+        let fs_x = (layout.fullscreen_btn.left + layout.fullscreen_btn.right) * 0.5;
+        let fs_y = (layout.fullscreen_btn.top + layout.fullscreen_btn.bottom) * 0.5;
+        assert_eq!(
+            layout.hit_test_button(fs_x, fs_y),
+            Some(HudButton::FullscreenToggle)
         );
 
         let mut hover = HudHoverController::new();
@@ -1034,12 +1055,14 @@ mod tests {
             .iter()
             .all(|e| matches!(e, PlayerInputEvent::Key { pressed: false, .. })));
 
-        // 7. HUD layout includes MouseLockToggle button and hit-tests accurately.
-        let layout = HudLayout::compute(1280.0, false);
-        let mx = (layout.mouse_lock_btn.left + layout.mouse_lock_btn.right) * 0.5;
-        let my = (layout.mouse_lock_btn.top + layout.mouse_lock_btn.bottom) * 0.5;
+        // 7. HUD layout omits mouse-lock pill when unlocked and hit-tests MouseLockToggle when locked.
+        let unlocked_layout = HudLayout::compute(1280.0, false);
+        assert!(unlocked_layout.mouse_lock_btn.is_empty());
+        let locked_layout = HudLayout::compute(1280.0, true);
+        let mx = (locked_layout.mouse_lock_btn.left + locked_layout.mouse_lock_btn.right) * 0.5;
+        let my = (locked_layout.mouse_lock_btn.top + locked_layout.mouse_lock_btn.bottom) * 0.5;
         assert_eq!(
-            layout.hit_test_button(mx, my),
+            locked_layout.hit_test_button(mx, my),
             Some(HudButton::MouseLockToggle)
         );
     }
@@ -1759,5 +1782,234 @@ mod tests {
         // Drops after window close must NOT invoke on_file_drop.
         shared.emit_file_drop(vec![PathBuf::from(r"C:\ignored-after-close.txt")]);
         assert_eq!(dropped_batches.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_uu_34px_top_bar_stats_overlay_and_control_center_menu() {
+        // 1. 34px UU top bar layout invariants across unlocked, locked, and narrow viewports.
+        assert_eq!(UU_TOP_BAR_HEIGHT_DIP, 34.0);
+        let layout = HudLayout::compute(1280.0, false);
+        assert_eq!(layout.capsule.left, 0.0);
+        assert_eq!(layout.capsule.top, 0.0);
+        assert_eq!(layout.capsule.right, 1280.0);
+        assert_eq!(layout.capsule.bottom, 34.0);
+
+        // Left-to-right non-overlapping ordering.
+        assert!(layout.badge_rect.right < layout.device_name_rect.left);
+        assert!(layout.device_name_rect.right < layout.display_tab_rect.left);
+        assert!(layout.display_tab_rect.right < layout.signal_rect.left);
+        assert!(layout.signal_rect.right < layout.telemetry_rect.left);
+        assert!(layout.telemetry_rect.right < layout.audio_btn.left);
+        assert!(layout.audio_btn.right < layout.control_center_btn.left);
+        assert!(layout.control_center_btn.right < layout.separator_x);
+        assert!(layout.separator_x < layout.fullscreen_btn.left);
+        assert!(layout.fullscreen_btn.right < layout.disconnect_btn.left);
+        assert!(layout.disconnect_btn.right <= 1280.0);
+
+        // Bar hit containment excludes y >= 34.0 so row 0 of video right below never overlaps.
+        assert!(layout.contains_capsule(640.0, 0.0));
+        assert!(layout.contains_capsule(640.0, 33.5));
+        assert!(!layout.contains_capsule(640.0, 34.0));
+
+        // Exact ControlCenter, AudioToggle, FullscreenToggle, Disconnect hit-testing.
+        let center_of = |r: super::hud_d2d::HudRect| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5);
+        let (ccx, ccy) = center_of(layout.control_center_btn);
+        assert_eq!(layout.hit_test_button(ccx, ccy), Some(HudButton::ControlCenter));
+        let (ax, ay) = center_of(layout.audio_btn);
+        assert_eq!(layout.hit_test_button(ax, ay), Some(HudButton::AudioToggle));
+        let (fx, fy) = center_of(layout.fullscreen_btn);
+        assert_eq!(layout.hit_test_button(fx, fy), Some(HudButton::FullscreenToggle));
+        let (dx, dy) = center_of(layout.disconnect_btn);
+        assert_eq!(layout.hit_test_button(dx, dy), Some(HudButton::Disconnect));
+        // Clicking blank area on the top bar returns None (still captured by contains_capsule).
+        assert_eq!(layout.hit_test_button(640.0, 17.0), None);
+
+        // Narrow window gracefully prevents left/right overlap.
+        let narrow = HudLayout::compute(640.0, false);
+        assert!(narrow.telemetry_rect.right <= narrow.audio_btn.left);
+        assert!(narrow.audio_btn.right < narrow.control_center_btn.left);
+
+        // Docked viewport offset (DPI-scaled in windowed mode, 0 in fullscreen/mouse-locked).
+        assert_eq!(compute_top_bar_offset_px(720, 96.0), 34);
+        assert_eq!(compute_top_bar_offset_px(1440, 192.0), 68);
+        assert_eq!(compute_top_bar_offset_px(1, 96.0), 0);
+
+        let mut state = HudRenderState::new("Mac mini".to_string(), 1920, 1080, 60, false);
+        assert!(state.show_stats, "network stats overlay must default to visible");
+        assert!(state.is_bar_docked());
+        assert_eq!(state.effective_bar_opacity(), 1.0);
+        assert_eq!(state.video_top_offset_px(720, 96.0), 34);
+
+        // Fullscreen collapsed + stats disabled => zero Direct2D draw cost!
+        state.fullscreen = true;
+        state.opacity = 0.0;
+        assert!(!state.is_bar_docked());
+        assert_eq!(state.video_top_offset_px(1080, 96.0), 0);
+        assert!(!state.is_bar_visible());
+        assert!(state.has_visible_overlay(), "stats card still visible when show_stats=true");
+        state.show_stats = false;
+        assert!(
+            !state.has_visible_overlay(),
+            "fullscreen with collapsed bar and show_stats=false must skip Direct2D BeginDraw"
+        );
+        state.menu_open = true;
+        assert_eq!(
+            state.effective_bar_opacity(),
+            1.0,
+            "open Control Center menu must keep top bar visible even in fullscreen"
+        );
+
+        // 2. Bottom-right StatisticsBall formatting & click-through positioning.
+        assert_eq!(format_elapsed_duration(0), "00:00:00");
+        assert_eq!(format_elapsed_duration(161), "00:02:41");
+        assert_eq!(format_elapsed_duration(3661), "01:01:01");
+
+        assert_eq!(format_resolution_badge(1920, 1080), "1080P");
+        assert_eq!(format_resolution_badge(2560, 1440), "1440P");
+        assert_eq!(format_resolution_badge(3840, 2160), "2160P");
+        assert_eq!(format_resolution_badge(1366, 768), "1366×768");
+
+        let mut stats_state = HudRenderState::new("Mac mini".to_string(), 1920, 1080, 60, false);
+        stats_state.elapsed_secs = 161;
+        assert_eq!(
+            stats_state.stats_overlay_lines(),
+            vec!["00:02:41", "UDP P2P", "60 fps", "-- ms", "1080P"]
+        );
+        stats_state.rtt_ms = 18;
+        stats_state.video_width = 2560;
+        stats_state.video_height = 1440;
+        stats_state.mouse_locked = true;
+        assert_eq!(
+            stats_state.stats_overlay_lines(),
+            vec![
+                "00:02:41",
+                "UDP P2P",
+                "60 fps",
+                "18 ms",
+                "1440P",
+                "锁定(Ctrl+Alt+Shift+M/Z)",
+            ]
+        );
+
+        let stats_layout = StatsOverlayLayout::compute(1280.0, 720.0, false, 5);
+        assert!((1280.0 - stats_layout.card.right - STATS_OVERLAY_MARGIN_DIP).abs() < 1e-4);
+        assert!((720.0 - stats_layout.card.bottom - STATS_OVERLAY_MARGIN_DIP).abs() < 1e-4);
+        // Clicking inside bottom-right stats card must NEVER be intercepted by the 34px top bar.
+        let (sx, sy) = center_of(stats_layout.card);
+        assert!(!layout.contains_capsule(sx, sy));
+
+        // 3. Native Win32 cascading `控制中心` menu command mapping & 1:1 UU hierarchy (ZERO VIP/限免).
+        assert_eq!(ControlCenterCommand::from_menu_id(0), None);
+        assert_eq!(ControlCenterCommand::from_menu_id(MENU_CMD_DISPLAY_INFO), None);
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_CYCLE_QUALITY),
+            Some(ControlCenterCommand::CycleQuality)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_FULLSCREEN),
+            Some(ControlCenterCommand::ToggleFullscreen)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_AUDIO),
+            Some(ControlCenterCommand::ToggleAudio)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_VIEW_ONLY),
+            Some(ControlCenterCommand::ToggleViewOnly)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_SEND_CTRL_ALT_DEL),
+            Some(ControlCenterCommand::SendCtrlAltDel)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_MOUSE_LOCK),
+            Some(ControlCenterCommand::ToggleMouseLock)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_SHOW_STATS),
+            Some(ControlCenterCommand::ToggleShowStats)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_DISCONNECT),
+            Some(ControlCenterCommand::Disconnect)
+        );
+
+        let snap = ControlCenterMenuSnapshot {
+            anchor_screen_x: 1100,
+            anchor_screen_y: 80,
+            video_width: 2560,
+            video_height: 1440,
+            audio_enabled: true,
+            view_only: false,
+            fullscreen: false,
+            mouse_locked: true,
+            show_stats: true,
+        };
+        let menu_items = build_control_center_menu_items(snap);
+        // Verify live Win32 CreatePopupMenu + AppendMenuW + DestroyMenu succeeds with exact item count.
+        let win32_item_count = probe_control_center_popup_menu(snap)
+            .expect("Win32 Control Center HMENU creation and population must succeed");
+        assert_eq!(win32_item_count as usize, menu_items.len());
+
+        let top_labels: Vec<&str> = menu_items
+            .iter()
+            .map(|item| match item {
+                ControlCenterMenuItem::Submenu { label, .. } => label.as_str(),
+                ControlCenterMenuItem::Command { label, .. } => label.as_str(),
+                ControlCenterMenuItem::Separator => "---",
+            })
+            .collect();
+        assert_eq!(
+            top_labels,
+            vec![
+                "显示屏 1",
+                "画质",
+                "窗口",
+                "声音",
+                "安全",
+                "外设",
+                "更多",
+                "---",
+                "全屏\tCtrl+Alt+F",
+                "退出远控",
+            ]
+        );
+
+        // Verify Display submenu shows checked `{w}×{h}` and zero VIP/限免 labels anywhere.
+        match &menu_items[0] {
+            ControlCenterMenuItem::Submenu { children, .. } => {
+                assert_eq!(
+                    children,
+                    &vec![ControlCenterMenuItem::Command {
+                        id: MENU_CMD_DISPLAY_INFO,
+                        label: "2560×1440".to_string(),
+                        checked: true,
+                    }]
+                );
+            }
+            other => panic!("expected Display submenu, got {other:?}"),
+        }
+
+        fn assert_no_vip_or_commercial(items: &[ControlCenterMenuItem]) {
+            for item in items {
+                match item {
+                    ControlCenterMenuItem::Command { label, .. } => {
+                        let lower = label.to_ascii_lowercase();
+                        assert!(!lower.contains("vip"), "forbidden VIP label: {label}");
+                        assert!(!label.contains("限免"), "forbidden 限免 label: {label}");
+                        assert!(!label.contains("会员"), "forbidden 会员 label: {label}");
+                    }
+                    ControlCenterMenuItem::Submenu { label, children } => {
+                        let lower = label.to_ascii_lowercase();
+                        assert!(!lower.contains("vip"), "forbidden VIP submenu: {label}");
+                        assert!(!label.contains("限免"), "forbidden 限免 submenu: {label}");
+                        assert!(!label.contains("会员"), "forbidden 会员 submenu: {label}");
+                        assert_no_vip_or_commercial(children);
+                    }
+                    ControlCenterMenuItem::Separator => {}
+                }
+            }
+        }
+        assert_no_vip_or_commercial(&menu_items);
     }
 }

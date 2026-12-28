@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -32,7 +33,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
+    BeginPaint, ClientToScreen, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
     MonitorFromWindow, ScreenToClient, UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
@@ -43,35 +44,42 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_F, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMenuItemCount,
     GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, KillTimer,
     LoadCursorW, LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE,
-    GWL_STYLE, HCURSOR, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_SHARED, MSG, PM_NOREMOVE, PM_REMOVE, SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE,
-    WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYFIRST,
-    WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_HREDRAW,
+    CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HTCLIENT,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
+    SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_LEFTBUTTON, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TPM_TOPALIGN, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_INPUT, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_VISIBLE, XBUTTON1,
 };
 
-use crate::geometry::map_view_point_to_video;
+use crate::geometry::{map_view_point_to_video, MappedVideoPoint};
 use crate::sys_windows::d3d11::{
     D3d11Renderer, DecodedVideoFrame, PresentOutcome, SendD3d11Device,
 };
-use crate::sys_windows::hud_d2d::{HudButton, HudHoverController, HudLayout, HudRenderState};
+use crate::sys_windows::hud_d2d::{
+    compute_top_bar_offset_px, HudButton, HudHoverController, HudLayout, HudRenderState,
+};
 use crate::sys_windows::input_raw::{
-    normalize_wheel_delta, KeyChordAction, Win32InputManager, WM_APP_DRAIN_KEY_HOOK,
-    WM_APP_ESCAPE_CHORD, WM_APP_TOGGLE_MOUSE_LOCK,
+    is_wm_key_repeat, normalize_wheel_delta, KeyChordAction, Win32InputManager,
+    WM_APP_DRAIN_KEY_HOOK, WM_APP_ESCAPE_CHORD, WM_APP_TOGGLE_MOUSE_LOCK,
 };
 use crate::{
     NativePlayerConfig, NativePlayerError, PlayerControlEvent, PlayerInputEvent,
@@ -85,8 +93,297 @@ pub const WM_APP_SYNC_STATE: u32 = WM_APP + 3;
 pub const WM_APP_CLOSE: u32 = WM_APP + 4;
 
 const HUD_TIMER_ID: usize = 1;
-const HUD_TIMER_INTERVAL_MS: u32 = 16; // ~60 Hz HUD animation & static-desktop keepalive
+const HUD_TIMER_INTERVAL_MS: u32 = 16; // ~60 Hz fullscreen HUD fade animation
+const CLOCK_TIMER_ID: usize = 2;
+const CLOCK_TIMER_INTERVAL_MS: u32 = 1000; // 1 Hz elapsed duration refresh when overlay is visible
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+// Native Win32 cascading `控制中心` popup menu command IDs (1:1 UU hierarchy, zero VIP/限免 items).
+pub const MENU_CMD_DISPLAY_INFO: u32 = 1001;
+pub const MENU_CMD_CYCLE_QUALITY: u32 = 1002;
+pub const MENU_CMD_TOGGLE_FULLSCREEN: u32 = 1003;
+pub const MENU_CMD_TOGGLE_AUDIO: u32 = 1004;
+pub const MENU_CMD_TOGGLE_VIEW_ONLY: u32 = 1005;
+pub const MENU_CMD_SEND_CTRL_ALT_DEL: u32 = 1006;
+pub const MENU_CMD_TOGGLE_MOUSE_LOCK: u32 = 1007;
+pub const MENU_CMD_TOGGLE_SHOW_STATS: u32 = 1008;
+pub const MENU_CMD_DISCONNECT: u32 = 1009;
+
+/// Actionable commands returned from the native Win32 cascading `控制中心` popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlCenterCommand {
+    CycleQuality,
+    ToggleFullscreen,
+    ToggleAudio,
+    ToggleViewOnly,
+    SendCtrlAltDel,
+    ToggleMouseLock,
+    ToggleShowStats,
+    Disconnect,
+}
+
+impl ControlCenterCommand {
+    /// Maps a Win32 `TrackPopupMenuEx(TPM_RETURNCMD)` command ID to its typed action.
+    /// Returns `None` for cancelled menus (`0`), display-info readouts, or unknown IDs.
+    pub const fn from_menu_id(cmd_id: u32) -> Option<Self> {
+        match cmd_id {
+            MENU_CMD_CYCLE_QUALITY => Some(Self::CycleQuality),
+            MENU_CMD_TOGGLE_FULLSCREEN => Some(Self::ToggleFullscreen),
+            MENU_CMD_TOGGLE_AUDIO => Some(Self::ToggleAudio),
+            MENU_CMD_TOGGLE_VIEW_ONLY => Some(Self::ToggleViewOnly),
+            MENU_CMD_SEND_CTRL_ALT_DEL => Some(Self::SendCtrlAltDel),
+            MENU_CMD_TOGGLE_MOUSE_LOCK => Some(Self::ToggleMouseLock),
+            MENU_CMD_TOGGLE_SHOW_STATS => Some(Self::ToggleShowStats),
+            MENU_CMD_DISCONNECT => Some(Self::Disconnect),
+            _ => None,
+        }
+    }
+}
+
+/// Snapshot captured before dropping `RefMut<WindowRuntime>` to render the native Win32 popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlCenterMenuSnapshot {
+    pub anchor_screen_x: i32,
+    pub anchor_screen_y: i32,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub audio_enabled: bool,
+    pub view_only: bool,
+    pub fullscreen: bool,
+    pub mouse_locked: bool,
+    pub show_stats: bool,
+}
+
+/// Declarative menu item tree used to build the native Win32 cascading `控制中心` popup menu
+/// (also directly unit-tested to enforce 1:1 UU hierarchy and zero VIP/限免 clutter).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlCenterMenuItem {
+    Command {
+        id: u32,
+        label: String,
+        checked: bool,
+    },
+    Submenu {
+        label: String,
+        children: Vec<ControlCenterMenuItem>,
+    },
+    Separator,
+}
+
+/// Builds the exact 1:1 UU cascading `控制中心` menu hierarchy with zero VIP/限免 items.
+pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<ControlCenterMenuItem> {
+    let resolution_label = if snap.video_width > 0 && snap.video_height > 0 {
+        format!("{}×{}", snap.video_width, snap.video_height)
+    } else {
+        "自动分辨率".to_string()
+    };
+    let fullscreen_root_label = if snap.fullscreen {
+        "退出全屏\tCtrl+Alt+F"
+    } else {
+        "全屏\tCtrl+Alt+F"
+    };
+
+    vec![
+        ControlCenterMenuItem::Submenu {
+            label: "显示屏 1".to_string(),
+            children: vec![ControlCenterMenuItem::Command {
+                id: MENU_CMD_DISPLAY_INFO,
+                label: resolution_label,
+                checked: true,
+            }],
+        },
+        ControlCenterMenuItem::Submenu {
+            label: "画质".to_string(),
+            children: vec![ControlCenterMenuItem::Command {
+                id: MENU_CMD_CYCLE_QUALITY,
+                label: "切换画质预设".to_string(),
+                checked: false,
+            }],
+        },
+        ControlCenterMenuItem::Submenu {
+            label: "窗口".to_string(),
+            children: vec![ControlCenterMenuItem::Command {
+                id: MENU_CMD_TOGGLE_FULLSCREEN,
+                label: "全屏 / 窗口化\tCtrl+Alt+F".to_string(),
+                checked: snap.fullscreen,
+            }],
+        },
+        ControlCenterMenuItem::Submenu {
+            label: "声音".to_string(),
+            children: vec![ControlCenterMenuItem::Command {
+                id: MENU_CMD_TOGGLE_AUDIO,
+                label: "开启远端声音".to_string(),
+                checked: snap.audio_enabled,
+            }],
+        },
+        ControlCenterMenuItem::Submenu {
+            label: "安全".to_string(),
+            children: vec![
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_TOGGLE_VIEW_ONLY,
+                    label: "仅观看模式".to_string(),
+                    checked: snap.view_only,
+                },
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_SEND_CTRL_ALT_DEL,
+                    label: "发送 Ctrl+Alt+Del".to_string(),
+                    checked: false,
+                },
+            ],
+        },
+        ControlCenterMenuItem::Submenu {
+            label: "外设".to_string(),
+            children: vec![ControlCenterMenuItem::Command {
+                id: MENU_CMD_TOGGLE_MOUSE_LOCK,
+                label: "锁定 / 解锁鼠标\tCtrl+Alt+Shift+M".to_string(),
+                checked: snap.mouse_locked,
+            }],
+        },
+        ControlCenterMenuItem::Submenu {
+            label: "更多".to_string(),
+            children: vec![ControlCenterMenuItem::Command {
+                id: MENU_CMD_TOGGLE_SHOW_STATS,
+                label: "显示网络状态".to_string(),
+                checked: snap.show_stats,
+            }],
+        },
+        ControlCenterMenuItem::Separator,
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_TOGGLE_FULLSCREEN,
+            label: fullscreen_root_label.to_string(),
+            checked: false,
+        },
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_DISCONNECT,
+            label: "退出远控".to_string(),
+            checked: false,
+        },
+    ]
+}
+
+struct OwnedMenu(Option<HMENU>);
+
+impl OwnedMenu {
+    fn new() -> Option<Self> {
+        unsafe { CreatePopupMenu().ok().map(|h| Self(Some(h))) }
+    }
+
+    fn handle(&self) -> HMENU {
+        self.0.unwrap_or_default()
+    }
+
+    /// Transfers ownership to a parent menu (`AppendMenuW(MF_POPUP)`), which destroys the submenu
+    /// automatically when the parent menu is destroyed.
+    fn into_raw(mut self) -> HMENU {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for OwnedMenu {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = DestroyMenu(h);
+            }
+        }
+    }
+}
+
+unsafe fn populate_win32_menu(hmenu: HMENU, items: &[ControlCenterMenuItem]) -> bool {
+    for item in items {
+        match item {
+            ControlCenterMenuItem::Separator => {
+                if AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()).is_err() {
+                    return false;
+                }
+            }
+            ControlCenterMenuItem::Command { id, label, checked } => {
+                let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                let flags: MENU_ITEM_FLAGS = if *checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                if AppendMenuW(hmenu, flags, *id as usize, PCWSTR(wide.as_ptr())).is_err() {
+                    return false;
+                }
+            }
+            ControlCenterMenuItem::Submenu { label, children } => {
+                let Some(sub) = OwnedMenu::new() else {
+                    return false;
+                };
+                if !populate_win32_menu(sub.handle(), children) {
+                    return false;
+                }
+                let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                let sub_raw = sub.handle();
+                if AppendMenuW(
+                    hmenu,
+                    MF_POPUP | MF_STRING,
+                    sub_raw.0 as usize,
+                    PCWSTR(wide.as_ptr()),
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                // Ownership transferred to parent `hmenu`.
+                let _ = sub.into_raw();
+            }
+        }
+    }
+    true
+}
+
+/// Opens the native Win32 cascading `控制中心` menu strictly outside any `RefCell<WindowRuntime>`
+/// borrow and returns the selected command ID (`0` if cancelled).
+unsafe fn open_native_control_center_menu(hwnd: HWND, snap: ControlCenterMenuSnapshot) -> u32 {
+    let Some(root) = OwnedMenu::new() else {
+        return 0;
+    };
+    let items = build_control_center_menu_items(snap);
+    if !populate_win32_menu(root.handle(), &items) {
+        return 0;
+    }
+
+    let _ = SetForegroundWindow(hwnd);
+    let flags = (TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON).0;
+    let selected = TrackPopupMenuEx(
+        root.handle(),
+        flags,
+        snap.anchor_screen_x,
+        snap.anchor_screen_y,
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    selected.0.max(0) as u32
+}
+
+/// Headless Win32 verification that the cascading `控制中心` `HMENU` builds via `CreatePopupMenu`
+/// + `AppendMenuW`, reports the expected top-level item count, and destroys cleanly without leaks.
+pub fn probe_control_center_popup_menu(
+    snap: ControlCenterMenuSnapshot,
+) -> Result<i32, NativePlayerError> {
+    unsafe {
+        let root = OwnedMenu::new().ok_or_else(|| {
+            NativePlayerError::InitFailed("CreatePopupMenu failed for Control Center".to_string())
+        })?;
+        let items = build_control_center_menu_items(snap);
+        if !populate_win32_menu(root.handle(), &items) {
+            return Err(NativePlayerError::InitFailed(
+                "AppendMenuW failed while building Control Center cascading menu".to_string(),
+            ));
+        }
+        let count = GetMenuItemCount(Some(root.handle()));
+        if count <= 0 {
+            return Err(NativePlayerError::InitFailed(format!(
+                "GetMenuItemCount returned unexpected count {count}"
+            )));
+        }
+        Ok(count)
+    }
+}
 
 /// RAII guard raising Windows multimedia timer resolution to 1ms during streaming
 /// (matching upstream `moonlight-qt` `session.cpp:2081`). Without `timeBeginPeriod(1)`,
@@ -599,6 +896,7 @@ enum WindowAction {
         saved_ex_style: i32,
         saved_placement: WINDOWPLACEMENT,
     },
+    OpenControlCenterMenu(ControlCenterMenuSnapshot),
 }
 
 struct PostActions {
@@ -639,6 +937,12 @@ impl PostActions {
             dropped_files: Some(paths),
         }
     }
+
+    fn is_empty(&self) -> bool {
+        self.capture == CaptureAction::None
+            && matches!(self.window, WindowAction::None)
+            && self.dropped_files.is_none()
+    }
 }
 
 /// UI-thread-only runtime state attached to `HWND` via `GWLP_USERDATA` inside a `RefCell`.
@@ -661,6 +965,8 @@ struct WindowRuntime {
     saved_style: i32,
     saved_ex_style: i32,
     hud_timer_active: bool,
+    clock_timer_active: bool,
+    session_started_at: Instant,
     last_sent_mouse_xy: Option<(i16, i16)>,
     tracking_mouse_leave: bool,
     pointer_in_hud: bool,
@@ -671,6 +977,25 @@ struct WindowRuntime {
 }
 
 impl WindowRuntime {
+    #[inline]
+    fn is_bar_docked(&self) -> bool {
+        !self.fullscreen && !self.input.is_mouse_locked()
+    }
+
+    #[inline]
+    fn is_bar_visible(&self) -> bool {
+        self.is_bar_docked() || self.hud_state.menu_open || self.hud_hover.is_visible()
+    }
+
+    #[inline]
+    fn video_top_offset_px(&self) -> u32 {
+        if self.is_bar_docked() {
+            compute_top_bar_offset_px(self.client_height, self.dpi as f32)
+        } else {
+            0
+        }
+    }
+
     fn sync_hud_state_from_shared(&mut self) {
         self.hud_state.rtt_ms = self.shared.rtt_ms.load(Ordering::Acquire);
         self.hud_state.fps = self.shared.fps.load(Ordering::Acquire);
@@ -681,6 +1006,7 @@ impl WindowRuntime {
         self.hud_state.fullscreen = self.fullscreen;
         self.hud_state.mouse_locked = self.input.is_mouse_locked();
         self.hud_state.opacity = self.hud_hover.opacity();
+        self.hud_state.elapsed_secs = self.session_started_at.elapsed().as_secs();
     }
 
     fn schedule_present(&self) {
@@ -697,17 +1023,36 @@ impl WindowRuntime {
     }
 
     fn ensure_hud_timer(&mut self) {
-        let should_run = self.hud_hover.needs_timer();
-        if should_run && !self.hud_timer_active {
+        let should_run_anim =
+            !self.is_bar_docked() && !self.hud_state.menu_open && self.hud_hover.needs_timer();
+        if should_run_anim && !self.hud_timer_active {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), HUD_TIMER_ID, HUD_TIMER_INTERVAL_MS, None);
             }
             self.hud_timer_active = true;
-        } else if !should_run && self.hud_timer_active {
+        } else if !should_run_anim && self.hud_timer_active {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), HUD_TIMER_ID);
             }
             self.hud_timer_active = false;
+        }
+
+        let should_run_clock = self.is_bar_visible() || self.hud_state.show_stats;
+        if should_run_clock && !self.clock_timer_active {
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd),
+                    CLOCK_TIMER_ID,
+                    CLOCK_TIMER_INTERVAL_MS,
+                    None,
+                );
+            }
+            self.clock_timer_active = true;
+        } else if !should_run_clock && self.clock_timer_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER_ID);
+            }
+            self.clock_timer_active = false;
         }
     }
 
@@ -792,6 +1137,8 @@ impl WindowRuntime {
                         | WS_POPUP.0
                         | WS_VISIBLE.0) as i32;
                     self.fullscreen = true;
+                    self.hud_hover.nudge_reveal(1.5);
+                    self.ensure_hud_timer();
                     return WindowAction::EnterFullscreen {
                         new_style,
                         monitor_rect: mi.rcMonitor,
@@ -800,6 +1147,10 @@ impl WindowRuntime {
                 WindowAction::None
             } else {
                 self.fullscreen = false;
+                if !self.input.is_mouse_locked() {
+                    self.hud_hover.reset_collapsed();
+                }
+                self.ensure_hud_timer();
                 WindowAction::ExitFullscreen {
                     saved_style: self.saved_style,
                     saved_ex_style: self.saved_ex_style,
@@ -836,9 +1187,13 @@ impl WindowRuntime {
             self.hud_hover.on_pointer_leave();
             self.hud_state.hovered_button = None;
             self.pointer_in_hud = false;
+            self.hud_hover.nudge_reveal(2.0);
+        } else if self.fullscreen {
+            self.hud_hover.nudge_reveal(2.0);
+        } else {
+            self.hud_hover.reset_collapsed();
         }
         self.sync_hook_state();
-        self.hud_hover.nudge_reveal(2.0);
         self.ensure_hud_timer();
         self.apply_cursor_for_current_pos();
         self.mark_hud_dirty_and_schedule();
@@ -854,6 +1209,11 @@ impl WindowRuntime {
         match decide_escape_chord_outcome(self.input.is_mouse_locked(), self.fullscreen) {
             EscapeChordOutcome::UnlockMouse => {
                 self.input.set_mouse_lock(false);
+                if self.fullscreen {
+                    self.hud_hover.nudge_reveal(2.0);
+                } else {
+                    self.hud_hover.reset_collapsed();
+                }
                 self.sync_hook_state();
             }
             EscapeChordOutcome::ExitFullscreen => {
@@ -864,7 +1224,6 @@ impl WindowRuntime {
                 return PostActions::none();
             }
         }
-        self.hud_hover.nudge_reveal(2.0);
         self.ensure_hud_timer();
         self.apply_cursor_for_current_pos();
         if matches!(window_action, WindowAction::None) {
@@ -883,8 +1242,72 @@ impl WindowRuntime {
         }
     }
 
+    fn prepare_open_control_center_menu(&mut self) -> WindowAction {
+        let safe_dpi = self.dpi.max(96) as f32;
+        let dip_w = self.client_width as f32 * 96.0 / safe_dpi;
+        let layout = HudLayout::compute(dip_w, self.input.is_mouse_locked());
+        let px_per_dip = safe_dpi / 96.0;
+        let mut anchor = POINT {
+            x: (layout.control_center_btn.right * px_per_dip).round() as i32,
+            y: ((layout.control_center_btn.bottom + 4.0) * px_per_dip).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut anchor);
+        }
+
+        self.hud_state.menu_open = true;
+        // Temporarily suspend WH_KEYBOARD_LL so Up/Down/Enter/Esc navigate the native Win32 menu.
+        self.sync_hook_state();
+        self.ensure_hud_timer();
+        self.render_now(true);
+
+        WindowAction::OpenControlCenterMenu(ControlCenterMenuSnapshot {
+            anchor_screen_x: anchor.x,
+            anchor_screen_y: anchor.y,
+            video_width: self.shared.video_width.load(Ordering::Acquire),
+            video_height: self.shared.video_height.load(Ordering::Acquire),
+            audio_enabled: self.shared.audio_enabled.load(Ordering::Acquire),
+            view_only: self.shared.view_only.load(Ordering::Acquire),
+            fullscreen: self.fullscreen,
+            mouse_locked: self.input.is_mouse_locked(),
+            show_stats: self.hud_state.show_stats,
+        })
+    }
+
+    fn apply_control_center_command(&mut self, cmd: ControlCenterCommand) -> PostActions {
+        match cmd {
+            ControlCenterCommand::CycleQuality => {
+                self.shared.emit_control(PlayerControlEvent::CycleQuality);
+                PostActions::none()
+            }
+            ControlCenterCommand::ToggleFullscreen => {
+                PostActions::window(self.prepare_toggle_borderless_fullscreen())
+            }
+            ControlCenterCommand::ToggleAudio => self.handle_hud_button(HudButton::AudioToggle),
+            ControlCenterCommand::ToggleViewOnly => {
+                self.handle_hud_button(HudButton::ViewOnlyToggle)
+            }
+            ControlCenterCommand::SendCtrlAltDel => {
+                self.handle_hud_button(HudButton::SendCtrlAltDel)
+            }
+            ControlCenterCommand::ToggleMouseLock => {
+                self.handle_hud_button(HudButton::MouseLockToggle)
+            }
+            ControlCenterCommand::ToggleShowStats => {
+                self.hud_state.show_stats = !self.hud_state.show_stats;
+                self.ensure_hud_timer();
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            ControlCenterCommand::Disconnect => self.handle_hud_button(HudButton::Disconnect),
+        }
+    }
+
     fn handle_hud_button(&mut self, btn: HudButton) -> PostActions {
         match btn {
+            HudButton::ControlCenter => {
+                PostActions::window(self.prepare_open_control_center_menu())
+            }
             HudButton::AudioToggle => {
                 let next = !self.shared.audio_enabled.load(Ordering::Acquire);
                 self.shared.audio_enabled.store(next, Ordering::Release);
@@ -927,13 +1350,14 @@ impl WindowRuntime {
     }
 
     fn sync_hook_state(&mut self) {
-        let capture = should_install_keyboard_hook(
-            self.focused,
-            self.shared.closed.load(Ordering::Acquire),
-            self.shared.view_only.load(Ordering::Acquire),
-            self.fullscreen,
-            self.input.is_mouse_locked(),
-        );
+        let capture = !self.hud_state.menu_open
+            && should_install_keyboard_hook(
+                self.focused,
+                self.shared.closed.load(Ordering::Acquire),
+                self.shared.view_only.load(Ordering::Acquire),
+                self.fullscreen,
+                self.input.is_mouse_locked(),
+            );
         self.input.sync_keyboard_hook(capture);
     }
 
@@ -948,28 +1372,65 @@ impl WindowRuntime {
     }
 
     fn is_pointer_in_visible_hud(&self, px_x: i32, px_y: i32) -> bool {
-        if !self.hud_hover.is_visible() {
+        if !self.is_bar_visible() {
             return false;
+        }
+        if self.is_bar_docked() {
+            let bar_px = self.video_top_offset_px();
+            return px_x >= 0
+                && (px_x as u32) < self.client_width
+                && px_y >= 0
+                && (px_y as u32) < bar_px;
         }
         let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
         HudLayout::compute(dip_w, self.input.is_mouse_locked()).contains_capsule(dip_x, dip_y)
     }
 
-    fn is_point_inside_video(&self, px_x: i32, px_y: i32) -> bool {
+    fn map_client_point_to_video(&self, px_x: i32, px_y: i32) -> Option<MappedVideoPoint> {
         if self.client_width == 0 || self.client_height == 0 {
-            return false;
+            return None;
+        }
+        let top_offset = self.video_top_offset_px();
+        let video_view_h = self.client_height.saturating_sub(top_offset);
+        if video_view_h == 0 {
+            return None;
         }
         let vw = self.shared.video_width.load(Ordering::Acquire);
         let vh = self.shared.video_height.load(Ordering::Acquire);
         map_view_point_to_video(
             px_x as f64,
-            px_y as f64,
+            (px_y - top_offset as i32) as f64,
             self.client_width as f64,
-            self.client_height as f64,
+            video_view_h as f64,
             vw,
             vh,
         )
-        .is_some_and(|pt| pt.inside_video)
+    }
+
+    fn map_client_mouse_event(&self, px_x: i32, px_y: i32) -> Option<PlayerInputEvent> {
+        if self.client_width == 0 || self.client_height == 0 {
+            return None;
+        }
+        let top_offset = self.video_top_offset_px();
+        let video_view_h = self.client_height.saturating_sub(top_offset);
+        if video_view_h == 0 {
+            return None;
+        }
+        let vw = self.shared.video_width.load(Ordering::Acquire);
+        let vh = self.shared.video_height.load(Ordering::Acquire);
+        Win32InputManager::map_absolute_mouse(
+            px_x as f64,
+            (px_y - top_offset as i32) as f64,
+            self.client_width as f64,
+            video_view_h as f64,
+            vw,
+            vh,
+        )
+    }
+
+    fn is_point_inside_video(&self, px_x: i32, px_y: i32) -> bool {
+        self.map_client_point_to_video(px_x, px_y)
+            .is_some_and(|pt| pt.inside_video)
     }
 
     /// Updates the Win32 client cursor immediately:
@@ -1042,16 +1503,7 @@ impl WindowRuntime {
             self.mouse_state
                 .on_button_down(button, inside_video, view_only);
         if forward {
-            let vw = self.shared.video_width.load(Ordering::Acquire);
-            let vh = self.shared.video_height.load(Ordering::Acquire);
-            if let Some(pos_ev) = Win32InputManager::map_absolute_mouse(
-                px_x as f64,
-                px_y as f64,
-                self.client_width as f64,
-                self.client_height as f64,
-                vw,
-                vh,
-            ) {
+            if let Some(pos_ev) = self.map_client_mouse_event(px_x, px_y) {
                 self.send_mouse_pos_immediate(pos_ev);
             }
             self.shared.emit_input(PlayerInputEvent::MouseButton {
@@ -1116,7 +1568,7 @@ impl WindowRuntime {
 
             WM_APP_TELEMETRY => {
                 self.sync_hud_state_from_shared();
-                if self.hud_hover.is_visible() {
+                if self.hud_state.has_visible_overlay() {
                     self.mark_hud_dirty_and_schedule();
                 }
                 (Some(LRESULT(0)), PostActions::none())
@@ -1132,8 +1584,9 @@ impl WindowRuntime {
                 } else {
                     self.sync_hook_state();
                 }
+                self.sync_hud_state_from_shared();
                 self.apply_cursor_for_current_pos();
-                if self.hud_hover.is_visible() {
+                if self.hud_state.has_visible_overlay() {
                     self.mark_hud_dirty_and_schedule();
                 }
                 (Some(LRESULT(0)), PostActions::capture(capture))
@@ -1269,10 +1722,10 @@ impl WindowRuntime {
 
             WM_TIMER => {
                 if wparam.0 == HUD_TIMER_ID {
-                    let was_visible = self.hud_hover.is_visible();
+                    let was_visible = self.is_bar_visible();
                     let changed = self.hud_hover.step(HUD_TIMER_INTERVAL_MS as f32 / 1000.0);
                     self.ensure_hud_timer();
-                    let now_visible = self.hud_hover.is_visible();
+                    let now_visible = self.is_bar_visible();
                     if was_visible != now_visible {
                         if !now_visible {
                             self.hud_state.hovered_button = None;
@@ -1282,6 +1735,14 @@ impl WindowRuntime {
                     }
                     if changed || self.hud_dirty {
                         self.mark_hud_dirty_and_schedule();
+                    }
+                } else if wparam.0 == CLOCK_TIMER_ID {
+                    let elapsed = self.session_started_at.elapsed().as_secs();
+                    if elapsed != self.hud_state.elapsed_secs {
+                        self.hud_state.elapsed_secs = elapsed;
+                        if self.is_bar_visible() || self.hud_state.show_stats {
+                            self.mark_hud_dirty_and_schedule();
+                        }
                     }
                 }
                 (Some(LRESULT(0)), PostActions::none())
@@ -1337,12 +1798,14 @@ impl WindowRuntime {
                 let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
 
                 let locked = self.input.is_mouse_locked();
-                let hover_changed = self
-                    .hud_hover
-                    .on_pointer_move(dip_x, dip_y, dip_w, locked);
+                let hover_changed = if self.is_bar_docked() {
+                    false
+                } else {
+                    self.hud_hover.on_pointer_move(dip_x, dip_y, dip_w, locked)
+                };
                 self.ensure_hud_timer();
 
-                let new_hovered_btn = if self.hud_hover.is_visible() {
+                let new_hovered_btn = if self.is_bar_visible() {
                     HudLayout::compute(dip_w, locked).hit_test_button(dip_x, dip_y)
                 } else {
                     None
@@ -1363,17 +1826,8 @@ impl WindowRuntime {
                     && self.client_width > 0
                     && self.client_height > 0
                 {
-                    let vw = self.shared.video_width.load(Ordering::Acquire);
-                    let vh = self.shared.video_height.load(Ordering::Acquire);
-                    if let Some(ev) = Win32InputManager::map_absolute_mouse(
-                        px_x as f64,
-                        px_y as f64,
-                        self.client_width as f64,
-                        self.client_height as f64,
-                        vw,
-                        vh,
-                    ) {
-                        self.send_mouse_pos_immediate(ev);
+                    if let Some(pos_ev) = self.map_client_mouse_event(px_x, px_y) {
+                        self.send_mouse_pos_immediate(pos_ev);
                     }
                 }
                 (Some(LRESULT(0)), PostActions::none())
@@ -1382,8 +1836,12 @@ impl WindowRuntime {
             WM_MOUSELEAVE => {
                 self.tracking_mouse_leave = false;
                 self.pointer_in_hud = false;
-                self.hud_hover.on_pointer_leave();
-                self.hud_state.hovered_button = None;
+                if !self.hud_state.menu_open {
+                    self.hud_hover.on_pointer_leave();
+                }
+                if self.hud_state.hovered_button.take().is_some() {
+                    self.mark_hud_dirty_and_schedule();
+                }
                 self.ensure_hud_timer();
                 if !self.input.is_mouse_locked() {
                     unsafe {
@@ -1405,20 +1863,16 @@ impl WindowRuntime {
             WM_LBUTTONDOWN => {
                 let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if self.hud_hover.is_visible() {
+                if !self.input.is_mouse_locked() && self.is_pointer_in_visible_hud(px_x, px_y) {
                     let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
-                    let layout = HudLayout::compute(dip_w, self.input.is_mouse_locked());
+                    let layout = HudLayout::compute(dip_w, false);
+                    self.hud_captured_buttons |= 1u8 << MOUSE_BUTTON_LEFT;
+                    self.mouse_state.mark_hud_lbutton_down();
                     if let Some(btn) = layout.hit_test_button(dip_x, dip_y) {
-                        self.hud_captured_buttons |= 1u8 << MOUSE_BUTTON_LEFT;
-                        self.mouse_state.mark_hud_lbutton_down();
                         let actions = self.handle_hud_button(btn);
                         return (Some(LRESULT(0)), actions);
                     }
-                    if layout.contains_capsule(dip_x, dip_y) {
-                        self.hud_captured_buttons |= 1u8 << MOUSE_BUTTON_LEFT;
-                        self.mouse_state.mark_hud_lbutton_down();
-                        return (Some(LRESULT(0)), PostActions::none());
-                    }
+                    return (Some(LRESULT(0)), PostActions::none());
                 }
                 let capture = self.handle_abs_button_down(MOUSE_BUTTON_LEFT, px_x, px_y);
                 (Some(LRESULT(0)), PostActions::capture(capture))
@@ -1525,6 +1979,24 @@ impl WindowRuntime {
             }
 
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Local UU fullscreen shortcut `Ctrl+Alt+F` (windowed mode, without Shift).
+                if !self.fullscreen
+                    && !self.input.is_mouse_locked()
+                    && (wparam.0 as u16) == VK_F.0
+                    && !is_wm_key_repeat(true, lparam.0)
+                {
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    if ctrl && alt && !shift {
+                        let shared = Arc::clone(&self.shared);
+                        self.input.release_pressed_keys(|ev| shared.emit_input(ev));
+                        return (
+                            Some(LRESULT(0)),
+                            PostActions::window(self.prepare_toggle_borderless_fullscreen()),
+                        );
+                    }
+                }
                 let view_only = self.shared.view_only.load(Ordering::Acquire);
                 let shared = Arc::clone(&self.shared);
                 let chord = self
@@ -1621,6 +2093,12 @@ impl WindowRuntime {
                         let _ = KillTimer(Some(self.hwnd), HUD_TIMER_ID);
                     }
                     self.hud_timer_active = false;
+                }
+                if self.clock_timer_active {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER_ID);
+                    }
+                    self.clock_timer_active = false;
                 }
                 self.last_sent_mouse_xy = None;
                 let capture = self.release_mouse_capture_and_buttons(true);
@@ -1734,6 +2212,31 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
                 rt.apply_cursor_for_current_pos();
                 rt.render_now(true);
             });
+        }
+        WindowAction::OpenControlCenterMenu(snap) => {
+            // Runs strictly AFTER dropping RefMut<WindowRuntime> so TrackPopupMenuEx's modal loop
+            // can re-enter player_wnd_proc (WM_PAINT / WM_APP_PRESENT / WM_TIMER) without aliasing.
+            let cmd_id = open_native_control_center_menu(hwnd, snap);
+            let mut followup = PostActions::none();
+            with_runtime(hwnd, |rt| {
+                rt.hud_state.menu_open = false;
+                rt.hud_state.hovered_button = None;
+                if cmd_id != 0 && GetForegroundWindow() == hwnd {
+                    rt.focused = true;
+                }
+                rt.sync_hook_state();
+                if let Some(cmd) = ControlCenterCommand::from_menu_id(cmd_id) {
+                    followup = rt.apply_control_center_command(cmd);
+                }
+                rt.ensure_hud_timer();
+                rt.apply_cursor_for_current_pos();
+                if matches!(followup.window, WindowAction::None) {
+                    rt.mark_hud_dirty_and_schedule();
+                }
+            });
+            if !followup.is_empty() {
+                execute_post_actions(hwnd, followup);
+            }
         }
     }
 
@@ -1976,9 +2479,9 @@ fn run_ui_thread(
         }
     };
 
-    // Apply modern Windows 11 DWM chrome: dark mode, rounded corners, refined slate caption & border.
+    // Apply Windows 11 DWM light chrome matching the 34px UU `#F4F6F9` top bar seamlessly.
     unsafe {
-        let dark = BOOL(1);
+        let dark = BOOL(0);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -1992,10 +2495,10 @@ fn run_ui_thread(
             &corner as *const u32 as *const c_void,
             size_of::<u32>() as u32,
         );
-        // COLORREF is 0x00BBGGRR: caption #14161B, border #282E38, text #EAEFF4.
-        let caption_color: u32 = 0x001B_1614;
-        let border_color: u32 = 0x0038_2E28;
-        let text_color: u32 = 0x00F4_EFEA;
+        // COLORREF is 0x00BBGGRR: caption #F4F6F9, border #E5E7EC, text #1F2329.
+        let caption_color: u32 = 0x00F9_F6F4;
+        let border_color: u32 = 0x00EC_E7E5;
+        let text_color: u32 = 0x0029_231F;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR_ID,
@@ -2059,8 +2562,7 @@ fn run_ui_thread(
         shared.view_only.load(Ordering::Acquire),
     );
 
-    let mut hud_hover = HudHoverController::new();
-    hud_hover.nudge_reveal(2.8);
+    let hud_hover = HudHoverController::new();
 
     let mut runtime = WindowRuntime {
         hwnd,
@@ -2081,6 +2583,8 @@ fn run_ui_thread(
         saved_style: 0,
         saved_ex_style: 0,
         hud_timer_active: false,
+        clock_timer_active: false,
+        session_started_at: Instant::now(),
         last_sent_mouse_xy: None,
         tracking_mouse_leave: false,
         pointer_in_hud: false,
