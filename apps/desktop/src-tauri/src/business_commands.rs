@@ -5277,12 +5277,63 @@ impl DesktopAssistManager {
         }
     }
 
+    /// Records a valid expired hosted activation with `file_upload = false` so the reaper
+    /// immediately tears down any confirmed hosted media session without silently losing
+    /// lifecycle ownership (N19).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_expired_hosted_session_for_teardown(
+        &self,
+        assist_id: Uuid,
+        session_id: Uuid,
+        target_device_id: String,
+        controller_device_id: String,
+        controller_spki_sha256: String,
+        mut allowed_permissions: SessionPermission,
+        expires_at: DateTime<Utc>,
+    ) -> bool {
+        if assist_id.is_nil() || session_id.is_nil() {
+            return false;
+        }
+        let ctrl_dev = controller_device_id.trim().to_string();
+        if ctrl_dev.is_empty() {
+            return false;
+        }
+        let Ok(norm_spki) = normalize_spki_sha256(&controller_spki_sha256) else {
+            return false;
+        };
+        // Immediately deny upload authorization while preserving lifecycle/media ownership!
+        allowed_permissions.tools.file_upload = false;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.live_hosted_sessions.get_mut(&session_id) {
+            existing.allowed_permissions.tools.file_upload = false;
+            existing.allowed_permissions.view =
+                existing.allowed_permissions.view || allowed_permissions.view;
+            existing.expires_at = expires_at;
+        } else {
+            guard.live_hosted_sessions.insert(
+                session_id,
+                ActiveHostedAssistSession {
+                    assist_id,
+                    session_id,
+                    target_device_id: target_device_id.trim().to_string(),
+                    controller_device_id: ctrl_dev,
+                    controller_spki_sha256: norm_spki,
+                    allowed_permissions,
+                    expires_at,
+                    source: HostedSendFloatSessionSource::AssistSessionActivated,
+                },
+            );
+        }
+        true
+    }
+
     /// Populates a verified live hosted assist session from Control-Server-pushed
-    /// `EngineEvent::AssistSessionActivated` (C13 + I18).
+    /// `EngineEvent::AssistSessionActivated` (C13 + I18 + N19).
     ///
-    /// Invalid or expired activations (`expires_at <= now`, nil `assist_id`, empty
-    /// `controller_device_id`, or malformed `controller_spki_sha256`) ALWAYS purge any prior
-    /// stale hosted record for `session_id` so `refresh_live_send_float_gate` cannot restore it.
+    /// Malformed activations (`assist_id` nil, empty `controller_device_id`, or malformed
+    /// `controller_spki_sha256`) purge stale hosted records; expired activations (`expires_at <= now`)
+    /// preserve lifecycle ownership with `file_upload = false` so the reaper immediately executes
+    /// targeted teardown rather than silently erasing teardown state (N19).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_activated_hosted_session(
         &self,
@@ -5295,7 +5346,7 @@ impl DesktopAssistManager {
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Option<ActiveHostedAssistSession> {
-        if assist_id.is_nil() || session_id.is_nil() || expires_at <= now {
+        if assist_id.is_nil() || session_id.is_nil() {
             if !session_id.is_nil() {
                 self.invalidate_hosted_session(session_id);
             }
@@ -5310,6 +5361,21 @@ impl DesktopAssistManager {
             self.invalidate_hosted_session(session_id);
             return None;
         };
+        if expires_at <= now {
+            // N19: Do NOT silently discard lifecycle ownership on expired activation! Preserve
+            // expired record with `file_upload = false` so the teardown reaper disconnects any
+            // confirmed hosted media session and revokes SessionAuthority.
+            let _ = self.record_expired_hosted_session_for_teardown(
+                assist_id,
+                session_id,
+                target_device_id,
+                ctrl_dev,
+                norm_spki,
+                allowed_permissions,
+                expires_at,
+            );
+            return None;
+        }
         let target_dev = target_device_id.trim().to_string();
 
         let record = ActiveHostedAssistSession {
@@ -7823,11 +7889,12 @@ impl BusinessRuntime {
                     now,
                 );
                 let Some(rec) = recorded else {
-                    // I18: Invalid / expired activation MUST purge any stale hosted record AND
-                    // revoke any stale send-float grant previously bound to this `session_id`
-                    // without disturbing unrelated sessions!
+                    // I18 + N19: Immediately deny upload authorization on send-float AND run
+                    // `reap_expired_assist_sessions` for expired activations so confirmed hosted
+                    // media receives targeted disconnection instead of silently erasing teardown
+                    // state! Malformed activations already purged stale records inside
+                    // `record_activated_hosted_session`.
                     if !session_id.is_nil() {
-                        shared.assist.invalidate_hosted_session(session_id);
                         let local_dev_opt = Some(local_state.device_id.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
@@ -7837,6 +7904,9 @@ impl BusinessRuntime {
                             local_dev_opt,
                             app_opt.as_ref(),
                         );
+                        if expires_at <= now {
+                            let _ = reap_expired_assist_sessions(shared, now).await;
+                        }
                     }
                     return;
                 };
@@ -8032,16 +8102,22 @@ impl BusinessRuntime {
         if let Some(sid) = shared.send_float.gate_state().session_id.filter(|s| !s.is_nil()) {
             fallback_candidates.entry(sid).or_insert(None);
         }
-        let active_stream_sid = {
+        let streaming_sids: Vec<Uuid> = {
             let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .as_ref()
                 .and_then(|b| b.streaming.upgrade())
-                .and_then(|st| st.active_descriptor())
-                .map(|d| d.session_id)
-                .filter(|s| !s.is_nil())
+                .map(|st| {
+                    st.active_descriptor()
+                        .map(|d| d.session_id)
+                        .into_iter()
+                        .chain(st.pending_session_id())
+                        .filter(|s| !s.is_nil())
+                        .collect()
+                })
+                .unwrap_or_default()
         };
-        if let Some(sid) = active_stream_sid {
+        for sid in streaming_sids {
             fallback_candidates.entry(sid).or_insert(None);
         }
 
@@ -22258,6 +22334,7 @@ mod tests {
 
         let sid = Uuid::new_v4();
         let sid_independent_transfer = Uuid::new_v4();
+        let sid_pending_stream = Uuid::new_v4();
         let assist_id = Uuid::new_v4();
         let local_dev = engine.local_host_state().device_id;
         let spki = "spki-c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c";
@@ -22272,6 +22349,16 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(runtime.assist.active_hosted_sessions(Utc::now()).len(), 1);
+
+        // Also register an in-flight PENDING streaming attempt bound to `sid_pending_stream`
+        // (before active_descriptor is installed!) to verify C13 journal-wraparound recovery
+        // cancels pending streaming attempts too!
+        streaming.register_test_pending_attempt_with_session(
+            "remote-peer-c13-pending-stream",
+            Some(sid_pending_stream),
+            None,
+        );
+        assert!(!streaming.is_test_pending_attempt_cancelled());
 
         // Also enqueue an independent transfer bound ONLY to `sid_independent_transfer` (no hosted
         // assist entry!) so we verify journal wraparound (>4,096 entries) STILL cancels it!
@@ -22300,7 +22387,7 @@ mod tests {
         let before_seq = engine.latest_revoked_session_seq();
         let mut lagged_rx = engine.subscribe();
 
-        // Emit BOTH target revocations followed by 4,200 extra revocations (>4,096 journal cap!)
+        // Emit ALL 3 target revocations followed by 4,200 extra revocations (>4,096 journal cap!)
         // so BOTH the broadcast channel lags AND the bounded journal wraps around!
         engine.record_and_broadcast_session_grant_revoked(
             sid,
@@ -22313,6 +22400,12 @@ mod tests {
             local_dev.clone(),
             None,
             Some("wraparound transfer revocation".to_string()),
+        );
+        engine.record_and_broadcast_session_grant_revoked(
+            sid_pending_stream,
+            local_dev.clone(),
+            None,
+            Some("wraparound pending stream revocation".to_string()),
         );
         for _ in 0..4200 {
             engine.record_and_broadcast_session_grant_revoked(
@@ -22338,6 +22431,10 @@ mod tests {
             runtime.assist.active_hosted_sessions(Utc::now()).is_empty(),
             "C13: lagged BusinessRuntime consumer MUST recover missed revocation even after >4096 journal wraparound!"
         );
+        assert!(
+            streaming.is_test_pending_attempt_cancelled(),
+            "C13: journal-wraparound fallback sweep MUST cancel in-flight pending streaming attempts!"
+        );
         let transfer_after = runtime
             .transfers
             .list_queue(Some("remote-peer-c13-wrap"))
@@ -22349,6 +22446,187 @@ mod tests {
             TransferState::Cancelled,
             "C13: journal-wraparound fallback sweep MUST cancel independent transfers bound to revoked sessions!"
         );
+
+        engine.shutdown().await;
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w12_n19_same_session_expired_activation_triggers_confirmed_media_teardown_and_denies_upload() {
+        use linkpulse_proto::{
+            EngineOtpTicket, HostRuntimeStatus, LinkPulsePermission, PermissionKind,
+        };
+
+        struct RecordingHostControl {
+            clients: Mutex<Vec<PairedEngineClient>>,
+            disconnects: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait]
+        impl HostControlContract for RecordingHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                let active = self.clients.lock().unwrap().iter().filter(|c| c.connected).count();
+                Ok(HostRuntimeStatus {
+                    engine_installed: true,
+                    engine_running: true,
+                    allow_remote: true,
+                    active_sessions: active as u32,
+                    ..HostRuntimeStatus::unsupported("mock")
+                })
+            }
+            async fn probe(&self, _: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(&self, _: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(&self, _: &str) -> Result<EngineOtpTicket, linkpulse_core::HostControlError> {
+                Err(linkpulse_core::HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(&self, _: &str, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, linkpulse_core::HostControlError> {
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(&self, _: &str, _: LinkPulsePermission, _: bool) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, client_uuid: Option<&str>) -> Result<(), linkpulse_core::HostControlError> {
+                self.disconnects.lock().unwrap().push(client_uuid.map(ToOwned::to_owned));
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(&self, _: PermissionKind) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("w12-n19-same-session-exp");
+        let ctrl_spki =
+            "spki-1919191919191919191919191919191919191919191919191919191919191919".to_string();
+        let hc = Arc::new(RecordingHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-n19-same-uuid".to_string(),
+                name: "Ctrl N19 Same".to_string(),
+                connected: true,
+                spki_sha256: Some(ctrl_spki.clone()),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                paired_at: None,
+            }]),
+            disconnects: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let _ = engine.set_allow_remote(true).await;
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let hms: Arc<Mutex<HashMap<Uuid, crate::HostedMediaSessionRecord>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let streaming = Arc::new(LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        )));
+        runtime.bind_test_reaper_with_host_control_and_media_sessions(
+            engine.session_authority(),
+            &streaming,
+            Arc::clone(&hc) as Arc<dyn HostControlContract>,
+            engine.trust_store(),
+            Arc::clone(&hms),
+        );
+
+        let local_dev = engine.local_host_state().device_id;
+        let assist_id = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+
+        // 1. Confirmed hosted media session is active (replayed without local ticket), with valid
+        //    activation initially enabling send-float.
+        assert!(crate::record_hosted_media_session(
+            hms.as_ref(),
+            sid,
+            Some("ctrl-n19-same"),
+            Some(&ctrl_spki),
+            Some("eng-n19-same-uuid"),
+            true,
+            None,
+        ));
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: local_dev.clone(),
+                controller_device_id: "ctrl-n19-same".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: Utc::now() + ChronoDuration::minutes(5),
+            },
+        )
+        .await;
+        assert!(runtime.send_float.gate_state().file_upload_granted);
+
+        // 2. Same-session EXPIRED `AssistSessionActivated` arrives -> MUST immediately deny upload
+        //    AND run targeted teardown disconnecting the confirmed media session (N19)!
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: local_dev,
+                controller_device_id: "ctrl-n19-same".to_string(),
+                controller_spki_sha256: ctrl_spki,
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: Utc::now() - ChronoDuration::seconds(3),
+            },
+        )
+        .await;
+
+        assert!(!runtime.send_float.gate_state().file_upload_granted);
+        assert!(runtime.assist.active_hosted_sessions(Utc::now()).is_empty());
+        assert_eq!(
+            hc.disconnects.lock().unwrap().as_slice(),
+            &[Some("eng-n19-same-uuid".to_string())],
+            "N19: same-session expired activation MUST tear down confirmed hosted media instead of silently erasing record!"
+        );
+
+        refresh_live_send_float_gate_with_handles(
+            &engine,
+            hc.as_ref(),
+            &engine.trust_store(),
+            &runtime,
+            None,
+        )
+        .await;
+        assert!(!runtime.send_float.gate_state().file_upload_granted);
 
         engine.shutdown().await;
         drop(runtime);

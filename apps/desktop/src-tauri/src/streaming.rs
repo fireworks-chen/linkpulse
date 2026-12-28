@@ -384,6 +384,14 @@ impl AttemptCancelToken {
         }
     }
 
+    fn session_id(&self) -> Option<Uuid> {
+        self.session_id
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|sid| !sid.is_nil())
+    }
+
     fn matches_session(&self, expected: Uuid) -> bool {
         self.session_id
             .lock()
@@ -1121,6 +1129,18 @@ impl LiveStreamingController {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.descriptor.clone()))
+    }
+
+    /// Returns the `session_id` of an in-flight uncancelled pending streaming attempt (C13).
+    pub(crate) fn pending_session_id(&self) -> Option<Uuid> {
+        self.pending_attempt
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|t| !t.is_cancelled())
+                    .and_then(|t| t.session_id())
+            })
     }
 
     pub fn has_active_session(&self) -> bool {

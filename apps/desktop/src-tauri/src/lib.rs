@@ -2289,9 +2289,11 @@ fn record_hosted_media_session_with_flags(
         }
         existing.view_permitted = existing.view_permitted || view_permitted || media_confirmed;
         existing.media_confirmed = existing.media_confirmed || media_confirmed;
-        existing.baseline_peer_connected =
-            existing.baseline_peer_connected || baseline_peer_connected;
-        existing.recorded_at = now;
+        // N21: Duplicate `AssistSessionActivated` deliveries for the SAME `session_id` MUST be
+        // idempotent and preserve the ORIGINAL `baseline_peer_connected` (sampled on the first
+        // activation before the peer connected!) as well as original `recorded_at`, so a peer
+        // connecting between two duplicate activations never poisons `baseline_peer_connected`
+        // to `true` and blocks later media confirmation / revocation!
         return true;
     }
 
@@ -3167,10 +3169,11 @@ async fn recover_lagged_revocations_for_host(
         .await;
     }
 
-    // Belt-and-suspenders sweep for any tracked hosted media session marked revoked in engine
-    // even if a massive burst wrapped the bounded journal entries.
+    // Belt-and-suspenders sweep for any tracked hosted media session OR active/pending
+    // outbound streaming session marked revoked in engine even if a massive burst wrapped
+    // the bounded journal entries (C13).
     let local_device_id = engine.local_host_state().device_id;
-    let remaining_revoked_sids: Vec<Uuid> = {
+    let mut remaining_revoked_sids: Vec<Uuid> = {
         let guard = hosted_media_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3180,6 +3183,20 @@ async fn recover_lagged_revocations_for_host(
             .filter(|sid| !handled.contains(sid) && engine.is_session_revoked(*sid))
             .collect()
     };
+    for sid in streaming
+        .active_descriptor()
+        .map(|d| d.session_id)
+        .into_iter()
+        .chain(streaming.pending_session_id())
+    {
+        if !sid.is_nil()
+            && !handled.contains(&sid)
+            && !remaining_revoked_sids.contains(&sid)
+            && engine.is_session_revoked(sid)
+        {
+            remaining_revoked_sids.push(sid);
+        }
+    }
     for sid in remaining_revoked_sids {
         handle_session_grant_revoked_event(
             sid,
@@ -7797,6 +7814,146 @@ mod tests {
         assert!(
             calls.iter().any(|c| c == "disconnect:Some(\"eng-lag-uuid\")"),
             "C13: lagged recovery MUST invoke targeted disconnect_session for confirmed media; saw {calls:?}"
+        );
+
+        engine.shutdown().await;
+        drop(business);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w12_n21_duplicate_assist_activation_preserves_initial_baseline_and_allows_media_revocation() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!("lp-w12-n21-dup-act-{}", Uuid::new_v4()));
+        let spki = "spki-2121212121212121212121212121212121212121212121212121212121212121";
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(Vec::new()), // Disconnected at first activation!
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let _ = engine.set_allow_remote(true).await;
+        let business = Arc::new(business_commands::BusinessRuntime::new(dir.clone()));
+        let streaming = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+
+        let local_id = engine.local_host_state().device_id;
+        let assist_id = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        let exp = Utc::now() + chrono::Duration::minutes(10);
+
+        // 1. First `AssistSessionActivated` arrives while peer is disconnected -> baseline = false.
+        let baseline_1 = is_peer_currently_connected(
+            hc.as_ref(),
+            engine.trust_store().as_ref(),
+            spki,
+            "ctrl-n21",
+        )
+        .await;
+        assert!(!baseline_1);
+        assert!(handle_assist_session_activated_event_with_baseline(
+            assist_id,
+            sid,
+            &local_id,
+            "ctrl-n21",
+            spki,
+            SessionPermission::view_only(),
+            exp,
+            baseline_1,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+
+        // 2. Peer connects to host media engine BEFORE confirmation runs.
+        hc.clients.lock().unwrap().push(PairedEngineClient {
+            uuid: "eng-n21-uuid".to_string(),
+            name: "Ctrl N21".to_string(),
+            connected: true,
+            spki_sha256: Some(spki.to_string()),
+            permission: LinkPulsePermission::full_control(),
+            always_use_virtual_display: false,
+            paired_at: None,
+        });
+
+        // 3. Duplicate `AssistSessionActivated` arrives (e.g. live push + Phase 3 replay).
+        //    Resampled `baseline_2` is `true`, but the existing record MUST preserve its
+        //    original `baseline_peer_connected == false` (N21)!
+        let baseline_2 = is_peer_currently_connected(
+            hc.as_ref(),
+            engine.trust_store().as_ref(),
+            spki,
+            "ctrl-n21",
+        )
+        .await;
+        assert!(baseline_2);
+        assert!(handle_assist_session_activated_event_with_baseline(
+            assist_id,
+            sid,
+            &local_id,
+            "ctrl-n21",
+            spki,
+            SessionPermission::view_only(),
+            exp,
+            baseline_2,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+
+        {
+            let guard = hosted_media_sessions.lock().unwrap();
+            let rec = guard.get(&sid).expect("hosted media record must exist");
+            assert!(
+                !rec.baseline_peer_connected,
+                "N21 violation: duplicate activation overwrote initial baseline_peer_connected=false with true!"
+            );
+        }
+
+        // 4. Reconciliation now confirms media ownership and revocation disconnects the peer!
+        let clients_now = hc.clients.lock().unwrap().clone();
+        enrich_confirmed_hosted_media_uuids(&hosted_media_sessions, &clients_now);
+        assert!(
+            hosted_media_sessions
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .expect("record")
+                .media_confirmed,
+            "N21: single unambiguous pending grant must confirm after duplicate activation preserved baseline=false"
+        );
+
+        handle_session_grant_revoked_event(
+            sid,
+            &local_id,
+            Some(assist_id),
+            Some("revoked after duplicate activation"),
+            &engine,
+            &streaming,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &business.send_float,
+            None,
+        )
+        .await;
+        let calls = hc.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|c| c == "disconnect:Some(\"eng-n21-uuid\")"),
+            "N21: revocation after duplicate activation MUST disconnect confirmed media; saw {calls:?}"
         );
 
         engine.shutdown().await;
