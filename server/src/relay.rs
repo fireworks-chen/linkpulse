@@ -1428,79 +1428,209 @@ fn extract_relay_tunnel_credentials(
 /// Resolves the relay tunnel URL strictly from trusted server-side environment configuration,
 /// NEVER from caller-controlled HTTP headers (`Host`, `X-Forwarded-Proto`, etc.) (N10).
 ///
-/// When no trusted server env URL is configured, returns the strict relative path
-/// [`RELAY_TUNNEL_PATH`] (`"/api/v1/relay/tunnel"`), which hosts and controllers resolve
-/// exclusively against their own already-configured trusted `server_url` origin.
+/// When no trusted server env URL is configured (or when configured env values are malformed),
+/// returns the strict relative path [`RELAY_TUNNEL_PATH`] (`"/api/v1/relay/tunnel"`), which hosts
+/// and controllers resolve exclusively against their own already-configured trusted `server_url`
+/// origin.
 fn resolve_relay_tunnel_url() -> String {
-    if let Ok(raw_relay) = std::env::var("LINKPULSE_RELAY_URL") {
-        if let Some(url) = build_explicit_relay_url(&raw_relay) {
+    let relay_url = std::env::var("LINKPULSE_RELAY_URL").ok();
+    let public_url = std::env::var("LINKPULSE_PUBLIC_URL").ok();
+    let server_url = std::env::var("LINKPULSE_SERVER_URL").ok();
+    resolve_relay_tunnel_url_from_values(
+        relay_url.as_deref(),
+        public_url.as_deref(),
+        server_url.as_deref(),
+    )
+}
+
+fn resolve_relay_tunnel_url_from_values(
+    relay_url: Option<&str>,
+    public_url: Option<&str>,
+    server_url: Option<&str>,
+) -> String {
+    if let Some(raw_relay) = relay_url {
+        if let Some(url) = build_explicit_relay_url(raw_relay) {
             return url;
         }
     }
-    for env_key in ["LINKPULSE_PUBLIC_URL", "LINKPULSE_SERVER_URL"] {
-        if let Ok(base) = std::env::var(env_key) {
-            if let Some(url) = build_ws_tunnel_url_from_base(&base) {
-                return url;
-            }
+    for base in [public_url, server_url].into_iter().flatten() {
+        if let Some(url) = build_ws_tunnel_url_from_base(base) {
+            return url;
         }
     }
 
     RELAY_TUNNEL_PATH.to_string()
 }
 
-fn build_explicit_relay_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+fn sanitize_raw_relay_url(raw: &str) -> Option<&str> {
+    // Reject any ASCII or Unicode control char anywhere in the raw env value (including
+    // leading/trailing `\r`, `\n`, `\t`, `\0`) before trimming plain ASCII spaces.
+    if raw.chars().any(char::is_control) {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("lprelay://") {
-        if rest.is_empty()
-            || rest.contains('/')
-            || rest.contains('\\')
-            || rest.contains('@')
-            || rest.contains('?')
-            || rest.contains('#')
-            || rest.chars().any(char::is_whitespace)
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return None;
+    }
+    if trimmed.contains(['@', '?', '#', '\\', '%']) || trimmed.contains("..") {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn parse_strict_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(port)
+}
+
+fn validate_non_ipv6_host(host: &str) -> Option<String> {
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+        if ipv4.is_unspecified() {
+            return None;
+        }
+        return Some(ipv4.to_string());
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return None;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return None;
         }
-        // Require explicit host:port authority for dedicated LP-RELAY-V1 relay nodes.
-        let port_sep = rest.rfind(':')?;
-        let host = &rest[..port_sep];
-        let port: u16 = rest[port_sep + 1..].parse().ok()?;
-        if host.is_empty() || port == 0 {
+        last_label = label;
+    }
+    // Reject invalid dotted-quads or numeric shorthand hosts (e.g. `999.999.999.999`, `127.1`)
+    // whose final DNS label is all-digits.
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn parse_strict_relay_authority(
+    authority: &str,
+    require_port: bool,
+) -> Option<(String, bool, Option<u16>)> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (ip_part, tail) = rest.split_once(']')?;
+        if ip_part.is_empty()
+            || ip_part.contains(['[', ']'])
+            || tail.contains(['[', ']'])
+        {
             return None;
         }
-        return Some(format!("lprelay://{host}:{port}"));
+        let ipv6: std::net::Ipv6Addr = ip_part.parse().ok()?;
+        if ipv6.is_unspecified() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            if require_port {
+                return None;
+            }
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            Some(parse_strict_port(port_str)?)
+        } else {
+            return None;
+        };
+        return Some((ipv6.to_string(), true, port));
+    }
+    if authority.contains(['[', ']']) {
+        return None;
+    }
+    if let Some((host_part, port_str)) = authority.split_once(':') {
+        if port_str.contains(':') {
+            return None;
+        }
+        let host = validate_non_ipv6_host(host_part)?;
+        let port = parse_strict_port(port_str)?;
+        Some((host, false, Some(port)))
+    } else {
+        if require_port {
+            return None;
+        }
+        let host = validate_non_ipv6_host(authority)?;
+        Some((host, false, None))
+    }
+}
+
+fn build_explicit_relay_url(raw: &str) -> Option<String> {
+    let trimmed = sanitize_raw_relay_url(raw)?;
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    if scheme_raw.eq_ignore_ascii_case("lprelay") {
+        // Require explicit host:port authority with NO path for dedicated LP-RELAY-V1 relay nodes.
+        if rest.is_empty() || rest.contains('/') {
+            return None;
+        }
+        let (host, is_ipv6, port_opt) = parse_strict_relay_authority(rest, true)?;
+        let port = port_opt?;
+        let host_fmt = if is_ipv6 {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        return Some(format!("lprelay://{host_fmt}:{port}"));
     }
     build_ws_tunnel_url_from_base(trimmed)
 }
 
 fn build_ws_tunnel_url_from_base(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
-        ("wss", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        ("ws", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
-        ("wss", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
-        ("ws", rest)
-    } else {
-        return None;
+    let trimmed = sanitize_raw_relay_url(raw)?;
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        _ => return None,
     };
-    if rest.is_empty() || rest.starts_with('/') {
-        return None;
-    }
-    let ws_base = format!("{scheme}://{rest}");
-    if ws_base.ends_with(RELAY_TUNNEL_PATH) || ws_base.ends_with(RELAY_TUNNEL_WS_ALIAS_PATH) {
-        Some(ws_base)
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, is_ipv6, port) = parse_strict_relay_authority(authority, false)?;
+    let normalized_path = match path {
+        "" | "/" | RELAY_TUNNEL_PATH => RELAY_TUNNEL_PATH,
+        RELAY_TUNNEL_WS_ALIAS_PATH => RELAY_TUNNEL_WS_ALIAS_PATH,
+        _ => return None,
+    };
+    let host_fmt = if is_ipv6 {
+        format!("[{host}]")
     } else {
-        Some(format!("{ws_base}{RELAY_TUNNEL_PATH}"))
-    }
+        host
+    };
+    let canonical_authority = match port {
+        Some(p) => format!("{host_fmt}:{p}"),
+        None => host_fmt,
+    };
+    Some(format!("{scheme}://{canonical_authority}{normalized_path}"))
 }
 
 async fn report_candidates(
@@ -2145,22 +2275,206 @@ mod tests {
 
     #[test]
     fn n10_build_ws_tunnel_url_and_relative_default() {
+        // Valid http/https/ws/wss URLs with allowed paths, ports, host normalization, and IPv6.
         assert_eq!(
             build_ws_tunnel_url_from_base("https://relay.example.com"),
             Some("wss://relay.example.com/api/v1/relay/tunnel".to_string())
+        );
+        assert_eq!(
+            build_ws_tunnel_url_from_base("HTTPS://Relay.Example.COM:8443/"),
+            Some("wss://relay.example.com:8443/api/v1/relay/tunnel".to_string())
         );
         assert_eq!(
             build_ws_tunnel_url_from_base("http://127.0.0.1:8080/"),
             Some("ws://127.0.0.1:8080/api/v1/relay/tunnel".to_string())
         );
         assert_eq!(
+            build_ws_tunnel_url_from_base("ws://localhost:9000/api/v1/relay/tunnel"),
+            Some("ws://localhost:9000/api/v1/relay/tunnel".to_string())
+        );
+        assert_eq!(
             build_ws_tunnel_url_from_base("wss://relay.example.com/ws/relay"),
             Some("wss://relay.example.com/ws/relay".to_string())
         );
-        assert_eq!(build_ws_tunnel_url_from_base("ftp://bad.example.com"), None);
-        assert_eq!(build_ws_tunnel_url_from_base("ws://"), None);
-        assert_eq!(build_ws_tunnel_url_from_base("wss:///path"), None);
-        assert_eq!(build_ws_tunnel_url_from_base(""), None);
+        assert_eq!(
+            build_ws_tunnel_url_from_base("https://[::1]:8443"),
+            Some("wss://[::1]:8443/api/v1/relay/tunnel".to_string())
+        );
+        assert_eq!(
+            build_ws_tunnel_url_from_base("wss://[2001:0db8::0001]/ws/relay"),
+            Some("wss://[2001:db8::1]/ws/relay".to_string())
+        );
+        assert_eq!(
+            build_ws_tunnel_url_from_base("http://[::1]/"),
+            Some("ws://[::1]/api/v1/relay/tunnel".to_string())
+        );
+
+        // Valid explicit lprelay://host:port (DNS, IPv4, IPv6) and delegated ws/https.
+        assert_eq!(
+            build_explicit_relay_url("lprelay://relay.example.com:9443"),
+            Some("lprelay://relay.example.com:9443".to_string())
+        );
+        assert_eq!(
+            build_explicit_relay_url("LPRELAY://Relay.Example.COM:9443"),
+            Some("lprelay://relay.example.com:9443".to_string())
+        );
+        assert_eq!(
+            build_explicit_relay_url("lprelay://127.0.0.1:9443"),
+            Some("lprelay://127.0.0.1:9443".to_string())
+        );
+        assert_eq!(
+            build_explicit_relay_url("lprelay://[::1]:9443"),
+            Some("lprelay://[::1]:9443".to_string())
+        );
+        assert_eq!(
+            build_explicit_relay_url("lprelay://[2001:0db8::1]:9443"),
+            Some("lprelay://[2001:db8::1]:9443".to_string())
+        );
+        assert_eq!(
+            build_explicit_relay_url("wss://relay.example.com:443/ws/relay"),
+            Some("wss://relay.example.com:443/ws/relay".to_string())
+        );
+
+        // Malformed URLs MUST be strictly rejected by both builders.
+        let malformed_ws_cases = [
+            "",
+            "   ",
+            "ftp://bad.example.com",
+            "ws://",
+            "wss:///path",
+            "wss:///ws/relay",
+            // Userinfo (@)
+            "https://user@relay.example.com",
+            "https://user:pass@relay.example.com/ws/relay",
+            "wss://attacker.com@relay.example.com",
+            // Query strings (?) and fragments (#)
+            "https://relay.example.com?foo=bar",
+            "wss://relay.example.com/ws/relay?token=abc",
+            "https://relay.example.com#frag",
+            "wss://relay.example.com/api/v1/relay/tunnel#section",
+            // Backslashes (\), traversal (..), percent-encoding (%)
+            "https://relay.example.com\\evil",
+            "https://relay.example.com/..",
+            "https://relay.example.com/../ws/relay",
+            "https://relay..example.com",
+            "https://relay.example.com/%2e%2e/ws/relay",
+            "https://relay.example.com/ws%2frelay",
+            // Whitespace and ASCII control chars
+            "https://re lay.example.com",
+            "https://relay.example.com /ws/relay",
+            "https://relay.example.com\t",
+            "https://relay.example.com\r\n",
+            "https://relay.example.com\nX-Injected: 1",
+            "https://relay.example.com\x00",
+            "https://relay.example.com\x1f",
+            "https://relay.example.com\x7f",
+            // Arbitrary/unexpected paths
+            "https://relay.example.com/evil",
+            "https://relay.example.com/evil/ws/relay",
+            "https://relay.example.com/evil/api/v1/relay/tunnel",
+            "wss://relay.example.com/ws/relay/extra",
+            "wss://relay.example.com/api/v1/relay/tunnel/extra",
+            "wss://relay.example.com/ws/relay/",
+            "wss://relay.example.com/api/v1/relay/tunnel/",
+            "https://relay.example.com//",
+            // Invalid/empty hosts, unspecified IP, malformed DNS/IPv4
+            "https://0.0.0.0:8080",
+            "https://[::]:8080",
+            "https://999.999.999.999:8080",
+            "https://127.1:8080",
+            "https://-bad.example.com",
+            "https://bad-.example.com",
+            "https://.example.com",
+            "https://example.com.",
+            "https://bad_host.example.com",
+            // Invalid ports (0, out-of-range, empty, leading zero, non-numeric)
+            "https://relay.example.com:0",
+            "https://relay.example.com:080",
+            "https://relay.example.com:65536",
+            "https://relay.example.com:99999",
+            "https://relay.example.com:",
+            "https://relay.example.com:+443",
+            "https://relay.example.com:-1",
+            "https://relay.example.com:80:90",
+            "https://[::1]:0",
+            "https://[::1]:70000",
+            // Unbalanced or malformed IPv6 brackets
+            "https://[::1",
+            "https://::1]",
+            "https://[::1]]:8080",
+            "https://[[::1]]:8080",
+            "https://[::1]evil",
+            "https://[not-ipv6]:8080",
+            "https://::1:8080",
+        ];
+        for bad in malformed_ws_cases {
+            assert_eq!(
+                build_ws_tunnel_url_from_base(bad),
+                None,
+                "build_ws_tunnel_url_from_base MUST reject malformed URL: {bad:?}"
+            );
+            assert_eq!(
+                build_explicit_relay_url(bad),
+                None,
+                "build_explicit_relay_url MUST reject malformed URL: {bad:?}"
+            );
+            assert_eq!(
+                resolve_relay_tunnel_url_from_values(Some(bad), Some(bad), Some(bad)),
+                RELAY_TUNNEL_PATH,
+                "resolve_relay_tunnel_url_from_values MUST fall back to RELAY_TUNNEL_PATH for {bad:?}"
+            );
+        }
+
+        // Malformed lprelay:// cases (missing port, port 0/overflow, path, userinfo, control, IPv6 errors).
+        let malformed_lprelay_cases = [
+            "lprelay://",
+            "lprelay://relay.example.com",
+            "lprelay://[::1]",
+            "lprelay://relay.example.com:0",
+            "lprelay://relay.example.com:65536",
+            "lprelay://relay.example.com:09443",
+            "lprelay://relay.example.com:9443/",
+            "lprelay://relay.example.com:9443/evil",
+            "lprelay://relay.example.com:9443/ws/relay",
+            "lprelay://user@relay.example.com:9443",
+            "lprelay://relay.example.com:9443?q=1",
+            "lprelay://relay.example.com:9443#frag",
+            "lprelay://relay.example.com:9443\\evil",
+            "lprelay://relay.example.com:9443\r\n",
+            "lprelay://[::1:9443",
+            "lprelay://::1]:9443",
+            "lprelay://0.0.0.0:9443",
+            "lprelay://[::]:9443",
+            "lprelay://999.999.999.999:9443",
+        ];
+        for bad in malformed_lprelay_cases {
+            assert_eq!(
+                build_explicit_relay_url(bad),
+                None,
+                "build_explicit_relay_url MUST reject malformed lprelay URL: {bad:?}"
+            );
+            assert_eq!(
+                resolve_relay_tunnel_url_from_values(Some(bad), None, None),
+                RELAY_TUNNEL_PATH,
+                "malformed LINKPULSE_RELAY_URL MUST fall back cleanly to RELAY_TUNNEL_PATH: {bad:?}"
+            );
+        }
+
+        // Fallback precedence: malformed LINKPULSE_RELAY_URL falls through to valid PUBLIC_URL,
+        // and all-None falls back cleanly to relative RELAY_TUNNEL_PATH.
+        assert_eq!(
+            resolve_relay_tunnel_url_from_values(
+                Some("https://user@evil.com/evil"),
+                Some("https://public.example.com"),
+                Some("http://127.0.0.1:8080"),
+            ),
+            "wss://public.example.com/api/v1/relay/tunnel"
+        );
+        assert_eq!(
+            resolve_relay_tunnel_url_from_values(None, None, None),
+            RELAY_TUNNEL_PATH
+        );
+
         if std::env::var_os("LINKPULSE_RELAY_URL").is_none()
             && std::env::var_os("LINKPULSE_PUBLIC_URL").is_none()
             && std::env::var_os("LINKPULSE_SERVER_URL").is_none()

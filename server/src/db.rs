@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration as StdDuration,
@@ -82,6 +82,13 @@ pub struct ActiveAssistActivation {
     pub controller_spki_sha256: String,
     pub allowed_permissions: SessionPermission,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedHostedAssistSession {
+    pub session_id: Uuid,
+    pub target_device_id: String,
+    pub assist_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1367,6 +1374,309 @@ impl Database {
         }
 
         Ok(activations)
+    }
+
+    /// Lists recently revoked hosted session grants targeting `target_device_id` whose
+    /// `expires_at >= now - lookback`, ordered most recent first and capped at `limit` (C13).
+    ///
+    /// Covers root assist grants, derived child secondary tool grants (`parent_session_id IS NOT
+    /// NULL`), and direct revoked `session_grants` rows for `target_device_id`. Joins
+    /// `assist_tickets` when present to populate `assist_id`, and gracefully returns `Ok(vec![])`
+    /// if `session_grants` (or `assist_tickets`) has not been initialized yet.
+    pub fn list_recently_revoked_hosted_assist_sessions(
+        &self,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+        lookback: chrono::Duration,
+        limit: usize,
+    ) -> Result<Vec<RevokedHostedAssistSession>, ApiError> {
+        self.list_recently_revoked_hosted_assist_sessions_inner(
+            None,
+            target_device_id,
+            now,
+            lookback,
+            limit,
+        )
+    }
+
+    /// Tenant-scoped variant of [`Self::list_recently_revoked_hosted_assist_sessions`] restricted
+    /// to grants owned by `owner_user_id`, used during WebSocket `RegisterDevice` reconciliation.
+    pub fn list_recently_revoked_hosted_assist_sessions_for_owner(
+        &self,
+        owner_user_id: &str,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+        lookback: chrono::Duration,
+        limit: usize,
+    ) -> Result<Vec<RevokedHostedAssistSession>, ApiError> {
+        self.list_recently_revoked_hosted_assist_sessions_inner(
+            Some(owner_user_id),
+            target_device_id,
+            now,
+            lookback,
+            limit,
+        )
+    }
+
+    fn list_recently_revoked_hosted_assist_sessions_inner(
+        &self,
+        owner_user_id: Option<&str>,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+        lookback: chrono::Duration,
+        limit: usize,
+    ) -> Result<Vec<RevokedHostedAssistSession>, ApiError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+
+        let has_grants_table = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_grants'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?
+            .is_some();
+        if !has_grants_table {
+            return Ok(Vec::new());
+        }
+
+        let has_assist_table = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'assist_tickets'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?
+            .is_some();
+
+        let cutoff = now - lookback.max(chrono::Duration::zero());
+        let mut by_session: HashMap<
+            Uuid,
+            (DateTime<Utc>, DateTime<Utc>, RevokedHostedAssistSession),
+        > = HashMap::new();
+
+        let mut record_candidate = |session_id_raw: String,
+                                    device_id: String,
+                                    assist_id_opt: Option<String>,
+                                    expires_raw: String,
+                                    created_raw: String,
+                                    revoked_at_opt: Option<String>,
+                                    is_orphan_ticket: bool| {
+            let Ok(session_id) = Uuid::parse_str(&session_id_raw) else {
+                return;
+            };
+            if session_id.is_nil() {
+                return;
+            }
+            let Ok(expires_at) = DateTime::parse_from_rfc3339(&expires_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+            else {
+                return;
+            };
+            let created_at = DateTime::parse_from_rfc3339(&created_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(expires_at);
+            let revoked_at = revoked_at_opt
+                .as_deref()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+
+            if is_orphan_ticket {
+                let window_ts = revoked_at.unwrap_or(expires_at);
+                if window_ts < cutoff {
+                    return;
+                }
+            } else if expires_at < cutoff {
+                return;
+            }
+
+            let assist_id = assist_id_opt
+                .as_deref()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+                .filter(|id| !id.is_nil());
+            let recency_ts = revoked_at.unwrap_or(created_at);
+            let item = RevokedHostedAssistSession {
+                session_id,
+                target_device_id: device_id,
+                assist_id,
+            };
+
+            match by_session.get_mut(&session_id) {
+                Some((existing_recency, existing_exp, existing_item)) => {
+                    if existing_item.assist_id.is_none() && item.assist_id.is_some() {
+                        existing_item.assist_id = item.assist_id;
+                    }
+                    if recency_ts > *existing_recency {
+                        *existing_recency = recency_ts;
+                    }
+                    if expires_at > *existing_exp {
+                        *existing_exp = expires_at;
+                    }
+                }
+                None => {
+                    by_session.insert(session_id, (recency_ts, expires_at, item));
+                }
+            }
+        };
+
+        if has_assist_table {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT g.session_id,
+                            g.target_device_id,
+                            t.assist_id,
+                            g.expires_at,
+                            g.created_at,
+                            t.revoked_at
+                     FROM session_grants g
+                     LEFT JOIN assist_tickets t
+                       ON t.owner_user_id = g.user_id
+                      AND t.device_id = g.target_device_id
+                      AND (
+                            t.grant_session_id = g.session_id
+                            OR (g.parent_session_id IS NOT NULL AND t.grant_session_id = g.parent_session_id)
+                          )
+                     WHERE g.target_device_id = ?1
+                       AND (?2 IS NULL OR g.user_id = ?2)
+                       AND (
+                            g.revoked = 1
+                            OR COALESCE(t.revoked, 0) = 1
+                            OR (
+                                g.parent_session_id IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM session_grants p
+                                    WHERE p.session_id = g.parent_session_id
+                                      AND p.user_id = g.user_id
+                                      AND p.revoked = 1
+                                )
+                            )
+                          )",
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            let rows = stmt
+                .query_map(params![target_device_id, owner_user_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            for row in rows {
+                let (sid, dev, aid, exp, created, rev_at) =
+                    row.map_err(|err| ApiError::Database(err.to_string()))?;
+                record_candidate(sid, dev, aid, exp, created, rev_at, false);
+            }
+
+            // Also reconcile revoked assist tickets whose expired `session_grants` row was already
+            // swept by periodic cleanup, as long as the revocation itself is within `lookback`.
+            let mut orphan_stmt = conn
+                .prepare(
+                    "SELECT t.grant_session_id,
+                            t.device_id,
+                            t.assist_id,
+                            t.expires_at,
+                            t.created_at,
+                            t.revoked_at
+                     FROM assist_tickets t
+                     WHERE t.device_id = ?1
+                       AND (?2 IS NULL OR t.owner_user_id = ?2)
+                       AND t.revoked = 1
+                       AND t.grant_session_id IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM session_grants g
+                           WHERE g.session_id = t.grant_session_id
+                       )",
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            let orphan_rows = orphan_stmt
+                .query_map(params![target_device_id, owner_user_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            for row in orphan_rows {
+                let (sid, dev, aid, exp, created, rev_at) =
+                    row.map_err(|err| ApiError::Database(err.to_string()))?;
+                record_candidate(sid, dev, aid, exp, created, rev_at, true);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT g.session_id,
+                            g.target_device_id,
+                            g.expires_at,
+                            g.created_at
+                     FROM session_grants g
+                     WHERE g.target_device_id = ?1
+                       AND (?2 IS NULL OR g.user_id = ?2)
+                       AND (
+                            g.revoked = 1
+                            OR (
+                                g.parent_session_id IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM session_grants p
+                                    WHERE p.session_id = g.parent_session_id
+                                      AND p.user_id = g.user_id
+                                      AND p.revoked = 1
+                                )
+                            )
+                          )",
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            let rows = stmt
+                .query_map(params![target_device_id, owner_user_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            for row in rows {
+                let (sid, dev, exp, created) =
+                    row.map_err(|err| ApiError::Database(err.to_string()))?;
+                record_candidate(sid, dev, None, exp, created, None, false);
+            }
+        }
+
+        let mut ranked: Vec<(DateTime<Utc>, DateTime<Utc>, RevokedHostedAssistSession)> =
+            by_session.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.session_id.cmp(&a.2.session_id))
+        });
+        ranked.truncate(limit);
+        Ok(ranked.into_iter().map(|(_, _, item)| item).collect())
     }
 
     pub fn get_session_grant(
@@ -2883,5 +3193,248 @@ mod tests {
             .list_active_hosted_assist_activations("u-none", "dev-none", now)
             .expect("graceful empty list without assist_tickets table");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn list_recently_revoked_hosted_assist_sessions_reconciles_root_child_direct_and_limits() {
+        use chrono::Duration;
+        use linkpulse_proto::ToolPermission;
+
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let now = Utc::now();
+        let lookback = Duration::hours(24);
+
+        // 1. Before assist_tickets exists and with no grants, gracefully returns empty.
+        let empty = db
+            .list_recently_revoked_hosted_assist_sessions("dev-none", now, lookback, 128)
+            .expect("graceful empty list without assist_tickets");
+        assert!(empty.is_empty());
+
+        let alice = db
+            .create_user("c13-rev-alice@example.com", "Alice", "hash")
+            .expect("create alice");
+        let bob = db
+            .create_user("c13-rev-bob@example.com", "Bob", "hash")
+            .expect("create bob");
+        let spki = "spki-c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13";
+
+        // 2. Without assist_tickets table, a revoked direct session_grant still reconciles with assist_id=None.
+        let direct_revoked_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            direct_revoked_sid,
+            &alice.user_id,
+            "dev-c13-unit",
+            "tok-direct",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now - Duration::minutes(30),
+            now + Duration::minutes(30),
+        )
+        .expect("insert direct grant");
+        db.revoke_session_grant(direct_revoked_sid, &alice.user_id)
+            .expect("revoke direct grant");
+        let no_assist_table_rows = db
+            .list_recently_revoked_hosted_assist_sessions("dev-c13-unit", now, lookback, 128)
+            .expect("query without assist_tickets table");
+        assert_eq!(
+            no_assist_table_rows,
+            vec![RevokedHostedAssistSession {
+                session_id: direct_revoked_sid,
+                target_device_id: "dev-c13-unit".to_string(),
+                assist_id: None,
+            }]
+        );
+
+        // 3. Create assist_tickets table + revoked root assist grant, derived child tool grant,
+        //    active (non-revoked) grant, stale revoked grant outside lookback, and other-owner grant.
+        let assist_id = Uuid::new_v4();
+        let root_sid = Uuid::new_v4();
+        let child_sid = Uuid::new_v4();
+        let active_sid = Uuid::new_v4();
+        let stale_sid = Uuid::new_v4();
+        let bob_same_dev_sid = Uuid::new_v4();
+
+        db.insert_session_grant_with_redeemer(
+            root_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            "dev-c13-unit",
+            "tok-root",
+            Some(spki),
+            &SessionPermission {
+                view: true,
+                input: false,
+                tools: ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                },
+            },
+            Some("dev-bob"),
+            now - Duration::minutes(20),
+            now + Duration::minutes(40),
+        )
+        .expect("insert root assist grant");
+        db.insert_session_grant_with_parent(
+            child_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            Some(root_sid),
+            "dev-c13-unit",
+            "tok-child",
+            Some(spki),
+            &SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            Some("dev-bob"),
+            now - Duration::minutes(15),
+            now + Duration::minutes(40),
+        )
+        .expect("insert child tool grant");
+        db.insert_session_grant(
+            active_sid,
+            &alice.user_id,
+            "dev-c13-unit",
+            "tok-active",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now - Duration::minutes(10),
+            now + Duration::minutes(50),
+        )
+        .expect("insert active grant");
+        db.insert_session_grant(
+            stale_sid,
+            &alice.user_id,
+            "dev-c13-unit",
+            "tok-stale",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now - Duration::hours(30),
+            now - Duration::hours(25),
+        )
+        .expect("insert stale grant");
+        db.insert_session_grant(
+            bob_same_dev_sid,
+            &bob.user_id,
+            "dev-c13-unit",
+            "tok-bob-dev",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now - Duration::minutes(5),
+            now + Duration::minutes(55),
+        )
+        .expect("insert bob same-device-id grant");
+
+        // Revoke root (cascades to child), stale, and bob's grant; leave active_sid unrevoked.
+        db.revoke_session_grant_with_children(root_sid, &alice.user_id)
+            .expect("revoke root + child");
+        db.revoke_session_grant(stale_sid, &alice.user_id)
+            .expect("revoke stale");
+        db.revoke_session_grant(bob_same_dev_sid, &bob.user_id)
+            .expect("revoke bob grant");
+
+        // Attach assist_tickets table with assist_id linked to root_sid and revoked_at = now - 2 min.
+        {
+            let conn = db.shared_connection();
+            let guard = conn.lock().unwrap();
+            guard
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS assist_tickets (
+                        assist_id TEXT PRIMARY KEY,
+                        owner_user_id TEXT NOT NULL,
+                        device_id TEXT NOT NULL,
+                        nine_digit_code TEXT NOT NULL,
+                        temp_code_hash TEXT NOT NULL,
+                        allowed_permissions_json TEXT NOT NULL,
+                        max_duration_secs INTEGER NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'pending',
+                        revoked INTEGER NOT NULL DEFAULT 0,
+                        grant_session_id TEXT,
+                        redeemed_by_user_id TEXT,
+                        controller_device_id TEXT,
+                        controller_spki_sha256 TEXT,
+                        controller_name TEXT,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        redeemed_at TEXT,
+                        revoked_at TEXT
+                    );",
+                )
+                .unwrap();
+            guard
+                .execute(
+                    "INSERT INTO assist_tickets (
+                        assist_id, owner_user_id, device_id, nine_digit_code, temp_code_hash,
+                        allowed_permissions_json, max_duration_secs, state, revoked,
+                        grant_session_id, created_at, expires_at, revoked_at
+                    ) VALUES (?1, ?2, ?3, '123456789', 'hash', '{}', 3600, 'revoked', 1, ?4, ?5, ?6, ?7)",
+                    params![
+                        assist_id.to_string(),
+                        alice.user_id,
+                        "dev-c13-unit",
+                        root_sid.to_string(),
+                        (now - Duration::minutes(20)).to_rfc3339(),
+                        (now + Duration::minutes(40)).to_rfc3339(),
+                        (now - Duration::minutes(2)).to_rfc3339(),
+                    ],
+                )
+                .unwrap();
+        }
+
+        // Tenant-scoped query for Alice returns root, child (both with Some(assist_id)), and
+        // direct_revoked_sid (assist_id=None), EXCLUDING active_sid, stale_sid, and bob_same_dev_sid.
+        let alice_revoked = db
+            .list_recently_revoked_hosted_assist_sessions_for_owner(
+                &alice.user_id,
+                "dev-c13-unit",
+                now,
+                lookback,
+                128,
+            )
+            .expect("list alice revoked");
+        assert_eq!(alice_revoked.len(), 3);
+        // Most recent first: root & child (revoked_at = now - 2m) come before direct (created_at = now - 30m).
+        assert_eq!(alice_revoked[2].session_id, direct_revoked_sid);
+        assert_eq!(alice_revoked[2].assist_id, None);
+        let top_two_sids: Vec<Uuid> = alice_revoked[..2].iter().map(|r| r.session_id).collect();
+        assert!(top_two_sids.contains(&root_sid));
+        assert!(top_two_sids.contains(&child_sid));
+        assert!(alice_revoked[..2].iter().all(|r| r.assist_id == Some(assist_id)));
+        assert!(!alice_revoked.iter().any(|r| r.session_id == active_sid));
+        assert!(!alice_revoked.iter().any(|r| r.session_id == stale_sid));
+        assert!(!alice_revoked.iter().any(|r| r.session_id == bob_same_dev_sid));
+
+        // Respects limit cap.
+        let capped = db
+            .list_recently_revoked_hosted_assist_sessions_for_owner(
+                &alice.user_id,
+                "dev-c13-unit",
+                now,
+                lookback,
+                2,
+            )
+            .expect("list capped");
+        assert_eq!(capped.len(), 2);
+
+        // Unscoped helper returns both Alice's 3 and Bob's 1 for `dev-c13-unit`.
+        let all_for_dev = db
+            .list_recently_revoked_hosted_assist_sessions("dev-c13-unit", now, lookback, 128)
+            .expect("list unscoped");
+        assert_eq!(all_for_dev.len(), 4);
+
+        // Missing session_grants table gracefully returns empty instead of error.
+        {
+            let conn = db.shared_connection();
+            let guard = conn.lock().unwrap();
+            guard.execute("DROP TABLE session_grants", []).unwrap();
+        }
+        let after_drop = db
+            .list_recently_revoked_hosted_assist_sessions("dev-c13-unit", now, lookback, 128)
+            .expect("graceful empty list when session_grants is absent");
+        assert!(after_drop.is_empty());
     }
 }

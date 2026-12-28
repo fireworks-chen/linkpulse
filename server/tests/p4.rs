@@ -4328,7 +4328,7 @@ async fn c13_host_ws_reconnect_replays_active_hosted_assist_session_activated() 
     let _ = recv_signal(&mut ws_other).await;
 
     // Bob redeems `revoked_ticket` then Alice revokes it while host is offline.
-    let _redeemed_revoked: AssistRedeemResponse = client
+    let redeemed_revoked: AssistRedeemResponse = client
         .post(format!("{http_base}/api/v1/assist/redeem"))
         .bearer_auth(&bob.access_token)
         .json(&AssistRedeemRequest {
@@ -4379,7 +4379,8 @@ async fn c13_host_ws_reconnect_replays_active_hosted_assist_session_activated() 
         .unwrap();
 
     // Alice's host reconnects and sends RegisterDevice -> server MUST immediately replay
-    // AssistSessionActivated for `active_ticket` right after DeviceStateUpdated + Snapshot!
+    // AssistSessionActivated for `active_ticket` AND SessionGrantRevoked for `revoked_ticket`
+    // right after DeviceStateUpdated + Snapshot (and NOTHING for `pending_ticket`).
     let mut ws_host_reconnected = register_device_via_ws(
         &ws_base,
         &alice.access_token,
@@ -4411,11 +4412,28 @@ async fn c13_host_ws_reconnect_replays_active_hosted_assist_session_activated() 
         }
     }
 
-    // No extra AssistSessionActivated frames (pending/revoked tickets MUST NOT replay).
+    match recv_signal(&mut ws_host_reconnected).await {
+        SignalingMessage::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            assist_id,
+            reason,
+        } => {
+            assert_eq!(session_id, redeemed_revoked.grant.session_id);
+            assert_eq!(target_device_id, "dev-c13-reconn-host");
+            assert_eq!(assist_id, Some(revoked_ticket.assist_id));
+            assert_eq!(reason.as_deref(), Some("协助授权在主机离线期间已被撤销"));
+        }
+        other => {
+            panic!("expected replayed SessionGrantRevoked for offline-revoked ticket, got {other:?}")
+        }
+    }
+
+    // No extra frames (pending ticket MUST NOT replay as active or revoked).
     assert_no_signal(&mut ws_host_reconnected, Duration::from_millis(200)).await;
 
     // Unrelated device `ws_other` receives ONLY DeviceStateUpdated for host coming online,
-    // NEVER `AssistSessionActivated` for `dev-c13-reconn-host`.
+    // NEVER `AssistSessionActivated` or `SessionGrantRevoked` for `dev-c13-reconn-host`.
     match recv_signal(&mut ws_other).await {
         SignalingMessage::DeviceStateUpdated { device } => {
             assert_eq!(device.device_id, "dev-c13-reconn-host");
@@ -4424,7 +4442,8 @@ async fn c13_host_ws_reconnect_replays_active_hosted_assist_session_activated() 
     }
     assert_no_signal(&mut ws_other, Duration::from_millis(150)).await;
 
-    // After Alice revokes `active_ticket`, reconnecting host WS MUST replay ZERO activations.
+    // After Alice revokes `active_ticket`, reconnecting host WS MUST replay ZERO activations
+    // and reconcile BOTH revoked grants via SessionGrantRevoked.
     client
         .post(format!(
             "{http_base}/api/v1/assist/tickets/{}/revoke",
@@ -4454,5 +4473,296 @@ async fn c13_host_ws_reconnect_replays_active_hosted_assist_session_activated() 
         sample_device("dev-c13-reconn-host", "C13 Reconnect Host", true),
     )
     .await;
+    let mut reconciled_revoked_sids = Vec::new();
+    for _ in 0..2 {
+        match recv_signal(&mut ws_host_after_revoke).await {
+            SignalingMessage::SessionGrantRevoked {
+                session_id,
+                target_device_id,
+                reason,
+                ..
+            } => {
+                assert_eq!(target_device_id, "dev-c13-reconn-host");
+                assert_eq!(reason.as_deref(), Some("协助授权在主机离线期间已被撤销"));
+                reconciled_revoked_sids.push(session_id);
+            }
+            other => {
+                panic!("expected only SessionGrantRevoked after all tickets revoked, got {other:?}")
+            }
+        }
+    }
+    assert!(reconciled_revoked_sids.contains(&redeemed_active.grant.session_id));
+    assert!(reconciled_revoked_sids.contains(&redeemed_revoked.grant.session_id));
     assert_no_signal(&mut ws_host_after_revoke, Duration::from_millis(200)).await;
+}
+
+/// C13 regression (offline revocation reconciliation):
+/// 1. Host registers on `/ws/v1/signal`, creates assist ticket #1, controller redeems it (host
+///    receives `AssistSessionActivated`) and derives a secondary child tool grant `S2`.
+/// 2. Host disconnects WS (goes offline).
+/// 3. Owner revokes assist ticket #1 while host is offline (cascading to both primary `S1` and
+///    child `S2`), and also creates & redeems a second active assist ticket #2.
+/// 4. Host reconnects and sends `RegisterDevice` -> host receives `AssistSessionActivated` ONLY
+///    for still-active ticket #2 (NEVER for revoked ticket #1) AND `SessionGrantRevoked` for BOTH
+///    the offline-revoked primary session `S1` and its derived child tool grant `S2`!
+#[tokio::test]
+async fn c13_host_ws_reconnect_reconciles_offline_revoked_assist_and_child_grants() {
+    use linkpulse_proto::{QualityPreset, ToolPermission};
+
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "c13-offrev-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "c13-offrev-bob@example.com", "Bob").await;
+
+    // Register Alice's target host, an unrelated device of Alice's, and a Bob device using the
+    // exact same device_id to verify multi-tenant isolation during revocation reconciliation.
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-offrev-host", "C13 Offline Revoke Host", true),
+    )
+    .await;
+    let mut ws_other = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-offrev-other", "C13 Offline Revoke Other", true),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await; // drain dev-c13-offrev-other DeviceStateUpdated
+
+    let bob_spki = "spki-c130ffrev0123456789abcdef0123456789abcdef0123456789abcdef01";
+    let assist_perms = SessionPermission {
+        view: true,
+        input: false,
+        tools: ToolPermission {
+            terminal: true,
+            clipboard_read: true,
+            ..ToolPermission::none()
+        },
+    };
+
+    // Step 1: Create ticket #1, Bob redeems it while host is online -> host gets AssistSessionActivated.
+    let ticket1: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c13-offrev-host".to_string()),
+            allowed_permissions: Some(assist_perms),
+            max_duration_secs: Some(600),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let redeemed1: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket1.nine_digit_code.clone(),
+            temp_code: ticket1.temp_code.clone(),
+            controller_device_id: "dev-bob-offrev-1".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob Helper 1".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated {
+            assist_id,
+            session_id,
+            target_device_id,
+            ..
+        } => {
+            assert_eq!(assist_id, ticket1.assist_id);
+            assert_eq!(session_id, redeemed1.grant.session_id);
+            assert_eq!(target_device_id, "dev-c13-offrev-host");
+        }
+        other => panic!("expected initial AssistSessionActivated on host WS, got {other:?}"),
+    }
+
+    // Derive a secondary child tool grant S2 under ticket #1's primary grant S1.
+    let child_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&bob.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-c13-offrev-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: Some("bob-uid-offrev".to_string()),
+            client_name: Some("Bob Helper 1".to_string()),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+            requested_permissions: Some(SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            })),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(child_grant.session_id, redeemed1.grant.session_id);
+
+    // Step 2: Host disconnects WS (goes offline).
+    ws_host.close(None).await.unwrap();
+    drop(ws_host);
+    // Drain offline broadcasts on ws_other so we know the server processed host disconnect.
+    let _ = recv_signal(&mut ws_other).await;
+    let _ = recv_signal(&mut ws_other).await;
+
+    // Step 3: While host is offline, owner revokes ticket #1 (cascading S1 + child S2) and
+    // creates + redeems a second still-active assist ticket #2.
+    let revoke_resp: RevokeAssistTicketResponse = client
+        .post(format!(
+            "{http_base}/api/v1/assist/tickets/{}/revoke",
+            ticket1.assist_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({ "reason": "owner_revoked_while_host_offline" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(revoke_resp.revoked);
+    assert!(revoke_resp.grant_revoked);
+
+    let ticket2: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c13-offrev-host".to_string()),
+            allowed_permissions: Some(SessionPermission::view_only()),
+            max_duration_secs: Some(600),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let redeemed2: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket2.nine_digit_code.clone(),
+            temp_code: ticket2.temp_code.clone(),
+            controller_device_id: "dev-bob-offrev-2".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob Helper 2".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Multi-tenant isolation check: if Bob registers a device with the exact same device_id
+    // string, Bob MUST NOT receive Alice's offline revocations or activations.
+    let mut ws_bob_same_dev = register_device_via_ws(
+        &ws_base,
+        &bob.access_token,
+        sample_device("dev-c13-offrev-host", "Bob Same Device ID", true),
+    )
+    .await;
+    assert_no_signal(&mut ws_bob_same_dev, Duration::from_millis(200)).await;
+
+    // Step 4: Alice's host reconnects and sends RegisterDevice -> MUST receive
+    // AssistSessionActivated ONLY for active ticket #2 AND SessionGrantRevoked for BOTH S1 and S2!
+    let mut ws_host_reconnected = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c13-offrev-host", "C13 Offline Revoke Host", true),
+    )
+    .await;
+
+    let mut activated_sessions = Vec::new();
+    let mut revoked_sessions = Vec::new();
+    for _ in 0..3 {
+        match recv_signal(&mut ws_host_reconnected).await {
+            SignalingMessage::AssistSessionActivated {
+                assist_id,
+                session_id,
+                target_device_id,
+                controller_device_id,
+                ..
+            } => {
+                assert_eq!(target_device_id, "dev-c13-offrev-host");
+                activated_sessions.push((assist_id, session_id, controller_device_id));
+            }
+            SignalingMessage::SessionGrantRevoked {
+                session_id,
+                target_device_id,
+                assist_id,
+                reason,
+            } => {
+                assert_eq!(target_device_id, "dev-c13-offrev-host");
+                assert_eq!(reason.as_deref(), Some("协助授权在主机离线期间已被撤销"));
+                revoked_sessions.push((session_id, assist_id));
+            }
+            other => panic!("unexpected signaling frame on host reconnect: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        activated_sessions,
+        vec![(
+            ticket2.assist_id,
+            redeemed2.grant.session_id,
+            "dev-bob-offrev-2".to_string()
+        )],
+        "only still-active ticket #2 must replay AssistSessionActivated (NEVER revoked ticket #1)"
+    );
+    assert_eq!(revoked_sessions.len(), 2);
+    assert!(
+        revoked_sessions.contains(&(redeemed1.grant.session_id, Some(ticket1.assist_id))),
+        "offline-revoked primary assist session S1 must be reconciled via SessionGrantRevoked"
+    );
+    assert!(
+        revoked_sessions.contains(&(child_grant.session_id, Some(ticket1.assist_id))),
+        "offline-revoked secondary child tool grant S2 must be reconciled via SessionGrantRevoked"
+    );
+
+    assert_no_signal(&mut ws_host_reconnected, Duration::from_millis(200)).await;
+
+    // Unrelated device `ws_other` only sees DeviceStateUpdated for host reconnecting.
+    match recv_signal(&mut ws_other).await {
+        SignalingMessage::DeviceStateUpdated { device } => {
+            assert_eq!(device.device_id, "dev-c13-offrev-host");
+        }
+        other => panic!("expected DeviceStateUpdated on ws_other, got {other:?}"),
+    }
+    assert_no_signal(&mut ws_other, Duration::from_millis(150)).await;
 }
