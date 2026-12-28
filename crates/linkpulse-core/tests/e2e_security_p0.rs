@@ -3609,6 +3609,7 @@ async fn c04_n05_i14_exact_server_grant_expiry_teardown_cleanup_and_relay_lease_
 
     let transport = P2pRelayTransport::new(P2pRelayConfig::default())
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
+        .with_allowed_relay_origins(vec![relay_ep.relay_url()])
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 

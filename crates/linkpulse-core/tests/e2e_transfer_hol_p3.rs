@@ -3131,3 +3131,523 @@ async fn c11_clipboard_transfer_owner_binding_blocks_cross_peer_and_cross_sessio
 
     server_handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn i09_c11_clipboard_offered_file_outside_recv_root_downloads_cleanly_and_enforces_owner_and_source_kind()
+{
+    use linkpulse_core::business::clipboard::ClipboardSessionKey;
+    use linkpulse_core::business::file_transfer::TransferOwner;
+
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
+    let host_recv_root = TempTestDir::new("i09-host-recv-root");
+    let host_desktop = TempTestDir::new("i09-host-desktop-outside");
+    let peer_a_root = TempTestDir::new("i09-peer-a");
+
+    // Place offered file AND an unoffered sibling file OUTSIDE `host_recv_root`!
+    let offered_bytes = make_deterministic_payload(160 * 1024 + 41, 131);
+    let offered_sha = sha256_hex(&offered_bytes);
+    let offered_path = host_desktop.path().join("desktop_offer.bin");
+    std::fs::write(&offered_path, &offered_bytes).unwrap();
+
+    let sibling_bytes = b"UNOFFERED_PRIVATE_DESKTOP_SIBLING_MUST_STAY_FORBIDDEN";
+    let sibling_path = host_desktop.path().join("private_sibling.bin");
+    std::fs::write(&sibling_path, sibling_bytes).unwrap();
+    assert!(
+        !offered_path.starts_with(host_recv_root.path()),
+        "test setup requires offered file strictly outside host_recv_root"
+    );
+
+    let host_id =
+        generate_self_signed_identity("host-i09-outside", &["localhost", "127.0.0.1"]).unwrap();
+    let peer_a_id =
+        generate_self_signed_identity("peer-a-i09", &["localhost", "127.0.0.1"]).unwrap();
+    let peer_b_id =
+        generate_self_signed_identity("peer-b-i09", &["localhost", "127.0.0.1"]).unwrap();
+
+    let host_cfg = TransferConfig::with_root(host_recv_root.path())
+        .with_chunk_size(16 * 1024)
+        .with_rate_limit(256 * 1024, 16 * 1024);
+    let host_transfer = Arc::new(FileTransferModule::with_config(host_cfg));
+    let (host_clipboard, _mem_cb) = ClipboardModule::with_memory_backend("host-i09-outside");
+    let host_clipboard = Arc::new(host_clipboard);
+
+    let mut registry = BusinessRegistry::new();
+    registry.register(Arc::clone(&host_transfer) as Arc<dyn BusinessModule>);
+    registry.register(Arc::clone(&host_clipboard) as Arc<dyn BusinessModule>);
+
+    let perm = full_p3_permissions();
+    let server_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(registry),
+    )
+    .with_authority(Arc::new(StaticAuthority::new(perm)))
+    .with_host_capabilities(full_p3_capabilities())
+    .with_transfer_sink(Arc::clone(&host_transfer.manager) as Arc<dyn TransferSink>)
+    .start()
+    .await
+    .expect("start bus server for I09");
+
+    let route = prepared_loopback_route(server_handle.local_addr());
+    let client_a1 = BusClient::connect_pinned(&route, &peer_a_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+    let client_a2 = BusClient::connect_pinned(&route, &peer_a_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+    let client_b = BusClient::connect_pinned(&route, &peer_b_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+
+    let sid_a1 = Uuid::new_v4();
+    let sid_a2 = Uuid::new_v4();
+    let sid_b = Uuid::new_v4();
+    let mut ctrl_a1 = client_a1.open_stream(BusStreamKind::Control).await.unwrap();
+    let mut ctrl_a2 = client_a2.open_stream(BusStreamKind::Control).await.unwrap();
+    let mut ctrl_b = client_b.open_stream(BusStreamKind::Control).await.unwrap();
+    client_a1
+        .authorize_session(&mut ctrl_a1, sid_a1, None, perm)
+        .await
+        .unwrap();
+    client_a2
+        .authorize_session(&mut ctrl_a2, sid_a2, None, perm)
+        .await
+        .unwrap();
+    client_b
+        .authorize_session(&mut ctrl_b, sid_b, None, perm)
+        .await
+        .unwrap();
+
+    let mut clip_a1 = client_a1
+        .open_stream(BusStreamKind::Clipboard)
+        .await
+        .unwrap();
+    let mut xfer_a1 = client_a1
+        .open_stream(BusStreamKind::Transfer)
+        .await
+        .unwrap();
+    let mut xfer_a2 = client_a2
+        .open_stream(BusStreamKind::Transfer)
+        .await
+        .unwrap();
+    let mut xfer_b = client_b
+        .open_stream(BusStreamKind::Transfer)
+        .await
+        .unwrap();
+
+    // 1. Host publishes local file offer OUTSIDE `host_recv_root` for Peer A1 via live push.
+    let clip_owner_a1 = ClipboardSessionKey::new(&peer_a_id.spki_sha256, sid_a1);
+    let offer_desc = ClipboardFileDescriptor {
+        id: "desktop-offer-1".to_string(),
+        name: "desktop_offer.bin".to_string(),
+        size_bytes: offered_bytes.len() as u64,
+        is_dir: false,
+        sha256: Some(offered_sha.clone()),
+    };
+    host_clipboard
+        .publish_local_file_offer(
+            &clip_owner_a1,
+            vec![(
+                offer_desc.clone(),
+                offered_path.to_string_lossy().into_owned(),
+            )],
+        )
+        .expect("publish outside-root local file offer");
+
+    // Controller A1 receives the live FileOffer push over `:48191` Clipboard stream!
+    let pushed = tokio::time::timeout(Duration::from_secs(2), clip_a1.recv())
+        .await
+        .expect("timely FileOffer push")
+        .expect("Clipboard stream open");
+    assert!(matches!(
+        pushed,
+        BusFrame::Clipboard(ClipboardMessage::FileOffer { ref files, .. })
+            if files.len() == 1 && files[0].id == "desktop-offer-1" && files[0].name == "desktop_offer.bin"
+    ));
+
+    // 2. Controller A1 sends FileRequest -> host enqueues owner-bound ClipboardFile Download!
+    let tid_dl = Uuid::new_v4();
+    clip_a1
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id: tid_dl,
+            descriptor_ids: vec!["desktop-offer-1".to_string()],
+        }))
+        .await
+        .unwrap();
+    let expected_ack_seq = ClipboardMessage::file_request_ack_seq(tid_dl);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), clip_a1.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == expected_ack_seq
+    ));
+
+    let owner_a1 = TransferOwner::new(&peer_a_id.spki_sha256, sid_a1);
+    let queued = host_transfer
+        .manager
+        .get_item_for_owner(&owner_a1, tid_dl)
+        .expect("host queued owner-bound clipboard download");
+    assert_eq!(queued.source_kind, TransferSourceKind::ClipboardFile);
+    assert_eq!(queued.direction, TransferDirection::Download);
+    assert_eq!(queued.state, TransferState::Pending);
+
+    // 3. Negative checks: wrong SPKI, wrong session_id, wrong source_kind, unoffered sibling,
+    //    and non-clipboard FileManager download MUST ALL be rejected!
+    xfer_b
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "desktop_offer.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_b).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if transfer_id == tid_dl && r.contains("权限不足")
+    ));
+
+    xfer_a2
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "desktop_offer.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a2).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if transfer_id == tid_dl && r.contains("权限不足")
+    ));
+
+    // Wrong source_kind on offered Pending download -> rejected!
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "desktop_offer.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_dl
+    ));
+
+    // Unoffered sibling on same tid_dl -> rejected!
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "private_sibling.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_dl
+    ));
+
+    // Unoffered sibling on brand-new tid -> stays confined to host_recv_root and fails!
+    let bogus_sibling_tid = Uuid::new_v4();
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: bogus_sibling_tid,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "private_sibling.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == bogus_sibling_tid
+    ));
+
+    // Regular FileManager download on a new tid cannot access outside-root offered file!
+    let bogus_fm_tid = Uuid::new_v4();
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: bogus_fm_tid,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "desktop_offer.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == bogus_fm_tid
+    ));
+
+    // 4. Legitimate Peer A1 downloads outside-root offered file via `TransferManager::download_file`
+    //    on the SAME authenticated session -> exact bytes & SHA-256 arrive cleanly!
+    let ctrl_a_mgr = TransferManager::with_root(peer_a_root.path());
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let downloaded = ctrl_a_mgr
+        .download_file(
+            &mut xfer_a1,
+            TransferRequest {
+                transfer_id: tid_dl,
+                direction: TransferDirection::Download,
+                source_kind: TransferSourceKind::ClipboardFile,
+                local_path: "downloads/desktop_offer.bin".to_string(),
+                remote_dir: "clipboard".to_string(),
+                conflict_policy: ConflictPolicy::Overwrite,
+            },
+            "desktop_offer.bin",
+            &mut cancel_rx,
+        )
+        .await
+        .expect("Peer A1 outside-root ClipboardFile download must succeed");
+    assert_eq!(downloaded.state, TransferState::Completed);
+    assert_eq!(downloaded.sha256.as_deref(), Some(offered_sha.as_str()));
+    assert_eq!(
+        downloaded.remote_path, "clipboard/desktop_offer.bin",
+        "wire path must not leak host desktop absolute filesystem path"
+    );
+    let saved_path = peer_a_root
+        .path()
+        .join("downloads")
+        .join("desktop_offer.bin");
+    assert_eq!(std::fs::read(&saved_path).unwrap(), offered_bytes);
+    assert_eq!(compute_file_sha256(&saved_path).await.unwrap(), offered_sha);
+
+    // 5. Second offer verifying pause + C11 source_kind rejection + clean ClipboardFile resume
+    //    on an outside-root offered file!
+    let tid_dl_resume = Uuid::new_v4();
+    clip_a1
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id: tid_dl_resume,
+            descriptor_ids: vec!["desktop-offer-1".to_string()],
+        }))
+        .await
+        .unwrap();
+    let ack2_seq = ClipboardMessage::file_request_ack_seq(tid_dl_resume);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), clip_a1.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == ack2_seq
+    ));
+
+    let mut received = Vec::new();
+    {
+        let mut xfer_pause = client_a1
+            .open_stream(BusStreamKind::Transfer)
+            .await
+            .unwrap();
+        xfer_pause
+            .send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: tid_dl_resume,
+                direction: TransferDirection::Download,
+                source_kind: TransferSourceKind::ClipboardFile,
+                file_name: "desktop_offer.bin".to_string(),
+                remote_dir: "clipboard".to_string(),
+                total_bytes: 0,
+                resume_offset: 0,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut xfer_pause).await,
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: true,
+                resume_offset: 0,
+                resolved_path: Some(ref p),
+                ..
+            } if transfer_id == tid_dl_resume && p == "clipboard/desktop_offer.bin"
+        ));
+
+        loop {
+            match recv_transfer_msg(&mut xfer_pause).await {
+                TransferMessage::Chunk {
+                    transfer_id,
+                    offset,
+                    data_b64,
+                    eof,
+                } if transfer_id == tid_dl_resume => {
+                    assert_eq!(offset, received.len() as u64);
+                    let chunk = base64::engine::general_purpose::STANDARD
+                        .decode(data_b64)
+                        .unwrap();
+                    received.extend_from_slice(&chunk);
+                    assert!(!eof);
+                    break;
+                }
+                TransferMessage::Progress { .. } => continue,
+                other => panic!("unexpected frame before pause: {other:?}"),
+            }
+        }
+        // Drop this transfer stream (keeping session sid_a1 alive) -> transitions tid_dl_resume to Paused!
+        drop(xfer_pause);
+    }
+
+    // Wait briefly for host handler to observe stream close and transition to Paused.
+    let wait_paused = Instant::now();
+    while host_transfer
+        .manager
+        .get_item(tid_dl_resume)
+        .map(|i| i.state)
+        != Some(TransferState::Paused)
+    {
+        assert!(
+            wait_paused.elapsed() < Duration::from_secs(3),
+            "outside-root clipboard download did not transition to Paused"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let resume_off = received.len() as u64;
+    // C11: Attempting to resume paused ClipboardFile download as FileManager MUST be rejected!
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl_resume,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "desktop_offer.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: resume_off,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_dl_resume
+    ));
+    let still_clip = host_transfer.manager.get_item(tid_dl_resume).unwrap();
+    assert_eq!(still_clip.source_kind, TransferSourceKind::ClipboardFile);
+    assert_eq!(still_clip.state, TransferState::Paused);
+
+    // Resuming with matching ClipboardFile completes cleanly from the outside-root offered path!
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl_resume,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "desktop_offer.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: resume_off,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: true,
+            resume_offset,
+            resolved_path: Some(ref p),
+            ..
+        } if transfer_id == tid_dl_resume
+            && resume_offset == resume_off
+            && p == "clipboard/desktop_offer.bin"
+    ));
+
+    loop {
+        match recv_transfer_msg(&mut xfer_a1).await {
+            TransferMessage::Chunk {
+                transfer_id,
+                offset,
+                data_b64,
+                ..
+            } if transfer_id == tid_dl_resume => {
+                assert_eq!(offset, received.len() as u64);
+                let chunk = base64::engine::general_purpose::STANDARD
+                    .decode(data_b64)
+                    .unwrap();
+                received.extend_from_slice(&chunk);
+            }
+            TransferMessage::Progress { .. } => continue,
+            TransferMessage::Complete {
+                transfer_id,
+                sha256,
+                saved_path,
+            } if transfer_id == tid_dl_resume => {
+                assert_eq!(sha256, offered_sha);
+                assert_eq!(saved_path, "clipboard/desktop_offer.bin");
+                break;
+            }
+            other => panic!("unexpected frame on resumed outside-root download: {other:?}"),
+        }
+    }
+    assert_eq!(received, offered_bytes);
+
+    server_handle.shutdown();
+}

@@ -326,7 +326,7 @@ impl LocalWsRelayServer {
     }
 
     fn relay_url(&self) -> String {
-        format!("ws://{}/lp/relay/v1", self.addr)
+        format!("ws://{}/api/v1/relay/tunnel", self.addr)
     }
 }
 
@@ -658,6 +658,7 @@ async fn route_priority_lan_beats_virtual_mesh_beats_relay_and_blocks_clash_fake
     let relay_only_transport = Arc::new(
         P2pRelayTransport::default()
             .with_ticket_provider(ticket_provider)
+            .with_allowed_relay_origins(vec!["lprelay://127.0.0.1:49999".to_string()])
             .with_expected_server_spki(host_id.spki_sha256.clone())
             .with_controller_spki(ctrl_id.spki_sha256.clone()),
     );
@@ -743,6 +744,7 @@ async fn relay_business_bridge_e2e_tls13_mtls_ping_pong_and_raii_lease_cleanup()
     let ticket_provider = Arc::new(StaticRelayTicketProvider::new(ticket.clone()));
     let transport = P2pRelayTransport::default()
         .with_ticket_provider(ticket_provider.clone())
+        .with_allowed_relay_origins(vec![relay_srv.relay_url()])
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -917,6 +919,7 @@ async fn relay_business_bridge_forbids_raw_tcp_and_bridges_authenticated_lprelay
     );
     let raw_transport = P2pRelayTransport::default()
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(raw_ticket)))
+        .with_trusted_server_url(format!("http://{}", bus_handle.local_addr()))
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
     assert!(
@@ -951,6 +954,7 @@ async fn relay_business_bridge_forbids_raw_tcp_and_bridges_authenticated_lprelay
     let lp_transport = P2pRelayTransport::default()
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(lp_ticket)))
         .with_ticket_verifier(Arc::clone(&lp_verifier) as Arc<dyn RelayTicketVerifier>)
+        .with_allowed_relay_origins(vec![lp_endpoint.relay_url()])
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -965,7 +969,7 @@ async fn relay_business_bridge_forbids_raw_tcp_and_bridges_authenticated_lprelay
     assert!(lp_endpoint.bridged_bytes() > 0);
     drop(lp_route);
 
-    // C. Binary WebSocket tunnel (`ws://127.0.0.1:<ws_port>/lp/relay/v1`) verifying mandatory
+    // C. Binary WebSocket tunnel (`ws://127.0.0.1:<ws_port>/api/v1/relay/tunnel`) verifying mandatory
     //    `LP-RELAY-V1` ticket headers and carrying end-to-end TLS 1.3 + HTTP/2 + SPKI mTLS.
     let mut ws_ticket = make_relay_ticket(
         "host-p4-ws",
@@ -977,6 +981,7 @@ async fn relay_business_bridge_forbids_raw_tcp_and_bridges_authenticated_lprelay
     ws_ticket.relay_url = ws_srv.relay_url();
     let ws_transport = P2pRelayTransport::default()
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ws_ticket)))
+        .with_trusted_server_url(format!("http://{}", ws_srv.addr))
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -1019,6 +1024,7 @@ async fn route_switching_lan_to_virtual_mesh_to_relay_preserves_spki_identity_no
 
     let transport = P2pRelayTransport::default()
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
+        .with_allowed_relay_origins(vec![relay_srv.relay_url()])
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -1145,6 +1151,7 @@ async fn honest_media_reachability_boundary_relay_business_only() {
     );
     let transport = P2pRelayTransport::default()
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
+        .with_allowed_relay_origins(vec!["lprelay://127.0.0.1:49998".to_string()])
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -1566,6 +1573,7 @@ async fn unified_route_selector_falls_back_to_p2p_relay_with_control_client_tick
     );
     let relay_transport = Arc::new(
         P2pRelayTransport::default()
+            .with_trusted_server_url(http_base.clone())
             .with_ticket_provider(Arc::clone(&ticket_provider) as Arc<dyn RelayTicketProvider>)
             .with_expected_server_spki(host_id.spki_sha256.clone())
             .with_controller_spki(client_id.spki_sha256.clone()),
@@ -1804,6 +1812,7 @@ async fn relay_rejects_unauthenticated_forged_revoked_expired_and_spki_mismatche
     let transport = P2pRelayTransport::default()
         .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(valid_ticket)))
         .with_ticket_verifier(Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>)
+        .with_allowed_relay_origins(vec![endpoint.relay_url()])
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
     let route = transport
@@ -1857,6 +1866,7 @@ async fn relay_bridge_terminates_live_tunnel_at_min_ticket_or_grant_expiry() {
         let transport = P2pRelayTransport::default()
             .with_ticket_provider(provider)
             .with_ticket_verifier(Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>)
+            .with_allowed_relay_origins(vec![endpoint.relay_url()])
             .with_expected_server_spki(host_id.spki_sha256.clone())
             .with_controller_spki(client_id.spki_sha256.clone());
 
@@ -1923,6 +1933,7 @@ async fn relay_bridge_terminates_live_tunnel_at_min_ticket_or_grant_expiry() {
             .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(ticket)))
             .with_grant_expires_at(grant_deadline)
             .with_ticket_verifier(Arc::clone(&verifier) as Arc<dyn RelayTicketVerifier>)
+            .with_allowed_relay_origins(vec![endpoint.relay_url()])
             .with_expected_server_spki(host_id.spki_sha256.clone())
             .with_controller_spki(client_id.spki_sha256.clone());
 
