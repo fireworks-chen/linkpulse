@@ -4748,11 +4748,11 @@ async fn c13_host_ws_reconnect_reconciles_offline_revoked_assist_and_child_grant
     assert_eq!(revoked_sessions.len(), 2);
     assert!(
         revoked_sessions.contains(&(redeemed1.grant.session_id, Some(ticket1.assist_id))),
-        "offline-revoked primary assist session S1 must be reconciled via SessionGrantRevoked"
+        "offline-revoked primary assist session S1 must be reconciled via SessionGrantRevoked with Some(assist_id)"
     );
     assert!(
-        revoked_sessions.contains(&(child_grant.session_id, Some(ticket1.assist_id))),
-        "offline-revoked secondary child tool grant S2 must be reconciled via SessionGrantRevoked"
+        revoked_sessions.contains(&(child_grant.session_id, None)),
+        "N16: offline-revoked secondary child tool grant S2 must be reconciled via SessionGrantRevoked with assist_id=None"
     );
 
     assert_no_signal(&mut ws_host_reconnected, Duration::from_millis(200)).await;
@@ -4765,4 +4765,426 @@ async fn c13_host_ws_reconnect_reconciles_offline_revoked_assist_and_child_grant
         other => panic!("expected DeviceStateUpdated on ws_other, got {other:?}"),
     }
     assert_no_signal(&mut ws_other, Duration::from_millis(150)).await;
+}
+
+/// N16 regression: revoking ONLY a derived secondary child tool grant `C` via
+/// `POST /api/v1/sessions/{C}/revoke` while the host WS is offline MUST keep parent assist `P`
+/// live, and on host WS reconnect MUST replay:
+/// - `AssistSessionActivated` for live parent `P` (with `assist_id == ticket.assist_id`), AND
+/// - `SessionGrantRevoked { session_id: C, assist_id: None }` (NEVER `Some(parent_assist_id)`!).
+#[tokio::test]
+async fn n16_child_only_revocation_on_reconnect_preserves_none_assist_id_and_live_parent() {
+    use linkpulse_proto::{QualityPreset, ToolPermission};
+
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "n16-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "n16-bob@example.com", "Bob").await;
+
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-n16-host", "N16 Host", true),
+    )
+    .await;
+    let mut ws_other = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-n16-other", "N16 Other", true),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await; // drain ws_other DeviceStateUpdated
+
+    let bob_spki = "spki-1616161616161616161616161616161616161616161616161616161616161616";
+    let assist_perms = SessionPermission {
+        view: true,
+        input: false,
+        tools: ToolPermission {
+            terminal: true,
+            clipboard_read: true,
+            ..ToolPermission::none()
+        },
+    };
+
+    // 1. Create assist ticket, Bob redeems it (parent P is live), Bob creates child tool grant C.
+    let ticket: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-n16-host".to_string()),
+            allowed_permissions: Some(assist_perms),
+            max_duration_secs: Some(600),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let redeemed: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code.clone(),
+            temp_code: ticket.temp_code.clone(),
+            controller_device_id: "dev-bob-n16".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob N16".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let parent_sid = redeemed.grant.session_id;
+
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated {
+            assist_id,
+            session_id,
+            ..
+        } => {
+            assert_eq!(assist_id, ticket.assist_id);
+            assert_eq!(session_id, parent_sid);
+        }
+        other => panic!("expected initial AssistSessionActivated, got {other:?}"),
+    }
+
+    let child_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&bob.access_token)
+        .json(&SessionRequest {
+            target_device_id: "dev-n16-host".to_string(),
+            quality: QualityPreset::Balanced,
+            view_only: false,
+            virtual_display: false,
+            client_width: 1920,
+            client_height: 1080,
+            client_fps: 60,
+            client_cert_pem: None,
+            client_unique_id: Some("bob-uid-n16".to_string()),
+            client_name: Some("Bob N16".to_string()),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+            requested_permissions: Some(SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            })),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_sid = child_grant.session_id;
+    assert_ne!(child_sid, parent_sid);
+
+    // 2. Host disconnects WS (goes offline).
+    ws_host.close(None).await.unwrap();
+    drop(ws_host);
+    let _ = recv_signal(&mut ws_other).await;
+    let _ = recv_signal(&mut ws_other).await;
+
+    // 3. Revoke ONLY child C via POST /api/v1/sessions/{C}/revoke (parent P stays active!).
+    client
+        .post(format!("{http_base}/api/v1/sessions/{child_sid}/revoke"))
+        .bearer_auth(&bob.access_token)
+        .json(&serde_json::json!({ "reason": "child_tool_closed_only" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 4. Host reconnects and sends RegisterDevice -> MUST receive AssistSessionActivated for
+    //    live parent P AND SessionGrantRevoked { session_id: C, assist_id: None } (NEVER Some!).
+    let mut ws_host_reconnected = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-n16-host", "N16 Host", true),
+    )
+    .await;
+
+    match recv_signal(&mut ws_host_reconnected).await {
+        SignalingMessage::AssistSessionActivated {
+            assist_id,
+            session_id,
+            target_device_id,
+            controller_device_id,
+            controller_spki_sha256,
+            allowed_permissions,
+            expires_at,
+        } => {
+            assert_eq!(assist_id, ticket.assist_id);
+            assert_eq!(session_id, parent_sid);
+            assert_eq!(target_device_id, "dev-n16-host");
+            assert_eq!(controller_device_id, "dev-bob-n16");
+            assert_eq!(controller_spki_sha256, bob_spki);
+            assert_eq!(allowed_permissions, assist_perms);
+            assert_eq!(expires_at, redeemed.grant.expires_at);
+        }
+        other => panic!("expected AssistSessionActivated for live parent P, got {other:?}"),
+    }
+
+    match recv_signal(&mut ws_host_reconnected).await {
+        SignalingMessage::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            assist_id,
+            reason,
+        } => {
+            assert_eq!(session_id, child_sid);
+            assert_eq!(target_device_id, "dev-n16-host");
+            assert_eq!(
+                assist_id, None,
+                "N16 VIOLATED: child-only revocation replayed parent assist_id={assist_id:?}!"
+            );
+            assert_eq!(reason.as_deref(), Some("协助授权在主机离线期间已被撤销"));
+        }
+        other => panic!("expected SessionGrantRevoked for child C, got {other:?}"),
+    }
+
+    assert_no_signal(&mut ws_host_reconnected, Duration::from_millis(200)).await;
+
+    // Verify child C is truly revoked (403) while parent P remains live and authorized.
+    let consume_child = client
+        .post(format!("{http_base}/api/v1/sessions/{child_sid}/consume"))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: child_grant.token,
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_child.status(), StatusCode::FORBIDDEN);
+
+    let parent_relay = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&bob.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-n16-host".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            session_id: parent_sid,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        parent_relay.status(),
+        StatusCode::CREATED,
+        "live parent P must remain valid after child-only revocation"
+    );
+}
+
+/// N18 regression: offline revocation reconciliation MUST paginate past the old 128-row cap AND
+/// survive outbound channel backpressure past the 256-slot `WS_OUTBOUND_CHANNEL_CAPACITY` without
+/// silently dropping or duplicating any `SessionGrantRevoked` messages.
+#[tokio::test]
+async fn n18_reconnect_revocation_reconciliation_paginates_past_128_and_survives_backpressure() {
+    use std::collections::HashSet;
+
+    let db = Database::open_in_memory().expect("in-memory sqlite");
+    let state = AppState::new(
+        db.clone(),
+        "test-jwt-secret-key-for-linkpulse-n18".to_string(),
+    );
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve n18 app");
+    });
+
+    let http_base = format!("http://{addr}");
+    let ws_base = format!("ws://{addr}");
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "n18-alice@example.com", "Alice").await;
+
+    // Register host device and an observer device, then take host offline.
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-n18-host", "N18 Backpressure Host", true),
+    )
+    .await;
+    let mut ws_observer = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-n18-observer", "N18 Observer", true),
+    )
+    .await;
+    let _ = recv_signal(&mut ws_host).await; // drain observer DeviceStateUpdated
+
+    // Create 5 grants via real HTTP while host is online, then disconnect host and revoke them
+    // while offline (plus 295 more offline-revoked grants in SQLite = 300 total, strictly
+    // exceeding BOTH the old 128-row DB cap AND the 256-slot WS outbound channel capacity!).
+    let mut expected_revoked: HashSet<Uuid> = HashSet::with_capacity(300);
+    let ctrl_spki = "spki-1818181818181818181818181818181818181818181818181818181818181818";
+    let mut http_grant_ids = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let grant: SessionGrant = client
+            .post(format!("{http_base}/api/v1/sessions"))
+            .bearer_auth(&alice.access_token)
+            .json(&SessionRequest {
+                target_device_id: "dev-n18-host".to_string(),
+                quality: QualityPreset::Balanced,
+                view_only: true,
+                virtual_display: false,
+                client_width: 1920,
+                client_height: 1080,
+                client_fps: 60,
+                client_cert_pem: None,
+                client_unique_id: None,
+                client_name: None,
+                controller_spki_sha256: Some(ctrl_spki.to_string()),
+                requested_permissions: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        http_grant_ids.push(grant.session_id);
+        assert!(expected_revoked.insert(grant.session_id));
+    }
+
+    ws_host.close(None).await.unwrap();
+    drop(ws_host);
+    let _ = recv_signal(&mut ws_observer).await;
+    let _ = recv_signal(&mut ws_observer).await;
+
+    // Revoke the 5 HTTP-created grants while host is offline.
+    for sid in http_grant_ids {
+        client
+            .post(format!("{http_base}/api/v1/sessions/{sid}/revoke"))
+            .bearer_auth(&alice.access_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    // Create the remaining 295 directly in SQLite, including batches sharing identical `expires_at`
+    // across the 128 and 256 page boundaries to exercise deterministic cursor tie-breaking.
+    let now = chrono::Utc::now();
+    let tie_exp_1 = now + chrono::Duration::minutes(10);
+    let tie_exp_2 = now + chrono::Duration::minutes(20);
+    for i in 0..295usize {
+        let sid = Uuid::new_v4();
+        let exp = if (115..145).contains(&i) {
+            tie_exp_1
+        } else if (240..270).contains(&i) {
+            tie_exp_2
+        } else {
+            now + chrono::Duration::seconds(i as i64)
+        };
+        db.insert_session_grant(
+            sid,
+            &alice.user.user_id,
+            "dev-n18-host",
+            &format!("tok-n18-{i}"),
+            Some(ctrl_spki),
+            &SessionPermission::view_only(),
+            None,
+            now - chrono::Duration::minutes(1),
+            exp,
+        )
+        .expect("insert offline grant");
+        db.revoke_session_grant(sid, &alice.user.user_id)
+            .expect("revoke offline grant");
+        assert!(expected_revoked.insert(sid));
+    }
+    assert_eq!(expected_revoked.len(), 300);
+
+    // Reconnect host on `/ws/v1/signal` and send RegisterDevice.
+    let mut req = format!("{ws_base}/ws/v1/signal")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", alice.access_token)).unwrap(),
+    );
+    let (mut ws_reconnected, _) = connect_async(req).await.expect("ws reconnect");
+    let _ = recv_signal(&mut ws_reconnected).await; // initial Snapshot
+
+    ws_reconnected
+        .send(Message::Text(
+            serde_json::to_string(&SignalingMessage::RegisterDevice {
+                device: sample_device("dev-n18-host", "N18 Backpressure Host", true),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Deliberate brief reader pause so the server fills the 256-slot outbound WS channel and
+    // exercises real backpressure in `enqueue_signal_reliable` before draining.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut seen_device_updated = false;
+    let mut seen_refreshed_snapshot = false;
+    let mut received_revoked: HashSet<Uuid> = HashSet::with_capacity(300);
+    let mut total_revoked_frames = 0usize;
+
+    let drain_fut = async {
+        while total_revoked_frames < 300 || !seen_device_updated || !seen_refreshed_snapshot {
+            match recv_signal(&mut ws_reconnected).await {
+                SignalingMessage::DeviceStateUpdated { device } => {
+                    assert_eq!(device.device_id, "dev-n18-host");
+                    seen_device_updated = true;
+                }
+                SignalingMessage::Snapshot { .. } => {
+                    seen_refreshed_snapshot = true;
+                }
+                SignalingMessage::SessionGrantRevoked {
+                    session_id,
+                    target_device_id,
+                    assist_id,
+                    reason,
+                } => {
+                    assert_eq!(target_device_id, "dev-n18-host");
+                    assert_eq!(assist_id, None);
+                    assert_eq!(reason.as_deref(), Some("协助授权在主机离线期间已被撤销"));
+                    total_revoked_frames += 1;
+                    assert!(
+                        received_revoked.insert(session_id),
+                        "N18 VIOLATED: duplicate SessionGrantRevoked for session_id={session_id}"
+                    );
+                }
+                other => panic!("unexpected signaling message during N18 reconnect drain: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), drain_fut)
+        .await
+        .expect("timed out draining all 300 reconciled SessionGrantRevoked frames");
+
+    assert_eq!(total_revoked_frames, 300);
+    assert_eq!(
+        received_revoked, expected_revoked,
+        "N18 VIOLATED: reconciled revocation set must match all 300 offline-revoked grants with zero drops"
+    );
+    assert_no_signal(&mut ws_reconnected, Duration::from_millis(200)).await;
+
+    server_task.abort();
 }

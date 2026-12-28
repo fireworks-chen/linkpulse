@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration as StdDuration,
@@ -89,6 +89,15 @@ pub struct RevokedHostedAssistSession {
     pub session_id: Uuid,
     pub target_device_id: String,
     pub assist_id: Option<Uuid>,
+}
+
+/// Deterministic keyset pagination cursor for replaying offline-revoked hosted sessions
+/// in total order `(expires_at ASC, session_id ASC)` across `session_grants` and orphan
+/// `assist_tickets` rows (N18).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RevocationReplayCursor {
+    pub expires_at: DateTime<Utc>,
+    pub session_id: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +260,15 @@ impl Database {
             [],
         )
         .map_err(|err| ApiError::Database(format!("create parent index failed: {err}")))?;
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_session_grants_target_owner_exp
+             ON session_grants(target_device_id, user_id, expires_at, session_id)",
+            [],
+        )
+        .map_err(|err| {
+            ApiError::Database(format!("create target_owner_exp index failed: {err}"))
+        })?;
 
         let generated_instance_id = Uuid::new_v4().to_string();
         conn.execute(
@@ -1377,12 +1395,14 @@ impl Database {
     }
 
     /// Lists recently revoked hosted session grants targeting `target_device_id` whose
-    /// `expires_at >= now - lookback`, ordered most recent first and capped at `limit` (C13).
+    /// `expires_at >= now - lookback`, ordered deterministically by `(expires_at ASC, session_id ASC)`
+    /// and capped at `limit` (C13 + N16 + N18).
     ///
-    /// Covers root assist grants, derived child secondary tool grants (`parent_session_id IS NOT
-    /// NULL`), and direct revoked `session_grants` rows for `target_device_id`. Joins
-    /// `assist_tickets` when present to populate `assist_id`, and gracefully returns `Ok(vec![])`
-    /// if `session_grants` (or `assist_tickets`) has not been initialized yet.
+    /// Covers root assist grants (`parent_session_id IS NULL`, with `assist_id = Some(...)` joined
+    /// strictly on `t.grant_session_id = g.session_id`), derived child secondary tool grants
+    /// (`parent_session_id IS NOT NULL`, ALWAYS with `assist_id = None` so child-only revocation
+    /// never tears down a still-live parent assist session), direct revoked `session_grants` rows,
+    /// and orphan revoked `assist_tickets` whose `session_grants` row was already swept.
     pub fn list_recently_revoked_hosted_assist_sessions(
         &self,
         target_device_id: &str,
@@ -1390,17 +1410,19 @@ impl Database {
         lookback: chrono::Duration,
         limit: usize,
     ) -> Result<Vec<RevokedHostedAssistSession>, ApiError> {
-        self.list_recently_revoked_hosted_assist_sessions_inner(
+        let (items, _) = self.list_recently_revoked_hosted_assist_sessions_page_inner(
             None,
             target_device_id,
             now,
             lookback,
             limit,
-        )
+            None,
+        )?;
+        Ok(items)
     }
 
     /// Tenant-scoped variant of [`Self::list_recently_revoked_hosted_assist_sessions`] restricted
-    /// to grants owned by `owner_user_id`, used during WebSocket `RegisterDevice` reconciliation.
+    /// to grants owned by `owner_user_id`.
     pub fn list_recently_revoked_hosted_assist_sessions_for_owner(
         &self,
         owner_user_id: &str,
@@ -1409,25 +1431,53 @@ impl Database {
         lookback: chrono::Duration,
         limit: usize,
     ) -> Result<Vec<RevokedHostedAssistSession>, ApiError> {
-        self.list_recently_revoked_hosted_assist_sessions_inner(
+        let (items, _) = self.list_recently_revoked_hosted_assist_sessions_page_inner(
             Some(owner_user_id),
             target_device_id,
             now,
             lookback,
             limit,
+            None,
+        )?;
+        Ok(items)
+    }
+
+    /// Keyset-paginated, tenant-scoped revocation reconciliation query ordered deterministically
+    /// by `(expires_at ASC, session_id ASC)` across BOTH `session_grants` and orphan revoked
+    /// `assist_tickets` rows (N16 + N18).
+    ///
+    /// Returns `(page_items, next_cursor)`. Callers iterate until `next_cursor` is `None` to
+    /// reconcile every offline revocation without 128-row truncation or duplicates.
+    pub fn list_recently_revoked_hosted_assist_sessions_page_for_owner(
+        &self,
+        owner_user_id: &str,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+        lookback: chrono::Duration,
+        page_size: usize,
+        after_cursor: Option<&RevocationReplayCursor>,
+    ) -> Result<(Vec<RevokedHostedAssistSession>, Option<RevocationReplayCursor>), ApiError> {
+        self.list_recently_revoked_hosted_assist_sessions_page_inner(
+            Some(owner_user_id),
+            target_device_id,
+            now,
+            lookback,
+            page_size,
+            after_cursor,
         )
     }
 
-    fn list_recently_revoked_hosted_assist_sessions_inner(
+    fn list_recently_revoked_hosted_assist_sessions_page_inner(
         &self,
         owner_user_id: Option<&str>,
         target_device_id: &str,
         now: DateTime<Utc>,
         lookback: chrono::Duration,
-        limit: usize,
-    ) -> Result<Vec<RevokedHostedAssistSession>, ApiError> {
-        if limit == 0 {
-            return Ok(Vec::new());
+        page_size: usize,
+        after_cursor: Option<&RevocationReplayCursor>,
+    ) -> Result<(Vec<RevokedHostedAssistSession>, Option<RevocationReplayCursor>), ApiError> {
+        if page_size == 0 {
+            return Ok((Vec::new(), None));
         }
 
         let conn = self
@@ -1445,7 +1495,7 @@ impl Database {
             .map_err(|err| ApiError::Database(err.to_string()))?
             .is_some();
         if !has_grants_table {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
 
         let has_assist_table = conn
@@ -1459,224 +1509,200 @@ impl Database {
             .is_some();
 
         let cutoff = now - lookback.max(chrono::Duration::zero());
-        let mut by_session: HashMap<
-            Uuid,
-            (DateTime<Utc>, DateTime<Utc>, RevokedHostedAssistSession),
-        > = HashMap::new();
+        let cutoff_str = cutoff.to_rfc3339();
+        let cursor_expires_str = after_cursor.map(|c| c.expires_at.to_rfc3339());
+        let cursor_sid_str = after_cursor.map(|c| c.session_id.to_string());
+        let fetch_limit = i64::try_from(page_size.saturating_add(1)).unwrap_or(i64::MAX);
 
-        let mut record_candidate = |session_id_raw: String,
-                                    device_id: String,
-                                    assist_id_opt: Option<String>,
-                                    expires_raw: String,
-                                    created_raw: String,
-                                    revoked_at_opt: Option<String>,
-                                    is_orphan_ticket: bool| {
+        let sql = if has_assist_table {
+            "WITH candidates AS (
+                SELECT g.session_id AS session_id,
+                       g.target_device_id AS target_device_id,
+                       CASE
+                           WHEN g.parent_session_id IS NULL THEN (
+                               SELECT t.assist_id
+                               FROM assist_tickets t
+                               WHERE t.owner_user_id = g.user_id
+                                 AND t.device_id = g.target_device_id
+                                 AND t.grant_session_id = g.session_id
+                               ORDER BY t.revoked DESC, t.created_at DESC
+                               LIMIT 1
+                           )
+                           ELSE NULL
+                       END AS assist_id,
+                       g.expires_at AS expires_at
+                FROM session_grants g
+                WHERE g.target_device_id = ?1
+                  AND (?2 IS NULL OR g.user_id = ?2)
+                  AND g.session_id != '00000000-0000-0000-0000-000000000000'
+                  AND (
+                        g.expires_at >= ?3
+                        OR (
+                            g.parent_session_id IS NULL
+                            AND EXISTS (
+                                SELECT 1
+                                FROM assist_tickets t
+                                WHERE t.owner_user_id = g.user_id
+                                  AND t.device_id = g.target_device_id
+                                  AND t.grant_session_id = g.session_id
+                                  AND t.revoked = 1
+                                  AND COALESCE(t.revoked_at, t.expires_at) >= ?3
+                            )
+                        )
+                      )
+                  AND (
+                        g.revoked = 1
+                        OR (
+                            g.parent_session_id IS NULL
+                            AND EXISTS (
+                                SELECT 1
+                                FROM assist_tickets t
+                                WHERE t.owner_user_id = g.user_id
+                                  AND t.device_id = g.target_device_id
+                                  AND t.grant_session_id = g.session_id
+                                  AND t.revoked = 1
+                            )
+                        )
+                        OR (
+                            g.parent_session_id IS NOT NULL
+                            AND (
+                                EXISTS (
+                                    SELECT 1
+                                    FROM session_grants p
+                                    WHERE p.session_id = g.parent_session_id
+                                      AND p.user_id = g.user_id
+                                      AND p.revoked = 1
+                                )
+                                OR EXISTS (
+                                    SELECT 1
+                                    FROM assist_tickets pt
+                                    WHERE pt.owner_user_id = g.user_id
+                                      AND pt.device_id = g.target_device_id
+                                      AND pt.grant_session_id = g.parent_session_id
+                                      AND pt.revoked = 1
+                                )
+                            )
+                        )
+                      )
+                UNION ALL
+                SELECT t.grant_session_id AS session_id,
+                       MAX(t.device_id) AS target_device_id,
+                       MAX(t.assist_id) AS assist_id,
+                       MAX(t.expires_at) AS expires_at
+                FROM assist_tickets t
+                WHERE t.device_id = ?1
+                  AND (?2 IS NULL OR t.owner_user_id = ?2)
+                  AND t.revoked = 1
+                  AND t.grant_session_id IS NOT NULL
+                  AND t.grant_session_id != ''
+                  AND t.grant_session_id != '00000000-0000-0000-0000-000000000000'
+                  AND COALESCE(t.revoked_at, t.expires_at) >= ?3
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM session_grants g
+                      WHERE g.session_id = t.grant_session_id
+                  )
+                GROUP BY t.grant_session_id
+            )
+            SELECT session_id, target_device_id, assist_id, expires_at
+            FROM candidates
+            WHERE (?4 IS NULL OR expires_at > ?4 OR (expires_at = ?4 AND session_id > ?5))
+            ORDER BY expires_at ASC, session_id ASC
+            LIMIT ?6"
+        } else {
+            "SELECT g.session_id AS session_id,
+                    g.target_device_id AS target_device_id,
+                    NULL AS assist_id,
+                    g.expires_at AS expires_at
+             FROM session_grants g
+             WHERE g.target_device_id = ?1
+               AND (?2 IS NULL OR g.user_id = ?2)
+               AND g.session_id != '00000000-0000-0000-0000-000000000000'
+               AND g.expires_at >= ?3
+               AND (
+                     g.revoked = 1
+                     OR (
+                         g.parent_session_id IS NOT NULL
+                         AND EXISTS (
+                             SELECT 1
+                             FROM session_grants p
+                             WHERE p.session_id = g.parent_session_id
+                               AND p.user_id = g.user_id
+                               AND p.revoked = 1
+                         )
+                     )
+                   )
+               AND (?4 IS NULL OR g.expires_at > ?4 OR (g.expires_at = ?4 AND g.session_id > ?5))
+             ORDER BY g.expires_at ASC, g.session_id ASC
+             LIMIT ?6"
+        };
+
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let raw_rows: Vec<(String, String, Option<String>, String)> = stmt
+            .query_map(
+                params![
+                    target_device_id,
+                    owner_user_id,
+                    cutoff_str,
+                    cursor_expires_str,
+                    cursor_sid_str,
+                    fetch_limit,
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let has_more = raw_rows.len() > page_size;
+        let mut items = Vec::with_capacity(raw_rows.len().min(page_size));
+        let mut last_cursor: Option<RevocationReplayCursor> = None;
+
+        for (session_id_raw, device_id, assist_id_opt, expires_raw) in
+            raw_rows.into_iter().take(page_size)
+        {
             let Ok(session_id) = Uuid::parse_str(&session_id_raw) else {
-                return;
+                continue;
             };
             if session_id.is_nil() {
-                return;
+                continue;
             }
             let Ok(expires_at) = DateTime::parse_from_rfc3339(&expires_raw)
                 .map(|dt| dt.with_timezone(&Utc))
             else {
-                return;
+                continue;
             };
-            let created_at = DateTime::parse_from_rfc3339(&created_raw)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or(expires_at);
-            let revoked_at = revoked_at_opt
-                .as_deref()
-                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-
-            if is_orphan_ticket {
-                let window_ts = revoked_at.unwrap_or(expires_at);
-                if window_ts < cutoff {
-                    return;
-                }
-            } else if expires_at < cutoff {
-                return;
+            let row_cursor = RevocationReplayCursor {
+                expires_at,
+                session_id,
+            };
+            if after_cursor.is_some_and(|prev| &row_cursor <= prev) {
+                continue;
             }
-
             let assist_id = assist_id_opt
                 .as_deref()
                 .and_then(|raw| Uuid::parse_str(raw).ok())
                 .filter(|id| !id.is_nil());
-            let recency_ts = revoked_at.unwrap_or(created_at);
-            let item = RevokedHostedAssistSession {
+            items.push(RevokedHostedAssistSession {
                 session_id,
                 target_device_id: device_id,
                 assist_id,
-            };
-
-            match by_session.get_mut(&session_id) {
-                Some((existing_recency, existing_exp, existing_item)) => {
-                    if existing_item.assist_id.is_none() && item.assist_id.is_some() {
-                        existing_item.assist_id = item.assist_id;
-                    }
-                    if recency_ts > *existing_recency {
-                        *existing_recency = recency_ts;
-                    }
-                    if expires_at > *existing_exp {
-                        *existing_exp = expires_at;
-                    }
-                }
-                None => {
-                    by_session.insert(session_id, (recency_ts, expires_at, item));
-                }
-            }
-        };
-
-        if has_assist_table {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT g.session_id,
-                            g.target_device_id,
-                            t.assist_id,
-                            g.expires_at,
-                            g.created_at,
-                            t.revoked_at
-                     FROM session_grants g
-                     LEFT JOIN assist_tickets t
-                       ON t.owner_user_id = g.user_id
-                      AND t.device_id = g.target_device_id
-                      AND (
-                            t.grant_session_id = g.session_id
-                            OR (g.parent_session_id IS NOT NULL AND t.grant_session_id = g.parent_session_id)
-                          )
-                     WHERE g.target_device_id = ?1
-                       AND (?2 IS NULL OR g.user_id = ?2)
-                       AND (
-                            g.revoked = 1
-                            OR COALESCE(t.revoked, 0) = 1
-                            OR (
-                                g.parent_session_id IS NOT NULL
-                                AND EXISTS (
-                                    SELECT 1
-                                    FROM session_grants p
-                                    WHERE p.session_id = g.parent_session_id
-                                      AND p.user_id = g.user_id
-                                      AND p.revoked = 1
-                                )
-                            )
-                          )",
-                )
-                .map_err(|err| ApiError::Database(err.to_string()))?;
-
-            let rows = stmt
-                .query_map(params![target_device_id, owner_user_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                    ))
-                })
-                .map_err(|err| ApiError::Database(err.to_string()))?;
-
-            for row in rows {
-                let (sid, dev, aid, exp, created, rev_at) =
-                    row.map_err(|err| ApiError::Database(err.to_string()))?;
-                record_candidate(sid, dev, aid, exp, created, rev_at, false);
-            }
-
-            // Also reconcile revoked assist tickets whose expired `session_grants` row was already
-            // swept by periodic cleanup, as long as the revocation itself is within `lookback`.
-            let mut orphan_stmt = conn
-                .prepare(
-                    "SELECT t.grant_session_id,
-                            t.device_id,
-                            t.assist_id,
-                            t.expires_at,
-                            t.created_at,
-                            t.revoked_at
-                     FROM assist_tickets t
-                     WHERE t.device_id = ?1
-                       AND (?2 IS NULL OR t.owner_user_id = ?2)
-                       AND t.revoked = 1
-                       AND t.grant_session_id IS NOT NULL
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM session_grants g
-                           WHERE g.session_id = t.grant_session_id
-                       )",
-                )
-                .map_err(|err| ApiError::Database(err.to_string()))?;
-
-            let orphan_rows = orphan_stmt
-                .query_map(params![target_device_id, owner_user_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                    ))
-                })
-                .map_err(|err| ApiError::Database(err.to_string()))?;
-
-            for row in orphan_rows {
-                let (sid, dev, aid, exp, created, rev_at) =
-                    row.map_err(|err| ApiError::Database(err.to_string()))?;
-                record_candidate(sid, dev, aid, exp, created, rev_at, true);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT g.session_id,
-                            g.target_device_id,
-                            g.expires_at,
-                            g.created_at
-                     FROM session_grants g
-                     WHERE g.target_device_id = ?1
-                       AND (?2 IS NULL OR g.user_id = ?2)
-                       AND (
-                            g.revoked = 1
-                            OR (
-                                g.parent_session_id IS NOT NULL
-                                AND EXISTS (
-                                    SELECT 1
-                                    FROM session_grants p
-                                    WHERE p.session_id = g.parent_session_id
-                                      AND p.user_id = g.user_id
-                                      AND p.revoked = 1
-                                )
-                            )
-                          )",
-                )
-                .map_err(|err| ApiError::Database(err.to_string()))?;
-
-            let rows = stmt
-                .query_map(params![target_device_id, owner_user_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|err| ApiError::Database(err.to_string()))?;
-
-            for row in rows {
-                let (sid, dev, exp, created) =
-                    row.map_err(|err| ApiError::Database(err.to_string()))?;
-                record_candidate(sid, dev, None, exp, created, None, false);
-            }
+            });
+            last_cursor = Some(row_cursor);
         }
 
-        let mut ranked: Vec<(DateTime<Utc>, DateTime<Utc>, RevokedHostedAssistSession)> =
-            by_session.into_values().collect();
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.session_id.cmp(&a.2.session_id))
-        });
-        ranked.truncate(limit);
-        Ok(ranked.into_iter().map(|(_, _, item)| item).collect())
+        let next_cursor = if has_more { last_cursor } else { None };
+        Ok((items, next_cursor))
     }
 
     pub fn get_session_grant(
@@ -3385,8 +3411,10 @@ mod tests {
                 .unwrap();
         }
 
-        // Tenant-scoped query for Alice returns root, child (both with Some(assist_id)), and
-        // direct_revoked_sid (assist_id=None), EXCLUDING active_sid, stale_sid, and bob_same_dev_sid.
+        // Tenant-scoped query for Alice returns direct_revoked_sid (expires_at = +30m, assist_id=None),
+        // root_sid (expires_at = +40m, assist_id=Some(assist_id)), and child_sid (expires_at = +40m,
+        // N16: ALWAYS assist_id=None!), ordered deterministically by (expires_at ASC, session_id ASC),
+        // EXCLUDING active_sid, stale_sid, and bob_same_dev_sid.
         let alice_revoked = db
             .list_recently_revoked_hosted_assist_sessions_for_owner(
                 &alice.user_id,
@@ -3397,13 +3425,21 @@ mod tests {
             )
             .expect("list alice revoked");
         assert_eq!(alice_revoked.len(), 3);
-        // Most recent first: root & child (revoked_at = now - 2m) come before direct (created_at = now - 30m).
-        assert_eq!(alice_revoked[2].session_id, direct_revoked_sid);
-        assert_eq!(alice_revoked[2].assist_id, None);
-        let top_two_sids: Vec<Uuid> = alice_revoked[..2].iter().map(|r| r.session_id).collect();
-        assert!(top_two_sids.contains(&root_sid));
-        assert!(top_two_sids.contains(&child_sid));
-        assert!(alice_revoked[..2].iter().all(|r| r.assist_id == Some(assist_id)));
+        assert_eq!(alice_revoked[0].session_id, direct_revoked_sid);
+        assert_eq!(alice_revoked[0].assist_id, None);
+        let root_item = alice_revoked
+            .iter()
+            .find(|r| r.session_id == root_sid)
+            .expect("root_sid must be included");
+        assert_eq!(root_item.assist_id, Some(assist_id));
+        let child_item = alice_revoked
+            .iter()
+            .find(|r| r.session_id == child_sid)
+            .expect("child_sid must be included");
+        assert_eq!(
+            child_item.assist_id, None,
+            "N16: child secondary tool grants must ALWAYS have assist_id = None"
+        );
         assert!(!alice_revoked.iter().any(|r| r.session_id == active_sid));
         assert!(!alice_revoked.iter().any(|r| r.session_id == stale_sid));
         assert!(!alice_revoked.iter().any(|r| r.session_id == bob_same_dev_sid));
@@ -3436,5 +3472,356 @@ mod tests {
             .list_recently_revoked_hosted_assist_sessions("dev-c13-unit", now, lookback, 128)
             .expect("graceful empty list when session_grants is absent");
         assert!(after_drop.is_empty());
+    }
+
+    #[test]
+    fn n16_child_only_revocation_returns_none_assist_id_and_preserves_live_parent_and_orphan_ticket()
+    {
+        use chrono::Duration;
+        use linkpulse_proto::ToolPermission;
+
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let now = Utc::now();
+        let lookback = Duration::hours(24);
+        let alice = db
+            .create_user("n16-unit-alice@example.com", "Alice", "hash")
+            .expect("create alice");
+        let bob = db
+            .create_user("n16-unit-bob@example.com", "Bob", "hash")
+            .expect("create bob");
+        let spki = "spki-1616161616161616161616161616161616161616161616161616161616161616";
+
+        let live_assist_id = Uuid::new_v4();
+        let live_parent_sid = Uuid::new_v4();
+        let revoked_child_sid = Uuid::new_v4();
+        let orphan_assist_id = Uuid::new_v4();
+        let orphan_root_sid = Uuid::new_v4();
+
+        db.insert_session_grant_with_redeemer(
+            live_parent_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            "dev-n16-unit",
+            "tok-live-parent",
+            Some(spki),
+            &SessionPermission {
+                view: true,
+                input: false,
+                tools: ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                },
+            },
+            Some("dev-bob"),
+            now - Duration::minutes(10),
+            now + Duration::minutes(50),
+        )
+        .expect("insert live parent");
+        db.insert_session_grant_with_parent(
+            revoked_child_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            Some(live_parent_sid),
+            "dev-n16-unit",
+            "tok-revoked-child",
+            Some(spki),
+            &SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            Some("dev-bob"),
+            now - Duration::minutes(8),
+            now + Duration::minutes(50),
+        )
+        .expect("insert child");
+
+        // Revoke ONLY child; parent remains live.
+        db.revoke_session_grant_with_children(revoked_child_sid, &bob.user_id)
+            .expect("revoke child only");
+
+        {
+            let conn = db.shared_connection();
+            let guard = conn.lock().unwrap();
+            guard
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS assist_tickets (
+                        assist_id TEXT PRIMARY KEY,
+                        owner_user_id TEXT NOT NULL,
+                        device_id TEXT NOT NULL,
+                        nine_digit_code TEXT NOT NULL,
+                        temp_code_hash TEXT NOT NULL,
+                        allowed_permissions_json TEXT NOT NULL,
+                        max_duration_secs INTEGER NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'pending',
+                        revoked INTEGER NOT NULL DEFAULT 0,
+                        grant_session_id TEXT,
+                        redeemed_by_user_id TEXT,
+                        controller_device_id TEXT,
+                        controller_spki_sha256 TEXT,
+                        controller_name TEXT,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        redeemed_at TEXT,
+                        revoked_at TEXT
+                    );",
+                )
+                .unwrap();
+            // Active parent assist ticket linked to live_parent_sid.
+            guard
+                .execute(
+                    "INSERT INTO assist_tickets (
+                        assist_id, owner_user_id, device_id, nine_digit_code, temp_code_hash,
+                        allowed_permissions_json, max_duration_secs, state, revoked,
+                        grant_session_id, controller_device_id, controller_spki_sha256,
+                        created_at, expires_at, redeemed_at
+                    ) VALUES (?1, ?2, ?3, '111222333', 'hash1', '{\"view\":true,\"input\":false}', 3600, 'active', 0, ?4, 'dev-bob', ?5, ?6, ?7, ?6)",
+                    params![
+                        live_assist_id.to_string(),
+                        alice.user_id,
+                        "dev-n16-unit",
+                        live_parent_sid.to_string(),
+                        spki,
+                        (now - Duration::minutes(10)).to_rfc3339(),
+                        (now + Duration::minutes(50)).to_rfc3339(),
+                    ],
+                )
+                .unwrap();
+            // Swept orphan revoked assist ticket (no session_grants row exists for orphan_root_sid).
+            guard
+                .execute(
+                    "INSERT INTO assist_tickets (
+                        assist_id, owner_user_id, device_id, nine_digit_code, temp_code_hash,
+                        allowed_permissions_json, max_duration_secs, state, revoked,
+                        grant_session_id, created_at, expires_at, revoked_at
+                    ) VALUES (?1, ?2, ?3, '444555666', 'hash2', '{}', 3600, 'revoked', 1, ?4, ?5, ?6, ?7)",
+                    params![
+                        orphan_assist_id.to_string(),
+                        alice.user_id,
+                        "dev-n16-unit",
+                        orphan_root_sid.to_string(),
+                        (now - Duration::hours(2)).to_rfc3339(),
+                        (now - Duration::hours(1)).to_rfc3339(),
+                        (now - Duration::minutes(3)).to_rfc3339(),
+                    ],
+                )
+                .unwrap();
+        }
+
+        let active = db
+            .list_active_hosted_assist_activations(&alice.user_id, "dev-n16-unit", now)
+            .expect("list active activations");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].assist_id, live_assist_id);
+        assert_eq!(active[0].session_id, live_parent_sid);
+
+        let (revoked, next_cursor) = db
+            .list_recently_revoked_hosted_assist_sessions_page_for_owner(
+                &alice.user_id,
+                "dev-n16-unit",
+                now,
+                lookback,
+                128,
+                None,
+            )
+            .expect("list revoked page");
+        assert!(next_cursor.is_none());
+        assert_eq!(
+            revoked,
+            vec![
+                RevokedHostedAssistSession {
+                    session_id: orphan_root_sid,
+                    target_device_id: "dev-n16-unit".to_string(),
+                    assist_id: Some(orphan_assist_id),
+                },
+                RevokedHostedAssistSession {
+                    session_id: revoked_child_sid,
+                    target_device_id: "dev-n16-unit".to_string(),
+                    assist_id: None,
+                },
+            ],
+            "child-only revocation MUST carry assist_id=None while orphan revoked root ticket keeps Some(assist_id)"
+        );
+    }
+
+    #[test]
+    fn n18_revocation_replay_keyset_pagination_covers_all_rows_including_ties_and_orphans() {
+        use chrono::Duration;
+
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let now = Utc::now();
+        let lookback = Duration::hours(24);
+        let alice = db
+            .create_user("n18-page-alice@example.com", "Alice", "hash")
+            .expect("create alice");
+        let bob = db
+            .create_user("n18-page-bob@example.com", "Bob", "hash")
+            .expect("create bob");
+        let spki = "spki-1818181818181818181818181818181818181818181818181818181818181818";
+
+        let mut expected: Vec<(DateTime<Utc>, Uuid, Option<Uuid>)> = Vec::new();
+        let shared_tie_exp = now + Duration::minutes(15);
+
+        // 270 revoked grants for Alice: 50 share identical expires_at to test tie-breaking across
+        // page boundaries, 220 have distinct expires_at values.
+        for i in 0..270usize {
+            let sid = Uuid::new_v4();
+            let exp = if (100..150).contains(&i) {
+                shared_tie_exp
+            } else {
+                now + Duration::seconds(i as i64)
+            };
+            db.insert_session_grant(
+                sid,
+                &alice.user_id,
+                "dev-n18-page",
+                &format!("tok-{i}"),
+                Some(spki),
+                &SessionPermission::view_only(),
+                None,
+                now - Duration::minutes(1),
+                exp,
+            )
+            .expect("insert grant");
+            db.revoke_session_grant(sid, &alice.user_id)
+                .expect("revoke grant");
+            expected.push((exp, sid, None));
+        }
+
+        // Noise rows that MUST be excluded: active Alice grant, stale Alice grant, Bob grant.
+        db.insert_session_grant(
+            Uuid::new_v4(),
+            &alice.user_id,
+            "dev-n18-page",
+            "tok-active",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now,
+            now + Duration::minutes(30),
+        )
+        .unwrap();
+        let stale_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            stale_sid,
+            &alice.user_id,
+            "dev-n18-page",
+            "tok-stale",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now - Duration::hours(30),
+            now - Duration::hours(25),
+        )
+        .unwrap();
+        db.revoke_session_grant(stale_sid, &alice.user_id).unwrap();
+        let bob_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            bob_sid,
+            &bob.user_id,
+            "dev-n18-page",
+            "tok-bob",
+            Some(spki),
+            &SessionPermission::view_only(),
+            None,
+            now,
+            now + Duration::minutes(10),
+        )
+        .unwrap();
+        db.revoke_session_grant(bob_sid, &bob.user_id).unwrap();
+
+        // Add 5 swept orphan revoked assist_tickets rows for Alice (total expected = 275).
+        {
+            let conn = db.shared_connection();
+            let guard = conn.lock().unwrap();
+            guard
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS assist_tickets (
+                        assist_id TEXT PRIMARY KEY,
+                        owner_user_id TEXT NOT NULL,
+                        device_id TEXT NOT NULL,
+                        nine_digit_code TEXT NOT NULL,
+                        temp_code_hash TEXT NOT NULL,
+                        allowed_permissions_json TEXT NOT NULL,
+                        max_duration_secs INTEGER NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'pending',
+                        revoked INTEGER NOT NULL DEFAULT 0,
+                        grant_session_id TEXT,
+                        redeemed_by_user_id TEXT,
+                        controller_device_id TEXT,
+                        controller_spki_sha256 TEXT,
+                        controller_name TEXT,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL,
+                        redeemed_at TEXT,
+                        revoked_at TEXT
+                    );",
+                )
+                .unwrap();
+            for j in 0..5usize {
+                let orphan_aid = Uuid::new_v4();
+                let orphan_sid = Uuid::new_v4();
+                let orphan_exp = if j == 2 {
+                    shared_tie_exp
+                } else {
+                    now + Duration::seconds((j as i64) * 50)
+                };
+                guard
+                    .execute(
+                        "INSERT INTO assist_tickets (
+                            assist_id, owner_user_id, device_id, nine_digit_code, temp_code_hash,
+                            allowed_permissions_json, max_duration_secs, state, revoked,
+                            grant_session_id, created_at, expires_at, revoked_at
+                        ) VALUES (?1, ?2, ?3, ?4, 'hash', '{}', 3600, 'revoked', 1, ?5, ?6, ?7, ?8)",
+                        params![
+                            orphan_aid.to_string(),
+                            alice.user_id,
+                            "dev-n18-page",
+                            format!("90000000{j}"),
+                            orphan_sid.to_string(),
+                            (now - Duration::minutes(5)).to_rfc3339(),
+                            orphan_exp.to_rfc3339(),
+                            (now - Duration::minutes(1)).to_rfc3339(),
+                        ],
+                    )
+                    .unwrap();
+                expected.push((orphan_exp, orphan_sid, Some(orphan_aid)));
+            }
+        }
+
+        expected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let expected_pairs: Vec<(Uuid, Option<Uuid>)> =
+            expected.iter().map(|(_, sid, aid)| (*sid, *aid)).collect();
+
+        // Test both non-exact-divisor page_size (64 -> 5 pages) and exact divisor (55 -> 5 pages).
+        for (page_size, expected_pages) in [(64usize, 5usize), (55usize, 5usize), (128usize, 3usize)]
+        {
+            let mut cursor = None;
+            let mut collected = Vec::new();
+            let mut pages = 0usize;
+            loop {
+                let (page, next) = db
+                    .list_recently_revoked_hosted_assist_sessions_page_for_owner(
+                        &alice.user_id,
+                        "dev-n18-page",
+                        now,
+                        lookback,
+                        page_size,
+                        cursor.as_ref(),
+                    )
+                    .expect("fetch revocation page");
+                pages += 1;
+                assert!(page.len() <= page_size);
+                collected.extend(page.into_iter().map(|r| (r.session_id, r.assist_id)));
+                match next {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            assert_eq!(pages, expected_pages, "page_size={page_size}");
+            assert_eq!(
+                collected, expected_pairs,
+                "page_size={page_size} must yield exact deterministic total order with zero drops/duplicates"
+            );
+        }
     }
 }
