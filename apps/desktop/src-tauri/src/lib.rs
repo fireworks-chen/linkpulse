@@ -1749,6 +1749,7 @@ fn resolve_engine_config(app: &tauri::App) -> EngineConfig {
         .unwrap_or_else(|| std::env::temp_dir().join("linkpulse-desktop"));
 
     let mut config = EngineConfig::new(data_dir);
+    config.auth_policy = RemoteAuthPolicy::SameAccountPreferred;
     config.server_url_override = std::env::var("LINKPULSE_SERVER_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());

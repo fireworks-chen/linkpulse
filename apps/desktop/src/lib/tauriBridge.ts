@@ -601,7 +601,7 @@ let browserHostStatus: HostRuntimeStatus = {
     tools: { ...DEFAULT_TOOL_CAPABILITIES },
   },
 };
-let browserAuthPolicy: RemoteAuthPolicy = "lan_local_trust";
+let browserAuthPolicy: RemoteAuthPolicy = "same_account_preferred";
 let browserQualityPreset: QualityPreset = "original";
 let browserActiveSession: NativeSessionDescriptor | null = null;
 let browserTrustedClients: PairedEngineClient[] = [
@@ -695,7 +695,7 @@ export function resetBrowserPreviewState(): void {
     },
     updated_at: new Date().toISOString(),
   };
-  browserAuthPolicy = "lan_local_trust";
+  browserAuthPolicy = "same_account_preferred";
   browserQualityPreset = "original";
   browserActiveSession = null;
   browserPortRules = {};

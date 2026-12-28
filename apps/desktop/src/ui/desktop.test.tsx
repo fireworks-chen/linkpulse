@@ -1222,7 +1222,7 @@ describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts
     expect(html).toContain("前往开启辅助功能权限");
   });
 
-  it("③ Trusted clients/hosts revocation & ⑥ 3-tier RemoteAuthPolicy render in SettingsPage(security)", () => {
+  it("③ Minimal UU TrustedDevices card renders in SettingsPage(security) while hiding policy/diagnostics/TCC/extra-permission clutter", () => {
     expect(AUTH_POLICY_OPTIONS.map((o) => o.value)).toEqual([
       "lan_local_trust",
       "same_account_preferred",
@@ -1236,19 +1236,18 @@ describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts
       })
     );
 
-    // ③ Trusted clients & hosts revocation surface
-    expect(securityHtml).toContain("已信任设备管理");
+    // Clean UU TrustedDevices card (device name + 解除信任 only, zero extra permissions)
+    expect(securityHtml).toContain("已信任设备");
     expect(securityHtml).toContain("MacBook Pro");
     expect(securityHtml).toContain("解除信任");
-    expect(securityHtml).toContain("主力工作站");
-    expect(securityHtml).toContain("移除信任");
     expect(typeof SettingsDialog).toBe("function");
 
-    // ⑥ 3-tier RemoteAuthPolicy radiogroup
-    expect(securityHtml).toContain('role="radiogroup"');
-    expect(securityHtml).toContain("局域网本地信任");
-    expect(securityHtml).toContain("同账号优先（兼容局域网信任）");
-    expect(securityHtml).toContain("仅同账号可远程（强鉴权）");
+    // Policy selector (fixed to same_account_preferred), host diagnostics, TCC guide, and :48191 permission clutter stay hidden
+    expect(securityHtml).not.toContain('role="radiogroup"');
+    expect(securityHtml).not.toContain("远程鉴权策略");
+    expect(securityHtml).not.toContain("本机被控运行态诊断");
+    expect(securityHtml).not.toContain("系统权限引导");
+    expect(securityHtml).not.toContain("主机工具显式授权");
   });
 
   it("④ LAN QR / 6-digit trust code modal & SAS confirmation overlay render and generate QR SVG", () => {
@@ -1529,7 +1528,7 @@ describe("C03 explicit host-side tool consent in LAN pairing dialog and settings
     pairStore.dispose();
   });
 
-  it("renders trusted-client tool consent checkboxes defaulting to TOOL_PERMISSION_NONE and invokes desktop_prefs_update with controller_tool_consent for the chosen controller SPKI", async () => {
+  it("preserves C03 host-side tool consent pure helpers defaulting to TOOL_PERMISSION_NONE and invoking desktop_prefs_update with controller_tool_consent while keeping SettingsPage(security) visually minimal", async () => {
     setTauriWindowMock(true);
     const returnedPrefs = {
       theme: "light" as const,
@@ -1576,24 +1575,11 @@ describe("C03 explicit host-side tool consent in LAN pairing dialog and settings
       uiCtx
     );
 
-    expect(securityHtml).toContain(`data-testid="trusted-client-tool-consent-${chosenClient.uuid}"`);
-    expect(securityHtml).toContain("主机工具显式授权（:48191）");
-    expect(securityHtml).toContain("默认全部关闭");
-    expect(securityHtml).toContain("保存工具授权");
+    expect(securityHtml).toContain(chosenClient.name);
+    expect(securityHtml).toContain("解除信任");
+    expect(securityHtml).not.toContain(`data-testid="trusted-client-tool-consent-${chosenClient.uuid}"`);
 
-    // All 6 tool checkboxes for the paired controller default to unchecked (TOOL_PERMISSION_NONE).
-    for (const opt of HOST_TOOL_CONSENT_OPTIONS) {
-      const tagMatch = securityHtml.match(
-        new RegExp(
-          `<input[^>]*data-testid="trusted-client-tool-${chosenClient.uuid}-${opt.key}"[^>]*>`
-        )
-      );
-      expect(tagMatch, `missing settings checkbox for ${opt.key}`).not.toBeNull();
-      expect(tagMatch?.[0]).toContain('type="checkbox"');
-      expect(tagMatch?.[0]).not.toContain("checked");
-    }
-
-    // Toggle explicit consent for chosen controller SPKI and save via updateDesktopPrefs -> desktop_prefs_update.
+    // Pure consent helpers strictly default to TOOL_PERMISSION_NONE and invoke desktop_prefs_update.
     let draft = resolveTrustedClientToolConsent(
       settingsStore.getSnapshot().controllerToolConsent,
       chosenSpki
@@ -1635,30 +1621,6 @@ describe("C03 explicit host-side tool consent in LAN pairing dialog and settings
       },
     });
     expect(settingsStore.getSnapshot().controllerToolConsent[chosenSpki]).toEqual(expectedTools);
-
-    // Re-rendering SettingsPage reflects the persisted 3 enabled tools for that controller only.
-    const updatedHtml = renderWithProviders(
-      createElement(SettingsPage, {
-        nav: makeNav({ route: { kind: "settings", tab: "security" } }),
-        initialTab: "security",
-        store: settingsStore,
-      }),
-      uiCtx
-    );
-    expect(updatedHtml).toContain("已开放 3 项");
-    for (const opt of HOST_TOOL_CONSENT_OPTIONS) {
-      const tagMatch = updatedHtml.match(
-        new RegExp(
-          `<input[^>]*data-testid="trusted-client-tool-${chosenClient.uuid}-${opt.key}"[^>]*>`
-        )
-      );
-      expect(tagMatch).not.toBeNull();
-      if (expectedTools[opt.key]) {
-        expect(tagMatch?.[0]).toContain("checked");
-      } else {
-        expect(tagMatch?.[0]).not.toContain("checked");
-      }
-    }
 
     // Resetting back to least-privilege sends TOOL_PERMISSION_NONE through desktop_prefs_update.
     await saveControllerToolConsentAction(

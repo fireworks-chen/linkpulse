@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { Badge, Button, Input, Select, Switch, useToast } from "@pikoloo/darwin-ui";
 import { motion } from "motion/react";
 import {
-  CheckCircle2,
-  ChevronRight,
   ClipboardCheck,
   Eye,
   EyeOff,
@@ -25,7 +23,6 @@ import {
 import {
   createQrLogin,
   DEFAULT_SERVER_URL,
-  HOST_TOOL_CONSENT_OPTIONS,
   loginAccount,
   logoutAccount,
   normalizeControllerSpki,
@@ -35,32 +32,21 @@ import {
   type DesktopPrefsUpdatePatch,
 } from "../../lib/tauriBridge";
 import {
-  classifyPermissionPreset,
-  FULL_CONTROL_PERMISSION,
   TOOL_PERMISSION_NONE,
-  VIEW_ONLY_PERMISSION,
   type DesktopPreferences,
   type DesktopShortcutBinding,
-  type PairedEngineClient,
   type ProxyProtocol,
   type QrSessionCreateResponse,
   type QrSessionState,
-  type RemoteAuthPolicy,
   type ToolPermission,
 } from "../../types";
 import {
-  AUTH_POLICY_OPTIONS,
   buildQrSvgPath,
   DEFAULT_DESKTOP_SHORTCUTS,
-  formatTrustOrigin,
-  HostDiagnosticsPanel,
   IconButton,
   isHostControllerOnly,
   Mark,
-  OsTile,
   Sheet,
-  shortSpki,
-  TccPermissionsCard,
   useDesktopUi,
 } from "../OsIcon";
 import { desktopStore, useDesktopStore, type DesktopStore } from "../store";
@@ -359,33 +345,17 @@ export async function saveControllerToolConsentAction(
   return normalizedTools;
 }
 
-function toolPermissionsEqual(a: ToolPermission, b: ToolPermission): boolean {
-  return (
-    a.clipboard_read === b.clipboard_read &&
-    a.clipboard_write === b.clipboard_write &&
-    a.file_upload === b.file_upload &&
-    a.file_download === b.file_download &&
-    a.terminal === b.terminal &&
-    a.port_mapping === b.port_mapping
-  );
-}
-
-/** Admin Surface ③: Trusted Clients & Trusted Hosts Management Panel */
+/** Minimal UU-style paired-device card: device list + clean disconnect/revoke only, no extra permissions. */
 export function TrustedDevicesPanel({
   store: storeProp = desktopStore,
 }: {
   store?: DesktopStore;
 } = {}) {
-  const store = useDesktopStore(storeProp);
   const ui = useDesktopUi();
-  const { showToast } = useToast();
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [savingToolsSpki, setSavingToolsSpki] = useState<string | null>(null);
-  const [toolDrafts, setToolDrafts] = useState<Record<string, ToolPermission>>({});
 
   const clients = ui.trustedClientsState;
-  const hosts = ui.trustedHostsState;
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -396,18 +366,6 @@ export function TrustedDevicesPanel({
     }
   };
 
-  const handleClientPreset = async (client: PairedEngineClient, mode: "full" | "view") => {
-    setBusyId(client.uuid);
-    try {
-      const nextPerm = mode === "full" ? FULL_CONTROL_PERMISSION : VIEW_ONLY_PERMISSION;
-      await ui.updateTrustedClientPerm(client.uuid, nextPerm, client.always_use_virtual_display);
-    } catch {
-      // Toast surfaced inside context
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const handleRevokeClient = async (uuid: string, spkiSha256?: string | null) => {
     setBusyId(uuid);
     try {
@@ -415,43 +373,11 @@ export function TrustedDevicesPanel({
       const spkiKey = normalizeControllerSpki(spkiSha256);
       if (spkiKey) {
         storeProp.setControllerToolConsentLocal(spkiKey, null);
-        setToolDrafts((prev) => {
-          if (!(spkiKey in prev)) return prev;
-          const next = { ...prev };
-          delete next[spkiKey];
-          return next;
-        });
       }
     } catch {
       // Toast surfaced inside context
     } finally {
       setBusyId(null);
-    }
-  };
-
-  const handleSaveClientToolConsent = async (
-    spkiSha256: string,
-    nextTools: ToolPermission,
-    isReset = false
-  ) => {
-    const spkiKey = normalizeControllerSpki(spkiSha256);
-    if (!spkiKey || savingToolsSpki === spkiKey) return;
-    setSavingToolsSpki(spkiKey);
-    try {
-      await saveControllerToolConsentAction(ui.updateDesktopPrefs, spkiKey, nextTools, storeProp);
-      setToolDrafts((prev) => {
-        if (!(spkiKey in prev)) return prev;
-        const next = { ...prev };
-        delete next[spkiKey];
-        return next;
-      });
-      showToast(isReset ? "已重置为最小权限（关闭全部主机工具）" : "已保存该控制端主机工具授权", {
-        type: "success",
-      });
-    } catch {
-      // Toast surfaced inside context
-    } finally {
-      setSavingToolsSpki(null);
     }
   };
 
@@ -466,306 +392,82 @@ export function TrustedDevicesPanel({
     }
   };
 
-  const handleRemoveHost = async (deviceId: string) => {
-    setBusyId(deviceId);
-    try {
-      await ui.removeTrustedHostRecord(deviceId);
-    } catch {
-      // Toast surfaced inside context
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   return (
-    <div className="flex flex-col gap-3">
-      <div className="between">
+    <div className="uu-card overflow-hidden">
+      <SettingCardRow
+        icon={<Shield size={16} />}
+        label="已信任设备"
+        subtitle="允许连接本机的已配对设备"
+      >
         <div className="flex items-center gap-2">
-          <h2 className="text-[13.5px] font-semibold text-[#1f2329]">已信任设备管理</h2>
-          <Badge variant="secondary">{clients.length + hosts.length}</Badge>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={() => ui.openLanPairModal()}>
+          <button
+            type="button"
+            className="uu-btn h-8 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] inline-flex items-center gap-1.5"
+            onClick={() => ui.openLanPairModal()}
+          >
             <QrCode size={13} />
             信任码配对
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            loading={refreshing}
-            loadingText="刷新中…"
+          </button>
+          <button
+            type="button"
+            className="uu-btn h-8 w-8 rounded-[6px] border border-[#d8dde6] bg-white text-[#555c68] hover:bg-[#f6f8fb] inline-flex items-center justify-center"
+            title="刷新"
+            aria-label="刷新已信任设备"
+            disabled={refreshing}
             onClick={() => void handleRefresh()}
           >
-            <RefreshCw size={13} />
-            刷新
-          </Button>
-        </div>
-      </div>
-
-      {/* Paired Clients Allowed to Control This Host */}
-      <div className="grouped">
-        <div className="between">
-          <b>允许控制本机的客户端（{clients.length}）</b>
-          <small>可随时降权为仅观看、调整主机工具显式授权、断开或撤销信任</small>
-        </div>
-        {clients.length === 0 ? (
-          <p className="px-4 py-3 meta">
-            暂无已配对控制端设备。完成首次局域网扫码或 6 位核验码配对后将自动记录在此处。
-          </p>
-        ) : (
-          clients.map((client) => {
-            const preset = classifyPermissionPreset(client.permission);
-            const busy = busyId === client.uuid;
-            const fp = shortSpki(client.spki_sha256);
-            const spkiKey = normalizeControllerSpki(client.spki_sha256);
-            const savedTools = resolveTrustedClientToolConsent(
-              store.controllerToolConsent,
-              client.spki_sha256
-            );
-            const activeTools = (spkiKey && toolDrafts[spkiKey]) || savedTools;
-            const enabledToolCount = Object.values(activeTools).filter(Boolean).length;
-            const hasUnsavedTools = Boolean(
-              spkiKey && !toolPermissionsEqual(activeTools, savedTools)
-            );
-            const savingTools = Boolean(spkiKey && savingToolsSpki === spkiKey);
-            return (
-              <div key={client.uuid} className="flex flex-col gap-2.5 py-3 px-4">
-                <div className="between flex-wrap gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <b className="truncate">{client.name}</b>
-                      {client.connected && <Badge variant="success">已连接</Badge>}
-                      {client.always_use_virtual_display && <Badge variant="info">虚拟屏</Badge>}
-                    </div>
-                    {fp && <small className="mono">SPKI {fp}</small>}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <Button
-                      size="sm"
-                      variant={preset === "full_control" ? "primary" : "secondary"}
-                      disabled={busy}
-                      onClick={() => void handleClientPreset(client, "full")}
-                    >
-                      完整控制
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant={preset === "view_only" ? "primary" : "secondary"}
-                      disabled={busy}
-                      onClick={() => void handleClientPreset(client, "view")}
-                    >
-                      仅观看
-                    </Button>
-                    {client.connected && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busy}
-                        onClick={() => void handleDisconnectClient(client.uuid)}
-                      >
-                        断开
-                      </Button>
-                    )}
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      disabled={busy}
-                      onClick={() => void handleRevokeClient(client.uuid, client.spki_sha256)}
-                    >
-                      解除信任
-                    </Button>
-                  </div>
-                </div>
-
-                {/* C03: Host-side explicit tool consent per paired controller SPKI (defaults to TOOL_PERMISSION_NONE) */}
-                <div
-                  className="rounded-[8px] border border-[#e5e7ec] bg-[#f7f8fa] px-3 py-2.5 flex flex-col gap-2"
-                  data-testid={`trusted-client-tool-consent-${client.uuid}`}
-                >
-                  <div className="between flex-wrap gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-medium text-[#1f2329]">
-                        主机工具显式授权（:48191）
-                      </span>
-                      <Badge variant={enabledToolCount > 0 ? "info" : "secondary"}>
-                        {enabledToolCount > 0 ? `已开放 ${enabledToolCount} 项` : "默认全部关闭"}
-                      </Badge>
-                    </div>
-                    {spkiKey && (
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={busy || savingTools}
-                          onClick={() =>
-                            void handleSaveClientToolConsent(
-                              spkiKey,
-                              { ...TOOL_PERMISSION_NONE },
-                              true
-                            )
-                          }
-                        >
-                          重置最小权限
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant={hasUnsavedTools ? "primary" : "secondary"}
-                          disabled={busy || savingTools}
-                          loading={savingTools}
-                          loadingText="保存中…"
-                          onClick={() =>
-                            void handleSaveClientToolConsent(spkiKey, activeTools, false)
-                          }
-                        >
-                          保存工具授权
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-
-                  {spkiKey ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-2">
-                      {HOST_TOOL_CONSENT_OPTIONS.map((opt) => (
-                        <label
-                          key={opt.key}
-                          className="flex items-center gap-2 text-xs text-[#1f2329] cursor-pointer select-none"
-                          title={opt.description}
-                        >
-                          <input
-                            type="checkbox"
-                            data-testid={`trusted-client-tool-${client.uuid}-${opt.key}`}
-                            aria-label={`${client.name} ${opt.label}`}
-                            checked={activeTools[opt.key]}
-                            disabled={busy || savingTools}
-                            onChange={(e) => {
-                              const nextChecked = e.target.checked;
-                              setToolDrafts((prev) => ({
-                                ...prev,
-                                [spkiKey]: toggleTrustedClientToolConsent(
-                                  prev[spkiKey] ?? savedTools,
-                                  opt.key,
-                                  nextChecked
-                                ),
-                              }));
-                            }}
-                          />
-                          <span>{opt.label}</span>
-                        </label>
-                      ))}
-                    </div>
-                  ) : (
-                    <small className="meta">
-                      该客户端未绑定 SPKI 证书指纹，按最小权限策略默认关闭所有主机工具。
-                    </small>
-                  )}
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
-
-      {/* Trusted Remote Hosts on Controller Side */}
-      <div className="grouped">
-        <div className="between">
-          <b>本机已信任的远端主机（{hosts.length}）</b>
-          <small>已固定 SPKI 证书指纹，下次直连免重验</small>
-        </div>
-        {hosts.length === 0 ? (
-          <p className="px-4 py-3 meta">
-            暂无已固定的远端主机记录，通过局域网信任码或核验码配对后将显示于此。
-          </p>
-        ) : (
-          hosts.map((host) => {
-            const busy = busyId === host.device_id;
-            return (
-              <div key={host.device_id} className="between flex-wrap gap-2 py-2.5 px-4">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <OsTile size="sm" os={host.os} />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <b className="truncate">{host.name}</b>
-                      <Badge variant="secondary">{formatTrustOrigin(host.origin)}</Badge>
-                    </div>
-                    <small className="mono">
-                      {host.last_known_addr ?? "局域网已固定"} ·{" "}
-                      {shortSpki(host.spki_sha256) ?? "SPKI 已固定"}
-                    </small>
-                  </div>
-                </div>
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  disabled={busy}
-                  onClick={() => void handleRemoveHost(host.device_id)}
-                >
-                  移除信任
-                </Button>
-              </div>
-            );
-          })
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** Admin Surface ⑥: 3-tier RemoteAuthPolicy Selector */
-function AuthPolicySelector() {
-  const ui = useDesktopUi();
-  const [savingPolicy, setSavingPolicy] = useState<RemoteAuthPolicy | null>(null);
-  const current = ui.authPolicyState;
-
-  const handleSelect = async (policy: RemoteAuthPolicy) => {
-    if (policy === current || savingPolicy) return;
-    setSavingPolicy(policy);
-    try {
-      await ui.selectAuthPolicy(policy);
-    } catch {
-      // Toast surfaced inside context
-    } finally {
-      setSavingPolicy(null);
-    }
-  };
-
-  return (
-    <div className="grouped" role="radiogroup" aria-label="远程鉴权策略">
-      {AUTH_POLICY_OPTIONS.map((opt) => {
-        const selected = current === opt.value;
-        const busy = savingPolicy === opt.value;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            disabled={Boolean(savingPolicy)}
-            onClick={() => void handleSelect(opt.value)}
-            className="w-full text-left px-4 py-3 flex items-start justify-between gap-3 transition-colors"
-            style={{
-              background: selected ? "var(--uu-blue-soft, #e8f2ff)" : "transparent",
-              color: selected ? "var(--uu-blue, #266eff)" : "var(--ink-1, #1f2329)",
-            }}
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <b>{opt.title}</b>
-                <Badge variant={selected ? "info" : "secondary"}>{opt.badge}</Badge>
-              </div>
-              <small className="block mt-1 leading-relaxed text-[#555c68]">{opt.subtitle}</small>
-            </div>
-            <div className="pt-0.5 shrink-0">
-              {busy ? (
-                <small>保存中…</small>
-              ) : selected ? (
-                <CheckCircle2 size={17} />
-              ) : (
-                <span className="inline-block w-4 h-4 rounded-full border border-[#d8dde6]" />
-              )}
-            </div>
+            <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} />
           </button>
-        );
-      })}
+        </div>
+      </SettingCardRow>
+
+      {clients.length === 0 ? (
+        <div className="pl-[54px] pr-5 py-3.5 border-t border-[#eef0f4] text-[12.5px] text-[#8f959e]">
+          暂无已配对设备
+        </div>
+      ) : (
+        clients.map((client) => {
+          const busy = busyId === client.uuid;
+          return (
+            <div
+              key={client.uuid}
+              className="pl-[54px] pr-5 py-3.5 border-t border-[#eef0f4] flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    client.connected ? "bg-[#18c964]" : "bg-[#c9cdd4]"
+                  }`}
+                />
+                <span className="text-[13.5px] text-[#1f2329] truncate">{client.name}</span>
+                {client.connected && (
+                  <span className="text-[11.5px] text-[#0d9f6e] shrink-0">已连接</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {client.connected && (
+                  <button
+                    type="button"
+                    className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
+                    disabled={busy}
+                    onClick={() => void handleDisconnectClient(client.uuid)}
+                  >
+                    断开
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#555c68] hover:border-[#fecaca] hover:bg-[#fef2f2] hover:text-[#dc2626]"
+                  disabled={busy}
+                  onClick={() => void handleRevokeClient(client.uuid, client.spki_sha256)}
+                >
+                  解除信任
+                </button>
+              </div>
+            </div>
+          );
+        })
+      )}
     </div>
   );
 }
@@ -1243,41 +945,8 @@ export function SettingsPage({
               )}
             </div>
 
-            {/* Collapsed-by-default Advanced Security Drawer (Preserves 100% SSR & Admin Surfaces) */}
-            <details className="uu-advanced-drawer uu-card overflow-hidden">
-              <summary className="px-5 py-4 flex items-center justify-between gap-3 cursor-pointer list-none select-none hover:bg-[#fafbfc]">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <Shield size={16} className="text-[#374151] shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-[14px] text-[#1f2329]">已信任设备与高级安全</div>
-                    <div className="text-[12px] text-[#8f959e] mt-0.5">
-                      管理已配对设备与主机工具授权、鉴权策略及本机运行态诊断
-                    </div>
-                  </div>
-                </div>
-                <ChevronRight size={15} className="text-[#8f959e] shrink-0" />
-              </summary>
-              <div className="px-5 pb-5 pt-4 border-t border-[#eef0f4] flex flex-col gap-5">
-                <TrustedDevicesPanel store={storeProp} />
-
-                <div className="flex flex-col gap-2">
-                  <h2 className="text-[13.5px] font-semibold text-[#1f2329]">远程鉴权策略</h2>
-                  <AuthPolicySelector />
-                </div>
-
-                <div className="flex flex-col gap-2">
-                  <h2 className="text-[13.5px] font-semibold text-[#1f2329]">本机被控运行态诊断</h2>
-                  <HostDiagnosticsPanel />
-                </div>
-
-                <div className="flex flex-col gap-2">
-                  <h2 className="text-[13.5px] font-semibold text-[#1f2329]">
-                    系统权限引导（macOS TCC · P1 → P0）
-                  </h2>
-                  <TccPermissionsCard />
-                </div>
-              </div>
-            </details>
+            {/* Card 6: 已信任设备 (1:1 UU card style, no extra permissions/diagnostics/policy selectors) */}
+            <TrustedDevicesPanel store={storeProp} />
           </>
         )}
 

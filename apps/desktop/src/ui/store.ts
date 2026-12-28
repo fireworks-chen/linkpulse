@@ -568,7 +568,7 @@ function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopSto
       user: null,
       connection_state: "disconnected",
     },
-    authPolicy: "lan_local_trust",
+    authPolicy: "same_account_preferred",
     qualityPreset: "original",
     devices: [],
     localHost: { ...DEFAULT_LOCAL_HOST },

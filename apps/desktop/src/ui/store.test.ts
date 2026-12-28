@@ -1054,7 +1054,7 @@ describe("TauriBridge 33+ commands, strict Tauri runtime semantics, and stream n
     }
 
     const html = renderToStaticMarkup(createElement(ProbeComponent));
-    expect(html).toBe("<div>tauri:lan_local_trust:0</div>");
+    expect(html).toBe("<div>tauri:same_account_preferred:0</div>");
   });
 
   it("registers all 9 listeners via @tauri-apps/api/event and releases every single one on cleanup", async () => {
