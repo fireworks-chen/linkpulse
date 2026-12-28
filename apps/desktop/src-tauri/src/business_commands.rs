@@ -7110,7 +7110,7 @@ async fn connect_authorized_remote_bus_with_handles(
     // C12 + I14: For cross-account WAN remote assist hosts (absent from `device_views()`), route
     // directly through `active_assist.grant.candidates` (+ optional live `/api/v1/relay/candidates`)
     // and `prepare_route_with_candidates` so `UnifiedRouteSelector` reaches `P2pRelayTransport`!
-    let prepared = if let Some(ref assist_resp) = active_assist {
+    let mut prepared = if let Some(ref assist_resp) = active_assist {
         let mut candidates = assist_resp.grant.candidates.clone();
         if auth_state.authenticated && !auth_state.server_url.trim().is_empty() {
             if let Ok(Some(token)) = streaming.load_access_token() {
@@ -7138,6 +7138,11 @@ async fn connect_authorized_remote_bus_with_handles(
             .map_err(|err| {
                 format!("解析远程协助目标设备 {target} 路由失败（设备可能离线或中转不可达）: {err}")
             })?
+    } else if auth_state.authenticated {
+        engine
+            .prepare_route_with_candidates(target, &expected_spki, Vec::new(), true)
+            .await
+            .map_err(|err| format!("解析目标设备 {target} 路由失败（设备可能离线或未配对）: {err}"))?
     } else {
         engine
             .prepare_route(target)
@@ -7145,9 +7150,30 @@ async fn connect_authorized_remote_bus_with_handles(
             .map_err(|err| format!("解析目标设备 {target} 路由失败（设备可能离线或未配对）: {err}"))?
     };
 
-    let client = BusClient::connect_pinned(&prepared, &identity_ref, &expected_spki)
-        .await
-        .map_err(|err| format!("连接目标设备 :48191 TLS 1.3 业务总线失败: {err}"))?;
+    let client = match BusClient::connect_pinned(&prepared, &identity_ref, &expected_spki).await {
+        Ok(c) => c,
+        Err(first_err)
+            if auth_state.authenticated
+                && prepared.kind != linkpulse_core::transport::RouteKind::Relay
+                && matches!(
+                    first_err,
+                    FoundationError::Transport(_) | FoundationError::Io(_)
+                ) =>
+        {
+            // F1: If direct/mesh TCP transport dial failed (never on TLS SPKI pin mismatch /
+            // Unauthorized!), retry once via pure Relay (`P2pRelayTransport` / `/api/v1/relay/ticket`)!
+            let relay_only = engine
+                .prepare_relay_only_route(target, &expected_spki)
+                .await
+                .map_err(|_| format!("连接目标设备 :48191 TLS 1.3 业务总线失败: {first_err}"))?;
+            let c = BusClient::connect_pinned(&relay_only, &identity_ref, &expected_spki)
+                .await
+                .map_err(|err| format!("连接目标设备 :48191 TLS 1.3 业务总线失败: {err}"))?;
+            prepared = relay_only;
+            c
+        }
+        Err(err) => return Err(format!("连接目标设备 :48191 TLS 1.3 业务总线失败: {err}")),
+    };
 
     let mut control = client
         .open_stream(BusStreamKind::Control)
@@ -13846,6 +13872,100 @@ mod tests {
             .expect("F1: prepare_route_with_candidates must resolve cross-account assist candidates");
         assert_eq!(prepared.dial_host, "127.0.0.1");
         drop(listener);
+
+        // F1 Relay fallback: when a cross-account WAN assist host advertises an UNREACHABLE
+        // private LAN IPv4 candidate (RFC-1918 / closed port) alongside `allow_relay_fallback: true`,
+        // `prepare_route_with_candidates` MUST probe, strip the unreachable LAN IPv4, and
+        // automatically fall through to `RouteKind::Relay` via the installed relay transport!
+        {
+            use linkpulse_core::transport::{
+                NoopRouteLease, PreparedRoute, ResolvedRoute, RouteKind, RouteRequest,
+                TransportError, TransportLayer,
+            };
+
+            struct StubRelayTransport {
+                seen_candidates: Mutex<Vec<Vec<CandidateType>>>,
+            }
+            #[async_trait::async_trait]
+            impl TransportLayer for StubRelayTransport {
+                async fn select_route(
+                    &self,
+                    candidates: &[ConnectionCandidate],
+                ) -> Result<ResolvedRoute, TransportError> {
+                    let cand = candidates
+                        .first()
+                        .cloned()
+                        .ok_or(TransportError::NoReachableCandidate)?;
+                    Ok(ResolvedRoute {
+                        candidate: cand,
+                        transport_name: "stub-relay-v1",
+                    })
+                }
+
+                async fn prepare_route(
+                    &self,
+                    request: &RouteRequest,
+                ) -> Result<PreparedRoute, TransportError> {
+                    self.seen_candidates.lock().unwrap().push(
+                        request
+                            .candidates
+                            .iter()
+                            .map(|c| c.candidate_type)
+                            .collect(),
+                    );
+                    Ok(PreparedRoute {
+                        dial_host: "127.0.0.1".to_string(),
+                        stream_http_port: request.stream_http_port,
+                        stream_https_port: request.stream_https_port,
+                        lan_ctrl_port: 48191,
+                        kind: RouteKind::Relay,
+                        is_remote: true,
+                        mtu_packet_size: 1024,
+                        candidate: ConnectionCandidate {
+                            candidate_type: CandidateType::Relay,
+                            addr: "relay://stub".to_string(),
+                            priority: 10,
+                        },
+                        transport_name: "stub-relay-v1",
+                        lease: Box::new(NoopRouteLease),
+                    })
+                }
+            }
+
+            let closed_port = {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let stub_relay = Arc::new(StubRelayTransport {
+                seen_candidates: Mutex::new(Vec::new()),
+            });
+            engine
+                .route_selector()
+                .set_fallback(Some(Arc::clone(&stub_relay) as Arc<dyn TransportLayer>));
+
+            let relay_route = engine
+                .prepare_route_with_candidates(
+                    "cross-account-wan-host",
+                    host_spki,
+                    vec![ConnectionCandidate {
+                        candidate_type: CandidateType::LanIpv4,
+                        addr: format!("127.0.0.1:{closed_port}"),
+                        priority: 100,
+                    }],
+                    true,
+                )
+                .await
+                .expect("F1: unreachable LAN candidate with allow_relay_fallback=true MUST fall back to Relay");
+            assert_eq!(relay_route.kind, RouteKind::Relay);
+            assert_eq!(relay_route.transport_name, "stub-relay-v1");
+            let observed = stub_relay.seen_candidates.lock().unwrap();
+            assert_eq!(observed.len(), 1);
+            assert_eq!(
+                observed[0],
+                vec![CandidateType::Relay],
+                "F1: probed unreachable LanIpv4 candidate must be stripped before invoking Relay fallback"
+            );
+        }
 
         // --- Part B (F4): `desktop_prefs_ipc_value_with_consent` hydrates persisted TrustStore
         //     controller tool consent across restarts! ---

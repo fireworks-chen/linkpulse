@@ -2092,6 +2092,11 @@ impl LinkPulseEngine {
     /// `candidates` + pinned `expected_host_spki` (and optional Control Server relay candidate)
     /// when `target_device_id` is NOT in `device_views()` (for example, cross-account WAN remote
     /// assist hosts redeemed via 9-digit assist code) (C12 + I14).
+    ///
+    /// When `allow_relay_fallback` is `true`, actively probes direct LAN / virtual-mesh candidates
+    /// via [`UnifiedRouteSelector::prepare_route_with_probe`] so an unreachable private LAN IPv4
+    /// (e.g. RFC-1918 behind remote NAT) automatically falls through to `P2pRelayTransport`
+    /// (`RouteKind::Relay`) instead of shadowing the relay candidate.
     pub async fn prepare_route_with_candidates(
         &self,
         target_device_id: &str,
@@ -2104,19 +2109,50 @@ impl LinkPulseEngine {
             return Err(CoreError::InvalidConfig("目标设备 ID 不能为空".to_string()));
         }
 
-        // Prefer existing local/known view when present AND has direct/relay reachability.
-        if self
+        let mut stream_http_port = DEFAULT_LINKPULSE_HTTP_PORT;
+        let mut stream_https_port = linkpulse_proto::DEFAULT_LINKPULSE_HTTPS_PORT;
+        let mut lan_ctrl_port = DEFAULT_LINKPULSE_LAN_CTRL_PORT;
+        let mut expected_spki = {
+            let trimmed = expected_host_spki.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+
+        // Merge any known `device_views()` candidates & ports (without bypassing relay probing
+        // when `allow_relay_fallback` is enabled!).
+        if let Some(view) = self
             .device_views()
-            .iter()
-            .any(|v| v.device.device_id == target)
+            .into_iter()
+            .find(|v| v.device.device_id == target)
         {
-            if let Ok(route) = self.prepare_lan_route(target).await {
-                return Ok(route);
+            if !view.device.allow_remote {
+                return Err(CoreError::Transport(
+                    "目标设备当前未开启远程访问".to_string(),
+                ));
+            }
+            if let Some(hp) = view.device.apollo_http_port {
+                stream_http_port = hp;
+            }
+            if let Some(hsp) = view.device.apollo_https_port {
+                stream_https_port = hsp;
+            }
+            if view.lan_ctrl_port != 0 {
+                lan_ctrl_port = view.lan_ctrl_port;
+            }
+            if expected_spki.is_none() {
+                expected_spki = view
+                    .verified_host_spki()
+                    .map(ToOwned::to_owned)
+                    .or_else(|| self.verified_host_spki(target));
+            }
+            for cand in view.device.candidates {
+                if !candidates
+                    .iter()
+                    .any(|c| c.candidate_type == cand.candidate_type && c.addr == cand.addr)
+                {
+                    candidates.push(cand);
+                }
             }
         }
-
-        let spki_trimmed = expected_host_spki.trim();
-        let expected_spki = (!spki_trimmed.is_empty()).then(|| spki_trimmed.to_string());
 
         let has_relay = candidates
             .iter()
@@ -2142,10 +2178,53 @@ impl LinkPulseEngine {
         }
 
         let mut req = RouteRequest::new(target, candidates);
+        req.stream_http_port = stream_http_port;
+        req.stream_https_port = stream_https_port;
+        req.lan_ctrl_port = lan_ctrl_port;
+        req.expected_host_spki = expected_spki;
+
+        let selector = self.route_selector();
+        let route_res = if allow_relay_fallback {
+            selector
+                .prepare_route_with_probe(&req, Duration::from_millis(500))
+                .await
+        } else {
+            selector.prepare_route(&req).await
+        };
+        route_res.map_err(|err| CoreError::Transport(err.to_string()))
+    }
+
+    /// Prepares a pure `RouteKind::Relay` route via the installed [`P2pRelayTransport`] without
+    /// attempting LAN or virtual-mesh candidates (used as a transport-failure fallback after an
+    /// unreachable direct/mesh dial, never after TLS SPKI pin mismatch).
+    pub async fn prepare_relay_only_route(
+        &self,
+        target_device_id: &str,
+        expected_host_spki: &str,
+    ) -> Result<PreparedRoute, CoreError> {
+        let target = target_device_id.trim();
+        if target.is_empty() {
+            return Err(CoreError::InvalidConfig("目标设备 ID 不能为空".to_string()));
+        }
+        let server_url = self.auth_state().server_url;
+        let relay_addr = if !server_url.trim().is_empty() {
+            server_url
+        } else {
+            format!("relay://{target}")
+        };
+        let mut req = RouteRequest::new(
+            target,
+            vec![ConnectionCandidate {
+                candidate_type: CandidateType::Relay,
+                addr: relay_addr,
+                priority: 10,
+            }],
+        );
         req.stream_http_port = DEFAULT_LINKPULSE_HTTP_PORT;
         req.stream_https_port = linkpulse_proto::DEFAULT_LINKPULSE_HTTPS_PORT;
         req.lan_ctrl_port = DEFAULT_LINKPULSE_LAN_CTRL_PORT;
-        req.expected_host_spki = expected_spki;
+        let spki_trimmed = expected_host_spki.trim();
+        req.expected_host_spki = (!spki_trimmed.is_empty()).then(|| spki_trimmed.to_string());
 
         self.route_selector()
             .prepare_route(&req)
