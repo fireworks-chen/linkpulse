@@ -1,0 +1,3 @@
+[submodule "engines/linkpulse-engine-mac"]
+	path = engines/linkpulse-engine-mac
+	url = https://github.com/fireworks-chen/linkpulse-engine-mac.git
