@@ -255,6 +255,60 @@ public enum VideoCodec: String, Codable, Hashable, CaseIterable, Sendable {
         case .h264: return "H.264"
         }
     }
+
+    /// Parses a canonical wire codec string (`"h264"`, `"hevc"`, `"av1"`).
+    public static func fromWireName(_ raw: String?) -> VideoCodec? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        switch normalized {
+        case "h264", "avc": return .h264
+        case "hevc", "h265": return .hevc
+        case "av1": return .av1
+        default: return nil
+        }
+    }
+
+    /// Maps a Moonlight `VIDEO_FORMAT_*` bitmask (`0x0001`/`0x0004` H.264, `0x0100`-`0x0800` HEVC,
+    /// `0x1000`-`0x8000` AV1) to its canonical `VideoCodec`.
+    public static func fromVideoFormatMask(_ mask: UInt32) -> VideoCodec? {
+        guard mask != 0 else { return nil }
+        if (mask & 0x0000_F000) != 0 { return .av1 }
+        if (mask & 0x0000_0F00) != 0 { return .hevc }
+        if (mask & 0x0000_000F) != 0 { return .h264 }
+        return nil
+    }
+
+    /// Returns `true` when the Moonlight `VIDEO_FORMAT_*` mask negotiates a 10-bit profile (`0xAA00`).
+    public static func is10BitFormatMask(_ mask: UInt32) -> Bool {
+        (mask & 0x0000_AA00) != 0
+    }
+}
+
+public struct NegotiatedVideoFormat: Equatable, Sendable {
+    public let videoFormat: UInt32
+    public let videoCodec: VideoCodec
+    public let width: Int
+    public let height: Int
+    public let fps: Int
+    public let is10Bit: Bool
+
+    public init(
+        videoFormat: UInt32,
+        videoCodec: VideoCodec,
+        width: Int = 0,
+        height: Int = 0,
+        fps: Int = 0,
+        is10Bit: Bool? = nil
+    ) {
+        self.videoFormat = videoFormat
+        self.videoCodec = videoCodec
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.is10Bit = is10Bit ?? VideoCodec.is10BitFormatMask(videoFormat)
+    }
 }
 
 public enum QualityPreset: String, Codable, Hashable, CaseIterable, Identifiable, Sendable {
@@ -628,6 +682,14 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
     public let viewOnly: Bool
     public let quality: QualityPreset
     public let codec: VideoCodec
+    /// Actual negotiated video codec wire string (`"h264"`, `"hevc"`, `"av1"`) from Rust FFI (C17).
+    public let videoCodec: String?
+    /// Actual negotiated Moonlight `VIDEO_FORMAT_*` bitmask from Rust FFI (C17).
+    public let videoFormat: UInt32?
+    public let clientWidth: UInt32?
+    public let clientHeight: UInt32?
+    public let clientFps: UInt32?
+    public let mediaConnected: Bool?
     public let effectivePermissions: SessionPermission
     public let state: String
 
@@ -639,8 +701,30 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         case viewOnly = "view_only"
         case quality
         case codec
+        case videoCodec = "video_codec"
+        case videoFormat = "video_format"
+        case clientWidth = "client_width"
+        case clientHeight = "client_height"
+        case clientFps = "client_fps"
+        case mediaConnected = "media_connected"
         case effectivePermissions = "effective_permissions"
         case state
+    }
+
+    /// Explicitly negotiated codec parsed from `video_codec` or `video_format`, or `nil` when absent.
+    public var negotiatedVideoCodec: VideoCodec? {
+        if let parsed = VideoCodec.fromWireName(videoCodec) {
+            return parsed
+        }
+        if let mask = videoFormat, let parsed = VideoCodec.fromVideoFormatMask(mask) {
+            return parsed
+        }
+        return nil
+    }
+
+    /// Returns whether the negotiated `video_format` mask selects a 10-bit profile, or `nil` if unknown.
+    public var negotiatedIs10Bit: Bool? {
+        videoFormat.map(VideoCodec.is10BitFormatMask)
     }
 
     public init(
@@ -650,7 +734,13 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         hostSpkiSha256: String? = nil,
         viewOnly: Bool = false,
         quality: QualityPreset = .balanced,
-        codec: VideoCodec = .hevc,
+        codec: VideoCodec? = nil,
+        videoCodec: String? = nil,
+        videoFormat: UInt32? = nil,
+        clientWidth: UInt32? = nil,
+        clientHeight: UInt32? = nil,
+        clientFps: UInt32? = nil,
+        mediaConnected: Bool? = nil,
         effectivePermissions: SessionPermission = .viewOnly,
         state: String = "connecting"
     ) {
@@ -660,7 +750,16 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         self.hostSpkiSha256 = hostSpkiSha256
         self.viewOnly = viewOnly
         self.quality = quality
-        self.codec = codec
+        self.videoCodec = videoCodec
+        self.videoFormat = videoFormat
+        self.clientWidth = clientWidth
+        self.clientHeight = clientHeight
+        self.clientFps = clientFps
+        self.mediaConnected = mediaConnected
+        self.codec = VideoCodec.fromWireName(videoCodec)
+            ?? videoFormat.flatMap(VideoCodec.fromVideoFormatMask)
+            ?? codec
+            ?? .h264
         self.effectivePermissions = effectivePermissions
         self.state = state
     }
@@ -673,7 +772,17 @@ public struct NativeSessionDescriptor: Codable, Equatable, Sendable {
         hostSpkiSha256 = try c.decodeIfPresent(String.self, forKey: .hostSpkiSha256)
         viewOnly = try c.decodeIfPresent(Bool.self, forKey: .viewOnly) ?? false
         quality = try c.decodeIfPresent(QualityPreset.self, forKey: .quality) ?? .balanced
-        codec = try c.decodeIfPresent(VideoCodec.self, forKey: .codec) ?? .hevc
+        videoCodec = try c.decodeIfPresent(String.self, forKey: .videoCodec)
+        videoFormat = try c.decodeIfPresent(UInt32.self, forKey: .videoFormat)
+        clientWidth = try c.decodeIfPresent(UInt32.self, forKey: .clientWidth)
+        clientHeight = try c.decodeIfPresent(UInt32.self, forKey: .clientHeight)
+        clientFps = try c.decodeIfPresent(UInt32.self, forKey: .clientFps)
+        mediaConnected = try c.decodeIfPresent(Bool.self, forKey: .mediaConnected)
+        let explicitLegacyCodec = try c.decodeIfPresent(VideoCodec.self, forKey: .codec)
+        codec = VideoCodec.fromWireName(videoCodec)
+            ?? videoFormat.flatMap(VideoCodec.fromVideoFormatMask)
+            ?? explicitLegacyCodec
+            ?? .h264
         effectivePermissions = try c.decodeIfPresent(SessionPermission.self, forKey: .effectivePermissions)
             ?? (viewOnly ? .viewOnly : .controlOnly)
         state = try c.decodeIfPresent(String.self, forKey: .state) ?? "connecting"
@@ -1139,6 +1248,12 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
     public let transferredBytes: UInt64?
     public let totalBytes: UInt64?
     public let clipboardText: String?
+    public let videoFormat: UInt32?
+    public let videoCodec: String?
+    public let width: Int?
+    public let height: Int?
+    public let fps: Int?
+    public let is10Bit: Bool?
     public let rawJson: String
 
     enum CodingKeys: String, CodingKey {
@@ -1158,6 +1273,27 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
         case transferredBytes = "transferred_bytes"
         case totalBytes = "total_bytes"
         case clipboardText = "text"
+        case videoFormat = "video_format"
+        case videoCodec = "video_codec"
+        case width
+        case height
+        case fps
+        case is10Bit = "is_10bit"
+    }
+
+    public var negotiatedVideoFormat: NegotiatedVideoFormat? {
+        guard let codec = VideoCodec.fromWireName(videoCodec)
+            ?? videoFormat.flatMap(VideoCodec.fromVideoFormatMask) else {
+            return nil
+        }
+        return NegotiatedVideoFormat(
+            videoFormat: videoFormat ?? 0,
+            videoCodec: codec,
+            width: width ?? 0,
+            height: height ?? 0,
+            fps: fps ?? 0,
+            is10Bit: is10Bit
+        )
     }
 
     public init(
@@ -1174,6 +1310,12 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
         transferredBytes: UInt64? = nil,
         totalBytes: UInt64? = nil,
         clipboardText: String? = nil,
+        videoFormat: UInt32? = nil,
+        videoCodec: String? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        fps: Int? = nil,
+        is10Bit: Bool? = nil,
         rawJson: String = "{}"
     ) {
         self.event = event
@@ -1189,6 +1331,12 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
         self.transferredBytes = transferredBytes
         self.totalBytes = totalBytes
         self.clipboardText = clipboardText
+        self.videoFormat = videoFormat
+        self.videoCodec = videoCodec
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.is10Bit = is10Bit
         self.rawJson = rawJson
     }
 
@@ -1212,6 +1360,12 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
         transferredBytes = try c.decodeIfPresent(UInt64.self, forKey: .transferredBytes)
         totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes)
         clipboardText = try c.decodeIfPresent(String.self, forKey: .clipboardText)
+        videoFormat = try c.decodeIfPresent(UInt32.self, forKey: .videoFormat)
+        videoCodec = try c.decodeIfPresent(String.self, forKey: .videoCodec)
+        width = try c.decodeIfPresent(Int.self, forKey: .width)
+        height = try c.decodeIfPresent(Int.self, forKey: .height)
+        fps = try c.decodeIfPresent(Int.self, forKey: .fps)
+        is10Bit = try c.decodeIfPresent(Bool.self, forKey: .is10Bit)
         rawJson = "{}"
     }
 
@@ -1230,6 +1384,12 @@ public struct LinkPulseEvent: Codable, Equatable, Sendable {
         try c.encodeIfPresent(transferredBytes, forKey: .transferredBytes)
         try c.encodeIfPresent(totalBytes, forKey: .totalBytes)
         try c.encodeIfPresent(clipboardText, forKey: .clipboardText)
+        try c.encodeIfPresent(videoFormat, forKey: .videoFormat)
+        try c.encodeIfPresent(videoCodec, forKey: .videoCodec)
+        try c.encodeIfPresent(width, forKey: .width)
+        try c.encodeIfPresent(height, forKey: .height)
+        try c.encodeIfPresent(fps, forKey: .fps)
+        try c.encodeIfPresent(is10Bit, forKey: .is10Bit)
     }
 }
 

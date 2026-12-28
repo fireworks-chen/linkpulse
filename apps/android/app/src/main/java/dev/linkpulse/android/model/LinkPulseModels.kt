@@ -59,7 +59,30 @@ enum class DeviceStatus {
 enum class VideoCodec {
     @SerialName("hevc") HEVC,
     @SerialName("av1") AV1,
-    @SerialName("h264") H264
+    @SerialName("h264") H264;
+
+    companion object {
+        fun fromWireName(raw: String?): VideoCodec? = when (raw?.trim()?.lowercase()) {
+            "h264", "avc" -> H264
+            "hevc", "h265" -> HEVC
+            "av1" -> AV1
+            else -> null
+        }
+
+        fun fromVideoFormatMask(mask: Int?): VideoCodec? {
+            val bits = mask ?: return null
+            if (bits == 0) return null
+            return when {
+                (bits and 0x0000F000) != 0 -> AV1
+                (bits and 0x00000F00) != 0 -> HEVC
+                (bits and 0x0000000F) != 0 -> H264
+                else -> null
+            }
+        }
+
+        fun is10BitFormatMask(mask: Int?): Boolean =
+            mask != null && (mask and 0x0000AA00) != 0
+    }
 }
 
 @Serializable
@@ -338,9 +361,23 @@ data class NativeSessionDescriptor(
     val backend: String = "android_mediacodec_surfaceview",
     @SerialName("view_only") val viewOnly: Boolean = false,
     @SerialName("virtual_display") val virtualDisplay: Boolean = false,
+    @SerialName("client_width") val clientWidth: Int? = null,
+    @SerialName("client_height") val clientHeight: Int? = null,
+    @SerialName("client_fps") val clientFps: Int? = null,
+    @SerialName("media_connected") val mediaConnected: Boolean? = null,
+    @SerialName("video_codec") val videoCodec: String? = null,
+    @SerialName("video_format") val videoFormat: Int? = null,
     @SerialName("effective_permissions") val effectivePermissions: SessionPermission? = null,
     @SerialName("host_spki_sha256") val hostSpkiSha256: String? = null
 ) {
+    /**
+     * Resolves the real negotiated [VideoCodec] from Rust FFI (`video_codec` / `video_format`),
+     * returning `null` when absent (e.g. tools-only or bus-only sessions).
+     */
+    fun resolvedVideoCodec(): VideoCodec? =
+        VideoCodec.fromWireName(videoCodec) ?: VideoCodec.fromVideoFormatMask(videoFormat)
+
+    fun resolvedIs10Bit(): Boolean = VideoCodec.is10BitFormatMask(videoFormat)
     /**
      * Strictly verifies that `host_spki_sha256` is present, valid 64-hex, and matches the pinned
      * trusted host SPKI (C19 fail-closed verification).
@@ -391,11 +428,19 @@ data class NativeControllerEvent(
     val width: Int? = null,
     val height: Int? = null,
     @SerialName("bitrate_kbps") val bitrateKbps: Int? = null,
-    val codec: VideoCodec? = null
+    val codec: VideoCodec? = null,
+    @SerialName("video_codec") val videoCodec: String? = null,
+    @SerialName("video_format") val videoFormat: Int? = null,
+    @SerialName("is_10bit") val is10Bit: Boolean? = null
 ) {
     fun effectiveSeq(): Long = seq ?: meta?.seq ?: 0L
     fun effectiveAttemptId(): String? = attemptId ?: meta?.attemptId
     fun effectiveSessionId(): String? = sessionId ?: meta?.sessionId
+    fun resolvedVideoCodec(): VideoCodec? =
+        VideoCodec.fromWireName(videoCodec)
+            ?: VideoCodec.fromVideoFormatMask(videoFormat)
+            ?: codec
+    fun resolvedIs10Bit(): Boolean = is10Bit ?: VideoCodec.is10BitFormatMask(videoFormat)
 }
 
 @Serializable

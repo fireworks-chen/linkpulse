@@ -18,13 +18,19 @@ public typealias LinkPulseAudioPacketSink = @Sendable (
     _ ptsUs: UInt64
 ) -> Void
 
+/// Synchronous callback invoked immediately when Rust FFI reports `video_format_negotiated`
+/// from `DecoderRendererSetup`, BEFORE the first Annex-B video frame arrives (C17).
+public typealias LinkPulseVideoFormatSink = @Sendable (_ negotiated: NegotiatedVideoFormat) -> Void
+
 // MARK: - Protocol Abstraction
 
 public protocol LinkPulseControllerBridgeProtocol: AnyObject {
     var abiVersion: UInt32 { get }
     var events: AsyncStream<LinkPulseEvent> { get }
+    var activeNegotiatedVideoFormat: NegotiatedVideoFormat? { get }
 
     func setMediaSinks(video: LinkPulseVideoFrameSink?, audio: LinkPulseAudioPacketSink?)
+    func setVideoFormatSink(_ sink: LinkPulseVideoFormatSink?)
     func listDevices() throws -> [LinkPulseDevice]
     func getAuthState() throws -> LinkPulseAuthState
     func getCapabilities() throws -> LinkPulseControllerCapabilities
@@ -42,6 +48,11 @@ public protocol LinkPulseControllerBridgeProtocol: AnyObject {
     func terminalResize(terminalId: String, cols: UInt16, rows: UInt16) throws
     func terminalClose(terminalId: String) throws
     func close()
+}
+
+public extension LinkPulseControllerBridgeProtocol {
+    var activeNegotiatedVideoFormat: NegotiatedVideoFormat? { nil }
+    func setVideoFormatSink(_ sink: LinkPulseVideoFormatSink?) {}
 }
 
 // MARK: - UAF-Safe Callback Trampoline Box
@@ -140,6 +151,14 @@ public final class LinkPulseBridge: LinkPulseControllerBridgeProtocol, @unchecke
     private let mediaSinkLock = NSLock()
     private var videoSink: LinkPulseVideoFrameSink?
     private var audioSink: LinkPulseAudioPacketSink?
+    private var videoFormatSink: LinkPulseVideoFormatSink?
+    private var negotiatedVideoFormatState: NegotiatedVideoFormat?
+
+    public var activeNegotiatedVideoFormat: NegotiatedVideoFormat? {
+        mediaSinkLock.lock()
+        defer { mediaSinkLock.unlock() }
+        return negotiatedVideoFormatState
+    }
 
     private let eventContinuation: AsyncStream<LinkPulseEvent>.Continuation
     private let encoder = JSONEncoder()
@@ -214,6 +233,8 @@ public final class LinkPulseBridge: LinkPulseControllerBridgeProtocol, @unchecke
         lifecycleLock.unlock()
 
         setMediaSinks(video: nil, audio: nil)
+        setVideoFormatSink(nil)
+        clearNegotiatedVideoFormat()
         currentContext?.invalidate()
 
         if let currentHandle {
@@ -232,6 +253,18 @@ public final class LinkPulseBridge: LinkPulseControllerBridgeProtocol, @unchecke
         mediaSinkLock.lock()
         videoSink = video
         audioSink = audio
+        mediaSinkLock.unlock()
+    }
+
+    public func setVideoFormatSink(_ sink: LinkPulseVideoFormatSink?) {
+        mediaSinkLock.lock()
+        videoFormatSink = sink
+        mediaSinkLock.unlock()
+    }
+
+    private func clearNegotiatedVideoFormat() {
+        mediaSinkLock.lock()
+        negotiatedVideoFormatState = nil
         mediaSinkLock.unlock()
     }
 
@@ -350,6 +383,7 @@ public final class LinkPulseBridge: LinkPulseControllerBridgeProtocol, @unchecke
         guard !request.targetDeviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LinkPulseFFIError.invalidArgument("target_device_id must not be empty")
         }
+        clearNegotiatedVideoFormat()
         let reqJson = try encodeJsonString(request)
 
         let descriptorJson = try withActiveHandle { h -> String in
@@ -368,10 +402,26 @@ public final class LinkPulseBridge: LinkPulseControllerBridgeProtocol, @unchecke
             return String(cString: outPtr)
         }
 
-        return try decodeJson(NativeSessionDescriptor.self, from: descriptorJson, label: "session_descriptor")
+        let descriptor = try decodeJson(NativeSessionDescriptor.self, from: descriptorJson, label: "session_descriptor")
+        if let negotiatedCodec = descriptor.negotiatedVideoCodec {
+            mediaSinkLock.lock()
+            if negotiatedVideoFormatState == nil {
+                negotiatedVideoFormatState = NegotiatedVideoFormat(
+                    videoFormat: descriptor.videoFormat ?? 0,
+                    videoCodec: negotiatedCodec,
+                    width: Int(descriptor.clientWidth ?? 0),
+                    height: Int(descriptor.clientHeight ?? 0),
+                    fps: Int(descriptor.clientFps ?? 0),
+                    is10Bit: descriptor.negotiatedIs10Bit
+                )
+            }
+            mediaSinkLock.unlock()
+        }
+        return descriptor
     }
 
     public func stopSession() throws {
+        clearNegotiatedVideoFormat()
         try withActiveHandle { h in
             let status = lp_ffi_stop_session(h)
             guard status == LP_FFI_OK || status == LP_FFI_ERR_NOT_CONNECTED else {
@@ -580,8 +630,21 @@ public final class LinkPulseBridge: LinkPulseControllerBridgeProtocol, @unchecke
                 transferredBytes: parsed.transferredBytes,
                 totalBytes: parsed.totalBytes,
                 clipboardText: parsed.clipboardText,
+                videoFormat: parsed.videoFormat,
+                videoCodec: parsed.videoCodec,
+                width: parsed.width,
+                height: parsed.height,
+                fps: parsed.fps,
+                is10Bit: parsed.is10Bit,
                 rawJson: json
             )
+            if parsed.event == "video_format_negotiated", let negotiated = parsed.negotiatedVideoFormat {
+                mediaSinkLock.lock()
+                negotiatedVideoFormatState = negotiated
+                let formatSink = videoFormatSink
+                mediaSinkLock.unlock()
+                formatSink?(negotiated)
+            }
             eventContinuation.yield(parsed)
         } else {
             eventContinuation.yield(LinkPulseEvent(event: "raw_event", message: json, rawJson: json))

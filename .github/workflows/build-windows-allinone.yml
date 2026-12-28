@@ -1080,50 +1080,108 @@ jobs:
             }
           }
 
-          $embeddedProvPath = Get-ChildItem -Path "dist/win-allinone-stage/core" -Include "SOURCE_PROVENANCE.json", "corresponding-source.json" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-          $embeddedRecipePath = ""
-          if ($embeddedProvPath) {
-            $emb = Get-Content -Raw -Path $embeddedProvPath.FullName | ConvertFrom-Json
-            if ($emb.PSObject.Properties.Match("recipe_file_path").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.recipe_file_path)")) {
-              $embeddedRecipePath = "$($emb.recipe_file_path)".Trim().Replace("\", "/")
-            } elseif ($emb.PSObject.Properties.Match("recipe_file").Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($emb.recipe_file)")) {
-              $candUrl = "$($emb.recipe_file)".Trim()
-              if ($candUrl -match ("^https://github\.com/" + [regex]::Escape($env:ENGINE_REPO) + "/blob/" + $engineCommitSha + "/(.+[^/])$")) {
-                $embeddedRecipePath = $Matches[1]
-              } else {
-                throw "PROVENANCE GATE BLOCKED: Embedded recipe_file is not a pinned /blob/$engineCommitSha/<file> URL: $candUrl"
-              }
+          # Enforce authoritative digest-bound producer attestation (SOURCE_PROVENANCE.json / corresponding-source.json).
+          # Content-heuristic recipe selection fallback is STRICTLY FORBIDDEN: fail closed whenever
+          # the producer attestation is missing or any cryptographic digest binding mismatches.
+          $prodAttestReq = $winEngineCs.producer_attestation
+          if ($null -eq $prodAttestReq -or ($prodAttestReq.require_digest_bound_attestation -ne $true) -or ($prodAttestReq.heuristic_recipe_selection_forbidden -ne $true)) {
+            throw "PROVENANCE GATE BLOCKED: Manifest linkpulse-engine-win missing strict producer_attestation contract!"
+          }
+          $attestationFilenames = @($prodAttestReq.attestation_filenames | ForEach-Object { "$_".Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($attestationFilenames.Count -eq 0) {
+            $attestationFilenames = @("SOURCE_PROVENANCE.json", "corresponding-source.json")
+          }
+          $requiredAttestationFields = @($prodAttestReq.required_attestation_fields | ForEach-Object { "$_".Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          foreach ($reqAttField in @("binary_sha256", "commit_sha", "recipe_file_path", "recipe_sha256", "applied_patches")) {
+            if (-not ($requiredAttestationFields -contains $reqAttField)) {
+              throw "PROVENANCE GATE BLOCKED: Manifest producer_attestation.required_attestation_fields missing '$reqAttField'!"
             }
           }
 
-          $engineRecipeFilePath = ""
-          $engineRecipeFileSha256 = ""
-          if (-not [string]::IsNullOrWhiteSpace($embeddedRecipePath)) {
-            $recRes = Invoke-DownloadBytesAndSha256 -Url "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${embeddedRecipePath}?ref=$engineCommitSha" -Headers $rawApiHeaders -Label "external_engine.recipe_file($embeddedRecipePath)"
-            Test-EngineProducerRecipeContent -RelPath $embeddedRecipePath -ContentText $recRes.text
-            $engineRecipeFilePath = $embeddedRecipePath
-            $engineRecipeFileSha256 = $recRes.sha256
-          } else {
-            foreach ($candPath in $allowedEngineRecipes) {
-              try {
-                $recRes = Invoke-DownloadBytesAndSha256 -Url "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${candPath}?ref=$engineCommitSha" -Headers $rawApiHeaders -Label "external_engine.recipe_file($candPath)"
-              } catch {
-                continue
-              }
-              try {
-                Test-EngineProducerRecipeContent -RelPath $candPath -ContentText $recRes.text
-              } catch {
-                continue
-              }
-              $engineRecipeFilePath = $candPath
-              $engineRecipeFileSha256 = $recRes.sha256
+          $attestationPath = ""
+          $attestationSourceName = ""
+          foreach ($attName in $attestationFilenames) {
+            $embeddedProvPath = Get-ChildItem -Path "dist/win-allinone-stage/core" -Filter $attName -Recurse -File -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -First 1
+            if ($embeddedProvPath) {
+              $attestationPath = $embeddedProvPath.FullName
+              $attestationSourceName = $embeddedProvPath.Name
               break
             }
           }
-
-          if ([string]::IsNullOrWhiteSpace($engineRecipeFilePath) -or [string]::IsNullOrWhiteSpace($engineRecipeFileSha256)) {
-            throw ("PROVENANCE GATE BLOCKED: Could not locate a verified producer build recipe matching (" + ($allowedEngineRecipes -join ", ") + ") with Windows engine build/package commands in $($env:ENGINE_REPO)@$engineCommitSha!")
+          if ([string]::IsNullOrWhiteSpace($attestationPath)) {
+            $sidecarPath = "dist/engine-producer-attestation.json"
+            if (Test-Path -LiteralPath $sidecarPath) { Remove-Item -Force -LiteralPath $sidecarPath }
+            $releaseAssetHeaders = @{ "User-Agent" = "LinkPulse-Release-Provenance-Gate" }
+            if (-not [string]::IsNullOrWhiteSpace($env:ENGINE_REPO_TOKEN)) {
+              $releaseAssetHeaders["Authorization"] = "Bearer $($env:ENGINE_REPO_TOKEN)"
+            }
+            foreach ($attName in $attestationFilenames) {
+              $attUrl = "https://github.com/$($env:ENGINE_REPO)/releases/download/$($env:ENGINE_RELEASE_TAG)/$attName"
+              try {
+                $attResp = Invoke-WebRequest -Uri $attUrl -Headers $releaseAssetHeaders -OutFile $sidecarPath -PassThru -UseBasicParsing
+                if ($attResp.StatusCode -ge 200 -and $attResp.StatusCode -lt 300 -and (Test-Path -LiteralPath $sidecarPath) -and (Get-Item -LiteralPath $sidecarPath).Length -gt 0) {
+                  $attestationPath = (Resolve-Path -LiteralPath $sidecarPath).Path
+                  $attestationSourceName = $attName
+                  break
+                }
+              } catch {
+                if (Test-Path -LiteralPath $sidecarPath) { Remove-Item -Force -LiteralPath $sidecarPath -ErrorAction SilentlyContinue }
+              }
+            }
           }
+
+          if ([string]::IsNullOrWhiteSpace($attestationPath) -or -not (Test-Path -LiteralPath $attestationPath)) {
+            throw ("PROVENANCE GATE BLOCKED: Missing authoritative digest-bound Windows engine producer attestation (" + ($attestationFilenames -join " / ") + ") in engine artifact or release $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG); content-heuristic recipe selection is strictly forbidden!")
+          }
+
+          $attestationSha256 = (Get-FileHash -LiteralPath $attestationPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $attestation = Get-Content -Raw -Path $attestationPath | ConvertFrom-Json
+          foreach ($reqField in $requiredAttestationFields) {
+            if ($attestation.PSObject.Properties.Match($reqField).Count -eq 0) {
+              throw "PROVENANCE GATE BLOCKED: Producer attestation '$attestationSourceName' missing required field '$reqField'!"
+            }
+          }
+
+          # 1. Verify attestation.binary_sha256 matches actual verified linkpulse-engine.exe AND verification stamp.
+          $engineExePath = "dist/win-allinone-stage/core/linkpulse-engine.exe"
+          if (-not (Test-Path -LiteralPath $engineExePath)) {
+            throw "PROVENANCE GATE BLOCKED: Staged engine binary missing at $engineExePath!"
+          }
+          $engineExeSha = (Get-FileHash -LiteralPath $engineExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($engineExeSha -ne "$($stamp.binary_sha256)".Trim().ToLowerInvariant()) {
+            throw "PROVENANCE GATE BLOCKED: Staged linkpulse-engine.exe SHA-256 ($engineExeSha) does not match verification stamp ($($stamp.binary_sha256))!"
+          }
+          $attBinarySha = "$($attestation.binary_sha256)".Trim().ToLowerInvariant()
+          if ($attBinarySha -notmatch "^[0-9a-f]{64}$") {
+            throw "PROVENANCE GATE BLOCKED: Invalid 64-hex attestation.binary_sha256: $attBinarySha"
+          }
+          if ($attBinarySha -ne $engineExeSha) {
+            throw "PROVENANCE GATE BLOCKED: Producer attestation binary_sha256 ($attBinarySha) does not match verified linkpulse-engine.exe ($engineExeSha)!"
+          }
+
+          # 2. Verify attestation.commit_sha matches exact pinned $engineCommitSha.
+          $attCommitSha = "$($attestation.commit_sha)".Trim().ToLowerInvariant()
+          if ($attCommitSha -notmatch "^[0-9a-f]{40}$") {
+            throw "PROVENANCE GATE BLOCKED: Invalid 40-hex attestation.commit_sha: $attCommitSha"
+          }
+          if ($attCommitSha -ne $engineCommitSha) {
+            throw "PROVENANCE GATE BLOCKED: Producer attestation commit_sha ($attCommitSha) does not match pinned $($env:ENGINE_REPO)@$($env:ENGINE_RELEASE_TAG) ($engineCommitSha)!"
+          }
+
+          # 3. Verify attestation.recipe_file_path + attestation.recipe_sha256 against ENGINE_REPO@ENGINE_COMMIT_SHA.
+          $attRecipePath = "$($attestation.recipe_file_path)".Trim().Replace("\", "/")
+          $attRecipeSha = "$($attestation.recipe_sha256)".Trim().ToLowerInvariant()
+          Assert-ExactFileRelPath "external_engine.attestation.recipe_file_path" $attRecipePath
+          if ($attRecipeSha -notmatch "^[0-9a-f]{64}$") {
+            throw "PROVENANCE GATE BLOCKED: Invalid 64-hex attestation.recipe_sha256: $attRecipeSha"
+          }
+          $recRes = Invoke-DownloadBytesAndSha256 -Url "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${attRecipePath}?ref=$engineCommitSha" -Headers $rawApiHeaders -Label "external_engine.recipe_file($attRecipePath)"
+          Test-EngineProducerRecipeContent -RelPath $attRecipePath -ContentText $recRes.text
+          if ($recRes.sha256 -ne $attRecipeSha) {
+            throw "PROVENANCE GATE BLOCKED: Producer attestation recipe_sha256 ($attRecipeSha) does not match downloaded $attRecipePath@$engineCommitSha ($($recRes.sha256))!"
+          }
+          $engineRecipeFilePath = $attRecipePath
+          $engineRecipeFileSha256 = $recRes.sha256
           Assert-ExactFileRelPath "external_engine.recipe_file_path" $engineRecipeFilePath
           $engineRecipeFile = "$engineSourceRepo/blob/$engineCommitSha/$engineRecipeFilePath"
           Assert-ExactPinnedFileUrl "external_engine.recipe_file" $engineRecipeFile $engineCommitSha
@@ -1132,24 +1190,64 @@ jobs:
           if ($recipeHead.StatusCode -lt 200 -or $recipeHead.StatusCode -ge 300) {
             throw "PROVENANCE GATE BLOCKED: Pinned engine producer recipe_file is inaccessible ($engineRecipeFile, status=$($recipeHead.StatusCode))!"
           }
-          Write-Host "Verified exact pinned Windows engine producer recipe_file ($engineRecipeFile): sha256=$engineRecipeFileSha256"
+          Write-Host "Verified digest-bound Windows engine producer recipe_file ($engineRecipeFile): sha256=$engineRecipeFileSha256 (attestation=$attestationSourceName, attestation_sha256=$attestationSha256)"
 
-          # Enumerate and SHA-256 hash exact patch files at commit SHA (or record explicitly verified empty patch list).
+          # 4. Verify attestation.applied_patches against exact verified patch blobs at ENGINE_REPO@ENGINE_COMMIT_SHA.
+          $rawAppliedPatches = $attestation.applied_patches
+          if (($null -eq $rawAppliedPatches) -or ($rawAppliedPatches -is [string]) -or ($rawAppliedPatches -is [PSCustomObject]) -or ($rawAppliedPatches -is [ValueType])) {
+            throw "PROVENANCE GATE BLOCKED: Producer attestation applied_patches MUST be an explicit JSON array of { path, sha256 } entries!"
+          }
+          $attestedPatchMap = @{}
+          foreach ($ap in @($rawAppliedPatches)) {
+            if (($null -eq $ap) -or ($ap.PSObject.Properties.Match("path").Count -eq 0) -or ($ap.PSObject.Properties.Match("sha256").Count -eq 0)) {
+              throw "PROVENANCE GATE BLOCKED: Every entry in attestation.applied_patches must contain 'path' and 'sha256'!"
+            }
+            $apPath = "$($ap.path)".Trim().Replace("\", "/")
+            $apSha = "$($ap.sha256)".Trim().ToLowerInvariant()
+            Assert-ExactFileRelPath "external_engine.attestation.applied_patches.path" $apPath
+            if ($apSha -notmatch "^[0-9a-f]{64}$") {
+              throw "PROVENANCE GATE BLOCKED: Invalid 64-hex sha256 in attestation.applied_patches for '$apPath': $apSha"
+            }
+            if ($attestedPatchMap.ContainsKey($apPath)) {
+              throw "PROVENANCE GATE BLOCKED: Duplicate patch path '$apPath' in attestation.applied_patches!"
+            }
+            $attestedPatchMap[$apPath] = $apSha
+          }
+
           $treeResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:ENGINE_REPO)/git/trees/${engineCommitSha}?recursive=1" -Headers $apiHeaders -Method Get
           if ($treeResp.truncated -eq $true) {
             throw "PROVENANCE GATE BLOCKED: Git tree response truncated for $($env:ENGINE_REPO)@$engineCommitSha; cannot exhaustively verify patch series!"
+          }
+          $treeBlobSet = @{}
+          foreach ($entry in @($treeResp.tree)) {
+            if ($entry.type -eq "blob") {
+              $treeBlobSet["$($entry.path)"] = $true
+            }
           }
           $matchedPatchPaths = @($treeResp.tree | Where-Object {
             $_.type -eq "blob" -and ($_.path -match "^(patches/.+|[^/]+)\.(patch|diff)$")
           } | ForEach-Object { "$($_.path)" } | Sort-Object)
 
+          foreach ($repoPatchPath in $matchedPatchPaths) {
+            if (-not $attestedPatchMap.ContainsKey($repoPatchPath)) {
+              throw "PROVENANCE GATE BLOCKED: Repository patch blob '$repoPatchPath' at $($env:ENGINE_REPO)@$engineCommitSha is missing from producer attestation.applied_patches!"
+            }
+          }
+
+          $verifiedPatchPaths = @($attestedPatchMap.Keys | Sort-Object)
           $enginePatchFiles = New-Object System.Collections.ArrayList
           $enginePatchCanonicalLines = New-Object System.Collections.ArrayList
-          foreach ($pPath in $matchedPatchPaths) {
+          foreach ($pPath in $verifiedPatchPaths) {
+            if (-not $treeBlobSet.ContainsKey($pPath)) {
+              throw "PROVENANCE GATE BLOCKED: Attested patch '$pPath' does not exist as a blob in $($env:ENGINE_REPO)@$engineCommitSha!"
+            }
             Assert-ExactFileRelPath "external_engine.patch_files" $pPath
             $pUrl = "$engineSourceRepo/blob/$engineCommitSha/$pPath"
             Assert-ExactPinnedFileUrl "external_engine.patch_files.pinned_url" $pUrl $engineCommitSha
             $pRes = Invoke-DownloadAndSha256 -Url "https://api.github.com/repos/$($env:ENGINE_REPO)/contents/${pPath}?ref=$engineCommitSha" -Headers $rawApiHeaders -Label "external_engine.patch($pPath)"
+            if ($pRes.sha256 -ne $attestedPatchMap[$pPath]) {
+              throw "PROVENANCE GATE BLOCKED: Attested patch '$pPath' sha256 ($($attestedPatchMap[$pPath])) does not match verified blob at $engineCommitSha ($($pRes.sha256))!"
+            }
             [void]$enginePatchFiles.Add([ordered]@{
               path       = $pPath
               pinned_url = $pUrl
@@ -1160,7 +1258,7 @@ jobs:
           }
           $enginePatchCanonicalText = if ($enginePatchCanonicalLines.Count -gt 0) { ($enginePatchCanonicalLines -join "`n") + "`n" } else { "" }
           $enginePatchSeriesSha256 = Get-StringSha256Hex $enginePatchCanonicalText
-          Write-Host "Verified engine patch series: count=$($enginePatchFiles.Count) patch_series_sha256=$enginePatchSeriesSha256"
+          Write-Host "Verified digest-bound engine patch series: count=$($enginePatchFiles.Count) patch_series_sha256=$enginePatchSeriesSha256"
 
           # Verify FFmpeg 7.1.1 corresponding source:
           # 1. Official upstream source tarball (HTTP 200 + exact SHA-256) and upstream configure reference.
@@ -1309,19 +1407,22 @@ jobs:
             generated_at_utc  = [DateTime]::UtcNow.ToString("o")
             github_sha        = $env:GITHUB_SHA
             external_engine   = [ordered]@{
-              id                       = "linkpulse-engine-win"
-              source_repository        = $engineSourceRepo
-              release_tag              = $env:ENGINE_RELEASE_TAG
-              commit_sha               = $engineCommitSha
-              source_archive_url       = $engineSourceArchiveUrl
-              source_archive_sha256    = $engineSourceArchiveSha256
-              recipe_file              = $engineRecipeFile
-              recipe_file_path         = $engineRecipeFilePath
-              recipe_file_sha256       = $engineRecipeFileSha256
-              producer_recipe_verified = $true
-              patch_count              = $enginePatchFiles.Count
-              patch_files              = @($enginePatchFiles.ToArray())
-              patch_series_sha256      = $enginePatchSeriesSha256
+              id                            = "linkpulse-engine-win"
+              source_repository             = $engineSourceRepo
+              release_tag                   = $env:ENGINE_RELEASE_TAG
+              commit_sha                    = $engineCommitSha
+              source_archive_url            = $engineSourceArchiveUrl
+              source_archive_sha256         = $engineSourceArchiveSha256
+              recipe_file                   = $engineRecipeFile
+              recipe_file_path              = $engineRecipeFilePath
+              recipe_file_sha256            = $engineRecipeFileSha256
+              producer_recipe_verified      = $true
+              producer_attestation_verified = $true
+              producer_attestation_file     = $attestationSourceName
+              producer_attestation_sha256   = $attestationSha256
+              patch_count                   = $enginePatchFiles.Count
+              patch_files                   = @($enginePatchFiles.ToArray())
+              patch_series_sha256           = $enginePatchSeriesSha256
             }
             ffmpeg_windows_shared = [ordered]@{
               version                           = $ffmpegManifest.version
@@ -1375,24 +1476,27 @@ jobs:
               license             = "GPL-3.0-or-later"
             }
             external_engine              = [ordered]@{
-              id                       = "linkpulse-engine-win"
-              license                  = "GPL-3.0-only"
-              source_repository        = $engineSourceRepo
-              release_tag              = $env:ENGINE_RELEASE_TAG
-              commit_sha               = $engineCommitSha
-              source_archive_url       = $engineSourceArchiveUrl
-              source_archive_sha256    = $engineSourceArchiveSha256
-              recipe_file              = $engineRecipeFile
-              recipe_file_path         = $engineRecipeFilePath
-              recipe_file_sha256       = $engineRecipeFileSha256
-              producer_recipe_verified = $true
-              patch_count              = $enginePatchFiles.Count
-              patch_files              = @($enginePatchFiles.ToArray())
-              patch_series_sha256      = $enginePatchSeriesSha256
-              patch_manifest_file      = "patch-series-manifest-windows.json"
-              archive_sha256           = $stamp.archive_sha256
-              binary_sha256            = $stamp.binary_sha256
-              checksum_source_url      = $stamp.checksum_source_url
+              id                            = "linkpulse-engine-win"
+              license                       = "GPL-3.0-only"
+              source_repository             = $engineSourceRepo
+              release_tag                   = $env:ENGINE_RELEASE_TAG
+              commit_sha                    = $engineCommitSha
+              source_archive_url            = $engineSourceArchiveUrl
+              source_archive_sha256         = $engineSourceArchiveSha256
+              recipe_file                   = $engineRecipeFile
+              recipe_file_path              = $engineRecipeFilePath
+              recipe_file_sha256            = $engineRecipeFileSha256
+              producer_recipe_verified      = $true
+              producer_attestation_verified = $true
+              producer_attestation_file     = $attestationSourceName
+              producer_attestation_sha256   = $attestationSha256
+              patch_count                   = $enginePatchFiles.Count
+              patch_files                   = @($enginePatchFiles.ToArray())
+              patch_series_sha256           = $enginePatchSeriesSha256
+              patch_manifest_file           = "patch-series-manifest-windows.json"
+              archive_sha256                = $stamp.archive_sha256
+              binary_sha256                 = $stamp.binary_sha256
+              checksum_source_url           = $stamp.checksum_source_url
             }
             ffmpeg_windows_shared        = [ordered]@{
               version                           = $ffmpegManifest.version
@@ -1809,7 +1913,9 @@ jobs:
           foreach ($shaField in @(
             $prov.external_engine.source_archive_sha256,
             $prov.external_engine.recipe_file_sha256,
+            $prov.external_engine.producer_attestation_sha256,
             $prov.external_engine.patch_series_sha256,
+            $prov.external_engine.binary_sha256,
             $prov.ffmpeg_windows_shared.source_archive_sha256,
             $prov.ffmpeg_windows_shared.upstream_configure_sha256,
             $prov.ffmpeg_windows_shared.ffmpeg_producer_recipe_sha256,
@@ -1828,8 +1934,11 @@ jobs:
           $allowedWinRecipes = @($winEngineManifest.corresponding_source_requirements.producer_recipe_candidates)
           $forbiddenWfs = @($manifest.release_gate_requirements.forbidden_generic_workflow_names | ForEach-Object { "$_".Trim().ToLowerInvariant() })
           $winRecipeRel = "$($prov.external_engine.recipe_file_path)".Trim()
-          if (($prov.external_engine.producer_recipe_verified -ne $true) -or (-not ($allowedWinRecipes -contains $winRecipeRel)) -or ($forbiddenWfs -contains [System.IO.Path]::GetFileName($winRecipeRel).ToLowerInvariant())) {
-            throw "RELEASE PUBLISH BLOCKED: external_engine.recipe_file_path '$winRecipeRel' failed declared producer recipe allowlist/verification gate!"
+          if (($prov.external_engine.producer_recipe_verified -ne $true) -or ($prov.external_engine.producer_attestation_verified -ne $true) -or (-not ($allowedWinRecipes -contains $winRecipeRel)) -or ($forbiddenWfs -contains [System.IO.Path]::GetFileName($winRecipeRel).ToLowerInvariant())) {
+            throw "RELEASE PUBLISH BLOCKED: external_engine.recipe_file_path '$winRecipeRel' failed digest-bound producer attestation / recipe verification gate!"
+          }
+          if ($prov.external_engine.binary_sha256 -ne $stamp.binary_sha256) {
+            throw "RELEASE PUBLISH BLOCKED: Provenance engine binary_sha256 does not match verification stamp!"
           }
 
           $ffmpegManifest = $manifest.components | Where-Object { $_.id -eq "ffmpeg-windows-shared" } | Select-Object -First 1

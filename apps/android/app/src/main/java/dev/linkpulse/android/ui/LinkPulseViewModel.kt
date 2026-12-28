@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import dev.linkpulse.android.discovery.DiscoveredLanHost
 import dev.linkpulse.android.discovery.NsdDiscoveryService
 import dev.linkpulse.android.ffi.LinkPulseNative
+import dev.linkpulse.android.ffi.VideoFormatSink
 import dev.linkpulse.android.model.AuthSessionState
 import dev.linkpulse.android.model.CapabilityGate
 import dev.linkpulse.android.model.DeviceInfo
@@ -67,6 +68,9 @@ data class ActiveSessionUiState(
     val pointerMode: PointerInputMode = PointerInputMode.MULTI_TOUCH,
     val videoWidth: Int = 1920,
     val videoHeight: Int = 1080,
+    val negotiatedVideoCodec: VideoCodec? = null,
+    val negotiatedVideoFormat: Int? = null,
+    val is10Bit: Boolean = false,
     val rttMs: Int? = null,
     val fps: Int? = null,
     val bitrateKbps: Int? = null,
@@ -160,6 +164,15 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Controller" }
             runCatching {
                 nativeClient.initialize(dataDir.absolutePath, deviceName)
+                nativeClient.videoFormatSink = VideoFormatSink { fmt ->
+                    val w = fmt.width.takeIf { it > 0 }
+                        ?: _uiState.value.activeSession?.videoWidth
+                        ?: 1920
+                    val h = fmt.height.takeIf { it > 0 }
+                        ?: _uiState.value.activeSession?.videoHeight
+                        ?: 1080
+                    videoDecoder.configure(fmt.videoCodec, w, h)
+                }
                 nativeClient.videoFrameSink = videoDecoder
                 nativeClient.audioPacketSink = audioPlayer
 
@@ -356,8 +369,6 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 nativeClient.beginSessionAttempt(attemptId)
-                val preferredCodec = device.capabilities.codecs.firstOrNull() ?: VideoCodec.H264
-                videoDecoder.configure(preferredCodec, quality.maxWidth, quality.maxHeight)
                 audioPlayer.start()
 
                 val descriptor = nativeClient.startSession(request)
@@ -365,6 +376,23 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
                 val verifiedSpki = descriptor.requireVerifiedHostSpki(pinnedSpki).getOrElse { err ->
                     runCatching { nativeClient.stopSession() }
                     throw err
+                }
+
+                // C17: Configure MediaCodec from the real negotiated codec/format returned by Rust FFI
+                // (`video_format_negotiated` / `NativeSessionDescriptor.video_codec` / `video_format`)
+                // instead of guessing the first advertised codec.
+                val negotiatedFmt = nativeClient.activeNegotiatedVideoFormat
+                val negotiatedCodec = descriptor.resolvedVideoCodec()
+                    ?: negotiatedFmt?.videoCodec
+                    ?: VideoCodec.H264
+                val negotiatedWidth = negotiatedFmt?.width?.takeIf { it > 0 }
+                    ?: descriptor.clientWidth?.takeIf { it > 0 }
+                    ?: quality.maxWidth
+                val negotiatedHeight = negotiatedFmt?.height?.takeIf { it > 0 }
+                    ?: descriptor.clientHeight?.takeIf { it > 0 }
+                    ?: quality.maxHeight
+                if (descriptor.mediaConnected != false) {
+                    videoDecoder.configure(negotiatedCodec, negotiatedWidth, negotiatedHeight)
                 }
 
                 val effectivePermission = descriptor.effectivePermissions
@@ -397,8 +425,12 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
                             viewOnly = effectiveViewOnly,
                             muted = audioPlayer.isMuted,
                             firstFramePresented = false,
-                            videoWidth = quality.maxWidth,
-                            videoHeight = quality.maxHeight,
+                            videoWidth = negotiatedWidth,
+                            videoHeight = negotiatedHeight,
+                            negotiatedVideoCodec = descriptor.resolvedVideoCodec() ?: negotiatedFmt?.videoCodec,
+                            negotiatedVideoFormat = descriptor.videoFormat ?: negotiatedFmt?.videoFormat,
+                            is10Bit = negotiatedFmt?.is10Bit ?: descriptor.resolvedIs10Bit(),
+                            fps = negotiatedFmt?.fps?.takeIf { it > 0 } ?: descriptor.clientFps,
                             phaseMessage = "已连接，等待硬件首帧呈递…",
                             hostTools = hostTools,
                             effectivePermission = effectivePermission
@@ -613,6 +645,22 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
                 runCatching { nativeClient.stopSession() }
                 throw err
             }
+            val negotiatedFmt = nativeClient.activeNegotiatedVideoFormat
+            val negotiatedCodec = descriptor.resolvedVideoCodec()
+                ?: negotiatedFmt?.videoCodec
+                ?: _uiState.value.activeSession?.negotiatedVideoCodec
+                ?: VideoCodec.H264
+            val negotiatedWidth = negotiatedFmt?.width?.takeIf { it > 0 }
+                ?: descriptor.clientWidth?.takeIf { it > 0 }
+                ?: _uiState.value.activeSession?.videoWidth
+                ?: target.sessionRequest.clientWidth
+            val negotiatedHeight = negotiatedFmt?.height?.takeIf { it > 0 }
+                ?: descriptor.clientHeight?.takeIf { it > 0 }
+                ?: _uiState.value.activeSession?.videoHeight
+                ?: target.sessionRequest.clientHeight
+            if (descriptor.mediaConnected != false) {
+                videoDecoder.configure(negotiatedCodec, negotiatedWidth, negotiatedHeight)
+            }
             _uiState.update { state ->
                 val session = state.activeSession ?: return@update state
                 val effectivePermission = descriptor.effectivePermissions ?: session.effectivePermission
@@ -622,6 +670,11 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
                         viewOnly = descriptor.viewOnly || !effectivePermission.input,
                         effectivePermission = effectivePermission,
                         firstFramePresented = false,
+                        videoWidth = negotiatedWidth,
+                        videoHeight = negotiatedHeight,
+                        negotiatedVideoCodec = descriptor.resolvedVideoCodec() ?: negotiatedFmt?.videoCodec,
+                        negotiatedVideoFormat = descriptor.videoFormat ?: negotiatedFmt?.videoFormat,
+                        is10Bit = negotiatedFmt?.is10Bit ?: descriptor.resolvedIs10Bit(),
                         phaseMessage = "已通过 $transportLabel 恢复加密连接（SPKI 固定）"
                     )
                 )
@@ -632,6 +685,32 @@ class LinkPulseViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun handleNativeEvent(event: NativeControllerEvent) {
         when (event.type) {
+            "video_format_negotiated" -> {
+                val negotiatedCodec = event.resolvedVideoCodec()
+                val w = event.width?.takeIf { it > 0 }
+                    ?: _uiState.value.activeSession?.videoWidth
+                    ?: 1920
+                val h = event.height?.takeIf { it > 0 }
+                    ?: _uiState.value.activeSession?.videoHeight
+                    ?: 1080
+                if (negotiatedCodec != null) {
+                    videoDecoder.configure(negotiatedCodec, w, h)
+                }
+                _uiState.update { state ->
+                    val session = state.activeSession ?: return@update state
+                    state.copy(
+                        activeSession = session.copy(
+                            negotiatedVideoCodec = negotiatedCodec ?: session.negotiatedVideoCodec,
+                            negotiatedVideoFormat = event.videoFormat ?: session.negotiatedVideoFormat,
+                            is10Bit = event.resolvedIs10Bit(),
+                            videoWidth = w,
+                            videoHeight = h,
+                            fps = event.fps?.takeIf { it > 0 } ?: session.fps
+                        )
+                    )
+                }
+            }
+
             "session_status" -> {
                 _uiState.update { state ->
                     val session = state.activeSession ?: return@update state

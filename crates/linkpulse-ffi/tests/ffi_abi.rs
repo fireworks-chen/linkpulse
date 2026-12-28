@@ -2990,6 +2990,10 @@ impl Drop for MockRtspProbeListener {
     }
 }
 
+/// Process-global guard serializing integration tests that invoke `moonlight-common-c`'s
+/// singleton `LiStartConnection` C runtime in parallel test threads.
+static MOONLIGHT_C_SINGLETON_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// C17 Real Apollo + Moonlight E2E integration test:
 /// Spins up BOTH a real TLS 1.3 `:48191` `BusServer` AND a real local mTLS HTTPS Mock Apollo
 /// server + local RTSP probe listener, verifying:
@@ -3001,6 +3005,9 @@ impl Drop for MockRtspProbeListener {
 ///    when RTSP handshake fails (and degrades honestly to `phase: "bus_only"` when opted in).
 #[test]
 fn c17_real_pinned_apollo_https_negotiation_and_moonlight_rtsp_handshake() {
+    let _moonlight_guard = MOONLIGHT_C_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let client_dir = TempDirGuard::new("c17-real-apollo");
 
     // 1. Generate real host identity & an impostor MITM identity.
@@ -3280,6 +3287,9 @@ fn c17_real_pinned_apollo_https_negotiation_and_moonlight_rtsp_handshake() {
 /// and STILL fails closed on a MITM Cert C even with bus-only fallback enabled!
 #[test]
 fn c17_split_cert_bus_and_apollo_uses_authenticated_media_spki_and_rejects_mitm() {
+    let _moonlight_guard = MOONLIGHT_C_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let client_dir = TempDirGuard::new("c17-split-cert");
 
     let bus_id =
@@ -3422,5 +3432,77 @@ fn c17_split_cert_bus_and_apollo_uses_authenticated_media_spki_and_rejects_mitm(
             );
             lp_ffi_client_destroy(handle);
         }
+    }
+}
+
+/// C17 integration contract:
+/// 1. Tools-only & `bus_only` sessions (`media_connected == false`) omit `video_codec` and
+///    `video_format` from the serialized `MobileSessionDescriptor` JSON (never falsely claiming HEVC).
+/// 2. `MobileSessionDescriptor` cleanly serializes/deserializes real negotiated `video_codec` and
+///    `video_format` for H.264 (`0x0001`), HEVC Main10 (`0x0200`), and AV1 (`0x1000`).
+#[test]
+fn c17_mobile_session_descriptor_negotiated_video_codec_and_format_contract() {
+    let host_bus = TestHostBus::start("host-c17-codec");
+    let client_dir = TempDirGuard::new("c17-codec-abi");
+    host_bus.seed_client_trust(&client_dir.path);
+
+    unsafe {
+        let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+        assert!(!handle.is_null());
+        let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+        host_bus.trust_controller(
+            &ctrl_dev_id,
+            &ctrl_spki,
+            LinkPulsePermission::full_control(),
+            ToolPermission::all_enabled(),
+        );
+
+        // Tools-only session -> media_connected == false -> video_codec & video_format must be None/omitted.
+        let tools_req = make_session_request_json(
+            "host-c17-codec",
+            false,
+            Some(SessionPermission::tools_only(ToolPermission::all_enabled())),
+            None,
+            None,
+            None,
+        );
+        let mut desc_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            lp_ffi_start_session_json(handle, tools_req.as_ptr(), &mut desc_ptr),
+            LpFfiStatus::Ok
+        );
+        let raw_json = take_owned_json(desc_ptr);
+        let raw_val: Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(raw_val["media_connected"], false);
+        assert!(
+            raw_val.get("video_codec").is_none(),
+            "tools-only descriptor must omit video_codec: {raw_json}"
+        );
+        assert!(
+            raw_val.get("video_format").is_none(),
+            "tools-only descriptor must omit video_format: {raw_json}"
+        );
+        let parsed: MobileSessionDescriptor = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed.video_codec, None);
+        assert_eq!(parsed.video_format, None);
+
+        // Verify descriptor round-trip across H.264 (0x0001), HEVC Main10 (0x0200), and AV1 (0x1000).
+        for (codec, mask) in [("h264", 0x0001u32), ("hevc", 0x0200u32), ("av1", 0x1000u32)] {
+            let media_desc = MobileSessionDescriptor {
+                media_connected: true,
+                video_codec: Some(codec.to_string()),
+                video_format: Some(mask),
+                ..parsed.clone()
+            };
+            let encoded = serde_json::to_string(&media_desc).unwrap();
+            let val: Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(val["video_codec"], codec);
+            assert_eq!(val["video_format"], mask);
+            let roundtrip: MobileSessionDescriptor = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(roundtrip.video_codec.as_deref(), Some(codec));
+            assert_eq!(roundtrip.video_format, Some(mask));
+        }
+
+        lp_ffi_client_destroy(handle);
     }
 }

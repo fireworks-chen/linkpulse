@@ -256,4 +256,74 @@ final class LinkPulseCoreTests: XCTestCase {
         XCTAssertFalse(pool.returnBuffer(2))
         XCTAssertNil(pool.dequeueOrRecordOverrun())
     }
+
+    func testNegotiatedVideoCodecAndFormatDecodingFromDescriptorAndEvent() throws {
+        // C17: Descriptor decodes explicit video_codec / video_format without blind HEVC default.
+        let h264DescJson = """
+        {
+          "session_id": "11111111-1111-1111-1111-111111111111",
+          "attempt_id": "22222222-2222-2222-2222-222222222222",
+          "target_device_id": "host-01",
+          "host_spki_sha256": "spki-\(validHex64)",
+          "video_codec": "h264",
+          "video_format": 1,
+          "media_connected": true
+        }
+        """.data(using: .utf8)!
+        let h264Desc = try JSONDecoder().decode(NativeSessionDescriptor.self, from: h264DescJson)
+        XCTAssertEqual(h264Desc.videoCodec, "h264")
+        XCTAssertEqual(h264Desc.videoFormat, 0x0001)
+        XCTAssertEqual(h264Desc.negotiatedVideoCodec, .h264)
+        XCTAssertEqual(h264Desc.negotiatedIs10Bit, false)
+        XCTAssertEqual(h264Desc.codec, .h264)
+
+        let hevc10DescJson = """
+        {
+          "session_id": "11111111-1111-1111-1111-111111111111",
+          "target_device_id": "host-01",
+          "video_codec": "hevc",
+          "video_format": 512,
+          "media_connected": true
+        }
+        """.data(using: .utf8)!
+        let hevc10Desc = try JSONDecoder().decode(NativeSessionDescriptor.self, from: hevc10DescJson)
+        XCTAssertEqual(hevc10Desc.negotiatedVideoCodec, .hevc)
+        XCTAssertEqual(hevc10Desc.negotiatedIs10Bit, true)
+
+        let absentDescJson = """
+        {
+          "session_id": "11111111-1111-1111-1111-111111111111",
+          "target_device_id": "host-01",
+          "media_connected": false
+        }
+        """.data(using: .utf8)!
+        let absentDesc = try JSONDecoder().decode(NativeSessionDescriptor.self, from: absentDescJson)
+        XCTAssertNil(absentDesc.videoCodec)
+        XCTAssertNil(absentDesc.videoFormat)
+        XCTAssertNil(absentDesc.negotiatedVideoCodec)
+
+        // C17: `video_format_negotiated` event decodes codec, mask, resolution, fps, and 10-bit flag.
+        let eventJson = """
+        {
+          "type": "video_format_negotiated",
+          "attempt_id": "22222222-2222-2222-2222-222222222222",
+          "session_id": "11111111-1111-1111-1111-111111111111",
+          "seq": 2,
+          "video_format": 4096,
+          "video_codec": "av1",
+          "width": 3840,
+          "height": 2160,
+          "fps": 60,
+          "is_10bit": false
+        }
+        """.data(using: .utf8)!
+        let ev = try JSONDecoder().decode(LinkPulseEvent.self, from: eventJson)
+        XCTAssertEqual(ev.event, "video_format_negotiated")
+        XCTAssertEqual(ev.negotiatedVideoFormat?.videoCodec, .av1)
+        XCTAssertEqual(ev.negotiatedVideoFormat?.videoFormat, 0x1000)
+        XCTAssertEqual(ev.negotiatedVideoFormat?.width, 3840)
+        XCTAssertEqual(ev.negotiatedVideoFormat?.height, 2160)
+        XCTAssertEqual(ev.negotiatedVideoFormat?.fps, 60)
+        XCTAssertEqual(ev.negotiatedVideoFormat?.is10Bit, false)
+    }
 }
