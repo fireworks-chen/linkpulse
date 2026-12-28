@@ -1756,7 +1756,10 @@ export async function deviceRemarkRemove(deviceId: string): Promise<void> {
 
 export async function desktopPrefsGet(): Promise<DesktopPreferences> {
   if (!isTauriRuntime()) {
-    return { ...browserDesktopPrefs };
+    return {
+      ...browserDesktopPrefs,
+      controller_tool_permissions: { ...browserControllerToolConsent },
+    };
   }
   return invokeTauriCommand<DesktopPreferences>(
     "desktop_prefs_get",
@@ -1780,7 +1783,10 @@ export async function desktopPrefsUpdate(
       }
     }
     browserDesktopPrefs = { ...browserDesktopPrefs, ...prefPatch };
-    return { ...browserDesktopPrefs };
+    return {
+      ...browserDesktopPrefs,
+      controller_tool_permissions: { ...browserControllerToolConsent },
+    };
   }
   return invokeTauriCommand<DesktopPreferences>(
     "desktop_prefs_update",

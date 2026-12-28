@@ -596,6 +596,22 @@ function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopSto
   };
 }
 
+function normalizeControllerToolConsentMap(
+  raw: Record<string, ToolPermission> | null | undefined
+): Record<string, ToolPermission> | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const normalized: Record<string, ToolPermission> = {};
+  for (const [spki, tools] of Object.entries(raw)) {
+    const key = normalizeControllerSpki(spki);
+    if (key) {
+      normalized[key] = normalizeToolPermission(tools);
+    }
+  }
+  return normalized;
+}
+
 function normalizeClientLockStatus(
   status: ClientLockStatus | null
 ): ClientLockStatus | null {
@@ -1386,6 +1402,11 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
                 : prev.deviceRemarks
             : prev.deviceRemarks,
         desktopPrefs: prefsRes.ok ? prefsRes.value : prev.desktopPrefs,
+        controllerToolConsent:
+          prefsRes.ok && prefsRes.value?.controller_tool_permissions
+            ? normalizeControllerToolConsentMap(prefsRes.value.controller_tool_permissions) ??
+              prev.controllerToolConsent
+            : prev.controllerToolConsent,
         clientLock: nextClientLock,
         unavailableCommands: Array.from(unavailable),
         notices: lockReadFailedUnexpectedly
@@ -1826,11 +1847,14 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
           tools: normalizedTools,
         },
       });
+      const hydratedMap = normalizeControllerToolConsentMap(
+        updatedPrefs?.controller_tool_permissions
+      );
       setState((prev) => ({
         ...prev,
         desktopPrefs: updatedPrefs,
         controllerToolConsent: {
-          ...prev.controllerToolConsent,
+          ...(hydratedMap ?? prev.controllerToolConsent),
           [key]: normalizedTools,
         },
       }));

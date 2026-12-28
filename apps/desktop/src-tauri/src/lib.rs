@@ -2287,14 +2287,14 @@ fn record_hosted_media_session_with_flags(
     true
 }
 
-fn take_hosted_media_session(
+pub(crate) fn take_hosted_media_session(
     tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
     session_id: Uuid,
 ) -> Option<HostedMediaSessionRecord> {
     tracker.lock().ok()?.remove(&session_id)
 }
 
-fn has_other_confirmed_media_session_for_peer(
+pub(crate) fn has_other_confirmed_media_session_for_peer(
     tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
     exclude_session_id: Uuid,
     peer_spki_sha256: Option<&str>,

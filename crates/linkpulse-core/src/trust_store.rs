@@ -341,6 +341,28 @@ impl TrustStore {
             .unwrap_or_else(ToolPermission::none)
     }
 
+    /// Returns a snapshot of persisted ordinary-user [`ToolPermission`] consents keyed by
+    /// canonical lowercase SPKI fingerprint (`spki-<64hex>`) for all currently trusted controllers
+    /// so desktop settings hydrate faithfully across restarts (C03).
+    pub fn list_controller_tool_permissions(&self) -> HashMap<String, ToolPermission> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::new();
+        for (spki_key, rec) in &guard.trusted_controllers {
+            let canonical = rec.client_spki_sha256.trim().to_ascii_lowercase();
+            if canonical.is_empty() {
+                continue;
+            }
+            let perm = guard
+                .controller_tool_permissions
+                .get(spki_key)
+                .or_else(|| guard.controller_tool_permissions.get(&canonical))
+                .copied()
+                .unwrap_or_else(ToolPermission::none);
+            out.insert(canonical, perm);
+        }
+        out
+    }
+
     /// Updates the persisted ordinary-user [`ToolPermission`] ceiling for an already trusted
     /// controller identified by `spki_sha256`.
     ///

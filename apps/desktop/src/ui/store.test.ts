@@ -1925,4 +1925,52 @@ describe("C03 host-side explicit tool consent (respond_lan_pair & desktop_prefs_
 
     store.dispose();
   });
+
+  it("hydrates persisted TrustStore controllerToolConsent from desktop_prefs_get on restart (C03/F4)", async () => {
+    const spki =
+      "spki-abababababababababababababababababababababababababababababababab";
+    const persistedTools: ToolPermission = {
+      clipboard_read: true,
+      clipboard_write: false,
+      file_upload: true,
+      file_download: false,
+      terminal: true,
+      port_mapping: false,
+    };
+    const hydratedPrefs = {
+      theme: "light" as const,
+      close_to_tray: true,
+      close_action: "hide_to_tray" as const,
+      auto_start: false,
+      prevent_sleep_when_hosted: true,
+      allow_wol: true,
+      auto_update: true,
+      drag_file_send_float: true,
+      detect_clipboard_device_id: false,
+      receive_dir: "~/Downloads/LinkPulse",
+      allow_assist: true,
+      allow_same_account: true,
+      allow_assist_file_transfer: false,
+      assist_code_mode: "temporary" as const,
+      proxy_protocol: "none" as const,
+      proxy_host: "127.0.0.1",
+      proxy_port: null,
+      shortcuts: [],
+      local_only_keys: [],
+      win_key_map: "Command" as const,
+      alt_key_map: "Option" as const,
+      controller_tool_permissions: {
+        [spki.toUpperCase()]: persistedTools,
+      },
+    };
+
+    const { bridge } = createMockBridge({
+      desktopPrefsGet: vi.fn(async () => hydratedPrefs),
+    });
+    const store = createDesktopStore({ bridge });
+    await store.hydrate();
+
+    expect(store.getSnapshot().controllerToolConsent[spki]).toEqual(persistedTools);
+    store.dispose();
+  });
 });

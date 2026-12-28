@@ -5611,6 +5611,7 @@ struct AssistReaperBindings {
     engine: Option<Weak<LinkPulseEngine>>,
     host_control: Option<Arc<dyn HostControlContract>>,
     trust_store: Option<Arc<TrustStore>>,
+    hosted_media_sessions: Option<Arc<Mutex<HashMap<Uuid, crate::HostedMediaSessionRecord>>>>,
     streaming: Weak<LiveStreamingController>,
     app_handle: Option<AppHandle>,
 }
@@ -5660,33 +5661,42 @@ async fn sync_account_identity_across_runtime(
     seen.len()
 }
 
-async fn resolve_hosted_disconnect_peer_uuid(
+/// Resolves a LIVE connected host engine client UUID for targeted media disconnect (N07 + C13).
+///
+/// Strictly requires `c.connected == true` in `host_control.list_clients()` (never disconnecting an
+/// unconnected peer or falling back to raw `controller_device_id` when no live stream is active).
+async fn resolve_connected_hosted_disconnect_peer_uuid(
     controller_spki: Option<&str>,
     controller_device_id: Option<&str>,
     trust_store: Option<&TrustStore>,
     host_control: &dyn HostControlContract,
 ) -> Option<String> {
+    let clients = host_control.list_clients().await.ok()?;
     if let Some(spki) = controller_spki
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if let Some(matched) = clients.iter().find(|c| {
+            c.connected
+                && c.spki_sha256
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
+        }) {
+            return Some(matched.uuid.clone());
+        }
         if let Some(ts) = trust_store {
-            if let Some(uuid) = ts
+            if let Some(trusted_uuid) = ts
                 .get_controller_by_spki(spki)
                 .and_then(|rec| rec.engine_client_uuid)
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty())
             {
-                return Some(uuid);
-            }
-        }
-        if let Ok(clients) = host_control.list_clients().await {
-            if let Some(matched) = clients.iter().find(|c| {
-                c.spki_sha256
-                    .as_deref()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
-            }) {
-                return Some(matched.uuid.clone());
+                if let Some(live) = clients
+                    .iter()
+                    .find(|c| c.connected && c.uuid == trusted_uuid)
+                {
+                    return Some(live.uuid.clone());
+                }
             }
         }
     }
@@ -5695,8 +5705,11 @@ async fn resolve_hosted_disconnect_peer_uuid(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if let Some(matched) = clients.iter().find(|c| c.connected && c.uuid == ctrl_dev) {
+            return Some(matched.uuid.clone());
+        }
         if let Some(ts) = trust_store {
-            if let Some(uuid) = ts
+            if let Some(trusted_uuid) = ts
                 .list_controllers()
                 .into_iter()
                 .find(|rec| rec.client_device_id == ctrl_dev)
@@ -5704,15 +5717,14 @@ async fn resolve_hosted_disconnect_peer_uuid(
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty())
             {
-                return Some(uuid);
+                if let Some(live) = clients
+                    .iter()
+                    .find(|c| c.connected && c.uuid == trusted_uuid)
+                {
+                    return Some(live.uuid.clone());
+                }
             }
         }
-        if let Ok(clients) = host_control.list_clients().await {
-            if let Some(matched) = clients.iter().find(|c| c.uuid == ctrl_dev) {
-                return Some(matched.uuid.clone());
-            }
-        }
-        return Some(ctrl_dev.to_string());
     }
 
     None
@@ -5722,8 +5734,8 @@ async fn resolve_hosted_disconnect_peer_uuid(
 /// - Calls `SessionAuthority::revoke_session(session_id, spki, reason)` (NEVER broad `authority.revoke`
 ///   which would wipe persistent paired trust!).
 /// - For hosted media sessions (`is_hosted_session && media_allowed`, per N07), issues targeted
-///   `host_control.disconnect_session(Some(peer_uuid))` (NEVER untargeted `None`, and NEVER for
-///   tool-only sessions with `view == false`!).
+///   `host_control.disconnect_session(Some(peer_uuid))` ONLY when a live `connected == true` client
+///   matches AND no other independent confirmed media session owns that peer in `hosted_media_sessions`!
 /// - Calls `send_float.on_session_grant_revoked(...)` for exact session-bound overlay teardown.
 /// - Calls targeted `streaming.disconnect_if_session_or_peer(...)` and tears down ONLY bus tool
 ///   sessions & transfers bound to `session_id` (and any secondary cached `bus_session_id`).
@@ -5740,7 +5752,15 @@ async fn apply_targeted_assist_session_teardown_full(
     is_hosted_session: bool,
     reason: &str,
 ) {
-    let (authority_opt, engine_opt, host_control_opt, trust_store_opt, streaming_opt, app_opt) = {
+    let (
+        authority_opt,
+        engine_opt,
+        host_control_opt,
+        trust_store_opt,
+        hosted_media_opt,
+        streaming_opt,
+        app_opt,
+    ) = {
         let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(b) => (
@@ -5748,10 +5768,11 @@ async fn apply_targeted_assist_session_teardown_full(
                 b.engine.as_ref().and_then(Weak::upgrade),
                 b.host_control.clone(),
                 b.trust_store.clone(),
+                b.hosted_media_sessions.clone(),
                 b.streaming.upgrade(),
                 b.app_handle.clone(),
             ),
-            None => (None, None, None, None, None, None),
+            None => (None, None, None, None, None, None, None),
         }
     };
 
@@ -5768,11 +5789,16 @@ async fn apply_targeted_assist_session_teardown_full(
         }
     }
 
-    // 2. C13 + N07: Hosted media session disconnect ONLY when `allowed_permissions.view == true`!
-    //    Tool-only sessions (`view == false`) MUST NOT disconnect an independent media stream!
+    // 2. C13 + N07: Hosted media session disconnect ONLY when `is_hosted_session && media_allowed`,
+    //    the peer ACTUALLY has a live `connected == true` engine client, AND no other independent
+    //    confirmed media session owns that peer in `hosted_media_sessions`!
     if is_hosted_session && media_allowed {
+        let removed_hosted_rec = match (hosted_media_opt.as_ref(), session_id) {
+            (Some(hms), Some(sid)) if !sid.is_nil() => crate::take_hosted_media_session(hms, sid),
+            _ => None,
+        };
         if let Some(host_control) = host_control_opt {
-            if let Some(peer_uuid) = resolve_hosted_disconnect_peer_uuid(
+            if let Some(peer_uuid) = resolve_connected_hosted_disconnect_peer_uuid(
                 controller_spki,
                 controller_device_id,
                 trust_store_opt.as_deref(),
@@ -5780,7 +5806,23 @@ async fn apply_targeted_assist_session_teardown_full(
             )
             .await
             {
-                let _ = host_control.disconnect_session(Some(&peer_uuid)).await;
+                let effective_sid = session_id.unwrap_or_else(Uuid::nil);
+                let spki_for_check = controller_spki.or_else(|| {
+                    removed_hosted_rec
+                        .as_ref()
+                        .and_then(|r| r.peer_spki_sha256.as_deref())
+                });
+                let owned_by_other = hosted_media_opt.as_ref().is_some_and(|hms| {
+                    crate::has_other_confirmed_media_session_for_peer(
+                        hms,
+                        effective_sid,
+                        spki_for_check,
+                        Some(peer_uuid.as_str()),
+                    )
+                });
+                if !owned_by_other {
+                    let _ = host_control.disconnect_session(Some(&peer_uuid)).await;
+                }
             }
         }
     }
@@ -5846,6 +5888,7 @@ async fn apply_targeted_assist_session_teardown_full(
     }
 }
 
+#[cfg(test)]
 async fn apply_targeted_assist_session_teardown(
     shared: &AssistReaperShared,
     assist_id: Uuid,
@@ -6266,6 +6309,11 @@ impl BusinessRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("会话授权已被服务端撤销");
+                // Host media disconnect on `EngineEvent::SessionGrantRevoked` is owned solely by
+                // `lib.rs::handle_session_grant_revoked_event` (with full `hosted_media_sessions`
+                // `view_permitted`/`media_confirmed`/`c.connected` isolation); tear down bus tools,
+                // transfers, send-float, authority, and outbound controller streaming here without
+                // duplicating an unguarded `host_control.disconnect_session` call (N07).
                 apply_targeted_assist_session_teardown_full(
                     shared,
                     assist_id.unwrap_or_else(Uuid::nil),
@@ -6274,8 +6322,8 @@ impl BusinessRuntime {
                     Some(target_device_id.as_str()),
                     removed.controller_device_id.as_deref(),
                     removed.controller_spki_sha256.as_deref(),
-                    removed.media_allowed,
-                    removed.is_hosted_session,
+                    false,
+                    false,
                     msg,
                 )
                 .await;
@@ -6302,6 +6350,7 @@ impl BusinessRuntime {
                 engine: Some(Arc::downgrade(&state.engine)),
                 host_control: Some(Arc::clone(&state.host_control)),
                 trust_store: Some(Arc::clone(&state.trust_store)),
+                hosted_media_sessions: Some(Arc::clone(&state.hosted_media_sessions)),
                 streaming: Arc::downgrade(&state.streaming),
                 app_handle: app_handle.or(prev_app),
             });
@@ -6380,6 +6429,7 @@ impl BusinessRuntime {
             engine: None,
             host_control: None,
             trust_store: None,
+            hosted_media_sessions: None,
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
@@ -6402,6 +6452,7 @@ impl BusinessRuntime {
             engine: Some(Arc::downgrade(engine)),
             host_control: Some(engine.host_control()),
             trust_store: Some(engine.trust_store()),
+            hosted_media_sessions: None,
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
@@ -6425,6 +6476,7 @@ impl BusinessRuntime {
             engine: None,
             host_control: Some(host_control),
             trust_store,
+            hosted_media_sessions: None,
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
@@ -7045,14 +7097,53 @@ async fn connect_authorized_remote_bus_with_handles(
     )
     .await?;
 
-    // I14: Register `(session_id, controller_spki)` with the relay ticket provider BEFORE calling
-    // `engine.prepare_route(target)` so relay ticket issuance binds to the exact authorized session!
-    engine.register_relay_session_context(target, auth_plan.session_id, local_spki.clone());
+    // I14 + C12: Register `(session_id, controller_spki, effective_expires_at)` with the relay
+    // ticket provider BEFORE route preparation so relay tickets always bind to the exact authorized
+    // session and cap tunnel lifetime to `effective_expires_at`!
+    engine.register_relay_session_context_with_expiry(
+        target,
+        auth_plan.session_id,
+        local_spki.clone(),
+        auth_plan.effective_expires_at,
+    );
 
-    let prepared = engine
-        .prepare_route(target)
-        .await
-        .map_err(|err| format!("解析目标设备 {target} 路由失败（设备可能离线或未配对）: {err}"))?;
+    // C12 + I14: For cross-account WAN remote assist hosts (absent from `device_views()`), route
+    // directly through `active_assist.grant.candidates` (+ optional live `/api/v1/relay/candidates`)
+    // and `prepare_route_with_candidates` so `UnifiedRouteSelector` reaches `P2pRelayTransport`!
+    let prepared = if let Some(ref assist_resp) = active_assist {
+        let mut candidates = assist_resp.grant.candidates.clone();
+        if auth_state.authenticated && !auth_state.server_url.trim().is_empty() {
+            if let Ok(Some(token)) = streaming.load_access_token() {
+                if let Ok(remote_cands) =
+                    fetch_relay_candidates_http(&auth_state.server_url, &token, target).await
+                {
+                    for cand in remote_cands {
+                        if !candidates.iter().any(|c| {
+                            c.candidate_type == cand.candidate_type && c.addr == cand.addr
+                        }) {
+                            candidates.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        engine
+            .prepare_route_with_candidates(
+                target,
+                &expected_spki,
+                candidates,
+                auth_state.authenticated,
+            )
+            .await
+            .map_err(|err| {
+                format!("解析远程协助目标设备 {target} 路由失败（设备可能离线或中转不可达）: {err}")
+            })?
+    } else {
+        engine
+            .prepare_route(target)
+            .await
+            .map_err(|err| format!("解析目标设备 {target} 路由失败（设备可能离线或未配对）: {err}"))?
+    };
 
     let client = BusClient::connect_pinned(&prepared, &identity_ref, &expected_spki)
         .await
@@ -7469,6 +7560,41 @@ async fn assist_create_ticket_remote_http(
     resp.json::<AssistCodeTicket>()
         .await
         .map_err(|err| format!("解析控制服务器协助票据响应失败: {err}"))
+}
+
+async fn fetch_relay_candidates_http(
+    server_base: &str,
+    access_token: &str,
+    target_device_id: &str,
+) -> Result<Vec<linkpulse_proto::ConnectionCandidate>, String> {
+    let base = server_base.trim().trim_end_matches('/');
+    let target = target_device_id.trim();
+    if base.is_empty() || access_token.trim().is_empty() || target.is_empty() {
+        return Ok(Vec::new());
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|err| format!("初始化 HTTP 客户端失败: {err}"))?;
+    let resp = http
+        .get(format!("{base}/api/v1/relay/candidates/{target}"))
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|err| format!("获取目标设备中转候选失败: {err}"))?;
+    if !resp.status().is_success() {
+        return Ok(Vec::new());
+    }
+    #[derive(Deserialize)]
+    struct RelayCandidatesPayload {
+        #[serde(default)]
+        candidates: Vec<linkpulse_proto::ConnectionCandidate>,
+    }
+    let parsed: RelayCandidatesPayload = resp
+        .json()
+        .await
+        .map_err(|err| format!("解析中转候选响应失败: {err}"))?;
+    Ok(parsed.candidates)
 }
 
 async fn assist_redeem_remote_http(
@@ -8622,9 +8748,23 @@ pub(crate) async fn device_remark_remove(
         .remove_remark_for(account_id.as_deref(), &device_id)
 }
 
+fn desktop_prefs_ipc_value_with_consent(prefs: &DesktopPrefs, trust_store: &TrustStore) -> Value {
+    let mut val = prefs.to_ipc_value();
+    if let Some(obj) = val.as_object_mut() {
+        let consent = trust_store.list_controller_tool_permissions();
+        if let Ok(consent_json) = serde_json::to_value(consent) {
+            obj.insert("controller_tool_permissions".to_string(), consent_json);
+        }
+    }
+    val
+}
+
 #[tauri::command]
 pub(crate) async fn desktop_prefs_get(state: State<'_, DesktopState>) -> Result<Value, String> {
-    Ok(state.business.prefs.get().to_ipc_value())
+    Ok(desktop_prefs_ipc_value_with_consent(
+        &state.business.prefs.get(),
+        &state.trust_store,
+    ))
 }
 
 #[tauri::command]
@@ -8671,12 +8811,16 @@ pub(crate) async fn desktop_prefs_update(
         };
         let revoked_entries = state.business.assist.revoke_all();
         for info in revoked_entries {
-            apply_targeted_assist_session_teardown(
+            apply_targeted_assist_session_teardown_full(
                 &state.business.reaper_shared,
                 info.assist_id,
                 info.session_id,
+                info.cached_bus_session_id,
                 info.target_device_id.as_deref(),
+                info.controller_device_id.as_deref(),
                 info.controller_spki_sha256.as_deref(),
+                info.media_allowed,
+                info.is_hosted_session,
                 "偏好设置已关闭远程协助开关",
             )
             .await;
@@ -8704,7 +8848,10 @@ pub(crate) async fn desktop_prefs_update(
             }
         }
     }
-    Ok(updated.to_ipc_value())
+    Ok(desktop_prefs_ipc_value_with_consent(
+        &updated,
+        &state.trust_store,
+    ))
 }
 
 #[tauri::command]
@@ -13650,6 +13797,253 @@ mod tests {
             .expect_err("C11: outbound WindowDrop MUST fail closed without active peer session");
         assert!(matches!(drop_err, FoundationError::Unauthorized(_)));
 
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f1_f2_f4_cross_account_candidates_route_independent_media_protection_and_prefs_consent_hydration() {
+        use std::sync::atomic::AtomicBool;
+        use linkpulse_core::{EngineConfig, TrustedControllerRecord};
+        use linkpulse_proto::{
+            CandidateType, ConnectionCandidate, EngineOtpTicket, HostRuntimeStatus,
+            LinkPulsePermission, PermissionKind,
+        };
+
+        // --- Part A (F1): Cross-account WAN assist target NOT in `device_views()` resolves via
+        //     `engine.prepare_route_with_candidates` instead of failing on `prepare_lan_route`! ---
+        let dir = temp_dir("f1-f2-f4-convergence");
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+        let addr = listener.local_addr().unwrap();
+        let host_spki =
+            "spki-f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
+
+        // Confirm target is NOT in `device_views()` (so `prepare_route` alone fails).
+        assert!(
+            engine.prepare_route("cross-account-wan-host").await.is_err(),
+            "baseline: unknown cross-account host is absent from device_views"
+        );
+        let prepared = engine
+            .prepare_route_with_candidates(
+                "cross-account-wan-host",
+                host_spki,
+                vec![ConnectionCandidate {
+                    candidate_type: CandidateType::LanIpv4,
+                    addr: addr.to_string(),
+                    priority: 100,
+                }],
+                false,
+            )
+            .await
+            .expect("F1: prepare_route_with_candidates must resolve cross-account assist candidates");
+        assert_eq!(prepared.dial_host, "127.0.0.1");
+        drop(listener);
+
+        // --- Part B (F4): `desktop_prefs_ipc_value_with_consent` hydrates persisted TrustStore
+        //     controller tool consent across restarts! ---
+        let ctrl_spki =
+            "spki-f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4";
+        let expected_tools = ToolPermission {
+            terminal: true,
+            file_upload: true,
+            clipboard_read: true,
+            ..ToolPermission::none()
+        };
+        engine
+            .trust_store()
+            .upsert_controller_with_tools(
+                TrustedControllerRecord {
+                    client_device_id: "ctrl-f4".to_string(),
+                    client_name: "F4 Controller".to_string(),
+                    client_os: DeviceOs::Macos,
+                    client_spki_sha256: ctrl_spki.to_string(),
+                    engine_client_uuid: Some("eng-f4".to_string()),
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    origin: TrustOrigin::LanOtpQr,
+                    account_id: None,
+                    trusted_at: Utc::now(),
+                    last_seen_at: None,
+                },
+                expected_tools,
+            )
+            .expect("seed controller tool consent");
+        let prefs_ipc = desktop_prefs_ipc_value_with_consent(
+            &DesktopPrefs::default(),
+            engine.trust_store().as_ref(),
+        );
+        let hydrated: HashMap<String, ToolPermission> = serde_json::from_value(
+            prefs_ipc
+                .get("controller_tool_permissions")
+                .expect("F4: desktop_prefs_get must include controller_tool_permissions")
+                .clone(),
+        )
+        .expect("parse controller_tool_consent map");
+        assert_eq!(hydrated.get(ctrl_spki), Some(&expected_tools));
+
+        // --- Part C (F2): `apply_targeted_assist_session_teardown_full` protects BOTH independent
+        //     confirmed media sessions in `hosted_media_sessions` AND unconnected peers (`connected == false`)! ---
+        struct MockDisconnectHostControl {
+            clients: Mutex<Vec<PairedEngineClient>>,
+            disconnects: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl HostControlContract for MockDisconnectHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                Ok(HostRuntimeStatus::unsupported("mock"))
+            }
+            async fn probe(&self, _: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                Ok(HostRuntimeStatus::unsupported("mock"))
+            }
+            async fn set_allow_remote(&self, _: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                Ok(HostRuntimeStatus::unsupported("mock"))
+            }
+            async fn issue_engine_otp(&self, _: &str) -> Result<EngineOtpTicket, linkpulse_core::HostControlError> {
+                Err(linkpulse_core::HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(&self, _: &str, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, linkpulse_core::HostControlError> {
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(
+                &self,
+                _: &str,
+                _: LinkPulsePermission,
+                _: bool,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, uuid: Option<&str>) -> Result<(), linkpulse_core::HostControlError> {
+                self.disconnects
+                    .lock()
+                    .unwrap()
+                    .push(uuid.map(ToOwned::to_owned));
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(&self, _: PermissionKind) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+        }
+
+        let spki_indep =
+            "spki-f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2";
+        let spki_idle =
+            "spki-f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3";
+        let hc = Arc::new(MockDisconnectHostControl {
+            clients: Mutex::new(vec![
+                PairedEngineClient {
+                    uuid: "eng-peer-f2".to_string(),
+                    name: "Peer F2".to_string(),
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    connected: true,
+                    spki_sha256: Some(spki_indep.to_string()),
+                    paired_at: None,
+                },
+                PairedEngineClient {
+                    uuid: "eng-idle-f2".to_string(),
+                    name: "Idle Helper".to_string(),
+                    permission: LinkPulsePermission::view_only(),
+                    always_use_virtual_display: false,
+                    connected: false,
+                    spki_sha256: Some(spki_idle.to_string()),
+                    paired_at: None,
+                },
+            ]),
+            disconnects: Mutex::new(Vec::new()),
+        });
+        let hms: Arc<Mutex<HashMap<Uuid, crate::HostedMediaSessionRecord>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let sid_indep = Uuid::new_v4();
+        assert!(crate::record_hosted_media_session(
+            hms.as_ref(),
+            sid_indep,
+            Some("peer-f2"),
+            Some(spki_indep),
+            Some("eng-peer-f2"),
+            true,
+            None,
+        ));
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let stream_ctrl = Arc::new(LiveStreamingController::from_identity(Arc::new(
+            linkpulse_stream::ClientIdentity::generate_ephemeral().unwrap(),
+        )));
+        let authority = Arc::new(RecordingAuthority::new());
+        {
+            let mut guard = runtime.reaper_shared.bindings.write().unwrap();
+            *guard = Some(AssistReaperBindings {
+                authority: Arc::clone(&authority) as Arc<dyn SessionAuthority>,
+                engine: None,
+                host_control: Some(Arc::clone(&hc) as Arc<dyn HostControlContract>),
+                trust_store: Some(engine.trust_store()),
+                hosted_media_sessions: Some(Arc::clone(&hms)),
+                streaming: Arc::downgrade(&stream_ctrl),
+                app_handle: None,
+            });
+        }
+
+        // Overlapping `view: true` assist expiry on Peer F2 MUST NOT sever `sid_indep`!
+        let sid_overlap = Uuid::new_v4();
+        apply_targeted_assist_session_teardown_full(
+            &runtime.reaper_shared,
+            Uuid::new_v4(),
+            Some(sid_overlap),
+            None,
+            Some("local-host"),
+            Some("peer-f2"),
+            Some(spki_indep),
+            true,
+            true,
+            "overlapping assist expired",
+        )
+        .await;
+        assert!(
+            hc.disconnects.lock().unwrap().is_empty(),
+            "F2: overlapping assist teardown MUST NOT disconnect independent confirmed media session!"
+        );
+
+        // Unused assist (`connected: false`) MUST NOT call `disconnect_session` either!
+        let sid_idle = Uuid::new_v4();
+        apply_targeted_assist_session_teardown_full(
+            &runtime.reaper_shared,
+            Uuid::new_v4(),
+            Some(sid_idle),
+            None,
+            Some("local-host"),
+            Some("idle-helper"),
+            Some(spki_idle),
+            true,
+            true,
+            "idle assist expired",
+        )
+        .await;
+        assert!(
+            hc.disconnects.lock().unwrap().is_empty(),
+            "F2: unused unconnected assist teardown MUST NOT invoke host_control.disconnect_session!"
+        );
+
+        let _ = AtomicBool::new(false);
+        engine.shutdown().await;
         drop(runtime);
         let _ = fs::remove_dir_all(&dir);
     }

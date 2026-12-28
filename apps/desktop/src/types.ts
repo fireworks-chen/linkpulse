@@ -731,6 +731,8 @@ export interface DesktopPreferences {
   local_only_keys: DesktopShortcutBinding[];
   win_key_map: "Command" | "Control" | "Option";
   alt_key_map: "Option" | "Command" | "Control";
+  /** Persisted host-side TrustStore tool consent map hydrated from `desktop_prefs_get` (C03). */
+  controller_tool_permissions?: Record<string, ToolPermission>;
 }
 
 export interface ClientLockStatus {

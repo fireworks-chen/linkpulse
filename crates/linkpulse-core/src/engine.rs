@@ -2088,6 +2088,71 @@ impl LinkPulseEngine {
         self.prepare_lan_route(device_id).await
     }
 
+    /// Prepares a [`PreparedRoute`] for `target_device_id`, falling back to explicitly supplied
+    /// `candidates` + pinned `expected_host_spki` (and optional Control Server relay candidate)
+    /// when `target_device_id` is NOT in `device_views()` (for example, cross-account WAN remote
+    /// assist hosts redeemed via 9-digit assist code) (C12 + I14).
+    pub async fn prepare_route_with_candidates(
+        &self,
+        target_device_id: &str,
+        expected_host_spki: &str,
+        mut candidates: Vec<ConnectionCandidate>,
+        allow_relay_fallback: bool,
+    ) -> Result<PreparedRoute, CoreError> {
+        let target = target_device_id.trim();
+        if target.is_empty() {
+            return Err(CoreError::InvalidConfig("目标设备 ID 不能为空".to_string()));
+        }
+
+        // Prefer existing local/known view when present AND has direct/relay reachability.
+        if self
+            .device_views()
+            .iter()
+            .any(|v| v.device.device_id == target)
+        {
+            if let Ok(route) = self.prepare_lan_route(target).await {
+                return Ok(route);
+            }
+        }
+
+        let spki_trimmed = expected_host_spki.trim();
+        let expected_spki = (!spki_trimmed.is_empty()).then(|| spki_trimmed.to_string());
+
+        let has_relay = candidates
+            .iter()
+            .any(|c| c.candidate_type == CandidateType::Relay);
+        if allow_relay_fallback && !has_relay {
+            let server_url = self.auth_state().server_url;
+            let relay_addr = if !server_url.trim().is_empty() {
+                server_url
+            } else {
+                format!("relay://{target}")
+            };
+            candidates.push(ConnectionCandidate {
+                candidate_type: CandidateType::Relay,
+                addr: relay_addr,
+                priority: 10,
+            });
+        }
+
+        if candidates.is_empty() {
+            return Err(CoreError::Transport(format!(
+                "未找到目标设备 {target} 的可用连接候选地址"
+            )));
+        }
+
+        let mut req = RouteRequest::new(target, candidates);
+        req.stream_http_port = DEFAULT_LINKPULSE_HTTP_PORT;
+        req.stream_https_port = linkpulse_proto::DEFAULT_LINKPULSE_HTTPS_PORT;
+        req.lan_ctrl_port = DEFAULT_LINKPULSE_LAN_CTRL_PORT;
+        req.expected_host_spki = expected_spki;
+
+        self.route_selector()
+            .prepare_route(&req)
+            .await
+            .map_err(|err| CoreError::Transport(err.to_string()))
+    }
+
     /// Registers the authorized `(session_id, controller_spki)` relay context BEFORE invoking
     /// [`UnifiedRouteSelector::prepare_route`] so the built-in Control Server relay ticket
     /// provider always binds relay tickets to the real authorized session (I14).
