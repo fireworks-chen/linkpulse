@@ -16,6 +16,7 @@ import dev.linkpulse.android.model.TerminalSessionInfo
 import dev.linkpulse.android.model.TransferItem
 import dev.linkpulse.android.model.TransferRequest
 import dev.linkpulse.android.model.TrustedHostRecord
+import dev.linkpulse.android.model.VideoCodec
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -58,6 +59,19 @@ fun interface VideoFrameSink {
 
 fun interface AudioPacketSink {
     fun onAudioPacket(opusPacket: ByteBuffer, ptsUs: Long)
+}
+
+data class NegotiatedVideoFormat(
+    val videoFormat: Int,
+    val videoCodec: VideoCodec,
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Int = 0,
+    val is10Bit: Boolean = false
+)
+
+fun interface VideoFormatSink {
+    fun onVideoFormatNegotiated(format: NegotiatedVideoFormat)
 }
 
 class LinkPulseFfiException(
@@ -214,6 +228,13 @@ class LinkPulseNative internal constructor(
     @Volatile
     var audioPacketSink: AudioPacketSink? = null
 
+    @Volatile
+    var videoFormatSink: VideoFormatSink? = null
+
+    @Volatile
+    var activeNegotiatedVideoFormat: NegotiatedVideoFormat? = null
+        private set
+
     private val _rawEvents = MutableSharedFlow<String>(
         replay = 0,
         extraBufferCapacity = 128,
@@ -235,6 +256,20 @@ class LinkPulseNative internal constructor(
                 jsonCodec.decodeFromString<NativeControllerEvent>(eventJson)
             }.getOrNull() ?: return
             if (deduplicator.shouldAccept(parsed)) {
+                if (parsed.type == "video_format_negotiated") {
+                    parsed.resolvedVideoCodec()?.let { codec ->
+                        val negotiated = NegotiatedVideoFormat(
+                            videoFormat = parsed.videoFormat ?: 0,
+                            videoCodec = codec,
+                            width = parsed.width ?: 0,
+                            height = parsed.height ?: 0,
+                            fps = parsed.fps ?: 0,
+                            is10Bit = parsed.resolvedIs10Bit()
+                        )
+                        activeNegotiatedVideoFormat = negotiated
+                        videoFormatSink?.onVideoFormatNegotiated(negotiated)
+                    }
+                }
                 _events.tryEmit(parsed)
             }
         }
@@ -350,16 +385,30 @@ class LinkPulseNative internal constructor(
     }
 
     fun startSession(request: SessionRequest): NativeSessionDescriptor = withHandle { handle ->
+        activeNegotiatedVideoFormat = null
         request.attemptId?.takeIf { it.isNotBlank() }?.let { deduplicator.beginAttempt(it) }
         val payload = jsonCodec.encodeToString(request)
         val res = bindings.startSessionJson(handle, payload)
             ?: throw LinkPulseFfiException(LpFfiStatus.ERR_INTERNAL, "JNI returned null NativeJsonResult")
         val descriptor: NativeSessionDescriptor = requireJsonResult(res, "lp_ffi_start_session_json")
         deduplicator.adoptSessionDescriptor(descriptor.attemptId, descriptor.sessionId)
+        if (activeNegotiatedVideoFormat == null) {
+            descriptor.resolvedVideoCodec()?.let { codec ->
+                activeNegotiatedVideoFormat = NegotiatedVideoFormat(
+                    videoFormat = descriptor.videoFormat ?: 0,
+                    videoCodec = codec,
+                    width = descriptor.clientWidth ?: 0,
+                    height = descriptor.clientHeight ?: 0,
+                    fps = descriptor.clientFps ?: 0,
+                    is10Bit = descriptor.resolvedIs10Bit()
+                )
+            }
+        }
         descriptor
     }
 
     fun stopSession() {
+        activeNegotiatedVideoFormat = null
         withHandle { handle ->
             requireOk(bindings.stopSession(handle), "lp_ffi_stop_session")
         }
@@ -475,6 +524,8 @@ class LinkPulseNative internal constructor(
                 ctxHandle = 0L
                 videoFrameSink = null
                 audioPacketSink = null
+                videoFormatSink = null
+                activeNegotiatedVideoFormat = null
                 bindings.setCallbacks(handle, null)
                 bindings.clientDestroy(handle)
                 deduplicator.reset()

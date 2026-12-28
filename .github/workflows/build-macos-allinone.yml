@@ -295,6 +295,17 @@ jobs:
               exit 1
             fi
 
+            # Also try fetching authoritative producer attestation sidecar if not embedded in archive.
+            for att_name in SOURCE_PROVENANCE.json corresponding-source.json; do
+              if ! find "$ENGINE_STAGE" -type f -name "$att_name" | grep -q .; then
+                gh release download "$ENGINE_TAG" \
+                  --repo "fireworks-chen/linkpulse-engine-mac" \
+                  --pattern "$att_name" \
+                  --dir "$ENGINE_STAGE" \
+                  --clobber || true
+              fi
+            done
+
             FOUND_BIN="$(find "$ENGINE_STAGE" -type f -name "linkpulse-mac-engine" | head -n 1)"
             if [[ -z "$FOUND_BIN" ]]; then
               echo "ERROR: Extracted archive does not contain linkpulse-mac-engine" >&2
@@ -557,76 +568,146 @@ jobs:
               else:
                   sys.exit(f"PROVENANCE GATE BLOCKED: Unsupported engine producer recipe type '{rel_path}'!")
 
-          embedded_recipe_path = ""
-          for cand in glob.glob("dist/mac-engine/**/SOURCE_PROVENANCE.json", recursive=True) + glob.glob("dist/mac-engine/**/corresponding-source.json", recursive=True):
-              with open(cand, "r", encoding="utf-8") as ef:
-                  emb = json.load(ef)
-              if emb.get("recipe_file_path"):
-                  embedded_recipe_path = str(emb["recipe_file_path"]).strip().replace("\\", "/")
-              elif emb.get("recipe_file"):
-                  m = re.fullmatch(rf"https://github\.com/{re.escape(engine_repo)}/blob/{engine_commit_sha}/(.+[^/])", str(emb["recipe_file"]).strip())
-                  if not m:
-                      sys.exit(f"PROVENANCE GATE BLOCKED: Embedded recipe_file is not a pinned /blob/{engine_commit_sha}/<file> URL: {emb['recipe_file']}")
-                  embedded_recipe_path = m.group(1)
-              break
+          # Enforce authoritative digest-bound producer attestation (SOURCE_PROVENANCE.json / corresponding-source.json).
+          # Content-heuristic recipe selection fallback is STRICTLY FORBIDDEN: fail closed whenever
+          # the producer attestation is missing or any cryptographic digest binding mismatches.
+          attestation_req = mac_cs_req.get("producer_attestation")
+          if (
+              not isinstance(attestation_req, dict)
+              or attestation_req.get("require_digest_bound_attestation") is not True
+              or attestation_req.get("heuristic_recipe_selection_forbidden") is not True
+          ):
+              sys.exit("PROVENANCE GATE BLOCKED: Manifest linkpulse-engine-mac missing strict producer_attestation contract!")
+          attestation_filenames = [
+              str(fn).strip()
+              for fn in attestation_req.get("attestation_filenames", ["SOURCE_PROVENANCE.json", "corresponding-source.json"])
+              if str(fn).strip()
+          ] or ["SOURCE_PROVENANCE.json", "corresponding-source.json"]
+          required_attestation_fields = [
+              str(fld).strip()
+              for fld in attestation_req.get("required_attestation_fields", [])
+              if str(fld).strip()
+          ]
+          for req_att_field in ("binary_sha256", "commit_sha", "recipe_file_path", "recipe_sha256", "applied_patches"):
+              if req_att_field not in required_attestation_fields:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Manifest producer_attestation.required_attestation_fields missing '{req_att_field}'!")
 
-          recipe_file_path = ""
-          recipe_file_sha256 = ""
-          if embedded_recipe_path:
-              raw_bytes, raw_sha = download_bytes_and_sha256(
-                  f"https://api.github.com/repos/{engine_repo}/contents/{embedded_recipe_path}?ref={engine_commit_sha}",
-                  raw_headers,
-                  f"external_engine.recipe_file({embedded_recipe_path})",
-                  min_bytes=1,
-              )
-              validate_producer_recipe_content(embedded_recipe_path, raw_bytes.decode("utf-8", errors="replace"))
-              recipe_file_path = embedded_recipe_path
-              recipe_file_sha256 = raw_sha
-          else:
-              for cand_path in producer_candidates:
-                  try:
-                      raw_bytes, raw_sha = download_bytes_and_sha256(
-                          f"https://api.github.com/repos/{engine_repo}/contents/{cand_path}?ref={engine_commit_sha}",
-                          raw_headers,
-                          f"external_engine.recipe_file({cand_path})",
-                          min_bytes=1,
-                      )
-                  except urllib.error.HTTPError:
-                      continue
-                  content_text = raw_bytes.decode("utf-8", errors="replace")
-                  try:
-                      validate_producer_recipe_content(cand_path, content_text)
-                  except SystemExit:
-                      continue
-                  recipe_file_path = cand_path
-                  recipe_file_sha256 = raw_sha
+          attestation_path = ""
+          attestation_source_name = ""
+          for att_name in attestation_filenames:
+              matches = sorted(glob.glob(f"dist/mac-engine/**/{att_name}", recursive=True))
+              if matches:
+                  attestation_path = matches[0]
+                  attestation_source_name = att_name
                   break
 
-          if not recipe_file_path or not recipe_file_sha256:
+          if not attestation_path or not os.path.isfile(attestation_path):
               sys.exit(
-                  f"PROVENANCE GATE BLOCKED: No verified producer build recipe matching {producer_candidates} "
-                  f"with macOS engine build/package commands found in {engine_repo}@{engine_commit_sha}!"
+                  f"PROVENANCE GATE BLOCKED: Missing authoritative digest-bound macOS engine producer attestation "
+                  f"({' / '.join(attestation_filenames)}) in engine artifact/release {engine_repo}@{engine_tag}; "
+                  f"content-heuristic recipe selection is strictly forbidden!"
               )
+
+          with open(attestation_path, "rb") as af_raw:
+              attestation_raw_bytes = af_raw.read()
+          attestation_sha256 = hashlib.sha256(attestation_raw_bytes).hexdigest()
+          attestation = json.loads(attestation_raw_bytes.decode("utf-8"))
+          if not isinstance(attestation, dict):
+              sys.exit(f"PROVENANCE GATE BLOCKED: Producer attestation '{attestation_source_name}' must be a JSON object!")
+          for req_field in required_attestation_fields:
+              if req_field not in attestation:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Producer attestation '{attestation_source_name}' missing required field '{req_field}'!")
+
+          # 1. Verify attestation.binary_sha256 matches actual verified linkpulse-mac-engine binary & verification stamp.
+          engine_bin_matches = sorted(glob.glob("dist/mac-engine/**/linkpulse-mac-engine", recursive=True))
+          if not engine_bin_matches:
+              sys.exit("PROVENANCE GATE BLOCKED: Extracted linkpulse-mac-engine binary missing under dist/mac-engine!")
+          with open(engine_bin_matches[0], "rb") as bf:
+              engine_bin_sha256 = hashlib.sha256(bf.read()).hexdigest()
+          stamp_bin_sha256 = str(stamp.get("binary_sha256", "")).strip().lower()
+          if engine_bin_sha256 != stamp_bin_sha256:
+              sys.exit(f"PROVENANCE GATE BLOCKED: Staged linkpulse-mac-engine SHA-256 ({engine_bin_sha256}) does not match verification stamp ({stamp_bin_sha256})!")
+          att_binary_sha = str(attestation.get("binary_sha256", "")).strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{64}", att_binary_sha):
+              sys.exit(f"PROVENANCE GATE BLOCKED: Invalid 64-hex attestation.binary_sha256: {att_binary_sha}")
+          if att_binary_sha != engine_bin_sha256:
+              sys.exit(f"PROVENANCE GATE BLOCKED: Producer attestation binary_sha256 ({att_binary_sha}) does not match verified linkpulse-mac-engine ({engine_bin_sha256})!")
+
+          # 2. Verify attestation.commit_sha matches exact pinned engine_commit_sha.
+          att_commit_sha = str(attestation.get("commit_sha", "")).strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{40}", att_commit_sha):
+              sys.exit(f"PROVENANCE GATE BLOCKED: Invalid 40-hex attestation.commit_sha: {att_commit_sha}")
+          if att_commit_sha != engine_commit_sha:
+              sys.exit(f"PROVENANCE GATE BLOCKED: Producer attestation commit_sha ({att_commit_sha}) does not match pinned {engine_repo}@{engine_tag} ({engine_commit_sha})!")
+
+          # 3. Verify attestation.recipe_file_path + attestation.recipe_sha256 against ENGINE_REPO@engine_commit_sha.
+          att_recipe_path = str(attestation.get("recipe_file_path", "")).strip().replace("\\", "/")
+          att_recipe_sha = str(attestation.get("recipe_sha256", "")).strip().lower()
+          assert_exact_file_rel_path("external_engine.attestation.recipe_file_path", att_recipe_path)
+          if not re.fullmatch(r"[0-9a-f]{64}", att_recipe_sha):
+              sys.exit(f"PROVENANCE GATE BLOCKED: Invalid 64-hex attestation.recipe_sha256: {att_recipe_sha}")
+          raw_bytes, raw_sha = download_bytes_and_sha256(
+              f"https://api.github.com/repos/{engine_repo}/contents/{att_recipe_path}?ref={engine_commit_sha}",
+              raw_headers,
+              f"external_engine.recipe_file({att_recipe_path})",
+              min_bytes=1,
+          )
+          validate_producer_recipe_content(att_recipe_path, raw_bytes.decode("utf-8", errors="replace"))
+          if raw_sha != att_recipe_sha:
+              sys.exit(
+                  f"PROVENANCE GATE BLOCKED: Producer attestation recipe_sha256 ({att_recipe_sha}) "
+                  f"does not match downloaded {att_recipe_path}@{engine_commit_sha} ({raw_sha})!"
+              )
+          recipe_file_path = att_recipe_path
+          recipe_file_sha256 = raw_sha
 
           assert_exact_file_rel_path("external_engine.recipe_file_path", recipe_file_path)
           recipe_file = f"{engine_source_repo}/blob/{engine_commit_sha}/{recipe_file_path}"
           assert_exact_pinned_file_url("external_engine.recipe_file", recipe_file, engine_commit_sha)
           head_ok(recipe_file, headers, "external_engine.recipe_file")
-          print(f"Verified exact pinned macOS engine producer recipe_file ({recipe_file}): sha256={recipe_file_sha256}")
+          print(f"Verified digest-bound macOS engine producer recipe_file ({recipe_file}): sha256={recipe_file_sha256} (attestation={attestation_source_name}, attestation_sha256={attestation_sha256})")
 
-          # Enumerate and SHA-256 hash every patch file at commit SHA (or record explicitly verified empty list).
+          # 4. Verify attestation.applied_patches against exact verified patch blobs at ENGINE_REPO@engine_commit_sha.
+          raw_applied_patches = attestation.get("applied_patches")
+          if not isinstance(raw_applied_patches, list):
+              sys.exit("PROVENANCE GATE BLOCKED: Producer attestation applied_patches MUST be an explicit JSON list of { path, sha256 } entries!")
+          attested_patch_map = {}
+          for ap in raw_applied_patches:
+              if not isinstance(ap, dict) or "path" not in ap or "sha256" not in ap:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Every entry in attestation.applied_patches must contain 'path' and 'sha256': {ap}")
+              ap_path = str(ap["path"]).strip().replace("\\", "/")
+              ap_sha = str(ap["sha256"]).strip().lower()
+              assert_exact_file_rel_path("external_engine.attestation.applied_patches.path", ap_path)
+              if not re.fullmatch(r"[0-9a-f]{64}", ap_sha):
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Invalid 64-hex sha256 in attestation.applied_patches for '{ap_path}': {ap_sha}")
+              if ap_path in attested_patch_map:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Duplicate patch path '{ap_path}' in attestation.applied_patches!")
+              attested_patch_map[ap_path] = ap_sha
+
           tree_resp = api_get_json(f"https://api.github.com/repos/{engine_repo}/git/trees/{engine_commit_sha}?recursive=1")
           if tree_resp.get("truncated") is True:
               sys.exit(f"PROVENANCE GATE BLOCKED: Git tree response truncated for {engine_repo}@{engine_commit_sha}")
-          matched_patch_paths = sorted(
+          tree_blob_set = {
               str(entry["path"])
               for entry in tree_resp.get("tree", [])
-              if entry.get("type") == "blob" and re.fullmatch(r"(patches/.+|[^/]+)\.(patch|diff)", str(entry.get("path", "")))
+              if entry.get("type") == "blob"
+          }
+          matched_patch_paths = sorted(
+              p for p in tree_blob_set
+              if re.fullmatch(r"(patches/.+|[^/]+)\.(patch|diff)", p)
           )
+          for repo_patch_path in matched_patch_paths:
+              if repo_patch_path not in attested_patch_map:
+                  sys.exit(
+                      f"PROVENANCE GATE BLOCKED: Repository patch blob '{repo_patch_path}' at "
+                      f"{engine_repo}@{engine_commit_sha} is missing from producer attestation.applied_patches!"
+                  )
 
           patch_files = []
           canonical_lines = []
-          for p_path in matched_patch_paths:
+          for p_path in sorted(attested_patch_map.keys()):
+              if p_path not in tree_blob_set:
+                  sys.exit(f"PROVENANCE GATE BLOCKED: Attested patch '{p_path}' does not exist as a blob in {engine_repo}@{engine_commit_sha}!")
               assert_exact_file_rel_path("external_engine.patch_files", p_path)
               p_url = f"{engine_source_repo}/blob/{engine_commit_sha}/{p_path}"
               assert_exact_pinned_file_url("external_engine.patch_files.pinned_url", p_url, engine_commit_sha)
@@ -636,6 +717,11 @@ jobs:
                   f"external_engine.patch({p_path})",
                   min_bytes=1,
               )
+              if p_sha != attested_patch_map[p_path]:
+                  sys.exit(
+                      f"PROVENANCE GATE BLOCKED: Attested patch '{p_path}' sha256 ({attested_patch_map[p_path]}) "
+                      f"does not match verified blob at {engine_commit_sha} ({p_sha})!"
+                  )
               patch_files.append({
                   "path": p_path,
                   "pinned_url": p_url,
@@ -645,7 +731,7 @@ jobs:
               canonical_lines.append(f"{p_sha}  {p_path}\n")
 
           patch_series_sha256 = hashlib.sha256("".join(canonical_lines).encode("utf-8")).hexdigest()
-          print(f"Verified macOS engine patch series: count={len(patch_files)} patch_series_sha256={patch_series_sha256}")
+          print(f"Verified digest-bound macOS engine patch series: count={len(patch_files)} patch_series_sha256={patch_series_sha256}")
 
           for fname, fval in [
               ("external_engine.source_repository", engine_source_repo),
@@ -677,6 +763,9 @@ jobs:
                   "recipe_file_path": recipe_file_path,
                   "recipe_file_sha256": recipe_file_sha256,
                   "producer_recipe_verified": True,
+                  "producer_attestation_verified": True,
+                  "producer_attestation_file": attestation_source_name,
+                  "producer_attestation_sha256": attestation_sha256,
                   "patch_count": len(patch_files),
                   "patch_files": patch_files,
                   "patch_series_sha256": patch_series_sha256,
@@ -719,6 +808,9 @@ jobs:
                   "recipe_file_path": recipe_file_path,
                   "recipe_file_sha256": recipe_file_sha256,
                   "producer_recipe_verified": True,
+                  "producer_attestation_verified": True,
+                  "producer_attestation_file": attestation_source_name,
+                  "producer_attestation_sha256": attestation_sha256,
                   "patch_count": len(patch_files),
                   "patch_files": patch_files,
                   "patch_series_sha256": patch_series_sha256,
@@ -953,7 +1045,7 @@ jobs:
           commit_sha = str(ext.get("commit_sha", "")).strip().lower()
           if not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
               sys.exit("RELEASE PUBLISH BLOCKED: Invalid external_engine.commit_sha!")
-          for sha_key in ("source_archive_sha256", "recipe_file_sha256", "patch_series_sha256"):
+          for sha_key in ("source_archive_sha256", "recipe_file_sha256", "producer_attestation_sha256", "patch_series_sha256", "binary_sha256"):
               if not re.fullmatch(r"[0-9a-f]{64}", str(ext.get(sha_key, "")).strip().lower()):
                   sys.exit(f"RELEASE PUBLISH BLOCKED: Invalid 64-hex external_engine.{sha_key}!")
           recipe_url = str(ext.get("recipe_file", "")).strip()
@@ -968,10 +1060,13 @@ jobs:
           recipe_rel_path = str(ext.get("recipe_file_path", "")).strip()
           if (
               ext.get("producer_recipe_verified") is not True
+              or ext.get("producer_attestation_verified") is not True
               or recipe_rel_path not in allowed_mac_recipes
               or os.path.basename(recipe_rel_path).lower() in forbidden_wfs
           ):
-              sys.exit(f"RELEASE PUBLISH BLOCKED: external_engine.recipe_file_path '{recipe_rel_path}' failed declared producer recipe allowlist/verification gate!")
+              sys.exit(f"RELEASE PUBLISH BLOCKED: external_engine.recipe_file_path '{recipe_rel_path}' failed digest-bound producer attestation / recipe verification gate!")
+          if ext.get("binary_sha256") != stamp.get("binary_sha256"):
+              sys.exit("RELEASE PUBLISH BLOCKED: Provenance binary_sha256 mismatch with stamp!")
           if not isinstance(ext.get("patch_files"), list):
               sys.exit("RELEASE PUBLISH BLOCKED: external_engine.patch_files must be a list!")
           for pf_entry in ext.get("patch_files", []):

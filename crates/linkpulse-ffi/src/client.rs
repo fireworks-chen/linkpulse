@@ -45,7 +45,7 @@ use std::fs;
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
@@ -294,7 +294,8 @@ struct MobileSessionRequest {
 ///
 /// Freezes exact field name `host_spki_sha256` across Rust, Swift, and Android (C19),
 /// preserves the authoritative `attempt_id` (I21) and `session_id` (N04), and honestly reports
-/// `phase`, `state`, `bus_connected`, `media_connected`, and `effective_permissions` (C17).
+/// `phase`, `state`, `bus_connected`, `media_connected`, `effective_permissions`, and the
+/// negotiated `video_codec` / `video_format` (C17).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileSessionDescriptor {
     pub session_id: Uuid,
@@ -317,6 +318,10 @@ pub struct MobileSessionDescriptor {
     pub bus_connected: bool,
     #[serde(default)]
     pub media_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_format: Option<u32>,
 }
 
 struct MediaNegotiationError {
@@ -429,22 +434,105 @@ impl MediaSessionTransport for MoonlightMediaTransport {
     }
 }
 
+fn video_format_mask_to_codec(mask: u32) -> Option<&'static str> {
+    if mask == 0 {
+        return None;
+    }
+    if (mask & (stream_ffi::VIDEO_FORMAT_MASK_AV1 as u32)) != 0 {
+        Some("av1")
+    } else if (mask & (stream_ffi::VIDEO_FORMAT_MASK_H265 as u32)) != 0 {
+        Some("hevc")
+    } else if (mask & (stream_ffi::VIDEO_FORMAT_MASK_H264 as u32)) != 0 {
+        Some("h264")
+    } else {
+        None
+    }
+}
+
+fn video_format_mask_is_10bit(mask: u32) -> bool {
+    (mask & (stream_ffi::VIDEO_FORMAT_MASK_10BIT as u32)) != 0
+}
+
+fn video_codec_to_str(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::Av1 => "av1",
+    }
+}
+
+fn video_codec_to_default_format_mask(codec: VideoCodec) -> u32 {
+    match codec {
+        VideoCodec::H264 => stream_ffi::VIDEO_FORMAT_H264 as u32,
+        VideoCodec::Hevc => stream_ffi::VIDEO_FORMAT_H265 as u32,
+        VideoCodec::Av1 => stream_ffi::VIDEO_FORMAT_AV1_MAIN8 as u32,
+    }
+}
+
+fn resolve_descriptor_video_codec_and_format(
+    observed_mask: u32,
+    launch_codec: VideoCodec,
+) -> (String, u32) {
+    if let Some(codec) = video_format_mask_to_codec(observed_mask) {
+        (codec.to_string(), observed_mask)
+    } else {
+        (
+            video_codec_to_str(launch_codec).to_string(),
+            video_codec_to_default_format_mask(launch_codec),
+        )
+    }
+}
+
 struct MobileVideoSink {
     callbacks: Arc<CallbackRegistry>,
+    tracker: Arc<MobileLifecycleTracker>,
+    negotiated_video_format: Arc<AtomicU32>,
 }
 
 impl VideoFrameSink for MobileVideoSink {
-    fn setup(&self, _info: VideoSetupInfo) -> i32 {
+    fn setup(&self, info: VideoSetupInfo) -> i32 {
+        let format_mask = u32::try_from(info.video_format).unwrap_or(0);
+        if let Some(codec) = video_format_mask_to_codec(format_mask) {
+            self.negotiated_video_format
+                .store(format_mask, Ordering::Release);
+            let seq = self.tracker.next_seq();
+            let ev = json!({
+                "type": "video_format_negotiated",
+                "attempt_id": self.tracker.attempt_id().to_string(),
+                "session_id": self.tracker.session_id().to_string(),
+                "seq": seq,
+                "video_format": format_mask,
+                "video_codec": codec,
+                "width": info.width as i32,
+                "height": info.height as i32,
+                "fps": info.redraw_rate as i32,
+                "is_10bit": video_format_mask_is_10bit(format_mask)
+            })
+            .to_string();
+            self.callbacks.emit_event_json(&ev);
+        }
         0
     }
 
     fn submit_decode_unit(
         &self,
-        _video_format: i32,
+        video_format: i32,
         frame_type: VideoFrameType,
         payload: &[u8],
         pts_us: u64,
     ) -> i32 {
+        if self.negotiated_video_format.load(Ordering::Acquire) == 0 {
+            if let Ok(mask) = u32::try_from(video_format) {
+                if video_format_mask_to_codec(mask).is_some() {
+                    let _ = self.negotiated_video_format.compare_exchange(
+                        0,
+                        mask,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+        }
         self.callbacks
             .emit_video_frame(payload, pts_us, frame_type.is_idr());
         DR_OK
@@ -563,6 +651,8 @@ struct NegotiatedMediaSession {
     negotiated_width: u32,
     negotiated_height: u32,
     negotiated_fps: u32,
+    negotiated_video_format: Arc<AtomicU32>,
+    launch_codec: VideoCodec,
 }
 
 struct ActiveSession {
@@ -1330,6 +1420,7 @@ impl MobileClient {
             let requested_app_id = req.app_id;
             let callbacks_for_media = Arc::clone(&self.callbacks);
             let tools_for_media = Arc::clone(&self.tools);
+            let tracker_for_media = Arc::clone(&tracker);
 
             let media_res = self.block_on_future(async move {
                 negotiate_apollo_moonlight_media(
@@ -1346,6 +1437,7 @@ impl MobileClient {
                     host_caps_for_media,
                     callbacks_for_media,
                     tools_for_media,
+                    tracker_for_media,
                 )
                 .await
             })?;
@@ -1415,6 +1507,19 @@ impl MobileClient {
             }
         };
 
+        let (descriptor_video_codec, descriptor_video_format) = if media_connected {
+            if let Some(media) = negotiated_media.as_ref() {
+                let observed_mask = media.negotiated_video_format.load(Ordering::Acquire);
+                let (codec, fmt_mask) =
+                    resolve_descriptor_video_codec_and_format(observed_mask, media.launch_codec);
+                (Some(codec), Some(fmt_mask))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let descriptor = MobileSessionDescriptor {
             session_id,
             attempt_id,
@@ -1432,6 +1537,8 @@ impl MobileClient {
             state: phase.clone(),
             bus_connected,
             media_connected,
+            video_codec: descriptor_video_codec,
+            video_format: descriptor_video_format,
         };
 
         let descriptor_json =
@@ -1515,6 +1622,16 @@ impl MobileClient {
         if let Some(reason) = status_reason {
             if let Some(obj) = status_payload.as_object_mut() {
                 obj.insert("reason".to_string(), json!(reason));
+            }
+        }
+        if let Some(ref vc) = descriptor.video_codec {
+            if let Some(obj) = status_payload.as_object_mut() {
+                obj.insert("video_codec".to_string(), json!(vc));
+            }
+        }
+        if let Some(vf) = descriptor.video_format {
+            if let Some(obj) = status_payload.as_object_mut() {
+                obj.insert("video_format".to_string(), json!(vf));
             }
         }
         self.callbacks.emit_event_json(&status_payload.to_string());
@@ -2673,6 +2790,7 @@ async fn negotiate_apollo_moonlight_media(
     host_caps: HostCapabilities,
     callbacks: Arc<CallbackRegistry>,
     tools: Arc<MobileToolsBridge>,
+    tracker: Arc<MobileLifecycleTracker>,
 ) -> Result<NegotiatedMediaSession, MediaNegotiationError> {
     if !effective_permissions.view {
         return Err(MediaNegotiationError {
@@ -2789,8 +2907,11 @@ async fn negotiate_apollo_moonlight_media(
     }
 
     // Step 5: Start live `MoonlightSession` bridging Annex-B video & Opus audio into FFI callbacks.
+    let negotiated_video_format = Arc::new(AtomicU32::new(0));
     let video_sink: Arc<dyn VideoFrameSink> = Arc::new(MobileVideoSink {
         callbacks: Arc::clone(&callbacks),
+        tracker: Arc::clone(&tracker),
+        negotiated_video_format: Arc::clone(&negotiated_video_format),
     });
     let audio_sink: Arc<dyn AudioSampleSink> = Arc::new(MobileAudioSink::new(Arc::clone(&callbacks)));
     let listener_slot = Arc::new(OnceLock::<Weak<ActiveSession>>::new());
@@ -2852,6 +2973,13 @@ async fn negotiate_apollo_moonlight_media(
         }
     };
 
+    if negotiated_video_format.load(Ordering::Acquire) == 0 {
+        let session_fmt = u32::try_from(moonlight.negotiated_video_format()).unwrap_or(0);
+        if video_format_mask_to_codec(session_fmt).is_some() {
+            negotiated_video_format.store(session_fmt, Ordering::Release);
+        }
+    }
+
     Ok(NegotiatedMediaSession {
         transport: Arc::new(MoonlightMediaTransport::new(Arc::new(moonlight))),
         apollo_for_cancel: (!launch.resumed && !effective_view_only).then_some(apollo),
@@ -2860,6 +2988,8 @@ async fn negotiate_apollo_moonlight_media(
         negotiated_width: stream_cfg.width,
         negotiated_height: stream_cfg.height,
         negotiated_fps: stream_cfg.fps,
+        negotiated_video_format,
+        launch_codec: stream_cfg.codec,
     })
 }
 
@@ -3538,8 +3668,12 @@ mod tests {
             Some(on_audio),
         );
 
+        let tracker = Arc::new(MobileLifecycleTracker::new(Uuid::new_v4(), Uuid::new_v4()));
+        let negotiated_video_format = Arc::new(AtomicU32::new(0));
         let video_sink = MobileVideoSink {
             callbacks: Arc::clone(&cbs),
+            tracker,
+            negotiated_video_format: Arc::clone(&negotiated_video_format),
         };
         assert_eq!(
             video_sink.submit_decode_unit(
@@ -3595,6 +3729,192 @@ mod tests {
         assert_eq!(apackets.len(), 2);
         assert_eq!(apackets[0], (vec![0xAA, 0xBB, 0xCC], 0));
         assert_eq!(apackets[1], (vec![0xDD, 0xEE], 5_000));
+    }
+
+    #[test]
+    fn c17_video_sink_setup_emits_negotiated_format_events_and_descriptor_propagates_codec() {
+        assert_eq!(video_format_mask_to_codec(0x0000), None);
+        assert_eq!(video_format_mask_to_codec(0x0001), Some("h264"));
+        assert_eq!(video_format_mask_to_codec(0x0004), Some("h264"));
+        assert_eq!(video_format_mask_to_codec(0x0100), Some("hevc"));
+        assert_eq!(video_format_mask_to_codec(0x0200), Some("hevc"));
+        assert_eq!(video_format_mask_to_codec(0x0400), Some("hevc"));
+        assert_eq!(video_format_mask_to_codec(0x0800), Some("hevc"));
+        assert_eq!(video_format_mask_to_codec(0x1000), Some("av1"));
+        assert_eq!(video_format_mask_to_codec(0x2000), Some("av1"));
+        assert_eq!(video_format_mask_to_codec(0x4000), Some("av1"));
+        assert_eq!(video_format_mask_to_codec(0x8000), Some("av1"));
+        assert_eq!(video_format_mask_to_codec(0x0001_0000), None);
+
+        assert!(!video_format_mask_is_10bit(0x0001));
+        assert!(!video_format_mask_is_10bit(0x0100));
+        assert!(video_format_mask_is_10bit(0x0200));
+        assert!(video_format_mask_is_10bit(0x0800));
+        assert!(!video_format_mask_is_10bit(0x1000));
+        assert!(video_format_mask_is_10bit(0x2000));
+        assert!(video_format_mask_is_10bit(0x8000));
+
+        struct EventCapture {
+            events: Mutex<Vec<serde_json::Value>>,
+        }
+
+        unsafe extern "C" fn on_event(ud: *mut c_void, raw_json: *const std::ffi::c_char) {
+            let cap = &*(ud as *const EventCapture);
+            let s = std::ffi::CStr::from_ptr(raw_json).to_str().unwrap();
+            let v: serde_json::Value = serde_json::from_str(s).unwrap();
+            cap.events.lock().unwrap().push(v);
+        }
+
+        let cap = Box::new(EventCapture {
+            events: Mutex::new(Vec::new()),
+        });
+        let cbs = Arc::new(CallbackRegistry::new());
+        cbs.set(
+            (&*cap as *const EventCapture) as *mut c_void,
+            Some(on_event),
+            None,
+            None,
+        );
+
+        let attempt_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let tracker = Arc::new(MobileLifecycleTracker::new(attempt_id, session_id));
+        let negotiated_video_format = Arc::new(AtomicU32::new(0));
+        let sink = MobileVideoSink {
+            callbacks: Arc::clone(&cbs),
+            tracker: Arc::clone(&tracker),
+            negotiated_video_format: Arc::clone(&negotiated_video_format),
+        };
+
+        // 1. H.264 (0x0001) -> video_codec="h264", is_10bit=false
+        assert_eq!(
+            sink.setup(VideoSetupInfo {
+                video_format: stream_ffi::VIDEO_FORMAT_H264,
+                width: 1920,
+                height: 1080,
+                redraw_rate: 60,
+            }),
+            0
+        );
+        assert_eq!(negotiated_video_format.load(Ordering::Acquire), 0x0001);
+        assert_eq!(
+            resolve_descriptor_video_codec_and_format(
+                negotiated_video_format.load(Ordering::Acquire),
+                VideoCodec::Hevc,
+            ),
+            ("h264".to_string(), 0x0001)
+        );
+
+        // 2. HEVC Main10 (0x0200) -> video_codec="hevc", is_10bit=true
+        assert_eq!(
+            sink.setup(VideoSetupInfo {
+                video_format: stream_ffi::VIDEO_FORMAT_H265_MAIN10,
+                width: 2560,
+                height: 1440,
+                redraw_rate: 120,
+            }),
+            0
+        );
+        assert_eq!(negotiated_video_format.load(Ordering::Acquire), 0x0200);
+
+        // 3. AV1 Main8 (0x1000) -> video_codec="av1", is_10bit=false
+        assert_eq!(
+            sink.setup(VideoSetupInfo {
+                video_format: stream_ffi::VIDEO_FORMAT_AV1_MAIN8,
+                width: 3840,
+                height: 2160,
+                redraw_rate: 60,
+            }),
+            0
+        );
+        assert_eq!(negotiated_video_format.load(Ordering::Acquire), 0x1000);
+
+        // Fallback to launch codec when setup() mask has not been observed yet
+        assert_eq!(
+            resolve_descriptor_video_codec_and_format(0, VideoCodec::H264),
+            ("h264".to_string(), stream_ffi::VIDEO_FORMAT_H264 as u32)
+        );
+        assert_eq!(
+            resolve_descriptor_video_codec_and_format(0, VideoCodec::Hevc),
+            ("hevc".to_string(), stream_ffi::VIDEO_FORMAT_H265 as u32)
+        );
+        assert_eq!(
+            resolve_descriptor_video_codec_and_format(0, VideoCodec::Av1),
+            ("av1".to_string(), stream_ffi::VIDEO_FORMAT_AV1_MAIN8 as u32)
+        );
+
+        cbs.seal_and_clear();
+        let events = cap.events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+
+        assert_eq!(events[0]["type"], "video_format_negotiated");
+        assert_eq!(events[0]["attempt_id"], attempt_id.to_string());
+        assert_eq!(events[0]["session_id"], session_id.to_string());
+        assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[0]["video_format"], 0x0001);
+        assert_eq!(events[0]["video_codec"], "h264");
+        assert_eq!(events[0]["width"], 1920);
+        assert_eq!(events[0]["height"], 1080);
+        assert_eq!(events[0]["fps"], 60);
+        assert_eq!(events[0]["is_10bit"], false);
+
+        assert_eq!(events[1]["type"], "video_format_negotiated");
+        assert_eq!(events[1]["seq"], 2);
+        assert_eq!(events[1]["video_format"], 0x0200);
+        assert_eq!(events[1]["video_codec"], "hevc");
+        assert_eq!(events[1]["width"], 2560);
+        assert_eq!(events[1]["height"], 1440);
+        assert_eq!(events[1]["fps"], 120);
+        assert_eq!(events[1]["is_10bit"], true);
+
+        assert_eq!(events[2]["type"], "video_format_negotiated");
+        assert_eq!(events[2]["seq"], 3);
+        assert_eq!(events[2]["video_format"], 0x1000);
+        assert_eq!(events[2]["video_codec"], "av1");
+        assert_eq!(events[2]["width"], 3840);
+        assert_eq!(events[2]["height"], 2160);
+        assert_eq!(events[2]["fps"], 60);
+        assert_eq!(events[2]["is_10bit"], false);
+
+        // MobileSessionDescriptor serializes negotiated video_codec/video_format when present
+        // and omits them when media_connected == false.
+        let desc_media = MobileSessionDescriptor {
+            session_id,
+            attempt_id,
+            target_device_id: "host-codec".to_string(),
+            quality: QualityPreset::Balanced,
+            backend: "ios_videotoolbox_metal".to_string(),
+            view_only: false,
+            virtual_display: false,
+            client_width: 2560,
+            client_height: 1440,
+            client_fps: 120,
+            effective_permissions: SessionPermission {
+                view: true,
+                input: true,
+                tools: linkpulse_proto::ToolPermission::none(),
+            },
+            host_spki_sha256: "spki-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            phase: "connected".to_string(),
+            state: "connected".to_string(),
+            bus_connected: true,
+            media_connected: true,
+            video_codec: Some("hevc".to_string()),
+            video_format: Some(0x0200),
+        };
+        let v_media: serde_json::Value = serde_json::to_value(&desc_media).unwrap();
+        assert_eq!(v_media["video_codec"], "hevc");
+        assert_eq!(v_media["video_format"], 0x0200);
+
+        let desc_bus_only = MobileSessionDescriptor {
+            media_connected: false,
+            video_codec: None,
+            video_format: None,
+            ..desc_media
+        };
+        let v_bus: serde_json::Value = serde_json::to_value(&desc_bus_only).unwrap();
+        assert!(v_bus.get("video_codec").is_none());
+        assert!(v_bus.get("video_format").is_none());
     }
 
     #[test]

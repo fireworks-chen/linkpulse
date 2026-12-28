@@ -486,6 +486,62 @@ class LinkPulseContractTest {
         client.close()
     }
 
+    @Test
+    fun c17_negotiatedVideoFormat_propagatesFromEventAndDescriptorToSink() {
+        val attemptId = "33333333-4444-5555-6666-777777777777"
+        val sessionId = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+        val observedFormats = mutableListOf<dev.linkpulse.android.ffi.NegotiatedVideoFormat>()
+
+        val fake = FakeNativeBindings(
+            abi = LinkPulseNative.EXPECTED_ABI_VERSION,
+            onStartSession = { _, dispatcher ->
+                dispatcher?.onNativeEvent(
+                    """{"type":"video_format_negotiated","attempt_id":"$attemptId","session_id":"$sessionId","seq":1,"video_format":1,"video_codec":"h264","width":1920,"height":1080,"fps":60,"is_10bit":false}"""
+                )
+                NativeJsonResult(
+                    LpFfiStatus.OK.code,
+                    """{"session_id":"$sessionId","attempt_id":"$attemptId","target_device_id":"host-01","quality":"balanced","backend":"android_mediacodec_surface","view_only":false,"virtual_display":false,"media_connected":true,"video_codec":"h264","video_format":1,"host_spki_sha256":"$VALID_SPKI"}"""
+                )
+            }
+        )
+        val client = LinkPulseNative(fake)
+        client.initialize("/tmp/lp", "Pixel")
+        client.videoFormatSink = dev.linkpulse.android.ffi.VideoFormatSink { fmt ->
+            observedFormats.add(fmt)
+        }
+
+        val desc = client.startSession(
+            SessionRequest(targetDeviceId = "host-01", attemptId = attemptId, hostSpkiSha256 = VALID_SPKI)
+        )
+        assertEquals("h264", desc.videoCodec)
+        assertEquals(0x0001, desc.videoFormat)
+        assertEquals(VideoCodec.H264, desc.resolvedVideoCodec())
+        assertEquals(1, observedFormats.size)
+        assertEquals(VideoCodec.H264, observedFormats[0].videoCodec)
+        assertEquals(0x0001, observedFormats[0].videoFormat)
+        assertEquals(1920, observedFormats[0].width)
+        assertEquals(1080, observedFormats[0].height)
+        assertEquals(60, observedFormats[0].fps)
+        assertFalse(observedFormats[0].is10Bit)
+
+        // Mid-session HEVC Main10 (0x0200) & AV1 (0x1000) renegotiation events
+        fake.dispatcher!!.onNativeEvent(
+            """{"type":"video_format_negotiated","attempt_id":"$attemptId","session_id":"$sessionId","seq":2,"video_format":512,"video_codec":"hevc","width":2560,"height":1440,"fps":120,"is_10bit":true}"""
+        )
+        fake.dispatcher!!.onNativeEvent(
+            """{"type":"video_format_negotiated","attempt_id":"$attemptId","session_id":"$sessionId","seq":3,"video_format":4096,"video_codec":"av1","width":3840,"height":2160,"fps":60,"is_10bit":false}"""
+        )
+        assertEquals(3, observedFormats.size)
+        assertEquals(VideoCodec.HEVC, observedFormats[1].videoCodec)
+        assertTrue(observedFormats[1].is10Bit)
+        assertEquals(VideoCodec.AV1, observedFormats[2].videoCodec)
+        assertFalse(observedFormats[2].is10Bit)
+        assertEquals(VideoCodec.AV1, client.activeNegotiatedVideoFormat?.videoCodec)
+
+        client.close()
+        assertNull(client.activeNegotiatedVideoFormat)
+    }
+
     private class FakeNativeBindings(
         private val abi: Int,
         private val onStartSession: ((String, NativeCallbackDispatcher?) -> NativeJsonResult)? = null

@@ -29,6 +29,9 @@ public struct ActiveRemoteSessionState: Equatable, Sendable {
     public var inputMode: TouchInputMode
     public var idrRequestCount: Int
     public var lastIdrReason: String?
+    public var negotiatedVideoCodec: VideoCodec?
+    public var negotiatedVideoFormat: UInt32?
+    public var is10Bit: Bool
 }
 
 public struct RemoteTerminalState: Equatable, Sendable {
@@ -76,7 +79,7 @@ public final class LinkPulseControllerStore: ObservableObject {
     ) {
         self.discovery = discovery
         self.lifecycleRecovery = lifecycleRecovery
-        self.videoDecoder = VideoToolboxDecoder(codec: .hevc, prefer10BitP010: false)
+        self.videoDecoder = VideoToolboxDecoder(codec: .h264, prefer10BitP010: false)
         self.metalRenderer = MetalVideoRenderer()
         self.audioPlayer = AudioToolboxOpusPlayer()
 
@@ -148,6 +151,13 @@ public final class LinkPulseControllerStore: ObservableObject {
             guard var session = self?.activeSession else { return }
             session.presentedMetrics = metrics
             self?.activeSession = session
+        }
+
+        bridge?.setVideoFormatSink { negotiated in
+            decoder.configure(
+                codec: negotiated.videoCodec,
+                prefer10BitP010: negotiated.is10Bit
+            )
         }
 
         bridge?.setMediaSinks(
@@ -336,7 +346,16 @@ public final class LinkPulseControllerStore: ObservableObject {
                 attemptId: descriptor.attemptId ?? attemptId,
                 sessionId: descriptor.sessionId
             )
-            videoDecoder.configure(codec: descriptor.codec, prefer10BitP010: capabilities.supportsHevc10Bit)
+            let negotiatedFmt = bridge.activeNegotiatedVideoFormat
+            let resolvedCodec = descriptor.negotiatedVideoCodec
+                ?? negotiatedFmt?.videoCodec
+                ?? (device.capabilities.codecs.contains(.h264) ? .h264 : (device.capabilities.codecs.first ?? .h264))
+            let resolvedFormatMask = descriptor.videoFormat ?? negotiatedFmt?.videoFormat
+            let resolvedIs10Bit = (descriptor.negotiatedIs10Bit ?? negotiatedFmt?.is10Bit ?? false)
+                && capabilities.supportsHevc10Bit
+            if descriptor.mediaConnected != false {
+                videoDecoder.configure(codec: resolvedCodec, prefer10BitP010: resolvedIs10Bit)
+            }
             audioPlayer.start()
 
             let effectiveViewOnly = descriptor.viewOnly || !descriptor.effectivePermissions.input
@@ -347,6 +366,13 @@ public final class LinkPulseControllerStore: ObservableObject {
             )
             lifecycleRecovery.registerActiveSession(anchor)
 
+            let resolvedWidth = negotiatedFmt.flatMap { $0.width > 0 ? CGFloat($0.width) : nil }
+                ?? descriptor.clientWidth.map { CGFloat($0) }
+                ?? CGFloat(width)
+            let resolvedHeight = negotiatedFmt.flatMap { $0.height > 0 ? CGFloat($0.height) : nil }
+                ?? descriptor.clientHeight.map { CGFloat($0) }
+                ?? CGFloat(height)
+
             activeSession = ActiveRemoteSessionState(
                 device: device,
                 descriptor: descriptor,
@@ -354,12 +380,15 @@ public final class LinkPulseControllerStore: ObservableObject {
                 phase: .awaitingFirstFrame,
                 firstFramePresented: false,
                 presentedMetrics: nil,
-                videoSize: CGSize(width: CGFloat(width), height: CGFloat(height)),
+                videoSize: CGSize(width: resolvedWidth, height: resolvedHeight),
                 isViewOnly: effectiveViewOnly,
                 isAudioMuted: false,
                 inputMode: .directMultiTouch,
                 idrRequestCount: 0,
-                lastIdrReason: nil
+                lastIdrReason: nil,
+                negotiatedVideoCodec: descriptor.negotiatedVideoCodec ?? negotiatedFmt?.videoCodec,
+                negotiatedVideoFormat: resolvedFormatMask,
+                is10Bit: resolvedIs10Bit
             )
             lastErrorBanner = nil
         } catch {
@@ -405,10 +434,26 @@ public final class LinkPulseControllerStore: ObservableObject {
             attemptId: descriptor.attemptId ?? attemptId,
             sessionId: descriptor.sessionId
         )
-        videoDecoder.configure(codec: descriptor.codec, prefer10BitP010: capabilities.supportsHevc10Bit)
+        let negotiatedFmt = bridge.activeNegotiatedVideoFormat
+        let resolvedCodec = descriptor.negotiatedVideoCodec
+            ?? negotiatedFmt?.videoCodec
+            ?? activeSession?.negotiatedVideoCodec
+            ?? .h264
+        let resolvedFormatMask = descriptor.videoFormat ?? negotiatedFmt?.videoFormat
+        let resolvedIs10Bit = (descriptor.negotiatedIs10Bit ?? negotiatedFmt?.is10Bit ?? false)
+            && capabilities.supportsHevc10Bit
+        if descriptor.mediaConnected != false {
+            videoDecoder.configure(codec: resolvedCodec, prefer10BitP010: resolvedIs10Bit)
+        }
         audioPlayer.start()
 
         if var current = activeSession {
+            let resolvedSize: CGSize
+            if let negotiatedFmt, negotiatedFmt.width > 0, negotiatedFmt.height > 0 {
+                resolvedSize = CGSize(width: CGFloat(negotiatedFmt.width), height: CGFloat(negotiatedFmt.height))
+            } else {
+                resolvedSize = current.videoSize
+            }
             current = ActiveRemoteSessionState(
                 device: current.device,
                 descriptor: descriptor,
@@ -416,12 +461,15 @@ public final class LinkPulseControllerStore: ObservableObject {
                 phase: .awaitingFirstFrame,
                 firstFramePresented: false,
                 presentedMetrics: nil,
-                videoSize: current.videoSize,
+                videoSize: resolvedSize,
                 isViewOnly: descriptor.viewOnly || !descriptor.effectivePermissions.input,
                 isAudioMuted: current.isAudioMuted,
                 inputMode: current.inputMode,
                 idrRequestCount: current.idrRequestCount,
-                lastIdrReason: nil
+                lastIdrReason: nil,
+                negotiatedVideoCodec: descriptor.negotiatedVideoCodec ?? negotiatedFmt?.videoCodec,
+                negotiatedVideoFormat: resolvedFormatMask,
+                is10Bit: resolvedIs10Bit
             )
             activeSession = current
         }
@@ -575,6 +623,24 @@ public final class LinkPulseControllerStore: ObservableObject {
         guard dedupGuard.shouldAccept(event) else { return }
 
         switch event.event {
+        case "video_format_negotiated":
+            if let negotiated = event.negotiatedVideoFormat {
+                let use10Bit = negotiated.is10Bit && capabilities.supportsHevc10Bit
+                videoDecoder.configure(codec: negotiated.videoCodec, prefer10BitP010: use10Bit)
+                if var session = activeSession {
+                    session.negotiatedVideoCodec = negotiated.videoCodec
+                    session.negotiatedVideoFormat = negotiated.videoFormat
+                    session.is10Bit = use10Bit
+                    if negotiated.width > 0 && negotiated.height > 0 {
+                        session.videoSize = CGSize(
+                            width: CGFloat(negotiated.width),
+                            height: CGFloat(negotiated.height)
+                        )
+                    }
+                    activeSession = session
+                }
+            }
+
         case "session_status", "session_state", "session_connected", "session_disconnected", "session_ended", "peer_disconnected":
             if event.state == "disconnected"
                 || event.state == "error"

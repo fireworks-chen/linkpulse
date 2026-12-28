@@ -939,8 +939,21 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
             if ($wfText -match '(?i)GyanD|codexffmpeg') {
                 [void]$wfIssues.Add("${wfName}: still references opaque third-party GyanD/codexffmpeg binary instead of self-built FFmpeg provenance (I24)")
             }
+            if ($wfText -match 'foreach\s*\(\s*\$\w+\s+in\s+\$allowedEngineRecipes\s*\)') {
+                [void]$wfIssues.Add("${wfName}: still contains forbidden content-heuristic engine recipe candidate fallback loop (I24)")
+            }
             foreach ($i24Tok in @(
                 "producer_recipe_candidates",
+                "producer_attestation",
+                "require_digest_bound_attestation",
+                "heuristic_recipe_selection_forbidden",
+                "attestation.binary_sha256",
+                "attestation.commit_sha",
+                "attestation.recipe_file_path",
+                "attestation.recipe_sha256",
+                "attestation.applied_patches",
+                "producer_attestation_verified",
+                "producer_attestation_sha256",
                 "forbidden_generic_workflow_names",
                 "Test-EngineProducerRecipeContent",
                 "producer_recipe_verified",
@@ -962,7 +975,7 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
                 "/blob/master/"
             )) {
                 if ($wfText.IndexOf($i24Tok, [System.StringComparison]::Ordinal) -lt 0) {
-                    [void]$wfIssues.Add("${wfName}: missing I24 exact producer-recipe/FFmpeg provenance requirement '$i24Tok'")
+                    [void]$wfIssues.Add("${wfName}: missing I24 exact producer-recipe/attestation/FFmpeg provenance requirement '$i24Tok'")
                 }
             }
         }
@@ -987,8 +1000,21 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
             if ($wfText -match 'contents/\.github/workflows\?ref=') {
                 [void]$wfIssues.Add("${wfName}: still wildcard-enumerates arbitrary .github/workflows/*.yml files as engine recipe (I24)")
             }
+            if ($wfText -match 'for\s+\w+\s+in\s+producer_candidates\s*:') {
+                [void]$wfIssues.Add("${wfName}: still contains forbidden content-heuristic engine recipe candidate fallback loop (I24)")
+            }
             foreach ($i24MacTok in @(
                 "producer_recipe_candidates",
+                "producer_attestation",
+                "require_digest_bound_attestation",
+                "heuristic_recipe_selection_forbidden",
+                "attestation.get(""binary_sha256""",
+                "attestation.get(""commit_sha""",
+                "attestation.get(""recipe_file_path""",
+                "attestation.get(""recipe_sha256""",
+                "attestation.get(""applied_patches""",
+                "producer_attestation_verified",
+                "producer_attestation_sha256",
                 "forbidden_generic_workflow_names",
                 "validate_producer_recipe_content",
                 "producer_recipe_verified",
@@ -1000,7 +1026,7 @@ if (-not (Test-Path -LiteralPath $workflowsDir -PathType Container)) {
                 "/blob/master/"
             )) {
                 if ($wfText.IndexOf($i24MacTok, [System.StringComparison]::Ordinal) -lt 0) {
-                    [void]$wfIssues.Add("${wfName}: missing I24 exact producer-recipe/patch requirement '$i24MacTok'")
+                    [void]$wfIssues.Add("${wfName}: missing I24 exact producer-recipe/attestation/patch requirement '$i24MacTok'")
                 }
             }
         }
@@ -1060,6 +1086,8 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                 "require_post_build_installer_payload_verification",
                 "require_exact_pinned_recipe_file",
                 "require_verified_producer_recipe_content",
+                "require_digest_bound_producer_attestation",
+                "forbid_heuristic_recipe_selection",
                 "forbid_wildcard_workflow_recipe_discovery",
                 "forbid_unverified_third_party_empty_patches",
                 "forbid_directory_recipe_paths",
@@ -1166,8 +1194,31 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                     if (@(Get-JsonProp $csReq "required_workflow_build_tokens").Count -eq 0) {
                         [void]$manifestIssues.Add("$extId required_workflow_build_tokens must be non-empty")
                     }
+                    $prodAtt = Get-JsonProp $csReq "producer_attestation"
+                    if ($null -eq $prodAtt) {
+                        [void]$manifestIssues.Add("$extId corresponding_source_requirements missing producer_attestation object (I24)")
+                    } else {
+                        if ((Get-JsonProp $prodAtt "require_digest_bound_attestation") -ne $true) {
+                            [void]$manifestIssues.Add("$extId producer_attestation.require_digest_bound_attestation must be true")
+                        }
+                        if ((Get-JsonProp $prodAtt "heuristic_recipe_selection_forbidden") -ne $true) {
+                            [void]$manifestIssues.Add("$extId producer_attestation.heuristic_recipe_selection_forbidden must be true")
+                        }
+                        $attFiles = @(Get-JsonProp $prodAtt "attestation_filenames")
+                        foreach ($reqAttFile in @("SOURCE_PROVENANCE.json", "corresponding-source.json")) {
+                            if (-not ($attFiles -contains $reqAttFile)) {
+                                [void]$manifestIssues.Add("$extId producer_attestation.attestation_filenames missing '$reqAttFile'")
+                            }
+                        }
+                        $attFields = @(Get-JsonProp $prodAtt "required_attestation_fields")
+                        foreach ($reqAttField in @("binary_sha256", "commit_sha", "recipe_file_path", "recipe_sha256", "applied_patches")) {
+                            if (-not ($attFields -contains $reqAttField)) {
+                                [void]$manifestIssues.Add("$extId producer_attestation.required_attestation_fields missing '$reqAttField'")
+                            }
+                        }
+                    }
                     $reqMeta = @(Get-JsonProp $csReq "required_metadata_fields")
-                    foreach ($mfName in @("source_archive_url", "source_archive_sha256", "recipe_file", "recipe_file_sha256", "producer_recipe_verified", "patch_files", "patch_series_sha256", "patch_manifest_file")) {
+                    foreach ($mfName in @("source_archive_url", "source_archive_sha256", "recipe_file", "recipe_file_sha256", "producer_recipe_verified", "producer_attestation_verified", "producer_attestation_sha256", "patch_files", "patch_series_sha256", "patch_manifest_file")) {
                         if (-not ($reqMeta -contains $mfName)) {
                             [void]$manifestIssues.Add("$extId required_metadata_fields missing '$mfName'")
                         }
@@ -1295,6 +1346,13 @@ if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                     "corresponding-source-provenance-",
                     "patch-series-manifest-",
                     "producer_recipe_candidates",
+                    "producer_attestation",
+                    "require_digest_bound_attestation",
+                    "heuristic_recipe_selection_forbidden",
+                    "recipe_sha256",
+                    "applied_patches",
+                    "producer_attestation_verified",
+                    "producer_attestation_sha256",
                     "producer_recipe_verified",
                     "source_archive_sha256",
                     "recipe_file",

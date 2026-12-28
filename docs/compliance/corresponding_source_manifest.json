@@ -14,6 +14,8 @@
     "require_post_build_installer_payload_verification": true,
     "require_exact_pinned_recipe_file": true,
     "require_verified_producer_recipe_content": true,
+    "require_digest_bound_producer_attestation": true,
+    "forbid_heuristic_recipe_selection": true,
     "forbid_wildcard_workflow_recipe_discovery": true,
     "forbid_unverified_third_party_empty_patches": true,
     "forbid_directory_recipe_paths": true,
@@ -145,6 +147,21 @@
           "add_executable",
           "project("
         ],
+        "producer_attestation": {
+          "require_digest_bound_attestation": true,
+          "heuristic_recipe_selection_forbidden": true,
+          "attestation_filenames": [
+            "SOURCE_PROVENANCE.json",
+            "corresponding-source.json"
+          ],
+          "required_attestation_fields": [
+            "binary_sha256",
+            "commit_sha",
+            "recipe_file_path",
+            "recipe_sha256",
+            "applied_patches"
+          ]
+        },
         "forbid_wildcard_workflow_discovery": true,
         "require_producer_recipe_content_verification": true,
         "forbid_directory_recipes": true,
@@ -159,6 +176,8 @@
           "recipe_file_path",
           "recipe_file_sha256",
           "producer_recipe_verified",
+          "producer_attestation_verified",
+          "producer_attestation_sha256",
           "patch_files",
           "patch_series_sha256",
           "patch_manifest_file",
@@ -171,7 +190,7 @@
         "require_patch_series_manifest_in_ci": true,
         "require_sha256_verification_stamp": true,
         "require_provenance_artifact_attachment": true,
-        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, select ONLY an explicitly declared producer recipe from producer_recipe_candidates (NEVER wildcard-enumerating arbitrary .github/workflows/*.yml files and strictly rejecting generic workflows such as ci.yml or lint.yml), download and verify the producer recipe file content contains the target binary/package build commands for linkpulse-engine.exe / linkpulse-engine-win-x64.zip and hash it into recipe_file_sha256, enumerate and SHA-256 hash every patch file (or record an explicitly verified empty patch list with canonical patch_series_sha256), and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
+        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, REQUIRE an authoritative digest-bound producer attestation (SOURCE_PROVENANCE.json or corresponding-source.json) failing closed when absent (NEVER falling back to content-heuristic recipe selection over producer_recipe_candidates and strictly rejecting generic workflows such as ci.yml or lint.yml), cryptographically verify attestation.binary_sha256 against the verified linkpulse-engine.exe binary, attestation.commit_sha against the pinned commit SHA, attestation.recipe_file_path + attestation.recipe_sha256 against the downloaded producer recipe content at ENGINE_REPO@commit_sha, and attestation.applied_patches paths and SHA-256 digests against verified patch blobs at ENGINE_REPO@commit_sha, and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
       }
     },
     {
@@ -216,6 +235,21 @@
           "add_executable",
           "project("
         ],
+        "producer_attestation": {
+          "require_digest_bound_attestation": true,
+          "heuristic_recipe_selection_forbidden": true,
+          "attestation_filenames": [
+            "SOURCE_PROVENANCE.json",
+            "corresponding-source.json"
+          ],
+          "required_attestation_fields": [
+            "binary_sha256",
+            "commit_sha",
+            "recipe_file_path",
+            "recipe_sha256",
+            "applied_patches"
+          ]
+        },
         "forbid_wildcard_workflow_discovery": true,
         "require_producer_recipe_content_verification": true,
         "forbid_directory_recipes": true,
@@ -230,6 +264,8 @@
           "recipe_file_path",
           "recipe_file_sha256",
           "producer_recipe_verified",
+          "producer_attestation_verified",
+          "producer_attestation_sha256",
           "patch_files",
           "patch_series_sha256",
           "patch_manifest_file",
@@ -242,7 +278,7 @@
         "require_patch_series_manifest_in_ci": true,
         "require_sha256_verification_stamp": true,
         "require_provenance_artifact_attachment": true,
-        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, select ONLY an explicitly declared producer recipe from producer_recipe_candidates (NEVER wildcard-enumerating arbitrary .github/workflows/*.yml files and strictly rejecting generic workflows such as ci.yml or lint.yml), download and verify the producer recipe file content contains the target binary/package build commands for linkpulse-mac-engine / linkpulse-mac-engine-arm64.tar.gz and hash it into recipe_file_sha256, enumerate and SHA-256 hash every patch file (e.g. patches/boost-1.93.0-serialization-null.patch, or an explicitly verified empty patch list with canonical patch_series_sha256), and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
+        "patch_and_recipe_policy": "CI release builds MUST resolve the external engine tag to an immutable 40-hex commit SHA, verify HTTP 200 reachability and compute source_archive_sha256 for the exact commit tarball, REQUIRE an authoritative digest-bound producer attestation (SOURCE_PROVENANCE.json or corresponding-source.json) failing closed when absent (NEVER falling back to content-heuristic recipe selection over producer_recipe_candidates and strictly rejecting generic workflows such as ci.yml or lint.yml), cryptographically verify attestation.binary_sha256 against the verified linkpulse-mac-engine binary, attestation.commit_sha against the pinned commit SHA, attestation.recipe_file_path + attestation.recipe_sha256 against the downloaded producer recipe content at ENGINE_REPO@commit_sha, and attestation.applied_patches paths and SHA-256 digests against verified patch blobs at ENGINE_REPO@commit_sha, and attach both the provenance JSON and patch/recipe manifest to the GitHub Release before publish."
       }
     },
     {
