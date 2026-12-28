@@ -836,7 +836,7 @@ impl AssistStore {
             tx.execute(
                 "UPDATE session_grants
                  SET revoked = 1
-                 WHERE session_id = ?1 AND user_id = ?2",
+                 WHERE (session_id = ?1 OR parent_session_id = ?1) AND user_id = ?2",
                 params![session_id.to_string(), owner_user_id],
             )
             .map_err(|err| ApiError::Database(err.to_string()))?;

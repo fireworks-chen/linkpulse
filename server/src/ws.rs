@@ -624,9 +624,10 @@ async fn handle_client_message(
             let now = Utc::now();
             match state.db.upsert_device(user_id, &device, &online_ids, now) {
                 Ok(mut saved) => {
+                    let registered_device_id = saved.device_id.clone();
                     state
                         .hub
-                        .bind_device(user_id, conn_id, saved.device_id.clone())
+                        .bind_device(user_id, conn_id, registered_device_id.clone())
                         .await;
                     mark_online(&mut saved);
                     state
@@ -647,6 +648,50 @@ async fn handle_client_message(
                             Some(conn_id),
                             SignalingMessage::Snapshot { devices },
                         );
+                    }
+
+                    // C13: Reconcile any active, non-revoked, unexpired hosted assist sessions
+                    // whose initial `AssistSessionActivated` push was missed while this host WS
+                    // was offline, replaying them immediately on this socket after RegisterDevice.
+                    match state.db.list_active_hosted_assist_activations(
+                        user_id,
+                        &registered_device_id,
+                        Utc::now(),
+                    ) {
+                        Ok(activations) => {
+                            let replay_count = activations.len();
+                            for activation in activations {
+                                let _ = try_enqueue_signal(
+                                    tx,
+                                    Some(conn_id),
+                                    SignalingMessage::AssistSessionActivated {
+                                        assist_id: activation.assist_id,
+                                        session_id: activation.session_id,
+                                        target_device_id: activation.target_device_id,
+                                        controller_device_id: activation.controller_device_id,
+                                        controller_spki_sha256: activation.controller_spki_sha256,
+                                        allowed_permissions: activation.allowed_permissions,
+                                        expires_at: activation.expires_at,
+                                    },
+                                );
+                            }
+                            if replay_count > 0 {
+                                tracing::info!(
+                                    %user_id,
+                                    device_id = %registered_device_id,
+                                    replay_count,
+                                    "Replayed active hosted AssistSessionActivated sessions on RegisterDevice"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %user_id,
+                                device_id = %registered_device_id,
+                                error = %err,
+                                "Failed to list active hosted assist activations during RegisterDevice"
+                            );
+                        }
                     }
                 }
                 Err(err) => {

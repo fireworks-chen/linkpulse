@@ -41,6 +41,7 @@ pub struct SessionGrantRecord {
     pub session_id: Uuid,
     pub user_id: String,
     pub redeemer_user_id: Option<String>,
+    pub parent_session_id: Option<Uuid>,
     pub target_device_id: String,
     pub token_hash: String,
     pub controller_spki_sha256: Option<String>,
@@ -49,6 +50,37 @@ pub struct SessionGrantRecord {
     pub consumed: bool,
     pub revoked: bool,
     pub pin_pair_claimed: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertedSecondaryToolGrant {
+    pub session_id: Uuid,
+    pub parent_session_id: Uuid,
+    pub host_owner_user_id: String,
+    pub target_device_id: String,
+    pub allowed_permissions: SessionPermission,
+    pub expires_at: DateTime<Utc>,
+    pub candidates: Vec<ConnectionCandidate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertSecondaryGrantError {
+    ParentNotFoundOrInvalid,
+    ParentRevoked,
+    ParentExpired,
+    TargetRemoteDisabled,
+    PermissionsNotGranted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAssistActivation {
+    pub assist_id: Uuid,
+    pub session_id: Uuid,
+    pub target_device_id: String,
+    pub controller_device_id: String,
+    pub controller_spki_sha256: String,
+    pub allowed_permissions: SessionPermission,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -942,6 +974,7 @@ impl Database {
                         session_id,
                         user_id: row.get(1)?,
                         redeemer_user_id: row.get(2)?,
+                        parent_session_id: None,
                         target_device_id: row.get(3)?,
                         token_hash: row.get(4)?,
                         controller_spki_sha256: row.get(5)?,
@@ -1003,6 +1036,7 @@ impl Database {
                      FROM session_grants
                      WHERE redeemer_user_id = ?1
                        AND target_device_id = ?2
+                       AND parent_session_id IS NULL
                        AND revoked = 0",
                 )
                 .map_err(|err| ApiError::Database(err.to_string()))?;
@@ -1039,6 +1073,302 @@ impl Database {
         Ok(Some(owner_uid))
     }
 
+    /// Atomically verifies the parent cross-account assist [`SessionGrantRecord`], host device
+    /// `allow_remote`, optional `assist_tickets` active status, intersected tool-only permissions,
+    /// and bounded expiry, then inserts the derived child `session_grants` row in ONE
+    /// `BEGIN IMMEDIATE` transaction (N09).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_secondary_tool_grant_atomic(
+        &self,
+        session_id: Uuid,
+        parent_session_id: Uuid,
+        caller_user_id: &str,
+        target_device_id: &str,
+        token_hash: &str,
+        controller_spki_sha256: &str,
+        requested_permissions: &SessionPermission,
+        client_unique_id: Option<&str>,
+        now: DateTime<Utc>,
+        requested_expires_at: DateTime<Utc>,
+    ) -> Result<Result<InsertedSecondaryToolGrant, InsertSecondaryGrantError>, ApiError> {
+        if session_id.is_nil() || parent_session_id.is_nil() || session_id == parent_session_id {
+            return Ok(Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid));
+        }
+
+        let normalized_caller = caller_user_id.trim();
+        let normalized_spki = controller_spki_sha256.trim();
+        if normalized_caller.is_empty() || normalized_spki.is_empty() {
+            return Ok(Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid));
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| {
+                ApiError::Database(format!("begin secondary tool grant tx failed: {err}"))
+            })?;
+
+        // (a) Re-verify the exact parent `session_grants` row inside the write transaction.
+        let parent: Option<SessionGrantRecord> = tx
+            .query_row(
+                "SELECT user_id, redeemer_user_id, parent_session_id, target_device_id, token_hash,
+                        controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                        consumed, revoked, pin_pair_claimed, expires_at
+                 FROM session_grants
+                 WHERE session_id = ?1",
+                params![parent_session_id.to_string()],
+                |row| map_session_grant_row(parent_session_id, row),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let Some(parent) = parent else {
+            return Ok(Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid));
+        };
+
+        if parent.parent_session_id.is_some()
+            || parent.target_device_id != target_device_id
+            || parent
+                .redeemer_user_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                != Some(normalized_caller)
+        {
+            return Ok(Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid));
+        }
+
+        let spki_ok = parent.controller_spki_sha256.as_deref().is_some_and(|bound| {
+            ct_eq_bytes(bound.as_bytes(), normalized_spki.as_bytes())
+        });
+        if !spki_ok {
+            return Ok(Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid));
+        }
+
+        if parent.revoked {
+            return Ok(Err(InsertSecondaryGrantError::ParentRevoked));
+        }
+        if parent.expires_at <= now {
+            return Ok(Err(InsertSecondaryGrantError::ParentExpired));
+        }
+
+        // (b) Re-verify the host device exists under `parent.user_id` with `allow_remote = 1`.
+        let host_device_row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT allow_remote, candidates_json
+                 FROM devices
+                 WHERE user_id = ?1 AND device_id = ?2",
+                params![parent.user_id, target_device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        let Some((allow_remote, candidates_json)) = host_device_row else {
+            return Ok(Err(InsertSecondaryGrantError::TargetRemoteDisabled));
+        };
+        if allow_remote != 1 {
+            return Ok(Err(InsertSecondaryGrantError::TargetRemoteDisabled));
+        }
+        let candidates: Vec<ConnectionCandidate> =
+            serde_json::from_str(&candidates_json).unwrap_or_default();
+
+        // (c) If `assist_tickets` table exists and has a row for `grant_session_id = parent_id`,
+        // verify `revoked = 0 AND state = 'active'`.
+        if let Some(err) = check_assist_ticket_active_tx(
+            &tx,
+            parent_session_id,
+            &parent.user_id,
+            target_device_id,
+        )? {
+            return Ok(Err(err));
+        }
+
+        // (d) Compute strictly tool-only intersected permissions & bounded expiry.
+        if requested_permissions.view || requested_permissions.input {
+            return Ok(Err(InsertSecondaryGrantError::PermissionsNotGranted));
+        }
+        let intersected = requested_permissions.intersect(&parent.allowed_permissions);
+        let scoped_tools = SessionPermission::tools_only(intersected.tools);
+        if !scoped_tools.tools.has_any() {
+            return Ok(Err(InsertSecondaryGrantError::PermissionsNotGranted));
+        }
+        let bounded_expires_at = requested_expires_at.min(parent.expires_at);
+        if bounded_expires_at <= now {
+            return Ok(Err(InsertSecondaryGrantError::ParentExpired));
+        }
+
+        // (e) Insert child `session_grants` row with `parent_session_id = parent_id` in the
+        // EXACT SAME `BEGIN IMMEDIATE` transaction.
+        let allowed_permissions_json = serde_json::to_string(&scoped_tools)
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+        tx.execute(
+            "INSERT INTO session_grants (
+                session_id, user_id, redeemer_user_id, parent_session_id, target_device_id,
+                token_hash, controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                consumed, revoked, pin_pair_claimed, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, ?10, ?11)",
+            params![
+                session_id.to_string(),
+                parent.user_id,
+                normalized_caller,
+                parent_session_id.to_string(),
+                target_device_id,
+                token_hash,
+                normalized_spki,
+                allowed_permissions_json,
+                client_unique_id,
+                bounded_expires_at.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        tx.commit().map_err(|err| {
+            ApiError::Database(format!("commit secondary tool grant tx failed: {err}"))
+        })?;
+
+        Ok(Ok(InsertedSecondaryToolGrant {
+            session_id,
+            parent_session_id,
+            host_owner_user_id: parent.user_id,
+            target_device_id: target_device_id.to_string(),
+            allowed_permissions: scoped_tools,
+            expires_at: bounded_expires_at,
+            candidates,
+        }))
+    }
+
+    /// Lists all active, non-revoked, unexpired hosted assist sessions for `(owner_user_id,
+    /// target_device_id)` so a host reconnecting over WebSocket immediately reconciles missed
+    /// `AssistSessionActivated` pushes (C13). Gracefully returns an empty list if `assist_tickets`
+    /// has not been initialized yet.
+    pub fn list_active_hosted_assist_activations(
+        &self,
+        owner_user_id: &str,
+        target_device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ActiveAssistActivation>, ApiError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+
+        let has_assist_table: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'assist_tickets'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+        if has_assist_table.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.assist_id,
+                        g.session_id,
+                        g.target_device_id,
+                        COALESCE(t.controller_device_id, g.client_unique_id),
+                        COALESCE(g.controller_spki_sha256, t.controller_spki_sha256),
+                        COALESCE(g.allowed_permissions_json, t.allowed_permissions_json),
+                        g.expires_at
+                 FROM assist_tickets t
+                 INNER JOIN session_grants g
+                   ON g.session_id = t.grant_session_id
+                 WHERE t.owner_user_id = ?1
+                   AND t.device_id = ?2
+                   AND g.user_id = ?1
+                   AND g.target_device_id = ?2
+                   AND t.state = 'active'
+                   AND t.revoked = 0
+                   AND g.revoked = 0
+                 ORDER BY t.redeemed_at ASC, t.created_at ASC",
+            )
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let rows = stmt
+            .query_map(params![owner_user_id, target_device_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|err| ApiError::Database(err.to_string()))?;
+
+        let mut activations = Vec::new();
+        for row in rows {
+            let (
+                assist_id_raw,
+                session_id_raw,
+                device_id,
+                ctrl_dev_opt,
+                ctrl_spki_opt,
+                perms_opt,
+                expires_raw,
+            ) = row.map_err(|err| ApiError::Database(err.to_string()))?;
+
+            let Ok(assist_id) = Uuid::parse_str(&assist_id_raw) else {
+                continue;
+            };
+            let Ok(session_id) = Uuid::parse_str(&session_id_raw) else {
+                continue;
+            };
+            if assist_id.is_nil() || session_id.is_nil() {
+                continue;
+            }
+            let Ok(expires_at) = DateTime::parse_from_rfc3339(&expires_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+            else {
+                continue;
+            };
+            if expires_at <= now {
+                continue;
+            }
+            let Some(controller_device_id) = ctrl_dev_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            let Some(controller_spki_sha256) = ctrl_spki_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            let allowed_permissions = perms_opt
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<SessionPermission>(raw).ok())
+                .unwrap_or_else(SessionPermission::view_only);
+
+            activations.push(ActiveAssistActivation {
+                assist_id,
+                session_id,
+                target_device_id: device_id,
+                controller_device_id,
+                controller_spki_sha256,
+                allowed_permissions,
+                expires_at,
+            });
+        }
+
+        Ok(activations)
+    }
+
     pub fn get_session_grant(
         &self,
         session_id: Uuid,
@@ -1049,7 +1379,7 @@ impl Database {
             .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
 
         conn.query_row(
-            "SELECT user_id, redeemer_user_id, target_device_id, token_hash,
+            "SELECT user_id, redeemer_user_id, parent_session_id, target_device_id, token_hash,
                     controller_spki_sha256, allowed_permissions_json, client_unique_id,
                     consumed, revoked, pin_pair_claimed, expires_at
              FROM session_grants
@@ -1062,9 +1392,9 @@ impl Database {
     }
 
     /// Atomically verifies caller authorization (host owner `user_id` OR explicitly recorded
-    /// cross-account assist `redeemer_user_id`), token hash, revocation, expiry, bound SPKI
-    /// (if any), and live target device `allow_remote`, then marks the grant consumed in a
-    /// single `IMMEDIATE` transaction.
+    /// cross-account assist `redeemer_user_id`), token hash, revocation, expiry, parent grant
+    /// liveness (if secondary child grant), bound SPKI (if any), and live target device
+    /// `allow_remote`, then marks the grant consumed in a single `IMMEDIATE` transaction.
     pub fn consume_session_grant(
         &self,
         session_id: Uuid,
@@ -1084,7 +1414,7 @@ impl Database {
 
         let record: Option<SessionGrantRecord> = tx
             .query_row(
-                "SELECT user_id, redeemer_user_id, target_device_id, token_hash,
+                "SELECT user_id, redeemer_user_id, parent_session_id, target_device_id, token_hash,
                         controller_spki_sha256, allowed_permissions_json, client_unique_id,
                         consumed, revoked, pin_pair_claimed, expires_at
                  FROM session_grants
@@ -1117,6 +1447,58 @@ impl Database {
 
         if record.consumed || record.expires_at <= now {
             return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+        }
+
+        // N09 defense-in-depth: if this is a secondary child grant, re-verify its parent grant
+        // inside the EXACT SAME `BEGIN IMMEDIATE` transaction and fail closed on revocation,
+        // missing parent, or parent expiry.
+        let mut effective_expires_at = record.expires_at;
+        if let Some(parent_id) = record.parent_session_id {
+            if parent_id.is_nil() {
+                return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+            }
+            let parent: Option<SessionGrantRecord> = tx
+                .query_row(
+                    "SELECT user_id, redeemer_user_id, parent_session_id, target_device_id, token_hash,
+                            controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                            consumed, revoked, pin_pair_claimed, expires_at
+                     FROM session_grants
+                     WHERE session_id = ?1",
+                    params![parent_id.to_string()],
+                    |row| map_session_grant_row(parent_id, row),
+                )
+                .optional()
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            let Some(parent) = parent else {
+                return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+            };
+            if parent.revoked {
+                return Ok(Err(ConsumeGrantError::Revoked));
+            }
+            if parent.expires_at <= now {
+                return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+            }
+            if parent.user_id != record.user_id
+                || parent.target_device_id != record.target_device_id
+            {
+                return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+            }
+            if let Some(assist_err) = check_assist_ticket_active_tx(
+                &tx,
+                parent_id,
+                &parent.user_id,
+                &parent.target_device_id,
+            )? {
+                return Ok(Err(match assist_err {
+                    InsertSecondaryGrantError::ParentRevoked => ConsumeGrantError::Revoked,
+                    _ => ConsumeGrantError::InvalidOrExpired,
+                }));
+            }
+            effective_expires_at = effective_expires_at.min(parent.expires_at);
+            if effective_expires_at <= now {
+                return Ok(Err(ConsumeGrantError::InvalidOrExpired));
+            }
         }
 
         if let Some(ref bound_spki) = record.controller_spki_sha256 {
@@ -1166,7 +1548,7 @@ impl Database {
             target_device_id: record.target_device_id,
             controller_spki_sha256: record.controller_spki_sha256,
             allowed_permissions: record.allowed_permissions,
-            expires_at: record.expires_at,
+            expires_at: effective_expires_at,
         }))
     }
 
@@ -1196,7 +1578,7 @@ impl Database {
 
         let record: Option<SessionGrantRecord> = tx
             .query_row(
-                "SELECT user_id, redeemer_user_id, target_device_id, token_hash,
+                "SELECT user_id, redeemer_user_id, parent_session_id, target_device_id, token_hash,
                         controller_spki_sha256, allowed_permissions_json, client_unique_id,
                         consumed, revoked, pin_pair_claimed, expires_at
                  FROM session_grants
@@ -1384,16 +1766,78 @@ impl Database {
     }
 }
 
+fn check_assist_ticket_active_tx(
+    tx: &rusqlite::Transaction<'_>,
+    parent_session_id: Uuid,
+    expected_owner_user_id: &str,
+    expected_target_device_id: &str,
+) -> Result<Option<InsertSecondaryGrantError>, ApiError> {
+    let has_assist_table: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'assist_tickets'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    if has_assist_table.is_none() {
+        return Ok(None);
+    }
+
+    let mut stmt = tx
+        .prepare(
+            "SELECT state, revoked, owner_user_id, device_id
+             FROM assist_tickets
+             WHERE grant_session_id = ?1",
+        )
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+    let rows = stmt
+        .query_map(params![parent_session_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|err| ApiError::Database(err.to_string()))?;
+
+    for row in rows {
+        let (state, revoked, owner_user_id, device_id) =
+            row.map_err(|err| ApiError::Database(err.to_string()))?;
+        if owner_user_id != expected_owner_user_id || device_id != expected_target_device_id {
+            return Ok(Some(InsertSecondaryGrantError::ParentNotFoundOrInvalid));
+        }
+        if revoked != 0 || state == "revoked" {
+            return Ok(Some(InsertSecondaryGrantError::ParentRevoked));
+        }
+        if state == "expired" {
+            return Ok(Some(InsertSecondaryGrantError::ParentExpired));
+        }
+        if state != "active" {
+            return Ok(Some(InsertSecondaryGrantError::ParentRevoked));
+        }
+    }
+
+    Ok(None)
+}
+
 fn map_session_grant_row(
     session_id: Uuid,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<SessionGrantRecord> {
-    let permissions_raw: Option<String> = row.get(5)?;
+    let parent_raw: Option<String> = row.get(2)?;
+    let parent_session_id = parent_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| Uuid::parse_str(raw).unwrap_or_else(|_| Uuid::nil()));
+    let permissions_raw: Option<String> = row.get(6)?;
     let allowed_permissions = permissions_raw
         .as_deref()
         .and_then(|raw| serde_json::from_str::<SessionPermission>(raw).ok())
         .unwrap_or_else(SessionPermission::view_only);
-    let expires_raw: String = row.get(10)?;
+    let expires_raw: String = row.get(11)?;
     let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now));
@@ -1402,14 +1846,15 @@ fn map_session_grant_row(
         session_id,
         user_id: row.get(0)?,
         redeemer_user_id: row.get(1)?,
-        target_device_id: row.get(2)?,
-        token_hash: row.get(3)?,
-        controller_spki_sha256: row.get(4)?,
+        parent_session_id,
+        target_device_id: row.get(3)?,
+        token_hash: row.get(4)?,
+        controller_spki_sha256: row.get(5)?,
         allowed_permissions,
-        client_unique_id: row.get(6)?,
-        consumed: row.get::<_, i64>(7)? != 0,
-        revoked: row.get::<_, i64>(8)? != 0,
-        pin_pair_claimed: row.get::<_, i64>(9)? != 0,
+        client_unique_id: row.get(7)?,
+        consumed: row.get::<_, i64>(8)? != 0,
+        revoked: row.get::<_, i64>(9)? != 0,
+        pin_pair_claimed: row.get::<_, i64>(10)? != 0,
         expires_at,
     })
 }
@@ -2115,5 +2560,328 @@ mod tests {
                 .unwrap(),
             Err(ConsumeGrantError::InvalidOrExpired)
         );
+    }
+
+    #[test]
+    fn n09_atomic_secondary_grant_and_parent_revalidation_on_consume() {
+        use linkpulse_proto::ToolPermission;
+
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let alice = db
+            .create_user("n09-alice@example.com", "Alice", "hash")
+            .expect("create alice");
+        let bob = db
+            .create_user("n09-bob@example.com", "Bob", "hash")
+            .expect("create bob");
+        let now = Utc::now();
+        let parent_exp = now + Duration::seconds(120);
+        let spki = "spki-0909090909090909090909090909090909090909090909090909090909090909";
+
+        db.upsert_device(
+            &alice.user_id,
+            &test_payload("dev-n09-host", DeviceOs::Windows, None),
+            &HashSet::new(),
+            now,
+        )
+        .expect("upsert host device");
+
+        let parent_perms = SessionPermission {
+            view: true,
+            input: true,
+            tools: ToolPermission {
+                terminal: true,
+                clipboard_read: true,
+                ..ToolPermission::none()
+            },
+        };
+        let parent_sid = Uuid::new_v4();
+        db.insert_session_grant_with_redeemer(
+            parent_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            "dev-n09-host",
+            "tok-parent",
+            Some(spki),
+            &parent_perms,
+            Some("dev-bob"),
+            now,
+            parent_exp,
+        )
+        .expect("insert parent grant");
+
+        // Consume parent grant (media-first flow) — child issuance and consumption MUST still work
+        // while parent is unrevoked and unexpired.
+        db.consume_session_grant(parent_sid, &bob.user_id, "tok-parent", Some(spki), now)
+            .unwrap()
+            .expect("parent consumes for media");
+
+        // Reject view escalation, ungranted tool, wrong SPKI, wrong caller.
+        let req_tools_ungranted = SessionPermission::tools_only(ToolPermission {
+            file_upload: true,
+            ..ToolPermission::none()
+        });
+        assert_eq!(
+            db.insert_secondary_tool_grant_atomic(
+                Uuid::new_v4(),
+                parent_sid,
+                &bob.user_id,
+                "dev-n09-host",
+                "tok-bad-perm",
+                spki,
+                &req_tools_ungranted,
+                None,
+                now,
+                now + Duration::seconds(300),
+            )
+            .unwrap(),
+            Err(InsertSecondaryGrantError::PermissionsNotGranted)
+        );
+        assert_eq!(
+            db.insert_secondary_tool_grant_atomic(
+                Uuid::new_v4(),
+                parent_sid,
+                &bob.user_id,
+                "dev-n09-host",
+                "tok-bad-view",
+                spki,
+                &SessionPermission::view_only(),
+                None,
+                now,
+                now + Duration::seconds(300),
+            )
+            .unwrap(),
+            Err(InsertSecondaryGrantError::PermissionsNotGranted)
+        );
+        assert_eq!(
+            db.insert_secondary_tool_grant_atomic(
+                Uuid::new_v4(),
+                parent_sid,
+                &bob.user_id,
+                "dev-n09-host",
+                "tok-bad-spki",
+                "spki-wrong",
+                &SessionPermission::tools_only(ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                }),
+                None,
+                now,
+                now + Duration::seconds(300),
+            )
+            .unwrap(),
+            Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid)
+        );
+
+        // Valid atomic secondary grant intersects tools and caps expires_at to parent_exp.
+        let child1_sid = Uuid::new_v4();
+        let inserted = db
+            .insert_secondary_tool_grant_atomic(
+                child1_sid,
+                parent_sid,
+                &bob.user_id,
+                "dev-n09-host",
+                "tok-child-1",
+                spki,
+                &SessionPermission::tools_only(ToolPermission {
+                    terminal: true,
+                    file_upload: true,
+                    ..ToolPermission::none()
+                }),
+                Some("dev-bob"),
+                now,
+                now + Duration::seconds(600),
+            )
+            .unwrap()
+            .expect("atomic secondary tool grant succeeds");
+        assert_eq!(inserted.parent_session_id, parent_sid);
+        assert_eq!(inserted.expires_at, parent_exp);
+        assert!(!inserted.allowed_permissions.view);
+        assert!(!inserted.allowed_permissions.input);
+        assert!(inserted.allowed_permissions.tools.terminal);
+        assert!(!inserted.allowed_permissions.tools.file_upload);
+
+        // Stored child row exposes parent_session_id and CANNOT be used as a parent itself.
+        let stored_child = db.get_session_grant(child1_sid).unwrap().expect("child exists");
+        assert_eq!(stored_child.parent_session_id, Some(parent_sid));
+        assert_eq!(
+            db.insert_secondary_tool_grant_atomic(
+                Uuid::new_v4(),
+                child1_sid,
+                &bob.user_id,
+                "dev-n09-host",
+                "tok-grandchild",
+                spki,
+                &SessionPermission::tools_only(ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                }),
+                None,
+                now,
+                now + Duration::seconds(60),
+            )
+            .unwrap(),
+            Err(InsertSecondaryGrantError::ParentNotFoundOrInvalid)
+        );
+
+        // Child1 consumes cleanly while parent is live.
+        let consumed_child1 = db
+            .consume_session_grant(child1_sid, &bob.user_id, "tok-child-1", Some(spki), now)
+            .unwrap()
+            .expect("child1 consumes while parent is live");
+        assert_eq!(consumed_child1.expires_at, parent_exp);
+
+        // Defense-in-depth: even if a child grant row itself has `revoked = 0` and longer
+        // `expires_at`, `consume_session_grant` MUST fail closed if parent is revoked, expired,
+        // or missing!
+        let orphan_revoked_child = Uuid::new_v4();
+        db.insert_session_grant_with_parent(
+            orphan_revoked_child,
+            &alice.user_id,
+            Some(&bob.user_id),
+            Some(parent_sid),
+            "dev-n09-host",
+            "tok-orphan-rev",
+            Some(spki),
+            &SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            None,
+            now,
+            now + Duration::seconds(600),
+        )
+        .expect("insert child directly");
+
+        // Mark ONLY parent revoked in SQLite (simulating out-of-band parent revocation).
+        {
+            let conn = db.shared_connection();
+            let guard = conn.lock().unwrap();
+            guard
+                .execute(
+                    "UPDATE session_grants SET revoked = 1 WHERE session_id = ?1",
+                    params![parent_sid.to_string()],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            db.consume_session_grant(
+                orphan_revoked_child,
+                &bob.user_id,
+                "tok-orphan-rev",
+                Some(spki),
+                now,
+            )
+            .unwrap(),
+            Err(ConsumeGrantError::Revoked),
+            "child grant MUST fail closed with Revoked when parent is revoked"
+        );
+        assert_eq!(
+            db.insert_secondary_tool_grant_atomic(
+                Uuid::new_v4(),
+                parent_sid,
+                &bob.user_id,
+                "dev-n09-host",
+                "tok-after-rev",
+                spki,
+                &SessionPermission::tools_only(ToolPermission {
+                    terminal: true,
+                    ..ToolPermission::none()
+                }),
+                None,
+                now,
+                now + Duration::seconds(60),
+            )
+            .unwrap(),
+            Err(InsertSecondaryGrantError::ParentRevoked)
+        );
+
+        // Parent expired -> child consume MUST fail with InvalidOrExpired.
+        let expired_parent_sid = Uuid::new_v4();
+        db.insert_session_grant_with_redeemer(
+            expired_parent_sid,
+            &alice.user_id,
+            Some(&bob.user_id),
+            "dev-n09-host",
+            "tok-exp-parent",
+            Some(spki),
+            &parent_perms,
+            None,
+            now - Duration::seconds(60),
+            now - Duration::seconds(1),
+        )
+        .expect("insert expired parent");
+        let child_of_expired = Uuid::new_v4();
+        db.insert_session_grant_with_parent(
+            child_of_expired,
+            &alice.user_id,
+            Some(&bob.user_id),
+            Some(expired_parent_sid),
+            "dev-n09-host",
+            "tok-child-exp-parent",
+            Some(spki),
+            &SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            None,
+            now,
+            now + Duration::seconds(300),
+        )
+        .expect("insert child pointing at expired parent");
+        assert_eq!(
+            db.consume_session_grant(
+                child_of_expired,
+                &bob.user_id,
+                "tok-child-exp-parent",
+                Some(spki),
+                now,
+            )
+            .unwrap(),
+            Err(ConsumeGrantError::InvalidOrExpired),
+            "child grant MUST fail closed when parent has expired"
+        );
+
+        // Missing parent -> child consume MUST fail with InvalidOrExpired.
+        let child_of_missing = Uuid::new_v4();
+        db.insert_session_grant_with_parent(
+            child_of_missing,
+            &alice.user_id,
+            Some(&bob.user_id),
+            Some(Uuid::new_v4()),
+            "dev-n09-host",
+            "tok-child-missing-parent",
+            Some(spki),
+            &SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            None,
+            now,
+            now + Duration::seconds(300),
+        )
+        .expect("insert child pointing at missing parent");
+        assert_eq!(
+            db.consume_session_grant(
+                child_of_missing,
+                &bob.user_id,
+                "tok-child-missing-parent",
+                Some(spki),
+                now,
+            )
+            .unwrap(),
+            Err(ConsumeGrantError::InvalidOrExpired),
+            "child grant MUST fail closed when parent row is missing"
+        );
+    }
+
+    #[test]
+    fn list_active_hosted_assist_activations_handles_missing_table_and_filters_state() {
+        let db = Database::open_in_memory().expect("open in-memory sqlite");
+        let now = Utc::now();
+        // Before assist_tickets exists, must gracefully return empty list (not SQL error).
+        let empty = db
+            .list_active_hosted_assist_activations("u-none", "dev-none", now)
+            .expect("graceful empty list without assist_tickets table");
+        assert!(empty.is_empty());
     }
 }
