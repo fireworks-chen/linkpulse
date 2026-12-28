@@ -11,11 +11,9 @@ import {
   Tabs,
   TabsList,
   TabsTrigger,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
   useToast,
 } from "@pikoloo/darwin-ui";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./UuPopup";
 import { LayoutGroup } from "motion/react";
 import {
   Activity,

@@ -9,12 +9,10 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
   Switch,
   useToast,
 } from "@pikoloo/darwin-ui";
+import { Popover, PopoverContent, PopoverTrigger } from "../UuPopup";
 import { motion } from "motion/react";
 import {
   Check,

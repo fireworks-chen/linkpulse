@@ -1,4 +1,15 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
   AlertProvider,
@@ -1576,22 +1587,63 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
   );
 }
 
+class DesktopErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[LinkPulse UI ErrorBoundary]", error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          className="h-screen w-screen flex flex-col items-center justify-center gap-3 p-6 text-center"
+          style={{ background: "#ffffff", color: "#1f2329" }}
+        >
+          <div className="text-[16px] font-semibold">界面出现异常，已拦截防白屏</div>
+          <div className="text-[12.5px] max-w-md break-words" style={{ color: "#555c68" }}>
+            {this.state.error.message || "未知渲染异常"}
+          </div>
+          <button
+            type="button"
+            className="uu-btn-primary"
+            onClick={() => this.setState({ error: null })}
+          >
+            重新加载界面
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function App({
   standaloneTool,
 }: {
   standaloneTool?: StandaloneToolWindowTarget | null;
 } = {}) {
   return (
-    <MotionConfig reducedMotion="user">
-      <OverlayProvider>
-        <TooltipProvider>
-          <AlertProvider>
-            <ToastProvider>
-              <AppContent standaloneTool={standaloneTool} />
-            </ToastProvider>
-          </AlertProvider>
-        </TooltipProvider>
-      </OverlayProvider>
-    </MotionConfig>
+    <DesktopErrorBoundary>
+      <MotionConfig reducedMotion="user">
+        <OverlayProvider>
+          <TooltipProvider>
+            <AlertProvider>
+              <ToastProvider>
+                <AppContent standaloneTool={standaloneTool} />
+              </ToastProvider>
+            </AlertProvider>
+          </TooltipProvider>
+        </OverlayProvider>
+      </MotionConfig>
+    </DesktopErrorBoundary>
   );
 }

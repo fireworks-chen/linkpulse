@@ -349,6 +349,45 @@ input.peer[type="checkbox"]:checked + span {
   color: var(--ink-1);
 }
 
+.uu-win-divider {
+  width: 1px;
+  height: 15px;
+  background: #d8dce4;
+  margin: 0 6px;
+  flex-shrink: 0;
+}
+
+.uu-win-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: -4px;
+}
+
+.uu-win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.uu-win-btn:hover {
+  background: var(--hover-bg);
+  color: var(--ink-1);
+}
+
+.uu-win-btn-close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+
 .uu-badge-count {
   position: absolute;
   top: 2px;

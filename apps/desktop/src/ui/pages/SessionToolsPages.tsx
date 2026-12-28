@@ -1,13 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import {
-  Input,
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-  Switch,
-  useToast,
-} from "@pikoloo/darwin-ui";
+import { Input, Switch, useToast } from "@pikoloo/darwin-ui";
+import { Popover, PopoverContent, PopoverTrigger } from "../UuPopup";
 import { motion } from "motion/react";
 import {
   AlertTriangle,

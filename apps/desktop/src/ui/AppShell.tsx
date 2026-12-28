@@ -1,17 +1,15 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
+import { Button, Input, useToast } from "@pikoloo/darwin-ui";
 import {
-  Button,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
-  Input,
   Popover,
   PopoverContent,
   PopoverTrigger,
-  useToast,
-} from "@pikoloo/darwin-ui";
+} from "./UuPopup";
 import {
   ArrowUpRight,
   Bell,
@@ -24,6 +22,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  Minus,
   Monitor,
   MonitorSmartphone,
   PlusCircle,
@@ -31,11 +30,12 @@ import {
   RefreshCw,
   Settings,
   ShieldAlert,
+  Square,
   Star,
   User,
   X,
 } from "lucide-react";
-import { isClientLockedError, logoutAccount } from "../lib/tauriBridge";
+import { isClientLockedError, isTauriRuntime, logoutAccount } from "../lib/tauriBridge";
 import {
   degradationInfo,
   isHostControllerOnly,
@@ -144,6 +144,20 @@ export function AppShell({
   const computers = nav.devices.filter((d) => d.category === "computer");
   const connectedClients = ui.trustedClientsState.filter((c) => c.connected);
   const isMac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
+  const showWinControls = !isMac && isTauriRuntime();
+
+  const handleWindowAction = async (action: "minimize" | "toggleMaximize" | "close") => {
+    if (!isTauriRuntime()) return;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const win = getCurrentWindow();
+      if (action === "minimize") await win.minimize();
+      else if (action === "toggleMaximize") await win.toggleMaximize();
+      else await win.close();
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  };
 
   const handleLogout = async () => {
     if (loggingOut) return;
@@ -471,6 +485,41 @@ export function AppShell({
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+
+          {showWinControls && (
+            <>
+              <span className="uu-win-divider" aria-hidden="true" />
+              <div className="uu-win-controls">
+                <button
+                  type="button"
+                  className="uu-win-btn"
+                  aria-label="最小化"
+                  title="最小化"
+                  onClick={() => void handleWindowAction("minimize")}
+                >
+                  <Minus size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="uu-win-btn"
+                  aria-label="最大化"
+                  title="最大化 / 还原"
+                  onClick={() => void handleWindowAction("toggleMaximize")}
+                >
+                  <Square size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="uu-win-btn uu-win-btn-close"
+                  aria-label="关闭"
+                  title="关闭"
+                  onClick={() => void handleWindowAction("close")}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 

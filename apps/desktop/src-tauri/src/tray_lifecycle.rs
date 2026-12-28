@@ -151,6 +151,7 @@ pub fn apply_window_effects(window: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         use window_vibrancy::apply_mica;
+        let _ = window.set_decorations(false);
         let _ = apply_mica(window, Some(false));
     }
 
