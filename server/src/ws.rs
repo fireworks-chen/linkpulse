@@ -35,6 +35,8 @@ pub const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 const WS_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_FIRST_FRAME_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_RECONNECT_REVOCATION_LOOKBACK_HOURS: i64 = 24;
+const WS_RECONNECT_REVOCATION_REPLAY_LIMIT: usize = 128;
 
 struct ClientConn {
     tx: mpsc::Sender<SignalingMessage>,
@@ -653,10 +655,11 @@ async fn handle_client_message(
                     // C13: Reconcile any active, non-revoked, unexpired hosted assist sessions
                     // whose initial `AssistSessionActivated` push was missed while this host WS
                     // was offline, replaying them immediately on this socket after RegisterDevice.
+                    let reconcile_now = Utc::now();
                     match state.db.list_active_hosted_assist_activations(
                         user_id,
                         &registered_device_id,
-                        Utc::now(),
+                        reconcile_now,
                     ) {
                         Ok(activations) => {
                             let replay_count = activations.len();
@@ -690,6 +693,53 @@ async fn handle_client_message(
                                 device_id = %registered_device_id,
                                 error = %err,
                                 "Failed to list active hosted assist activations during RegisterDevice"
+                            );
+                        }
+                    }
+
+                    // C13: Reconcile any recently revoked hosted sessions (primary assist grants,
+                    // derived secondary child tool grants, or direct revoked session grants) whose
+                    // `SessionGrantRevoked` push was missed while this host WS was offline.
+                    match state
+                        .db
+                        .list_recently_revoked_hosted_assist_sessions_for_owner(
+                            user_id,
+                            &registered_device_id,
+                            reconcile_now,
+                            chrono::Duration::hours(WS_RECONNECT_REVOCATION_LOOKBACK_HOURS),
+                            WS_RECONNECT_REVOCATION_REPLAY_LIMIT,
+                        ) {
+                        Ok(revoked_sessions) => {
+                            let revoked_replay_count = revoked_sessions.len();
+                            for revoked in revoked_sessions {
+                                let _ = try_enqueue_signal(
+                                    tx,
+                                    Some(conn_id),
+                                    SignalingMessage::SessionGrantRevoked {
+                                        session_id: revoked.session_id,
+                                        target_device_id: revoked.target_device_id,
+                                        assist_id: revoked.assist_id,
+                                        reason: Some(
+                                            "协助授权在主机离线期间已被撤销".to_string(),
+                                        ),
+                                    },
+                                );
+                            }
+                            if revoked_replay_count > 0 {
+                                tracing::info!(
+                                    %user_id,
+                                    device_id = %registered_device_id,
+                                    revoked_replay_count,
+                                    "Replayed recently revoked hosted SessionGrantRevoked sessions on RegisterDevice"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %user_id,
+                                device_id = %registered_device_id,
+                                error = %err,
+                                "Failed to list recently revoked hosted assist sessions during RegisterDevice"
                             );
                         }
                     }
