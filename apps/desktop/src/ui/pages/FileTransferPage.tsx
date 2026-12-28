@@ -983,7 +983,7 @@ export function FileTransferPage({
       )}
 
       {/* Dual-Pane Explorer Grid (1:1 UU Remote Proportions) */}
-      <div className="uu-ft-grid flex-1 grid grid-cols-1 lg:grid-cols-2 gap-4 min-h-0">
+      <div className="uu-ft-grid flex-1 grid grid-cols-1 md:grid-cols-2 gap-4 min-h-0">
         {/* Left Column: Local Host */}
         <div className="flex flex-col min-h-0">
           <div className="uu-tool-header flex items-center justify-between gap-3 mb-2.5 p-0 border-0 bg-transparent shrink-0">

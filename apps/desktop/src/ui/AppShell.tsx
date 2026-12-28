@@ -235,7 +235,10 @@ export function AppShell({
       >
         {options?.showDotSlot && (
           <span
-            aria-label={options.dotOnline ? "在线" : "离线"}
+            aria-hidden={options.dotOnline === undefined ? true : undefined}
+            aria-label={
+              options.dotOnline === undefined ? undefined : options.dotOnline ? "在线" : "离线"
+            }
             className={`uu-nav-dot ${options.dotOnline ? "online" : ""}`}
           />
         )}
@@ -523,7 +526,7 @@ export function AppShell({
                 { kind: "all-devices" },
                 "全部设备",
                 <MonitorSmartphone size={17} style={{ color: "var(--uu-blue)" }} />,
-                { showDotSlot: true, dotOnline: false }
+                { showDotSlot: true }
               )}
             </SidebarGroup>
 
@@ -533,14 +536,14 @@ export function AppShell({
                 { kind: "start-assist" },
                 "开始协助",
                 <Headset size={17} style={{ color: "var(--uu-blue)" }} />,
-                { showDotSlot: true, dotOnline: false }
+                { showDotSlot: true }
               )}
               {renderNavItem(
                 "favorites",
                 { kind: "favorites" },
                 "收藏设备",
                 <Star size={17} style={{ color: "var(--uu-blue)" }} />,
-                { showDotSlot: true, dotOnline: false }
+                { showDotSlot: true }
               )}
             </SidebarGroup>
           </div>

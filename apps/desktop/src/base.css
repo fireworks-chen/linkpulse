@@ -1502,13 +1502,24 @@ kbd {
 .partner-input,
 .code-input {
   font-family: var(--mono);
-  font-size: 16px;
-  height: 38px;
+  font-size: 14px;
+  height: 36px;
 }
 
 .code-input {
   text-align: center;
-  font-size: 20px;
+  font-size: 15px;
+  letter-spacing: 0.08em;
+}
+
+.partner-input::placeholder,
+.code-input::placeholder {
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei UI",
+    sans-serif;
+  font-size: 13px;
+  letter-spacing: normal;
+  font-weight: 400;
 }
 
 .verify-sas {
@@ -1724,7 +1735,9 @@ progress::-webkit-progress-value {
   .page {
     padding: 20px 24px 28px;
   }
+}
 
+@media (max-width: 760px) {
   .uu-ft-grid {
     grid-template-columns: minmax(0, 1fr);
   }
