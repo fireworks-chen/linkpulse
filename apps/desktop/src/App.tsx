@@ -201,7 +201,122 @@ export async function redeemAssistCodeWithStore(
   return targetStore.redeemAssistCode(request);
 }
 
-function initialRouteFromUrl(): UiRoute {
+export type StandaloneToolWindowKind = "file-transfer" | "terminal" | "port-forwarding";
+
+export interface StandaloneToolWindowTarget {
+  kind: StandaloneToolWindowKind;
+  deviceId: string;
+}
+
+function sanitizeWindowLabelPart(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, 48);
+  return cleaned || "device";
+}
+
+export function buildToolWindowLabel(
+  kind: StandaloneToolWindowKind,
+  deviceId: string
+): string {
+  const prefix =
+    kind === "file-transfer"
+      ? "tool-ft"
+      : kind === "terminal"
+        ? "tool-term"
+        : "tool-pf";
+  return `${prefix}-${sanitizeWindowLabelPart(deviceId)}`;
+}
+
+function parseStandaloneToolFromLocation(): StandaloneToolWindowTarget | null {
+  if (typeof window === "undefined") return null;
+  const params = new URLSearchParams(window.location.search);
+  const win = params.get("window");
+  if (win !== "file-transfer" && win !== "terminal" && win !== "port-forwarding") {
+    return null;
+  }
+  return {
+    kind: win,
+    deviceId: (params.get("device") ?? "").trim(),
+  };
+}
+
+async function openOrFocusStandaloneToolWindow(
+  kind: StandaloneToolWindowKind,
+  deviceId: string,
+  deviceName: string
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+    const label = buildToolWindowLabel(kind, deviceId);
+    const existing = await WebviewWindow.getByLabel(label);
+    if (existing) {
+      await existing.unminimize().catch(() => {});
+      await existing.show().catch(() => {});
+      await existing.setFocus().catch(() => {});
+      return true;
+    }
+
+    const meta =
+      kind === "file-transfer"
+        ? {
+            title: `文件传输 - ${deviceName}`,
+            width: 980,
+            height: 660,
+            minWidth: 820,
+            minHeight: 540,
+          }
+        : kind === "terminal"
+          ? {
+              title: `终端远控 - ${deviceName}`,
+              width: 840,
+              height: 580,
+              minWidth: 680,
+              minHeight: 460,
+            }
+          : {
+              title: `端口映射 - ${deviceName}`,
+              width: 900,
+              height: 600,
+              minWidth: 760,
+              minHeight: 480,
+            };
+
+    const url = `index.html?window=${kind}&device=${encodeURIComponent(deviceId)}`;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      const win = new WebviewWindow(label, {
+        url,
+        title: meta.title,
+        width: meta.width,
+        height: meta.height,
+        minWidth: meta.minWidth,
+        minHeight: meta.minHeight,
+        resizable: true,
+        center: true,
+        decorations: true,
+        transparent: false,
+      });
+      void win.once("tauri://created", () => finish(true));
+      void win.once("tauri://error", () => finish(false));
+      window.setTimeout(() => finish(false), 2500);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function initialRouteFromUrl(standaloneTool?: StandaloneToolWindowTarget | null): UiRoute {
+  if (standaloneTool) {
+    return { kind: standaloneTool.kind, deviceId: standaloneTool.deviceId };
+  }
   if (typeof window === "undefined") return { kind: "all-devices" };
   const params = new URLSearchParams(window.location.search);
   const page = params.get("page");
@@ -244,12 +359,17 @@ function initialThemeFromUrl(): ThemeMode {
   return t === "dark" ? "dark" : "light";
 }
 
-function AppContent() {
+function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowTarget | null }) {
   useDesktopStoreLifecycle();
   const store = useDesktopStore();
   const { showToast } = useToast();
 
-  const [route, setRoute] = useState<UiRoute>(initialRouteFromUrl);
+  const effectiveStandaloneTool = useMemo(
+    () => standaloneTool ?? parseStandaloneToolFromLocation(),
+    [standaloneTool]
+  );
+
+  const [route, setRoute] = useState<UiRoute>(() => initialRouteFromUrl(effectiveStandaloneTool));
   const [theme, setThemeState] = useState<ThemeMode>(initialThemeFromUrl);
   const [preferVirtualDisplay, setPreferVirtualDisplayState] = useState<boolean>(
     loadVirtualDisplayPreference
@@ -296,7 +416,6 @@ function AppContent() {
     grant: SessionGrant | null;
   } | null>(null);
   const lastIncomingPairIdRef = useRef<string | null>(null);
-  const didSyncThemeFromPrefsRef = useRef(false);
 
   // Sync store push updates & hydration snapshots into local mirrors
   useEffect(() => {
@@ -328,16 +447,6 @@ function AppContent() {
   }, [store.assistTicket]);
   useEffect(() => {
     setDesktopPrefsState(store.desktopPrefs);
-    if (store.desktopPrefs && !didSyncThemeFromPrefsRef.current) {
-      const urlTheme =
-        typeof window !== "undefined"
-          ? new URLSearchParams(window.location.search).get("theme")
-          : null;
-      if (!urlTheme) {
-        setThemeState(store.desktopPrefs.theme);
-      }
-      didSyncThemeFromPrefsRef.current = true;
-    }
   }, [store.desktopPrefs]);
   useEffect(() => {
     setClientLockState(store.clientLock);
@@ -1131,6 +1240,27 @@ function AppContent() {
           setRoute({ kind: "device", deviceId: next.deviceId });
           return;
         }
+        // In Tauri desktop runtime, open/focus a dedicated UU-style child WebviewWindow for tools.
+        if (
+          !effectiveStandaloneTool &&
+          isTauriRuntime() &&
+          (next.kind === "file-transfer" ||
+            next.kind === "terminal" ||
+            next.kind === "port-forwarding")
+        ) {
+          const targetDevice =
+            uiDevices.find((d) => d.id === next.deviceId) ?? target(next.deviceId);
+          void openOrFocusStandaloneToolWindow(
+            next.kind,
+            next.deviceId,
+            targetDevice.name || next.deviceId
+          ).then((opened) => {
+            if (!opened) {
+              setRoute(next);
+            }
+          });
+          return;
+        }
         setRoute(next);
       },
       devices: uiDevices,
@@ -1173,6 +1303,7 @@ function AppContent() {
     accountLabel,
     addPartnerFavorite,
     connectToDevice,
+    effectiveStandaloneTool,
     overlay,
     portRulesMap,
     prefs,
@@ -1297,6 +1428,66 @@ function AppContent() {
     ]
   );
 
+  // Standalone child tool window (`?window=file-transfer|terminal|port-forwarding&device=<id>`)
+  if (effectiveStandaloneTool) {
+    const toolDeviceId = effectiveStandaloneTool.deviceId;
+    const target =
+      uiDevices.find((d) => d.id === toolDeviceId) ??
+      (toolDeviceId ? nav.target(toolDeviceId) : uiDevices[0] ?? nav.target("device"));
+    const standaloneLocked = Boolean(
+      clientLockState?.corrupted ||
+        store.clientLock?.corrupted ||
+        clientLockState?.locked ||
+        store.clientLock?.locked
+    );
+
+    const renderStandaloneTool = () => {
+      if (effectiveStandaloneTool.kind === "terminal") {
+        return <TerminalPage device={target} nav={nav} />;
+      }
+      if (effectiveStandaloneTool.kind === "port-forwarding") {
+        return <PortForwardingPage device={target} nav={nav} />;
+      }
+      return <FileTransferPage device={target} nav={nav} />;
+    };
+
+    return (
+      <DesktopUiContext.Provider value={uiContextValue}>
+        <div
+          className="h-screen w-screen overflow-hidden"
+          style={{ background: "var(--bg-subtle)", color: "var(--ink-1)" }}
+          data-testid={`standalone-tool-${effectiveStandaloneTool.kind}`}
+        >
+          {standaloneLocked ? (
+            <div
+              className="lockscreen"
+              role="dialog"
+              aria-modal="true"
+              aria-label="客户端安全锁定"
+              data-testid="client-lock-overlay"
+              data-corrupted={
+                clientLockState?.corrupted || store.clientLock?.corrupted ? "true" : "false"
+              }
+            >
+              <b>瞬连 LinkPulse 已锁定</b>
+              <small>请先在主窗口解锁客户端后再使用远程工具。</small>
+            </div>
+          ) : (
+            <Suspense
+              fallback={
+                <div className="empty" role="status">
+                  正在载入工具窗口…
+                </div>
+              }
+            >
+              {renderStandaloneTool()}
+            </Suspense>
+          )}
+        </div>
+      </DesktopUiContext.Provider>
+    );
+  }
+
   // Browser-preview-only fullscreen session view; NEVER used in Tauri desktop runtime
   if (route.kind === "session" && !isTauriRuntime()) {
     const target = uiDevices.find((d) => d.id === route.deviceId) ?? uiDevices[0] ?? nav.target(route.deviceId);
@@ -1385,14 +1576,18 @@ function AppContent() {
   );
 }
 
-export function App() {
+export function App({
+  standaloneTool,
+}: {
+  standaloneTool?: StandaloneToolWindowTarget | null;
+} = {}) {
   return (
     <MotionConfig reducedMotion="user">
       <OverlayProvider>
         <TooltipProvider>
           <AlertProvider>
             <ToastProvider>
-              <AppContent />
+              <AppContent standaloneTool={standaloneTool} />
             </ToastProvider>
           </AlertProvider>
         </TooltipProvider>

@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tool-windows",
+  "description": "Capabilities for LinkPulse standalone tool windows (file transfer, terminal, port forwarding)",
+  "windows": ["tool-ft-*", "tool-term-*", "tool-pf-*"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-unminimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-close",
+    "core:window:allow-set-title"
+  ]
+}

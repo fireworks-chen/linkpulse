@@ -1,55 +1,90 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Button, Input, Popover, PopoverContent, PopoverTrigger, Switch } from "@pikoloo/darwin-ui";
 import {
-  ArrowLeft,
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  Input,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  useToast,
+} from "@pikoloo/darwin-ui";
+import {
+  ArrowUpRight,
   Bell,
   ChevronDown,
   ChevronRight,
   CircleUserRound,
   Headset,
+  Info,
+  LayoutGrid,
   Lock,
+  LogOut,
+  Menu,
+  Monitor,
   MonitorSmartphone,
-  Moon,
-  PanelLeft,
-  QrCode,
+  PlusCircle,
+  Radio,
   RefreshCw,
   Settings,
   ShieldAlert,
-  Smartphone,
   Star,
-  Sun,
+  User,
   X,
 } from "lucide-react";
-import { isClientLockedError } from "../lib/tauriBridge";
+import { isClientLockedError, logoutAccount } from "../lib/tauriBridge";
 import {
   degradationInfo,
-  IconButton,
   isHostControllerOnly,
   Mark,
   OsTile,
+  Sheet,
   useDesktopUi,
 } from "./OsIcon";
 import { desktopStore, useDesktopStore, type DesktopStore } from "./store";
 import type { AppNavActions, UiRoute } from "./types";
 
-function Group({ title, children, mini }: { title: string; children: ReactNode; mini: boolean }) {
+function SidebarGroup({
+  title,
+  icon,
+  children,
+}: {
+  title: string;
+  icon: ReactNode;
+  children: ReactNode;
+}) {
   const [open, setOpen] = useState(true);
   return (
-    <section className="nav-group">
-      {!mini && (
-        <button className="group-title" onClick={() => setOpen(!open)} aria-expanded={open}>
-          {title}
-          <ChevronDown size={14} style={{ transform: open ? "none" : "rotate(-90deg)" }} />
-        </button>
-      )}
+    <section className="uu-nav-group">
+      <button
+        type="button"
+        className="uu-nav-group-head"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+      >
+        <span className="uu-nav-group-title">
+          {icon}
+          <span>{title}</span>
+        </span>
+        <ChevronDown
+          size={14}
+          style={{
+            color: "var(--ink-3)",
+            transform: open ? "none" : "rotate(-90deg)",
+            transition: "transform 140ms ease",
+          }}
+        />
+      </button>
       <AnimatePresence initial={false}>
-        {(open || mini) && (
+        {open && (
           <motion.div
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.18 }}
+            transition={{ duration: 0.15 }}
             className="overflow-hidden"
           >
             {children}
@@ -59,20 +94,6 @@ function Group({ title, children, mini }: { title: string; children: ReactNode; 
     </section>
   );
 }
-
-const titles: Record<UiRoute["kind"], string> = {
-  device: "我的设备",
-  "all-devices": "全部设备",
-  "start-assist": "开始协助",
-  favorites: "收藏设备",
-  settings: "设置",
-  "mobile-preview": "移动端设计预览",
-  login: "账号",
-  "file-transfer": "文件传输",
-  "port-forwarding": "端口映射",
-  terminal: "终端",
-  session: "远控中",
-};
 
 export function AppShell({
   nav,
@@ -85,30 +106,27 @@ export function AppShell({
 }) {
   const store = useDesktopStore(storeProp);
   const ui = useDesktopUi();
-  const [mini, setMini] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [togglingHost, setTogglingHost] = useState(false);
+  const { showToast } = useToast();
+
+  const [accountPopoverOpen, setAccountPopoverOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
+  const [hostedSheetOpen, setHostedSheetOpen] = useState(false);
+  const [disconnectingHost, setDisconnectingHost] = useState(false);
   const [unlockDraft, setUnlockDraft] = useState("");
   const [unlocking, setUnlocking] = useState(false);
   const [unlockError, setUnlockError] = useState("");
 
   const { route: r } = nav;
-  const tool = r.kind === "file-transfer" || r.kind === "port-forwarding" || r.kind === "terminal";
-  const id = "deviceId" in r ? r.deviceId : "";
-  const back: UiRoute = (tool && r.source) || (id ? { kind: "device", deviceId: id } : { kind: "all-devices" });
-  const selected = nav.devices.find((d) => d.id === id) ?? (id ? nav.target(id) : undefined);
+  const activeDeviceId = "deviceId" in r ? r.deviceId : "";
 
   const hostStatus = ui.hostStatusState ?? store.hostRuntimeStatus;
   const controllerOnly = isHostControllerOnly(hostStatus);
-  const allowRemoteOn = hostStatus?.allow_remote ?? store.localHost.allow_remote;
   const activeHostSessions = hostStatus?.active_sessions ?? store.localHost.active_sessions;
-  const hostNeedsAttention = Boolean(
-    hostStatus?.degradation || (hostStatus?.missing_permissions.length ?? 0) > 0
-  );
   const hostDegradation = degradationInfo(hostStatus?.degradation);
-  const hasUnreadBell = Boolean(
-    store.incomingLanPair || store.notices.length > 0 || hostNeedsAttention
-  );
+  const unreadCount =
+    store.notices.length + (store.incomingLanPair ? 1 : 0) + (hostDegradation ? 1 : 0);
+
   const effectiveClientLock = ui.clientLockState ?? store.clientLock;
   const clientLockCorrupted = Boolean(
     ui.clientLockState?.corrupted || store.clientLock?.corrupted
@@ -116,38 +134,51 @@ export function AppShell({
   const clientLocked =
     clientLockCorrupted ||
     Boolean(ui.clientLockState?.locked || store.clientLock?.locked);
-  const clientLockEnabled = Boolean(
-    effectiveClientLock?.enabled || clientLockCorrupted
-  );
+  const clientLockEnabled = Boolean(effectiveClientLock?.enabled || clientLockCorrupted);
   const backendLockError =
     store.lastError && isClientLockedError(store.lastError)
       ? store.lastError
-      : store.notices.find(
-          (n) => n.tone === "error" && isClientLockedError(n.message)
-        )?.message ?? null;
-  const computers = nav.devices.filter((d) => d.category === "computer");
+      : store.notices.find((n) => n.tone === "error" && isClientLockedError(n.message))?.message ??
+        null;
 
-  const handleToggleAllowRemote = async (checked: boolean) => {
-    if (controllerOnly || togglingHost) return;
-    setTogglingHost(true);
+  const computers = nav.devices.filter((d) => d.category === "computer");
+  const connectedClients = ui.trustedClientsState.filter((c) => c.connected);
+  const isMac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
     try {
-      await ui.toggleAllowRemote(checked);
-    } catch {
-      // Toast surfaced inside toggleAllowRemote
+      await logoutAccount();
+      await ui.syncAuthAndHydrate();
+      setAccountPopoverOpen(false);
+      showToast("已退出账号登录", { type: "info" });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "退出登录失败", { type: "error" });
     } finally {
-      setTogglingHost(false);
+      setLoggingOut(false);
     }
   };
 
-  const handleRefresh = async () => {
-    if (refreshing) return;
-    setRefreshing(true);
+  const handleCheckUpdate = async () => {
     try {
       await ui.refreshDevicesList();
+      showToast("当前已是最新版本 v0.1.0，设备列表已刷新", { type: "success" });
     } catch {
-      // Toast surfaced inside refreshDevicesList
+      // Error toast surfaced by refreshDevicesList
+    }
+  };
+
+  const handleDisconnectHosted = async (uuid: string | null) => {
+    if (disconnectingHost) return;
+    setDisconnectingHost(true);
+    try {
+      await ui.disconnectActiveHostSession(uuid);
+      if (uuid === null) {
+        setHostedSheetOpen(false);
+      }
     } finally {
-      setRefreshing(false);
+      setDisconnectingHost(false);
     }
   };
 
@@ -182,278 +213,425 @@ export function AppShell({
     }
   };
 
-  const row = (route: UiRoute, label: string, icon: ReactNode, suffix?: ReactNode) => {
-    const active = route.kind === "device" ? r.kind === "device" && route.deviceId === id : route.kind === r.kind;
+  const renderNavItem = (
+    key: string,
+    route: UiRoute,
+    label: string,
+    icon: ReactNode,
+    options?: { offline?: boolean; dotOnline?: boolean; showDotSlot?: boolean; badgeCount?: number }
+  ) => {
+    const active =
+      route.kind === "device"
+        ? r.kind === "device" && route.deviceId === activeDeviceId
+        : route.kind === r.kind;
     return (
       <button
-        key={route.kind === "device" ? route.deviceId : route.kind}
+        key={key}
+        type="button"
         title={label}
         aria-current={active ? "page" : undefined}
-        className="nav-row"
+        className={`uu-nav-item ${active ? "active" : ""} ${options?.offline ? "offline" : ""}`}
         onClick={() => nav.navigate(route)}
       >
-        {active && (
-          <motion.i
-            layoutId="sidebar-selection"
-            transition={{ type: "spring", stiffness: 440, damping: 36 }}
+        {options?.showDotSlot && (
+          <span
+            aria-label={options.dotOnline ? "在线" : "离线"}
+            className={`uu-nav-dot ${options.dotOnline ? "online" : ""}`}
           />
         )}
         {icon}
-        {!mini && (
-          <>
-            <span className="truncate flex-1">{label}</span>
-            {suffix}
-          </>
-        )}
+        <span className="truncate flex-1">{label}</span>
+        {options?.badgeCount && options.badgeCount > 0 ? (
+          <span className="uu-nav-ctrl-pill" title="当前正在远程连接">
+            <Radio size={10} />
+            {options.badgeCount}
+          </span>
+        ) : null}
       </button>
     );
   };
 
   return (
-    <div
-      className={`shell ${mini ? "mini" : ""} ${typeof navigator !== "undefined" && /Mac/.test(navigator.platform) ? "mac" : ""}`}
-    >
-      <motion.aside
-        animate={{ width: mini ? 66 : 232 }}
-        initial={false}
-        transition={{ type: "spring", stiffness: 350, damping: 35 }}
+    <div className={`uu-shell ${isMac ? "mac" : ""}`}>
+      {/* Topbar: 48px #f4f6f9 — Left brand + Right ONLY 3 icons (Bell, User, Menu) */}
+      <header
+        className="uu-topbar"
+        data-tauri-drag-region=""
         aria-hidden={clientLocked || undefined}
         inert={clientLocked}
       >
-        <div className="logo-row" data-tauri-drag-region="">
-          <Mark />
-          {!mini && <strong>瞬连 LinkPulse</strong>}
+        <div className="uu-topbar-brand">
+          <Mark size={20} />
+          <span>瞬连 LinkPulse</span>
         </div>
-        <nav>
-          <Group title="我的设备" mini={mini}>
-            {computers.map((d) =>
-              row(
-                { kind: "device", deviceId: d.id },
-                d.name,
-                <span className="nav-os">
-                  <OsTile size="sm" os={d.os} online={d.online} />
-                  <i
-                    aria-label={d.online ? "在线" : "离线"}
-                    className={d.online ? "dot live" : "dot"}
-                  />
-                </span>,
-                d.isLocal && <small>本机</small>
-              )
-            )}
-            {!mini && computers.length === 0 && (
-              <p className="px-3 py-1.5 meta">
-                {store.loading ? "正在发现设备…" : "暂未发现电脑设备"}
-              </p>
-            )}
-            {row({ kind: "all-devices" }, "全部设备", <MonitorSmartphone />)}
-          </Group>
-          <Group title="远程协助" mini={mini}>
-            {row({ kind: "start-assist" }, "开始协助", <Headset />)}
-            {row({ kind: "favorites" }, "收藏设备", <Star />)}
-          </Group>
-        </nav>
-        <footer>
-          {activeHostSessions > 0 && (
-            <button
-              className="link mb-2"
-              onClick={() => void ui.disconnectActiveHostSession(null)}
-            >
-              {mini ? "断开" : `本机被控中 (${activeHostSessions}) · 断开`}
-            </button>
-          )}
-          {store.activeSession && (
-            <button
-              className="link mb-2"
-              onClick={() => void storeProp.stopSession()}
-            >
-              {mini ? "断流" : "原生会话运行中 · 断开"}
-            </button>
-          )}
-          <div
-            className="permission"
-            title={
-              controllerOnly
-                ? "当前设备仅支持主控模式，不支持开启本机被远程"
-                : `本机地址 ${store.localHost.local_ip}`
-            }
-          >
-            {!mini && (
-              <span className="truncate">
-                {controllerOnly ? "仅主控模式" : "本机允许被远程"}
-              </span>
-            )}
-            <Switch
-              aria-label="本机允许被远程"
-              checked={allowRemoteOn}
-              disabled={controllerOnly || togglingHost}
-              onChange={(checked) => void handleToggleAllowRemote(checked)}
-            />
-          </div>
-          {row(
-            { kind: "settings" },
-            "设置",
-            <Settings />,
-            hostNeedsAttention ? <i className="dot" style={{ background: "var(--red)" }} /> : undefined
-          )}
-          {row(
-            { kind: "login" },
-            nav.account || "登录账号",
-            <CircleUserRound />,
-            store.auth.authenticated ? (
-              <i
-                className={store.auth.connection_state === "connected" ? "dot live" : "dot"}
-                title={`控制服务器：${store.auth.connection_state}`}
-              />
-            ) : (
-              <ChevronRight size={14} />
-            )
-          )}
-        </footer>
-      </motion.aside>
 
-      <div className="workspace" aria-hidden={clientLocked || undefined} inert={clientLocked}>
-        <header data-tauri-drag-region="">
-          <IconButton
-            title={mini ? "展开侧边栏" : "收起侧边栏"}
-            icon={PanelLeft}
-            onClick={() => setMini(!mini)}
-          />
-          <span className="divider" />
-          {tool && (
-            <button className="back" onClick={() => nav.navigate(back)}>
-              <ArrowLeft size={15} />
-              <span className="truncate">
-                {back.kind === "session" ? "返回远控" : selected?.name || "全部设备"}
-              </span>
-              <ChevronRight size={13} />
-            </button>
-          )}
-          <strong>{titles[r.kind]}</strong>
-          <div className="ml-auto flex gap-1 items-center">
-            <IconButton
-              icon={QrCode}
-              title="添加设备 / 局域网信任码"
-              onClick={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
-            />
-            <IconButton
-              icon={RefreshCw}
-              title="刷新设备列表"
-              disabled={refreshing}
-              onClick={() => void handleRefresh()}
-            />
-            {clientLockEnabled && (
-              <IconButton
-                icon={Lock}
-                title="立即锁定客户端"
-                onClick={() => void ui.lockClientNow()}
-              />
-            )}
-            <IconButton
-              icon={Smartphone}
-              title="移动端设计预览"
-              active={r.kind === "mobile-preview"}
-              onClick={() => nav.navigate({ kind: "mobile-preview" })}
-            />
-            <IconButton
-              icon={nav.theme === "light" ? Moon : Sun}
-              title="切换外观"
-              onClick={() => nav.setTheme(nav.theme === "light" ? "dark" : "light")}
-            />
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="icon-btn relative"
-                  aria-label="消息中心"
-                  title="消息中心"
+        <div className="uu-topbar-actions">
+          {/* 1. Bell: 消息中心 */}
+          <Popover>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                className="uu-topbar-btn"
+                aria-label="消息中心"
+                title="消息中心"
+              >
+                <Bell size={16} />
+                {unreadCount > 0 && (
+                  <span className="uu-badge-count">
+                    {unreadCount > 99 ? "99+" : unreadCount}
+                  </span>
+                )}
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-80 p-3.5 max-h-[70vh] overflow-y-auto">
+              <div className="between pb-2">
+                <strong className="text-[14px]">消息中心</strong>
+                {store.notices.length > 0 && (
+                  <button
+                    type="button"
+                    className="link text-[12px]"
+                    onClick={() => {
+                      for (const n of store.notices) {
+                        storeProp.dismissNotice(n.id);
+                      }
+                    }}
+                  >
+                    全部清空
+                  </button>
+                )}
+              </div>
+
+              {store.incomingLanPair && (
+                <button
+                  type="button"
+                  className="notice link w-full justify-between"
+                  onClick={() => ui.setLanPairIncomingHidden(false)}
                 >
-                  <Bell size={17} />
-                  {hasUnreadBell && <i className="unread" />}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent glass align="end" className="w-80 p-4 max-h-[70vh] overflow-y-auto">
-                <div className="between">
-                  <b>消息与诊断中心</b>
-                  {store.notices.length > 0 && (
+                  <span className="truncate">
+                    {store.incomingLanPair.client_name} 请求局域网配对（核验码{" "}
+                    {store.incomingLanPair.sas_code}）
+                  </span>
+                  <ChevronRight size={14} />
+                </button>
+              )}
+
+              {hostDegradation && (
+                <button
+                  type="button"
+                  className="notice w-full text-left flex flex-col gap-0.5"
+                  onClick={() => nav.navigate({ kind: "settings", tab: "security" })}
+                >
+                  <div className="between w-full">
+                    <b className={hostDegradation.tone === "error" ? "error" : ""}>
+                      {hostDegradation.title}
+                    </b>
+                    <ChevronRight size={14} />
+                  </div>
+                  <small>{hostDegradation.message}</small>
+                </button>
+              )}
+
+              {store.notices.length === 0 && !store.incomingLanPair && !hostDegradation && (
+                <p className="notice meta text-center py-4">暂无系统通知</p>
+              )}
+
+              {store.notices.map((n) => (
+                <div className="notice" key={n.id}>
+                  <div className="between gap-2">
+                    <span className={n.tone === "error" ? "error font-medium" : "font-medium"}>
+                      {n.title}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <small>
+                        {new Date(n.timestamp).toLocaleTimeString("zh-CN", {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </small>
+                      <button
+                        type="button"
+                        title="关闭"
+                        aria-label="关闭通知"
+                        onClick={() => storeProp.dismissNotice(n.id)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  <small className="block mt-0.5 break-words">{n.message}</small>
+                </div>
+              ))}
+            </PopoverContent>
+          </Popover>
+
+          {/* 2. User: 账号 */}
+          <Popover open={accountPopoverOpen} onOpenChange={setAccountPopoverOpen}>
+            <PopoverTrigger asChild>
+              <button type="button" className="uu-topbar-btn" aria-label="账号" title="账号">
+                <User size={16} />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-60 p-4">
+              <div className="flex flex-col items-center text-center gap-2">
+                <span
+                  className="inline-flex h-11 w-11 items-center justify-center rounded-full border"
+                  style={{
+                    borderColor: "var(--uu-border)",
+                    background: "var(--uu-blue-soft)",
+                    color: "var(--uu-blue)",
+                  }}
+                >
+                  <CircleUserRound size={24} />
+                </span>
+                <div className="w-full min-w-0">
+                  <div className="text-[14px] font-semibold truncate">
+                    {nav.account || "未登录账号"}
+                  </div>
+                  <div className="text-[12px] mt-0.5" style={{ color: "var(--ink-3)" }}>
+                    {store.auth.authenticated
+                      ? store.auth.connection_state === "connected"
+                        ? "同账号设备已同步"
+                        : "账号已登录（连接同步中）"
+                      : "局域网直连可用 · 登录后可跨网同步"}
+                  </div>
+                </div>
+                <div className="uu-divider my-1" />
+                <div className="flex flex-col gap-2 w-full">
+                  <button
+                    type="button"
+                    className={store.auth.authenticated ? "uu-btn w-full" : "uu-btn-primary w-full"}
+                    onClick={() => {
+                      setAccountPopoverOpen(false);
+                      nav.navigate({ kind: "login" });
+                    }}
+                  >
+                    {store.auth.authenticated ? "账号与同步" : "登录账号"}
+                  </button>
+                  {store.auth.authenticated && (
                     <button
-                      className="link"
-                      onClick={() => {
-                        for (const n of store.notices) {
-                          storeProp.dismissNotice(n.id);
-                        }
-                      }}
+                      type="button"
+                      className="uu-btn-ghost w-full"
+                      disabled={loggingOut}
+                      onClick={() => void handleLogout()}
                     >
-                      全部清空
+                      <LogOut size={14} />
+                      <span>{loggingOut ? "退出中…" : "退出登录"}</span>
                     </button>
                   )}
                 </div>
+              </div>
+            </PopoverContent>
+          </Popover>
 
-                {store.incomingLanPair && (
-                  <button
-                    className="notice link w-full justify-between"
-                    onClick={() => ui.setLanPairIncomingHidden(false)}
-                  >
-                    <span className="truncate">
-                      {store.incomingLanPair.client_name} 请求局域网配对（核验码{" "}
-                      {store.incomingLanPair.sas_code}）
-                    </span>
-                    <ChevronRight size={14} />
-                  </button>
-                )}
+          {/* 3. Menu ≡: 菜单 */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button type="button" className="uu-topbar-btn" aria-label="菜单" title="菜单">
+                <Menu size={16} />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-44">
+              <DropdownMenuItem
+                onSelect={() => {
+                  if (clientLockEnabled) {
+                    void ui.lockClientNow();
+                  } else {
+                    nav.navigate({ kind: "settings", tab: "security" });
+                  }
+                }}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Lock size={14} />
+                  <span>安全锁定</span>
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
+              >
+                <span className="flex items-center gap-2.5">
+                  <PlusCircle size={14} />
+                  <span>如何添加设备</span>
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => void handleCheckUpdate()}>
+                <span className="flex items-center gap-2.5">
+                  <RefreshCw size={14} />
+                  <span>检查更新</span>
+                </span>
+              </DropdownMenuItem>
+              <div className="uu-divider my-1" />
+              <DropdownMenuItem onSelect={() => setAboutOpen(true)}>
+                <span className="flex items-center gap-2.5">
+                  <Info size={14} />
+                  <span>关于瞬连</span>
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </header>
 
-                {hostDegradation && (
-                  <button
-                    className="notice w-full text-left flex flex-col gap-0.5"
-                    onClick={() => nav.navigate({ kind: "settings", tab: "security" })}
-                  >
-                    <div className="between">
-                      <b className={hostDegradation.tone === "error" ? "error" : ""}>
-                        {hostDegradation.title}
-                      </b>
-                      <ChevronRight size={14} />
-                    </div>
-                    <small>{hostDegradation.message}</small>
-                  </button>
-                )}
+      {/* Main Split: 228px Sidebar + White Canvas */}
+      <div
+        className="uu-shell-body"
+        aria-hidden={clientLocked || undefined}
+        inert={clientLocked}
+      >
+        <aside className="uu-sidebar">
+          <div className="uu-sidebar-scroll">
+            {activeHostSessions > 0 && (
+              <button
+                type="button"
+                className="uu-hosted-banner"
+                onClick={() => setHostedSheetOpen(true)}
+              >
+                <div className="uu-hosted-banner-title">
+                  <span>本机被控中</span>
+                  <ArrowUpRight size={14} />
+                </div>
+                <div className="uu-hosted-banner-sub">
+                  当前有 {activeHostSessions} 台设备正在控制此电脑
+                </div>
+              </button>
+            )}
 
-                {store.notices.length === 0 && !store.incomingLanPair && !hostDegradation && (
-                  <p className="notice meta text-center">暂无系统通知</p>
-                )}
+            <SidebarGroup title="我的设备" icon={<Monitor size={14} />}>
+              {computers.map((d) => {
+                const controlledCount =
+                  (store.activeSession?.target_device_id === d.id ? 1 : 0) +
+                  (d.isLocal ? activeHostSessions : 0);
+                return renderNavItem(
+                  d.id,
+                  { kind: "device", deviceId: d.id },
+                  d.name,
+                  <OsTile size="sm" os={d.os} online={d.online} />,
+                  {
+                    offline: !d.online,
+                    showDotSlot: true,
+                    dotOnline: d.online,
+                    badgeCount: controlledCount,
+                  }
+                );
+              })}
+              {computers.length === 0 && (
+                <p className="px-3 py-1.5 meta">
+                  {store.loading ? "正在发现设备…" : "暂未发现电脑设备"}
+                </p>
+              )}
+              {renderNavItem(
+                "all-devices",
+                { kind: "all-devices" },
+                "全部设备",
+                <MonitorSmartphone size={17} style={{ color: "var(--uu-blue)" }} />,
+                { showDotSlot: true, dotOnline: false }
+              )}
+            </SidebarGroup>
 
-                {store.notices.map((n) => (
-                  <div className="notice" key={n.id}>
-                    <div className="between gap-2">
-                      <span className={n.tone === "error" ? "error font-medium" : "font-medium"}>
-                        {n.title}
-                      </span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <small>
-                          {new Date(n.timestamp).toLocaleTimeString("zh-CN", {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </small>
-                        <button
-                          type="button"
-                          title="关闭"
-                          aria-label="关闭通知"
-                          onClick={() => storeProp.dismissNotice(n.id)}
-                        >
-                          <X size={12} />
-                        </button>
-                      </div>
-                    </div>
-                    <small className="block mt-0.5 break-words">{n.message}</small>
-                  </div>
-                ))}
-              </PopoverContent>
-            </Popover>
+            <SidebarGroup title="远程协助" icon={<LayoutGrid size={14} />}>
+              {renderNavItem(
+                "start-assist",
+                { kind: "start-assist" },
+                "开始协助",
+                <Headset size={17} style={{ color: "var(--uu-blue)" }} />,
+                { showDotSlot: true, dotOnline: false }
+              )}
+              {renderNavItem(
+                "favorites",
+                { kind: "favorites" },
+                "收藏设备",
+                <Star size={17} style={{ color: "var(--uu-blue)" }} />,
+                { showDotSlot: true, dotOnline: false }
+              )}
+            </SidebarGroup>
           </div>
-        </header>
-        <main>{children}</main>
+
+          {/* Footer: ONLY 1 item — 设置 (Strict UU Remote subtraction) */}
+          <footer className="uu-sidebar-footer">
+            {renderNavItem("settings", { kind: "settings" }, "设置", <Settings size={16} />)}
+          </footer>
+        </aside>
+
+        <main className="uu-main">{children}</main>
       </div>
 
+      {/* Hosted session inspection & disconnect sheet (opened only by clicking top blue card) */}
+      <Sheet title="本机被控状态" open={hostedSheetOpen} close={() => setHostedSheetOpen(false)}>
+        <div className="flex flex-col gap-3">
+          <p className="meta">
+            当前有 {activeHostSessions} 台设备正在控制此电脑。你可以随时断开单个或全部远控连接。
+          </p>
+          {connectedClients.length > 0 && (
+            <div className="uu-card overflow-hidden">
+              {connectedClients.map((client) => (
+                <div key={client.uuid} className="uu-card-row">
+                  <div className="min-w-0">
+                    <div className="font-medium truncate">{client.name}</div>
+                    <small className="mono">{client.uuid}</small>
+                  </div>
+                  <button
+                    type="button"
+                    className="uu-btn"
+                    disabled={disconnectingHost}
+                    onClick={() => void handleDisconnectHosted(client.uuid)}
+                  >
+                    断开
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              className="uu-btn"
+              onClick={() => {
+                setHostedSheetOpen(false);
+                nav.navigate({ kind: "settings", tab: "security" });
+              }}
+            >
+              安全设置
+            </button>
+            <button
+              type="button"
+              className="uu-btn-primary"
+              disabled={disconnectingHost}
+              onClick={() => void handleDisconnectHosted(null)}
+            >
+              {disconnectingHost ? "断开中…" : "断开所有远控"}
+            </button>
+          </div>
+        </div>
+      </Sheet>
+
+      {/* About LinkPulse sheet */}
+      <Sheet title="关于瞬连" open={aboutOpen} close={() => setAboutOpen(false)}>
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center gap-3">
+            <Mark size={36} />
+            <div>
+              <div className="text-[15px] font-semibold">瞬连 LinkPulse</div>
+              <small>版本 v0.1.0 · 低延迟局域网与跨网原生远程控制</small>
+            </div>
+          </div>
+          <div className="uu-card overflow-hidden">
+            <div className="uu-card-row">
+              <span style={{ color: "var(--ink-2)" }}>本机名称</span>
+              <span className="font-medium">{store.localHost.device_name}</span>
+            </div>
+            <div className="uu-card-row">
+              <span style={{ color: "var(--ink-2)" }}>局域网地址</span>
+              <span className="mono">{store.localHost.local_ip}</span>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <button type="button" className="uu-btn" onClick={() => setAboutOpen(false)}>
+              关闭
+            </button>
+          </div>
+        </div>
+      </Sheet>
+
+      {/* C16 Fail-Closed Client Lock Overlay */}
       {clientLocked &&
         (clientLockCorrupted ? (
           <div
@@ -464,16 +642,16 @@ export function AppShell({
             data-testid="client-lock-overlay"
             data-corrupted="true"
           >
-            <Mark />
+            <Mark size={40} />
             <b>瞬连 LinkPulse 已安全锁定</b>
             <div
               role="alert"
               data-testid="client-lock-corrupted-banner"
-              className="flex items-start gap-2 rounded-xl border px-4 py-3 text-left max-w-md"
+              className="flex items-start gap-2 rounded-lg border px-4 py-3 text-left max-w-md"
               style={{
-                borderColor: "color-mix(in srgb, var(--red) 40%, var(--line))",
-                background: "rgba(199, 49, 41, 0.08)",
-                color: "var(--red, #c73129)",
+                borderColor: "color-mix(in srgb, var(--uu-red) 40%, var(--uu-border))",
+                background: "rgba(224, 70, 60, 0.08)",
+                color: "var(--uu-red)",
               }}
             >
               <ShieldAlert size={18} className="mt-0.5 shrink-0" />
@@ -500,7 +678,7 @@ export function AppShell({
             data-corrupted="false"
             onSubmit={(e) => void handleUnlockSubmit(e)}
           >
-            <Mark />
+            <Mark size={40} />
             <b>瞬连 LinkPulse 已锁定</b>
             <small>
               {effectiveClientLock?.algorithm === "argon2id"

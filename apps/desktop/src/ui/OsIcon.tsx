@@ -69,10 +69,18 @@ import {
 import { capabilitiesGate, desktopStore, useDesktopStore } from "./store";
 import type { DesktopStoreSnapshot, MockOs, Quality } from "./types";
 
-export function Mark() {
+export function Mark({ size = 24 }: { size?: number }) {
+  const radius = Math.max(5, Math.round(size * 0.25));
   return (
-    <span className="brand">
-      <Activity size="74%" strokeWidth={2.6} />
+    <span
+      className="brand"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: radius,
+      }}
+    >
+      <Activity size={Math.round(size * 0.66)} strokeWidth={2.5} />
     </span>
   );
 }
@@ -727,13 +735,13 @@ export function HostDegradationBanner({
       {(degradation || missingPerms.length > 0) && (
         <div
           role={degradation?.tone === "error" ? "alert" : "status"}
-          className="rounded-xl border px-4 py-3 flex flex-col gap-2.5"
+          className="rounded-lg border px-4 py-3 flex flex-col gap-2.5"
           style={{
             borderColor:
               degradation?.tone === "error"
-                ? "color-mix(in srgb, var(--red) 35%, var(--line))"
-                : "color-mix(in srgb, var(--blue) 30%, var(--line))",
-            background: "var(--paper)",
+                ? "color-mix(in srgb, var(--uu-red) 35%, var(--uu-border))"
+                : "var(--uu-blue-border)",
+            background: "var(--bg-card)",
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -794,13 +802,13 @@ export function HostDegradationBanner({
       {topAlertNotice && (
         <div
           role={topAlertNotice.tone === "error" ? "alert" : "status"}
-          className="rounded-xl border px-4 py-2.5 flex items-center justify-between gap-3"
+          className="rounded-lg border px-4 py-2.5 flex items-center justify-between gap-3"
           style={{
             borderColor:
               topAlertNotice.tone === "error"
-                ? "color-mix(in srgb, var(--red) 35%, var(--line))"
-                : "var(--line)",
-            background: "var(--paper)",
+                ? "color-mix(in srgb, var(--uu-red) 35%, var(--uu-border))"
+                : "var(--uu-border)",
+            background: "var(--bg-card)",
           }}
         >
           <div className="min-w-0 flex-1">
@@ -880,10 +888,10 @@ export function ActiveNativeSessionBar() {
   return (
     <div
       role="status"
-      className="rounded-xl border px-4 py-3 mb-4 flex flex-wrap items-center justify-between gap-3"
+      className="rounded-lg border px-4 py-3 mb-4 flex flex-wrap items-center justify-between gap-3"
       style={{
-        borderColor: "color-mix(in srgb, var(--green) 40%, var(--line))",
-        background: "var(--paper)",
+        borderColor: "var(--uu-blue-border)",
+        background: "var(--uu-blue-soft)",
       }}
     >
       <div className="flex items-center gap-3 min-w-0">
