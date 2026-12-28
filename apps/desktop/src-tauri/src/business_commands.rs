@@ -8107,14 +8107,7 @@ impl BusinessRuntime {
             guard
                 .as_ref()
                 .and_then(|b| b.streaming.upgrade())
-                .map(|st| {
-                    st.active_descriptor()
-                        .map(|d| d.session_id)
-                        .into_iter()
-                        .chain(st.pending_session_id())
-                        .filter(|s| !s.is_nil())
-                        .collect()
-                })
+                .map(|st| st.tracked_session_ids())
                 .unwrap_or_default()
         };
         for sid in streaming_sids {
@@ -8327,6 +8320,15 @@ impl BusinessRuntime {
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_test_engine_event(
+        &self,
+        engine: &LinkPulseEngine,
+        event: EngineEvent,
+    ) {
+        Self::handle_engine_event_for_runtime(&self.reaper_shared, engine, event).await;
     }
 }
 

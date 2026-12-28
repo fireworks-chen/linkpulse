@@ -2944,7 +2944,7 @@ impl LinkPulseEngine {
         });
     }
 
-    async fn handle_signaling_message(&self, msg: SignalingMessage) {
+    pub async fn handle_signaling_message(&self, msg: SignalingMessage) {
         match msg {
             SignalingMessage::Snapshot { devices } => {
                 let now = Utc::now();
@@ -3177,11 +3177,37 @@ impl LinkPulseEngine {
                         "Ignoring AssistSessionActivated with empty controller_spki_sha256"
                     );
                 } else if expires_at <= Utc::now() {
-                    tracing::debug!(
+                    // N19: Reject expired authorization (NEVER emit `AssistSessionActivated`),
+                    // while immediately revoking tunnels/authority/bus and broadcasting targeted
+                    // `SessionGrantRevoked` so desktop consumers tear down any confirmed media
+                    // or stale hosted lifecycle state immediately without waiting for reaper ticks!
+                    let reason_str = "远程协助授权已过期";
+                    tracing::info!(
                         %assist_id,
                         %session_id,
                         %expires_at,
-                        "Ignoring already-expired AssistSessionActivated"
+                        "Received already-expired AssistSessionActivated; denying authorization and emitting targeted SessionGrantRevoked (N19)"
+                    );
+                    let _ = self.cancel_relay_host_tunnels_for_session(session_id);
+                    if let Err(err) = self
+                        .session_authority
+                        .revoke_session(session_id, &controller_spki_sha256, reason_str)
+                        .await
+                    {
+                        tracing::warn!(
+                            %session_id,
+                            error = %err,
+                            "Failed to revoke expired assist session in SessionAuthority"
+                        );
+                    }
+                    if let Some(bus) = self.bus_handle() {
+                        let _ = bus.revoke_session(session_id, reason_str).await;
+                    }
+                    self.record_and_broadcast_session_grant_revoked(
+                        session_id,
+                        target_device_id,
+                        Some(assist_id),
+                        Some(reason_str.to_string()),
                     );
                 } else {
                     tracing::info!(
@@ -5329,7 +5355,7 @@ mod tests {
         };
         let expires_at = Utc::now() + chrono::Duration::minutes(10);
 
-        // Wrong target_device_id, nil UUIDs, empty SPKI, and expired messages must be ignored.
+        // Wrong target_device_id and nil UUIDs must be ignored completely.
         engine
             .handle_signaling_message(SignalingMessage::AssistSessionActivated {
                 assist_id,
@@ -5352,10 +5378,19 @@ mod tests {
                 expires_at,
             })
             .await;
+        assert!(
+            ev_rx.try_recv().is_err(),
+            "invalid or mismatched AssistSessionActivated must not emit EngineEvent"
+        );
+
+        // N19: Already-expired AssistSessionActivated targeting this host MUST NOT emit
+        // `AssistSessionActivated`, and MUST instead emit targeted `SessionGrantRevoked` and
+        // record the session as revoked in the durable journal for immediate desktop teardown!
+        let expired_sid = Uuid::new_v4();
         engine
             .handle_signaling_message(SignalingMessage::AssistSessionActivated {
                 assist_id,
-                session_id,
+                session_id: expired_sid,
                 target_device_id: local_dev_id.clone(),
                 controller_device_id: "ctrl-1".to_string(),
                 controller_spki_sha256: ctrl_spki.to_string(),
@@ -5363,10 +5398,26 @@ mod tests {
                 expires_at: Utc::now() - chrono::Duration::seconds(1),
             })
             .await;
+        let expired_ev = ev_rx
+            .try_recv()
+            .expect("N19: already-expired AssistSessionActivated must emit targeted SessionGrantRevoked");
         assert!(
-            ev_rx.try_recv().is_err(),
-            "invalid or mismatched AssistSessionActivated must not emit EngineEvent"
+            matches!(
+                expired_ev,
+                EngineEvent::SessionGrantRevoked {
+                    session_id: s,
+                    target_device_id: ref t,
+                    assist_id: Some(a),
+                    ..
+                } if s == expired_sid && t == &local_dev_id && a == assist_id
+            ),
+            "N19: expected SessionGrantRevoked for expired activation, got {expired_ev:?}"
         );
+        assert!(
+            engine.is_session_revoked(expired_sid),
+            "N19: expired activation must be recorded in durable revocation journal"
+        );
+        assert!(ev_rx.try_recv().is_err());
 
         // Valid AssistSessionActivated targeting this host emits EngineEvent::AssistSessionActivated.
         engine

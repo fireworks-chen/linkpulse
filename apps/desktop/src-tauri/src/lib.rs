@@ -3031,30 +3031,23 @@ async fn handle_session_grant_revoked_event(
     )
     .await;
 
-    // 3. Targeted outbound controller streaming teardown.
-    match streaming.active_descriptor() {
-        Some(active) if active.session_id == session_id => {
-            tracing::info!(
-                %session_id,
-                %target_device_id,
-                "Tearing down active outbound streaming session after SessionGrantRevoked"
-            );
-            streaming.stop_session().await;
-        }
-        Some(other) => {
-            tracing::debug!(
-                revoked_session_id = %session_id,
-                active_session_id = %other.session_id,
-                "Active outbound streaming session belongs to a different session_id; preserving it"
-            );
-        }
-        None => {
-            let trimmed_target = target_device_id.trim();
-            if !trimmed_target.is_empty() {
-                let _ = streaming
-                    .stop_session_if_matching_peer(&[trimmed_target.to_string()], &[])
-                    .await;
-            }
+    // 3. Targeted session-scoped outbound controller streaming teardown (C13 + N11):
+    //    `disconnect_session(session_id, reason_text)` cancels ONLY the matching pending
+    //    attempt OR matching active session for THIS exact `session_id`, without ever
+    //    collaterally cancelling an unrelated replacement attempt (unlike `stop_session()`!).
+    //    Only fall back to peer-targeted cancellation for sessionless pending handshakes
+    //    (`pending_session_id().is_none()` and `active_descriptor().is_none()`), NEVER
+    //    touching a pending attempt that belongs to a different `session_id`.
+    let disconnected_by_sid = streaming.disconnect_session(session_id, reason_text).await;
+    if !disconnected_by_sid
+        && streaming.active_descriptor().is_none()
+        && streaming.pending_session_id().is_none()
+    {
+        let trimmed_target = target_device_id.trim();
+        if !trimmed_target.is_empty() {
+            let _ = streaming
+                .stop_session_if_matching_peer(&[trimmed_target.to_string()], &[])
+                .await;
         }
     }
 
@@ -3169,9 +3162,9 @@ async fn recover_lagged_revocations_for_host(
         .await;
     }
 
-    // Belt-and-suspenders sweep for any tracked hosted media session OR active/pending
-    // outbound streaming session marked revoked in engine even if a massive burst wrapped
-    // the bounded journal entries (C13).
+    // Belt-and-suspenders sweep for any tracked hosted media session OR pending/active
+    // outbound streaming session (using promotion-safe pending-first snapshot!) marked revoked
+    // in engine even if a massive burst wrapped the bounded journal entries (C13).
     let local_device_id = engine.local_host_state().device_id;
     let mut remaining_revoked_sids: Vec<Uuid> = {
         let guard = hosted_media_sessions
@@ -3183,12 +3176,7 @@ async fn recover_lagged_revocations_for_host(
             .filter(|sid| !handled.contains(sid) && engine.is_session_revoked(*sid))
             .collect()
     };
-    for sid in streaming
-        .active_descriptor()
-        .map(|d| d.session_id)
-        .into_iter()
-        .chain(streaming.pending_session_id())
-    {
+    for sid in streaming.tracked_session_ids() {
         if !sid.is_nil()
             && !handled.contains(&sid)
             && !remaining_revoked_sids.contains(&sid)
@@ -7954,6 +7942,268 @@ mod tests {
         assert!(
             calls.iter().any(|c| c == "disconnect:Some(\"eng-n21-uuid\")"),
             "N21: revocation after duplicate activation MUST disconnect confirmed media; saw {calls:?}"
+        );
+
+        engine.shutdown().await;
+        drop(business);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w13_c13_host_only_wraparound_cancels_revoked_pending_stream_without_collateral_replacement_cancel() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!("lp-w13-c13-host-wrap-{}", Uuid::new_v4()));
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(Vec::new()),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let business = Arc::new(business_commands::BusinessRuntime::new(dir.clone()));
+        let streaming = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+
+        let local_dev = engine.local_host_state().device_id;
+        let sid_revoked_pending = Uuid::new_v4();
+        let remote_peer_id = "remote-target-different-from-local";
+        assert_ne!(remote_peer_id, local_dev);
+
+        // Part A: Host-only wraparound (>4,096) with a revoked pending outbound stream targeting
+        // a remote peer (distinct from `local_dev`) MUST cancel that pending stream by session_id!
+        streaming.register_test_pending_attempt_with_session(
+            remote_peer_id,
+            Some(sid_revoked_pending),
+            None,
+        );
+        assert!(!streaming.is_test_pending_attempt_cancelled());
+
+        let before_seq = engine.latest_revoked_session_seq();
+        let mut lagged_rx = engine.subscribe();
+        engine.record_and_broadcast_session_grant_revoked(
+            sid_revoked_pending,
+            remote_peer_id.to_string(),
+            None,
+            Some("revoked pending outbound session".to_string()),
+        );
+        for _ in 0..4200 {
+            engine.record_and_broadcast_session_grant_revoked(
+                Uuid::new_v4(),
+                local_dev.clone(),
+                None,
+                None,
+            );
+        }
+        assert!(matches!(
+            lagged_rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+
+        let after_seq = recover_lagged_revocations_for_host(
+            before_seq,
+            &engine,
+            &streaming,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &business.send_float,
+            None,
+        )
+        .await;
+        assert!(after_seq > before_seq);
+        assert!(
+            streaming.is_test_pending_attempt_cancelled(),
+            "C13: host-only wraparound recovery MUST cancel revoked pending stream via disconnect_session(sid)!"
+        );
+
+        // Part B: Revoking an older session_id MUST NOT collaterally cancel an unrelated
+        // replacement pending attempt even when both target the same remote peer!
+        let sid_older_revoked = Uuid::new_v4();
+        let sid_replacement_pending = Uuid::new_v4();
+        streaming.register_test_pending_attempt_with_session(
+            remote_peer_id,
+            Some(sid_replacement_pending),
+            None,
+        );
+        assert!(!streaming.is_test_pending_attempt_cancelled());
+
+        handle_session_grant_revoked_event(
+            sid_older_revoked,
+            &local_dev,
+            None,
+            Some("older session revoked"),
+            &engine,
+            &streaming,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &business.send_float,
+            None,
+        )
+        .await;
+        assert!(
+            !streaming.is_test_pending_attempt_cancelled(),
+            "C13: revoking older session_id MUST NOT collaterally cancel unrelated replacement pending attempt!"
+        );
+
+        engine.shutdown().await;
+        drop(business);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w13_n19_signaling_expired_assist_activation_propagates_to_desktop_teardown() {
+        use std::sync::atomic::AtomicBool;
+        use linkpulse_proto::SignalingMessage;
+
+        let dir = std::env::temp_dir().join(format!("lp-w13-n19-sig-exp-{}", Uuid::new_v4()));
+        let spki = "spki-1313131313131313131313131313131313131313131313131313131313131313";
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-sig-exp-uuid".to_string(),
+                name: "Ctrl Sig Exp".to_string(),
+                connected: true,
+                spki_sha256: Some(spki.to_string()),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                paired_at: None,
+            }]),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let _ = engine.set_allow_remote(true).await;
+        let business = Arc::new(business_commands::BusinessRuntime::new(dir.clone()));
+        let streaming = Arc::new(LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        )));
+        let hosted_media_sessions = Arc::new(Mutex::new(HashMap::new()));
+        business.bind_test_reaper_with_host_control_and_media_sessions(
+            engine.session_authority(),
+            &streaming,
+            Arc::clone(&hc) as Arc<dyn HostControlContract>,
+            engine.trust_store(),
+            Arc::clone(&hosted_media_sessions),
+        );
+
+        let local_dev = engine.local_host_state().device_id;
+        let assist_id = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+
+        // Seed confirmed hosted media + active send-float record for `sid`.
+        assert!(record_hosted_media_session(
+            hosted_media_sessions.as_ref(),
+            sid,
+            Some("ctrl-sig-exp"),
+            Some(spki),
+            Some("eng-sig-exp-uuid"),
+            true,
+            None,
+        ));
+        business.assist.record_activated_hosted_session(
+            assist_id,
+            sid,
+            local_dev.clone(),
+            "ctrl-sig-exp".to_string(),
+            spki.to_string(),
+            SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            },
+            Utc::now() + chrono::Duration::minutes(5),
+            Utc::now(),
+        );
+        business.send_float.sync_hosted_session(
+            true,
+            Some(sid),
+            Some("ctrl-sig-exp".to_string()),
+            true,
+            false,
+            None,
+        );
+        assert!(business.send_float.gate_state().file_upload_granted);
+
+        // Feed an ALREADY-EXPIRED `SignalingMessage::AssistSessionActivated` through the REAL
+        // production `engine.handle_signaling_message(...)` entry point!
+        let mut ev_rx = engine.subscribe();
+        engine
+            .handle_signaling_message(SignalingMessage::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: local_dev.clone(),
+                controller_device_id: "ctrl-sig-exp".to_string(),
+                controller_spki_sha256: spki.to_string(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: Utc::now() - chrono::Duration::seconds(5),
+            })
+            .await;
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("must emit lifecycle event")
+            .unwrap();
+        let (rev_sid, rev_target, rev_assist, rev_reason) = match ev.clone() {
+            EngineEvent::SessionGrantRevoked {
+                session_id,
+                target_device_id,
+                assist_id,
+                reason,
+            } => (session_id, target_device_id, assist_id, reason),
+            other => panic!("N19: expected SessionGrantRevoked from expired signaling activation, got {other:?}"),
+        };
+        assert_eq!(rev_sid, sid);
+        assert_eq!(rev_assist, Some(assist_id));
+
+        // Dispatch to BOTH desktop consumers (`lib.rs` host handler + `BusinessRuntime`).
+        handle_session_grant_revoked_event(
+            rev_sid,
+            &rev_target,
+            rev_assist,
+            rev_reason.as_deref(),
+            &engine,
+            streaming.as_ref(),
+            hc.as_ref(),
+            hosted_media_sessions.as_ref(),
+            &business.send_float,
+            None,
+        )
+        .await;
+        business.handle_test_engine_event(&engine, ev).await;
+
+        assert!(!business.send_float.gate_state().file_upload_granted);
+        assert!(business.assist.active_hosted_sessions(Utc::now()).is_empty());
+        let calls = hc.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|c| c == "disconnect:Some(\"eng-sig-exp-uuid\")"),
+            "N19: expired signaling AssistSessionActivated MUST immediately disconnect confirmed hosted media; saw {calls:?}"
         );
 
         engine.shutdown().await;

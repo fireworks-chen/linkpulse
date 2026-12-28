@@ -1143,6 +1143,19 @@ impl LiveStreamingController {
             })
     }
 
+    /// Promotion-safe snapshot of all tracked outbound streaming `session_id`s (C13).
+    ///
+    /// Reads `pending_attempt` FIRST and `active` SECOND. Because session promotion always
+    /// installs `self.active` BEFORE `AttemptRegistrationGuard::drop` clears `self.pending_attempt`,
+    /// an in-flight attempt promoting concurrently from pending to active can NEVER slip between
+    /// the two reads!
+    pub(crate) fn tracked_session_ids(&self) -> Vec<Uuid> {
+        collect_pending_then_active_session_ids(
+            || self.pending_session_id(),
+            || self.active_descriptor().map(|d| d.session_id),
+        )
+    }
+
     pub fn has_active_session(&self) -> bool {
         self.active
             .lock()
@@ -4825,6 +4838,25 @@ impl ConnectionEventListener for NativeConnectionBridge {
     }
 }
 
+/// Pure promotion-safe snapshot ordering helper (C13): reads `pending` BEFORE `active`,
+/// matching the production promotion invariant (`install_active` happens BEFORE `clear_pending`).
+fn collect_pending_then_active_session_ids<P, A>(read_pending: P, read_active: A) -> Vec<Uuid>
+where
+    P: FnOnce() -> Option<Uuid>,
+    A: FnOnce() -> Option<Uuid>,
+{
+    let mut out = Vec::with_capacity(2);
+    if let Some(pending_sid) = read_pending().filter(|sid| !sid.is_nil()) {
+        out.push(pending_sid);
+    }
+    if let Some(active_sid) = read_active().filter(|sid| !sid.is_nil()) {
+        if !out.contains(&active_sid) {
+            out.push(active_sid);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
@@ -6991,5 +7023,82 @@ mod tests {
             .await
         );
         assert!(ctrl.is_test_pending_attempt_cancelled());
+    }
+
+    #[test]
+    fn w13_c13_tracked_session_ids_promotion_race_never_misses_pending_to_active_transition() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let identity = Arc::new(ClientIdentity::generate_ephemeral().expect("gen identity"));
+        let ctrl = LiveStreamingController::from_identity(identity);
+        let sid = Uuid::new_v4();
+
+        // Direct controller snapshot reflects pending attempt immediately and drops once cancelled.
+        ctrl.register_test_pending_attempt_with_session("peer-promo", Some(sid), None);
+        assert_eq!(ctrl.tracked_session_ids(), vec![sid]);
+
+        // Deterministic interleaving proof: simulate exact production promotion sequence
+        // (`active` installed FIRST -> `pending` cleared SECOND) with a barrier forcing
+        // promotion to execute BETWEEN `read_pending` and `read_active`!
+        let pending_slot: Arc<Mutex<Option<Uuid>>> = Arc::new(Mutex::new(Some(sid)));
+        let active_slot: Arc<Mutex<Option<Uuid>>> = Arc::new(Mutex::new(None));
+
+        // Interleaving 1: Promotion completes completely BEFORE snapshot starts.
+        *active_slot.lock().unwrap() = Some(sid);
+        *pending_slot.lock().unwrap() = None;
+        assert_eq!(
+            collect_pending_then_active_session_ids(
+                || *pending_slot.lock().unwrap(),
+                || *active_slot.lock().unwrap(),
+            ),
+            vec![sid]
+        );
+
+        // Interleaving 2: Promotion executes RIGHT BETWEEN `read_pending` and `read_active`!
+        *pending_slot.lock().unwrap() = Some(sid);
+        *active_slot.lock().unwrap() = None;
+        let p_clone = Arc::clone(&pending_slot);
+        let a_clone = Arc::clone(&active_slot);
+        let captured = collect_pending_then_active_session_ids(
+            || {
+                let v = *p_clone.lock().unwrap();
+                // Promote concurrently right after pending read: install active, clear pending!
+                *a_clone.lock().unwrap() = Some(sid);
+                *p_clone.lock().unwrap() = None;
+                v
+            },
+            || *a_clone.lock().unwrap(),
+        );
+        assert_eq!(captured, vec![sid]);
+
+        // Interleaving 3: Multi-threaded race hammering concurrent promotion vs snapshot 500x.
+        for _ in 0..500 {
+            let s = Uuid::new_v4();
+            let p = Arc::new(Mutex::new(Some(s)));
+            let a = Arc::new(Mutex::new(None::<Uuid>));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let p_prom = Arc::clone(&p);
+            let a_prom = Arc::clone(&a);
+            let b_prom = Arc::clone(&barrier);
+            let promoter = std::thread::spawn(move || {
+                b_prom.wait();
+                // Exact production order in `start_session`: install active BEFORE clearing pending.
+                *a_prom.lock().unwrap() = Some(s);
+                *p_prom.lock().unwrap() = None;
+            });
+
+            barrier.wait();
+            let seen = collect_pending_then_active_session_ids(
+                || *p.lock().unwrap(),
+                || *a.lock().unwrap(),
+            );
+            promoter.join().unwrap();
+            assert_eq!(
+                seen,
+                vec![s],
+                "C13 violation: pending-first snapshot missed session {s} during concurrent pending->active promotion!"
+            );
+        }
     }
 }
