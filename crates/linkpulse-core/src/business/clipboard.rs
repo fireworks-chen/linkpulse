@@ -42,6 +42,28 @@ pub fn compute_text_sha256(text: &str) -> String {
     out
 }
 
+/// Deterministically derives the per-descriptor `transfer_id` for a multi-file
+/// `ClipboardMessage::FileRequest { transfer_id, descriptor_ids }` so host and controller
+/// agree on the exact `transfer_id` for EVERY descriptor (`index == 0` preserves
+/// `base_transfer_id`; `index > 0` derives a stable RFC 4122 UUID from `(base_transfer_id, index)`)
+/// without altering the frozen wire schema (I09).
+pub fn derive_clipboard_file_transfer_id(base_transfer_id: Uuid, index: usize) -> Uuid {
+    if index == 0 {
+        return base_transfer_id;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"linkpulse-clipboard-file-transfer-v1:");
+    hasher.update(base_transfer_id.as_bytes());
+    hasher.update((index as u64).to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Set RFC 4122 version 5 (name-based) and variant 1 bits for canonical UUID formatting.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
 /// Testable ordinary-user clipboard backend abstraction.
 ///
 /// Production builds use [`SystemClipboardBackend`] (backed by `arboard`), while headless
