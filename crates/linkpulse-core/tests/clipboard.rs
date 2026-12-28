@@ -1714,3 +1714,148 @@ async fn cross_peer_offer_and_anti_loop_isolation_plus_revocation_purge() {
     task_b.await.unwrap().unwrap();
     assert_eq!(module.active_session_count(), 0);
 }
+
+#[tokio::test]
+async fn c11_file_request_enqueues_with_authenticated_session_owner_on_transfer_manager() {
+    use linkpulse_core::business::file_transfer::{TransferManager, TransferOwner};
+
+    let tmp_root = std::env::temp_dir().join(format!("lp-c11-clip-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let manager = Arc::new(TransferManager::with_root(&tmp_root));
+    let (module, _mem) = ClipboardModule::with_memory_backend("host-c11-clip");
+    let module = Arc::new(module);
+
+    let all_tools = ToolPermission {
+        clipboard_read: true,
+        clipboard_write: true,
+        file_upload: true,
+        file_download: true,
+        ..ToolPermission::none()
+    };
+
+    let spki_a = "a".repeat(64);
+    let spki_b = "b".repeat(64);
+    let sid_a1 = Uuid::new_v4();
+    let sid_a2 = Uuid::new_v4();
+    let sid_b = Uuid::new_v4();
+
+    // Direct TransferSink::enqueue_for_session rejects nil session_id and malformed SPKI fail-closed.
+    assert!(matches!(
+        manager
+            .enqueue_for_session(
+                TransferRequest {
+                    transfer_id: Uuid::new_v4(),
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::ClipboardFile,
+                    local_path: "bad.txt".to_string(),
+                    remote_dir: "clipboard".to_string(),
+                    conflict_policy: linkpulse_proto::ConflictPolicy::Rename,
+                },
+                Uuid::nil(),
+                &spki_a,
+            )
+            .await,
+        Err(FoundationError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        manager
+            .enqueue_for_session(
+                TransferRequest {
+                    transfer_id: Uuid::new_v4(),
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::ClipboardFile,
+                    local_path: "bad.txt".to_string(),
+                    remote_dir: "clipboard".to_string(),
+                    conflict_policy: linkpulse_proto::ConflictPolicy::Rename,
+                },
+                sid_a1,
+                "not-a-valid-spki",
+            )
+            .await,
+        Err(FoundationError::InvalidInput(_))
+    ));
+
+    let (ctx_a, _cancel_a) = build_context_with_identity(
+        "peer-a",
+        &spki_a,
+        sid_a1,
+        all_tools,
+        Arc::clone(&manager) as Arc<dyn TransferSink>,
+    );
+    let (mut peer_a, host_stream_a) = BusStream::pair(BusStreamKind::Clipboard, 32);
+    let task_a = tokio::spawn({
+        let m = Arc::clone(&module);
+        async move { m.handle(ctx_a, host_stream_a).await }
+    });
+
+    peer_a
+        .send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+            origin_device_id: "peer-a".to_string(),
+            seq: 1,
+            files: vec![ClipboardFileDescriptor {
+                id: "c11-f1".to_string(),
+                name: "owned_paste.bin".to_string(),
+                size_bytes: 512,
+                is_dir: false,
+                sha256: None,
+            }],
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), peer_a.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq: 1,
+            accepted: true,
+            reason: None,
+        }))
+    ));
+
+    let tid = Uuid::new_v4();
+    peer_a
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id: tid,
+            descriptor_ids: vec!["c11-f1".to_string()],
+        }))
+        .await
+        .unwrap();
+    let expected_seq = ClipboardMessage::file_request_ack_seq(tid);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), peer_a.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == expected_seq
+    ));
+
+    let owner_a1 = TransferOwner::new(&spki_a, sid_a1);
+    let owner_a1_prefixed = TransferOwner::new(format!("spki-{spki_a}"), sid_a1);
+    let owner_a2 = TransferOwner::new(&spki_a, sid_a2);
+    let owner_b = TransferOwner::new(&spki_b, sid_b);
+
+    // Queued TransferRecord MUST be strictly bound to (sid_a1, normalized spki_a).
+    assert!(manager.get_item_for_owner(&owner_a1, tid).is_some());
+    assert!(manager.get_item_for_owner(&owner_a1_prefixed, tid).is_some());
+    assert!(manager.get_item_for_owner(&owner_a2, tid).is_none());
+    assert!(manager.get_item_for_owner(&owner_b, tid).is_none());
+
+    // Cross-peer / cross-session pause & cancel MUST fail closed with Unauthorized.
+    assert!(matches!(
+        manager.pause_for_owner(&owner_b, tid),
+        Err(FoundationError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        manager.cancel_for_owner(&owner_a2, tid, Some("hijack".to_string())),
+        Err(FoundationError::Unauthorized(_))
+    ));
+    assert_eq!(manager.get_item(tid).unwrap().state, TransferState::Pending);
+
+    drop(peer_a);
+    task_a.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

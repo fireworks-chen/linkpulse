@@ -968,7 +968,10 @@ impl ClipboardModule {
 
         let mut items = Vec::with_capacity(planned_requests.len());
         for req in planned_requests {
-            let item = ctx.transfer_sink.enqueue(req).await?;
+            let item = ctx
+                .transfer_sink
+                .enqueue_for_session(req, ctx.session_id, &ctx.peer_spki_sha256)
+                .await?;
             items.push(item);
         }
         Ok(items)
@@ -1396,7 +1399,11 @@ impl ClipboardModule {
         };
 
         for req in planned_requests {
-            if let Err(err) = ctx.transfer_sink.enqueue(req).await {
+            if let Err(err) = ctx
+                .transfer_sink
+                .enqueue_for_session(req, ctx.session_id, &ctx.peer_spki_sha256)
+                .await
+            {
                 return ClipboardMessage::Ack {
                     seq: req_ack_seq,
                     accepted: false,

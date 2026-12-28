@@ -4144,3 +4144,518 @@ async fn w6_i14_c13_i18_production_engine_signaling_relay_tunnel_requested_spawn
     host_engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn n10_relay_endpoint_origin_pinning_blocks_untrusted_downgrade_and_relative_succeeds_e2e() {
+    use std::collections::HashMap;
+
+    use axum::{
+        extract::{
+            ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade},
+            State,
+        },
+        http::HeaderMap as AxumHeaderMap,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use linkpulse_core::client::ControlClient;
+    use linkpulse_core::engine::{EngineConfig, LinkPulseEngine};
+    use linkpulse_core::foundation::p2p_relay::{
+        parse_ws_relay_headers, ControlClientRelayTicketProvider, P2pRelayConfig,
+        P2pRelayTransport, RelayTicketVerifyRequest, RelayTicketVerifyResponse,
+        StaticRelayTicketProvider,
+    };
+    use linkpulse_core::storage::{CredentialStore, MemoryCredentialStore, PersistedState};
+    use linkpulse_core::{RouteRequest, TransportLayer};
+    use linkpulse_proto::{
+        QualityPreset, RelayTicket, RelayTicketRequest, UserProfile,
+    };
+    use tokio::sync::oneshot;
+
+    // 1. Start a live reachable "evil" TCP listener counting EVERY inbound connection attempt
+    //    so we prove ZERO outbound dials occur for untrusted/downgraded relay URLs.
+    let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let evil_addr = evil_listener.local_addr().unwrap();
+    let evil_dial_count = Arc::new(AtomicUsize::new(0));
+    let evil_dial_loop = Arc::clone(&evil_dial_count);
+    let evil_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = evil_listener.accept().await {
+            evil_dial_loop.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    // 2. Start a trusted Control Server + /api/v1/relay/tunnel WS bridge whose issued `relay_url`
+    //    can be switched between relative, matching-origin, and adversarial URLs.
+    #[derive(Clone)]
+    struct TrustedRelayMock {
+        issued_relay_url: Arc<Mutex<String>>,
+        tickets: Arc<Mutex<HashMap<Uuid, RelayTicket>>>,
+        waiting_peers: Arc<Mutex<HashMap<(Uuid, Uuid, String), oneshot::Sender<WebSocket>>>>,
+    }
+
+    async fn bridge_ws_binary(a: WebSocket, b: WebSocket) {
+        let (mut a_tx, mut a_rx) = a.split();
+        let (mut b_tx, mut b_rx) = b.split();
+        let a2b = async {
+            while let Some(Ok(msg)) = a_rx.next().await {
+                match msg {
+                    AxumWsMessage::Binary(data) => {
+                        if b_tx.send(AxumWsMessage::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    AxumWsMessage::Close(_) => {
+                        let _ = b_tx.send(AxumWsMessage::Close(None)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let b2a = async {
+            while let Some(Ok(msg)) = b_rx.next().await {
+                match msg {
+                    AxumWsMessage::Binary(data) => {
+                        if a_tx.send(AxumWsMessage::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    AxumWsMessage::Close(_) => {
+                        let _ = a_tx.send(AxumWsMessage::Close(None)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        tokio::join!(a2b, b2a);
+    }
+
+    let trusted_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trusted_addr = trusted_listener.local_addr().unwrap();
+    let server_http_url = format!("http://{trusted_addr}");
+    let matching_ws_url = format!("ws://{trusted_addr}/api/v1/relay/tunnel");
+
+    let mock_state = TrustedRelayMock {
+        issued_relay_url: Arc::new(Mutex::new("/api/v1/relay/tunnel".to_string())),
+        tickets: Arc::new(Mutex::new(HashMap::new())),
+        waiting_peers: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    let app = Router::new()
+        .route(
+            "/api/v1/relay/ticket",
+            post(
+                |State(st): State<TrustedRelayMock>, Json(req): Json<RelayTicketRequest>| async move {
+                    let relay_url = st.issued_relay_url.lock().unwrap().clone();
+                    let ticket = RelayTicket {
+                        ticket_id: Uuid::new_v4(),
+                        relay_url,
+                        session_id: req.session_id,
+                        target_device_id: req.target_device_id,
+                        controller_spki_sha256: req.controller_spki_sha256,
+                        token: format!("lpr1.{}", Uuid::new_v4().simple()),
+                        expires_at: Utc::now() + ChronoDuration::minutes(2),
+                        supports_business_bus: true,
+                        supports_media_direct: false,
+                    };
+                    st.tickets
+                        .lock()
+                        .unwrap()
+                        .insert(ticket.ticket_id, ticket.clone());
+                    Json(ticket)
+                },
+            ),
+        )
+        .route(
+            "/api/v1/relay/ticket/verify",
+            post(
+                |State(st): State<TrustedRelayMock>, Json(req): Json<RelayTicketVerifyRequest>| async move {
+                    let valid = st
+                        .tickets
+                        .lock()
+                        .unwrap()
+                        .get(&req.ticket.ticket_id)
+                        .is_some_and(|stored| {
+                            stored.token == req.ticket.token
+                                && stored.relay_url == req.ticket.relay_url
+                        });
+                    Json(RelayTicketVerifyResponse {
+                        valid,
+                        ticket_id: req.ticket.ticket_id,
+                        session_id: req.ticket.session_id,
+                        target_device_id: req.ticket.target_device_id,
+                        controller_spki_sha256: req.ticket.controller_spki_sha256,
+                        expires_at: req.ticket.expires_at,
+                        supports_business_bus: req.ticket.supports_business_bus,
+                        supports_media_direct: req.ticket.supports_media_direct,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/relay/tunnel",
+            get(
+                |State(st): State<TrustedRelayMock>,
+                 headers: AxumHeaderMap,
+                 ws: WebSocketUpgrade| async move {
+                    let parsed =
+                        parse_ws_relay_headers(&headers).expect("valid LP-RELAY-V1 WS headers");
+                    let role = headers
+                        .get("x-linkpulse-relay-role")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("controller")
+                        .to_string();
+                    let peer_role = if role == "host" {
+                        "controller".to_string()
+                    } else {
+                        "host".to_string()
+                    };
+                    let my_key = (parsed.ticket_id, parsed.session_id, role);
+                    let peer_key = (parsed.ticket_id, parsed.session_id, peer_role);
+                    ws.on_upgrade(move |socket| async move {
+                        let maybe_peer_tx = st.waiting_peers.lock().unwrap().remove(&peer_key);
+                        if let Some(peer_tx) = maybe_peer_tx {
+                            let _ = peer_tx.send(socket);
+                        } else {
+                            let (tx, rx) = oneshot::channel();
+                            st.waiting_peers.lock().unwrap().insert(my_key, tx);
+                            if let Ok(peer_sock) = rx.await {
+                                bridge_ws_binary(socket, peer_sock).await;
+                            }
+                        }
+                    })
+                    .into_response()
+                },
+            ),
+        )
+        .with_state(mock_state.clone());
+
+    let trusted_srv_task = tokio::spawn(async move {
+        axum::serve(trusted_listener, app).await.unwrap();
+    });
+
+    // Boot real host LinkPulseEngine configured with server_http_url (allowed_relay_origins empty).
+    let client_id =
+        generate_self_signed_identity("ctrl-n10-e2e", &["localhost", "127.0.0.1"]).unwrap();
+    let host_dir = std::env::temp_dir().join(format!("lp-n10-host-{}", Uuid::new_v4()));
+    let mut host_cfg = EngineConfig::new(host_dir.clone());
+    host_cfg.server_url_override = Some(server_http_url.clone());
+    host_cfg.enable_mdns = false;
+    host_cfg.enable_udp_discovery = false;
+    host_cfg.enable_lan_pair_server = true;
+    host_cfg.lan_ctrl_port = 0;
+
+    let host_engine =
+        LinkPulseEngine::start_with_store(host_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start host engine");
+    let host_dev_id = host_engine.local_host_state().device_id;
+    let host_tls_spki = host_engine.lan_pair_tls_spki().expect("host :48191 TLS SPKI");
+    assert!(host_engine.allowed_relay_origins().is_empty());
+
+    // 3. Relative "/api/v1/relay/tunnel" resolves strictly against server_url and succeeds E2E!
+    let sid_rel = Uuid::new_v4();
+    let provider = Arc::new(
+        ControlClientRelayTicketProvider::new(
+            ControlClient::new(&server_http_url).unwrap(),
+            "jwt-n10-ctrl",
+            &client_id.spki_sha256,
+        )
+        .unwrap()
+        .with_session_id(sid_rel),
+    );
+    let ctrl_transport = P2pRelayTransport::new(P2pRelayConfig::default())
+        .with_ticket_provider(
+            Arc::clone(&provider)
+                as Arc<dyn linkpulse_core::foundation::p2p_relay::RelayTicketProvider>,
+        )
+        .with_trusted_server_url(server_http_url.clone())
+        .with_expected_server_spki(host_tls_spki.clone())
+        .with_controller_spki(client_id.spki_sha256.clone());
+
+    let prepared_rel = ctrl_transport
+        .prepare_route(&RouteRequest::new(&host_dev_id, vec![]))
+        .await
+        .expect("relative /api/v1/relay/tunnel must resolve & succeed");
+    assert_eq!(prepared_rel.candidate.addr, matching_ws_url);
+    let mut host_rel_ticket = provider.last_ticket().expect("relative ticket");
+    host_rel_ticket.relay_url = "/api/v1/relay/tunnel".to_string();
+    assert_eq!(
+        host_engine
+            .handle_relay_tunnel_request(host_rel_ticket)
+            .await
+            .expect("host accepts relative /api/v1/relay/tunnel"),
+        true
+    );
+    let bus_rel = BusClient::connect_pinned_route(prepared_rel, &client_id, &host_tls_spki)
+        .await
+        .expect("BusClient connects E2E over relative relay URL");
+    let mut ctrl_stream_rel = bus_rel.open_stream(BusStreamKind::Control).await.unwrap();
+    let hello_rel = bus_rel
+        .hello(&mut ctrl_stream_rel, HostCapabilities::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        hello_rel,
+        ControlMessage::Hello { ref spki_sha256, .. } if spki_sha256 == &host_tls_spki
+    ));
+    drop(ctrl_stream_rel);
+    drop(bus_rel);
+
+    // 4. Matching configured server_url absolute origin succeeds E2E!
+    *mock_state.issued_relay_url.lock().unwrap() = matching_ws_url.clone();
+    let sid_abs = Uuid::new_v4();
+    provider.set_session_id(Some(sid_abs));
+    let prepared_abs = ctrl_transport
+        .prepare_route(&RouteRequest::new(&host_dev_id, vec![]))
+        .await
+        .expect("matching server_url origin must succeed");
+    assert_eq!(prepared_abs.candidate.addr, matching_ws_url);
+    let host_abs_ticket = provider.last_ticket().expect("abs ticket");
+    assert_eq!(
+        host_engine
+            .handle_relay_tunnel_request(host_abs_ticket)
+            .await
+            .expect("host accepts matching origin"),
+        true
+    );
+    let bus_abs = BusClient::connect_pinned_route(prepared_abs, &client_id, &host_tls_spki)
+        .await
+        .expect("BusClient connects E2E over matching origin URL");
+    let mut ctrl_stream_abs = bus_abs.open_stream(BusStreamKind::Control).await.unwrap();
+    let _ = bus_abs
+        .hello(&mut ctrl_stream_abs, HostCapabilities::default())
+        .await
+        .unwrap();
+    drop(ctrl_stream_abs);
+    drop(bus_abs);
+
+    // 5. Untrusted origins, protocol-relative URLs, traversal, and userinfo smuggling are ALL
+    //    rejected fail-closed on BOTH host AND controller with ZERO outbound dials!
+    let evil_ws_url = format!("ws://{evil_addr}/api/v1/relay/tunnel");
+    let evil_cases = vec![
+        evil_ws_url.clone(),
+        "ws://evil.attacker:9999/api/v1/relay/tunnel".to_string(),
+        "//evil.attacker/api/v1/relay/tunnel".to_string(),
+        format!("//{evil_addr}/api/v1/relay/tunnel"),
+        "/api/v1/relay/tunnel/../../admin".to_string(),
+        format!("ws://{trusted_addr}@{evil_addr}/api/v1/relay/tunnel"),
+    ];
+
+    for bad_url in &evil_cases {
+        // 5a. Host LinkPulseEngine::handle_relay_tunnel_request rejects fail-closed.
+        let bad_ticket = RelayTicket {
+            ticket_id: Uuid::new_v4(),
+            relay_url: bad_url.clone(),
+            session_id: Uuid::new_v4(),
+            target_device_id: host_dev_id.clone(),
+            controller_spki_sha256: client_id.spki_sha256.clone(),
+            token: format!("lpr1.{}", Uuid::new_v4().simple()),
+            expires_at: Utc::now() + ChronoDuration::minutes(2),
+            supports_business_bus: true,
+            supports_media_direct: false,
+        };
+        assert!(
+            host_engine.handle_relay_tunnel_request(bad_ticket.clone()).await.is_err(),
+            "host MUST reject untrusted relay_url {bad_url:?}"
+        );
+
+        // 5b. Controller ControlClientRelayTicketProvider + P2pRelayTransport rejects fail-closed.
+        *mock_state.issued_relay_url.lock().unwrap() = bad_url.clone();
+        provider.set_session_id(Some(Uuid::new_v4()));
+        assert!(
+            ctrl_transport
+                .prepare_route(&RouteRequest::new(&host_dev_id, vec![]))
+                .await
+                .is_err(),
+            "controller ControlClientRelayTicketProvider MUST reject untrusted relay_url {bad_url:?}"
+        );
+
+        // 5c. Controller P2pRelayTransport with StaticRelayTicketProvider ALSO rejects fail-closed.
+        let static_transport = P2pRelayTransport::new(P2pRelayConfig::default())
+            .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(bad_ticket)))
+            .with_trusted_server_url(server_http_url.clone())
+            .with_expected_server_spki(host_tls_spki.clone())
+            .with_controller_spki(client_id.spki_sha256.clone());
+        assert!(
+            static_transport
+                .prepare_route(&RouteRequest::new(&host_dev_id, vec![]))
+                .await
+                .is_err(),
+            "P2pRelayTransport MUST reject untrusted relay_url {bad_url:?}"
+        );
+    }
+
+    // 5d. Authenticated controller LinkPulseEngine::prepare_route also rejects untrusted relay_url!
+    *mock_state.issued_relay_url.lock().unwrap() = evil_ws_url.clone();
+    let ctrl_dir = std::env::temp_dir().join(format!("lp-n10-ctrl-{}", Uuid::new_v4()));
+    let mut ctrl_cfg = EngineConfig::new(ctrl_dir.clone());
+    ctrl_cfg.server_url_override = Some(server_http_url.clone());
+    ctrl_cfg.enable_mdns = false;
+    ctrl_cfg.enable_udp_discovery = false;
+    ctrl_cfg.enable_lan_pair_server = false;
+    let ctrl_store = Arc::new(MemoryCredentialStore::default());
+    ctrl_store
+        .save(&PersistedState {
+            server_url: server_http_url.clone(),
+            device_id: "ctrl-n10-engine".to_string(),
+            device_name: Some("Ctrl N10".to_string()),
+            access_token: Some("jwt-n10-engine".to_string()),
+            user: Some(UserProfile {
+                user_id: "user-n10".to_string(),
+                account: "n10@linkpulse.dev".to_string(),
+                display_name: "N10".to_string(),
+            }),
+            quality: QualityPreset::Balanced,
+            allow_remote: false,
+        })
+        .unwrap();
+    let ctrl_engine = LinkPulseEngine::start_with_store(ctrl_cfg, ctrl_store)
+        .await
+        .expect("start ctrl engine");
+    ctrl_engine
+        .trust_store()
+        .upsert_host(linkpulse_core::TrustedHostRecord {
+            device_id: host_dev_id.clone(),
+            name: "Host N10".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: host_tls_spki.clone(),
+            origin: linkpulse_core::TrustOrigin::LanInteractive,
+            last_known_addr: None,
+            stream_http_port: Some(48189),
+            stream_https_port: Some(48184),
+            lan_ctrl_port: Some(48191),
+            mac_address: None,
+            account_id: Some("user-n10".to_string()),
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        })
+        .unwrap();
+    ctrl_engine.register_relay_session_context(
+        &host_dev_id,
+        Uuid::new_v4(),
+        client_id.spki_sha256.clone(),
+    );
+    assert!(
+        ctrl_engine.prepare_route(&host_dev_id).await.is_err(),
+        "LinkPulseEngine::prepare_route MUST reject untrusted relay_url from server"
+    );
+
+    // 6. https:// -> ws:// cleartext downgrade MUST be rejected fail-closed on BOTH host and controller!
+    let https_dir = std::env::temp_dir().join(format!("lp-n10-https-{}", Uuid::new_v4()));
+    let mut https_cfg = EngineConfig::new(https_dir.clone());
+    https_cfg.server_url_override = Some(format!("https://{evil_addr}"));
+    https_cfg.enable_mdns = false;
+    https_cfg.enable_udp_discovery = false;
+    https_cfg.enable_lan_pair_server = true;
+    https_cfg.lan_ctrl_port = 0;
+    let https_host_engine =
+        LinkPulseEngine::start_with_store(https_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start https host engine");
+    let https_host_id = https_host_engine.local_host_state().device_id;
+    let downgrade_ticket = RelayTicket {
+        ticket_id: Uuid::new_v4(),
+        relay_url: evil_ws_url.clone(), // SAME host:port as https://{evil_addr}, downgraded to ws://!
+        session_id: Uuid::new_v4(),
+        target_device_id: https_host_id.clone(),
+        controller_spki_sha256: client_id.spki_sha256.clone(),
+        token: format!("lpr1.{}", Uuid::new_v4().simple()),
+        expires_at: Utc::now() + ChronoDuration::minutes(2),
+        supports_business_bus: true,
+        supports_media_direct: false,
+    };
+    assert!(
+        https_host_engine
+            .handle_relay_tunnel_request(downgrade_ticket.clone())
+            .await
+            .is_err(),
+        "host MUST reject https:// -> ws:// downgrade"
+    );
+    let downgrade_transport = P2pRelayTransport::new(P2pRelayConfig::default())
+        .with_ticket_provider(Arc::new(StaticRelayTicketProvider::new(downgrade_ticket)))
+        .with_trusted_server_url(format!("https://{evil_addr}"))
+        .with_expected_server_spki(host_tls_spki.clone())
+        .with_controller_spki(client_id.spki_sha256.clone());
+    assert!(
+        downgrade_transport
+            .prepare_route(&RouteRequest::new(&https_host_id, vec![]))
+            .await
+            .is_err(),
+        "controller MUST reject https:// -> ws:// downgrade"
+    );
+
+    // 7. Explicit allowed_relay_origins permits approved secondary origin while STILL blocking evil.
+    let allow_dir = std::env::temp_dir().join(format!("lp-n10-allow-{}", Uuid::new_v4()));
+    let mut allow_cfg = EngineConfig::new(allow_dir.clone())
+        .with_allowed_relay_origins(vec![format!("ws://{trusted_addr}")]);
+    allow_cfg.server_url_override = Some("http://127.0.0.1:19999".to_string());
+    allow_cfg.enable_mdns = false;
+    allow_cfg.enable_udp_discovery = false;
+    allow_cfg.enable_lan_pair_server = true;
+    allow_cfg.lan_ctrl_port = 0;
+    let allow_engine =
+        LinkPulseEngine::start_with_store(allow_cfg, Arc::new(MemoryCredentialStore::default()))
+            .await
+            .expect("start allowlisted engine");
+    let allow_host_id = allow_engine.local_host_state().device_id;
+    let allow_ok_ticket = RelayTicket {
+        ticket_id: Uuid::new_v4(),
+        relay_url: matching_ws_url.clone(),
+        session_id: Uuid::new_v4(),
+        target_device_id: allow_host_id.clone(),
+        controller_spki_sha256: client_id.spki_sha256.clone(),
+        token: format!("lpr1.{}", Uuid::new_v4().simple()),
+        expires_at: Utc::now() + ChronoDuration::minutes(2),
+        supports_business_bus: true,
+        supports_media_direct: false,
+    };
+    assert_eq!(
+        allow_engine
+            .handle_relay_tunnel_request(allow_ok_ticket)
+            .await
+            .expect("explicitly allowlisted relay origin must succeed"),
+        true
+    );
+    let allow_evil_ticket = RelayTicket {
+        ticket_id: Uuid::new_v4(),
+        relay_url: evil_ws_url,
+        session_id: Uuid::new_v4(),
+        target_device_id: allow_host_id,
+        controller_spki_sha256: client_id.spki_sha256.clone(),
+        token: format!("lpr1.{}", Uuid::new_v4().simple()),
+        expires_at: Utc::now() + ChronoDuration::minutes(2),
+        supports_business_bus: true,
+        supports_media_direct: false,
+    };
+    assert!(
+        allow_engine
+            .handle_relay_tunnel_request(allow_evil_ticket)
+            .await
+            .is_err(),
+        "unlisted evil origin must still be rejected even with allowed_relay_origins set"
+    );
+
+    // Give any hypothetical background dial a window to fire, then assert ZERO outbound dials!
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        evil_dial_count.load(Ordering::SeqCst),
+        0,
+        "ZERO outbound TCP/WS dials may ever hit an untrusted or downgraded relay endpoint"
+    );
+
+    allow_engine.shutdown().await;
+    https_host_engine.shutdown().await;
+    ctrl_engine.shutdown().await;
+    host_engine.shutdown().await;
+    evil_task.abort();
+    trusted_srv_task.abort();
+    let _ = std::fs::remove_dir_all(&host_dir);
+    let _ = std::fs::remove_dir_all(&ctrl_dir);
+    let _ = std::fs::remove_dir_all(&https_dir);
+    let _ = std::fs::remove_dir_all(&allow_dir);
+}
