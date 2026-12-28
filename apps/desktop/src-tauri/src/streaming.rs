@@ -1154,9 +1154,12 @@ impl LiveStreamingController {
         }
     }
 
-    /// Targeted session-scoped disconnect (I16): cancels ONLY the pending attempt or active
+    /// Targeted session-scoped disconnect (I16 + N11): cancels ONLY the pending attempt or active
     /// remote session matching `session_id`, leaving any unrelated active session untouched.
     pub async fn disconnect_session(&self, session_id: Uuid, reason: &str) -> bool {
+        if session_id.is_nil() {
+            return false;
+        }
         let mut disconnected_any = false;
 
         if let Ok(guard) = self.pending_attempt.lock() {
@@ -3122,8 +3125,12 @@ fn validate_session_grant_locally(
     if grant.token.trim().is_empty() {
         return Err("控制服务器返回空的会话授权令牌".to_string());
     }
+    let expected_spki = expected_client_spki.trim();
+    if expected_spki.is_empty() {
+        return Err("本机主控证书指纹为空，拒绝建立远程连接".to_string());
+    }
     if let Some(ref bound_spki) = grant.controller_spki_sha256 {
-        if !bound_spki.trim().eq_ignore_ascii_case(expected_client_spki) {
+        if !bound_spki.trim().eq_ignore_ascii_case(expected_spki) {
             return Err("会话授权绑定的主控证书指纹与本机不匹配".to_string());
         }
     }
@@ -3559,6 +3566,23 @@ async fn consume_redeemed_assist_grant_once(
 ) -> Result<(VerifiedConsumedGrant, bool), String> {
     let now = Utc::now();
     validate_session_grant_locally(grant, target_device_id, client_spki, now)?;
+    // C12: Redeemed remote-assist grants MUST be explicitly bound to THIS controller's client
+    // certificate SPKI (`ClientIdentity::spki_sha256()`); reject unbound or mismatched grants
+    // fail-closed before touching the single-consumption cache or Control Server.
+    let bound_spki = grant
+        .controller_spki_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "远程协助会话授权缺少绑定的主控证书指纹，已按 Fail-Closed 拒绝连接".to_string()
+        })?;
+    if !bound_spki.eq_ignore_ascii_case(client_spki.trim()) {
+        return Err(
+            "远程协助会话授权绑定的主控证书指纹与本机客户端证书不匹配，已按 Fail-Closed 拒绝连接"
+                .to_string(),
+        );
+    }
 
     // Check single-consumption cache first so an already-consumed assist grant is NEVER re-consumed.
     let expected_account = normalize_account_scope(local_account_id).unwrap_or_default();
@@ -6771,5 +6795,180 @@ mod tests {
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c12_and_n11_controller_spki_binding_and_secondary_tool_disconnect_isolation() {
+        let id = Arc::new(ClientIdentity::generate_ephemeral().expect("gen client identity"));
+        let controller_spki = id.spki_sha256().expect("controller spki");
+        let wrong_host_spki =
+            "spki-deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        assert!(!controller_spki.eq_ignore_ascii_case(wrong_host_spki));
+
+        let mem_store = Arc::new(MemoryCredentialStore::default());
+        let ctrl = LiveStreamingController::new(Arc::clone(&id), mem_store.clone(), None);
+        assert_eq!(
+            ctrl.client_identity().spki_sha256().unwrap(),
+            controller_spki
+        );
+
+        let now = Utc::now();
+        let base_grant = SessionGrant {
+            session_id: Uuid::new_v4(),
+            target_device_id: "assist-host-c12".to_string(),
+            token: "lpa_c12_spki_check".to_string(),
+            expires_at: now + chrono::Duration::minutes(5),
+            candidates: Vec::new(),
+            controller_spki_sha256: Some(controller_spki.clone()),
+            allowed_permissions: SessionPermission::view_only(),
+            revoked: false,
+        };
+
+        // 1. C12: Grant bound to a mismatched host SPKI MUST be rejected fail-closed.
+        let mut wrong_spki_grant = base_grant.clone();
+        wrong_spki_grant.controller_spki_sha256 = Some(wrong_host_spki.to_string());
+        assert!(
+            validate_session_grant_locally(
+                &wrong_spki_grant,
+                "assist-host-c12",
+                &controller_spki,
+                now
+            )
+            .is_err(),
+            "C12: grant bound to wrong/host SPKI must fail local validation"
+        );
+        assert!(
+            consume_redeemed_assist_grant_once(
+                &wrong_spki_grant,
+                "assist-host-c12",
+                &controller_spki,
+                false,
+                "http://127.0.0.1:1",
+                None,
+                mem_store.as_ref(),
+                Some(&ctrl.consumed_assist_grants),
+            )
+            .await
+            .is_err(),
+            "C12: redeemed assist grant bound to host SPKI instead of controller SPKI must fail closed"
+        );
+
+        // 2. C12: Redeemed assist grant with missing/empty controller SPKI MUST fail closed.
+        let mut unbound_grant = base_grant.clone();
+        unbound_grant.controller_spki_sha256 = None;
+        assert!(
+            consume_redeemed_assist_grant_once(
+                &unbound_grant,
+                "assist-host-c12",
+                &controller_spki,
+                false,
+                "http://127.0.0.1:1",
+                None,
+                mem_store.as_ref(),
+                Some(&ctrl.consumed_assist_grants),
+            )
+            .await
+            .is_err(),
+            "C12: redeemed assist grant without controller_spki_sha256 must fail closed"
+        );
+
+        // 3. C12: Redeemed assist grant bound to `client_identity().spki_sha256()` succeeds cleanly.
+        let (verified, has_sig) = consume_redeemed_assist_grant_once(
+            &base_grant,
+            "assist-host-c12",
+            &controller_spki,
+            false,
+            "http://127.0.0.1:1",
+            None,
+            mem_store.as_ref(),
+            Some(&ctrl.consumed_assist_grants),
+        )
+        .await
+        .expect("C12: grant bound to controller client SPKI must succeed");
+        assert!(!has_sig);
+        assert_eq!(verified.controller_spki_sha256, controller_spki);
+
+        // 4. N11: `disconnect_if_session_or_peer` with a secondary tool `bus_session_id` (or nil
+        //    session_id) MUST NEVER disconnect an active/pending parent media stream to the SAME
+        //    peer! Only an exact `parent_media_sid` or `session_id == None` with matching peer may.
+        let parent_media_sid = Uuid::new_v4();
+        let secondary_tool_bus_sid = Uuid::new_v4();
+        let peer_host_spki =
+            "spki-abababababababababababababababababababababababababababababababab";
+
+        // Verify `take_active_session_if_matching` preserves parent active session when queried
+        // with a secondary tool bus_session_id.
+        let active_slot = Mutex::new(Some(parent_media_sid));
+        assert!(
+            take_active_session_if_matching(&active_slot, secondary_tool_bus_sid, |&sid| sid)
+                .is_none(),
+            "N11: secondary tool bus_session_id must never take parent active media session"
+        );
+        assert_eq!(*active_slot.lock().unwrap(), Some(parent_media_sid));
+        assert_eq!(
+            take_active_session_if_matching(&active_slot, parent_media_sid, |&sid| sid),
+            Some(parent_media_sid)
+        );
+
+        // Verify `disconnect_if_session_or_peer` against pending parent media attempt.
+        ctrl.register_test_pending_attempt_with_session(
+            "assist-host-c12",
+            Some(parent_media_sid),
+            Some(peer_host_spki),
+        );
+        assert!(
+            !ctrl
+                .disconnect_if_session_or_peer(
+                    Some(secondary_tool_bus_sid),
+                    Some("assist-host-c12"),
+                    Some(peer_host_spki),
+                    "secondary tool expired",
+                )
+                .await,
+            "N11: secondary tool bus_session_id must NEVER disconnect parent media stream even when peer matches"
+        );
+        assert!(!ctrl.is_test_pending_attempt_cancelled());
+
+        assert!(
+            !ctrl
+                .disconnect_if_session_or_peer(
+                    Some(Uuid::nil()),
+                    Some("assist-host-c12"),
+                    Some(peer_host_spki),
+                    "nil session id",
+                )
+                .await,
+            "N11: Some(Uuid::nil()) must never fall through to peer disconnect"
+        );
+        assert!(!ctrl.is_test_pending_attempt_cancelled());
+
+        // Exact `parent_media_sid` DOES disconnect cleanly.
+        assert!(
+            ctrl.disconnect_if_session_or_peer(
+                Some(parent_media_sid),
+                Some("assist-host-c12"),
+                Some(peer_host_spki),
+                "parent media revoked",
+            )
+            .await
+        );
+        assert!(ctrl.is_test_pending_attempt_cancelled());
+
+        // `session_id == None` with matching peer DOES disconnect cleanly.
+        ctrl.register_test_pending_attempt_with_session(
+            "assist-host-c12",
+            Some(parent_media_sid),
+            Some(peer_host_spki),
+        );
+        assert!(
+            ctrl.disconnect_if_session_or_peer(
+                None,
+                Some("assist-host-c12"),
+                None,
+                "peer revoked",
+            )
+            .await
+        );
+        assert!(ctrl.is_test_pending_attempt_cancelled());
     }
 }
