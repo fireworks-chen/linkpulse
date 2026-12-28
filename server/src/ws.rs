@@ -25,7 +25,7 @@ use linkpulse_proto::{
     SignalingMessage, DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use serde::Deserialize;
-use tokio::sync::{mpsc, Notify, RwLock};
+use tokio::sync::{mpsc, watch, RwLock};
 use uuid::Uuid;
 
 use crate::{
@@ -47,9 +47,20 @@ const WS_CRITICAL_LIVE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ClientConn {
     tx: mpsc::Sender<SignalingMessage>,
-    force_close: Arc<Notify>,
+    force_close_tx: watch::Sender<bool>,
     device_id: Option<String>,
     last_heartbeat: DateTime<Utc>,
+}
+
+async fn wait_force_close(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow() {
+            return;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -130,20 +141,20 @@ impl SignalHub {
         user_id: &str,
         conn_id: Uuid,
         tx: mpsc::Sender<SignalingMessage>,
-    ) -> Arc<Notify> {
-        let force_close = Arc::new(Notify::new());
+    ) -> watch::Receiver<bool> {
+        let (force_close_tx, force_close_rx) = watch::channel(false);
         let mut users = self.users.write().await;
         let hub = users.entry(user_id.to_string()).or_default();
         hub.connections.insert(
             conn_id,
             ClientConn {
                 tx,
-                force_close: Arc::clone(&force_close),
+                force_close_tx,
                 device_id: None,
                 last_heartbeat: Utc::now(),
             },
         );
-        force_close
+        force_close_rx
     }
 
     pub async fn bind_device(&self, user_id: &str, conn_id: Uuid, device_id: String) {
@@ -265,7 +276,7 @@ impl SignalHub {
         msg: SignalingMessage,
         timeout: Duration,
     ) -> usize {
-        let targets: Vec<(Uuid, mpsc::Sender<SignalingMessage>, Arc<Notify>)> = {
+        let targets: Vec<(Uuid, mpsc::Sender<SignalingMessage>, watch::Sender<bool>)> = {
             let users = self.users.read().await;
             let Some(hub) = users.get(user_id) else {
                 return 0;
@@ -273,13 +284,13 @@ impl SignalHub {
             hub.connections
                 .iter()
                 .filter(|(_, conn)| conn.device_id.as_deref() == Some(device_id))
-                .map(|(cid, conn)| (*cid, conn.tx.clone(), Arc::clone(&conn.force_close)))
+                .map(|(cid, conn)| (*cid, conn.tx.clone(), conn.force_close_tx.clone()))
                 .collect()
         };
 
         let mut delivered = 0usize;
-        let mut stalled_or_closed: Vec<(Uuid, Arc<Notify>)> = Vec::new();
-        for (cid, tx, force_close) in targets {
+        let mut stalled_or_closed: Vec<(Uuid, watch::Sender<bool>)> = Vec::new();
+        for (cid, tx, force_close_tx) in targets {
             match tx.try_send(msg.clone()) {
                 Ok(()) => delivered += 1,
                 Err(mpsc::error::TrySendError::Full(unsent)) => {
@@ -290,14 +301,14 @@ impl SignalHub {
                                 %user_id,
                                 %device_id,
                                 conn_id = %cid,
-                                "Critical SessionGrantRevoked could not be enqueued; forcibly disconnecting stalled host socket for mandatory reconnect reconciliation (N18)"
+                                "Critical signaling frame could not be enqueued; forcibly disconnecting stalled host socket for mandatory reconnect reconciliation (N18)"
                             );
-                            stalled_or_closed.push((cid, force_close));
+                            stalled_or_closed.push((cid, force_close_tx));
                         }
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    stalled_or_closed.push((cid, force_close));
+                    stalled_or_closed.push((cid, force_close_tx));
                 }
             }
         }
@@ -313,8 +324,10 @@ impl SignalHub {
                 }
             }
             drop(users);
-            for (_, force_close) in stalled_or_closed {
-                force_close.notify_waiters();
+            for (_, force_close_tx) in stalled_or_closed {
+                // Persistent level-triggered cancellation: never lost even if `handle_socket`
+                // is currently awaiting `handle_client_message` outside its read select (N18).
+                let _ = force_close_tx.send(true);
             }
         }
 
@@ -369,7 +382,7 @@ impl SignalHub {
         allowed_permissions: SessionPermission,
         expires_at: DateTime<Utc>,
     ) -> usize {
-        self.send_to_device(
+        self.send_critical_to_device_with_timeout(
             owner_user_id,
             target_device_id,
             SignalingMessage::AssistSessionActivated {
@@ -381,6 +394,7 @@ impl SignalHub {
                 allowed_permissions,
                 expires_at,
             },
+            WS_CRITICAL_LIVE_ENQUEUE_TIMEOUT,
         )
         .await
     }
@@ -548,7 +562,7 @@ async fn handle_socket(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<SignalingMessage>(WS_OUTBOUND_CHANNEL_CAPACITY);
 
-    let force_close = state
+    let mut force_close_rx = state
         .hub
         .register_connection_with_close_notify(&user_id, conn_id, tx.clone())
         .await;
@@ -562,11 +576,21 @@ async fn handle_socket(
         let _ = try_enqueue_signal(&tx, Some(conn_id), SignalingMessage::Snapshot { devices });
     }
 
+    let mut writer_force_close_rx = force_close_rx.clone();
     let writer_task = tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
         ping_interval.tick().await;
         loop {
+            if *writer_force_close_rx.borrow() {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
+            }
             tokio::select! {
+                biased;
+                _ = wait_force_close(&mut writer_force_close_rx) => {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
                 Some(msg) = rx.recv() => {
                     match serde_json::to_string(&msg) {
                         Ok(text) => {
@@ -590,9 +614,13 @@ async fn handle_socket(
     });
 
     loop {
+        if *force_close_rx.borrow() {
+            tracing::warn!(%user_id, %conn_id, "Closing WebSocket connection due to persistent SignalHub fail-closed eviction (N18)");
+            break;
+        }
         let incoming = tokio::select! {
             biased;
-            _ = force_close.notified() => {
+            _ = wait_force_close(&mut force_close_rx) => {
                 tracing::warn!(%user_id, %conn_id, "Closing WebSocket connection due to SignalHub fail-closed eviction (N18)");
                 break;
             }
@@ -602,18 +630,27 @@ async fn handle_socket(
             Ok(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<SignalingMessage>(&text) {
                     Ok(msg) => {
-                        if handle_client_message(
-                            &state,
-                            &user_id,
-                            conn_id,
-                            peer_ip,
-                            behind_reverse_proxy,
-                            &tx,
-                            msg,
-                        )
-                        .await
-                        .is_break()
-                        {
+                        let handled = tokio::select! {
+                            biased;
+                            _ = wait_force_close(&mut force_close_rx) => {
+                                tracing::warn!(
+                                    %user_id,
+                                    %conn_id,
+                                    "Closing WebSocket connection evicted during active message handling (N18)"
+                                );
+                                ControlFlow::Break(())
+                            }
+                            flow = handle_client_message(
+                                &state,
+                                &user_id,
+                                conn_id,
+                                peer_ip,
+                                behind_reverse_proxy,
+                                &tx,
+                                msg,
+                            ) => flow,
+                        };
+                        if handled.is_break() {
                             tracing::warn!(
                                 %user_id,
                                 %conn_id,
@@ -812,6 +849,7 @@ async fn handle_client_message(
                     // committed between Phase 1's DB snapshot and Phase 2's bind is guaranteed
                     // to be delivered (zero concurrent-interleaving gap!).
                     let reconcile_now = Utc::now();
+                    let mut replayed_activated: HashSet<Uuid> = HashSet::new();
                     match state.db.list_active_hosted_assist_activations(
                         user_id,
                         &registered_device_id,
@@ -820,6 +858,7 @@ async fn handle_client_message(
                         Ok(activations) => {
                             let replay_count = activations.len();
                             for activation in activations {
+                                replayed_activated.insert(activation.session_id);
                                 if enqueue_signal_reliable(
                                     tx,
                                     Some(conn_id),
@@ -936,9 +975,59 @@ async fn handle_client_message(
                         .bind_device(user_id, conn_id, registered_device_id.clone())
                         .await;
 
-                    // Phase 3: Post-bind catch-up pagination pass for any revocation committed in
-                    // the window between Phase 1's DB snapshot and Phase 2's `bind_device` (N18).
+                    // Phase 3: Post-bind catch-up pass for BOTH newly activated hosted assist
+                    // sessions (N20) AND newly revoked sessions (N18) committed in the window
+                    // between Phase 1's DB snapshot and Phase 2's `bind_device`!
                     let catchup_now = Utc::now();
+                    match state.db.list_active_hosted_assist_activations(
+                        user_id,
+                        &registered_device_id,
+                        catchup_now,
+                    ) {
+                        Ok(activations) => {
+                            for activation in activations {
+                                if !replayed_activated.insert(activation.session_id) {
+                                    continue;
+                                }
+                                if enqueue_signal_reliable(
+                                    tx,
+                                    Some(conn_id),
+                                    SignalingMessage::AssistSessionActivated {
+                                        assist_id: activation.assist_id,
+                                        session_id: activation.session_id,
+                                        target_device_id: activation.target_device_id,
+                                        controller_device_id: activation.controller_device_id,
+                                        controller_spki_sha256: activation.controller_spki_sha256,
+                                        allowed_permissions: activation.allowed_permissions,
+                                        expires_at: activation.expires_at,
+                                    },
+                                    WS_RELIABLE_ENQUEUE_TIMEOUT,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    tracing::warn!(
+                                        %user_id,
+                                        %conn_id,
+                                        device_id = %registered_device_id,
+                                        "Aborting RegisterDevice: failed to reliably enqueue post-bind catch-up AssistSessionActivated (N20)"
+                                    );
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %user_id,
+                                %conn_id,
+                                device_id = %registered_device_id,
+                                error = %err,
+                                "Failed post-bind activation catch-up during RegisterDevice; closing connection (N20)"
+                            );
+                            return ControlFlow::Break(());
+                        }
+                    }
+
                     let mut catchup_cursor: Option<RevocationReplayCursor> = None;
                     let mut catchup_count = 0usize;
                     loop {

@@ -7756,14 +7756,15 @@ mod tests {
         let before_seq = engine.latest_revoked_session_seq();
         let mut lagged_rx = engine.subscribe();
 
-        // Emit target revocation followed by >1024 extra events so `lagged_rx` genuinely lags!
+        // Emit target revocation followed by 4,200 extra events (>4,096 journal cap!) so BOTH
+        // `lagged_rx` lags AND the bounded revocation journal genuinely wraps around!
         engine.record_and_broadcast_session_grant_revoked(
             sid_confirmed,
             local_dev.clone(),
             None,
             Some("offline replay burst".to_string()),
         );
-        for _ in 0..1100 {
+        for _ in 0..4200 {
             engine.record_and_broadcast_session_grant_revoked(
                 Uuid::new_v4(),
                 local_dev.clone(),

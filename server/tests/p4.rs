@@ -5219,8 +5219,9 @@ async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never
         "spki-7777777777777777777777777777777777777777777777777777777777777777";
 
     // Part A: Fail-closed live `send_critical_to_device_with_timeout` on a saturated outbound
-    // queue MUST NOT silently drop `SessionGrantRevoked` — if the client never drains, it evicts
-    // the connection and fires `force_close`!
+    // queue MUST NOT silently drop `SessionGrantRevoked` — even when eviction occurs BEFORE any
+    // waiter polls `force_close_rx` (e.g., while `handle_socket` is awaiting message handling!),
+    // persistent level-triggered cancellation MUST remain set and immediately break on read (N18)!
     {
         let (stalled_tx, _stalled_rx) = tokio::sync::mpsc::channel::<SignalingMessage>(1);
         stalled_tx
@@ -5229,7 +5230,7 @@ async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never
             })
             .expect("fill 1-slot channel");
         let stalled_conn = Uuid::new_v4();
-        let force_close = hub
+        let mut force_close_rx = hub
             .register_connection_with_close_notify(&alice.user.user_id, stalled_conn, stalled_tx)
             .await;
         hub.bind_device(
@@ -5239,13 +5240,9 @@ async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never
         )
         .await;
 
-        let close_waiter = tokio::spawn({
-            let fc = Arc::clone(&force_close);
-            async move {
-                fc.notified().await;
-            }
-        });
-        tokio::task::yield_now().await;
+        // Intentionally DO NOT spawn a waiter prior to eviction (simulating eviction occurring
+        // while `handle_socket` is busy inside `handle_client_message` outside its read select!).
+        assert!(!*force_close_rx.borrow());
 
         let delivered = hub
             .send_critical_to_device_with_timeout(
@@ -5261,10 +5258,12 @@ async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never
             )
             .await;
         assert_eq!(delivered, 0, "stalled undrained socket cannot accept frame");
-        tokio::time::timeout(Duration::from_secs(2), close_waiter)
-            .await
-            .expect("N18: stalled host socket MUST receive force_close when critical revocation cannot enqueue")
-            .unwrap();
+        assert!(
+            *force_close_rx.borrow(),
+            "N18: persistent watch cancellation MUST remain true even when no waiter was active during eviction!"
+        );
+        // Subsequent poll/borrow observes cancellation immediately without hanging.
+        let _ = force_close_rx.borrow_and_update();
         assert!(
             !hub.online_device_ids(&alice.user.user_id)
                 .await
@@ -5273,14 +5272,38 @@ async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never
         );
     }
 
-    // Part B: Concurrent live revocations interleaved DURING a heavy 200-row RegisterDevice
-    // reconciliation MUST ALL be delivered to the reconnecting host (0 escapes)!
+    // Part B + C (N18 + N20): Concurrent live revocations AND concurrent live assist redemption
+    // interleaved DURING a heavy 200-row RegisterDevice reconciliation MUST ALL reach the
+    // reconnecting host (0 escaped revocations AND 0 escaped activations)!
+    let bob = register_user(&http, &base_url, "w10-n20-bob@example.com", "Bob W10 N20").await;
     let mut ws_init = register_device_via_ws(
         &ws_url,
         &alice.access_token,
         sample_device(host_device_id, "W10 N18 Host", true),
     )
     .await;
+
+    // Create a valid assist ticket on the host before taking it offline; Bob will redeem it
+    // CONCURRENTLY while the host is running RegisterDevice (testing N20 post-bind activation catch-up)!
+    let assist_ticket: AssistCodeTicket = http
+        .post(format!("{base_url}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some(host_device_id.to_string()),
+            spki_sha256: Some(ctrl_spki.to_string()),
+            ttl_secs: Some(600),
+            allowed_permissions: Some(SessionPermission::view_only()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .expect("create assist ticket")
+        .error_for_status()
+        .expect("ticket status")
+        .json()
+        .await
+        .expect("ticket json");
+
     ws_init.close(None).await.unwrap();
     drop(ws_init);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -5360,18 +5383,55 @@ async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never
         }
     });
 
+    // Concurrently redeem the assist ticket via Bob while RegisterDevice is running!
+    let redeemer = tokio::spawn({
+        let http = http.clone();
+        let base_url = base_url.clone();
+        let token = bob.access_token.clone();
+        let nine = assist_ticket.nine_digit_code.clone();
+        let temp = assist_ticket.temp_code.clone();
+        async move {
+            let redeemed: AssistRedeemResponse = http
+                .post(format!("{base_url}/api/v1/assist/redeem"))
+                .bearer_auth(&token)
+                .json(&AssistRedeemRequest {
+                    nine_digit_code: nine,
+                    temp_code: temp,
+                    controller_device_id: "bob-ctrl-n20".to_string(),
+                    controller_spki_sha256: ctrl_spki.to_string(),
+                    controller_name: "Bob N20".to_string(),
+                })
+                .send()
+                .await
+                .expect("redeem concurrent assist")
+                .error_for_status()
+                .expect("redeem status")
+                .json()
+                .await
+                .expect("redeem json");
+            redeemed.grant.session_id
+        }
+    });
+
     let register_json = serde_json::to_string(&SignalingMessage::RegisterDevice {
         device: sample_device(host_device_id, "W10 N18 Host", true),
     })
     .unwrap();
     ws_re.send(Message::Text(register_json.into())).await.unwrap();
 
+    let expected_activated_sid = redeemer.await.unwrap();
     let mut received: HashSet<Uuid> = HashSet::new();
+    let mut saw_concurrent_activation = false;
     let drain_all = async {
-        while received.len() < expected_revoked.len() {
+        while received.len() < expected_revoked.len() || !saw_concurrent_activation {
             match recv_signal(&mut ws_re).await {
                 SignalingMessage::SessionGrantRevoked { session_id, .. } => {
                     received.insert(session_id);
+                }
+                SignalingMessage::AssistSessionActivated { session_id, .. } => {
+                    if session_id == expected_activated_sid {
+                        saw_concurrent_activation = true;
+                    }
                 }
                 SignalingMessage::DeviceStateUpdated { .. }
                 | SignalingMessage::Snapshot { .. } => {}
@@ -5381,9 +5441,13 @@ async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never
     };
     tokio::time::timeout(Duration::from_secs(15), drain_all)
         .await
-        .expect("N18 VIOLATED: timed out waiting for all 220 pre+concurrent SessionGrantRevoked frames");
+        .expect("N18+N20 VIOLATED: timed out waiting for all 220 revocations + concurrent AssistSessionActivated");
     revoker.await.unwrap();
 
+    assert!(
+        saw_concurrent_activation,
+        "N20 VIOLATED: concurrently redeemed AssistSessionActivated MUST reach reconnecting host"
+    );
     assert_eq!(
         received, expected_revoked,
         "N18 VIOLATED: every single pre-existing AND concurrently interleaved revocation MUST reach the host"

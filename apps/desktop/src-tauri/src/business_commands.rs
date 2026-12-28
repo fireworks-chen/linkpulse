@@ -1435,6 +1435,31 @@ impl DesktopTransferCoordinator {
     }
 
     /// Targeted session-scoped cancellation (I16): cancels ONLY transfers bound to `session_id`
+    /// Returns all active `originating_session_id` and `transport_session_id` values across
+    /// non-terminal transfers so C13 journal-wraparound recovery sweeps independent transfers too.
+    pub(crate) fn active_session_ids(&self) -> Vec<Uuid> {
+        let guard = self
+            .inner
+            .records
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: HashSet<Uuid> = HashSet::new();
+        for r in guard.iter() {
+            if matches!(
+                r.item.state,
+                TransferState::Pending | TransferState::Active | TransferState::Paused
+            ) {
+                if let Some(sid) = r.originating_session_id.filter(|s| !s.is_nil()) {
+                    out.insert(sid);
+                }
+                if let Some(sid) = r.transport_session_id.filter(|s| !s.is_nil()) {
+                    out.insert(sid);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// via EITHER `originating_session_id` (assist/media session) OR `transport_session_id`
     /// (`:48191` bus session), NEVER touching independent transfers belonging to other sessions!
     pub(crate) fn cancel_for_session(&self, session_id: Uuid, reason: &str) -> usize {
@@ -2325,6 +2350,14 @@ impl DesktopTerminalManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&terminal_id)
+    }
+
+    pub(crate) fn active_bus_session_ids(&self) -> Vec<Uuid> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter_map(|s| s.bus_session_id.filter(|id| !id.is_nil()))
+            .collect()
     }
 
     pub(crate) async fn close_sessions_for_bus_session(&self, bus_session_id: Uuid) {
@@ -3242,6 +3275,14 @@ impl DesktopPortForwardManager {
         Ok(())
     }
 
+    pub(crate) fn active_bus_session_ids(&self) -> Vec<Uuid> {
+        let guard = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter_map(|t| t.bus_session_id.filter(|id| !id.is_nil()))
+            .collect()
+    }
+
     pub(crate) async fn shutdown_for_bus_session(&self, bus_session_id: Uuid) {
         let victims: Vec<ActivePeerForwardTunnel> = {
             let mut guard = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
@@ -4135,17 +4176,16 @@ impl DesktopClipboardManager {
                                                         .await
                                                     {
                                                         // N17: `build_validated_record` errors may include local
-                                                        // `path.display()`. Log locally and send ONLY a sanitized
-                                                        // wire-safe reason in `ClipboardMessage::Ack`!
+                                                        // `path.display()`. Log locally ONLY and return a fixed,
+                                                        // wire-safe rejection message in `ClipboardMessage::Ack`!
                                                         tracing::warn!(
                                                             %transfer_id,
                                                             error = %err,
                                                             "Inbound clipboard FileRequest enqueue failed"
                                                         );
                                                         enqueue_err = Some(
-                                                            sanitize_clipboard_ack_reason(
-                                                                &err.to_string(),
-                                                            ),
+                                                            "入队本地剪贴板文件发送失败：目标文件不可用或传输队列拒绝"
+                                                                .to_string(),
                                                         );
                                                         break;
                                                     }
@@ -4456,6 +4496,14 @@ impl DesktopClipboardManager {
         Ok(true)
     }
 
+    pub(crate) fn active_bus_session_ids(&self) -> Vec<Uuid> {
+        let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter_map(|s| s.bus_session_id.filter(|id| !id.is_nil()))
+            .collect()
+    }
+
     pub(crate) fn close_for_bus_session(&self, bus_session_id: Uuid) {
         let keys: Vec<String> = {
             let mut guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
@@ -4558,9 +4606,11 @@ async fn request_clipboard_files_and_enqueue(
     Ok(items)
 }
 
-/// Sanitizes any wire-facing `ClipboardMessage::Ack` rejection reason so absolute local paths
-/// (Windows drive letters, UNC prefixes, POSIX `/Users/`/`/home/`/`/tmp/`/`/var/`, or raw OS
-/// error payloads containing host filesystem paths) are NEVER disclosed over `:48191` (N17).
+/// Defense-in-depth wire sanitizer for `ClipboardMessage::Ack` rejection reasons (N17).
+///
+/// Rejects ANY path separator (`/` or `\`), Windows drive designator (`C:`), or raw OS error
+/// string unconditionally (no finite directory-prefix blacklist!) so local filesystem paths on
+/// any OS (`/Volumes/...`, `/mnt/...`, `/data/...`, `C:\...`, UNC) can NEVER leak over `:48191`.
 fn sanitize_clipboard_ack_reason(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4573,23 +4623,12 @@ fn sanitize_clipboard_ack_reason(raw: &str) -> String {
         .any(|(i, w)| {
             w[0].is_ascii_alphabetic()
                 && w[1] == b':'
-                && (i == 0
-                    || !trimmed.as_bytes()[i - 1].is_ascii_alphanumeric())
-                && trimmed
-                    .as_bytes()
-                    .get(i + 2)
-                    .is_some_and(|next| *next == b'\\' || *next == b'/')
+                && (i == 0 || !trimmed.as_bytes()[i - 1].is_ascii_alphanumeric())
         });
     let has_path_leak = has_windows_drive
-        || trimmed.contains("\\\\")
         || trimmed.contains('\\')
-        || trimmed.contains("/Users/")
-        || trimmed.contains("/home/")
-        || trimmed.contains("/tmp/")
-        || trimmed.contains("/var/")
-        || trimmed.contains("/private/")
-        || trimmed.contains("/etc/")
-        || trimmed.contains("os error");
+        || trimmed.contains('/')
+        || trimmed.to_ascii_lowercase().contains("os error");
     if has_path_leak {
         "入队本地剪贴板文件发送失败：目标文件不可用、类型不符或无访问权限".to_string()
     } else {
@@ -5168,6 +5207,51 @@ impl DesktopAssistManager {
         );
     }
 
+    /// Returns ALL session IDs currently tracked across `live_hosted_sessions`, `tickets`,
+    /// `redeemed_grants_by_target`, `assist_bus_handles`, and `tracked_child_bus_sessions` so
+    /// C13 journal-wraparound recovery never misses any parent or secondary child session!
+    pub(crate) fn all_tracked_session_ids(&self) -> Vec<(Uuid, Option<Uuid>)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_sid: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+        for (sid, s) in &guard.live_hosted_sessions {
+            if !sid.is_nil() {
+                by_sid.insert(*sid, Some(s.assist_id));
+            }
+        }
+        for (assist_id, t) in &guard.tickets {
+            if let Some(sid) = t.redeemed_session_id.filter(|s| !s.is_nil()) {
+                by_sid.entry(sid).or_insert(Some(*assist_id));
+            }
+        }
+        for entry in guard.redeemed_grants_by_target.values() {
+            let sid = entry.response.grant.session_id;
+            if !sid.is_nil() {
+                by_sid.entry(sid).or_insert(Some(entry.response.assist_id));
+            }
+        }
+        for (parent_sid, handles) in &guard.assist_bus_handles {
+            if !parent_sid.is_nil() {
+                by_sid.entry(*parent_sid).or_insert(None);
+            }
+            for h in handles {
+                if !h.bus_session_id.is_nil() {
+                    by_sid.entry(h.bus_session_id).or_insert(None);
+                }
+            }
+        }
+        for (parent_sid, children) in &guard.tracked_child_bus_sessions {
+            if !parent_sid.is_nil() {
+                by_sid.entry(*parent_sid).or_insert(None);
+            }
+            for child_sid in children.keys() {
+                if !child_sid.is_nil() {
+                    by_sid.entry(*child_sid).or_insert(None);
+                }
+            }
+        }
+        by_sid.into_iter().collect()
+    }
+
     /// Removes a stale/rejected hosted assist activation record for `session_id` so subsequent
     /// `refresh_live_send_float_gate` passes can NEVER restore a rejected grant (I18).
     pub(crate) fn invalidate_hosted_session(&self, session_id: Uuid) -> bool {
@@ -5240,7 +5324,9 @@ impl DesktopAssistManager {
         };
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.live_hosted_sessions.retain(|_, s| s.expires_at > now);
+        // N19: NEVER silently drop expired hosted records here before `reap_expired` runs!
+        // Expiry cleanup is owned exclusively by the teardown-producing reaper so confirmed
+        // hosted media sessions always receive targeted disconnection when they expire.
         if let Some(entry) = guard.tickets.get_mut(&assist_id) {
             entry.redeemed = true;
             entry.redeemed_session_id = Some(session_id);
@@ -7923,21 +8009,54 @@ impl BusinessRuntime {
             .await;
         }
         let local_device_id = engine.local_host_state().device_id;
-        let remaining_hosted: Vec<(Uuid, Uuid)> = shared
-            .assist
-            .active_hosted_sessions(Utc::now())
-            .into_iter()
-            .filter(|s| !handled.contains(&s.session_id) && engine.is_session_revoked(s.session_id))
-            .map(|s| (s.session_id, s.assist_id))
-            .collect();
-        for (sid, assist_id) in remaining_hosted {
+        // C13 wraparound-complete fallback sweep: enumerate ALL tracked session IDs across
+        // hosted assists, redeemed grants, tracked secondary children, terminals, port forwards,
+        // clipboard subscriptions, active transfers, send-float, and active streaming so even
+        // after >4,096 journal wraparound no revoked session can escape desktop teardown!
+        let mut fallback_candidates: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+        for (sid, assist_id) in shared.assist.all_tracked_session_ids() {
+            fallback_candidates.entry(sid).or_insert(assist_id);
+        }
+        for sid in shared.terminals.active_bus_session_ids() {
+            fallback_candidates.entry(sid).or_insert(None);
+        }
+        for sid in shared.port_forwards.active_bus_session_ids() {
+            fallback_candidates.entry(sid).or_insert(None);
+        }
+        for sid in shared.clipboard.active_bus_session_ids() {
+            fallback_candidates.entry(sid).or_insert(None);
+        }
+        for sid in shared.transfers.active_session_ids() {
+            fallback_candidates.entry(sid).or_insert(None);
+        }
+        if let Some(sid) = shared.send_float.gate_state().session_id.filter(|s| !s.is_nil()) {
+            fallback_candidates.entry(sid).or_insert(None);
+        }
+        let active_stream_sid = {
+            let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .and_then(|b| b.streaming.upgrade())
+                .and_then(|st| st.active_descriptor())
+                .map(|d| d.session_id)
+                .filter(|s| !s.is_nil())
+        };
+        if let Some(sid) = active_stream_sid {
+            fallback_candidates.entry(sid).or_insert(None);
+        }
+
+        for (sid, assist_id) in fallback_candidates {
+            if handled.contains(&sid) || !engine.is_session_revoked(sid) {
+                continue;
+            }
+            handled.insert(sid);
             Self::handle_engine_event_for_runtime(
                 shared,
                 engine,
                 EngineEvent::SessionGrantRevoked {
                     session_id: sid,
                     target_device_id: local_device_id.clone(),
-                    assist_id: Some(assist_id),
+                    assist_id,
                     reason: Some("会话授权已在广播拥塞期间撤销，已自动补全清理".to_string()),
                 },
             )
@@ -21579,6 +21698,20 @@ mod tests {
         assert!(!sanitized_posix.contains(sentinel));
         assert!(!sanitized_posix.contains("/Users/"));
 
+        // Unlisted POSIX mount roots (`/Volumes/...`, `/mnt/...`, `/data/...`) WITHOUT "os error"
+        // (matching `build_validated_record` format) MUST ALSO be stripped!
+        for custom_mount in [
+            format!("待上传本地文件不存在: /Volumes/{sentinel}/archive.bin"),
+            format!("待上传路径不是普通文件: /mnt/{sentinel}/secret.dat"),
+            format!("待上传本地文件不存在: /data/private/{sentinel}/dump.tar"),
+        ] {
+            let cleaned = sanitize_clipboard_ack_reason(&custom_mount);
+            assert!(
+                !cleaned.contains(sentinel) && !cleaned.contains('/'),
+                "N17 violation: unlisted POSIX mount leaked through sanitizer: {cleaned}"
+            );
+        }
+
         // 2. Live inbound `ClipboardMessage::FileRequest` on `DesktopClipboardManager` where the
         //    offered file inside `dir` (containing `sentinel`) disappears BEFORE the peer requests it!
         let secret_file = dir.join("disappearing.txt");
@@ -21823,16 +21956,42 @@ mod tests {
             None,
         ));
 
-        // 3. When `expires_at` arrives, expiry reaper MUST fire targeted disconnect_session!
-        let reaped =
-            reap_expired_assist_sessions(&runtime.reaper_shared, exp + ChronoDuration::seconds(2))
-                .await;
-        assert_eq!(reaped, 1, "N19: expiry reaper MUST reap preserved hosted activation at expires_at");
+        // 3. After `sid` expires (and BEFORE the reaper runs!), a SECOND activation `sid_2`
+        //    arrives and is recorded. Recording `sid_2` MUST NOT silently discard expired `sid`
+        //    before `reap_expired_assist_sessions` produces its targeted media disconnect (N19)!
+        let after_exp = exp + ChronoDuration::seconds(2);
+        let sid_2 = Uuid::new_v4();
+        let other_spki =
+            "spki-9292929292929292929292929292929292929292929292929292929292929292".to_string();
+        assert!(runtime
+            .assist
+            .record_activated_hosted_session(
+                Uuid::new_v4(),
+                sid_2,
+                local_dev.clone(),
+                "ctrl-n19-second".to_string(),
+                other_spki,
+                SessionPermission::view_only(),
+                after_exp + ChronoDuration::minutes(5),
+                after_exp,
+            )
+            .is_some());
+
+        // 4. Now the expiry reaper runs at `after_exp` -> MUST STILL reap `sid` and invoke
+        //    targeted `disconnect_session` while keeping `sid_2` alive!
+        let reaped = reap_expired_assist_sessions(&runtime.reaper_shared, after_exp).await;
+        assert_eq!(
+            reaped, 1,
+            "N19: intervening activation MUST NOT discard expired hosted session before reaper tears it down"
+        );
         assert_eq!(
             hc.disconnects.lock().unwrap().as_slice(),
             &[Some("eng-n19-uuid".to_string())],
-            "N19: expiry reaper MUST disconnect confirmed media session at expires_at"
+            "N19: expiry reaper MUST disconnect confirmed media session even after intervening activation"
         );
+        let remaining = runtime.assist.active_hosted_sessions(after_exp);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id, sid_2);
 
         engine.shutdown().await;
         drop(runtime);
@@ -22098,6 +22257,7 @@ mod tests {
         );
 
         let sid = Uuid::new_v4();
+        let sid_independent_transfer = Uuid::new_v4();
         let assist_id = Uuid::new_v4();
         let local_dev = engine.local_host_state().device_id;
         let spki = "spki-c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c";
@@ -22113,17 +22273,48 @@ mod tests {
         );
         assert_eq!(runtime.assist.active_hosted_sessions(Utc::now()).len(), 1);
 
+        // Also enqueue an independent transfer bound ONLY to `sid_independent_transfer` (no hosted
+        // assist entry!) so we verify journal wraparound (>4,096 entries) STILL cancels it!
+        let sample_file = dir.join("c13_wrap_transfer.bin");
+        fs::write(&sample_file, b"wraparound transfer payload").unwrap();
+        let queued = runtime
+            .transfers
+            .enqueue_for_peer_with_session(
+                "remote-peer-c13-wrap".to_string(),
+                Some(sid_independent_transfer),
+                TransferRequest {
+                    transfer_id: Uuid::new_v4(),
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: sample_file.to_string_lossy().to_string(),
+                    remote_dir: "uploads".to_string(),
+                    conflict_policy: ConflictPolicy::Rename,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue independent transfer");
+
         let before_seq = engine.latest_revoked_session_seq();
         let mut lagged_rx = engine.subscribe();
 
-        // Emit revocation + 1100 extra events to guarantee `RecvError::Lagged` on `lagged_rx`!
+        // Emit BOTH target revocations followed by 4,200 extra revocations (>4,096 journal cap!)
+        // so BOTH the broadcast channel lags AND the bounded journal wraps around!
         engine.record_and_broadcast_session_grant_revoked(
             sid,
             local_dev.clone(),
             Some(assist_id),
             Some("lagged revocation".to_string()),
         );
-        for _ in 0..1100 {
+        engine.record_and_broadcast_session_grant_revoked(
+            sid_independent_transfer,
+            local_dev.clone(),
+            None,
+            Some("wraparound transfer revocation".to_string()),
+        );
+        for _ in 0..4200 {
             engine.record_and_broadcast_session_grant_revoked(
                 Uuid::new_v4(),
                 local_dev.clone(),
@@ -22145,7 +22336,18 @@ mod tests {
         assert!(after_seq > before_seq);
         assert!(
             runtime.assist.active_hosted_sessions(Utc::now()).is_empty(),
-            "C13: lagged BusinessRuntime consumer MUST recover missed revocation and purge hosted assist!"
+            "C13: lagged BusinessRuntime consumer MUST recover missed revocation even after >4096 journal wraparound!"
+        );
+        let transfer_after = runtime
+            .transfers
+            .list_queue(Some("remote-peer-c13-wrap"))
+            .into_iter()
+            .find(|t| t.transfer_id == queued.transfer_id)
+            .expect("transfer record exists");
+        assert_eq!(
+            transfer_after.state,
+            TransferState::Cancelled,
+            "C13: journal-wraparound fallback sweep MUST cancel independent transfers bound to revoked sessions!"
         );
 
         engine.shutdown().await;
