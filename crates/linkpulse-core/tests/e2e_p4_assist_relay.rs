@@ -2122,6 +2122,7 @@ async fn e2e_relay_ticket_bus_mtls_route_switching_spki_continuity_lease_drop_an
     ));
 
     let transport = P2pRelayTransport::default()
+        .with_trusted_server_url(http_base.clone())
         .with_ticket_provider(Arc::clone(&ticket_provider) as Arc<dyn RelayTicketProvider>)
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
@@ -2521,6 +2522,7 @@ async fn e2e_relay_ticket_bus_mtls_route_switching_spki_continuity_lease_drop_an
         &relay_srv,
     ));
     let bob_transport = P2pRelayTransport::default()
+        .with_trusted_server_url(http_base.clone())
         .with_ticket_provider(Arc::clone(&bob_provider) as Arc<dyn RelayTicketProvider>)
         .with_expected_server_spki(host_id.spki_sha256.clone())
         .with_controller_spki(client_id.spki_sha256.clone());
@@ -2671,6 +2673,7 @@ async fn e2e_i15_relay_rejects_unauthenticated_spki_mismatch_and_terminates_at_m
     );
     let transport = Arc::new(
         P2pRelayTransport::default()
+            .with_trusted_server_url(http_base.clone())
             .with_ticket_provider(Arc::clone(&provider) as Arc<dyn RelayTicketProvider>)
             .with_expected_server_spki(host_id.spki_sha256.clone())
             .with_controller_spki(client_id.spki_sha256.clone()),

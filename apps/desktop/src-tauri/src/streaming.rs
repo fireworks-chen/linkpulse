@@ -2954,6 +2954,7 @@ pub(crate) struct VerifiedConsumedGrant {
     /// True when this single-use grant token was consumed by media startup (`streaming.rs`),
     /// signaling `:48191` tool authorization to request a fresh scoped tool-only grant instead of
     /// attempting to double-consume the spent single-use assist token (C12).
+    #[allow(dead_code)]
     pub(crate) consumed_by_media: bool,
 }
 

@@ -1432,11 +1432,12 @@ fn extract_relay_tunnel_credentials(
 /// [`RELAY_TUNNEL_PATH`] (`"/api/v1/relay/tunnel"`), which hosts and controllers resolve
 /// exclusively against their own already-configured trusted `server_url` origin.
 fn resolve_relay_tunnel_url() -> String {
-    for env_key in [
-        "LINKPULSE_RELAY_URL",
-        "LINKPULSE_PUBLIC_URL",
-        "LINKPULSE_SERVER_URL",
-    ] {
+    if let Ok(raw_relay) = std::env::var("LINKPULSE_RELAY_URL") {
+        if let Some(url) = build_explicit_relay_url(&raw_relay) {
+            return url;
+        }
+    }
+    for env_key in ["LINKPULSE_PUBLIC_URL", "LINKPULSE_SERVER_URL"] {
         if let Ok(base) = std::env::var(env_key) {
             if let Some(url) = build_ws_tunnel_url_from_base(&base) {
                 return url;
@@ -1445,6 +1446,34 @@ fn resolve_relay_tunnel_url() -> String {
     }
 
     RELAY_TUNNEL_PATH.to_string()
+}
+
+fn build_explicit_relay_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("lprelay://") {
+        if rest.is_empty()
+            || rest.contains('/')
+            || rest.contains('\\')
+            || rest.contains('@')
+            || rest.contains('?')
+            || rest.contains('#')
+            || rest.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        // Require explicit host:port authority for dedicated LP-RELAY-V1 relay nodes.
+        let port_sep = rest.rfind(':')?;
+        let host = &rest[..port_sep];
+        let port: u16 = rest[port_sep + 1..].parse().ok()?;
+        if host.is_empty() || port == 0 {
+            return None;
+        }
+        return Some(format!("lprelay://{host}:{port}"));
+    }
+    build_ws_tunnel_url_from_base(trimmed)
 }
 
 fn build_ws_tunnel_url_from_base(raw: &str) -> Option<String> {

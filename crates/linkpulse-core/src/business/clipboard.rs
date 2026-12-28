@@ -11,6 +11,7 @@ use linkpulse_proto::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use tokio::time::{interval, MissedTickBehavior};
 use uuid::Uuid;
 
@@ -483,6 +484,7 @@ struct SessionClipboardState {
     remote_file_offers: HashMap<String, RemoteFileOfferEntry>,
     pending_remote_files: Vec<ClipboardFileDescriptor>,
     local_file_offers: HashMap<String, LocalFileOfferEntry>,
+    pending_outbound_frames: VecDeque<ClipboardMessage>,
 }
 
 impl SessionClipboardState {
@@ -494,6 +496,7 @@ impl SessionClipboardState {
             remote_file_offers: HashMap::new(),
             pending_remote_files: Vec::new(),
             local_file_offers: HashMap::new(),
+            pending_outbound_frames: VecDeque::new(),
         }
     }
 
@@ -574,6 +577,7 @@ pub struct ClipboardModule {
     config: ClipboardConfig,
     enabled: Arc<AtomicBool>,
     state: Mutex<ClipboardRuntimeState>,
+    outbound_notify: Arc<Notify>,
 }
 
 impl Default for ClipboardModule {
@@ -595,6 +599,7 @@ impl ClipboardModule {
             config,
             enabled: Arc::new(AtomicBool::new(initial_enabled)),
             state: Mutex::new(ClipboardRuntimeState::new(local_device_id)),
+            outbound_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -877,6 +882,37 @@ impl ClipboardModule {
             seq,
             files: descriptors,
         })
+    }
+
+    /// Replaces the local offered file set strictly for `owner` `(peer_spki_sha256, session_id)`,
+    /// enqueues the resulting `ClipboardMessage::FileOffer` for immediate live outbound delivery
+    /// over that session's `:48191` `Clipboard` stream, and notifies active stream handlers (I09).
+    pub fn publish_local_file_offer(
+        &self,
+        owner: &ClipboardSessionKey,
+        files: Vec<(ClipboardFileDescriptor, String)>,
+    ) -> Result<ClipboardMessage, FoundationError> {
+        let msg = self.build_local_file_offer(owner, files)?;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let session = state.session_mut(owner);
+            // Keep at most the latest 16 pending outbound frames (drop stale FileOffers first).
+            while session.pending_outbound_frames.len() >= 16 {
+                session.pending_outbound_frames.pop_front();
+            }
+            session.pending_outbound_frames.push_back(msg.clone());
+        }
+        self.outbound_notify.notify_waiters();
+        Ok(msg)
+    }
+
+    fn take_pending_outbound_frames(&self, owner: &ClipboardSessionKey) -> Vec<ClipboardMessage> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sessions
+            .get_mut(owner)
+            .map(|session| session.pending_outbound_frames.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// Hands off previously recorded remote `FileOffer` descriptors owned by `ctx`'s
@@ -1458,10 +1494,25 @@ impl BusinessModule for ClipboardModule {
         };
 
         let allow_read = ctx.effective_permissions.tools.clipboard_read;
+        let allow_file_offer_push = allow_read && ctx.effective_permissions.tools.file_download;
         let mut poll_tick = interval(self.config.poll_interval);
         poll_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
+            if allow_file_offer_push && self.is_enabled() {
+                for frame in self.take_pending_outbound_frames(&session_key) {
+                    stream.send(BusFrame::Clipboard(frame)).await?;
+                }
+            }
+            let notified = self.outbound_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if allow_file_offer_push && self.is_enabled() {
+                for frame in self.take_pending_outbound_frames(&session_key) {
+                    stream.send(BusFrame::Clipboard(frame)).await?;
+                }
+            }
+
             tokio::select! {
                 biased;
                 _ = ctx.cancelled() => {
@@ -1469,6 +1520,9 @@ impl BusinessModule for ClipboardModule {
                     return Err(FoundationError::Revoked(
                         "剪贴板同步会话已断开或撤销".to_string(),
                     ));
+                }
+                _ = &mut notified, if allow_file_offer_push => {
+                    // Top of loop drains and sends pending outbound FileOffer frames.
                 }
                 maybe_frame = stream.recv() => {
                     let Some(frame) = maybe_frame else {

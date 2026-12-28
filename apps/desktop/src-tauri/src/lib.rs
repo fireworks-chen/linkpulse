@@ -454,13 +454,20 @@ async fn handle_account_identity_transition(
         }
     }
 
-    // 4. Drain remaining cached redeemed/consumed assist grants and collect both primary &
-    //    secondary `bus_session_id`s so every open tool stream and transfer is terminated.
+    // 4. Drain remaining cached redeemed/consumed assist grants and collect primary + ALL
+    //    secondary `bus_session_id`s so every open tool stream and transfer is terminated (N06).
     let far_future = Utc::now() + chrono::Duration::days(3650);
     for exp in business.assist.reap_expired(far_future) {
         streaming.remove_redeemed_assist_grant(exp.assist_id, exp.session_id);
         if let Some(sid) = exp.session_id {
             push_sid(&mut sids_to_close, sid, exp.controller_spki_sha256.clone());
+        }
+        for sec_sid in &exp.secondary_bus_session_ids {
+            push_sid(
+                &mut sids_to_close,
+                *sec_sid,
+                exp.controller_spki_sha256.clone(),
+            );
         }
         if let Some(sec_sid) = exp.secondary_bus_session_id {
             push_sid(&mut sids_to_close, sec_sid, exp.controller_spki_sha256);
@@ -479,10 +486,7 @@ async fn handle_account_identity_transition(
     while idx < sids_to_close.len() {
         let (sid, spki) = sids_to_close[idx].clone();
         idx += 1;
-        if let Some(secondary) = business
-            .assist
-            .remove_cached_assist_bus_handle_with_secondary(sid)
-        {
+        for secondary in business.assist.remove_all_cached_assist_bus_handles(sid) {
             push_sid(&mut sids_to_close, secondary, spki.clone());
         }
         business.terminals.close_sessions_for_bus_session(sid).await;
@@ -6487,11 +6491,17 @@ mod tests {
 
         let sid_assist = Uuid::new_v4();
         let sid_secondary_bus = Uuid::new_v4();
+        let sid_secondary_bus_2 = Uuid::new_v4();
         assert_ne!(sid_assist, sid_secondary_bus);
+        assert_ne!(sid_secondary_bus, sid_secondary_bus_2);
 
         let perms = SessionPermission::tools_only(ToolPermission {
             terminal: true,
             file_upload: true,
+            ..ToolPermission::none()
+        });
+        let perms_port = SessionPermission::tools_only(ToolPermission {
+            port_mapping: true,
             ..ToolPermission::none()
         });
         let redeemed_resp = AssistRedeemResponse {
@@ -6514,8 +6524,8 @@ mod tests {
             .store_redeemed_grant_for_account(Some("user-acct-a"), redeemed_resp.clone());
         stream_ctrl.store_redeemed_assist_grant_for_account(Some("user-acct-a"), redeemed_resp);
 
-        // Seed a cached AuthorizedBusHandle keyed by `sid_assist` whose active tool bus session is
-        // the DISTINCT secondary `sid_secondary_bus` (C12 media-first -> secondary tool grant).
+        // Seed TWO cached AuthorizedBusHandles keyed by `sid_assist` with DISTINCT secondary child
+        // bus session IDs (C12 + N06 multi-handle secondary tool grants).
         let lease_dropped = business
             .assist
             .test_seed_cached_assist_bus_handle(
@@ -6527,8 +6537,20 @@ mod tests {
                 Utc::now() + chrono::Duration::minutes(10),
             )
             .await;
-        assert_eq!(business.assist.cached_assist_bus_handle_count(), 1);
+        let lease_dropped_2 = business
+            .assist
+            .test_seed_cached_assist_bus_handle(
+                Some("user-acct-a"),
+                sid_assist,
+                sid_secondary_bus_2,
+                "remote-host-sec",
+                perms_port,
+                Utc::now() + chrono::Duration::minutes(10),
+            )
+            .await;
+        assert_eq!(business.assist.cached_assist_bus_handle_count(), 2);
         assert!(!lease_dropped.load(Ordering::SeqCst));
+        assert!(!lease_dropped_2.load(Ordering::SeqCst));
 
         // Enqueue a transfer bound to `sid_secondary_bus` via transport_session_id so we verify
         // logout tears down tools/transfers attached to the secondary bus session too!
@@ -6580,7 +6602,11 @@ mod tests {
         );
         assert!(
             lease_dropped.load(Ordering::SeqCst),
-            "N06: logout MUST drop underlying RouteLease of cached AuthorizedBusHandle"
+            "N06: logout MUST drop underlying RouteLease of first cached AuthorizedBusHandle"
+        );
+        assert!(
+            lease_dropped_2.load(Ordering::SeqCst),
+            "N06: logout MUST drop underlying RouteLease of second cached AuthorizedBusHandle"
         );
 
         let transfer_after = business
@@ -6595,9 +6621,9 @@ mod tests {
             "N06: logout MUST cancel transfers bound to secondary bus_session_id"
         );
 
-        // BOTH `sid_assist` AND `sid_secondary_bus` MUST be revoked in SessionAuthority!
+        // `sid_assist` AND BOTH secondary child bus session IDs MUST be revoked in SessionAuthority!
         let local_id = engine.local_host_state().device_id;
-        for sid in [sid_assist, sid_secondary_bus] {
+        for sid in [sid_assist, sid_secondary_bus, sid_secondary_bus_2] {
             let auth_res = engine
                 .session_authority()
                 .authorize(SessionAuthRequest {

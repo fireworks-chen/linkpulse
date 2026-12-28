@@ -1459,21 +1459,34 @@ impl HostInboundTransferSink {
     }
 }
 
-#[async_trait::async_trait]
 impl TransferSink for HostInboundTransferSink {
-    async fn enqueue(&self, req: TransferRequest) -> Result<TransferItem, FoundationError> {
-        self.core_manager().enqueue(req).await
+    fn enqueue<'life0, 'async_trait>(
+        &'life0 self,
+        req: TransferRequest,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<TransferItem, FoundationError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.core_manager().enqueue(req).await })
     }
 
-    async fn enqueue_for_session(
-        &self,
+    fn enqueue_for_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
         req: TransferRequest,
         session_id: Uuid,
-        peer_spki_sha256: &str,
-    ) -> Result<TransferItem, FoundationError> {
-        self.core_manager()
-            .enqueue_for_session(req, session_id, peer_spki_sha256)
-            .await
+        peer_spki_sha256: &'life1 str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<TransferItem, FoundationError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.core_manager()
+                .enqueue_for_session(req, session_id, peer_spki_sha256)
+                .await
+        })
     }
 }
 
@@ -1482,94 +1495,111 @@ impl TransferSink for HostInboundTransferSink {
 ///   ALWAYS require an active connected peer context (`active_drop`) and `file_upload_granted == true`!
 /// - Host-side inbound `ClipboardFile` downloads (`TransferDirection::Download`) dispatch directly
 ///   through the ONE shared core [`TransferManager`] without requiring an outbound active GPU window!
-#[async_trait::async_trait]
 impl TransferSink for DesktopTransferCoordinator {
-    async fn enqueue(&self, req: TransferRequest) -> Result<TransferItem, FoundationError> {
-        let active_ctx = self
-            .inner
-            .active_drop
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        match active_ctx {
-            Some(ctx) => {
-                if req.direction == TransferDirection::Upload && !ctx.file_upload_granted {
-                    return Err(FoundationError::Unauthorized(
-                        "当前远程会话未授予文件上传权限 (file_upload)，拒绝拖拽上传".to_string(),
-                    ));
+    fn enqueue<'life0, 'async_trait>(
+        &'life0 self,
+        req: TransferRequest,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<TransferItem, FoundationError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let active_ctx = self
+                .inner
+                .active_drop
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match active_ctx {
+                Some(ctx) => {
+                    if req.direction == TransferDirection::Upload && !ctx.file_upload_granted {
+                        return Err(FoundationError::Unauthorized(
+                            "当前远程会话未授予文件上传权限 (file_upload)，拒绝拖拽上传"
+                                .to_string(),
+                        ));
+                    }
+                    self.enqueue_for_peer_with_session(
+                        ctx.target_device_id,
+                        Some(ctx.session_id),
+                        req,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
                 }
-                self.enqueue_for_peer_with_session(
-                    ctx.target_device_id,
-                    Some(ctx.session_id),
-                    req,
-                    None,
-                    None,
-                    None,
-                )
-                .await
-            }
-            None => {
-                if req.source_kind == TransferSourceKind::ClipboardFile
-                    && req.direction == TransferDirection::Download
-                {
-                    let manager = self.current_core_manager();
-                    return manager.enqueue(req).await;
+                None => {
+                    if req.source_kind == TransferSourceKind::ClipboardFile
+                        && req.direction == TransferDirection::Download
+                    {
+                        let manager = self.current_core_manager();
+                        return manager.enqueue(req).await;
+                    }
+                    Err(FoundationError::Unauthorized(
+                        "当前无活跃已连接的远程会话，拒绝无目标入队文件传输".to_string(),
+                    ))
                 }
-                Err(FoundationError::Unauthorized(
-                    "当前无活跃已连接的远程会话，拒绝无目标入队文件传输".to_string(),
-                ))
             }
-        }
+        })
     }
 
-    async fn enqueue_for_session(
-        &self,
+    fn enqueue_for_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
         req: TransferRequest,
         session_id: Uuid,
-        peer_spki_sha256: &str,
-    ) -> Result<TransferItem, FoundationError> {
-        // Host-side inbound `ClipboardFile` handoffs bind directly to `(session_id, peer_spki_sha256)`
-        // on the ONE shared core `TransferManager` without requiring an active outbound GPU window (C11).
-        if req.source_kind == TransferSourceKind::ClipboardFile
-            && req.direction == TransferDirection::Download
-        {
-            let manager = self.current_core_manager();
-            return manager
-                .enqueue_for_session(req, session_id, peer_spki_sha256)
-                .await;
-        }
-        let active_ctx = self
-            .inner
-            .active_drop
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        match active_ctx {
-            Some(ctx) => {
-                if req.direction == TransferDirection::Upload && !ctx.file_upload_granted {
-                    return Err(FoundationError::Unauthorized(
-                        "当前远程会话未授予文件上传权限 (file_upload)，拒绝拖拽上传".to_string(),
-                    ));
-                }
-                let bound_sid = if session_id.is_nil() {
-                    ctx.session_id
-                } else {
-                    session_id
-                };
-                self.enqueue_for_peer_with_session(
-                    ctx.target_device_id,
-                    Some(bound_sid),
-                    req,
-                    None,
-                    None,
-                    None,
-                )
-                .await
+        peer_spki_sha256: &'life1 str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<TransferItem, FoundationError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            // Host-side inbound `ClipboardFile` handoffs bind directly to `(session_id, peer_spki_sha256)`
+            // on the ONE shared core `TransferManager` without requiring an active outbound GPU window (C11).
+            if req.source_kind == TransferSourceKind::ClipboardFile
+                && req.direction == TransferDirection::Download
+            {
+                let manager = self.current_core_manager();
+                return manager
+                    .enqueue_for_session(req, session_id, peer_spki_sha256)
+                    .await;
             }
-            None => Err(FoundationError::Unauthorized(
-                "当前无活跃已连接的远程会话，拒绝无目标入队文件传输".to_string(),
-            )),
-        }
+            let active_ctx = self
+                .inner
+                .active_drop
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match active_ctx {
+                Some(ctx) => {
+                    if req.direction == TransferDirection::Upload && !ctx.file_upload_granted {
+                        return Err(FoundationError::Unauthorized(
+                            "当前远程会话未授予文件上传权限 (file_upload)，拒绝拖拽上传"
+                                .to_string(),
+                        ));
+                    }
+                    let bound_sid = if session_id.is_nil() {
+                        ctx.session_id
+                    } else {
+                        session_id
+                    };
+                    self.enqueue_for_peer_with_session(
+                        ctx.target_device_id,
+                        Some(bound_sid),
+                        req,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                None => Err(FoundationError::Unauthorized(
+                    "当前无活跃已连接的远程会话，拒绝无目标入队文件传输".to_string(),
+                )),
+            }
+        })
     }
 }
 
@@ -3378,6 +3408,7 @@ impl DesktopClipboardManager {
     }
 
     /// Records locally offered files (kept strictly separate from remote peer offers) (I09).
+    #[cfg(test)]
     pub(crate) fn commit_local_file_offer(
         &self,
         target_device_id: &str,
@@ -4340,7 +4371,7 @@ fn register_host_clipboard_local_offers(
         }
         let owner = ClipboardSessionKey::new(&sess.peer_spki_sha256, sess.session_id);
         if host_clipboard
-            .build_local_file_offer(&owner, files.to_vec())
+            .publish_local_file_offer(&owner, files.to_vec())
             .is_ok()
         {
             registered += 1;
@@ -5049,17 +5080,6 @@ impl DesktopAssistManager {
         };
         drop(removed);
         extra_sids
-    }
-
-    /// Backward-compatible wrapper removing cached assist bus handles for `session_id` and
-    /// returning the first secondary `bus_session_id` (used by `lib.rs`).
-    pub(crate) fn remove_cached_assist_bus_handle_with_secondary(
-        &self,
-        session_id: Uuid,
-    ) -> Option<Uuid> {
-        self.remove_all_cached_assist_bus_handles(session_id)
-            .into_iter()
-            .next()
     }
 
     /// Backward-compatible wrapper removing all cached assist bus handles for `session_id`.
@@ -12516,7 +12536,8 @@ mod tests {
             session_id: shared_session_id,
             attempt_id: None,
             peer_device_id: "ctrl-resume".to_string(),
-            peer_spki_sha256: "spki-resume".to_string(),
+            peer_spki_sha256:
+                "spki-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".to_string(),
             effective_permissions: SessionPermission::tools_only(ToolPermission {
                 file_download: true,
                 ..ToolPermission::none()
@@ -12624,7 +12645,8 @@ mod tests {
             session_id: shared_session_id,
             attempt_id: None,
             peer_device_id: "ctrl-resume".to_string(),
-            peer_spki_sha256: "spki-resume".to_string(),
+            peer_spki_sha256:
+                "spki-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".to_string(),
             effective_permissions: SessionPermission::tools_only(ToolPermission {
                 file_download: true,
                 ..ToolPermission::none()
@@ -14828,7 +14850,7 @@ mod tests {
 
         let bound_sid = Uuid::new_v4();
         let peer_spki =
-            "spki-c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c1";
+            "spki-c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c11c";
         let sink_bound_tid = Uuid::new_v4();
         let sink_bound_item = runtime
             .host_inbound_transfer_sink()
@@ -16371,6 +16393,17 @@ mod tests {
         let host_task = tokio::spawn(async move {
             let _ = host_cb.handle(host_ctx, host_stream).await;
         });
+
+        // Host ClipboardModule MUST push the published local FileOffer live over `:48191`!
+        let pushed_offer = tokio::time::timeout(Duration::from_secs(3), peer_to_host.recv())
+            .await
+            .expect("host ClipboardModule must push local FileOffer over live stream")
+            .unwrap();
+        assert!(matches!(
+            pushed_offer,
+            BusFrame::Clipboard(ClipboardMessage::FileOffer { ref files, .. })
+                if files.len() == 1 && files[0].id == "host-offer-1"
+        ));
 
         let host_pull_tid = Uuid::new_v4();
         peer_to_host
