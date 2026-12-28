@@ -206,6 +206,25 @@ pub fn supports_video_codec(codec: VideoCodec) -> bool {
     }
 }
 
+/// Returns the local primary display's hardware refresh rate in Hz (e.g. `60`, `120`, `144`).
+///
+/// Matches upstream `moonlight-qt` display refresh probing so stream negotiation caps FPS to
+/// what the client monitor can physically display instead of wasting encoder/Wi-Fi bandwidth.
+pub fn primary_display_refresh_hz() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        sys_macos::primary_display_refresh_hz()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sys_windows::primary_display_refresh_hz()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Prepares the session descriptor and selects the active native GPU backend contract.
 pub fn prepare_native_session(
     request: &SessionRequest,

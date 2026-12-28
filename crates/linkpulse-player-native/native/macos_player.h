@@ -127,6 +127,8 @@ uint32_t lp_native_abi_version(void);
 
 bool lp_native_supports_hardware_av1(void);
 
+uint32_t lp_native_primary_display_refresh_hz(void);
+
 int32_t lp_native_probe_metal_pipeline(char *err_buf, size_t err_buf_len);
 
 int32_t lp_native_probe_audio_opus_converter(char *err_buf, size_t err_buf_len);

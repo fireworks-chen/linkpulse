@@ -25,7 +25,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -33,9 +32,11 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
-    UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromWindow, ScreenToClient, UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod, TIMERR_NOERROR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -85,9 +86,43 @@ pub const WM_APP_CLOSE: u32 = WM_APP + 4;
 
 const HUD_TIMER_ID: usize = 1;
 const HUD_TIMER_INTERVAL_MS: u32 = 16; // ~60 Hz HUD animation & static-desktop keepalive
-const MOUSE_FLUSH_TIMER_ID: usize = 2;
-const MOUSE_SEND_INTERVAL: Duration = Duration::from_millis(8); // Cap absolute mouse traffic to ~125 Hz
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// RAII guard raising Windows multimedia timer resolution to 1ms during streaming
+/// (matching upstream `moonlight-qt` `session.cpp:2081`). Without `timeBeginPeriod(1)`,
+/// `moonlight-common-c`'s `PltSleepMs(1)` in `InputStream.c` sleeps up to 15.6ms!
+struct WinTimerResolutionGuard(bool);
+
+impl WinTimerResolutionGuard {
+    fn acquire_1ms() -> Self {
+        let ok = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
+        Self(ok)
+    }
+}
+
+impl Drop for WinTimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// Returns the primary Windows display's current refresh rate in Hz (e.g. 60, 120, 144, 240).
+pub fn primary_display_refresh_hz() -> Option<u32> {
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+    if ok.as_bool() && (15..=480).contains(&dm.dmDisplayFrequency) {
+        Some(dm.dmDisplayFrequency)
+    } else {
+        None
+    }
+}
 
 // Windows 11 DWM refined window chrome attributes (no-op gracefully on Windows 10).
 const DWMWA_WINDOW_CORNER_PREFERENCE_ID: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);
@@ -626,9 +661,6 @@ struct WindowRuntime {
     saved_style: i32,
     saved_ex_style: i32,
     hud_timer_active: bool,
-    mouse_flush_timer_active: bool,
-    pending_mouse_pos: Option<PlayerInputEvent>,
-    last_mouse_sent_at: Instant,
     last_sent_mouse_xy: Option<(i16, i16)>,
     tracking_mouse_leave: bool,
     pointer_in_hud: bool,
@@ -679,66 +711,16 @@ impl WindowRuntime {
         }
     }
 
-    fn cancel_pending_mouse_pos(&mut self) {
-        self.pending_mouse_pos = None;
-        if self.mouse_flush_timer_active {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), MOUSE_FLUSH_TIMER_ID);
-            }
-            self.mouse_flush_timer_active = false;
-        }
-    }
-
-    fn flush_pending_mouse_pos(&mut self) {
-        if let Some(ev) = self.pending_mouse_pos.take() {
-            if let PlayerInputEvent::MousePosition { x, y, .. } = ev {
-                if self.last_sent_mouse_xy != Some((x, y)) {
-                    self.last_sent_mouse_xy = Some((x, y));
-                    self.last_mouse_sent_at = Instant::now();
-                    self.shared.emit_input(ev);
-                }
-            } else {
-                self.last_mouse_sent_at = Instant::now();
-                self.shared.emit_input(ev);
-            }
-        }
-        if self.mouse_flush_timer_active {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), MOUSE_FLUSH_TIMER_ID);
-            }
-            self.mouse_flush_timer_active = false;
-        }
-    }
-
-    fn queue_or_send_mouse_pos(&mut self, ev: PlayerInputEvent) {
+    fn send_mouse_pos_immediate(&mut self, ev: PlayerInputEvent) {
         let xy = match ev {
             PlayerInputEvent::MousePosition { x, y, .. } => Some((x, y)),
             _ => None,
         };
-        if xy.is_some() && self.last_sent_mouse_xy == xy && self.pending_mouse_pos.is_none() {
+        if xy.is_some() && self.last_sent_mouse_xy == xy {
             return;
         }
-        let now = Instant::now();
-        if now.duration_since(self.last_mouse_sent_at) >= MOUSE_SEND_INTERVAL {
-            self.pending_mouse_pos = None;
-            if self.mouse_flush_timer_active {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), MOUSE_FLUSH_TIMER_ID);
-                }
-                self.mouse_flush_timer_active = false;
-            }
-            self.last_sent_mouse_xy = xy;
-            self.last_mouse_sent_at = now;
-            self.shared.emit_input(ev);
-        } else {
-            self.pending_mouse_pos = Some(ev);
-            if !self.mouse_flush_timer_active {
-                unsafe {
-                    let _ = SetTimer(Some(self.hwnd), MOUSE_FLUSH_TIMER_ID, 8, None);
-                }
-                self.mouse_flush_timer_active = true;
-            }
-        }
+        self.last_sent_mouse_xy = xy;
+        self.shared.emit_input(ev);
     }
 
     fn render_now(&mut self, force_present: bool) {
@@ -850,7 +832,7 @@ impl WindowRuntime {
         let next = !currently_locked;
         self.input.set_mouse_lock(next);
         if next {
-            self.cancel_pending_mouse_pos();
+            self.last_sent_mouse_xy = None;
             self.hud_hover.on_pointer_leave();
             self.hud_state.hovered_button = None;
             self.pointer_in_hud = false;
@@ -917,7 +899,7 @@ impl WindowRuntime {
                 let mut capture = CaptureAction::None;
                 if next {
                     capture = self.release_mouse_capture_and_buttons(true);
-                    self.cancel_pending_mouse_pos();
+                    self.last_sent_mouse_xy = None;
                     let shared = Arc::clone(&self.shared);
                     self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 } else {
@@ -1060,7 +1042,18 @@ impl WindowRuntime {
             self.mouse_state
                 .on_button_down(button, inside_video, view_only);
         if forward {
-            self.flush_pending_mouse_pos();
+            let vw = self.shared.video_width.load(Ordering::Acquire);
+            let vh = self.shared.video_height.load(Ordering::Acquire);
+            if let Some(pos_ev) = Win32InputManager::map_absolute_mouse(
+                px_x as f64,
+                px_y as f64,
+                self.client_width as f64,
+                self.client_height as f64,
+                vw,
+                vh,
+            ) {
+                self.send_mouse_pos_immediate(pos_ev);
+            }
             self.shared.emit_input(PlayerInputEvent::MouseButton {
                 button,
                 pressed: true,
@@ -1094,7 +1087,6 @@ impl WindowRuntime {
 
         let (forward, should_release) = self.mouse_state.on_button_up(button);
         if forward {
-            self.flush_pending_mouse_pos();
             self.shared.emit_input(PlayerInputEvent::MouseButton {
                 button,
                 pressed: false,
@@ -1134,7 +1126,7 @@ impl WindowRuntime {
                 let mut capture = CaptureAction::None;
                 if self.shared.view_only.load(Ordering::Acquire) {
                     capture = self.release_mouse_capture_and_buttons(true);
-                    self.cancel_pending_mouse_pos();
+                    self.last_sent_mouse_xy = None;
                     let shared = Arc::clone(&self.shared);
                     self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 } else {
@@ -1150,7 +1142,7 @@ impl WindowRuntime {
             WM_APP_CLOSE => {
                 self.shared.closed.store(true, Ordering::Release);
                 let capture = self.release_mouse_capture_and_buttons(true);
-                self.cancel_pending_mouse_pos();
+                self.last_sent_mouse_xy = None;
                 let shared = Arc::clone(&self.shared);
                 self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 (
@@ -1291,8 +1283,6 @@ impl WindowRuntime {
                     if changed || self.hud_dirty {
                         self.mark_hud_dirty_and_schedule();
                     }
-                } else if wparam.0 == MOUSE_FLUSH_TIMER_ID {
-                    self.flush_pending_mouse_pos();
                 }
                 (Some(LRESULT(0)), PostActions::none())
             }
@@ -1383,7 +1373,7 @@ impl WindowRuntime {
                         vw,
                         vh,
                     ) {
-                        self.queue_or_send_mouse_pos(ev);
+                        self.send_mouse_pos_immediate(ev);
                     }
                 }
                 (Some(LRESULT(0)), PostActions::none())
@@ -1492,7 +1482,6 @@ impl WindowRuntime {
                     self.pointer_in_hud
                 };
                 if !self.input.is_mouse_locked() && !in_hud {
-                    self.flush_pending_mouse_pos();
                     let delta = normalize_wheel_delta(((wparam.0 >> 16) & 0xFFFF) as u16 as i16);
                     if delta != 0 {
                         self.shared.emit_input(PlayerInputEvent::Scroll {
@@ -1515,7 +1504,6 @@ impl WindowRuntime {
                     self.pointer_in_hud
                 };
                 if !self.input.is_mouse_locked() && !in_hud {
-                    self.flush_pending_mouse_pos();
                     let delta = normalize_wheel_delta(((wparam.0 >> 16) & 0xFFFF) as u16 as i16);
                     if delta != 0 {
                         self.shared.emit_input(PlayerInputEvent::Scroll {
@@ -1565,7 +1553,7 @@ impl WindowRuntime {
             WM_KILLFOCUS => {
                 self.focused = false;
                 self.hud_captured_buttons = 0;
-                self.cancel_pending_mouse_pos();
+                self.last_sent_mouse_xy = None;
                 let capture = self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
                 self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
@@ -1578,7 +1566,7 @@ impl WindowRuntime {
                 let capture = if active_state == WA_INACTIVE {
                     self.focused = false;
                     self.hud_captured_buttons = 0;
-                    self.cancel_pending_mouse_pos();
+                    self.last_sent_mouse_xy = None;
                     let cap = self.release_mouse_capture_and_buttons(true);
                     let shared = Arc::clone(&self.shared);
                     self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
@@ -1612,7 +1600,7 @@ impl WindowRuntime {
             WM_CLOSE => {
                 self.shared.closed.store(true, Ordering::Release);
                 let capture = self.release_mouse_capture_and_buttons(true);
-                self.cancel_pending_mouse_pos();
+                self.last_sent_mouse_xy = None;
                 let shared = Arc::clone(&self.shared);
                 self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
                 self.shared.emit_control(PlayerControlEvent::WindowClosed);
@@ -1634,7 +1622,7 @@ impl WindowRuntime {
                     }
                     self.hud_timer_active = false;
                 }
-                self.cancel_pending_mouse_pos();
+                self.last_sent_mouse_xy = None;
                 let capture = self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
                 self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
@@ -1848,6 +1836,11 @@ fn run_ui_thread(
     shared: Arc<SharedWindowState>,
     ready_tx: mpsc::SyncSender<Result<(isize, SendD3d11Device), NativePlayerError>>,
 ) {
+    // Raise Windows system timer resolution to 1ms for the lifetime of the streaming window
+    // (upstream moonlight-qt session.cpp:2081) so moonlight-common-c's 1ms mouse batching
+    // sleep (`PltSleepMs(1)`) never stretches to 15.6ms.
+    let _timer_resolution_guard = WinTimerResolutionGuard::acquire_1ms();
+
     // Enable Per-Monitor DPI Awareness V2 (ignore error if host process already locked DPI mode).
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2088,9 +2081,6 @@ fn run_ui_thread(
         saved_style: 0,
         saved_ex_style: 0,
         hud_timer_active: false,
-        mouse_flush_timer_active: false,
-        pending_mouse_pos: None,
-        last_mouse_sent_at: Instant::now() - MOUSE_SEND_INTERVAL,
         last_sent_mouse_xy: None,
         tracking_mouse_leave: false,
         pointer_in_hud: false,

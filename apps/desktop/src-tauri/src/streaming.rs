@@ -2218,6 +2218,7 @@ impl LiveStreamingController {
             host_banner.as_ref().map(|b| &b.capabilities),
             target_device.as_ref().map(|d| &d.capabilities),
         );
+        let local_display_max_fps = linkpulse_player_native::primary_display_refresh_hz();
         let effective = resolve_effective_stream_params(
             preset_cfg.width,
             preset_cfg.height,
@@ -2228,16 +2229,23 @@ impl LiveStreamingController {
             request.client_fps,
             false,
             host_display_caps,
+            local_display_max_fps,
         );
 
         let mut stream_cfg = preset_cfg.with_remote_route(
             prepared_route.is_remote,
             Some(prepared_route.mtu_packet_size as u32),
         );
-        let target_max_fps = host_display_caps
+        let host_max_fps = host_display_caps
             .map(|c| c.max_fps)
             .filter(|&fps| fps > 0)
             .or_else(|| target_device.as_ref().map(|d| d.capabilities.max_fps));
+        let target_max_fps = match (host_max_fps, local_display_max_fps) {
+            (Some(h), Some(l)) => Some(h.min(l)),
+            (Some(h), None) => Some(h),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        };
         sanitize_stream_video_params(
             &mut stream_cfg,
             effective.width,
@@ -2401,6 +2409,7 @@ impl LiveStreamingController {
             fps = stream_cfg.fps,
             bitrate_kbps = stream_cfg.bitrate_kbps,
             host_display_caps = ?host_display_caps,
+            local_display_max_fps = ?local_display_max_fps,
             codec = ?stream_cfg.codec,
             virtual_display = stream_cfg.virtual_display,
             effective_view_only,
@@ -4466,6 +4475,7 @@ fn resolve_effective_stream_params(
     req_fps: u32,
     chroma_444: bool,
     host_caps: Option<HostDisplayCaps>,
+    local_max_fps: Option<u32>,
 ) -> EffectiveStreamParams {
     let mut width = if req_width > 0 && req_height > 0 {
         req_width
@@ -4493,6 +4503,9 @@ fn resolve_effective_stream_params(
         if caps.max_fps > 0 {
             fps = fps.min(caps.max_fps).max(1);
         }
+    }
+    if let Some(local_fps) = local_max_fps.filter(|&v| v >= MIN_STREAM_FPS) {
+        fps = fps.min(local_fps);
     }
 
     // Video encoders require even dimensions for 4:2:0 subsampling and safe bounds.
@@ -5304,6 +5317,7 @@ mod tests {
             120,
             false,
             Some(mba_caps),
+            None,
         );
         assert_eq!(eff.width, 2560);
         assert_eq!(eff.height, 1440);
@@ -5326,6 +5340,7 @@ mod tests {
             60,
             false,
             Some(fhd_caps),
+            Some(60),
         );
         assert_eq!(eff_fhd.width, 1920);
         assert_eq!(eff_fhd.height, 1080);
@@ -5348,11 +5363,35 @@ mod tests {
             60,
             false,
             Some(uhd_caps),
+            Some(60),
         );
         assert_eq!(eff_bal.width, 2560);
         assert_eq!(eff_bal.height, 1440);
         assert_eq!(eff_bal.fps, 60);
         assert_eq!(eff_bal.bitrate_kbps, 35_000);
+
+        // Local 60Hz client display caps Original 3360x2100@120 against a 4K@120 host down to 60 FPS
+        // and recalculates bitrate (~69 Mbps) so Wi-Fi never saturates with discarded frames.
+        let eff_local_cap = resolve_effective_stream_params(
+            3840,
+            2160,
+            120,
+            90_000,
+            3360,
+            2100,
+            120,
+            false,
+            Some(uhd_caps),
+            Some(60),
+        );
+        assert_eq!(eff_local_cap.width, 3360);
+        assert_eq!(eff_local_cap.height, 2100);
+        assert_eq!(eff_local_cap.fps, 60);
+        assert!(
+            eff_local_cap.bitrate_kbps < 80_000,
+            "60 FPS cap should reduce bitrate below 90 Mbps ceiling, got {}",
+            eff_local_cap.bitrate_kbps
+        );
     }
 
     #[test]
