@@ -1771,7 +1771,9 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
       client_height: options?.clientHeight ?? 1080,
       client_fps: options?.clientFps ?? 60,
       controller_spki_sha256:
-        redeem.grant.controller_spki_sha256 ?? request.controller_spki_sha256,
+        cleanOptionalId(redeem.grant.controller_spki_sha256) ??
+        cleanOptionalId(request.controller_spki_sha256) ??
+        undefined,
       requested_permissions: {
         view: redeem.grant.allowed_permissions.view,
         input: viewOnly ? false : redeem.grant.allowed_permissions.input,
