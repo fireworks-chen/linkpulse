@@ -544,10 +544,10 @@ struct ActiveWindowDropContext {
 }
 
 #[derive(Clone)]
-struct PreservedTransferBus {
-    bus: Arc<AuthorizedBusHandle>,
-    transport_session_id: Uuid,
-    effective_permissions: SessionPermission,
+pub(crate) struct PreservedTransferBus {
+    pub(crate) bus: Arc<AuthorizedBusHandle>,
+    pub(crate) transport_session_id: Uuid,
+    pub(crate) effective_permissions: SessionPermission,
 }
 
 #[derive(Clone)]
@@ -558,9 +558,14 @@ struct QueuedTransferRecord {
     originating_session_id: Option<Uuid>,
     /// Active `:48191` bus transport session ID assigned when the worker authorizes the bus (I16 + I10).
     transport_session_id: Option<Uuid>,
-    /// Preserved live `:48191` `AuthorizedBusHandle` retained while paused so `transfer_resume`
-    /// opens a fresh `Transfer` stream on the EXACT SAME authenticated `transport_session_id` (I10).
+    /// Pre-bound originating `:48191` `AuthorizedBusHandle` (e.g., from a live clipboard
+    /// subscription) or preserved live handle retained while paused so the transfer worker opens
+    /// `BusStreamKind::Transfer` on the EXACT SAME authenticated `transport_session_id` (I10 + N13).
     paused_bus_handle: Option<PreservedTransferBus>,
+    /// When `true`, the transfer worker MUST reuse the pre-bound/preserved `AuthorizedBusHandle`
+    /// and fail closed if it is missing or closed rather than opening a mismatched new `:48191`
+    /// connection with a different `session_id` (N13).
+    require_bound_bus_session: bool,
     /// Per-transfer execution serializer preventing pause/resume re-entry races (I10).
     worker_lock: Arc<AsyncMutex<()>>,
     item: TransferItem,
@@ -907,6 +912,8 @@ impl DesktopTransferCoordinator {
         &self,
         target_device_id: String,
         session_id: Option<Uuid>,
+        prebound_bus_handle: Option<PreservedTransferBus>,
+        require_bound_bus_session: bool,
         req: TransferRequest,
         remote_name_override: Option<String>,
     ) -> Result<QueuedTransferRecord, FoundationError> {
@@ -962,11 +969,15 @@ impl DesktopTransferCoordinator {
                     format!("{remote_dir_str}/{file_name}")
                 };
 
+                let initial_transport_sid = prebound_bus_handle
+                    .as_ref()
+                    .map(|p| p.transport_session_id);
                 Ok(QueuedTransferRecord {
                     target_device_id: target,
-                    originating_session_id: session_id,
-                    transport_session_id: None,
-                    paused_bus_handle: None,
+                    originating_session_id: session_id.or(initial_transport_sid),
+                    transport_session_id: initial_transport_sid,
+                    paused_bus_handle: prebound_bus_handle,
+                    require_bound_bus_session,
                     worker_lock: Arc::new(AsyncMutex::new(())),
                     item: TransferItem {
                         transfer_id: req.transfer_id,
@@ -1027,11 +1038,15 @@ impl DesktopTransferCoordinator {
                     )
                     .map_err(FoundationError::InvalidInput)?;
 
+                let initial_transport_sid = prebound_bus_handle
+                    .as_ref()
+                    .map(|p| p.transport_session_id);
                 Ok(QueuedTransferRecord {
                     target_device_id: target,
-                    originating_session_id: session_id,
-                    transport_session_id: None,
-                    paused_bus_handle: None,
+                    originating_session_id: session_id.or(initial_transport_sid),
+                    transport_session_id: initial_transport_sid,
+                    paused_bus_handle: prebound_bus_handle,
+                    require_bound_bus_session,
                     worker_lock: Arc::new(AsyncMutex::new(())),
                     item: TransferItem {
                         transfer_id: req.transfer_id,
@@ -1089,11 +1104,45 @@ impl DesktopTransferCoordinator {
         state: Option<&DesktopState>,
         app_handle: Option<AppHandle>,
     ) -> Result<TransferItem, FoundationError> {
+        self.enqueue_for_peer_with_bound_bus(
+            target_device_id,
+            session_id,
+            None,
+            false,
+            req,
+            remote_name_override,
+            state,
+            app_handle,
+        )
+        .await
+    }
+
+    /// Enqueues a transfer bound to `target_device_id`, optional originating `session_id`, and an
+    /// optional pre-bound `:48191` [`PreservedTransferBus`] (N13 + I09 + I16) so clipboard file
+    /// transfers open `BusStreamKind::Transfer` on the EXACT originating authenticated bus session.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enqueue_for_peer_with_bound_bus(
+        &self,
+        target_device_id: String,
+        session_id: Option<Uuid>,
+        prebound_bus_handle: Option<PreservedTransferBus>,
+        require_bound_bus_session: bool,
+        req: TransferRequest,
+        remote_name_override: Option<String>,
+        state: Option<&DesktopState>,
+        app_handle: Option<AppHandle>,
+    ) -> Result<TransferItem, FoundationError> {
         if let Some(st) = state {
             self.bind_runtime(st, app_handle.clone());
         }
-        let record =
-            self.build_validated_record(target_device_id, session_id, req, remote_name_override)?;
+        let record = self.build_validated_record(
+            target_device_id,
+            session_id,
+            prebound_bus_handle,
+            require_bound_bus_session,
+            req,
+            remote_name_override,
+        )?;
         let item = record.item.clone();
         let transfer_id = item.transfer_id;
 
@@ -1164,7 +1213,14 @@ impl DesktopTransferCoordinator {
         remote_name_override: Option<String>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<TransferItem, FoundationError> {
-        let record = self.build_validated_record(target_device_id, None, req, remote_name_override)?;
+        let record = self.build_validated_record(
+            target_device_id,
+            None,
+            None,
+            false,
+            req,
+            remote_name_override,
+        )?;
         let transfer_id = record.item.transfer_id;
         let pause_rx = record.pause_tx.subscribe();
         {
@@ -1864,31 +1920,6 @@ async fn run_transfer_worker_loop(
                 return;
             }
 
-            let handles = {
-                let guard = inner_job
-                    .bindings
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().and_then(|b| {
-                    Some((
-                        b.engine.upgrade()?,
-                        b.streaming.upgrade()?,
-                        b.trust_store.upgrade()?,
-                        Arc::clone(&b.assist),
-                        Arc::clone(&b.prefs),
-                    ))
-                })
-            };
-            let Some((engine, streaming, trust_store, assist, prefs)) = handles else {
-                if let Some(updated) = inner_job.update_record_state(job.transfer_id, |it| {
-                    it.state = TransferState::Failed;
-                    it.error = Some("传输工作线程缺少运行上下文，无法建立授权传输流".to_string());
-                }) {
-                    inner_job.emit_event("error", &updated, "传输工作线程未就绪");
-                }
-                return;
-            };
-
             let req_perm = match record.item.direction {
                 TransferDirection::Upload => SessionPermission::tools_only(ToolPermission {
                     file_upload: true,
@@ -1900,9 +1931,10 @@ async fn run_transfer_worker_loop(
                 }),
             };
 
-            // I10: When resuming a paused transfer that already held an authenticated `:48191`
-            // `AuthorizedBusHandle`, open a fresh `Transfer` stream on THAT EXACT preserved handle
-            // (preserving the exact original `transport_session_id` so the host accepts resume!).
+            // I10 + N13: When a pre-bound originating `:48191` `AuthorizedBusHandle` (clipboard
+            // file transfer) OR a preserved paused handle is present, open `BusStreamKind::Transfer`
+            // directly on THAT EXACT handle (preserving the originating `transport_session_id` and
+            // `effective_permissions` so host owner checks pass!).
             let (bus_handle, mut stream, bus_session_id, effective_perms) =
                 if let Some(preserved) = record.paused_bus_handle.clone() {
                     let reopen_res = tokio::select! {
@@ -1920,12 +1952,18 @@ async fn run_transfer_worker_loop(
                             preserved.effective_permissions,
                         ),
                         Err(err) => {
-                            // Fail closed cleanly when the preserved bus connection died while
-                            // paused rather than silently connecting under a different session_id!
+                            // Fail closed cleanly when the originating/preserved bus connection
+                            // died rather than silently opening a mismatched new `session_id`!
                             inner_job.set_paused_bus_handle(job.transfer_id, None);
-                            let msg = format!(
-                                "原已认证传输会话连接已断开，无法在未重新授权会话绑定的情况下恢复断点续传: {err}"
-                            );
+                            let msg = if record.require_bound_bus_session {
+                                format!(
+                                    "原剪贴板已认证会话总线连接已断开，拒绝新建不匹配的传输会话: {err}"
+                                )
+                            } else {
+                                format!(
+                                    "原已认证传输会话连接已断开，无法在未重新授权会话绑定的情况下恢复断点续传: {err}"
+                                )
+                            };
                             if let Some(updated) =
                                 inner_job.update_record_state(job.transfer_id, |it| {
                                     if it.state == TransferState::Pending
@@ -1941,6 +1979,28 @@ async fn run_transfer_worker_loop(
                             return;
                         }
                     }
+                } else if record.require_bound_bus_session {
+                    // N13: Originating bound bus handle (e.g., ClipboardFile Download/Upload) is
+                    // missing or dead -> fail closed cleanly instead of opening a new `:48191`
+                    // connection with a mismatched `session_id`!
+                    let msg = if record.item.source_kind == TransferSourceKind::ClipboardFile
+                        && record.item.direction == TransferDirection::Download
+                    {
+                        "原剪贴板订阅会话的已认证总线句柄已失效，拒绝回退新会话以免发生会话归属不匹配"
+                            .to_string()
+                    } else {
+                        "原绑定会话的已认证总线句柄已失效，拒绝回退新建不匹配的传输会话"
+                            .to_string()
+                    };
+                    if let Some(updated) = inner_job.update_record_state(job.transfer_id, |it| {
+                        if it.state == TransferState::Pending || it.state == TransferState::Active {
+                            it.state = TransferState::Failed;
+                            it.error = Some(msg.clone());
+                        }
+                    }) {
+                        inner_job.emit_event("error", &updated, &msg);
+                    }
+                    return;
                 } else if record.resume_on_next_run && record.transport_session_id.is_some() {
                     // Previously dispatched on a concrete transport_session_id whose preserved
                     // bus handle is no longer alive -> fail closed cleanly (I10 + C10).
@@ -1957,6 +2017,32 @@ async fn run_transfer_worker_loop(
                     }
                     return;
                 } else {
+                    let handles = {
+                        let guard = inner_job
+                            .bindings
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.as_ref().and_then(|b| {
+                            Some((
+                                b.engine.upgrade()?,
+                                b.streaming.upgrade()?,
+                                b.trust_store.upgrade()?,
+                                Arc::clone(&b.assist),
+                                Arc::clone(&b.prefs),
+                            ))
+                        })
+                    };
+                    let Some((engine, streaming, trust_store, assist, prefs)) = handles else {
+                        if let Some(updated) = inner_job.update_record_state(job.transfer_id, |it| {
+                            it.state = TransferState::Failed;
+                            it.error =
+                                Some("传输工作线程缺少运行上下文，无法建立授权传输流".to_string());
+                        }) {
+                            inner_job.emit_event("error", &updated, "传输工作线程未就绪");
+                        }
+                        return;
+                    };
+
                     let connect_res = tokio::select! {
                         biased;
                         _ = wait_watch_true(&mut job_shutdown) => return,
@@ -3238,6 +3324,7 @@ impl Drop for TextAckWaiterGuard {
 const MAX_RECENT_OUTBOUND_CLIPBOARD_SEQS: usize = 256;
 
 struct ActiveClipboardSubscription {
+    bus_handle: Option<Arc<AuthorizedBusHandle>>,
     bus_session_id: Option<Uuid>,
     effective_permissions: SessionPermission,
     tx: mpsc::Sender<BusFrame>,
@@ -3569,6 +3656,7 @@ impl DesktopClipboardManager {
             guard.insert(
                 target.clone(),
                 ActiveClipboardSubscription {
+                    bus_handle: keep_bus.clone(),
                     bus_session_id,
                     effective_permissions,
                     tx: tx.clone(),
@@ -3594,8 +3682,9 @@ impl DesktopClipboardManager {
         let transfers_ref = transfers;
         let tx_reply = tx;
         tokio::spawn(async move {
-            // I14: Keep `keep_bus` (and its `PreparedRoute`/`RouteLease`) alive for subscription lifetime!
-            let _keep_bus = keep_bus;
+            // I14 + N13: Keep `keep_bus` (and its `PreparedRoute`/`RouteLease`) alive for the
+            // subscription lifetime AND reuse it for inbound clipboard `FileRequest` uploads!
+            let keep_bus = keep_bus;
             loop {
                 tokio::select! {
                     biased;
@@ -3918,6 +4007,19 @@ impl DesktopClipboardManager {
                                                     reason: Some(reason),
                                                 }
                                             } else if let Some(ref coord) = transfers_ref {
+                                                // N13: Preserve this subscription's originating
+                                                // `:48191` `AuthorizedBusHandle` so controller-side
+                                                // clipboard uploads reuse the exact same session_id!
+                                                let prebound_bus = keep_bus.as_ref().and_then(|bus| {
+                                                    bus_session_id
+                                                        .filter(|sid| !sid.is_nil())
+                                                        .map(|sid| PreservedTransferBus {
+                                                            bus: Arc::clone(bus),
+                                                            transport_session_id: sid,
+                                                            effective_permissions,
+                                                        })
+                                                });
+                                                let require_bound = prebound_bus.is_some();
                                                 let mut enqueue_err = None;
                                                 for (idx, (desc, local_path)) in
                                                     items.into_iter().enumerate()
@@ -3936,9 +4038,11 @@ impl DesktopClipboardManager {
                                                         conflict_policy: ConflictPolicy::Rename,
                                                     };
                                                     if let Err(err) = coord
-                                                        .enqueue_for_peer_with_session(
+                                                        .enqueue_for_peer_with_bound_bus(
                                                             target.clone(),
                                                             bus_session_id,
+                                                            prebound_bus.clone(),
+                                                            require_bound,
                                                             req,
                                                             Some(desc.name),
                                                             None,
@@ -4026,6 +4130,26 @@ impl DesktopClipboardManager {
             .get(target_device_id.trim())
             .filter(|sub| !sub.tx.is_closed())
             .and_then(|sub| sub.bus_session_id)
+    }
+
+    /// Returns the live clipboard subscription's originating `(AuthorizedBusHandle, bus_session_id,
+    /// effective_permissions)` for `target_device_id` so clipboard file transfers open
+    /// `BusStreamKind::Transfer` on the EXACT same `:48191` session (N13 + I09).
+    pub(crate) fn active_bus_binding(
+        &self,
+        target_device_id: &str,
+    ) -> Option<(Arc<AuthorizedBusHandle>, Uuid, SessionPermission)> {
+        let guard = self.subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(target_device_id.trim())
+            .filter(|sub| !sub.tx.is_closed())
+            .and_then(|sub| {
+                Some((
+                    Arc::clone(sub.bus_handle.as_ref()?),
+                    sub.bus_session_id.filter(|sid| !sid.is_nil())?,
+                    sub.effective_permissions,
+                ))
+            })
     }
 
     /// Sends a clipboard frame on the live peer subscription and awaits its remote `Ack`.
@@ -4274,6 +4398,22 @@ async fn request_clipboard_files_and_enqueue(
         )
         .await?;
 
+    // N13 + I09: Capture the live clipboard subscription's originating `AuthorizedBusHandle` so
+    // `DesktopTransferCoordinator` opens `BusStreamKind::Transfer` on the EXACT same `:48191`
+    // session (matching host C11 `TransferOwner` across same-account, offline LAN, and assist!).
+    let (effective_session_id, prebound_bus) = match clipboard.active_bus_binding(target_device_id)
+    {
+        Some((bus, bus_sid, effective_permissions)) => (
+            Some(bus_sid),
+            Some(PreservedTransferBus {
+                bus,
+                transport_session_id: bus_sid,
+                effective_permissions,
+            }),
+        ),
+        None => (session_id, None),
+    };
+
     let mut items = Vec::with_capacity(descriptors.len());
     for (idx, desc) in descriptors.into_iter().enumerate() {
         let safe_name = validate_safe_file_name(&desc.name)?;
@@ -4291,9 +4431,11 @@ async fn request_clipboard_files_and_enqueue(
             conflict_policy: ConflictPolicy::Rename,
         };
         let item = transfers
-            .enqueue_for_peer_with_session(
+            .enqueue_for_peer_with_bound_bus(
                 target_device_id.trim().to_string(),
-                session_id,
+                effective_session_id,
+                prebound_bus.clone(),
+                true,
                 req,
                 Some(safe_name),
                 state,
@@ -4474,6 +4616,17 @@ struct RedeemedAssistEntry {
     response: AssistRedeemResponse,
 }
 
+/// Lifecycle tracking record for an authorized child `:48191` bus session under a parent assist
+/// session, retained independently of the 16-slot reusable handle cache (`assist_bus_handles`) so
+/// cache eviction NEVER drops a child from revocation, expiry, or logout enumeration (N06 + N15).
+#[derive(Debug, Clone)]
+struct TrackedChildBusSession {
+    account_id: Option<String>,
+    expires_at: DateTime<Utc>,
+    target_device_id: String,
+    controller_spki_sha256: Option<String>,
+}
+
 struct CachedAssistBusSession {
     /// Owning account identity (`None` for offline local assist) enforced on every reuse (N06).
     account_id: Option<String>,
@@ -4509,10 +4662,13 @@ struct AssistInner {
     /// Remote-issued tickets awaiting Control Server revocation retry (N02 + C13).
     pending_remote_revocations: HashMap<Uuid, PendingRemoteRevokeEntry>,
     /// Account-bound reusable live authorized `:48191` bus handles keyed by assist `session_id` (C12 + N06).
-    /// Retains ALL distinct live child `bus_session_id`s per assist (capped at
-    /// `MAX_CACHED_BUS_HANDLES_PER_ASSIST`) so opening a second scoped secondary tool session
-    /// NEVER displaces an earlier live bus session!
+    /// Capped at `MAX_CACHED_BUS_HANDLES_PER_ASSIST` purely for handle reuse; lifecycle ownership
+    /// tracking lives separately in `tracked_child_bus_sessions` (N06 + N15).
     assist_bus_handles: HashMap<Uuid, Vec<CachedAssistBusSession>>,
+    /// Unbounded-by-cache lifecycle tracking of EVERY live child `bus_session_id` under each
+    /// parent `assist_session_id` (`parent_assist_sid -> (child_bus_sid -> TrackedChildBusSession)`),
+    /// surviving 16-slot cache eviction until explicit expiry, revocation, or logout (N06 + N15).
+    tracked_child_bus_sessions: HashMap<Uuid, HashMap<Uuid, TrackedChildBusSession>>,
     /// Parent assist `session_id`s whose single-use original `grant.token` was ALREADY consumed
     /// on `:48191` in bus-first mode, preventing accidental double-consume on subsequent tools (C12).
     consumed_original_assist_tokens: HashSet<Uuid>,
@@ -4635,6 +4791,27 @@ impl DesktopAssistManager {
                 guard.assist_bus_handles.remove(k);
                 guard.consumed_original_assist_tokens.remove(k);
             }
+
+            // N06 + N15: Also sweep `tracked_child_bus_sessions` so children previously evicted
+            // from the 16-slot reusable handle cache are ALWAYS enumerated on logout/switch!
+            let mut empty_tracked_keys = Vec::new();
+            for (&assist_sid, children) in guard.tracked_child_bus_sessions.iter_mut() {
+                children.retain(|&child_sid, tracked| {
+                    let keep = !transitioned && tracked.account_id == current;
+                    if !keep {
+                        push_unique(assist_sid);
+                        push_unique(child_sid);
+                    }
+                    keep
+                });
+                if children.is_empty() {
+                    empty_tracked_keys.push(assist_sid);
+                }
+            }
+            for k in &empty_tracked_keys {
+                guard.tracked_child_bus_sessions.remove(k);
+                guard.consumed_original_assist_tokens.remove(k);
+            }
             if transitioned {
                 guard.consumed_original_assist_tokens.clear();
             }
@@ -4659,23 +4836,31 @@ impl DesktopAssistManager {
         evicted_sids
     }
 
-    /// Unconditionally drains and drops ALL cached `AuthorizedBusHandle`s (returning both primary
-    /// assist `session_id` keys and EVERY distinct child secondary `bus_session_id`) for full
-    /// account purge / logout / server-URL transitions (N06).
+    /// Unconditionally drains and drops ALL cached `AuthorizedBusHandle`s AND lifecycle-tracked
+    /// child bus sessions (returning both primary assist `session_id` keys and EVERY distinct child
+    /// secondary `bus_session_id`, including children evicted from the 16-slot cache) for full
+    /// account purge / logout / server-URL transitions (N06 + N15).
     pub(crate) fn drain_all_cached_bus_handles(&self) -> Vec<Uuid> {
         let (dropped, sids) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut dropped = Vec::new();
             let mut sids = Vec::new();
-            for (key, list) in guard.assist_bus_handles.drain() {
-                if !key.is_nil() && !sids.contains(&key) {
-                    sids.push(key);
+            let mut push_unique = |sid: Uuid| {
+                if !sid.is_nil() && !sids.contains(&sid) {
+                    sids.push(sid);
                 }
+            };
+            for (key, list) in guard.assist_bus_handles.drain() {
+                push_unique(key);
                 for entry in list {
-                    if !entry.bus_session_id.is_nil() && !sids.contains(&entry.bus_session_id) {
-                        sids.push(entry.bus_session_id);
-                    }
+                    push_unique(entry.bus_session_id);
                     dropped.push(entry);
+                }
+            }
+            for (key, children) in guard.tracked_child_bus_sessions.drain() {
+                push_unique(key);
+                for child_sid in children.into_keys() {
+                    push_unique(child_sid);
                 }
             }
             guard.consumed_original_assist_tokens.clear();
@@ -4700,7 +4885,8 @@ impl DesktopAssistManager {
     }
 
     /// Returns `true` if `assist_session_id`'s original single-use `grant.token` was already
-    /// consumed in bus-first mode (either recorded explicitly or present as a cached bus-first handle) (C12).
+    /// consumed in bus-first mode (either recorded explicitly, present in the handle cache, or
+    /// present in `tracked_child_bus_sessions`) (C12 + N15).
     pub(crate) fn has_consumed_original_assist_token(&self, assist_session_id: Uuid) -> bool {
         if assist_session_id.is_nil() {
             return false;
@@ -4713,6 +4899,10 @@ impl DesktopAssistManager {
                 .assist_bus_handles
                 .get(&assist_session_id)
                 .is_some_and(|list| list.iter().any(|e| e.bus_session_id == assist_session_id))
+            || guard
+                .tracked_child_bus_sessions
+                .get(&assist_session_id)
+                .is_some_and(|children| children.contains_key(&assist_session_id))
     }
 
     /// Stores an account-bound controller-side redeemed `AssistRedeemResponse` for `:48191` SPKI
@@ -4886,6 +5076,36 @@ impl DesktopAssistManager {
                 *list = kept;
                 !list.is_empty()
             });
+            // N06 + N15: ALWAYS record this child `bus_session_id` in `tracked_child_bus_sessions`
+            // independently of the 16-slot reusable handle cache so cache eviction NEVER loses
+            // lifecycle tracking for parent revocation, expiry, or logout!
+            let controller_spki_sha256 = guard
+                .redeemed_grants_by_target
+                .get(&target_device_id)
+                .filter(|e| e.response.grant.session_id == assist_session_id)
+                .and_then(|e| e.response.grant.controller_spki_sha256.clone())
+                .or_else(|| {
+                    guard
+                        .live_hosted_sessions
+                        .get(&assist_session_id)
+                        .map(|h| h.controller_spki_sha256.clone())
+                });
+            if !assist_session_id.is_nil() && !bus_session_id.is_nil() {
+                guard
+                    .tracked_child_bus_sessions
+                    .entry(assist_session_id)
+                    .or_default()
+                    .insert(
+                        bus_session_id,
+                        TrackedChildBusSession {
+                            account_id: scope.clone(),
+                            expires_at,
+                            target_device_id: target_device_id.clone(),
+                            controller_spki_sha256,
+                        },
+                    );
+            }
+
             if expires_at > now {
                 let list = guard
                     .assist_bus_handles
@@ -4904,7 +5124,8 @@ impl DesktopAssistManager {
                     expired_or_stale.push(prev);
                 } else {
                     while list.len() >= MAX_CACHED_BUS_HANDLES_PER_ASSIST {
-                        // Evict soonest-expiring entry only when hitting hard per-assist cap.
+                        // Evict soonest-expiring entry from the 16-slot reusable handle cache ONLY;
+                        // DO NOT remove it from `tracked_child_bus_sessions` (N06 + N15)!
                         let evict_idx = list
                             .iter()
                             .enumerate()
@@ -5010,8 +5231,10 @@ impl DesktopAssistManager {
         result
     }
 
-    /// Removes and drops ONLY one broken/closed `bus_session_id` handle under `assist_session_id`
-    /// without disturbing healthy sibling cached bus handles for that assist (N06).
+    /// Removes and drops ONLY one broken/closed `bus_session_id` handle from the reusable cache
+    /// `assist_bus_handles` under `assist_session_id` without disturbing healthy sibling cached
+    /// handles AND intentionally preserving `tracked_child_bus_sessions` so the authorized child
+    /// session remains tracked for later expiry, parent revocation, or logout (C12 + N06 + N15).
     pub(crate) fn remove_single_cached_bus_handle(
         &self,
         assist_session_id: Uuid,
@@ -5041,26 +5264,40 @@ impl DesktopAssistManager {
         drop(removed);
     }
 
-    /// Removes and drops ALL cached assist bus handles associated with `session_id`:
-    /// - If `session_id` is a parent `assist_session_id` key, removes EVERY child handle in its
-    ///   `Vec` and returns EVERY distinct secondary `bus_session_id` (N06).
-    /// - If `session_id` matches ONLY a child `bus_session_id` inside some parent's `Vec`, removes
-    ///   ONLY that specific child handle without disturbing sibling handles or the parent assist (N11).
+    /// Removes and drops ALL cached assist bus handles AND lifecycle-tracked child bus sessions
+    /// associated with `session_id` (N06 + N15):
+    /// - If `session_id` is a parent `assist_session_id` key (in either `assist_bus_handles` OR
+    ///   `tracked_child_bus_sessions`), removes EVERY child entry and returns EVERY distinct
+    ///   secondary `bus_session_id` (including children evicted from the 16-slot handle cache!).
+    /// - If `session_id` matches ONLY a child `bus_session_id` inside some parent, removes ONLY
+    ///   that specific child from BOTH collections without disturbing sibling children or the
+    ///   parent assist (N11).
     pub(crate) fn remove_all_cached_assist_bus_handles(&self, session_id: Uuid) -> Vec<Uuid> {
         let (removed, extra_sids) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(list) = guard.assist_bus_handles.remove(&session_id) {
+            let parent_handles = guard.assist_bus_handles.remove(&session_id);
+            let parent_tracked = guard.tracked_child_bus_sessions.remove(&session_id);
+            if parent_handles.is_some() || parent_tracked.is_some() {
                 guard.consumed_original_assist_tokens.remove(&session_id);
                 let mut extras = Vec::new();
-                for entry in &list {
-                    if entry.bus_session_id != session_id
-                        && !entry.bus_session_id.is_nil()
-                        && !extras.contains(&entry.bus_session_id)
-                    {
-                        extras.push(entry.bus_session_id);
+                let mut push_sec = |cid: Uuid| {
+                    if cid != session_id && !cid.is_nil() && !extras.contains(&cid) {
+                        extras.push(cid);
+                    }
+                };
+                let mut dropped = Vec::new();
+                if let Some(list) = parent_handles {
+                    for entry in list {
+                        push_sec(entry.bus_session_id);
+                        dropped.push(entry);
                     }
                 }
-                (list, extras)
+                if let Some(tracked) = parent_tracked {
+                    for cid in tracked.into_keys() {
+                        push_sec(cid);
+                    }
+                }
+                (dropped, extras)
             } else {
                 let mut dropped = Vec::new();
                 guard.assist_bus_handles.retain(|_, list| {
@@ -5074,6 +5311,10 @@ impl DesktopAssistManager {
                     }
                     *list = kept;
                     !list.is_empty()
+                });
+                guard.tracked_child_bus_sessions.retain(|_, children| {
+                    children.remove(&session_id);
+                    !children.is_empty()
                 });
                 (dropped, Vec::new())
             }
@@ -5097,6 +5338,28 @@ impl DesktopAssistManager {
             .values()
             .map(Vec::len)
             .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_child_bus_session_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked_child_bus_sessions
+            .values()
+            .map(HashMap::len)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_child_bus_sessions_for(&self, assist_session_id: Uuid) -> Vec<Uuid> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked_child_bus_sessions
+            .get(&assist_session_id)
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -5373,34 +5636,47 @@ impl DesktopAssistManager {
                 }
             }
 
-            let all_bus_keys: Vec<Uuid> = guard.assist_bus_handles.keys().copied().collect();
+            // Collect ALL parent keys across BOTH `assist_bus_handles` AND
+            // `tracked_child_bus_sessions` so evicted children are ALWAYS reaped (N06 + N15)!
+            let mut all_bus_keys: Vec<Uuid> = guard.assist_bus_handles.keys().copied().collect();
+            for &k in guard.tracked_child_bus_sessions.keys() {
+                if !all_bus_keys.contains(&k) {
+                    all_bus_keys.push(k);
+                }
+            }
             for assist_sid in all_bus_keys {
                 if expired_parent_sids.contains(&assist_sid) {
-                    // Parent assist expired -> drain ALL child bus handles under this assist (N06).
+                    // Parent assist expired -> drain ALL child bus handles AND tracked child
+                    // sessions under this assist (N06 + N15).
                     guard.consumed_original_assist_tokens.remove(&assist_sid);
+                    let mut sec_sids = Vec::new();
+                    let mut push_sec = |cid: Uuid| {
+                        if cid != assist_sid && !cid.is_nil() && !sec_sids.contains(&cid) {
+                            sec_sids.push(cid);
+                        }
+                    };
                     if let Some(list) = guard.assist_bus_handles.remove(&assist_sid) {
-                        let mut sec_sids = Vec::new();
                         for h in list {
-                            if h.bus_session_id != assist_sid
-                                && !h.bus_session_id.is_nil()
-                                && !sec_sids.contains(&h.bus_session_id)
-                            {
-                                sec_sids.push(h.bus_session_id);
-                            }
+                            push_sec(h.bus_session_id);
                             displaced.push(h);
                         }
-                        if let Some(existing) =
-                            expired.iter_mut().find(|e| e.session_id == Some(assist_sid))
-                        {
-                            for sec in sec_sids {
-                                if !existing.secondary_bus_session_ids.contains(&sec) {
-                                    existing.secondary_bus_session_ids.push(sec);
-                                }
+                    }
+                    if let Some(tracked) = guard.tracked_child_bus_sessions.remove(&assist_sid) {
+                        for cid in tracked.into_keys() {
+                            push_sec(cid);
+                        }
+                    }
+                    if let Some(existing) =
+                        expired.iter_mut().find(|e| e.session_id == Some(assist_sid))
+                    {
+                        for sec in sec_sids {
+                            if !existing.secondary_bus_session_ids.contains(&sec) {
+                                existing.secondary_bus_session_ids.push(sec);
                             }
-                            if existing.secondary_bus_session_id.is_none() {
-                                existing.secondary_bus_session_id =
-                                    existing.secondary_bus_session_ids.first().copied();
-                            }
+                        }
+                        if existing.secondary_bus_session_id.is_none() {
+                            existing.secondary_bus_session_id =
+                                existing.secondary_bus_session_ids.first().copied();
                         }
                     }
                     continue;
@@ -5408,7 +5684,7 @@ impl DesktopAssistManager {
 
                 let parent_still_live = live_parent_sids.contains(&assist_sid);
                 let mut expired_entries = Vec::new();
-                let mut remove_key = false;
+                let mut remove_handle_key = false;
                 if let Some(list) = guard.assist_bus_handles.get_mut(&assist_sid) {
                     let mut kept = Vec::with_capacity(list.len());
                     for entry in list.drain(..) {
@@ -5419,28 +5695,97 @@ impl DesktopAssistManager {
                         }
                     }
                     *list = kept;
-                    remove_key = list.is_empty();
+                    remove_handle_key = list.is_empty();
                 }
-                if remove_key {
+                if remove_handle_key {
                     guard.assist_bus_handles.remove(&assist_sid);
-                    if !parent_still_live {
-                        guard.consumed_original_assist_tokens.remove(&assist_sid);
-                    }
                 }
 
+                let mut expired_tracked: Vec<(Uuid, TrackedChildBusSession)> = Vec::new();
+                let mut remove_tracked_key = false;
+                if let Some(children) = guard.tracked_child_bus_sessions.get_mut(&assist_sid) {
+                    let expired_ids: Vec<Uuid> = children
+                        .iter()
+                        .filter(|(&cid, t)| {
+                            t.expires_at <= now
+                                || expired_entries.iter().any(|h| h.bus_session_id == cid)
+                        })
+                        .map(|(&cid, _)| cid)
+                        .collect();
+                    for cid in expired_ids {
+                        if let Some(info) = children.remove(&cid) {
+                            expired_tracked.push((cid, info));
+                        }
+                    }
+                    remove_tracked_key = children.is_empty();
+                }
+                if remove_tracked_key {
+                    guard.tracked_child_bus_sessions.remove(&assist_sid);
+                }
+
+                if !parent_still_live
+                    && !guard.assist_bus_handles.contains_key(&assist_sid)
+                    && !guard.tracked_child_bus_sessions.contains_key(&assist_sid)
+                {
+                    guard.consumed_original_assist_tokens.remove(&assist_sid);
+                }
+
+                // Deduplicate expired child bus_session_ids across BOTH collections while
+                // preserving N11 child-only teardown when parent is still live!
+                let mut emitted_child_sids = HashSet::new();
                 for h in expired_entries {
-                    if h.bus_session_id != assist_sid || parent_still_live {
-                        // N11: Child secondary tool session (or handle expiring earlier than its
-                        // live parent assist) MUST emit `session_id: None` and ONLY its own
-                        // `bus_session_id` in `secondary_bus_session_ids` — NEVER `Some(assist_sid)`!
+                    let cid = h.bus_session_id;
+                    let tracked_spki = expired_tracked
+                        .iter()
+                        .find(|(tid, _)| *tid == cid)
+                        .and_then(|(_, t)| t.controller_spki_sha256.clone());
+                    if emitted_child_sids.insert(cid) {
+                        if cid != assist_sid || parent_still_live {
+                            // N11: Child secondary tool session (or handle expiring earlier than
+                            // its live parent assist) MUST emit `session_id: None` and ONLY its
+                            // own `bus_session_id` in `secondary_bus_session_ids`!
+                            expired.push(ExpiredAssistSession {
+                                assist_id: Uuid::nil(),
+                                session_id: None,
+                                secondary_bus_session_id: Some(cid),
+                                secondary_bus_session_ids: vec![cid],
+                                target_device_id: Some(h.target_device_id.clone()),
+                                controller_device_id: None,
+                                controller_spki_sha256: tracked_spki,
+                                media_allowed: false,
+                                is_hosted_session: false,
+                            });
+                        } else {
+                            expired.push(ExpiredAssistSession {
+                                assist_id: Uuid::nil(),
+                                session_id: Some(assist_sid),
+                                secondary_bus_session_id: None,
+                                secondary_bus_session_ids: Vec::new(),
+                                target_device_id: Some(h.target_device_id.clone()),
+                                controller_device_id: None,
+                                controller_spki_sha256: tracked_spki,
+                                media_allowed: false,
+                                is_hosted_session: false,
+                            });
+                        }
+                    }
+                    displaced.push(h);
+                }
+                for (cid, tracked) in expired_tracked {
+                    if !emitted_child_sids.insert(cid) {
+                        continue;
+                    }
+                    if cid != assist_sid || parent_still_live {
+                        // N06 + N11 + N15: Evicted child tracked solely in
+                        // `tracked_child_bus_sessions` emits child-only teardown!
                         expired.push(ExpiredAssistSession {
                             assist_id: Uuid::nil(),
                             session_id: None,
-                            secondary_bus_session_id: Some(h.bus_session_id),
-                            secondary_bus_session_ids: vec![h.bus_session_id],
-                            target_device_id: Some(h.target_device_id.clone()),
+                            secondary_bus_session_id: Some(cid),
+                            secondary_bus_session_ids: vec![cid],
+                            target_device_id: Some(tracked.target_device_id),
                             controller_device_id: None,
-                            controller_spki_sha256: None,
+                            controller_spki_sha256: tracked.controller_spki_sha256,
                             media_allowed: false,
                             is_hosted_session: false,
                         });
@@ -5450,14 +5795,13 @@ impl DesktopAssistManager {
                             session_id: Some(assist_sid),
                             secondary_bus_session_id: None,
                             secondary_bus_session_ids: Vec::new(),
-                            target_device_id: Some(h.target_device_id.clone()),
+                            target_device_id: Some(tracked.target_device_id),
                             controller_device_id: None,
-                            controller_spki_sha256: None,
+                            controller_spki_sha256: tracked.controller_spki_sha256,
                             media_allowed: false,
                             is_hosted_session: false,
                         });
                     }
-                    displaced.push(h);
                 }
             }
 
@@ -5723,16 +6067,19 @@ impl DesktopAssistManager {
                     return (Vec::new(), Vec::new());
                 };
                 guard.consumed_original_assist_tokens.remove(&sid);
-                let Some(list) = guard.assist_bus_handles.remove(&sid) else {
-                    return (Vec::new(), Vec::new());
-                };
                 let mut sec = Vec::new();
+                let mut push_sec = |cid: Uuid| {
+                    if cid != sid && !cid.is_nil() && !sec.contains(&cid) {
+                        sec.push(cid);
+                    }
+                };
+                let list = guard.assist_bus_handles.remove(&sid).unwrap_or_default();
                 for h in &list {
-                    if h.bus_session_id != sid
-                        && !h.bus_session_id.is_nil()
-                        && !sec.contains(&h.bus_session_id)
-                    {
-                        sec.push(h.bus_session_id);
+                    push_sec(h.bus_session_id);
+                }
+                if let Some(tracked) = guard.tracked_child_bus_sessions.remove(&sid) {
+                    for cid in tracked.into_keys() {
+                        push_sec(cid);
                     }
                 }
                 (sec, list)
@@ -5894,20 +6241,35 @@ impl DesktopAssistManager {
             let mut displaced = Vec::new();
             let mut secondary_bus_session_ids = Vec::new();
 
-            if let Some(list) = guard.assist_bus_handles.remove(&session_id) {
+            let parent_handles = guard.assist_bus_handles.remove(&session_id);
+            let parent_tracked = guard.tracked_child_bus_sessions.remove(&session_id);
+            if parent_handles.is_some() || parent_tracked.is_some() {
                 guard.consumed_original_assist_tokens.remove(&session_id);
-                for h in list {
-                    if h.bus_session_id != session_id
-                        && !h.bus_session_id.is_nil()
-                        && !secondary_bus_session_ids.contains(&h.bus_session_id)
-                    {
-                        secondary_bus_session_ids.push(h.bus_session_id);
+                if let Some(list) = parent_handles {
+                    for h in list {
+                        if h.bus_session_id != session_id
+                            && !h.bus_session_id.is_nil()
+                            && !secondary_bus_session_ids.contains(&h.bus_session_id)
+                        {
+                            secondary_bus_session_ids.push(h.bus_session_id);
+                        }
+                        displaced.push(h);
                     }
-                    displaced.push(h);
+                }
+                if let Some(tracked) = parent_tracked {
+                    for cid in tracked.into_keys() {
+                        if cid != session_id
+                            && !cid.is_nil()
+                            && !secondary_bus_session_ids.contains(&cid)
+                        {
+                            secondary_bus_session_ids.push(cid);
+                        }
+                    }
                 }
             } else {
                 // If `session_id` matches ONLY a child secondary `bus_session_id`, remove ONLY
-                // that child entry without tearing down the parent assist or sibling handles (N11).
+                // that child entry from BOTH collections without tearing down the parent assist
+                // or sibling handles (N11 + N15).
                 guard.assist_bus_handles.retain(|_, list| {
                     let mut kept = Vec::with_capacity(list.len());
                     for entry in list.drain(..) {
@@ -5919,6 +6281,10 @@ impl DesktopAssistManager {
                     }
                     *list = kept;
                     !list.is_empty()
+                });
+                guard.tracked_child_bus_sessions.retain(|_, children| {
+                    children.remove(&session_id);
+                    !children.is_empty()
                 });
             }
             if let Some(aid) = assist_id {
@@ -5982,7 +6348,8 @@ impl DesktopAssistManager {
                 !matches
             });
 
-            // Also drain any child handles keyed by a parent session matched via `assist_id`.
+            // Also drain any child handles AND tracked child sessions keyed by a parent session
+            // matched via `assist_id` (N06 + N15).
             for psid in matched_parent_sids {
                 guard.consumed_original_assist_tokens.remove(&psid);
                 if let Some(list) = guard.assist_bus_handles.remove(&psid) {
@@ -5994,6 +6361,16 @@ impl DesktopAssistManager {
                             secondary_bus_session_ids.push(h.bus_session_id);
                         }
                         displaced.push(h);
+                    }
+                }
+                if let Some(tracked) = guard.tracked_child_bus_sessions.remove(&psid) {
+                    for cid in tracked.into_keys() {
+                        if cid != session_id
+                            && !cid.is_nil()
+                            && !secondary_bus_session_ids.contains(&cid)
+                        {
+                            secondary_bus_session_ids.push(cid);
+                        }
                     }
                 }
             }
@@ -6030,15 +6407,20 @@ impl DesktopAssistManager {
             let drain_bus_list = |guard: &mut AssistInner, sid: Uuid, displaced: &mut Vec<CachedAssistBusSession>| -> Vec<Uuid> {
                 guard.consumed_original_assist_tokens.remove(&sid);
                 let mut sec = Vec::new();
+                let mut push_sec = |cid: Uuid| {
+                    if cid != sid && !cid.is_nil() && !sec.contains(&cid) {
+                        sec.push(cid);
+                    }
+                };
                 if let Some(list) = guard.assist_bus_handles.remove(&sid) {
                     for h in list {
-                        if h.bus_session_id != sid
-                            && !h.bus_session_id.is_nil()
-                            && !sec.contains(&h.bus_session_id)
-                        {
-                            sec.push(h.bus_session_id);
-                        }
+                        push_sec(h.bus_session_id);
                         displaced.push(h);
+                    }
+                }
+                if let Some(tracked) = guard.tracked_child_bus_sessions.remove(&sid) {
+                    for cid in tracked.into_keys() {
+                        push_sec(cid);
                     }
                 }
                 sec
@@ -7075,61 +7457,96 @@ impl BusinessRuntime {
                 {
                     return;
                 }
+                let (host_control_opt, trust_store_opt, app_opt) = {
+                    let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
+                    match guard.as_ref() {
+                        Some(b) => (
+                            b.host_control.clone(),
+                            b.trust_store.clone(),
+                            b.app_handle.clone(),
+                        ),
+                        None => (None, None, None),
+                    }
+                };
                 let now = Utc::now();
-                if let Some(_activated) = shared.assist.record_activated_hosted_session(
+                let recorded = shared.assist.record_activated_hosted_session(
                     assist_id,
                     session_id,
-                    target_device_id,
+                    target_device_id.clone(),
                     controller_device_id,
                     controller_spki_sha256,
                     allowed_permissions,
                     expires_at,
                     now,
-                ) {
-                    if local_state.allow_remote {
-                        let (host_control_opt, trust_store_opt, app_opt) = {
-                            let guard = shared.bindings.read().unwrap_or_else(|e| e.into_inner());
-                            match guard.as_ref() {
-                                Some(b) => (
-                                    b.host_control.clone(),
-                                    b.trust_store.clone(),
-                                    b.app_handle.clone(),
-                                ),
-                                None => (None, None, None),
-                            }
-                        };
-                        let host_control = host_control_opt.unwrap_or_else(|| engine.host_control());
-                        let trust_store = trust_store_opt.unwrap_or_else(|| engine.trust_store());
-                        let clients = host_control.list_clients().await.unwrap_or_default();
-                        // I18: Always verify SPKI against connected clients / TrustStore AND
-                        // intersect with any narrower live `:48191` bus permissions before
-                        // unlocking `send_float`!
-                        let merged_sessions = merge_hosted_send_float_sessions(
-                            shared.assist.active_hosted_sessions(now),
-                            engine.active_hosted_bus_sessions(),
+                );
+                if !local_state.allow_remote {
+                    // I18: Authoritative send-float handler clears overlay when hosting is disabled.
+                    shared.send_float.sync_hosted_session(
+                        false,
+                        None,
+                        None,
+                        false,
+                        false,
+                        app_opt.as_ref(),
+                    );
+                    return;
+                }
+                if recorded.is_none() {
+                    // I18: Invalid / expired activation MUST revoke any stale send-float grant
+                    // previously bound to this `session_id` without disturbing unrelated sessions!
+                    if !session_id.is_nil() {
+                        let local_dev_opt = Some(local_state.device_id.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let _ = shared.send_float.on_session_grant_revoked(
+                            session_id,
+                            Some(target_device_id.as_str()),
+                            local_dev_opt,
+                            app_opt.as_ref(),
                         );
-                        let decision = evaluate_hosted_send_float_file_upload_grant(
-                            &clients,
-                            trust_store.as_ref(),
-                            &merged_sessions,
-                        );
-                        if decision.file_upload_granted
-                            && decision.session_id.is_some_and(|s| !s.is_nil())
-                            && decision
-                                .peer_device_id
-                                .as_deref()
-                                .is_some_and(|p| !p.trim().is_empty())
-                        {
-                            shared.send_float.sync_hosted_session(
-                                true,
-                                decision.session_id,
-                                decision.peer_device_id,
-                                true,
-                                false,
-                                app_opt.as_ref(),
-                            );
-                        }
                     }
+                    return;
+                }
+
+                let host_control = host_control_opt.unwrap_or_else(|| engine.host_control());
+                let trust_store = trust_store_opt.unwrap_or_else(|| engine.trust_store());
+                let clients = host_control.list_clients().await.unwrap_or_default();
+                // I18: Single authoritative send-float gate updater — ALWAYS verify SPKI against
+                // connected clients / TrustStore AND intersect with any narrower live `:48191` bus
+                // permissions, applying BOTH positive AND negative/downgraded decisions!
+                let merged_sessions = merge_hosted_send_float_sessions(
+                    shared.assist.active_hosted_sessions(now),
+                    engine.active_hosted_bus_sessions(),
+                );
+                let decision = evaluate_hosted_send_float_file_upload_grant(
+                    &clients,
+                    trust_store.as_ref(),
+                    &merged_sessions,
+                );
+                if decision.file_upload_granted
+                    && decision.session_id.is_some_and(|s| !s.is_nil())
+                    && decision
+                        .peer_device_id
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                {
+                    shared.send_float.sync_hosted_session(
+                        true,
+                        decision.session_id,
+                        decision.peer_device_id,
+                        true,
+                        false,
+                        app_opt.as_ref(),
+                    );
+                } else {
+                    shared.send_float.sync_hosted_session(
+                        false,
+                        None,
+                        None,
+                        false,
+                        false,
+                        app_opt.as_ref(),
+                    );
                 }
             }
             EngineEvent::SessionGrantRevoked {
@@ -8084,15 +8501,7 @@ async fn connect_authorized_remote_bus_with_handles(
             allowed: true,
             effective_permissions,
             ..
-        } => {
-            if !effective_permissions.tools.allows_stream(stream_kind) {
-                return Err(format!(
-                    "对端会话未授予 {:?} 工具权限，已按最小权限原则拒绝",
-                    stream_kind
-                ));
-            }
-            effective_permissions
-        }
+        } => effective_permissions,
         ControlMessage::AuthorizeResult {
             allowed: false,
             reason,
@@ -8105,22 +8514,19 @@ async fn connect_authorized_remote_bus_with_handles(
         }
     };
 
-    let logical_stream = client
-        .open_stream(stream_kind)
-        .await
-        .map_err(|err| format!("打开 :48191 {:?} 工具流失败: {err}", stream_kind))?;
-
-    // I14: Wrap `(client, control, prepared)` together so `PreparedRoute.lease` (`RouteLease`)
-    // remains alive for the full lifetime of the active tool stream!
+    // I14: Wrap `(client, control, prepared)` together immediately after `AuthorizeSession`
+    // succeeds so `PreparedRoute.lease` (`RouteLease`) stays alive across `open_stream`.
     let bus_handle = Arc::new(AuthorizedBusHandle {
         client,
         _control: control,
         _prepared_route: prepared,
     });
 
-    // C12 + N06: Cache the account-bound live bus handle under `assist_session_id` (and in
-    // bus-first mode, record single consumption into `streaming` with `consumed_by_media: false`
-    // so subsequent media startup reuses it with ZERO second `/consume`!).
+    // C12 + N06 + N15: Record single-use assist token consumption AND cache/track the authorized
+    // child `bus_session_id` IMMEDIATELY after `AuthorizeSession` succeeds — BEFORE fallible
+    // `open_stream(stream_kind)` — so even if `open_stream` fails, the spent single-use token is
+    // NEVER replayed and the authorized child `bus_session_id` stays tracked for revoke/logout!
+    let mut cached_assist_sid: Option<Uuid> = None;
     if auth_plan.used_assist_grant {
         if let Some(ref assist_resp) = active_assist {
             let assist_sid = auth_plan
@@ -8130,15 +8536,6 @@ async fn connect_authorized_remote_bus_with_handles(
                 .effective_expires_at
                 .unwrap_or(assist_resp.grant.expires_at)
                 .min(assist_resp.grant.expires_at);
-            assist.cache_assist_bus_handle(
-                current_account_id.as_deref(),
-                assist_sid,
-                auth_plan.session_id,
-                target.to_string(),
-                effective_permissions,
-                cache_expires_at,
-                Arc::clone(&bus_handle),
-            );
             if !auth_plan.consumed_fresh_tool_grant {
                 assist.mark_original_assist_token_consumed(assist_sid);
                 let account_id = current_account_id.clone().unwrap_or_default();
@@ -8153,8 +8550,37 @@ async fn connect_authorized_remote_bus_with_handles(
                     consumed_by_media: false,
                 });
             }
+            assist.cache_assist_bus_handle(
+                current_account_id.as_deref(),
+                assist_sid,
+                auth_plan.session_id,
+                target.to_string(),
+                effective_permissions,
+                cache_expires_at,
+                Arc::clone(&bus_handle),
+            );
+            cached_assist_sid = Some(assist_sid);
         }
     }
+
+    if !effective_permissions.tools.allows_stream(stream_kind) {
+        return Err(format!(
+            "对端会话未授予 {:?} 工具权限，已按最小权限原则拒绝",
+            stream_kind
+        ));
+    }
+
+    let logical_stream = match bus_handle.client.open_stream(stream_kind).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            // Drop the unusable handle from the reusable cache (releasing its RouteLease) while
+            // preserving `tracked_child_bus_sessions` + consumed-token state recorded above (C12).
+            if let Some(assist_sid) = cached_assist_sid {
+                assist.remove_single_cached_bus_handle(assist_sid, auth_plan.session_id);
+            }
+            return Err(format!("打开 :48191 {:?} 工具流失败: {err}", stream_kind));
+        }
+    };
 
     Ok((
         bus_handle,
@@ -9120,7 +9546,14 @@ pub(crate) async fn clipboard_request_files(
     let bound_session_id = state
         .business
         .clipboard
-        .active_bus_session_id(&target_device_id)
+        .active_bus_binding(&target_device_id)
+        .map(|(_, sid, _)| sid)
+        .or_else(|| {
+            state
+                .business
+                .clipboard
+                .active_bus_session_id(&target_device_id)
+        })
         .or_else(|| {
             state
                 .streaming
@@ -16782,6 +17215,2118 @@ mod tests {
         assert_eq!(d_allow.session_id, Some(sid_1));
         assert_eq!(d_allow.peer_device_id.as_deref(), Some("caller-supplied-dev"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w8_n13_i09_clipboard_e2e_byte_delivery_all_three_modes() {
+        // Real end-to-end byte & SHA-256 delivery across ALL 3 authorization modes using:
+        // - Real in-process `BusServer` (TLS 1.3 mTLS + HTTP/2)
+        // - Real `ClipboardModule` (`host_runtime.host_clipboard_module()`)
+        // - Real `FileTransferModule` backed by host's ONE shared `TransferManager`
+        // - Real `HostInboundTransferSink` (`host_runtime.host_inbound_transfer_sink()`)
+        // - Real `DesktopClipboardManager` + real `DesktopTransferCoordinator` background worker!
+        struct SingleUseTrackingAuthority {
+            reject_reuse: bool,
+            spent_tokens: Mutex<HashSet<String>>,
+            authorized_sessions: Mutex<Vec<Uuid>>,
+        }
+        #[async_trait]
+        impl SessionAuthority for SingleUseTrackingAuthority {
+            async fn authorize(
+                &self,
+                req: SessionAuthRequest,
+            ) -> Result<SessionAuthDecision, FoundationError> {
+                if self.reject_reuse {
+                    if let Some(ref tok) = req.grant_token {
+                        let mut spent = self.spent_tokens.lock().unwrap();
+                        if !spent.insert(tok.clone()) {
+                            return Err(FoundationError::Unauthorized(format!(
+                                "DOUBLE CONSUME DETECTED for token {tok}"
+                            )));
+                        }
+                    }
+                }
+                self.authorized_sessions.lock().unwrap().push(req.session_id);
+                Ok(SessionAuthDecision {
+                    allowed: true,
+                    effective_permissions: req.requested_permissions,
+                    reason: "ok".to_string(),
+                })
+            }
+            async fn revoke(&self, _: &str, _: &str) -> Result<(), FoundationError> {
+                Ok(())
+            }
+            async fn revoke_session(
+                &self,
+                _: Uuid,
+                _: &str,
+                _: &str,
+            ) -> Result<(), FoundationError> {
+                Ok(())
+            }
+        }
+
+        enum Mode {
+            SameAccount,
+            OfflineLan,
+            AssistGrant,
+        }
+
+        for mode in [Mode::SameAccount, Mode::OfflineLan, Mode::AssistGrant] {
+            let tag = match mode {
+                Mode::SameAccount => "same-acct",
+                Mode::OfflineLan => "offline-lan",
+                Mode::AssistGrant => "assist-grant",
+            };
+            let dir = temp_dir(&format!("w8-n13-e2e-{tag}"));
+            let host_dir = dir.join("host");
+            let host_recv_root = host_dir.join("recv");
+            let host_clip_dir = host_recv_root.join("clipboard");
+            let ctrl_dir = dir.join("ctrl");
+            let ctrl_recv_root = ctrl_dir.join("recv");
+            fs::create_dir_all(&host_clip_dir).unwrap();
+            fs::create_dir_all(&ctrl_recv_root).unwrap();
+
+            let file_name = format!("clip_{tag}_payload.bin");
+            let mut payload = Vec::with_capacity(65_536 + 64);
+            for i in 0u32..(65_536 / 4) {
+                payload.extend_from_slice(&i.wrapping_mul(2654435761).to_le_bytes());
+            }
+            payload.extend_from_slice(format!("linkpulse-w8-e2e-{tag}-瞬连校验").as_bytes());
+            let expected_sha256 = sha256_hex(&payload);
+            let offered_file_path = host_clip_dir.join(&file_name);
+            fs::write(&offered_file_path, &payload).unwrap();
+
+            // Host side: real BusinessRuntime + ClipboardModule + FileTransferModule + HostInboundTransferSink
+            let host_runtime =
+                BusinessRuntime::new_with_reaper_interval(host_dir.clone(), Duration::from_secs(60));
+            host_runtime
+                .prefs
+                .update_patch(&json!({ "file_receive_dir": host_recv_root.to_string_lossy() }))
+                .unwrap();
+
+            let host_device_id = format!("host-clip-{tag}");
+            let server_id =
+                generate_self_signed_identity(&host_device_id, &["127.0.0.1", "localhost"])
+                    .unwrap();
+            let ctrl_id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+            let ctrl_spki = ctrl_id.spki_sha256().unwrap();
+
+            let authority = Arc::new(SingleUseTrackingAuthority {
+                reject_reuse: matches!(mode, Mode::AssistGrant),
+                spent_tokens: Mutex::new(HashSet::new()),
+                authorized_sessions: Mutex::new(Vec::new()),
+            });
+            let host_clipboard = host_runtime.host_clipboard_module();
+            let host_transfer_mod = Arc::new(FileTransferModule::new(
+                host_runtime.shared_transfer_manager(),
+            ));
+            let mut registry = BusinessRegistry::new();
+            registry.register(Arc::clone(&host_clipboard) as Arc<dyn BusinessModule>);
+            registry.register(host_transfer_mod);
+
+            let bus_server = BusServer::new(
+                BusServerConfig {
+                    bind_addr: "127.0.0.1:0".parse().unwrap(),
+                    tls: BusTlsServerConfig {
+                        identity: server_id.clone(),
+                        require_client_auth: true,
+                    },
+                },
+                Arc::new(registry),
+            )
+            .with_authority(authority.clone())
+            .with_transfer_sink(host_runtime.host_inbound_transfer_sink())
+            .start()
+            .await
+            .expect("start real host bus server");
+            let bus_port = bus_server.local_addr().port();
+
+            // Optional mock Control Server (for SameAccount & AssistGrant modes):
+            // Issues a BRAND-NEW random `session_id` on every `POST /api/v1/sessions` so any
+            // accidental second connection from the transfer worker WOULD fail host C11 owner check!
+            let session_grant_requests = Arc::new(AtomicUsize::new(0));
+            let (srv_stop_tx, mut srv_stop_rx) = watch::channel(false);
+            let mut srv_handle = None;
+            let server_url = if !matches!(mode, Mode::OfflineLan) {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let grant_counter = Arc::clone(&session_grant_requests);
+                let spki_for_srv = ctrl_spki.clone();
+                srv_handle = Some(tokio::spawn(async move {
+                    loop {
+                        let accepted = tokio::select! {
+                            biased;
+                            _ = wait_watch_true(&mut srv_stop_rx) => break,
+                            res = listener.accept() => res,
+                        };
+                        let Ok((mut sock, _)) = accepted else { break };
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let mut content_len: Option<usize> = None;
+                        let mut header_end: Option<usize> = None;
+                        loop {
+                            let n = match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            raw.extend_from_slice(&buf[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    for line in String::from_utf8_lossy(&raw[..pos]).lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse::<usize>().ok();
+                                            }
+                                        }
+                                    }
+                                    if content_len.unwrap_or(0) == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if let (Some(he), Some(cl)) = (header_end, content_len) {
+                                if raw.len() >= he + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(he) = header_end else { continue };
+                        let head_line = String::from_utf8_lossy(&raw[..he])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        if head_line.starts_with("POST /api/v1/sessions ") {
+                            let req: SessionRequest = serde_json::from_slice(&raw[he..]).unwrap();
+                            let resolved = SessionPermission::resolve_requested(
+                                req.view_only,
+                                req.requested_permissions,
+                            )
+                            .unwrap();
+                            let idx = grant_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                            let grant = SessionGrant {
+                                session_id: Uuid::new_v4(),
+                                target_device_id: req.target_device_id,
+                                token: format!("lpg_e2e_{idx}"),
+                                expires_at: Utc::now() + ChronoDuration::minutes(10),
+                                candidates: vec![ConnectionCandidate {
+                                    candidate_type: CandidateType::LanIpv4,
+                                    addr: format!("127.0.0.1:{bus_port}"),
+                                    priority: 100,
+                                }],
+                                controller_spki_sha256: Some(spki_for_srv.clone()),
+                                allowed_permissions: resolved,
+                                revoked: false,
+                            };
+                            let body = serde_json::to_string(&grant).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                }));
+                format!("http://{addr}")
+            } else {
+                String::new()
+            };
+
+            // Controller side: real LinkPulseEngine + LiveStreamingController + BusinessRuntime
+            let cred_store = Arc::new(MemoryCredentialStore::default());
+            if !matches!(mode, Mode::OfflineLan) {
+                cred_store
+                    .save(&PersistedState {
+                        server_url,
+                        access_token: Some(format!("jwt-e2e-{tag}")),
+                        user: Some(UserProfile {
+                            user_id: format!("user-e2e-{tag}"),
+                            account: format!("{tag}@example.com"),
+                            display_name: format!("E2E {tag}"),
+                        }),
+                        allow_remote: false,
+                        quality: QualityPreset::Balanced,
+                        device_id: format!("ctrl-e2e-{tag}"),
+                        device_name: Some(format!("Ctrl {tag}")),
+                    })
+                    .unwrap();
+            }
+            let mut cfg = linkpulse_core::EngineConfig::new(ctrl_dir.clone());
+            cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+            cfg.auth_policy = match mode {
+                Mode::SameAccount => RemoteAuthPolicy::SameAccountRequired,
+                Mode::OfflineLan | Mode::AssistGrant => RemoteAuthPolicy::LanLocalTrust,
+            };
+            cfg.enable_mdns = false;
+            cfg.enable_udp_discovery = false;
+            cfg.enable_lan_pair_server = false;
+            cfg.rtt_probe_interval = Duration::from_secs(60);
+            let engine = LinkPulseEngine::start_with_store(cfg, cred_store.clone())
+                .await
+                .unwrap();
+
+            engine
+                .trust_store()
+                .upsert_host(TrustedHostRecord {
+                    device_id: host_device_id.clone(),
+                    name: format!("Host {tag}"),
+                    os: DeviceOs::Windows,
+                    spki_sha256: server_id.spki_sha256.clone(),
+                    origin: TrustOrigin::LanOtpQr,
+                    last_known_addr: Some("127.0.0.1".to_string()),
+                    stream_http_port: Some(48189),
+                    stream_https_port: Some(48184),
+                    lan_ctrl_port: Some(bus_port),
+                    mac_address: None,
+                    account_id: if matches!(mode, Mode::OfflineLan) {
+                        None
+                    } else {
+                        Some(format!("user-e2e-{tag}"))
+                    },
+                    trusted_at: Utc::now(),
+                    last_connected_at: None,
+                })
+                .unwrap();
+            if matches!(mode, Mode::OfflineLan) {
+                engine
+                    .trust_store()
+                    .upsert_controller_with_tools(
+                        TrustedControllerRecord {
+                            client_device_id: host_device_id.clone(),
+                            client_name: format!("Host {tag}"),
+                            client_os: DeviceOs::Windows,
+                            client_spki_sha256: server_id.spki_sha256.clone(),
+                            engine_client_uuid: None,
+                            permission: SessionPermission::control_only().to_media_permission(),
+                            always_use_virtual_display: false,
+                            origin: TrustOrigin::LanOtpQr,
+                            account_id: None,
+                            trusted_at: Utc::now(),
+                            last_seen_at: None,
+                        },
+                        ToolPermission {
+                            clipboard_read: true,
+                            clipboard_write: true,
+                            file_download: true,
+                            file_upload: true,
+                            ..ToolPermission::none()
+                        },
+                    )
+                    .unwrap();
+            }
+
+            let ctrl_runtime = BusinessRuntime::new_with_reaper_interval(
+                ctrl_dir.clone(),
+                Duration::from_secs(60),
+            );
+            ctrl_runtime
+                .prefs
+                .update_patch(&json!({ "file_receive_dir": ctrl_recv_root.to_string_lossy() }))
+                .unwrap();
+            let streaming = Arc::new(LiveStreamingController::new(
+                Arc::clone(&ctrl_id),
+                cred_store,
+                None,
+            ));
+            ctrl_runtime.transfers.bind_test_runtime(
+                &engine,
+                &streaming,
+                &engine.trust_store(),
+                Arc::clone(&ctrl_runtime.assist),
+                Arc::clone(&ctrl_runtime.prefs),
+            );
+
+            let assist_sid_expected = if matches!(mode, Mode::AssistGrant) {
+                let sid = Uuid::new_v4();
+                ctrl_runtime.assist.store_redeemed_grant_for_account(
+                    Some(&format!("user-e2e-{tag}")),
+                    AssistRedeemResponse {
+                        assist_id: Uuid::new_v4(),
+                        target_device_id: host_device_id.clone(),
+                        target_spki_sha256: Some(server_id.spki_sha256.clone()),
+                        grant: SessionGrant {
+                            session_id: sid,
+                            target_device_id: host_device_id.clone(),
+                            token: "lpa_single_use_clip_e2e".to_string(),
+                            expires_at: Utc::now() + ChronoDuration::minutes(10),
+                            candidates: vec![ConnectionCandidate {
+                                candidate_type: CandidateType::LanIpv4,
+                                addr: format!("127.0.0.1:{bus_port}"),
+                                priority: 100,
+                            }],
+                            controller_spki_sha256: Some(ctrl_spki.clone()),
+                            allowed_permissions: clipboard_subscription_permissions(true),
+                            revoked: false,
+                        },
+                    },
+                );
+                Some(sid)
+            } else {
+                None
+            };
+
+            // 1. Controller opens live `:48191` Clipboard subscription on the real host BusServer.
+            let (bus_handle, clip_stream, clip_sid, eff_perms) =
+                connect_authorized_remote_bus_with_handles(
+                    &host_device_id,
+                    BusStreamKind::Clipboard,
+                    clipboard_subscription_permissions(true),
+                    &engine,
+                    &streaming,
+                    &engine.trust_store(),
+                    &ctrl_runtime.assist,
+                    &ctrl_runtime.prefs,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("[{tag}] open clipboard subscription failed: {e}"));
+            if let Some(expected) = assist_sid_expected {
+                assert_eq!(clip_sid, expected, "[{tag}] assist grant must bind assist_sid");
+            }
+            ctrl_runtime
+                .clipboard
+                .attach_subscription_stream_with_context(
+                    host_device_id.clone(),
+                    format!("ctrl-e2e-{tag}"),
+                    clip_stream,
+                    Some(bus_handle),
+                    Some(clip_sid),
+                    eff_perms,
+                    Some(Arc::clone(&ctrl_runtime.transfers)),
+                    None,
+                );
+            let (_, bound_sid, bound_perms) = ctrl_runtime
+                .clipboard
+                .active_bus_binding(&host_device_id)
+                .expect("active_bus_binding must expose live subscription AuthorizedBusHandle");
+            assert_eq!(bound_sid, clip_sid);
+            assert!(bound_perms.tools.file_download);
+
+            // 2. Host publishes its local clipboard file offer for `(ctrl_spki, clip_sid)`.
+            let desc = ClipboardFileDescriptor {
+                id: format!("offer-{tag}-1"),
+                name: file_name.clone(),
+                size_bytes: payload.len() as u64,
+                is_dir: false,
+                sha256: Some(expected_sha256.clone()),
+            };
+            host_clipboard
+                .publish_local_file_offer(
+                    &ClipboardSessionKey::new(&ctrl_spki, clip_sid),
+                    vec![(desc.clone(), offered_file_path.to_string_lossy().to_string())],
+                )
+                .expect("host publish_local_file_offer");
+
+            // Wait until controller's `DesktopClipboardManager` receives the live `FileOffer` over `:48191`.
+            let offer_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let pending = ctrl_runtime
+                    .clipboard
+                    .get_state(Some(&host_device_id))
+                    .pending_files;
+                if pending.iter().any(|f| f.id == desc.id) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < offer_deadline,
+                    "[{tag}] timed out waiting for live FileOffer over :48191"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+
+            // 3. Controller requests the clipboard file -> sends `FileRequest`, awaits host `Ack`,
+            //    and enqueues download on the real `DesktopTransferCoordinator` worker!
+            let enqueued = request_clipboard_files_and_enqueue(
+                &ctrl_runtime.clipboard,
+                &ctrl_runtime.transfers,
+                &ctrl_dir,
+                &host_device_id,
+                vec![desc.id.clone()],
+                "",
+                Some(clip_sid),
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("[{tag}] request_clipboard_files_and_enqueue failed: {e}"));
+            assert_eq!(enqueued.len(), 1);
+            let tid = enqueued[0].transfer_id;
+
+            // 4. Wait for the REAL background `DesktopTransferCoordinator` worker to stream actual
+            //    bytes from host `FileTransferModule` over the EXACT SAME `AuthorizedBusHandle`!
+            let dl_deadline = Instant::now() + Duration::from_secs(10);
+            let completed = loop {
+                let item = ctrl_runtime
+                    .transfers
+                    .list_queue(Some(&host_device_id))
+                    .into_iter()
+                    .find(|it| it.transfer_id == tid)
+                    .expect("transfer record must exist");
+                match item.state {
+                    TransferState::Completed => break item,
+                    TransferState::Failed | TransferState::Cancelled => {
+                        panic!(
+                            "[{tag}] N13/I09 E2E clipboard download FAILED (error={:?})",
+                            item.error
+                        );
+                    }
+                    _ => {
+                        assert!(
+                            Instant::now() < dl_deadline,
+                            "[{tag}] timed out waiting for E2E clipboard byte delivery (state={:?})",
+                            item.state
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            };
+
+            // 5. Verify EXACT bytes + SHA-256 on disk AND zero mismatched secondary session opens!
+            let disk_bytes = fs::read(&completed.local_path)
+                .unwrap_or_else(|e| panic!("[{tag}] read delivered file failed: {e}"));
+            assert_eq!(
+                disk_bytes.len(),
+                payload.len(),
+                "[{tag}] delivered byte length must match host payload"
+            );
+            assert_eq!(
+                disk_bytes, payload,
+                "[{tag}] delivered bytes must match host payload byte-for-byte"
+            );
+            assert_eq!(
+                sha256_hex(&disk_bytes),
+                expected_sha256,
+                "[{tag}] delivered SHA-256 must match host payload"
+            );
+            assert_eq!(
+                completed.sha256.as_deref(),
+                Some(expected_sha256.as_str()),
+                "[{tag}] TransferItem.sha256 must match delivered payload digest"
+            );
+            assert_eq!(
+                ctrl_runtime.transfers.record_session_bindings(tid),
+                Some((Some(clip_sid), Some(clip_sid), false)),
+                "[{tag}] N13: transfer worker MUST reuse originating clip_sid and release bus handle on completion"
+            );
+            assert_eq!(
+                authority.authorized_sessions.lock().unwrap().as_slice(),
+                &[clip_sid],
+                "[{tag}] N13 violation: host BusServer must see ONLY the originating clip_sid (zero mismatched second connection!)"
+            );
+            match mode {
+                Mode::SameAccount => {
+                    assert_eq!(
+                        session_grant_requests.load(Ordering::SeqCst),
+                        1,
+                        "SameAccount mode must request exactly ONE SessionGrant total"
+                    );
+                }
+                Mode::OfflineLan => {
+                    assert_eq!(session_grant_requests.load(Ordering::SeqCst), 0);
+                }
+                Mode::AssistGrant => {
+                    assert_eq!(
+                        session_grant_requests.load(Ordering::SeqCst),
+                        0,
+                        "AssistGrant mode must deliver bytes on original assist bus with 0 extra grants"
+                    );
+                }
+            }
+
+            let _ = srv_stop_tx.send(true);
+            if let Some(h) = srv_handle {
+                let _ = h.await;
+            }
+            engine.shutdown().await;
+            drop(ctrl_runtime);
+            drop(host_runtime);
+            drop(bus_server);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn w8_n13_clipboard_inbound_upload_reuses_bound_bus_and_missing_bound_bus_fails_closed() {
+        struct CountingAuthority {
+            authorized_sessions: Mutex<Vec<Uuid>>,
+        }
+        #[async_trait]
+        impl SessionAuthority for CountingAuthority {
+            async fn authorize(
+                &self,
+                req: SessionAuthRequest,
+            ) -> Result<SessionAuthDecision, FoundationError> {
+                self.authorized_sessions.lock().unwrap().push(req.session_id);
+                Ok(SessionAuthDecision {
+                    allowed: true,
+                    effective_permissions: req.requested_permissions,
+                    reason: "ok".to_string(),
+                })
+            }
+            async fn revoke(&self, _: &str, _: &str) -> Result<(), FoundationError> {
+                Ok(())
+            }
+            async fn revoke_session(
+                &self,
+                _: Uuid,
+                _: &str,
+                _: &str,
+            ) -> Result<(), FoundationError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("w8-n13-upload-and-failclosed");
+        let host_dir = dir.join("host");
+        let host_recv_root = host_dir.join("recv");
+        let ctrl_dir = dir.join("ctrl");
+        let ctrl_recv_root = ctrl_dir.join("recv");
+        fs::create_dir_all(&host_recv_root).unwrap();
+        fs::create_dir_all(&ctrl_recv_root).unwrap();
+
+        let host_runtime =
+            BusinessRuntime::new_with_reaper_interval(host_dir.clone(), Duration::from_secs(60));
+        host_runtime
+            .prefs
+            .update_patch(&json!({ "file_receive_dir": host_recv_root.to_string_lossy() }))
+            .unwrap();
+
+        let host_device_id = "host-n13-up".to_string();
+        let server_id =
+            generate_self_signed_identity(&host_device_id, &["127.0.0.1", "localhost"]).unwrap();
+        let ctrl_id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+
+        let authority = Arc::new(CountingAuthority {
+            authorized_sessions: Mutex::new(Vec::new()),
+        });
+        let host_transfer_mod = Arc::new(FileTransferModule::new(
+            host_runtime.shared_transfer_manager(),
+        ));
+        let mut registry = BusinessRegistry::new();
+        registry.register(host_transfer_mod);
+        let bus_server = BusServer::new(
+            BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: BusTlsServerConfig {
+                    identity: server_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(registry),
+        )
+        .with_authority(authority.clone())
+        .with_transfer_sink(host_runtime.host_inbound_transfer_sink())
+        .start()
+        .await
+        .expect("start host bus server");
+        let bus_port = bus_server.local_addr().port();
+
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        let mut cfg = linkpulse_core::EngineConfig::new(ctrl_dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.auth_policy = RemoteAuthPolicy::LanLocalTrust;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store.clone())
+            .await
+            .unwrap();
+        engine
+            .trust_store()
+            .upsert_host(TrustedHostRecord {
+                device_id: host_device_id.clone(),
+                name: "Host Up".to_string(),
+                os: DeviceOs::Windows,
+                spki_sha256: server_id.spki_sha256.clone(),
+                origin: TrustOrigin::LanOtpQr,
+                last_known_addr: Some("127.0.0.1".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(bus_port),
+                mac_address: None,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            })
+            .unwrap();
+        engine
+            .trust_store()
+            .upsert_controller_with_tools(
+                TrustedControllerRecord {
+                    client_device_id: host_device_id.clone(),
+                    client_name: "Host Up".to_string(),
+                    client_os: DeviceOs::Windows,
+                    client_spki_sha256: server_id.spki_sha256.clone(),
+                    engine_client_uuid: None,
+                    permission: SessionPermission::control_only().to_media_permission(),
+                    always_use_virtual_display: false,
+                    origin: TrustOrigin::LanOtpQr,
+                    account_id: None,
+                    trusted_at: Utc::now(),
+                    last_seen_at: None,
+                },
+                ToolPermission {
+                    clipboard_read: true,
+                    clipboard_write: true,
+                    file_download: true,
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            )
+            .unwrap();
+
+        let ctrl_runtime =
+            BusinessRuntime::new_with_reaper_interval(ctrl_dir.clone(), Duration::from_secs(60));
+        ctrl_runtime
+            .prefs
+            .update_patch(&json!({ "file_receive_dir": ctrl_recv_root.to_string_lossy() }))
+            .unwrap();
+        let streaming = Arc::new(LiveStreamingController::new(
+            Arc::clone(&ctrl_id),
+            cred_store,
+            None,
+        ));
+        ctrl_runtime.transfers.bind_test_runtime(
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            Arc::clone(&ctrl_runtime.assist),
+            Arc::clone(&ctrl_runtime.prefs),
+        );
+
+        // Part A: Establish ONE real authorized bus handle, attach it to DesktopClipboardManager,
+        // send inbound `FileRequest` -> controller upload MUST reuse that EXACT bus handle & deliver bytes!
+        let (bus_handle, _initial_stream, bus_sid, eff_perms) =
+            connect_authorized_remote_bus_with_handles(
+                &host_device_id,
+                BusStreamKind::Transfer,
+                clipboard_subscription_permissions(true),
+                &engine,
+                &streaming,
+                &engine.trust_store(),
+                &ctrl_runtime.assist,
+                &ctrl_runtime.prefs,
+            )
+            .await
+            .expect("open initial authorized bus handle");
+        drop(_initial_stream);
+        assert_eq!(authority.authorized_sessions.lock().unwrap().as_slice(), &[bus_sid]);
+
+        let (mut peer_clip, local_clip) = BusStream::pair(BusStreamKind::Clipboard, 16);
+        ctrl_runtime
+            .clipboard
+            .attach_subscription_stream_with_context(
+                host_device_id.clone(),
+                "ctrl-up".to_string(),
+                local_clip,
+                Some(bus_handle),
+                Some(bus_sid),
+                eff_perms,
+                Some(Arc::clone(&ctrl_runtime.transfers)),
+                None,
+            );
+
+        let upload_payload = b"controller-to-host clipboard upload payload via originating bus!";
+        let upload_sha = sha256_hex(upload_payload);
+        let local_src = ctrl_dir.join("ctrl_offered.bin");
+        fs::write(&local_src, upload_payload).unwrap();
+        let desc = ClipboardFileDescriptor {
+            id: "ctrl-offer-1".to_string(),
+            name: "ctrl_offered.bin".to_string(),
+            size_bytes: upload_payload.len() as u64,
+            is_dir: false,
+            sha256: Some(upload_sha.clone()),
+        };
+        ctrl_runtime.clipboard.commit_local_file_offer_with_paths(
+            &host_device_id,
+            1,
+            vec![(desc, local_src.to_string_lossy().to_string())],
+        );
+
+        let upload_tid = Uuid::new_v4();
+        peer_clip
+            .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+                transfer_id: upload_tid,
+                descriptor_ids: vec!["ctrl-offer-1".to_string()],
+            }))
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(3), peer_clip.recv())
+            .await
+            .expect("receive FileRequest ack")
+            .unwrap();
+        assert!(matches!(
+            ack,
+            BusFrame::Clipboard(ClipboardMessage::Ack { seq, accepted: true, .. })
+                if seq == ClipboardMessage::file_request_ack_seq(upload_tid)
+        ));
+
+        let up_deadline = Instant::now() + Duration::from_secs(10);
+        let up_done = loop {
+            let item = ctrl_runtime
+                .transfers
+                .list_queue(Some(&host_device_id))
+                .into_iter()
+                .find(|it| it.transfer_id == upload_tid)
+                .expect("upload record must exist");
+            match item.state {
+                TransferState::Completed => break item,
+                TransferState::Failed | TransferState::Cancelled => {
+                    panic!("N13 inbound upload failed: {:?}", item.error);
+                }
+                _ => {
+                    assert!(Instant::now() < up_deadline, "timed out waiting for upload");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        assert_eq!(up_done.sha256.as_deref(), Some(upload_sha.as_str()));
+        let host_written = fs::read(host_recv_root.join("clipboard").join("ctrl_offered.bin"))
+            .expect("host must receive uploaded clipboard file");
+        assert_eq!(host_written, upload_payload);
+        assert_eq!(
+            authority.authorized_sessions.lock().unwrap().as_slice(),
+            &[bus_sid],
+            "N13: controller inbound FileRequest upload MUST reuse originating bus_sid with ZERO second authorize!"
+        );
+
+        // Part B: Missing bound bus handle on `ClipboardFile` download with
+        // `require_bound_bus_session = true` MUST fail closed WITHOUT opening a mismatched session!
+        let missing_tid = Uuid::new_v4();
+        let _ = ctrl_runtime
+            .transfers
+            .enqueue_for_peer_with_bound_bus(
+                host_device_id.clone(),
+                Some(bus_sid),
+                None,
+                true,
+                TransferRequest {
+                    transfer_id: missing_tid,
+                    direction: TransferDirection::Download,
+                    source_kind: TransferSourceKind::ClipboardFile,
+                    local_path: ctrl_recv_root
+                        .join("should_fail_closed.bin")
+                        .to_string_lossy()
+                        .to_string(),
+                    remote_dir: "clipboard".to_string(),
+                    conflict_policy: ConflictPolicy::Rename,
+                },
+                Some("should_fail_closed.bin".to_string()),
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue fail-closed test record");
+
+        let fail_deadline = Instant::now() + Duration::from_secs(5);
+        let failed_item = loop {
+            let item = ctrl_runtime
+                .transfers
+                .list_queue(Some(&host_device_id))
+                .into_iter()
+                .find(|it| it.transfer_id == missing_tid)
+                .expect("fail-closed record must exist");
+            if item.state == TransferState::Failed {
+                break item;
+            }
+            assert!(
+                Instant::now() < fail_deadline,
+                "expected missing bound bus ClipboardFile download to fail closed (state={:?})",
+                item.state
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            failed_item
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("总线句柄已失效"),
+            "unexpected fail-closed error: {:?}",
+            failed_item.error
+        );
+        assert_eq!(
+            authority.authorized_sessions.lock().unwrap().as_slice(),
+            &[bus_sid],
+            "N13 violation: missing bound bus handle MUST fail closed with ZERO new authorize calls!"
+        );
+
+        drop(peer_clip);
+        engine.shutdown().await;
+        drop(ctrl_runtime);
+        drop(host_runtime);
+        drop(bus_server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w8_c12_open_stream_failure_after_authorize_preserves_consumed_token_and_child_tracking() {
+        struct SingleUseTrackingAuthority {
+            spent_tokens: Mutex<HashSet<String>>,
+            seen_tokens: Mutex<Vec<(Uuid, Option<String>)>>,
+        }
+        #[async_trait]
+        impl SessionAuthority for SingleUseTrackingAuthority {
+            async fn authorize(
+                &self,
+                req: SessionAuthRequest,
+            ) -> Result<SessionAuthDecision, FoundationError> {
+                self.seen_tokens
+                    .lock()
+                    .unwrap()
+                    .push((req.session_id, req.grant_token.clone()));
+                if let Some(ref tok) = req.grant_token {
+                    let mut spent = self.spent_tokens.lock().unwrap();
+                    if !spent.insert(tok.clone()) {
+                        return Err(FoundationError::Unauthorized(format!(
+                            "DOUBLE CONSUME DETECTED for single-use token {tok}"
+                        )));
+                    }
+                }
+                Ok(SessionAuthDecision {
+                    allowed: true,
+                    effective_permissions: req.requested_permissions,
+                    reason: "ok".to_string(),
+                })
+            }
+            async fn revoke(&self, _: &str, _: &str) -> Result<(), FoundationError> {
+                Ok(())
+            }
+            async fn revoke_session(
+                &self,
+                _: Uuid,
+                _: &str,
+                _: &str,
+            ) -> Result<(), FoundationError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("w8-c12-open-stream-fail");
+        let server_id =
+            generate_self_signed_identity("c12-openfail-host", &["127.0.0.1", "localhost"])
+                .unwrap();
+        let ctrl_id = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let ctrl_spki = ctrl_id.spki_sha256().unwrap();
+
+        let authority = Arc::new(SingleUseTrackingAuthority {
+            spent_tokens: Mutex::new(HashSet::new()),
+            seen_tokens: Mutex::new(Vec::new()),
+        });
+        // Register ONLY `PortMappingModule` (NOT `TerminalModule`!) so `AuthorizeSession` succeeds
+        // and consumes the single-use token, while `client.open_stream(BusStreamKind::Terminal)`
+        // fails deterministically with 501/404 Unsupported!
+        let mut registry = BusinessRegistry::new();
+        registry.register(Arc::new(PortMappingModule::default()));
+        let bus_server = BusServer::new(
+            BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: BusTlsServerConfig {
+                    identity: server_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(registry),
+        )
+        .with_authority(authority.clone())
+        .start()
+        .await
+        .expect("start bus server");
+        let bus_port = bus_server.local_addr().port();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let issued_secondary_sids: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+        let issued_sids_srv = Arc::clone(&issued_secondary_sids);
+        let spki_srv = ctrl_spki.clone();
+        let (srv_stop_tx, mut srv_stop_rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut srv_stop_rx) => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut sock, _)) = accepted else { break };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            for line in String::from_utf8_lossy(&raw[..pos]).lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                            if content_len.unwrap_or(0) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len) {
+                        if raw.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let Some(he) = header_end else { continue };
+                let head_line = String::from_utf8_lossy(&raw[..he])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if head_line.starts_with("POST /api/v1/sessions ") {
+                    let req: SessionRequest = serde_json::from_slice(&raw[he..]).unwrap();
+                    let resolved = SessionPermission::resolve_requested(
+                        req.view_only,
+                        req.requested_permissions,
+                    )
+                    .unwrap();
+                    let sid = Uuid::new_v4();
+                    let idx = {
+                        let mut g = issued_sids_srv.lock().unwrap();
+                        g.push(sid);
+                        g.len()
+                    };
+                    let grant = SessionGrant {
+                        session_id: sid,
+                        target_device_id: req.target_device_id,
+                        token: format!("lpg_c12_openfail_sec_{idx}"),
+                        expires_at: Utc::now() + ChronoDuration::minutes(30),
+                        candidates: vec![ConnectionCandidate {
+                            candidate_type: CandidateType::LanIpv4,
+                            addr: format!("127.0.0.1:{bus_port}"),
+                            priority: 100,
+                        }],
+                        controller_spki_sha256: Some(spki_srv.clone()),
+                        allowed_permissions: resolved,
+                        revoked: false,
+                    };
+                    let body = serde_json::to_string(&grant).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        cred_store
+            .save(&PersistedState {
+                server_url: format!("http://{server_addr}"),
+                access_token: Some("jwt-c12-openfail".to_string()),
+                user: Some(UserProfile {
+                    user_id: "user-c12-openfail".to_string(),
+                    account: "openfail@example.com".to_string(),
+                    display_name: "OpenFail User".to_string(),
+                }),
+                allow_remote: false,
+                quality: QualityPreset::Balanced,
+                device_id: "ctrl-c12-openfail".to_string(),
+                device_name: Some("Ctrl OpenFail".to_string()),
+            })
+            .unwrap();
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::ControllerOnly;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store.clone())
+            .await
+            .unwrap();
+        engine
+            .trust_store()
+            .upsert_host(TrustedHostRecord {
+                device_id: "c12-openfail-host".to_string(),
+                name: "C12 OpenFail Host".to_string(),
+                os: DeviceOs::Windows,
+                spki_sha256: server_id.spki_sha256.clone(),
+                origin: TrustOrigin::LanOtpQr,
+                last_known_addr: Some("127.0.0.1".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(bus_port),
+                mac_address: None,
+                account_id: Some("user-c12-openfail".to_string()),
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            })
+            .unwrap();
+
+        let runtime =
+            BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let streaming = Arc::new(LiveStreamingController::new(
+            Arc::clone(&ctrl_id),
+            cred_store,
+            None,
+        ));
+        let now = Utc::now();
+        let assist_id = Uuid::new_v4();
+        let assist_sid = Uuid::new_v4();
+        let original_token = "lpa_single_use_open_stream_fail".to_string();
+        runtime.assist.store_redeemed_grant_for_account(
+            Some("user-c12-openfail"),
+            AssistRedeemResponse {
+                assist_id,
+                target_device_id: "c12-openfail-host".to_string(),
+                target_spki_sha256: Some(server_id.spki_sha256.clone()),
+                grant: SessionGrant {
+                    session_id: assist_sid,
+                    target_device_id: "c12-openfail-host".to_string(),
+                    token: original_token.clone(),
+                    expires_at: now + ChronoDuration::minutes(10),
+                    candidates: vec![],
+                    controller_spki_sha256: Some(ctrl_spki.clone()),
+                    allowed_permissions: SessionPermission {
+                        view: true,
+                        input: true,
+                        tools: ToolPermission {
+                            terminal: true,
+                            port_mapping: true,
+                            ..ToolPermission::none()
+                        },
+                    },
+                    revoked: false,
+                },
+            },
+        );
+
+        // 1. First tool open (`Terminal`): `authorize_session` SUCCEEDS (consuming `original_token`),
+        //    then `open_stream(Terminal)` FAILS!
+        let term_err = connect_authorized_remote_bus_with_handles(
+            "c12-openfail-host",
+            BusStreamKind::Terminal,
+            SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            &runtime.assist,
+            &runtime.prefs,
+        )
+        .await
+        .err()
+        .expect("Terminal open_stream must fail when TerminalModule is unregistered");
+        assert!(
+            term_err.contains("打开 :48191 Terminal 工具流失败"),
+            "unexpected error: {term_err}"
+        );
+
+        // C12 invariant: IMMEDIATELY after `authorize_session` succeeded, the original token MUST
+        // ALREADY be marked consumed on BOTH `assist` AND `streaming`, and `assist_sid` tracked!
+        assert!(
+            runtime.assist.has_consumed_original_assist_token(assist_sid),
+            "C12 violation: original assist token must be marked consumed BEFORE fallible open_stream!"
+        );
+        assert!(
+            streaming
+                .consumed_assist_grant_for_account(Some("user-c12-openfail"), assist_sid, now)
+                .is_some(),
+            "C12 violation: streaming consumed assist grant must be recorded BEFORE fallible open_stream!"
+        );
+        assert!(
+            runtime
+                .assist
+                .tracked_child_bus_sessions_for(assist_sid)
+                .contains(&assist_sid),
+            "C12 violation: authorized session_id must remain tracked after open_stream failure!"
+        );
+
+        // 2. Next tool open (`Forward`): MUST request a fresh scoped secondary grant instead of
+        //    replaying the already-spent single-use `original_token`!
+        let (h_fwd, s_fwd, sid_fwd, eff_fwd) = connect_authorized_remote_bus_with_handles(
+            "c12-openfail-host",
+            BusStreamKind::Forward,
+            SessionPermission::tools_only(ToolPermission {
+                port_mapping: true,
+                ..ToolPermission::none()
+            }),
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            &runtime.assist,
+            &runtime.prefs,
+        )
+        .await
+        .expect("C12: next tool open after failed open_stream MUST acquire fresh secondary grant!");
+        assert_ne!(sid_fwd, assist_sid);
+        assert!(eff_fwd.tools.port_mapping);
+        assert_eq!(issued_secondary_sids.lock().unwrap().len(), 1);
+
+        // 3. Secondary grant whose `authorize_session` succeeds and `open_stream(Terminal)` fails:
+        //    its child `bus_session_id` MUST ALSO remain tracked for revocation & logout!
+        let _ = connect_authorized_remote_bus_with_handles(
+            "c12-openfail-host",
+            BusStreamKind::Terminal,
+            SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            &runtime.assist,
+            &runtime.prefs,
+        )
+        .await
+        .err()
+        .expect("secondary Terminal open_stream must fail");
+        let secondary_sids = issued_secondary_sids.lock().unwrap().clone();
+        assert_eq!(secondary_sids.len(), 2);
+        let child_sid_failed = secondary_sids[1];
+        assert!(
+            runtime
+                .assist
+                .tracked_child_bus_sessions_for(assist_sid)
+                .contains(&child_sid_failed),
+            "C12 violation: secondary child_sid whose open_stream failed MUST remain tracked for revoke/logout!"
+        );
+
+        // Verify `original_token` was presented to host authority AT MOST ONCE!
+        let orig_uses = authority
+            .seen_tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, tok)| tok.as_deref() == Some(original_token.as_str()))
+            .count();
+        assert_eq!(orig_uses, 1, "C12: original single-use assist token must NEVER be replayed");
+
+        // Parent revoke MUST enumerate BOTH `sid_fwd` AND `child_sid_failed`!
+        let revoked = runtime.assist.revoke_ticket(assist_id).expect("revoke ticket");
+        assert!(
+            revoked.secondary_bus_session_ids.contains(&sid_fwd),
+            "revoke must enumerate healthy secondary child sid_fwd"
+        );
+        assert!(
+            revoked.secondary_bus_session_ids.contains(&child_sid_failed),
+            "C12 violation: revoke MUST enumerate failed-open_stream child_sid_failed!"
+        );
+
+        // Also prove logout (`sync_account_identity(None)`) enumerates a failed-open_stream child!
+        let assist_sid_2 = Uuid::new_v4();
+        runtime.assist.store_redeemed_grant_for_account(
+            Some("user-c12-openfail"),
+            AssistRedeemResponse {
+                assist_id: Uuid::new_v4(),
+                target_device_id: "c12-openfail-host".to_string(),
+                target_spki_sha256: Some(server_id.spki_sha256.clone()),
+                grant: SessionGrant {
+                    session_id: assist_sid_2,
+                    target_device_id: "c12-openfail-host".to_string(),
+                    token: "lpa_single_use_open_stream_fail_logout".to_string(),
+                    expires_at: now + ChronoDuration::minutes(10),
+                    candidates: vec![],
+                    controller_spki_sha256: Some(ctrl_spki.clone()),
+                    allowed_permissions: SessionPermission::tools_only(ToolPermission {
+                        terminal: true,
+                        ..ToolPermission::none()
+                    }),
+                    revoked: false,
+                },
+            },
+        );
+        let _ = connect_authorized_remote_bus_with_handles(
+            "c12-openfail-host",
+            BusStreamKind::Terminal,
+            SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            }),
+            &engine,
+            &streaming,
+            &engine.trust_store(),
+            &runtime.assist,
+            &runtime.prefs,
+        )
+        .await
+        .err()
+        .expect("Terminal open_stream must fail");
+        let evicted_on_logout = runtime.assist.sync_account_identity(None);
+        assert!(
+            evicted_on_logout.contains(&assist_sid_2),
+            "C12: logout MUST enumerate authorized session_id even when open_stream failed!"
+        );
+
+        drop(s_fwd);
+        drop(h_fwd);
+        let _ = srv_stop_tx.send(true);
+        srv.await.unwrap();
+        engine.shutdown().await;
+        drop(runtime);
+        drop(bus_server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w8_n06_n15_cache_eviction_beyond_16_children_retains_lifecycle_tracking_for_revoke_and_logout() {
+        let dir = temp_dir("w8-n06-n15-beyond-16");
+        let runtime =
+            BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let authority = Arc::new(RecordingAuthority::new());
+        let streaming = Arc::new(LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().unwrap(),
+        )));
+        runtime.bind_test_reaper_targets(authority.clone(), &streaming);
+
+        let now = Utc::now();
+        let sample_file = dir.join("n15_sample.txt");
+        fs::write(&sample_file, b"n06-n15 lifecycle tracking payload").unwrap();
+
+        let term_perms = SessionPermission::tools_only(ToolPermission {
+            terminal: true,
+            ..ToolPermission::none()
+        });
+
+        // Part A: Parent revoke with 18 child bus handles (children #1 and #2 evicted from 16-slot cache!)
+        let assist_id_a = Uuid::new_v4();
+        let parent_sid_a = Uuid::new_v4();
+        runtime.assist.store_redeemed_grant_for_account(
+            Some("account-n15-a"),
+            AssistRedeemResponse {
+                assist_id: assist_id_a,
+                target_device_id: "host-n15".to_string(),
+                target_spki_sha256: Some(
+                    "spki-1515151515151515151515151515151515151515151515151515151515151515"
+                        .to_string(),
+                ),
+                grant: SessionGrant {
+                    session_id: parent_sid_a,
+                    target_device_id: "host-n15".to_string(),
+                    token: "lpa_n15_parent_a".to_string(),
+                    expires_at: now + ChronoDuration::minutes(30),
+                    candidates: vec![],
+                    controller_spki_sha256: None,
+                    allowed_permissions: SessionPermission {
+                        view: true,
+                        input: true,
+                        tools: ToolPermission::all_enabled(),
+                    },
+                    revoked: false,
+                },
+            },
+        );
+
+        let mut children_a = Vec::with_capacity(18);
+        let mut drops_a = Vec::with_capacity(18);
+        for i in 0..18usize {
+            let cid = Uuid::new_v4();
+            // Strictly increasing expires_at so child #1 (i=0) and #2 (i=1) are deterministically
+            // evicted from the 16-slot reusable handle cache!
+            let drop_flag = runtime
+                .assist
+                .test_seed_cached_assist_bus_handle(
+                    Some("account-n15-a"),
+                    parent_sid_a,
+                    cid,
+                    "host-n15",
+                    term_perms,
+                    now + ChronoDuration::minutes(10 + i as i64),
+                )
+                .await;
+            children_a.push(cid);
+            drops_a.push(drop_flag);
+        }
+
+        assert_eq!(
+            runtime.assist.cached_assist_bus_handle_count(),
+            MAX_CACHED_BUS_HANDLES_PER_ASSIST,
+            "reusable handle cache remains capped at 16 entries"
+        );
+        assert_eq!(
+            runtime.assist.tracked_child_bus_session_count(),
+            18,
+            "N06 + N15: tracked_child_bus_sessions MUST retain ALL 18 live children past 16-slot cache eviction!"
+        );
+        assert!(drops_a[0].load(Ordering::SeqCst), "child #1 was evicted from 16-slot handle cache");
+        assert!(drops_a[1].load(Ordering::SeqCst), "child #2 was evicted from 16-slot handle cache");
+        assert!(!drops_a[17].load(Ordering::SeqCst), "child #18 remains in 16-slot handle cache");
+
+        let child_1_a = children_a[0];
+        let child_18_a = children_a[17];
+
+        // Attach active clipboard subscriptions & pending transfers on evicted child #1 AND retained child #18!
+        let (_p1a, l1a) = BusStream::pair(BusStreamKind::Clipboard, 8);
+        let (_p18a, l18a) = BusStream::pair(BusStreamKind::Clipboard, 8);
+        runtime.clipboard.attach_subscription_stream(
+            "peer-n15-a1".to_string(),
+            "local".to_string(),
+            l1a,
+            None,
+            Some(child_1_a),
+            None,
+        );
+        runtime.clipboard.attach_subscription_stream(
+            "peer-n15-a18".to_string(),
+            "local".to_string(),
+            l18a,
+            None,
+            Some(child_18_a),
+            None,
+        );
+        let tid_a1 = Uuid::new_v4();
+        let tid_a18 = Uuid::new_v4();
+        for (tid, sid) in [(tid_a1, child_1_a), (tid_a18, child_18_a)] {
+            runtime
+                .transfers
+                .enqueue_for_peer_with_session(
+                    "host-n15".to_string(),
+                    Some(sid),
+                    TransferRequest {
+                        transfer_id: tid,
+                        direction: TransferDirection::Upload,
+                        source_kind: TransferSourceKind::FileManager,
+                        local_path: sample_file.to_string_lossy().to_string(),
+                        remote_dir: "Downloads".to_string(),
+                        conflict_policy: ConflictPolicy::Rename,
+                    },
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Revoke parent assist -> MUST enumerate & tear down ALL 18 children (including evicted #1 & retained #18)!
+        let revoked_a = runtime
+            .assist
+            .revoke_ticket(assist_id_a)
+            .expect("revoke parent A");
+        for cid in &children_a {
+            assert!(
+                revoked_a.secondary_bus_session_ids.contains(cid),
+                "N06 + N15 violation: parent revoke missed child {cid}!"
+            );
+        }
+        apply_targeted_assist_session_teardown_full(
+            &runtime.reaper_shared,
+            assist_id_a,
+            revoked_a.session_id,
+            &revoked_a.secondary_bus_session_ids,
+            revoked_a.target_device_id.as_deref(),
+            revoked_a.controller_device_id.as_deref(),
+            revoked_a.controller_spki_sha256.as_deref(),
+            revoked_a.media_allowed,
+            revoked_a.is_hosted_session,
+            "parent revoked",
+        )
+        .await;
+
+        assert_eq!(runtime.assist.cached_assist_bus_handle_count(), 0);
+        assert_eq!(runtime.assist.tracked_child_bus_session_count(), 0);
+        assert!(!runtime.clipboard.has_live_subscription("peer-n15-a1"));
+        assert!(!runtime.clipboard.has_live_subscription("peer-n15-a18"));
+        let queue_a = runtime.transfers.list_queue(Some("host-n15"));
+        assert_eq!(
+            queue_a.iter().find(|it| it.transfer_id == tid_a1).unwrap().state,
+            TransferState::Cancelled,
+            "evicted child #1's transfer MUST be cancelled on parent revoke"
+        );
+        assert_eq!(
+            queue_a.iter().find(|it| it.transfer_id == tid_a18).unwrap().state,
+            TransferState::Cancelled,
+            "retained child #18's transfer MUST be cancelled on parent revoke"
+        );
+        let revokes_a = authority.revoke_session_calls.lock().unwrap().clone();
+        assert!(revokes_a.iter().any(|(sid, _, _)| *sid == child_1_a));
+        assert!(revokes_a.iter().any(|(sid, _, _)| *sid == child_18_a));
+
+        // Part B: Logout with 18 child bus handles (evicted child #1 + retained child #18) -> BOTH torn down!
+        authority.revoke_session_calls.lock().unwrap().clear();
+        let parent_sid_b = Uuid::new_v4();
+        let mut children_b = Vec::with_capacity(18);
+        for i in 0..18usize {
+            let cid = Uuid::new_v4();
+            let _ = runtime
+                .assist
+                .test_seed_cached_assist_bus_handle(
+                    Some("account-n15-b"),
+                    parent_sid_b,
+                    cid,
+                    "host-n15-b",
+                    term_perms,
+                    now + ChronoDuration::minutes(10 + i as i64),
+                )
+                .await;
+            children_b.push(cid);
+        }
+        assert_eq!(runtime.assist.cached_assist_bus_handle_count(), 16);
+        assert_eq!(runtime.assist.tracked_child_bus_session_count(), 18);
+
+        let child_1_b = children_b[0];
+        let child_18_b = children_b[17];
+        let (_p1b, l1b) = BusStream::pair(BusStreamKind::Clipboard, 8);
+        let (_p18b, l18b) = BusStream::pair(BusStreamKind::Clipboard, 8);
+        runtime.clipboard.attach_subscription_stream(
+            "peer-n15-b1".to_string(),
+            "local".to_string(),
+            l1b,
+            None,
+            Some(child_1_b),
+            None,
+        );
+        runtime.clipboard.attach_subscription_stream(
+            "peer-n15-b18".to_string(),
+            "local".to_string(),
+            l18b,
+            None,
+            Some(child_18_b),
+            None,
+        );
+        let tid_b1 = Uuid::new_v4();
+        let tid_b18 = Uuid::new_v4();
+        for (tid, sid) in [(tid_b1, child_1_b), (tid_b18, child_18_b)] {
+            runtime
+                .transfers
+                .enqueue_for_peer_with_session(
+                    "host-n15-b".to_string(),
+                    Some(sid),
+                    TransferRequest {
+                        transfer_id: tid,
+                        direction: TransferDirection::Upload,
+                        source_kind: TransferSourceKind::FileManager,
+                        local_path: sample_file.to_string_lossy().to_string(),
+                        remote_dir: "Downloads".to_string(),
+                        conflict_policy: ConflictPolicy::Rename,
+                    },
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let evicted_count =
+            sync_account_identity_across_runtime(&runtime.reaper_shared, None).await;
+        assert!(
+            evicted_count >= 19,
+            "N06 + N15: logout must enumerate parent + ALL 18 children (got {evicted_count})"
+        );
+        assert_eq!(runtime.assist.cached_assist_bus_handle_count(), 0);
+        assert_eq!(runtime.assist.tracked_child_bus_session_count(), 0);
+        assert!(!runtime.clipboard.has_live_subscription("peer-n15-b1"));
+        assert!(!runtime.clipboard.has_live_subscription("peer-n15-b18"));
+        let queue_b = runtime.transfers.list_queue(Some("host-n15-b"));
+        assert_eq!(
+            queue_b.iter().find(|it| it.transfer_id == tid_b1).unwrap().state,
+            TransferState::Cancelled,
+            "evicted child #1's transfer MUST be cancelled on logout"
+        );
+        assert_eq!(
+            queue_b.iter().find(|it| it.transfer_id == tid_b18).unwrap().state,
+            TransferState::Cancelled,
+            "retained child #18's transfer MUST be cancelled on logout"
+        );
+        let revokes_b = authority.revoke_session_calls.lock().unwrap().clone();
+        for cid in &children_b {
+            assert!(
+                revokes_b.iter().any(|(sid, _, _)| sid == cid),
+                "N06 + N15 violation: logout MUST revoke SessionAuthority for child {cid}!"
+            );
+        }
+
+        // Part C: Child-only expiry of evicted child #1 preserves live parent + child #18 (N11 + N15)!
+        let parent_sid_c = Uuid::new_v4();
+        runtime.assist.store_redeemed_grant_for_account(
+            None,
+            AssistRedeemResponse {
+                assist_id: Uuid::new_v4(),
+                target_device_id: "host-n15-c".to_string(),
+                target_spki_sha256: Some(
+                    "spki-1616161616161616161616161616161616161616161616161616161616161616"
+                        .to_string(),
+                ),
+                grant: SessionGrant {
+                    session_id: parent_sid_c,
+                    target_device_id: "host-n15-c".to_string(),
+                    token: "lpa_n15_c".to_string(),
+                    expires_at: now + ChronoDuration::minutes(60),
+                    candidates: vec![],
+                    controller_spki_sha256: None,
+                    allowed_permissions: SessionPermission::tools_only(ToolPermission::all_enabled()),
+                    revoked: false,
+                },
+            },
+        );
+        let mut children_c = Vec::with_capacity(18);
+        for i in 0..18usize {
+            let cid = Uuid::new_v4();
+            let exp = if i == 0 {
+                now + ChronoDuration::minutes(5)
+            } else {
+                now + ChronoDuration::minutes(20 + i as i64)
+            };
+            let _ = runtime
+                .assist
+                .test_seed_cached_assist_bus_handle(
+                    None,
+                    parent_sid_c,
+                    cid,
+                    "host-n15-c",
+                    term_perms,
+                    exp,
+                )
+                .await;
+            children_c.push(cid);
+        }
+        let evicted_early_child = children_c[0];
+        let reaped = runtime
+            .assist
+            .reap_expired(now + ChronoDuration::minutes(6));
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].session_id, None, "N11: parent must NOT be reaped");
+        assert_eq!(reaped[0].secondary_bus_session_ids, vec![evicted_early_child]);
+        assert!(!reaped[0].media_allowed && !reaped[0].is_hosted_session);
+        assert_eq!(
+            runtime.assist.tracked_child_bus_session_count(),
+            17,
+            "remaining 17 live children stay tracked"
+        );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w8_i18_handle_engine_event_applies_positive_and_negative_send_float_decisions() {
+        use linkpulse_core::foundation::BusTlsClientConfig;
+        use linkpulse_proto::{
+            EngineOtpTicket, HostRuntimeStatus, LinkPulsePermission, PermissionKind,
+        };
+
+        struct MutableClientsHostControl {
+            clients: Mutex<Vec<PairedEngineClient>>,
+            allow_remote: AtomicBool,
+        }
+        #[async_trait]
+        impl HostControlContract for MutableClientsHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                let mut st = HostRuntimeStatus::unsupported("mock");
+                st.allow_remote = self.allow_remote.load(Ordering::SeqCst);
+                Ok(st)
+            }
+            async fn probe(&self, _: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(
+                &self,
+                allow: bool,
+            ) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.allow_remote.store(allow, Ordering::SeqCst);
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _: &str,
+            ) -> Result<EngineOtpTicket, linkpulse_core::HostControlError> {
+                Err(linkpulse_core::HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(
+                &self,
+            ) -> Result<Vec<PairedEngineClient>, linkpulse_core::HostControlError> {
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(
+                &self,
+                _: &str,
+                _: LinkPulsePermission,
+                _: bool,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(
+                &self,
+                _: Option<&str>,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _: PermissionKind,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("w8-i18-authoritative-handler");
+        let ctrl_id = ClientIdentity::generate_ephemeral().unwrap();
+        let ctrl_spki = ctrl_id.spki_sha256().unwrap();
+        let other_spki =
+            "spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string();
+
+        let hc = Arc::new(MutableClientsHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-client-verified".to_string(),
+                name: "Verified Controller".to_string(),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: Some(ctrl_spki.clone()),
+                paired_at: None,
+            }]),
+            allow_remote: AtomicBool::new(true),
+        });
+
+        let cred_store = Arc::new(MemoryCredentialStore::default());
+        cred_store
+            .save(&PersistedState {
+                server_url: String::new(),
+                access_token: None,
+                user: None,
+                allow_remote: true,
+                quality: QualityPreset::Balanced,
+                device_id: "local-host-i18".to_string(),
+                device_name: Some("Local Host I18".to_string()),
+            })
+            .unwrap();
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.role = linkpulse_core::DeviceRole::HostAndController;
+        cfg.enable_lan_pair_server = true;
+        cfg.lan_ctrl_port = 0;
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.rtt_probe_interval = Duration::from_secs(60);
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+        let engine = LinkPulseEngine::start_with_store(cfg, cred_store)
+            .await
+            .expect("start host engine");
+        let _ = engine.set_allow_remote(true).await;
+        // TrustStore grants BOTH `terminal` and `file_upload` so step 4 proves narrowing comes
+        // strictly from the live `:48191` bus session's `file_upload: false` intersection!
+        engine
+            .trust_store()
+            .upsert_controller_with_tools(
+                TrustedControllerRecord {
+                    client_device_id: "ctrl-verified-dev".to_string(),
+                    client_name: "Verified Controller".to_string(),
+                    client_os: DeviceOs::Windows,
+                    client_spki_sha256: ctrl_spki.clone(),
+                    engine_client_uuid: Some("eng-client-verified".to_string()),
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    origin: TrustOrigin::LanOtpQr,
+                    account_id: None,
+                    trusted_at: Utc::now(),
+                    last_seen_at: None,
+                },
+                ToolPermission {
+                    terminal: true,
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            )
+            .unwrap();
+
+        let runtime =
+            BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let streaming = Arc::new(LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().unwrap(),
+        )));
+        {
+            let mut guard = runtime.reaper_shared.bindings.write().unwrap();
+            *guard = Some(AssistReaperBindings {
+                authority: engine.session_authority(),
+                engine: Some(Arc::downgrade(&engine)),
+                host_control: Some(Arc::clone(&hc) as Arc<dyn HostControlContract>),
+                trust_store: Some(engine.trust_store()),
+                hosted_media_sessions: None,
+                streaming: Arc::downgrade(&streaming),
+                app_handle: None,
+            });
+        }
+
+        let assist_id = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        let future_exp = Utc::now() + ChronoDuration::minutes(15);
+
+        // 1. Positive verified decision -> activates `send_float`!
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        terminal: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        let g1 = runtime.send_float.gate_state();
+        assert!(g1.active_hosted_session && g1.file_upload_granted);
+        assert_eq!(g1.session_id, Some(sid));
+        assert_eq!(g1.active_peer_id.as_deref(), Some("ctrl-verified-dev"));
+
+        // 2. Downgraded `AssistSessionActivated` (`file_upload: false`) -> MUST explicitly clear `send_float`!
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: false,
+                    tools: ToolPermission {
+                        file_upload: false,
+                        file_download: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        let g2 = runtime.send_float.gate_state();
+        assert!(
+            !g2.active_hosted_session && !g2.file_upload_granted && g2.session_id.is_none(),
+            "I18 violation: downgraded AssistSessionActivated MUST clear send_float (got {g2:?})"
+        );
+
+        // 3. Re-activate positive, then unverified SPKI (client SPKI mismatch) -> MUST explicitly clear `send_float`!
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        assert!(runtime.send_float.gate_state().file_upload_granted);
+
+        hc.clients.lock().unwrap()[0].spki_sha256 = Some(other_spki.clone());
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        let g3 = runtime.send_float.gate_state();
+        assert!(
+            !g3.active_hosted_session && !g3.file_upload_granted,
+            "I18 violation: unverified SPKI MUST explicitly clear send_float!"
+        );
+
+        // Restore verified SPKI and re-activate positive!
+        hc.clients.lock().unwrap()[0].spki_sha256 = Some(ctrl_spki.clone());
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        terminal: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        assert!(runtime.send_float.gate_state().file_upload_granted);
+
+        // 4. Narrowed by REAL live `:48191` bus intersection (`terminal: true, file_upload: false`)
+        //    -> `handle_engine_event_for_runtime` MUST explicitly clear `send_float`!
+        let bus_handle = engine
+            .bus_handle()
+            .expect("host engine must have live :48191 bus handle");
+        let host_spki = engine
+            .lan_pair_tls_spki()
+            .expect("host engine must have TLS SPKI");
+        let narrow_bus_sid = Uuid::new_v4();
+        let narrow_token = "lpg_i18_narrow_bus".to_string();
+        engine.session_authority().register_grant(SessionGrant {
+            session_id: narrow_bus_sid,
+            target_device_id: "local-host-i18".to_string(),
+            token: narrow_token.clone(),
+            expires_at: future_exp,
+            candidates: vec![],
+            controller_spki_sha256: Some(ctrl_spki.clone()),
+            allowed_permissions: SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                file_upload: false,
+                ..ToolPermission::none()
+            }),
+            revoked: false,
+        });
+        let bus_connect_addr =
+            SocketAddr::from((Ipv4Addr::LOCALHOST, bus_handle.local_addr().port()));
+        let bus_client = BusClient::connect_addr(
+            bus_connect_addr,
+            &BusTlsClientConfig {
+                identity: DeviceIdentityRef {
+                    device_id: "ctrl-verified-dev".to_string(),
+                    spki_sha256: ctrl_spki.clone(),
+                    cert_pem: Some(ctrl_id.cert_pem().to_string()),
+                    key_pem: Some(ctrl_id.key_pem().to_string()),
+                },
+                expected_server_spki_sha256: Some(host_spki),
+            },
+        )
+        .await
+        .expect("connect narrow bus client");
+        let mut bus_ctrl = bus_client
+            .open_stream(BusStreamKind::Control)
+            .await
+            .expect("open control");
+        bus_client
+            .hello(&mut bus_ctrl, HostCapabilities::default())
+            .await
+            .expect("hello");
+        let auth_res = bus_client
+            .authorize_session(
+                &mut bus_ctrl,
+                narrow_bus_sid,
+                Some(narrow_token),
+                SessionPermission::tools_only(ToolPermission {
+                    terminal: true,
+                    file_upload: false,
+                    ..ToolPermission::none()
+                }),
+            )
+            .await
+            .expect("authorize narrow bus");
+        assert!(matches!(
+            auth_res,
+            ControlMessage::AuthorizeResult { allowed: true, .. }
+        ));
+
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        terminal: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        let g4 = runtime.send_float.gate_state();
+        assert!(
+            !g4.active_hosted_session && !g4.file_upload_granted,
+            "I18 violation: live :48191 bus intersection narrowing file_upload=false MUST clear send_float!"
+        );
+
+        // Close narrow bus client, verify positive re-activation works again, then test
+        // `allow_remote == false` and expired activation clearing `send_float`!
+        drop(bus_ctrl);
+        drop(bus_client);
+        let close_deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.active_hosted_bus_sessions().is_empty() && Instant::now() < close_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        assert!(runtime.send_float.gate_state().file_upload_granted);
+
+        // 5. `allow_remote == false` -> MUST explicitly clear `send_float`!
+        let _ = engine.set_allow_remote(false).await;
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        assert!(
+            !runtime.send_float.gate_state().active_hosted_session,
+            "I18 violation: allow_remote=false MUST explicitly clear send_float!"
+        );
+
+        // 6. Re-enable `allow_remote`, re-activate positive, then expired `AssistSessionActivated`
+        //    for the same `sid` -> MUST revoke/clear `send_float`!
+        let _ = engine.set_allow_remote(true).await;
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        assert!(runtime.send_float.gate_state().file_upload_granted);
+
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: "local-host-i18".to_string(),
+                controller_device_id: "ctrl-verified-dev".to_string(),
+                controller_spki_sha256: ctrl_spki,
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: Utc::now() - ChronoDuration::seconds(5),
+            },
+        )
+        .await;
+        let g6 = runtime.send_float.gate_state();
+        assert!(
+            !g6.active_hosted_session && !g6.file_upload_granted,
+            "I18 violation: expired AssistSessionActivated for active sid MUST clear send_float!"
+        );
+
+        engine.shutdown().await;
+        drop(runtime);
         let _ = fs::remove_dir_all(&dir);
     }
 }
