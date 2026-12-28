@@ -801,11 +801,22 @@ async fn set_allow_remote(
 
 #[tauri::command]
 async fn get_host_status(state: State<'_, DesktopState>) -> Result<HostRuntimeStatus, String> {
-    state
+    let status = state
         .host_control
         .status()
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    // C13: Reconcile any pending unconfirmed view assist grants against live host clients on
+    // ordinary status reads as well (zero extra IPC when no pending grants exist).
+    if status.engine_running {
+        let _ = reconcile_pending_hosted_media_sessions(
+            state.host_control.as_ref(),
+            state.hosted_media_sessions.as_ref(),
+            None,
+        )
+        .await;
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -831,7 +842,17 @@ async fn list_trusted_clients(
 ) -> Result<Vec<PairedEngineClient>, String> {
     state.client_lock.require_unlocked()?;
     match state.host_control.list_clients().await {
-        Ok(clients) => Ok(clients),
+        Ok(clients) => {
+            // C13: Reuse the already-fetched client list to confirm any single unambiguous
+            // pending hosted media session without extra host_control IPC.
+            let _ = reconcile_pending_hosted_media_sessions(
+                state.host_control.as_ref(),
+                state.hosted_media_sessions.as_ref(),
+                Some(&clients),
+            )
+            .await;
+            Ok(clients)
+        }
         Err(HostControlError::Unsupported) => Ok(Vec::new()),
         Err(err) => Err(err.to_string()),
     }
@@ -2334,6 +2355,63 @@ pub(crate) fn has_other_confirmed_media_session_for_peer(
     })
 }
 
+fn has_pending_unconfirmed_hosted_media_sessions(
+    tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+) -> bool {
+    let Ok(guard) = tracker.lock() else {
+        return false;
+    };
+    guard.values().any(|rec| {
+        (rec.view_permitted && !rec.media_confirmed && !rec.baseline_peer_connected)
+            || (rec.media_confirmed && rec.host_client_uuid.is_none())
+    })
+}
+
+/// Reconciles pending unconfirmed hosted media sessions against live host engine clients (C13).
+///
+/// Called by `get_host_status`, `list_trusted_clients`, and the lightweight 2-second background
+/// reconciliation tick so host media confirmation never depends solely on manual `recheck_host`
+/// or `EngineEvent::HostStatusUpdated`:
+/// - Returns `false` immediately with **zero** `host_control.list_clients()` calls when there are
+///   no pending unconfirmed view assist grants or confirmed records missing a client UUID.
+/// - Reuses `prefetched_clients` directly when provided (e.g. `list_trusted_clients`).
+async fn reconcile_pending_hosted_media_sessions(
+    host_control: &dyn HostControlContract,
+    tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    prefetched_clients: Option<&[PairedEngineClient]>,
+) -> bool {
+    if !has_pending_unconfirmed_hosted_media_sessions(tracker) {
+        return false;
+    }
+    if let Some(clients) = prefetched_clients {
+        enrich_confirmed_hosted_media_uuids(tracker, clients);
+        return true;
+    }
+    let Ok(Ok(clients)) =
+        tokio::time::timeout(Duration::from_millis(800), host_control.list_clients()).await
+    else {
+        return false;
+    };
+    enrich_confirmed_hosted_media_uuids(tracker, &clients);
+    true
+}
+
+fn hosted_media_record_matches_connected_client(
+    rec: &HostedMediaSessionRecord,
+    client: &PairedEngineClient,
+) -> bool {
+    if !client.connected {
+        return false;
+    }
+    rec.peer_spki_sha256.as_deref().is_some_and(|spki| {
+        client
+            .spki_sha256
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
+    }) || rec.host_client_uuid.as_deref() == Some(client.uuid.as_str())
+        || rec.peer_device_id.as_deref() == Some(client.uuid.as_str())
+}
+
 fn enrich_confirmed_hosted_media_uuids(
     tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
     clients: &[PairedEngineClient],
@@ -2368,53 +2446,117 @@ fn enrich_confirmed_hosted_media_uuids(
         ));
     }
 
-    // Pass 2: Deterministically inspect pending `view_permitted && !media_confirmed` records in
-    // `(recorded_at, session_id)` order. Promote to `media_confirmed = true` ONLY when:
-    //   1. `rec.baseline_peer_connected == false` (peer was NOT already streaming independently
-    //      before this assist grant was activated — N12),
-    //   2. `live.connected == true` NOW (peer transitioned disconnected -> connected after
-    //      activation),
-    //   3. No already-confirmed media session owns that peer, AND
-    //   4. No other pending `view_permitted` assist session for the same peer already claimed
-    //      confirmation (each newly promoted record is appended to `confirmed_owners`).
-    let mut pending_order: Vec<(chrono::DateTime<Utc>, Uuid)> = guard
+    // Pass 2 (N12 strict non-guessing confirmation):
+    // Group ALL pending `view_permitted && !media_confirmed` records by the connected `live.uuid`
+    // they match. Promote to `media_confirmed = true` ONLY when:
+    //   1. `matching_pending_sids.len() == 1` for that connected `live.uuid` (strictly unambiguous
+    //      single pending grant for that peer — NEVER guess by chronological order when >=2
+    //      concurrent pending view grants exist for the same peer!),
+    //   2. No other pending `view_permitted && !media_confirmed` record shares the same peer
+    //      identity (`peer_spki_sha256`, `host_client_uuid`, or `peer_device_id`),
+    //   3. That single pending record matches strictly ONE connected engine client,
+    //   4. `rec.baseline_peer_connected == false` (peer was NOT already streaming independently
+    //      before this assist grant was activated), AND
+    //   5. No already-confirmed media session in `confirmed_owners` owns that peer.
+    let pending_records: Vec<(Uuid, Option<String>, Option<String>, Option<String>)> = guard
         .values()
-        .filter(|rec| rec.view_permitted && !rec.media_confirmed && !rec.baseline_peer_connected)
-        .map(|rec| (rec.recorded_at, rec.session_id))
+        .filter(|rec| rec.view_permitted && !rec.media_confirmed)
+        .map(|rec| {
+            (
+                rec.session_id,
+                rec.peer_spki_sha256.clone(),
+                rec.host_client_uuid.clone(),
+                rec.peer_device_id.clone(),
+            )
+        })
         .collect();
-    pending_order.sort();
 
-    for (_, sid) in pending_order {
-        let Some(rec) = guard.get_mut(&sid) else {
+    if pending_records.is_empty() {
+        return;
+    }
+
+    let mut pending_by_live_uuid: HashMap<&str, Vec<Uuid>> = HashMap::new();
+    let mut matched_live_count_by_sid: HashMap<Uuid, usize> = HashMap::new();
+
+    for rec in guard
+        .values()
+        .filter(|rec| rec.view_permitted && !rec.media_confirmed)
+    {
+        for live in clients
+            .iter()
+            .filter(|c| hosted_media_record_matches_connected_client(rec, c))
+        {
+            pending_by_live_uuid
+                .entry(live.uuid.as_str())
+                .or_default()
+                .push(rec.session_id);
+            *matched_live_count_by_sid.entry(rec.session_id).or_insert(0) += 1;
+        }
+    }
+
+    let mut live_uuids: Vec<&str> = pending_by_live_uuid.keys().copied().collect();
+    live_uuids.sort_unstable();
+
+    for live_uuid in live_uuids {
+        let Some(matching_pending_sids) = pending_by_live_uuid.get(live_uuid) else {
             continue;
         };
-        if rec.media_confirmed || !rec.view_permitted || rec.baseline_peer_connected {
+        // N12: >=2 pending view grants for the same connected peer are ambiguous without
+        // session-scoped cryptographic proof (e.g., silent_pair_pin) — NEVER guess chronologically!
+        if matching_pending_sids.len() != 1 {
             continue;
         }
-        let matched_live = clients.iter().find(|c| {
-            c.connected
-                && (rec.peer_spki_sha256.as_deref().is_some_and(|spki| {
-                    c.spki_sha256
-                        .as_deref()
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
-                }) || rec.host_client_uuid.as_deref() == Some(c.uuid.as_str())
-                    || rec.peer_device_id.as_deref() == Some(c.uuid.as_str()))
-        });
-        let Some(live) = matched_live else {
+        let sid = matching_pending_sids[0];
+        if matched_live_count_by_sid.get(&sid).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(live) = clients.iter().find(|c| c.connected && c.uuid == live_uuid) else {
             continue;
         };
+        let Some(rec_snapshot) = guard.get(&sid) else {
+            continue;
+        };
+        if rec_snapshot.media_confirmed
+            || !rec_snapshot.view_permitted
+            || rec_snapshot.baseline_peer_connected
+        {
+            continue;
+        }
+
+        let shares_peer_with_other_pending =
+            pending_records
+                .iter()
+                .any(|(other_sid, other_spki, other_uuid, other_dev)| {
+                    *other_sid != sid
+                        && (rec_snapshot.peer_spki_sha256.as_deref().is_some_and(|spki| {
+                            other_spki
+                                .as_deref()
+                                .is_some_and(|o| o.eq_ignore_ascii_case(spki))
+                        }) || rec_snapshot
+                            .host_client_uuid
+                            .as_deref()
+                            .is_some_and(|u| other_uuid.as_deref() == Some(u))
+                            || rec_snapshot
+                                .peer_device_id
+                                .as_deref()
+                                .is_some_and(|d| other_dev.as_deref() == Some(d)))
+                });
+        if shares_peer_with_other_pending {
+            continue;
+        }
+
         let live_spki = live
             .spki_sha256
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let owned_by_other =
+        let owned_by_confirmed =
             confirmed_owners
                 .iter()
                 .any(|(other_sid, other_spki, other_uuid)| {
-                    *other_sid != rec.session_id
+                    *other_sid != sid
                         && (other_uuid.as_deref() == Some(live.uuid.as_str())
-                            || rec.peer_spki_sha256.as_deref().is_some_and(|spki| {
+                            || rec_snapshot.peer_spki_sha256.as_deref().is_some_and(|spki| {
                                 other_spki
                                     .as_deref()
                                     .is_some_and(|o| o.eq_ignore_ascii_case(spki))
@@ -2425,7 +2567,11 @@ fn enrich_confirmed_hosted_media_uuids(
                                     .is_some_and(|o| o.eq_ignore_ascii_case(spki))
                             }))
                 });
-        if !owned_by_other {
+        if owned_by_confirmed {
+            continue;
+        }
+
+        if let Some(rec) = guard.get_mut(&sid) {
             rec.host_client_uuid = Some(live.uuid.clone());
             rec.media_confirmed = true;
             let claimed_spki = rec
@@ -2612,9 +2758,10 @@ fn clear_hosted_media_sessions(tracker: &Mutex<HashMap<Uuid, HostedMediaSessionR
 /// - Records `hosted_media_sessions` with `view_permitted = true`, `media_confirmed = false`, and
 ///   the activation-time `baseline_peer_connected` snapshot **ONLY** when `allowed_permissions.view == true`
 ///   (NEVER marking tool-only sessions as media sessions and NEVER claiming a pre-existing stream!).
-/// - Synchronizes live directional `allowed_permissions.tools.file_upload` and verified
-///   `(session_id, controller_device_id, expires_at)` directly into `send_float` (I18).
 /// - Emits `linkpulse://assist-session-activated` to desktop WebViews.
+/// - Does NOT unilaterally mutate `send_float` (I18): `business_commands.rs::handle_engine_event_for_runtime`
+///   + `refresh_live_send_float_gate` is the SINGLE authoritative owner of `send_float` activation
+///   after verifying SPKI-to-device mapping and intersecting live `:48191` bus permissions.
 #[allow(clippy::too_many_arguments)]
 fn handle_assist_session_activated_event_with_baseline(
     assist_id: Uuid,
@@ -2628,7 +2775,6 @@ fn handle_assist_session_activated_event_with_baseline(
     engine: &LinkPulseEngine,
     trust_store: &TrustStore,
     hosted_media_sessions: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
-    send_float: &send_float::SendFloatController,
     app_handle: Option<&AppHandle>,
 ) -> bool {
     let local_host = engine.local_host_state();
@@ -2675,8 +2821,8 @@ fn handle_assist_session_activated_event_with_baseline(
     // N07 + N12 + C13: Record `view_permitted = true`, `media_confirmed = false`, and
     // `baseline_peer_connected` upon initial `AssistSessionActivated`. An unused assist grant
     // (`media_confirmed == false`) NEVER disconnects any connected peer, and if the peer was
-    // ALREADY streaming at baseline (`baseline_peer_connected == true`), `HostStatusUpdated`
-    // enrichment MUST NOT promote this grant to `media_confirmed = true`.
+    // ALREADY streaming at baseline (`baseline_peer_connected == true`), reconciliation enrichment
+    // MUST NOT promote this grant to `media_confirmed = true`.
     // Tool-only assist sessions (`view == false`) are NEVER tracked as hosted media sessions.
     if allowed_permissions.view {
         record_hosted_media_session_with_flags(
@@ -2692,17 +2838,6 @@ fn handle_assist_session_activated_event_with_baseline(
         );
     } else {
         let _ = take_hosted_media_session(hosted_media_sessions, session_id);
-    }
-
-    // I18: Synchronize verified live directional `file_upload` into `send_float`.
-    if local_host.allow_remote {
-        send_float.sync_activated_assist_session(
-            session_id,
-            trimmed_ctrl_dev,
-            allowed_permissions.tools.file_upload,
-            expires_at,
-            app_handle,
-        );
     }
 
     if let Some(app) = app_handle {
@@ -2736,7 +2871,6 @@ fn handle_assist_session_activated_event(
     engine: &LinkPulseEngine,
     trust_store: &TrustStore,
     hosted_media_sessions: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
-    send_float: &send_float::SendFloatController,
     app_handle: Option<&AppHandle>,
 ) -> bool {
     handle_assist_session_activated_event_with_baseline(
@@ -2751,7 +2885,6 @@ fn handle_assist_session_activated_event(
         engine,
         trust_store,
         hosted_media_sessions,
-        send_float,
         app_handle,
     )
 }
@@ -3092,8 +3225,29 @@ pub fn run() {
             let silent_pair_spkis: Arc<Mutex<HashMap<Uuid, SilentPairPendingEntry>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             tauri::async_runtime::spawn(async move {
+                // C13: Lightweight 2-second reconciliation tick with zero IPC overhead when idle
+                // (only queries `host_control.list_clients()` when at least one pending unconfirmed
+                // hosted media session exists).
+                let mut media_reconcile_tick = tokio::time::interval(Duration::from_secs(2));
+                media_reconcile_tick
+                    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                media_reconcile_tick.tick().await;
                 loop {
-                    match events.recv().await {
+                    tokio::select! {
+                        _ = media_reconcile_tick.tick() => {
+                            if has_pending_unconfirmed_hosted_media_sessions(
+                                &hosted_media_sessions_for_events,
+                            ) && engine_for_events.local_host_state().allow_remote
+                            {
+                                let _ = reconcile_pending_hosted_media_sessions(
+                                    host_control_for_events.as_ref(),
+                                    hosted_media_sessions_for_events.as_ref(),
+                                    None,
+                                )
+                                .await;
+                            }
+                        }
+                        recv_res = events.recv() => match recv_res {
                         Ok(EngineEvent::DevicesUpdated(devices)) => {
                             let _ = handle.emit("linkpulse://devices-updated", &devices);
                         }
@@ -3469,12 +3623,12 @@ pub fn run() {
                                 engine_for_events.as_ref(),
                                 trust_store_for_events.as_ref(),
                                 hosted_media_sessions_for_events.as_ref(),
-                                business_for_events.send_float.as_ref(),
                                 Some(&handle),
                             );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                     }
                 }
             });
@@ -5529,7 +5683,9 @@ mod tests {
         let sid_active = Uuid::new_v4();
         let sid_other = Uuid::new_v4();
 
-        // Activate a media + file_upload assist session (`sid_active`) and show send-float.
+        // Activate a media + file_upload assist session (`sid_active`).
+        // I18: `lib.rs` tracks `hosted_media_sessions` & emits UI events only — it MUST NOT
+        // unilaterally enable `send_float` without `business_commands.rs`'s validated SPKI/bus gate.
         assert!(handle_assist_session_activated_event(
             Uuid::new_v4(),
             sid_active,
@@ -5548,9 +5704,21 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
+        assert!(
+            !send_float.gate_state().active_hosted_session && send_float.set_visible(true, None).is_err(),
+            "I18: lib.rs AssistSessionActivated handler must not unilaterally enable send_float"
+        );
+        // Simulate `business_commands.rs` validated SPKI + live bus gate enabling `send_float`.
+        send_float.sync_hosted_session(
+            true,
+            Some(sid_active),
+            Some("peer-assist-1".to_string()),
+            true,
+            false,
+            None,
+        );
         assert_eq!(send_float.set_visible(true, None).expect("show send float"), true);
 
         // Peer connects media AFTER assist activation (`baseline_peer_connected == false`),
@@ -5942,8 +6110,9 @@ mod tests {
 
         // 2. Peer P ALSO activates a tool-only assist session (`view == false`, `file_upload == true`,
         //    `terminal == true`) via `AssistSessionActivated`.
-        //    - `send_float` becomes authorized for `sid_tool_only` (I18).
         //    - `hosted_media_sessions` MUST NOT register `sid_tool_only` as `media_confirmed` (N07)!
+        //    - `lib.rs` MUST NOT unilaterally unlock `send_float` (I18); `business_commands.rs`
+        //      authorizes `send_float` via `sync_hosted_session` after SPKI/bus validation.
         assert!(handle_assist_session_activated_event(
             Uuid::new_v4(),
             sid_tool_only,
@@ -5959,12 +6128,23 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
         assert!(
             !hosted_media_sessions.lock().unwrap().contains_key(&sid_tool_only),
             "N07: tool-only assist activation (`view == false`) must NOT be recorded as hosted media"
+        );
+        assert!(
+            !send_float.gate_state().active_hosted_session,
+            "I18: lib.rs must not unilaterally unlock send_float on tool-only AssistSessionActivated"
+        );
+        send_float.sync_hosted_session(
+            true,
+            Some(sid_tool_only),
+            Some("peer-dev-p".to_string()),
+            true,
+            false,
+            None,
         );
         assert_eq!(send_float.set_visible(true, None).expect("show tool send-float"), true);
         assert!(send_float
@@ -6030,9 +6210,10 @@ mod tests {
             "N07: revoking an unconfirmed (`media_confirmed == false`) session must NEVER disconnect media!"
         );
 
-        // 6. Activating a remote CONFIRMED media assist session (`view == true`) via
-        //    `AssistSessionActivated` populates BOTH `hosted_media_sessions` (`media_confirmed: true`)
-        //    AND `send_float` (C13 + I18); revoking it MUST disconnect `eng-assist-helper` via SPKI!
+        // 6. Activating a remote media assist session (`view == true`) via
+        //    `AssistSessionActivated` populates `hosted_media_sessions` (`view_permitted: true`,
+        //    `media_confirmed: false`); once confirmed via peer connection, revoking it MUST
+        //    disconnect `eng-assist-helper` via SPKI independently of `send_float` (C13).
         let assist_id = Uuid::new_v4();
         assert!(handle_assist_session_activated_event(
             assist_id,
@@ -6052,7 +6233,6 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
         {
@@ -6198,11 +6378,12 @@ mod tests {
         ));
 
         // Populate active send-float and redeemed assist grants for Account A.
-        business.send_float.sync_activated_assist_session(
-            sid_acct,
-            "acct-a-ctrl",
+        business.send_float.sync_hosted_session(
             true,
-            Utc::now() + chrono::Duration::minutes(10),
+            Some(sid_acct),
+            Some("acct-a-ctrl".to_string()),
+            true,
+            false,
             None,
         );
         assert_eq!(business.send_float.set_visible(true, None).expect("show float"), true);
@@ -6381,7 +6562,6 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
 
@@ -6430,7 +6610,6 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
         handle_session_grant_revoked_event(
@@ -6737,10 +6916,9 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
-        // Even after HostStatusUpdated enrichment runs while Peer P is connected, `sid_unused_p`
+        // Even after enrichment runs while Peer P is connected, `sid_unused_p`
         // MUST stay `media_confirmed == false` because `baseline_peer_connected == true`!
         let clients_snap = hc.clients.lock().unwrap().clone();
         enrich_confirmed_hosted_media_uuids(&hosted_media_sessions, &clients_snap);
@@ -6794,7 +6972,6 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
         // Suppose an unrelated stream for Peer Q connects later WITHOUT confirming `sid_unused_q`.
@@ -6832,9 +7009,8 @@ mod tests {
             "N12 Case 2: revoking unconfirmed (`media_confirmed == false`) assist grant MUST NEVER call disconnect_session!"
         );
 
-        // === Case 3 (Confirmed assist media stream — C13 + single-claim pending guard) ===
+        // === Case 3 (Single unambiguous pending assist media stream — C13 + N12) ===
         let sid_assist_r = Uuid::new_v4();
-        let sid_assist_r_second = Uuid::new_v4();
         let baseline_r = is_peer_currently_connected(
             hc.as_ref(),
             engine.trust_store().as_ref(),
@@ -6855,27 +7031,9 @@ mod tests {
             &engine,
             engine.trust_store().as_ref(),
             &hosted_media_sessions,
-            &send_float,
             None,
         ));
-        // Ensure strictly later timestamp on a second pending assist for the same peer.
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        assert!(handle_assist_session_activated_event_with_baseline(
-            Uuid::new_v4(),
-            sid_assist_r_second,
-            &local_id,
-            "peer-r-dev",
-            spki_r,
-            SessionPermission::view_only(),
-            Utc::now() + chrono::Duration::minutes(10),
-            baseline_r,
-            &engine,
-            engine.trust_store().as_ref(),
-            &hosted_media_sessions,
-            &send_float,
-            None,
-        ));
-        // Peer R now transitions disconnected -> connected AFTER activation!
+        // Peer R now transitions disconnected -> connected AFTER activation with strictly ONE pending grant!
         {
             let mut guard = hc.clients.lock().unwrap();
             guard
@@ -6890,31 +7048,9 @@ mod tests {
             let guard = hosted_media_sessions.lock().unwrap();
             assert!(
                 guard.get(&sid_assist_r).unwrap().media_confirmed,
-                "N12 Case 3 (C13): Peer R connecting after activation MUST promote sid_assist_r.media_confirmed = true"
-            );
-            assert!(
-                !guard.get(&sid_assist_r_second).unwrap().media_confirmed,
-                "N12 Case 3: second pending assist for Peer R MUST NOT also claim confirmation"
+                "N12 Case 3 (C13): single unambiguous pending grant MUST promote media_confirmed = true when Peer R connects"
             );
         }
-        // Revoking the unclaimed second assist MUST NOT disconnect Peer R!
-        handle_session_grant_revoked_event(
-            sid_assist_r_second,
-            &local_id,
-            None,
-            Some("second unused assist revoked"),
-            &engine,
-            &stream_ctrl,
-            hc.as_ref(),
-            &hosted_media_sessions,
-            &send_float,
-            None,
-        )
-        .await;
-        assert!(
-            hc.calls.lock().unwrap().is_empty(),
-            "N12 Case 3: revoking unclaimed second assist MUST NOT disconnect Peer R"
-        );
         // Revoking the confirmed `sid_assist_r` DOES issue targeted `disconnect_session(Some("eng-peer-r"))`!
         handle_session_grant_revoked_event(
             sid_assist_r,
@@ -6936,6 +7072,553 @@ mod tests {
         );
 
         engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n12_two_concurrent_pending_view_grants_for_same_peer_remain_ambiguous_and_never_guess_chronologically() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!("lp-n12-ambiguous-{}", Uuid::new_v4()));
+        let spki_p = "spki-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        let spki_p2 = "spki-b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(vec![
+                PairedEngineClient {
+                    uuid: "eng-peer-p".to_string(),
+                    name: "Peer P (Two Concurrent Grants)".to_string(),
+                    permission: LinkPulsePermission::view_only(),
+                    always_use_virtual_display: false,
+                    connected: false,
+                    spki_sha256: Some(spki_p.to_string()),
+                    paired_at: None,
+                },
+                PairedEngineClient {
+                    uuid: "eng-peer-p2".to_string(),
+                    name: "Peer P2 (Single Unambiguous Grant)".to_string(),
+                    permission: LinkPulsePermission::view_only(),
+                    always_use_virtual_display: false,
+                    connected: false,
+                    spki_sha256: Some(spki_p2.to_string()),
+                    paired_at: None,
+                },
+            ]),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let local_id = engine.local_host_state().device_id;
+        let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+        let send_float = send_float::SendFloatController::new(false);
+
+        let sid_s1 = Uuid::new_v4();
+        let sid_s2 = Uuid::new_v4();
+        let sid_only = Uuid::new_v4();
+
+        // 1. Activate TWO pending `view_permitted` grants S1 and S2 for the SAME peer P while P is disconnected.
+        assert!(!is_peer_currently_connected(
+            hc.as_ref(),
+            engine.trust_store().as_ref(),
+            spki_p,
+            "peer-p-dev",
+        )
+        .await);
+        assert!(handle_assist_session_activated_event_with_baseline(
+            Uuid::new_v4(),
+            sid_s1,
+            &local_id,
+            "peer-p-dev",
+            spki_p,
+            SessionPermission::view_only(),
+            Utc::now() + chrono::Duration::minutes(10),
+            false,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(handle_assist_session_activated_event_with_baseline(
+            Uuid::new_v4(),
+            sid_s2,
+            &local_id,
+            "peer-p-dev",
+            spki_p,
+            SessionPermission::view_only(),
+            Utc::now() + chrono::Duration::minutes(10),
+            false,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+
+        // 2. Also activate a SINGLE unambiguous pending grant S_only for another peer P2.
+        assert!(handle_assist_session_activated_event_with_baseline(
+            Uuid::new_v4(),
+            sid_only,
+            &local_id,
+            "peer-p2-dev",
+            spki_p2,
+            SessionPermission::view_only(),
+            Utc::now() + chrono::Duration::minutes(10),
+            false,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+
+        // 3. Both P and P2 transition disconnected -> connected.
+        {
+            let mut guard = hc.clients.lock().unwrap();
+            for c in guard.iter_mut() {
+                c.connected = true;
+            }
+        }
+        let live_clients = hc.clients.lock().unwrap().clone();
+        enrich_confirmed_hosted_media_uuids(&hosted_media_sessions, &live_clients);
+
+        {
+            let guard = hosted_media_sessions.lock().unwrap();
+            assert!(
+                !guard.get(&sid_s1).unwrap().media_confirmed,
+                "N12: S1 MUST remain media_confirmed == false when >=2 pending grants exist for peer P (no chronological guessing)"
+            );
+            assert!(
+                !guard.get(&sid_s2).unwrap().media_confirmed,
+                "N12: S2 MUST remain media_confirmed == false when >=2 pending grants exist for peer P (no chronological guessing)"
+            );
+            let only_rec = guard.get(&sid_only).unwrap();
+            assert!(
+                only_rec.media_confirmed,
+                "N12: single unambiguous pending grant S_only for peer P2 MUST transition to media_confirmed == true"
+            );
+            assert_eq!(only_rec.host_client_uuid.as_deref(), Some("eng-peer-p2"));
+        }
+
+        // 4. Revoking S1 MUST NOT invoke disconnect_session (0 disconnects)!
+        handle_session_grant_revoked_event(
+            sid_s1,
+            &local_id,
+            None,
+            Some("ambiguous S1 revoked"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        )
+        .await;
+        assert!(
+            hc.calls.lock().unwrap().is_empty(),
+            "N12: revoking ambiguous unconfirmed grant S1 MUST call disconnect_session 0 times"
+        );
+
+        // 5. Revoking confirmed S_only for peer P2 DOES invoke targeted disconnect_session(Some("eng-peer-p2"))!
+        handle_session_grant_revoked_event(
+            sid_only,
+            &local_id,
+            None,
+            Some("confirmed S_only revoked"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        )
+        .await;
+        assert_eq!(
+            hc.calls.lock().unwrap().clone(),
+            vec!["disconnect:Some(\"eng-peer-p2\")".to_string()],
+            "N12: revoking single confirmed grant S_only MUST disconnect eng-peer-p2"
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn c13_reconcile_pending_hosted_media_sessions_confirms_without_host_status_updated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReconcileHostControl {
+            clients: Mutex<Vec<PairedEngineClient>>,
+            list_clients_calls: AtomicUsize,
+            disconnect_calls: Mutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostControlContract for CountingReconcileHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                let mut st = HostRuntimeStatus::unsupported("mock");
+                st.engine_running = true;
+                st.allow_remote = true;
+                Ok(st)
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(
+                &self,
+                _allow: bool,
+            ) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+                Err(HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(
+                &self,
+                _pin: &str,
+                _client_name: &str,
+            ) -> Result<(), HostControlError> {
+                Err(HostControlError::Unsupported)
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                self.list_clients_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _always_vdisp: bool,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(
+                &self,
+                client_uuid: Option<&str>,
+            ) -> Result<(), HostControlError> {
+                self.disconnect_calls
+                    .lock()
+                    .unwrap()
+                    .push(client_uuid.map(ToOwned::to_owned));
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _kind: PermissionKind,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-c13-reconcile-{}", Uuid::new_v4()));
+        let spki_poll = "spki-c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+        let spki_prefetched =
+            "spki-d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2";
+
+        let hc = Arc::new(CountingReconcileHostControl {
+            clients: Mutex::new(vec![
+                PairedEngineClient {
+                    uuid: "eng-c13-poll".to_string(),
+                    name: "Poll Peer".to_string(),
+                    permission: LinkPulsePermission::view_only(),
+                    always_use_virtual_display: false,
+                    connected: false,
+                    spki_sha256: Some(spki_poll.to_string()),
+                    paired_at: None,
+                },
+                PairedEngineClient {
+                    uuid: "eng-c13-prefetched".to_string(),
+                    name: "Prefetched Peer".to_string(),
+                    permission: LinkPulsePermission::view_only(),
+                    always_use_virtual_display: false,
+                    connected: false,
+                    spki_sha256: Some(spki_prefetched.to_string()),
+                    paired_at: None,
+                },
+            ]),
+            list_clients_calls: AtomicUsize::new(0),
+            disconnect_calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let local_id = engine.local_host_state().device_id;
+        let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+        let send_float = send_float::SendFloatController::new(false);
+
+        // 1. Idle path: zero pending sessions -> zero `list_clients()` IPC overhead!
+        assert!(!has_pending_unconfirmed_hosted_media_sessions(&hosted_media_sessions));
+        assert!(
+            !reconcile_pending_hosted_media_sessions(hc.as_ref(), &hosted_media_sessions, None)
+                .await
+        );
+        assert_eq!(
+            hc.list_clients_calls.load(Ordering::SeqCst),
+            0,
+            "C13: idle reconciliation MUST NOT call host_control.list_clients()"
+        );
+
+        // 2. Activate a single unambiguous pending assist grant while peer is disconnected.
+        let sid_poll = Uuid::new_v4();
+        assert!(handle_assist_session_activated_event_with_baseline(
+            Uuid::new_v4(),
+            sid_poll,
+            &local_id,
+            "poll-peer-dev",
+            spki_poll,
+            SessionPermission::view_only(),
+            Utc::now() + chrono::Duration::minutes(10),
+            false,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+        assert!(has_pending_unconfirmed_hosted_media_sessions(&hosted_media_sessions));
+
+        // Still disconnected -> reconciliation queries `list_clients()` once, remains unconfirmed.
+        assert!(
+            reconcile_pending_hosted_media_sessions(hc.as_ref(), &hosted_media_sessions, None).await
+        );
+        assert_eq!(hc.list_clients_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !hosted_media_sessions
+                .lock()
+                .unwrap()
+                .get(&sid_poll)
+                .unwrap()
+                .media_confirmed
+        );
+
+        // 3. Peer transitions `connected == true` WITHOUT any `EngineEvent::HostStatusUpdated`!
+        {
+            let mut guard = hc.clients.lock().unwrap();
+            guard
+                .iter_mut()
+                .find(|c| c.uuid == "eng-c13-poll")
+                .unwrap()
+                .connected = true;
+        }
+        assert!(
+            reconcile_pending_hosted_media_sessions(hc.as_ref(), &hosted_media_sessions, None).await
+        );
+        assert_eq!(hc.list_clients_calls.load(Ordering::SeqCst), 2);
+        {
+            let guard = hosted_media_sessions.lock().unwrap();
+            let rec = guard.get(&sid_poll).unwrap();
+            assert!(
+                rec.media_confirmed,
+                "C13: reconcile_pending_hosted_media_sessions must confirm pending assist session without HostStatusUpdated"
+            );
+            assert_eq!(rec.host_client_uuid.as_deref(), Some("eng-c13-poll"));
+        }
+
+        // 4. Once confirmed with UUID populated, reconciliation returns to zero-overhead idle!
+        assert!(!has_pending_unconfirmed_hosted_media_sessions(&hosted_media_sessions));
+        assert!(
+            !reconcile_pending_hosted_media_sessions(hc.as_ref(), &hosted_media_sessions, None)
+                .await
+        );
+        assert_eq!(
+            hc.list_clients_calls.load(Ordering::SeqCst),
+            2,
+            "C13: confirmed session must not trigger further list_clients() polling"
+        );
+
+        // Revoking `sid_poll` now disconnects `eng-c13-poll` reliably without manual `recheck_host`!
+        handle_session_grant_revoked_event(
+            sid_poll,
+            &local_id,
+            None,
+            Some("c13 reconciled assist revoked"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        )
+        .await;
+        assert_eq!(
+            hc.disconnect_calls.lock().unwrap().clone(),
+            vec![Some("eng-c13-poll".to_string())]
+        );
+
+        // 5. Prefetched path (used by `list_trusted_clients`): confirms using passed slice with 0 extra IPC calls!
+        let sid_prefetched = Uuid::new_v4();
+        assert!(handle_assist_session_activated_event_with_baseline(
+            Uuid::new_v4(),
+            sid_prefetched,
+            &local_id,
+            "prefetched-peer-dev",
+            spki_prefetched,
+            SessionPermission::view_only(),
+            Utc::now() + chrono::Duration::minutes(10),
+            false,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+        {
+            let mut guard = hc.clients.lock().unwrap();
+            guard
+                .iter_mut()
+                .find(|c| c.uuid == "eng-c13-prefetched")
+                .unwrap()
+                .connected = true;
+        }
+        let prefetched = hc.clients.lock().unwrap().clone();
+        assert!(
+            reconcile_pending_hosted_media_sessions(
+                hc.as_ref(),
+                &hosted_media_sessions,
+                Some(&prefetched),
+            )
+            .await
+        );
+        assert_eq!(
+            hc.list_clients_calls.load(Ordering::SeqCst),
+            2,
+            "C13: list_trusted_clients prefetched reconciliation must not make a duplicate list_clients() IPC call"
+        );
+        assert!(
+            hosted_media_sessions
+                .lock()
+                .unwrap()
+                .get(&sid_prefetched)
+                .unwrap()
+                .media_confirmed
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn i18_lib_assist_activation_does_not_unilaterally_enable_send_float_without_validated_gate() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!("lp-i18-single-owner-{}", Uuid::new_v4()));
+        let spki_ctrl = "spki-e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3";
+
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(Vec::new()),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let local_id = engine.local_host_state().device_id;
+        let business = Arc::new(business_commands::BusinessRuntime::new(dir.clone()));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+
+        let sid_view_upload = Uuid::new_v4();
+        let sid_tool_upload = Uuid::new_v4();
+
+        // Activate a view + file_upload assist session through `lib.rs` handler.
+        assert!(handle_assist_session_activated_event_with_baseline(
+            Uuid::new_v4(),
+            sid_view_upload,
+            &local_id,
+            "unverified-ctrl-1",
+            spki_ctrl,
+            SessionPermission {
+                view: true,
+                input: true,
+                tools: ToolPermission {
+                    file_upload: true,
+                    ..ToolPermission::none()
+                },
+            },
+            Utc::now() + chrono::Duration::minutes(10),
+            false,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+
+        // Activate a tool-only + file_upload assist session through `lib.rs` handler.
+        assert!(handle_assist_session_activated_event_with_baseline(
+            Uuid::new_v4(),
+            sid_tool_upload,
+            &local_id,
+            "unverified-ctrl-2",
+            spki_ctrl,
+            SessionPermission::tools_only(ToolPermission {
+                file_upload: true,
+                ..ToolPermission::none()
+            }),
+            Utc::now() + chrono::Duration::minutes(10),
+            false,
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            None,
+        ));
+
+        // `lib.rs` owns `hosted_media_sessions` tracking (`view == true` only)...
+        {
+            let guard = hosted_media_sessions.lock().unwrap();
+            let rec = guard.get(&sid_view_upload).expect("view session tracked");
+            assert!(rec.view_permitted);
+            assert!(!rec.media_confirmed);
+            assert!(!guard.contains_key(&sid_tool_upload));
+        }
+
+        // ...while `business_commands.rs` is the SINGLE authoritative owner of `send_float` activation!
+        // `lib.rs` MUST NEVER unilaterally enable `send_float` without validated SPKI/bus intersection.
+        let gate = business.send_float.gate_state();
+        assert!(!gate.active_hosted_session);
+        assert!(gate.session_id.is_none());
+        assert!(gate.active_peer_id.is_none());
+        assert!(!gate.file_upload_granted);
+        assert!(!gate.file_permission_granted);
+        assert!(business.send_float.evaluate_gate().is_err());
+        assert!(business.send_float.set_visible(true, None).is_err());
+
+        engine.shutdown().await;
+        drop(business);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

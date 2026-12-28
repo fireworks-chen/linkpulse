@@ -310,13 +310,15 @@ impl SendFloatController {
         self.is_visible()
     }
 
-    /// Synchronizes a server-verified remote assist activation (`AssistSessionActivated`) with
-    /// exact non-nil `session_id`, verified `peer_device_id`, live directional `file_upload_granted`,
-    /// and authoritative `expires_at` (C13 + I18).
+    /// Test-only helper for exercising expiry & directional upload gate invariants directly on
+    /// [`SendFloatController`].
     ///
-    /// - Rejects nil `session_id`, empty `peer_device_id`, or already-expired `expires_at` fail-closed.
-    /// - When `file_upload_granted == false`, tears down ONLY if `send-float` was bound to this
-    ///   exact `session_id` (preserving any unrelated active upload-authorized session).
+    /// Security invariant (I18): In production builds, `business_commands.rs`
+    /// (`handle_engine_event_for_runtime` + `refresh_live_send_float_gate` -> [`Self::sync_hosted_session`])
+    /// is the SINGLE authoritative owner of send-float activation after verifying SPKI-to-device
+    /// mapping and intersecting live `:48191` bus permissions. Compiling this unvalidated shortcut
+    /// strictly under `#[cfg(test)]` prevents any second unvalidated activation path from existing.
+    #[cfg(test)]
     pub(crate) fn sync_activated_assist_session(
         &self,
         session_id: Uuid,
