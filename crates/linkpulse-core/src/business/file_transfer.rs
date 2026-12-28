@@ -396,16 +396,21 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 /// - Strict confinement strictly inside `canonicalize(root_dir)`.
 pub fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, FoundationError> {
     let canonical_root = std::fs::canonicalize(root_dir).map_err(|err| {
-        FoundationError::InvalidInput(format!(
-            "传输根目录不可访问 ({}): {err}",
-            root_dir.display()
-        ))
+        tracing::warn!(
+            root_dir = %root_dir.display(),
+            error = %err,
+            "Transfer root directory is not accessible"
+        );
+        FoundationError::InvalidInput("传输根目录不可访问".to_string())
     })?;
     if !canonical_root.is_dir() {
-        return Err(FoundationError::InvalidInput(format!(
-            "传输根目录必须是有效目录: {}",
-            root_dir.display()
-        )));
+        tracing::warn!(
+            root_dir = %root_dir.display(),
+            "Transfer root path is not a directory"
+        );
+        return Err(FoundationError::InvalidInput(
+            "传输根目录必须是有效目录".to_string(),
+        ));
     }
 
     let segments = parse_clean_relative_segments(rel_path)?;
@@ -434,9 +439,13 @@ pub fn resolve_safe_path(root_dir: &Path, rel_path: &str) -> Result<PathBuf, Fou
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
             Err(err) => {
-                return Err(FoundationError::Io(format!(
-                    "读取路径元数据失败 ({rel_path}): {err}"
-                )));
+                tracing::warn!(
+                    candidate = %candidate.display(),
+                    rel_path = %rel_path,
+                    error = %err,
+                    "Failed to inspect path metadata"
+                );
+                return Err(FoundationError::Io("读取目标路径元数据失败".to_string()));
             }
         }
     }
@@ -609,15 +618,23 @@ mod win_confined {
         let handle = unsafe { std::fs::File::from_raw_handle(raw) };
         let meta = handle.metadata()?;
         if reject_reparse && is_symlink_or_reparse(&meta) {
+            tracing::warn!(
+                path = %path.display(),
+                "Rejected directory symlink or reparse point"
+            );
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("检测到目录符号链接或重解析点，已拒绝: {}", path.display()),
+                "检测到目录符号链接或重解析点，已拒绝",
             ));
         }
         if !meta.is_dir() {
+            tracing::debug!(
+                path = %path.display(),
+                "Expected directory handle, found non-directory"
+            );
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("目标路径不是目录: {}", path.display()),
+                "目标路径不是目录",
             ));
         }
         let final_path = final_path_by_handle(&handle)
@@ -809,28 +826,54 @@ mod win_confined {
         parent_dir_path: &Path,
         expected_name: &str,
     ) -> Result<std::fs::Metadata, FoundationError> {
-        let meta = file.metadata()?;
+        let meta = file.metadata().map_err(|err| {
+            tracing::warn!(
+                parent_dir = %parent_dir_path.display(),
+                expected_name = %expected_name,
+                error = %err,
+                "Failed to query file handle metadata"
+            );
+            FoundationError::Io("无法解析或校验目标文件句柄".to_string())
+        })?;
         if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            tracing::warn!(
+                parent_dir = %parent_dir_path.display(),
+                expected_name = %expected_name,
+                "Refused symlink, reparse point, or non-regular file handle"
+            );
             return Err(FoundationError::InvalidInput(
-                "打开的文件句柄指向符号链接、重解析点或非普通文件，已拒绝操作".to_string(),
+                "拒绝访问符号链接或越界目标路径".to_string(),
             ));
         }
         let final_path = final_path_by_handle(file)?;
         if !final_path.starts_with(canonical_root) {
-            return Err(FoundationError::InvalidInput(format!(
-                "打开句柄的真实路径越界传输根目录: {}",
-                final_path.display()
-            )));
+            tracing::warn!(
+                final_path = %final_path.display(),
+                canonical_root = %canonical_root.display(),
+                "Opened file handle escaped canonical root"
+            );
+            return Err(FoundationError::InvalidInput(
+                "拒绝访问符号链接或越界目标路径".to_string(),
+            ));
         }
         if final_path.parent() != Some(parent_dir_path) {
-            return Err(FoundationError::InvalidInput(format!(
-                "打开句柄的父目录与已验证锚定目录不一致，疑似并发替换: {}",
-                final_path.display()
-            )));
+            tracing::warn!(
+                final_path = %final_path.display(),
+                parent_dir = %parent_dir_path.display(),
+                "Opened file handle parent diverged from anchored directory"
+            );
+            return Err(FoundationError::InvalidInput(
+                "无法解析或校验目标文件句柄".to_string(),
+            ));
         }
         if final_path.file_name() != Some(OsStr::new(expected_name)) {
+            tracing::warn!(
+                final_path = %final_path.display(),
+                expected_name = %expected_name,
+                "Opened file handle leaf name diverged from expected target"
+            );
             return Err(FoundationError::InvalidInput(
-                "打开句柄对应的文件名与目标不一致，疑似并发替换".to_string(),
+                "无法解析或校验目标文件句柄".to_string(),
             ));
         }
         Ok(meta)
@@ -989,11 +1032,13 @@ mod unix_confined {
         // SAFETY: `c_root` is a valid NUL-terminated C string.
         let fd = unsafe { open(c_root.as_ptr(), flags) };
         if fd < 0 {
-            return Err(FoundationError::Io(format!(
-                "无法锚定打开传输根目录 ({}): {}",
-                canonical_root.display(),
-                std::io::Error::last_os_error()
-            )));
+            let err = std::io::Error::last_os_error();
+            tracing::warn!(
+                canonical_root = %canonical_root.display(),
+                error = %err,
+                "Failed to anchor transfer root dirfd"
+            );
+            return Err(FoundationError::Io("无法锚定打开传输根目录".to_string()));
         }
         // SAFETY: `fd` is a newly opened valid file descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -1011,7 +1056,8 @@ mod unix_confined {
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(FoundationError::Io(format!("创建目标目录失败 ({seg}): {err}")));
+                    tracing::warn!(seg = %seg, error = %err, "mkdirat failed");
+                    return Err(FoundationError::Io(format!("创建目标目录失败: {seg}")));
                 }
             }
         }
@@ -1020,13 +1066,14 @@ mod unix_confined {
         let fd = unsafe { openat(parent.as_raw_fd(), c_seg.as_ptr(), flags) };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
+            tracing::warn!(seg = %seg, error = %err, "openat child dirfd failed");
             if err.raw_os_error() == Some(ELOOP) {
-                return Err(FoundationError::InvalidInput(format!(
-                    "目录路径包含符号链接，已拒绝: {seg}"
-                )));
+                return Err(FoundationError::InvalidInput(
+                    "拒绝访问符号链接或越界目标路径".to_string(),
+                ));
             }
             return Err(FoundationError::InvalidInput(format!(
-                "安全打开子目录失败 ({seg}): {err}"
+                "安全打开子目录失败: {seg}"
             )));
         }
         // SAFETY: `fd` is a newly opened valid directory file descriptor.
@@ -1158,12 +1205,19 @@ impl ConfinedDir {
         {
             let (root_handle, root_final) =
                 win_confined::open_dir_handle_pinned(canonical_root, false).map_err(|err| {
-                    FoundationError::InvalidInput(format!(
-                        "无法锚定打开传输根目录 ({}): {err}",
-                        canonical_root.display()
-                    ))
+                    tracing::warn!(
+                        canonical_root = %canonical_root.display(),
+                        error = %err,
+                        "Failed to pin transfer root directory handle"
+                    );
+                    FoundationError::InvalidInput("无法锚定打开传输根目录".to_string())
                 })?;
             if root_final != canonical_root {
+                tracing::warn!(
+                    canonical_root = %canonical_root.display(),
+                    root_final = %root_final.display(),
+                    "Transfer root handle canonical path mismatch"
+                );
                 return Err(FoundationError::InvalidInput(
                     "传输根目录句柄规范路径不匹配".to_string(),
                 ));
@@ -1182,20 +1236,40 @@ impl ConfinedDir {
                                 Ok(()) => {}
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                                 Err(e) => {
+                                    tracing::warn!(
+                                        next_path = %next_path.display(),
+                                        error = %e,
+                                        "Failed to create confined subdirectory"
+                                    );
                                     return Err(FoundationError::Io(format!(
-                                        "创建目标目录失败 ({seg}): {e}"
+                                        "创建目标目录失败: {seg}"
                                     )));
                                 }
                             }
                             win_confined::open_dir_handle_pinned(&next_path, true).map_err(|e| {
+                                tracing::warn!(
+                                    next_path = %next_path.display(),
+                                    error = %e,
+                                    "Failed to pin newly created subdirectory"
+                                );
                                 FoundationError::InvalidInput(format!(
-                                    "创建目录后锚定校验失败 ({seg}): {e}"
+                                    "创建目录后锚定校验失败: {seg}"
                                 ))
                             })?
                         }
                         Err(err) => {
+                            tracing::warn!(
+                                next_path = %next_path.display(),
+                                error = %err,
+                                "Failed to pin confined subdirectory"
+                            );
+                            if err.kind() == std::io::ErrorKind::InvalidInput {
+                                return Err(FoundationError::InvalidInput(
+                                    "拒绝访问符号链接或越界目标路径".to_string(),
+                                ));
+                            }
                             return Err(FoundationError::InvalidInput(format!(
-                                "锚定打开子目录失败 ({seg}): {err}"
+                                "锚定打开子目录失败: {seg}"
                             )));
                         }
                     };
@@ -1245,26 +1319,48 @@ impl ConfinedDir {
         #[cfg(windows)]
         {
             let candidate = self.dir_path.join(leaf_name);
-            let Some(handle) = win_confined::open_existing_node_no_follow(&candidate)
-                .map_err(|e| FoundationError::Io(format!("校验节点元数据失败: {e}")))?
+            let Some(handle) = win_confined::open_existing_node_no_follow(&candidate).map_err(
+                |e| {
+                    tracing::warn!(
+                        candidate = %candidate.display(),
+                        error = %e,
+                        "Failed to inspect existing leaf node"
+                    );
+                    FoundationError::Io("校验节点元数据失败".to_string())
+                },
+            )?
             else {
                 return Ok(None);
             };
-            let meta = handle.metadata()?;
+            let meta = handle.metadata().map_err(|e| {
+                tracing::warn!(
+                    candidate = %candidate.display(),
+                    error = %e,
+                    "Failed to stat existing leaf node"
+                );
+                FoundationError::Io("无法解析或校验目标文件句柄".to_string())
+            })?;
             if is_symlink_or_reparse(&meta) {
-                return Err(FoundationError::InvalidInput(format!(
-                    "检测到符号链接或重解析点，已拒绝访问: {}",
-                    candidate.display()
-                )));
+                tracing::warn!(
+                    candidate = %candidate.display(),
+                    "Refused symlink or reparse point at existing leaf"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "拒绝访问符号链接或越界目标路径".to_string(),
+                ));
             }
             let final_path = final_path_by_handle(&handle)?;
             if !final_path.starts_with(&self.canonical_root)
                 || final_path.parent() != Some(self.dir_path.as_path())
             {
-                return Err(FoundationError::InvalidInput(format!(
-                    "目标节点句柄规范路径越界 root_dir: {}",
-                    final_path.display()
-                )));
+                tracing::warn!(
+                    final_path = %final_path.display(),
+                    canonical_root = %self.canonical_root.display(),
+                    "Existing leaf handle escaped canonical root"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "拒绝访问符号链接或越界目标路径".to_string(),
+                ));
             }
             Ok(Some(final_path))
         }
@@ -1273,23 +1369,47 @@ impl ConfinedDir {
         {
             match unix_confined::open_file_at(&self.dir_fd, leaf_name, true, false, false) {
                 Ok(file) => {
-                    let meta = file.metadata()?;
+                    let meta = file.metadata().map_err(|err| {
+                        tracing::warn!(
+                            dir_path = %self.dir_path.display(),
+                            leaf_name = %leaf_name,
+                            error = %err,
+                            "Failed to stat existing leaf node"
+                        );
+                        FoundationError::Io("无法解析或校验目标文件句柄".to_string())
+                    })?;
                     if is_symlink_or_reparse(&meta) {
-                        return Err(FoundationError::InvalidInput(format!(
-                            "检测到符号链接，已拒绝访问: {leaf_name}"
-                        )));
+                        tracing::warn!(
+                            dir_path = %self.dir_path.display(),
+                            leaf_name = %leaf_name,
+                            "Refused symlink at existing leaf"
+                        );
+                        return Err(FoundationError::InvalidInput(
+                            "拒绝访问符号链接或越界目标路径".to_string(),
+                        ));
                     }
                     Ok(Some(self.dir_path.join(leaf_name)))
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(err) if err.raw_os_error() == Some(unix_confined::ELOOP) => {
-                    Err(FoundationError::InvalidInput(format!(
-                        "检测到符号链接，已拒绝访问: {leaf_name}"
-                    )))
+                    tracing::warn!(
+                        dir_path = %self.dir_path.display(),
+                        leaf_name = %leaf_name,
+                        "Refused symlink at existing leaf (ELOOP)"
+                    );
+                    Err(FoundationError::InvalidInput(
+                        "拒绝访问符号链接或越界目标路径".to_string(),
+                    ))
                 }
-                Err(err) => Err(FoundationError::Io(format!(
-                    "校验节点元数据失败 ({leaf_name}): {err}"
-                ))),
+                Err(err) => {
+                    tracing::warn!(
+                        dir_path = %self.dir_path.display(),
+                        leaf_name = %leaf_name,
+                        error = %err,
+                        "Failed to inspect existing leaf node"
+                    );
+                    Err(FoundationError::Io("校验节点元数据失败".to_string()))
+                }
             }
         }
     }
@@ -1304,38 +1424,66 @@ impl ConfinedDir {
         #[cfg(windows)]
         {
             let candidate = self.dir_path.join(dst_name);
-            let Some(handle) = win_confined::open_existing_node_no_follow(&candidate)
-                .map_err(|e| FoundationError::Io(format!("校验落盘目标失败: {e}")))?
+            let Some(handle) = win_confined::open_existing_node_no_follow(&candidate).map_err(
+                |e| {
+                    tracing::warn!(
+                        candidate = %candidate.display(),
+                        error = %e,
+                        "Failed to inspect commit target"
+                    );
+                    FoundationError::Io("校验落盘目标失败".to_string())
+                },
+            )?
             else {
                 return Ok(());
             };
-            let meta = handle.metadata()?;
+            let meta = handle.metadata().map_err(|e| {
+                tracing::warn!(
+                    candidate = %candidate.display(),
+                    error = %e,
+                    "Failed to stat commit target"
+                );
+                FoundationError::Io("无法解析或校验目标文件句柄".to_string())
+            })?;
             if is_symlink_or_reparse(&meta) {
-                return Err(FoundationError::InvalidInput(format!(
-                    "拒绝替换符号链接或重解析点目标: {}",
-                    candidate.display()
-                )));
+                tracing::warn!(
+                    candidate = %candidate.display(),
+                    "Refused replacing symlink or reparse point commit target"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "拒绝访问符号链接或越界目标路径".to_string(),
+                ));
             }
             if meta.is_dir() {
-                return Err(FoundationError::InvalidInput(format!(
-                    "落盘目标是目录，拒绝覆盖: {}",
-                    candidate.display()
-                )));
+                tracing::warn!(
+                    candidate = %candidate.display(),
+                    "Refused overwriting directory commit target"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "落盘目标是目录，拒绝覆盖".to_string(),
+                ));
             }
             let final_path = final_path_by_handle(&handle)?;
             if !final_path.starts_with(&self.canonical_root)
                 || final_path.parent() != Some(self.dir_path.as_path())
             {
-                return Err(FoundationError::InvalidInput(format!(
-                    "落盘目标句柄越界传输根目录: {}",
-                    final_path.display()
-                )));
+                tracing::warn!(
+                    final_path = %final_path.display(),
+                    canonical_root = %self.canonical_root.display(),
+                    "Commit target handle escaped canonical root"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "拒绝访问符号链接或越界目标路径".to_string(),
+                ));
             }
             if reject_existing {
-                return Err(FoundationError::InvalidInput(format!(
-                    "落盘目标文件已存在，拒绝覆盖: {}",
-                    candidate.display()
-                )));
+                tracing::debug!(
+                    candidate = %candidate.display(),
+                    "Refused overwriting existing commit target"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "落盘目标文件已存在，拒绝覆盖".to_string(),
+                ));
             }
             Ok(())
         }
@@ -1344,33 +1492,57 @@ impl ConfinedDir {
         {
             match unix_confined::open_file_at(&self.dir_fd, dst_name, true, false, false) {
                 Ok(file) => {
-                    let meta = file.metadata()?;
+                    let meta = file.metadata().map_err(|err| {
+                        tracing::warn!(
+                            dir_path = %self.dir_path.display(),
+                            dst_name = %dst_name,
+                            error = %err,
+                            "Failed to stat commit target"
+                        );
+                        FoundationError::Io("无法解析或校验目标文件句柄".to_string())
+                    })?;
                     if is_symlink_or_reparse(&meta) {
-                        return Err(FoundationError::InvalidInput(format!(
-                            "拒绝替换符号链接目标: {dst_name}"
-                        )));
+                        tracing::warn!(
+                            dir_path = %self.dir_path.display(),
+                            dst_name = %dst_name,
+                            "Refused replacing symlink commit target"
+                        );
+                        return Err(FoundationError::InvalidInput(
+                            "拒绝访问符号链接或越界目标路径".to_string(),
+                        ));
                     }
                     if meta.is_dir() {
-                        return Err(FoundationError::InvalidInput(format!(
-                            "落盘目标是目录，拒绝覆盖: {dst_name}"
-                        )));
+                        return Err(FoundationError::InvalidInput(
+                            "落盘目标是目录，拒绝覆盖".to_string(),
+                        ));
                     }
                     if reject_existing {
-                        return Err(FoundationError::InvalidInput(format!(
-                            "落盘目标文件已存在，拒绝覆盖: {dst_name}"
-                        )));
+                        return Err(FoundationError::InvalidInput(
+                            "落盘目标文件已存在，拒绝覆盖".to_string(),
+                        ));
                     }
                     Ok(())
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(err) if err.raw_os_error() == Some(unix_confined::ELOOP) => {
-                    Err(FoundationError::InvalidInput(format!(
-                        "拒绝替换符号链接目标: {dst_name}"
-                    )))
+                    tracing::warn!(
+                        dir_path = %self.dir_path.display(),
+                        dst_name = %dst_name,
+                        "Refused replacing symlink commit target (ELOOP)"
+                    );
+                    Err(FoundationError::InvalidInput(
+                        "拒绝访问符号链接或越界目标路径".to_string(),
+                    ))
                 }
-                Err(err) => Err(FoundationError::Io(format!(
-                    "校验落盘目标失败 ({dst_name}): {err}"
-                ))),
+                Err(err) => {
+                    tracing::warn!(
+                        dir_path = %self.dir_path.display(),
+                        dst_name = %dst_name,
+                        error = %err,
+                        "Failed to inspect commit target"
+                    );
+                    Err(FoundationError::Io("校验落盘目标失败".to_string()))
+                }
             }
         }
     }
@@ -1406,13 +1578,25 @@ impl ConfinedDir {
             opts.custom_flags(win_confined::FILE_FLAG_OPEN_REPARSE_POINT);
 
             let std_file = opts.open(&target_path).map_err(|err| {
-                if err.kind() == std::io::ErrorKind::AlreadyExists {
-                    FoundationError::InvalidInput(format!(
-                        "暂存文件已存在，拒绝覆盖或截断: {}",
-                        target_path.display()
-                    ))
-                } else {
-                    FoundationError::Io(format!("安全打开文件失败 ({}): {err}", target_path.display()))
+                tracing::warn!(
+                    target_path = %target_path.display(),
+                    error = %err,
+                    kind = ?err.kind(),
+                    "Confined file open failed on Windows"
+                );
+                match err.kind() {
+                    std::io::ErrorKind::AlreadyExists => FoundationError::InvalidInput(
+                        "目标文件已存在，拒绝覆盖或截断".to_string(),
+                    ),
+                    std::io::ErrorKind::NotFound => {
+                        FoundationError::Io("打开目标文件失败：文件不存在".to_string())
+                    }
+                    std::io::ErrorKind::PermissionDenied => FoundationError::Io(
+                        "打开目标文件失败：文件不可访问或类型不受支持".to_string(),
+                    ),
+                    _ => FoundationError::Io(
+                        "打开目标文件失败：文件不存在、不可访问或类型不受支持".to_string(),
+                    ),
                 }
             })?;
 
@@ -1436,23 +1620,62 @@ impl ConfinedDir {
             let std_file =
                 unix_confined::open_file_at(&self.dir_fd, file_name, read, write, create_new)
                     .map_err(|err| {
+                        tracing::warn!(
+                            dir_path = %self.dir_path.display(),
+                            file_name = %file_name,
+                            error = %err,
+                            kind = ?err.kind(),
+                            "Confined file open failed on Unix"
+                        );
                         if err.kind() == std::io::ErrorKind::AlreadyExists {
-                            FoundationError::InvalidInput(format!(
-                                "暂存文件已存在，拒绝覆盖或截断: {file_name}"
-                            ))
+                            FoundationError::InvalidInput(
+                                "目标文件已存在，拒绝覆盖或截断".to_string(),
+                            )
                         } else if err.raw_os_error() == Some(unix_confined::ELOOP) {
-                            FoundationError::InvalidInput(format!(
-                                "检测到符号链接，已拒绝打开文件: {file_name}"
-                            ))
+                            FoundationError::InvalidInput(
+                                "拒绝访问符号链接或越界目标路径".to_string(),
+                            )
+                        } else if err.kind() == std::io::ErrorKind::NotFound {
+                            FoundationError::Io("打开目标文件失败：文件不存在".to_string())
+                        } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+                            FoundationError::Io(
+                                "打开目标文件失败：文件不可访问或类型不受支持".to_string(),
+                            )
                         } else {
-                            FoundationError::Io(format!("安全打开文件失败 ({file_name}): {err}"))
+                            FoundationError::Io(
+                                "打开目标文件失败：文件不存在、不可访问或类型不受支持".to_string(),
+                            )
                         }
                     })?;
-            let meta = std_file.metadata()?;
-            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            let meta = std_file.metadata().map_err(|err| {
+                tracing::warn!(
+                    dir_path = %self.dir_path.display(),
+                    file_name = %file_name,
+                    error = %err,
+                    "Failed to stat confined file handle on Unix"
+                );
+                FoundationError::Io("无法解析或校验目标文件句柄".to_string())
+            })?;
+            if is_symlink_or_reparse(&meta) {
                 drop(std_file);
+                tracing::warn!(
+                    dir_path = %self.dir_path.display(),
+                    file_name = %file_name,
+                    "Refused symlink file handle on Unix"
+                );
                 return Err(FoundationError::InvalidInput(
-                    "打开的文件句柄指向符号链接或非普通文件，已拒绝操作".to_string(),
+                    "拒绝访问符号链接或越界目标路径".to_string(),
+                ));
+            }
+            if !meta.is_file() {
+                drop(std_file);
+                tracing::warn!(
+                    dir_path = %self.dir_path.display(),
+                    file_name = %file_name,
+                    "Refused non-regular file handle on Unix"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "打开目标文件失败：目标不是普通文件".to_string(),
                 ));
             }
             Ok((std_file, meta))
@@ -1491,10 +1714,14 @@ impl ConfinedDir {
             if !committed_path.starts_with(&dst_dir.canonical_root)
                 || committed_path.parent() != Some(dst_dir.dir_path.as_path())
             {
-                return Err(FoundationError::InvalidInput(format!(
-                    "原子提交后句柄路径校验异常: {}",
-                    committed_path.display()
-                )));
+                tracing::warn!(
+                    committed_path = %committed_path.display(),
+                    canonical_root = %dst_dir.canonical_root.display(),
+                    "Post-rename handle path verification failed"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "原子提交后句柄路径校验异常".to_string(),
+                ));
             }
             drop(src_file);
             Ok(())
@@ -1571,15 +1798,17 @@ impl ConfinedDir {
             let target_path = self.dir_path.join(file_name);
             let Some(handle) =
                 win_confined::open_for_handle_delete(&target_path).map_err(|err| {
+                    tracing::warn!(
+                        target_path = %target_path.display(),
+                        error = %err,
+                        "Failed to open handle for confined file removal"
+                    );
                     if err.kind() == std::io::ErrorKind::PermissionDenied {
-                        FoundationError::InvalidInput(format!(
-                            "拒绝清理重解析点、目录或受限节点 ({file_name}): {err}"
-                        ))
+                        FoundationError::InvalidInput(
+                            "拒绝清理重解析点、目录或受限节点".to_string(),
+                        )
                     } else {
-                        FoundationError::Io(format!(
-                            "打开待清理文件句柄失败 ({}): {err}",
-                            target_path.display()
-                        ))
+                        FoundationError::Io("打开待清理文件句柄失败".to_string())
                     }
                 })?
             else {
@@ -1592,10 +1821,12 @@ impl ConfinedDir {
                 file_name,
             )?;
             win_confined::mark_handle_for_deletion(&handle).map_err(|err| {
-                FoundationError::Io(format!(
-                    "通过句柄标记删除文件失败 ({}): {err}",
-                    target_path.display()
-                ))
+                tracing::warn!(
+                    target_path = %target_path.display(),
+                    error = %err,
+                    "Failed to mark confined file handle for deletion"
+                );
+                FoundationError::Io("通过句柄标记删除文件失败".to_string())
             })?;
             drop(handle);
             Ok(true)
@@ -1690,10 +1921,13 @@ fn verify_components_no_reparse_under_root(
         match std::fs::symlink_metadata(&candidate) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(FoundationError::InvalidInput(format!(
-                        "检测到符号链接或重解析点，已拒绝操作: {}",
-                        candidate.display()
-                    )));
+                    tracing::warn!(
+                        candidate = %candidate.display(),
+                        "Rejected symlink or reparse point during component verification"
+                    );
+                    return Err(FoundationError::InvalidInput(
+                        "拒绝访问符号链接或越界目标路径".to_string(),
+                    ));
                 }
                 if meta.is_dir() {
                     existing_dirs += 1;
@@ -1741,10 +1975,12 @@ fn final_path_by_handle(file: &std::fs::File) -> Result<PathBuf, FoundationError
             GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, FLAGS)
         };
         if needed == 0 {
-            return Err(FoundationError::Io(format!(
-                "查询打开句柄规范路径失败: {}",
-                std::io::Error::last_os_error()
-            )));
+            let err = std::io::Error::last_os_error();
+            tracing::warn!(
+                error = %err,
+                "GetFinalPathNameByHandleW failed"
+            );
+            return Err(FoundationError::Io("无法解析或校验目标文件句柄".to_string()));
         }
         if (needed as usize) < buf.len() {
             return Ok(PathBuf::from(OsString::from_wide(&buf[..needed as usize])));
@@ -1811,10 +2047,14 @@ fn verify_open_handle_confined(
     {
         let final_path = final_path_by_handle(file)?;
         if !final_path.starts_with(canonical_root) {
-            return Err(FoundationError::InvalidInput(format!(
-                "打开句柄的真实路径越界传输根目录: {}",
-                final_path.display()
-            )));
+            tracing::warn!(
+                final_path = %final_path.display(),
+                canonical_root = %canonical_root.display(),
+                "Opened handle path escaped canonical root"
+            );
+            return Err(FoundationError::InvalidInput(
+                "拒绝访问符号链接或越界目标路径".to_string(),
+            ));
         }
         if let Some(expected_name) = expected_path.file_name() {
             if final_path.file_name() != Some(expected_name) {
@@ -2014,10 +2254,13 @@ fn ensure_not_symlink(path: &Path) -> Result<(), FoundationError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err(FoundationError::InvalidInput(format!(
-                    "拒绝操作符号链接或重解析点目标: {}",
-                    path.display()
-                )));
+                tracing::warn!(
+                    path = %path.display(),
+                    "Refused symlink or reparse point target"
+                );
+                return Err(FoundationError::InvalidInput(
+                    "拒绝访问符号链接或越界目标路径".to_string(),
+                ));
             }
             Ok(())
         }
@@ -2391,7 +2634,11 @@ fn read_meta_json_confined<T: for<'de> Deserialize<'de>>(
 
     let (mut file, _meta) = match parent_dir.open_file(&meta_name, true, false, false) {
         Ok(pair) => pair,
-        Err(FoundationError::Io(msg)) if msg.contains("NotFound") => return Ok(None),
+        Err(FoundationError::Io(msg))
+            if msg == "打开目标文件失败：文件不存在" || msg.contains("NotFound") =>
+        {
+            return Ok(None)
+        }
         Err(err) => return Err(err),
     };
     let mut buf = Vec::new();
@@ -2499,10 +2746,12 @@ pub async fn list_safe_dir(
 
     tokio::task::spawn_blocking(move || {
         let canonical_root = std::fs::canonicalize(&root_owned).map_err(|err| {
-            FoundationError::InvalidInput(format!(
-                "传输根目录不可访问 ({}): {err}",
-                root_owned.display()
-            ))
+            tracing::warn!(
+                root_dir = %root_owned.display(),
+                error = %err,
+                "Transfer root directory is inaccessible during list_safe_dir"
+            );
+            FoundationError::InvalidInput("传输根目录不可访问".to_string())
         })?;
         let segments = parse_clean_relative_segments(&rel_owned)?;
         let anchored = ConfinedDir::open_under_root(&canonical_root, &segments, false)?;
@@ -3160,16 +3409,21 @@ impl TransferManager {
         }
 
         let canonical_root = std::fs::canonicalize(&self.config.root_dir).map_err(|err| {
-            FoundationError::InvalidInput(format!(
-                "传输根目录不可访问 ({}): {err}",
-                self.config.root_dir.display()
-            ))
+            tracing::warn!(
+                root_dir = %self.config.root_dir.display(),
+                error = %err,
+                "Transfer root directory is inaccessible during authorize_restart_resume"
+            );
+            FoundationError::InvalidInput("传输根目录不可访问".to_string())
         })?;
         if !canonical_root.is_dir() {
-            return Err(FoundationError::InvalidInput(format!(
-                "传输根目录必须是有效目录: {}",
-                self.config.root_dir.display()
-            )));
+            tracing::warn!(
+                root_dir = %self.config.root_dir.display(),
+                "Transfer root path is not a directory during authorize_restart_resume"
+            );
+            return Err(FoundationError::InvalidInput(
+                "传输根目录必须是有效目录".to_string(),
+            ));
         }
 
         let Some((_meta_path, persisted)) =
@@ -3179,6 +3433,12 @@ impl TransferManager {
                 "未找到传输任务 {transfer_id} 对应的持久化 .lp.part.meta 续传元数据"
             )));
         };
+
+        if persisted.source_kind.is_none() {
+            return Err(FoundationError::InvalidInput(
+                "断点续传元数据缺少受信任的来源类型 (source_kind)，拒绝恢复".to_string(),
+            ));
+        }
 
         if persisted.direction != TransferDirection::Upload {
             return Err(FoundationError::InvalidInput(format!(
@@ -4310,8 +4570,13 @@ impl TransferManager {
         let mut desired_resume_offset = if in_memory_paused {
             in_memory_offset
         } else if let Some(ref pm) = persisted_meta {
+            let Some(saved_source_kind) = pm.source_kind else {
+                return Err(FoundationError::InvalidInput(
+                    "断点续传元数据缺少受信任的来源类型 (source_kind)，拒绝恢复".to_string(),
+                ));
+            };
             if pm.transfer_id != req.transfer_id
-                || pm.source_kind.is_some_and(|saved| saved != req.source_kind)
+                || saved_source_kind != req.source_kind
                 || pm.file_name != file_name
                 || pm.remote_dir != clean_remote_dir
                 || pm.total_bytes != total_bytes
@@ -4893,8 +5158,13 @@ impl TransferManager {
                         req.transfer_id
                     )));
                 };
+                let Some(saved_source_kind) = pm.source_kind else {
+                    return Err(FoundationError::InvalidInput(
+                        "断点续传元数据缺少受信任的来源类型 (source_kind)，拒绝恢复".to_string(),
+                    ));
+                };
                 if pm.transfer_id != req.transfer_id
-                    || pm.source_kind.is_some_and(|saved| saved != req.source_kind)
+                    || saved_source_kind != req.source_kind
                     || pm.remote_file_name != clean_remote_name
                     || pm.remote_dir != clean_remote_dir
                     || pm.local_rel_path != dest_rel
@@ -5620,7 +5890,7 @@ impl FileTransferModule {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id: Uuid::nil(),
-                        message: err.to_string(),
+                        message: sanitize_wire_transfer_error(&err),
                     }))
                     .await;
             }
@@ -5677,7 +5947,14 @@ impl FileTransferModule {
         let clean_name = match validate_file_name(&file_name) {
             Ok(name) => name,
             Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -5685,7 +5962,14 @@ impl FileTransferModule {
         let normalized_remote_dir = match normalize_relative_wire_path(&remote_dir) {
             Ok(dir) => dir,
             Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -5718,7 +6002,14 @@ impl FileTransferModule {
             ) {
                 Ok(found) => found,
                 Err(err) => {
-                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -5730,7 +6021,14 @@ impl FileTransferModule {
                 source_kind,
                 &clean_name,
             ) {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
             None
@@ -5751,12 +6049,18 @@ impl FileTransferModule {
                 return;
             }
             Err(err) => {
+                tracing::warn!(
+                    transfer_id = %transfer_id,
+                    root_dir = %root_dir.display(),
+                    error = %err,
+                    "Transfer root inaccessible in handle_start_upload"
+                );
                 send_accept_rejected(
                     tx,
                     transfer_id,
                     0,
                     None,
-                    format!("传输根目录不可访问: {err}"),
+                    "传输根目录不可访问".to_string(),
                 )
                 .await;
                 return;
@@ -5765,7 +6069,14 @@ impl FileTransferModule {
 
         // Pre-validate existing directory components (catches symlinks/junctions before permit/mkdir).
         if let Err(err) = resolve_safe_path(root_dir, &remote_dir) {
-            send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+            send_accept_rejected(
+                tx,
+                transfer_id,
+                0,
+                None,
+                sanitize_wire_transfer_error(&err),
+            )
+            .await;
             return;
         }
 
@@ -5773,7 +6084,14 @@ impl FileTransferModule {
         let permit = match self.manager.try_acquire_concurrency_permit() {
             Ok(p) => p,
             Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -5783,7 +6101,14 @@ impl FileTransferModule {
             Ok(d) => d,
             Err(err) => {
                 drop(permit);
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -5840,7 +6165,14 @@ impl FileTransferModule {
                     }
                     Err(err) => {
                         drop(permit);
-                        send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                        send_accept_rejected(
+                            tx,
+                            transfer_id,
+                            0,
+                            None,
+                            sanitize_wire_transfer_error(&err),
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -5849,7 +6181,14 @@ impl FileTransferModule {
                         Ok(rel) => rel,
                         Err(err) => {
                             drop(permit);
-                            send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                            send_accept_rejected(
+                                tx,
+                                transfer_id,
+                                0,
+                                None,
+                                sanitize_wire_transfer_error(&err),
+                            )
+                            .await;
                             return;
                         }
                     };
@@ -5875,13 +6214,28 @@ impl FileTransferModule {
                     .await;
                     return;
                 };
+                let Some(saved_source_kind) = persisted.source_kind else {
+                    drop(permit);
+                    let err = FoundationError::InvalidInput(
+                        "断点续传元数据缺少受信任的来源类型 (source_kind)，拒绝恢复".to_string(),
+                    );
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
+                    return;
+                };
                 if persisted.transfer_id != transfer_id
                     || !verify_spki_sha256_constant_time(
                         &persisted.owner_spki_sha256,
                         &caller_owner.owner_spki_sha256,
                     )
                     || persisted.direction != TransferDirection::Upload
-                    || persisted.source_kind.is_some_and(|saved| saved != source_kind)
+                    || saved_source_kind != source_kind
                     || persisted.file_name != clean_name
                     || persisted.remote_dir != normalized_remote_dir
                     || persisted.wire_rel_path != candidate_wire_rel
@@ -5942,7 +6296,14 @@ impl FileTransferModule {
                 }
                 Err(err) => {
                     drop(permit);
-                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
                     return;
                 }
             };
@@ -5968,7 +6329,14 @@ impl FileTransferModule {
             .and_then(|_| ensure_not_symlink(&part_path))
         {
             drop(permit);
-            send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+            send_accept_rejected(
+                tx,
+                transfer_id,
+                0,
+                None,
+                sanitize_wire_transfer_error(&err),
+            )
+            .await;
             return;
         }
 
@@ -5976,7 +6344,14 @@ impl FileTransferModule {
             Ok(rel) => rel,
             Err(err) => {
                 drop(permit);
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -6016,7 +6391,14 @@ impl FileTransferModule {
             Ok(pair) => pair,
             Err(err) => {
                 drop(permit);
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -6038,7 +6420,14 @@ impl FileTransferModule {
                             err.to_string(),
                         );
                         drop(permit);
-                        send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                        send_accept_rejected(
+                            tx,
+                            transfer_id,
+                            0,
+                            None,
+                            sanitize_wire_transfer_error(&err),
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -6093,8 +6482,14 @@ impl FileTransferModule {
                         );
                     }
                     drop(permit);
-                    send_accept_rejected(tx, transfer_id, existing_len, None, err.to_string())
-                        .await;
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        existing_len,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
                     return;
                 }
             };
@@ -6112,7 +6507,14 @@ impl FileTransferModule {
                             err.to_string(),
                         );
                         drop(permit);
-                        send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                        send_accept_rejected(
+                            tx,
+                            transfer_id,
+                            0,
+                            None,
+                            sanitize_wire_transfer_error(&err),
+                        )
+                        .await;
                         return;
                     }
                 };
@@ -6189,7 +6591,14 @@ impl FileTransferModule {
                 err.to_string(),
             );
             drop(permit);
-            send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+            send_accept_rejected(
+                tx,
+                transfer_id,
+                0,
+                None,
+                sanitize_wire_transfer_error(&err),
+            )
+            .await;
             return;
         }
 
@@ -6286,7 +6695,14 @@ impl FileTransferModule {
         let clean_name = match validate_file_name(&file_name) {
             Ok(name) => name,
             Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -6294,7 +6710,14 @@ impl FileTransferModule {
         let normalized_remote_dir = match normalize_relative_wire_path(&remote_dir) {
             Ok(dir) => dir,
             Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -6395,7 +6818,14 @@ impl FileTransferModule {
         let (is_in_memory_resume, offered_local_path) = match resume_check {
             Ok(v) => v,
             Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -6436,6 +6866,11 @@ impl FileTransferModule {
             let canonical_parent = match std::fs::canonicalize(parent_dir) {
                 Ok(p) if p.is_dir() => p,
                 Ok(_) => {
+                    tracing::warn!(
+                        transfer_id = %transfer_id,
+                        parent_dir = %parent_dir.display(),
+                        "Offered clipboard file parent path is not a directory"
+                    );
                     send_accept_rejected(
                         tx,
                         transfer_id,
@@ -6447,12 +6882,18 @@ impl FileTransferModule {
                     return;
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        transfer_id = %transfer_id,
+                        parent_dir = %parent_dir.display(),
+                        error = %err,
+                        "Offered clipboard file parent directory is inaccessible"
+                    );
                     send_accept_rejected(
                         tx,
                         transfer_id,
                         0,
                         None,
-                        format!("剪贴板通告源父目录不可访问: {err}"),
+                        "剪贴板通告源父目录不可访问".to_string(),
                     )
                     .await;
                     return;
@@ -6480,7 +6921,14 @@ impl FileTransferModule {
             let resolved_file = match resolve_safe_path(root_dir, &rel_path) {
                 Ok(p) => p,
                 Err(err) => {
-                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
                     return;
                 }
             };
@@ -6488,7 +6936,14 @@ impl FileTransferModule {
             let wire_rel_path = match to_wire_relative_path(&canonical_root, &resolved_file) {
                 Ok(rel) => rel,
                 Err(err) => {
-                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
                     return;
                 }
             };
@@ -6500,19 +6955,34 @@ impl FileTransferModule {
         let permit = match self.manager.try_acquire_concurrency_permit() {
             Ok(p) => p,
             Err(err) => {
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
 
-        // C09 + I09: Open target file ONCE with no-follow + post-open handle verification and pass
-        // that exact verified `File` handle straight to `run_download_task` (zero TOCTOU!).
+        // C09 + I09 + N17: Open target file ONCE with no-follow + post-open handle verification
+        // and pass that exact verified `File` handle straight to `run_download_task` (zero TOCTOU!),
+        // ensuring any failure is strictly sanitized so host absolute paths NEVER leak on the wire.
         let (mut file, meta) =
             match open_confined_file(&open_root, &resolved_file, true, false, false) {
                 Ok(pair) => pair,
                 Err(err) => {
                     drop(permit);
-                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
                     return;
                 }
             };
@@ -6538,7 +7008,14 @@ impl FileTransferModule {
                 Err(err) => {
                     drop(file);
                     drop(permit);
-                    send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                    send_accept_rejected(
+                        tx,
+                        transfer_id,
+                        0,
+                        None,
+                        sanitize_wire_transfer_error(&err),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -6574,7 +7051,14 @@ impl FileTransferModule {
             Err(err) => {
                 drop(file);
                 drop(permit);
-                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
+                send_accept_rejected(
+                    tx,
+                    transfer_id,
+                    0,
+                    None,
+                    sanitize_wire_transfer_error(&err),
+                )
+                .await;
                 return;
             }
         };
@@ -6668,7 +7152,7 @@ impl FileTransferModule {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
-                        message: err.to_string(),
+                        message: sanitize_wire_transfer_error(&err),
                     }))
                     .await;
                 return;
@@ -6797,7 +7281,8 @@ impl FileTransferModule {
         if let Err(err) = commit_res {
             cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
             drop(completed_upload.permit.take());
-            let msg = format!("原子 rename 落盘失败: {err}");
+            tracing::warn!(transfer_id = %transfer_id, error = %err, "Atomic upload commit failed");
+            let msg = format!("原子 rename 落盘失败: {}", sanitize_wire_transfer_error(&err));
             self.manager.mark_terminal_error(
                 transfer_id,
                 TransferState::Failed,
@@ -6806,7 +7291,7 @@ impl FileTransferModule {
             let _ = tx
                 .send(BusFrame::Transfer(TransferMessage::Error {
                     transfer_id,
-                    message: msg,
+                    message: sanitize_wire_reason(msg),
                 }))
                 .await;
             return;
@@ -6998,7 +7483,8 @@ impl FileTransferModule {
                         drop(u.file.take());
                         cleanup_part_file_confined(&u.canonical_root, &u.part_path).await;
                     }
-                    let msg = format!("写入 .part 临时文件失败: {err}");
+                    tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed to write .part file");
+                    let msg = "写入暂存文件失败".to_string();
                     self.manager.mark_terminal_error(
                         transfer_id,
                         TransferState::Failed,
@@ -7021,7 +7507,8 @@ impl FileTransferModule {
                         drop(u.file.take());
                         cleanup_part_file_confined(&u.canonical_root, &u.part_path).await;
                     }
-                    let msg = format!("刷新 .part 写入缓冲失败: {err}");
+                    tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed to flush .part file");
+                    let msg = "刷新暂存文件写入缓冲失败".to_string();
                     self.manager.mark_terminal_error(
                         transfer_id,
                         TransferState::Failed,
@@ -7085,7 +7572,8 @@ impl FileTransferModule {
                 if let Err(err) = file.flush().await {
                     drop(file);
                     cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
-                    let msg = format!("刷盘 .part 文件失败: {err}");
+                    tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed to flush .part file before commit");
+                    let msg = "刷盘暂存文件失败".to_string();
                     self.manager.mark_terminal_error(
                         transfer_id,
                         TransferState::Failed,
@@ -7102,7 +7590,8 @@ impl FileTransferModule {
                 if let Err(err) = file.sync_all().await {
                     drop(file);
                     cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
-                    let msg = format!("同步 .part 文件到磁盘失败: {err}");
+                    tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed to sync_all .part file before commit");
+                    let msg = "同步暂存文件到磁盘失败".to_string();
                     self.manager.mark_terminal_error(
                         transfer_id,
                         TransferState::Failed,
@@ -7145,15 +7634,16 @@ impl FileTransferModule {
                     Err(err) => {
                         drop(file);
                         cleanup_part_file_confined(&completed_upload.canonical_root, &completed_upload.part_path).await;
+                        let wire_msg = sanitize_wire_transfer_error(&err);
                         self.manager.mark_terminal_error(
                             transfer_id,
                             TransferState::Failed,
-                            Some(err.to_string()),
+                            Some(wire_msg.clone()),
                         );
                         let _ = tx
                             .send(BusFrame::Transfer(TransferMessage::Error {
                                 transfer_id,
-                                message: err.to_string(),
+                                message: wire_msg,
                             }))
                             .await;
                         return Ok(());
@@ -7216,17 +7706,19 @@ impl FileTransferModule {
             }
             if let Some(mut file) = upload.file.take() {
                 if let Err(err) = file.flush().await {
+                    tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed to flush .part on pause");
                     let _ = tx
                         .send(BusFrame::Transfer(TransferMessage::Error {
                             transfer_id,
-                            message: format!("暂停刷盘 .part 失败: {err}"),
+                            message: "暂停刷盘暂存文件失败".to_string(),
                         }))
                         .await;
                 } else if let Err(err) = file.sync_all().await {
+                    tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed to sync_all .part on pause");
                     let _ = tx
                         .send(BusFrame::Transfer(TransferMessage::Error {
                             transfer_id,
-                            message: format!("暂停 sync_all .part 失败: {err}"),
+                            message: "暂停同步暂存文件到磁盘失败".to_string(),
                         }))
                         .await;
                 }
@@ -7278,7 +7770,7 @@ impl FileTransferModule {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
-                        message: err.to_string(),
+                        message: sanitize_wire_transfer_error(&err),
                     }))
                     .await;
             }
@@ -7351,7 +7843,7 @@ impl FileTransferModule {
                         let _ = tx
                             .send(BusFrame::Transfer(TransferMessage::Error {
                                 transfer_id,
-                                message: err.to_string(),
+                                message: sanitize_wire_transfer_error(&err),
                             }))
                             .await;
                         return;
@@ -7371,7 +7863,7 @@ impl FileTransferModule {
                     let _ = tx
                         .send(BusFrame::Transfer(TransferMessage::Error {
                             transfer_id,
-                            message: err.to_string(),
+                            message: sanitize_wire_transfer_error(&err),
                         }))
                         .await;
                     return;
@@ -7398,7 +7890,7 @@ impl FileTransferModule {
                     let _ = tx
                         .send(BusFrame::Transfer(TransferMessage::Error {
                             transfer_id,
-                            message: err.to_string(),
+                            message: sanitize_wire_transfer_error(&err),
                         }))
                         .await;
                     return;
@@ -7450,7 +7942,7 @@ impl FileTransferModule {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
-                        message: err.to_string(),
+                        message: sanitize_wire_transfer_error(&err),
                     }))
                     .await;
                 return;
@@ -7547,7 +8039,7 @@ impl FileTransferModule {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
-                        message: err.to_string(),
+                        message: sanitize_wire_transfer_error(&err),
                     }))
                     .await;
             }
@@ -7991,7 +8483,7 @@ async fn run_download_task(
                                             let _ = tx
                                                 .send(BusFrame::Transfer(TransferMessage::Error {
                                                     transfer_id,
-                                                    message: err.to_string(),
+                                                    message: sanitize_wire_transfer_error(&err),
                                                 }))
                                                 .await;
                                             continue;
@@ -8002,15 +8494,16 @@ async fn run_download_task(
                                     hasher = match compute_prefix_sha256_from_handle(&mut file, new_offset).await {
                                         Ok(h) => h,
                                         Err(err) => {
+                                            let wire_msg = sanitize_wire_transfer_error(&err);
                                             manager.mark_terminal_error(
                                                 transfer_id,
                                                 TransferState::Failed,
-                                                Some(err.to_string()),
+                                                Some(wire_msg.clone()),
                                             );
                                             let _ = tx
                                                 .send(BusFrame::Transfer(TransferMessage::Error {
                                                     transfer_id,
-                                                    message: err.to_string(),
+                                                    message: wire_msg,
                                                 }))
                                                 .await;
                                             return;
@@ -8039,7 +8532,7 @@ async fn run_download_task(
                             let _ = tx
                                 .send(BusFrame::Transfer(TransferMessage::Error {
                                     transfer_id,
-                                    message: err.to_string(),
+                                    message: sanitize_wire_transfer_error(&err),
                                 }))
                                 .await;
                             continue;
@@ -8100,7 +8593,8 @@ async fn run_download_task(
             }
             Ok(n) => n,
             Err(err) => {
-                let msg = format!("读取下载文件失败: {err}");
+                tracing::warn!(transfer_id = %transfer_id, error = %err, "Failed to read download file chunk");
+                let msg = "读取下载文件失败".to_string();
                 manager.mark_terminal_error(transfer_id, TransferState::Failed, Some(msg.clone()));
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
@@ -8256,6 +8750,116 @@ async fn run_download_task(
     }
 }
 
+/// Returns `true` if `text` contains any Windows or POSIX absolute host path signature
+/// (`C:\`, `\\?\`, `/Users/`, `/home/`, etc.) that MUST NEVER appear in wire error reasons (N17).
+fn looks_like_host_path_leak(text: &str) -> bool {
+    if text.contains("\\\\?\\")
+        || text.contains("\\\\.\\")
+        || text.contains(":\\")
+        || text.contains(":/")
+        || text.contains('\\')
+    {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    for prefix in [
+        "/users/",
+        "/home/",
+        "/root/",
+        "/tmp/",
+        "/var/",
+        "/private/",
+        "/etc/",
+        "/opt/",
+        "/volumes/",
+        "/mnt/",
+        "/proc/",
+        "/sys/",
+        "/library/",
+    ] {
+        if lower.contains(prefix) {
+            return true;
+        }
+    }
+    for raw_token in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';'
+            )
+    }) {
+        let token = raw_token.trim_start_matches(':');
+        if let Some(rest) = token.strip_prefix('/') {
+            if rest.contains('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sanitizes a [`FoundationError`] for wire transmission (`TransferMessage::Accept` / `Error`)
+/// so host absolute paths, host usernames, and raw OS error details NEVER leak to remote peers (N17).
+fn sanitize_wire_transfer_error(err: &FoundationError) -> String {
+    let raw = match err {
+        FoundationError::Unauthorized(msg) => {
+            if looks_like_host_path_leak(msg) || msg.contains("(os error ") {
+                tracing::warn!(error = %err, "Sanitized wire Unauthorized error");
+                return "权限不足：传输请求被拒绝".to_string();
+            }
+            return format!("权限不足或授权被拒绝: {msg}");
+        }
+        FoundationError::InvalidInput(msg) => {
+            if looks_like_host_path_leak(msg) || msg.contains("(os error ") {
+                tracing::warn!(error = %err, "Sanitized wire InvalidInput error");
+                return "目标路径或传输参数无效，拒绝操作".to_string();
+            }
+            return msg.clone();
+        }
+        FoundationError::Protocol(msg) => {
+            if looks_like_host_path_leak(msg) || msg.contains("(os error ") {
+                tracing::warn!(error = %err, "Sanitized wire Protocol error");
+                return "传输协议或续传元数据校验失败".to_string();
+            }
+            return msg.clone();
+        }
+        FoundationError::Unsupported(msg) => {
+            if looks_like_host_path_leak(msg) || msg.contains("(os error ") {
+                tracing::warn!(error = %err, "Sanitized wire Unsupported error");
+                return "当前传输操作不受支持".to_string();
+            }
+            return msg.clone();
+        }
+        FoundationError::Revoked(_) => return "会话或设备已被撤销".to_string(),
+        FoundationError::Transport(_) => return "文件传输通道发生错误".to_string(),
+        FoundationError::Io(msg) => msg.as_str(),
+        FoundationError::Internal(_) => {
+            tracing::warn!(error = %err, "Sanitized wire Internal error");
+            return "传输服务内部处理失败".to_string();
+        }
+    };
+    if looks_like_host_path_leak(raw) || raw.contains("(os error ") {
+        tracing::warn!(error = %err, "Sanitized wire Io error");
+        "打开目标文件失败：文件不存在、不可访问或类型不受支持".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Defense-in-depth wire reason sanitizer enforced at `send_accept_rejected` so no raw absolute
+/// path or OS error message can ever cross the wire even if a caller constructs a custom string (N17).
+fn sanitize_wire_reason(reason: String) -> String {
+    if looks_like_host_path_leak(&reason) || reason.contains("(os error ") {
+        tracing::warn!(
+            raw_reason = %reason,
+            "Sanitized wire transfer rejection reason containing host path or raw OS error"
+        );
+        "传输请求被拒绝：目标文件不可访问或参数无效".to_string()
+    } else {
+        reason
+    }
+}
+
 async fn send_accept_rejected(
     tx: &mpsc::Sender<BusFrame>,
     transfer_id: Uuid,
@@ -8263,13 +8867,14 @@ async fn send_accept_rejected(
     resolved_path: Option<String>,
     reason: String,
 ) {
+    let safe_reason = sanitize_wire_reason(reason);
     let _ = tx
         .send(BusFrame::Transfer(TransferMessage::Accept {
             transfer_id,
             accepted: false,
             resume_offset,
             resolved_path,
-            reason: Some(reason),
+            reason: Some(safe_reason),
         }))
         .await;
 }
@@ -9109,5 +9714,67 @@ mod tests {
         assert!(mgr.consume_restart_resume_grant_and_rebind(tid, &spki_a, sid_orig, sid_new));
         assert!(!mgr.has_valid_restart_resume_grant(tid, &spki_a, sid_orig, sid_new));
         assert!(!mgr.consume_restart_resume_grant_and_rebind(tid, &spki_a, sid_orig, sid_new));
+    }
+
+    #[test]
+    fn n17_sanitize_wire_transfer_error_strips_windows_unix_paths_and_raw_os_errors() {
+        let win_io = FoundationError::Io(
+            r"安全打开文件失败 (C:\Users\alice\secret_host_user_n17_private_dir\doc.bin): The system cannot find the file specified. (os error 2)".to_string(),
+        );
+        let sanitized_win = sanitize_wire_transfer_error(&win_io);
+        assert!(!sanitized_win.contains("alice"));
+        assert!(!sanitized_win.contains("secret_host_user_n17_private_dir"));
+        assert!(!sanitized_win.contains(":\\"));
+        assert!(!sanitized_win.contains("(os error "));
+
+        let unc_err = FoundationError::InvalidInput(
+            r"拒绝访问 (\\?\C:\Users\bob\Desktop\private.txt)".to_string(),
+        );
+        let sanitized_unc = sanitize_wire_transfer_error(&unc_err);
+        assert!(!sanitized_unc.contains("bob"));
+        assert!(!sanitized_unc.contains("\\\\?\\"));
+        assert!(!sanitized_unc.contains(":\\"));
+
+        let mac_err = FoundationError::Io(
+            "安全打开文件失败 (/Users/carol/secret_host_user_n17_private_dir/doc.bin): No such file or directory (os error 2)".to_string(),
+        );
+        let sanitized_mac = sanitize_wire_transfer_error(&mac_err);
+        assert!(!sanitized_mac.contains("carol"));
+        assert!(!sanitized_mac.contains("/Users/"));
+        assert!(!sanitized_mac.contains("secret_host_user_n17_private_dir"));
+
+        let linux_err = FoundationError::Io(
+            "open failed (/home/dave/secret_host_user_n17_private_dir/doc.bin)".to_string(),
+        );
+        let sanitized_linux = sanitize_wire_transfer_error(&linux_err);
+        assert!(!sanitized_linux.contains("dave"));
+        assert!(!sanitized_linux.contains("/home/"));
+
+        let custom_posix = FoundationError::InvalidInput(
+            "bad target (/srv/secret_host_user_n17_private_dir/doc.bin)".to_string(),
+        );
+        let sanitized_custom = sanitize_wire_transfer_error(&custom_posix);
+        assert!(!sanitized_custom.contains("secret_host_user_n17_private_dir"));
+
+        // Safe domain messages without host paths MUST be preserved verbatim (including permission checks).
+        let safe_perm = FoundationError::Unauthorized(
+            "权限不足：当前会话未授予 file_download 文件下载权限".to_string(),
+        );
+        let safe_perm_wire = sanitize_wire_transfer_error(&safe_perm);
+        assert!(safe_perm_wire.contains("权限不足"));
+        assert!(safe_perm_wire.contains("file_download"));
+
+        let safe_c11 = FoundationError::InvalidInput(
+            "断点续传元数据缺少受信任的来源类型 (source_kind)，拒绝恢复".to_string(),
+        );
+        assert_eq!(
+            sanitize_wire_transfer_error(&safe_c11),
+            "断点续传元数据缺少受信任的来源类型 (source_kind)，拒绝恢复"
+        );
+
+        let safe_slash_prose =
+            "权限不足或续传元数据（会话/所有权/来源类型/目标/冲突策略）与原上传记录不匹配，已拒绝续传"
+                .to_string();
+        assert_eq!(sanitize_wire_reason(safe_slash_prose.clone()), safe_slash_prose);
     }
 }

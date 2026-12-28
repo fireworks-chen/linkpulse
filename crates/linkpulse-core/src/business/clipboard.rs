@@ -1013,7 +1013,7 @@ impl ClipboardModule {
                     )));
                 }
                 reqs.push(TransferRequest {
-                    transfer_id: if idx == 0 { transfer_id } else { Uuid::new_v4() },
+                    transfer_id: derive_clipboard_file_transfer_id(transfer_id, idx),
                     direction,
                     source_kind: TransferSourceKind::ClipboardFile,
                     local_path: entry.descriptor.name.clone(),
@@ -1410,7 +1410,7 @@ impl ClipboardModule {
                         };
                     }
                     reqs.push(TransferRequest {
-                        transfer_id: if idx == 0 { transfer_id } else { Uuid::new_v4() },
+                        transfer_id: derive_clipboard_file_transfer_id(transfer_id, idx),
                         direction: TransferDirection::Download,
                         source_kind: TransferSourceKind::ClipboardFile,
                         local_path: local_entry.local_path.clone(),
@@ -1437,7 +1437,7 @@ impl ClipboardModule {
                         };
                     }
                     reqs.push(TransferRequest {
-                        transfer_id: if idx == 0 { transfer_id } else { Uuid::new_v4() },
+                        transfer_id: derive_clipboard_file_transfer_id(transfer_id, idx),
                         direction: TransferDirection::Upload,
                         source_kind: TransferSourceKind::ClipboardFile,
                         local_path: remote_entry.descriptor.name.clone(),
