@@ -3032,22 +3032,21 @@ async fn handle_session_grant_revoked_event(
     .await;
 
     // 3. Targeted session-scoped outbound controller streaming teardown (C13 + N11):
-    //    `disconnect_session(session_id, reason_text)` cancels ONLY the matching pending
-    //    attempt OR matching active session for THIS exact `session_id`, without ever
-    //    collaterally cancelling an unrelated replacement attempt (unlike `stop_session()`!).
-    //    Only fall back to peer-targeted cancellation for sessionless pending handshakes
-    //    (`pending_session_id().is_none()` and `active_descriptor().is_none()`), NEVER
-    //    touching a pending attempt that belongs to a different `session_id`.
+    //    Primary path: `disconnect_session(session_id, reason_text)` cancels ONLY the matching
+    //    pending attempt OR matching active session for this exact `session_id`, without ever
+    //    collaterally cancelling an unrelated replacement attempt.
+    //    Fallback: if nothing matched by `session_id`, atomically cancel ONLY a currently-
+    //    sessionless pending handshake matching `target_device_id` (synchronized against
+    //    `set_session_id`). This fallback NEVER inspects or removes `self.active` and NEVER
+    //    cancels a pending attempt bound to another `session_id`.
     let disconnected_by_sid = streaming.disconnect_session(session_id, reason_text).await;
-    if !disconnected_by_sid
-        && streaming.active_descriptor().is_none()
-        && streaming.pending_session_id().is_none()
-    {
+    if !disconnected_by_sid {
         let trimmed_target = target_device_id.trim();
         if !trimmed_target.is_empty() {
-            let _ = streaming
-                .stop_session_if_matching_peer(&[trimmed_target.to_string()], &[])
-                .await;
+            let _ = streaming.cancel_sessionless_pending_if_matching_peer(
+                &[trimmed_target.to_string()],
+                &[],
+            );
         }
     }
 
@@ -8026,8 +8025,8 @@ mod tests {
             "C13: host-only wraparound recovery MUST cancel revoked pending stream via disconnect_session(sid)!"
         );
 
-        // Part B: Revoking an older session_id MUST NOT collaterally cancel an unrelated
-        // replacement pending attempt even when both target the same remote peer!
+        // Part B: Revoking an older session_id targeting the EXACT SAME `remote_peer_id` MUST NOT
+        // collaterally cancel a same-peer replacement pending attempt bound to a new `session_id`!
         let sid_older_revoked = Uuid::new_v4();
         let sid_replacement_pending = Uuid::new_v4();
         streaming.register_test_pending_attempt_with_session(
@@ -8039,9 +8038,9 @@ mod tests {
 
         handle_session_grant_revoked_event(
             sid_older_revoked,
-            &local_dev,
+            remote_peer_id,
             None,
-            Some("older session revoked"),
+            Some("older session revoked on same peer"),
             &engine,
             &streaming,
             hc.as_ref(),
@@ -8052,7 +8051,29 @@ mod tests {
         .await;
         assert!(
             !streaming.is_test_pending_attempt_cancelled(),
-            "C13: revoking older session_id MUST NOT collaterally cancel unrelated replacement pending attempt!"
+            "C13: revoking older session_id for the SAME peer MUST NOT collaterally cancel replacement pending attempt!"
+        );
+
+        // Part C: A genuinely sessionless pending handshake (`session_id: None`) targeting the
+        // same `remote_peer_id` IS still cancelled cleanly by the atomic sessionless fallback.
+        streaming.register_test_pending_attempt_with_session(remote_peer_id, None, None);
+        assert!(!streaming.is_test_pending_attempt_cancelled());
+        handle_session_grant_revoked_event(
+            sid_older_revoked,
+            remote_peer_id,
+            None,
+            Some("sessionless handshake cancelled on same peer"),
+            &engine,
+            &streaming,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &business.send_float,
+            None,
+        )
+        .await;
+        assert!(
+            streaming.is_test_pending_attempt_cancelled(),
+            "C13: genuinely sessionless pending handshake for the revoked peer MUST still be cancelled!"
         );
 
         engine.shutdown().await;

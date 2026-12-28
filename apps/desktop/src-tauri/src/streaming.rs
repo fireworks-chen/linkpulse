@@ -417,6 +417,25 @@ impl AttemptCancelToken {
         id_match || spki_match
     }
 
+    /// Atomically cancels this pending attempt ONLY if it currently has NO non-nil
+    /// `session_id` AND matches `device_ids` / `spkis`, synchronized under `self.session_id`
+    /// against concurrent `set_session_id(...)` (C13).
+    fn cancel_if_sessionless_and_matching_peer(
+        &self,
+        device_ids: &[String],
+        spkis: &[String],
+    ) -> bool {
+        let guard = self.session_id.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some_and(|sid| !sid.is_nil()) {
+            return false;
+        }
+        if !self.matches_peer(device_ids, spkis) {
+            return false;
+        }
+        self.cancel();
+        true
+    }
+
     fn subscribe(&self) -> watch::Receiver<bool> {
         self.tx.subscribe()
     }
@@ -1146,7 +1165,7 @@ impl LiveStreamingController {
     /// Promotion-safe snapshot of all tracked outbound streaming `session_id`s (C13).
     ///
     /// Reads `pending_attempt` FIRST and `active` SECOND. Because session promotion always
-    /// installs `self.active` BEFORE `AttemptRegistrationGuard::drop` clears `self.pending_attempt`,
+    /// installs `self.active` BEFORE `AttemptCancelGuard::drop` clears `self.pending_attempt`,
     /// an in-flight attempt promoting concurrently from pending to active can NEVER slip between
     /// the two reads!
     pub(crate) fn tracked_session_ids(&self) -> Vec<Uuid> {
@@ -1154,6 +1173,32 @@ impl LiveStreamingController {
             || self.pending_session_id(),
             || self.active_descriptor().map(|d| d.session_id),
         )
+    }
+
+    /// Atomically cancels ONLY a currently-sessionless pending handshake matching
+    /// `device_ids` / `spkis`, synchronized against `set_session_id` (C13).
+    ///
+    /// NEVER inspects or removes `self.active` and NEVER cancels any pending attempt
+    /// that already carries a non-nil `session_id`, closing check-then-act races against
+    /// same-peer replacement sessions and concurrent pending->active promotion.
+    pub(crate) fn cancel_sessionless_pending_if_matching_peer(
+        &self,
+        device_ids: &[String],
+        spkis: &[String],
+    ) -> bool {
+        if device_ids.is_empty() && spkis.is_empty() {
+            return false;
+        }
+        if let Ok(guard) = self.pending_attempt.lock() {
+            if let Some(ref token) = *guard {
+                if !token.is_cancelled()
+                    && token.cancel_if_sessionless_and_matching_peer(device_ids, spkis)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn has_active_session(&self) -> bool {
@@ -7027,7 +7072,10 @@ mod tests {
 
     #[test]
     fn w13_c13_tracked_session_ids_promotion_race_never_misses_pending_to_active_transition() {
-        use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc, Mutex,
+        };
 
         let identity = Arc::new(ClientIdentity::generate_ephemeral().expect("gen identity"));
         let ctrl = LiveStreamingController::from_identity(identity);
@@ -7037,68 +7085,232 @@ mod tests {
         ctrl.register_test_pending_attempt_with_session("peer-promo", Some(sid), None);
         assert_eq!(ctrl.tracked_session_ids(), vec![sid]);
 
-        // Deterministic interleaving proof: simulate exact production promotion sequence
-        // (`active` installed FIRST -> `pending` cleared SECOND) with a barrier forcing
-        // promotion to execute BETWEEN `read_pending` and `read_active`!
-        let pending_slot: Arc<Mutex<Option<Uuid>>> = Arc::new(Mutex::new(Some(sid)));
-        let active_slot: Arc<Mutex<Option<Uuid>>> = Arc::new(Mutex::new(None));
-
-        // Interleaving 1: Promotion completes completely BEFORE snapshot starts.
-        *active_slot.lock().unwrap() = Some(sid);
-        *pending_slot.lock().unwrap() = None;
-        assert_eq!(
-            collect_pending_then_active_session_ids(
-                || *pending_slot.lock().unwrap(),
-                || *active_slot.lock().unwrap(),
-            ),
-            vec![sid]
-        );
-
-        // Interleaving 2: Promotion executes RIGHT BETWEEN `read_pending` and `read_active`!
-        *pending_slot.lock().unwrap() = Some(sid);
-        *active_slot.lock().unwrap() = None;
-        let p_clone = Arc::clone(&pending_slot);
-        let a_clone = Arc::clone(&active_slot);
-        let captured = collect_pending_then_active_session_ids(
-            || {
-                let v = *p_clone.lock().unwrap();
-                // Promote concurrently right after pending read: install active, clear pending!
-                *a_clone.lock().unwrap() = Some(sid);
-                *p_clone.lock().unwrap() = None;
-                v
-            },
-            || *a_clone.lock().unwrap(),
-        );
-        assert_eq!(captured, vec![sid]);
-
-        // Interleaving 3: Multi-threaded race hammering concurrent promotion vs snapshot 500x.
-        for _ in 0..500 {
+        // Order-discriminating two-thread deterministic interleaving harness:
+        // Whichever read (`pending` or `active`) executes FIRST immediately signals a promoter
+        // thread and waits for the exact production promotion sequence
+        // (`active` installed FIRST -> `pending` cleared SECOND) to complete BEFORE the
+        // second read runs!
+        //
+        // - Pending-first (`collect_pending_then_active_session_ids`): 1st read sees `Some(sid)`
+        //   in pending, promotion moves `sid` to active, 2nd read sees `Some(sid)` -> `vec![sid]`.
+        // - Buggy active-first order: 1st read sees `None` in active, promotion clears pending,
+        //   2nd read sees `None` -> `vec![]` (deterministically caught!).
+        let run_interleaving = |use_pending_first: bool| -> Vec<Uuid> {
             let s = Uuid::new_v4();
-            let p = Arc::new(Mutex::new(Some(s)));
-            let a = Arc::new(Mutex::new(None::<Uuid>));
-            let barrier = Arc::new(Barrier::new(2));
+            let pending_slot = Arc::new(Mutex::new(Some(s)));
+            let active_slot = Arc::new(Mutex::new(None::<Uuid>));
+            let promoted = Arc::new(AtomicBool::new(false));
+            let (trigger_tx, trigger_rx) = mpsc::sync_channel::<()>(1);
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
-            let p_prom = Arc::clone(&p);
-            let a_prom = Arc::clone(&a);
-            let b_prom = Arc::clone(&barrier);
+            let p_prom = Arc::clone(&pending_slot);
+            let a_prom = Arc::clone(&active_slot);
             let promoter = std::thread::spawn(move || {
-                b_prom.wait();
+                trigger_rx.recv().expect("await 1st read");
                 // Exact production order in `start_session`: install active BEFORE clearing pending.
                 *a_prom.lock().unwrap() = Some(s);
                 *p_prom.lock().unwrap() = None;
+                done_tx.send(()).expect("signal promotion complete");
+            });
+
+            let maybe_promote_after_first_read = {
+                let promoted = Arc::clone(&promoted);
+                let trigger_tx = trigger_tx.clone();
+                let done_rx = Arc::new(Mutex::new(done_rx));
+                move || {
+                    if !promoted.swap(true, Ordering::AcqRel) {
+                        trigger_tx.send(()).expect("trigger promotion");
+                        done_rx
+                            .lock()
+                            .unwrap()
+                            .recv()
+                            .expect("wait promotion before 2nd read");
+                    }
+                }
+            };
+
+            let read_pending = {
+                let p = Arc::clone(&pending_slot);
+                let hook = maybe_promote_after_first_read.clone();
+                move || {
+                    let v = *p.lock().unwrap();
+                    hook();
+                    v
+                }
+            };
+            let read_active = {
+                let a = Arc::clone(&active_slot);
+                let hook = maybe_promote_after_first_read;
+                move || {
+                    let v = *a.lock().unwrap();
+                    hook();
+                    v
+                }
+            };
+
+            let captured = if use_pending_first {
+                collect_pending_then_active_session_ids(read_pending, read_active)
+            } else {
+                // Buggy reversed read order (active first, pending second) for negative proof:
+                let mut out = Vec::with_capacity(2);
+                if let Some(a) = read_active().filter(|id| !id.is_nil()) {
+                    out.push(a);
+                }
+                if let Some(p) = read_pending().filter(|id| !id.is_nil()) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+                out
+            };
+            promoter.join().unwrap();
+            if use_pending_first {
+                assert_eq!(captured, vec![s]);
+            }
+            captured
+        };
+
+        // Pending-first deterministically captures the promoting session across the barrier.
+        assert_eq!(run_interleaving(true).len(), 1);
+        // Reversing read order to active-first deterministically misses it on the EXACT same harness!
+        assert!(
+            run_interleaving(false).is_empty(),
+            "harness sanity check: active-first order MUST miss a session promoted between reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn w14_c13_atomic_sessionless_fallback_synchronizes_with_set_session_id_and_never_touches_active() {
+        use std::sync::{mpsc, Arc, Barrier, Mutex};
+
+        let identity = Arc::new(ClientIdentity::generate_ephemeral().expect("gen identity"));
+        let ctrl = Arc::new(LiveStreamingController::from_identity(identity));
+        let same_peer = "same-peer-w14-c13";
+        let sid_a_revoked = Uuid::new_v4();
+        let sid_b_replacement = Uuid::new_v4();
+
+        // 1. Genuinely sessionless pending attempt targeting `same_peer` IS cancelled.
+        ctrl.register_test_pending_attempt_with_session(same_peer, None, None);
+        assert!(ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]));
+        assert!(ctrl.is_test_pending_attempt_cancelled());
+
+        // 2. Same-peer replacement attempt bound to `sid_b_replacement` is NEVER cancelled.
+        ctrl.register_test_pending_attempt_with_session(same_peer, Some(sid_b_replacement), None);
+        // Holding `ctrl.active.lock()` on this thread also proves at runtime that
+        // `cancel_sessionless_pending_if_matching_peer` NEVER locks or touches `self.active`!
+        {
+            let _active_guard = ctrl.active.lock().unwrap();
+            assert!(!ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]));
+        }
+        assert!(!ctrl.is_test_pending_attempt_cancelled());
+
+        // 3. Deterministic synchronization against `set_session_id`:
+        //    (a) `set_session_id(Some(B))` before fallback -> fallback returns false, not cancelled.
+        let tok_bound_first = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            same_peer.to_string(),
+        ));
+        tok_bound_first.set_session_id(Some(sid_b_replacement));
+        assert!(!tok_bound_first.cancel_if_sessionless_and_matching_peer(&[same_peer.to_string()], &[]));
+        assert!(!tok_bound_first.is_cancelled());
+
+        //    (b) Fallback before `set_session_id(Some(B))` -> cancels while genuinely sessionless.
+        let tok_cancel_first = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            same_peer.to_string(),
+        ));
+        assert!(tok_cancel_first.cancel_if_sessionless_and_matching_peer(&[same_peer.to_string()], &[]));
+        assert!(tok_cancel_first.is_cancelled());
+        tok_cancel_first.set_session_id(Some(sid_b_replacement));
+        assert!(tok_cancel_first.is_cancelled());
+
+        //    (c) 200-trial concurrent race between `set_session_id(Some(B))` and
+        //        `cancel_sessionless_pending_if_matching_peer`: atomic mutual exclusion holds every time!
+        for _ in 0..200 {
+            let sid_race = Uuid::new_v4();
+            let token = Arc::new(AttemptCancelToken::new(
+                Uuid::new_v4(),
+                same_peer.to_string(),
+            ));
+            ctrl.register_pending_attempt(Arc::clone(&token));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let tok_setter = Arc::clone(&token);
+            let b_setter = Arc::clone(&barrier);
+            let setter = std::thread::spawn(move || {
+                b_setter.wait();
+                tok_setter.set_session_id(Some(sid_race));
             });
 
             barrier.wait();
-            let seen = collect_pending_then_active_session_ids(
-                || *p.lock().unwrap(),
-                || *a.lock().unwrap(),
-            );
-            promoter.join().unwrap();
-            assert_eq!(
-                seen,
-                vec![s],
-                "C13 violation: pending-first snapshot missed session {s} during concurrent pending->active promotion!"
-            );
+            let cancelled =
+                ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]);
+            setter.join().unwrap();
+
+            if cancelled {
+                assert!(token.is_cancelled());
+            } else {
+                assert!(
+                    !token.is_cancelled(),
+                    "C13 violation: non-cancelling fallback left replacement token cancelled"
+                );
+                assert_eq!(
+                    token.session_id(),
+                    Some(sid_race),
+                    "C13 violation: fallback skipped without observing bound replacement session_id"
+                );
+            }
         }
+
+        // 4. Deterministic promotion-between-fallback-checks interleaving:
+        //    Revocation of session A runs `disconnect_session(A)` (returns false).
+        //    BEFORE the fallback runs, a second thread deterministically promotes same-peer
+        //    replacement B (`active` installed -> `pending_attempt` cleared).
+        //    Fallback then runs with `same_peer` and MUST NOT touch active B!
+        let token_b = Arc::new(AttemptCancelToken::new(
+            Uuid::new_v4(),
+            same_peer.to_string(),
+        ));
+        token_b.set_session_id(Some(sid_b_replacement));
+        ctrl.register_pending_attempt(Arc::clone(&token_b));
+
+        let simulated_active: Arc<Mutex<Option<(Uuid, String)>>> = Arc::new(Mutex::new(None));
+        let (start_promo_tx, start_promo_rx) = mpsc::sync_channel::<()>(1);
+        let (promo_done_tx, promo_done_rx) = mpsc::sync_channel::<()>(1);
+
+        let ctrl_prom = Arc::clone(&ctrl);
+        let active_prom = Arc::clone(&simulated_active);
+        let promoter = std::thread::spawn(move || {
+            start_promo_rx.recv().unwrap();
+            // Exact production promotion order: install active FIRST, then clear pending slot.
+            *active_prom.lock().unwrap() = Some((sid_b_replacement, same_peer.to_string()));
+            if let Ok(mut g) = ctrl_prom.pending_attempt.lock() {
+                *g = None;
+            }
+            promo_done_tx.send(()).unwrap();
+        });
+
+        // Step 1: Primary session-scoped disconnect for older revoked `sid_a_revoked`.
+        let disconnected_by_sid = ctrl.disconnect_session(sid_a_revoked, "older session revoked").await;
+        assert!(!disconnected_by_sid);
+
+        // Step 2: Deterministically force same-peer replacement B promotion right between
+        // primary disconnect and fallback check!
+        start_promo_tx.send(()).unwrap();
+        promo_done_rx.recv().unwrap();
+        promoter.join().unwrap();
+
+        // Step 3: Run atomic sessionless fallback while holding `ctrl.active` lock to prove
+        // active state is completely untouched and replacement B survives unscathed.
+        {
+            let _active_guard = ctrl.active.lock().unwrap();
+            assert!(!ctrl.cancel_sessionless_pending_if_matching_peer(&[same_peer.to_string()], &[]));
+        }
+        assert!(!token_b.is_cancelled());
+        assert_eq!(
+            *simulated_active.lock().unwrap(),
+            Some((sid_b_replacement, same_peer.to_string())),
+            "C13: same-peer replacement session B promoted between fallback checks MUST remain intact"
+        );
     }
 }
