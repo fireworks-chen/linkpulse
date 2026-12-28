@@ -9,12 +9,16 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Switch,
   useToast,
 } from "@pikoloo/darwin-ui";
 import { motion } from "motion/react";
 import {
   Check,
+  ChevronDown,
   Circle,
   CircleAlert,
   Copy,
@@ -24,9 +28,11 @@ import {
   LoaderCircle,
   QrCode,
   RefreshCw,
+  Settings,
   ShieldCheck,
   ShieldOff,
   Star,
+  Trash2,
   X,
 } from "lucide-react";
 import { copyTextToClipboard } from "../../lib/streamNegotiation";
@@ -48,15 +54,12 @@ import {
 } from "../../types";
 import {
   buildQrSvgPath,
-  CopyButton,
   formatId,
   formatSixDigitCode,
-  IconButton,
   isHostControllerOnly,
   OsTile,
   Segment,
   shortSpki,
-  Status,
   useDesktopUi,
 } from "../OsIcon";
 import { desktopStore, useDesktopStore, type DesktopStore } from "../store";
@@ -108,6 +111,8 @@ function stageToProgressStep(stage: SessionConnectionStage): number {
 export function StartAssistPage({ nav }: { nav: AppNavActions }) {
   const store = useDesktopStore();
   const ui = useDesktopUi();
+  const { showToast } = useToast();
+
   const [partner, setPartner] = useState("");
   const [tempCodeInput, setTempCodeInput] = useState("");
   const [visible, setVisible] = useState(false);
@@ -165,14 +170,12 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
     }
   };
 
-  const handleModeChange = async (label: "临时验证码" | "手动确认") => {
-    if (busyConfig) return;
+  const handleToggleCodeMode = async () => {
+    if (busyConfig || assistUnavailable || controllerOnly) return;
     setBusyConfig(true);
     try {
-      await ui.updateAssistConfig(
-        identity?.allow_assist ?? true,
-        label === "手动确认" ? "manual_only" : "temporary"
-      );
+      const nextMode = codeMode === "manual_only" ? "temporary" : "manual_only";
+      await ui.updateAssistConfig(identity?.allow_assist ?? true, nextMode);
     } catch {
       // Toast surfaced in context
     } finally {
@@ -215,6 +218,22 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
     }
   };
 
+  const handleShareCopy = async () => {
+    if (!selfNineCode) return;
+    const shareText = ticket
+      ? `瞬连 LinkPulse 远程协助\n设备 ID：${selfNineCode}\n临时验证码：${ticket.temp_code}`
+      : `瞬连 LinkPulse 远程协助\n设备 ID：${selfNineCode}`;
+    const ok = await copyTextToClipboard(shareText);
+    showToast(
+      ok
+        ? ticket
+          ? "已复制设备 ID 与临时验证码"
+          : "已复制本设备协助 ID"
+        : "无法访问剪贴板，请手动复制",
+      { type: ok ? "success" : "error" }
+    );
+  };
+
   const handleRedeemSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSubmitRedeem) return;
@@ -231,126 +250,24 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
   };
 
   return (
-    <div className="page assist">
+    <div className="uu-page max-w-[720px]">
+      <h1 className="uu-page-title text-[22px] font-bold mb-5">远程协助</h1>
+
       {assistUnavailable && (
         <div
           role="status"
-          className="rounded-xl border px-4 py-3 mb-4 meta"
-          style={{ borderColor: "var(--line)", background: "var(--paper)" }}
+          className="uu-notice-banner mb-4 px-4 py-3 rounded-[8px] bg-[#f7f8fa] border border-[#eef0f4] text-[12.5px] text-[#555c68]"
         >
-          远程协助服务尚未在当前客户端启用。局域网设备可直接使用「局域网二维码 / 6 位信任码」完成免账号直连配对。
+          远程协助服务尚未在当前客户端启用。局域网设备可直接使用 6 位信任码完成直连配对。
         </div>
       )}
 
-      <div className="assist-panels">
-        <section>
-          <div className="between">
-            <h2>本设备 9 位协助 ID</h2>
-            <Status
-              online={allowAssist && !assistUnavailable}
-              label={
-                assistUnavailable
-                  ? "未启用"
-                  : controllerOnly
-                    ? "仅主控"
-                    : allowAssist
-                      ? "可被协助"
-                      : "已暂停"
-              }
-            />
-          </div>
-
-          <div className="id-large mono">
-            {selfNineCode || (assistUnavailable ? "— — —" : "获取中…")}
-            {selfNineCode && <CopyButton text={selfNineCode} title="复制 9 位协助 ID" />}
-          </div>
-
-          <div className="between">
-            <span className="meta">验证模式</span>
-            <Segment
-              items={["临时验证码", "手动确认"] as const}
-              value={codeMode === "manual_only" ? "手动确认" : "临时验证码"}
-              onChange={(label) => void handleModeChange(label)}
-            />
-          </div>
-
-          {allowAssist && codeMode === "temporary" ? (
-            <div className="flex flex-col gap-3">
-              <div className="between">
-                <span className="meta">票据默认权限</span>
-                <Segment
-                  items={["仅观看", "完整控制"] as const}
-                  value={ticketScope}
-                  onChange={setTicketScope}
-                />
-              </div>
-
-              {ticket ? (
-                <div
-                  className="rounded-lg border px-3.5 py-2.5 flex flex-col gap-2"
-                  style={{ borderColor: "var(--line)", background: "var(--tint)" }}
-                >
-                  <div className="between">
-                    <b className="mono text-lg tracking-widest">
-                      {visible ? ticket.temp_code : "••••••"}
-                    </b>
-                    <div className="flex items-center gap-1">
-                      <IconButton
-                        icon={visible ? EyeOff : Eye}
-                        title={visible ? "隐藏验证码" : "显示验证码"}
-                        onClick={() => setVisible(!visible)}
-                      />
-                      <CopyButton text={ticket.temp_code} title="复制临时验证码" />
-                      <IconButton
-                        icon={RefreshCw}
-                        title="重新签发验证码"
-                        disabled={creatingTicket}
-                        onClick={() => void handleCreateTicket()}
-                      />
-                    </div>
-                  </div>
-                  <div className="between">
-                    <small>
-                      {ticket.allowed_permissions.input ? "允许键鼠控制" : "仅观看（最小权限）"} ·{" "}
-                      {remainingSecs > 0 ? `${remainingSecs}s 后过期` : "已过期"}
-                    </small>
-                    <button
-                      type="button"
-                      className="error text-xs inline-flex items-center gap-1"
-                      disabled={revokingTicket}
-                      onClick={() => void handleRevokeTicket()}
-                    >
-                      <ShieldOff size={12} />
-                      {revokingTicket ? "撤销中…" : "立即撤销"}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  disabled={assistUnavailable || creatingTicket}
-                  loading={creatingTicket}
-                  loadingText="签发中…"
-                  onClick={() => void handleCreateTicket()}
-                >
-                  <KeyRound size={15} />
-                  生成临时验证码
-                </Button>
-              )}
-            </div>
-          ) : (
-            <small className="meta">
-              {controllerOnly
-                ? "当前设备处于仅主控模式，无法作为被控端接受远程协助。"
-                : allowAssist
-                  ? "已设为手动确认模式，需在对方发起配对时于本机核验确认。"
-                  : "开启下方开关后即可签发带时效、最小权限的远程协助验证码。"}
-            </small>
-          )}
-
-          <div className="between">
-            允许他人远程协助
+      {/* Card 1: 本设备 (1:1 UU Remote) */}
+      <div className="uu-card mb-4 overflow-hidden">
+        <div className="px-5 py-3.5 flex items-center justify-between gap-3">
+          <strong className="text-[15px] font-semibold text-[#1f2329]">本设备</strong>
+          <div className="flex items-center gap-2.5 text-[13px] text-[#555c68]">
+            <span>允许他人远程协助</span>
             <Switch
               checked={allowAssist}
               disabled={assistUnavailable || controllerOnly || busyConfig}
@@ -358,145 +275,313 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
               onChange={(checked) => void handleToggleAssist(checked)}
             />
           </div>
+        </div>
 
+        <div className="uu-divider h-px bg-[#eef0f4]" />
+
+        <div className="px-5 py-5 flex flex-wrap items-center justify-between gap-5">
+          {/* Left Column: 9-Digit Assist ID */}
+          <div>
+            <div className="text-[12px] text-[#8f959e] mb-1.5">本设备 9 位协助 ID</div>
+            <div className="mono text-[24px] font-bold tracking-wider text-[#1f2329]">
+              {selfNineCode || (assistUnavailable ? "— — —" : "获取中…")}
+            </div>
+          </div>
+
+          {/* Middle/Right Column: Verification Mode + Code + Controls */}
+          <div className="min-w-[210px]">
+            <button
+              type="button"
+              disabled={busyConfig || assistUnavailable || controllerOnly}
+              onClick={() => void handleToggleCodeMode()}
+              className="text-[12px] text-[#8f959e] hover:text-[#1f2329] mb-1.5 inline-flex items-center gap-1 transition-colors"
+            >
+              <span>
+                验证方式：{codeMode === "manual_only" ? "手动确认连接" : "仅使用临时验证码"}
+              </span>
+              <ChevronDown size={13} />
+            </button>
+
+            {allowAssist && codeMode === "temporary" ? (
+              <>
+                <div className="flex items-center gap-2">
+                  {ticket ? (
+                    <>
+                      <span className="mono text-[20px] font-bold tracking-[0.16em] text-[#1f2329]">
+                        {visible ? ticket.temp_code : "••••••"}
+                      </span>
+                      <button
+                        type="button"
+                        title={visible ? "隐藏验证码" : "显示验证码"}
+                        aria-label={visible ? "隐藏验证码" : "显示验证码"}
+                        onClick={() => setVisible((v) => !v)}
+                        className="w-7 h-7 rounded-[6px] hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#555c68]"
+                      >
+                        {visible ? <EyeOff size={15} /> : <Eye size={15} />}
+                      </button>
+                      <button
+                        type="button"
+                        title="重新签发验证码"
+                        aria-label="重新签发验证码"
+                        disabled={creatingTicket}
+                        onClick={() => void handleCreateTicket()}
+                        className="w-7 h-7 rounded-[6px] hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#555c68]"
+                      >
+                        <RefreshCw size={14} className={creatingTicket ? "animate-spin" : ""} />
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={assistUnavailable || creatingTicket}
+                      onClick={() => void handleCreateTicket()}
+                      className="uu-btn h-8 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] inline-flex items-center gap-1.5"
+                    >
+                      <KeyRound size={13} />
+                      {creatingTicket ? "生成中…" : "生成临时验证码"}
+                    </button>
+                  )}
+
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        title="协助验证码设置"
+                        aria-label="协助验证码设置"
+                        className="w-7 h-7 rounded-[6px] hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#555c68]"
+                      >
+                        <Settings size={15} />
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" className="w-64 p-3.5 bg-white">
+                      <div className="flex flex-col gap-3 text-[12.5px]">
+                        <div className="between">
+                          <span className="text-[#555c68]">票据权限</span>
+                          <Segment
+                            items={["仅观看", "完整控制"] as const}
+                            value={ticketScope}
+                            onChange={setTicketScope}
+                          />
+                        </div>
+                        {ticket && (
+                          <div className="flex items-center justify-between pt-2 border-t border-[#eef0f4]">
+                            <span className="text-[#8f959e]">
+                              {ticket.allowed_permissions.input ? "完整控制" : "仅观看"} ·{" "}
+                              {remainingSecs > 0 ? `${remainingSecs}s` : "已过期"}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={revokingTicket}
+                              onClick={() => void handleRevokeTicket()}
+                              className="error text-[12px] inline-flex items-center gap-1"
+                            >
+                              <ShieldOff size={12} />
+                              {revokingTicket ? "撤销中…" : "立即撤销"}
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            ui.openLanPairModal(controllerOnly ? "redeem" : "share")
+                          }
+                          className="link justify-start text-[12px] pt-1 border-t border-[#eef0f4]"
+                        >
+                          <QrCode size={13} />
+                          局域网信任码配对
+                        </button>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </div>
+                <div className="text-[11.5px] text-[#8f959e] mt-1">
+                  {ticket && remainingSecs > 0
+                    ? `每次远控结束刷新 · 剩余 ${Math.ceil(remainingSecs / 60)} 分钟`
+                    : "每次远控结束刷新"}
+                </div>
+              </>
+            ) : (
+              <div className="text-[13px] text-[#8f959e] py-1">
+                {controllerOnly
+                  ? "当前仅支持主控模式"
+                  : allowAssist
+                    ? "对方发起连接时需在本机手动确认"
+                    : "开启远程协助后可生成临时验证码"}
+              </div>
+            )}
+          </div>
+
+          {/* Right CTA: Copy & Share */}
           <button
             type="button"
-            className="link justify-start"
-            onClick={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
+            disabled={!selfNineCode}
+            onClick={() => void handleShareCopy()}
+            className="uu-btn h-9 px-5 rounded-[6px] border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
           >
-            <QrCode size={14} />
-            局域网设备推荐使用二维码 / 6 位信任码直连配对
+            复制并分享
           </button>
-        </section>
+        </div>
+      </div>
 
-        <form onSubmit={(e) => void handleRedeemSubmit(e)}>
-          <h2>远控伙伴设备</h2>
-          <Input
-            className="partner-input"
-            inputMode="numeric"
-            aria-label="伙伴 9 位设备 ID"
-            placeholder="输入 9 位伙伴设备 ID"
-            value={partner}
-            onChange={(e) => {
-              setPartner(formatId(e.target.value));
-              setRedeemError("");
-            }}
-            onPaste={(e) => {
-              if (detectClipboard) {
-                const match = e.clipboardData.getData("text").match(/\d{3} ?\d{3} ?\d{3}/);
-                if (match) {
-                  e.preventDefault();
-                  setPartner(formatId(match[0]));
-                }
-              }
-            }}
-          />
-          <Input
-            className="code-input"
-            aria-label="6 位临时协助验证码"
-            autoComplete="one-time-code"
-            placeholder="输入对方 6 位临时验证码"
-            value={tempCodeInput}
-            onChange={(e) => {
-              setTempCodeInput(
-                e.target.value
-                  .replace(/[^a-z0-9]/gi, "")
-                  .toUpperCase()
-                  .slice(0, 8)
-              );
-              setRedeemError("");
-            }}
-          />
-          {isSelfCode && <small className="error">不能输入本机的协助 ID</small>}
+      {/* Card 2: 远控伙伴设备 (1:1 UU Remote) */}
+      <div className="uu-card overflow-hidden">
+        <div className="px-5 py-4">
+          <strong className="text-[15px] font-semibold text-[#1f2329] block">远控伙伴设备</strong>
+          <span className="text-[12.5px] text-[#8f959e] mt-1 block">
+            通过其他设备的【设备ID】及【设备验证码】启动远程控制
+          </span>
+        </div>
+
+        <div className="uu-divider h-px bg-[#eef0f4]" />
+
+        <form onSubmit={(e) => void handleRedeemSubmit(e)} className="px-5 py-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[180px]">
+              <div className="text-[12.5px] text-[#555c68] mb-1.5">伙伴的设备ID</div>
+              <Input
+                className="partner-input h-9"
+                inputMode="numeric"
+                aria-label="伙伴 9 位设备 ID"
+                placeholder="请输入设备ID"
+                value={partner}
+                onChange={(e) => {
+                  setPartner(formatId(e.target.value));
+                  setRedeemError("");
+                }}
+                onPaste={(e) => {
+                  if (detectClipboard) {
+                    const match = e.clipboardData.getData("text").match(/\d{3} ?\d{3} ?\d{3}/);
+                    if (match) {
+                      e.preventDefault();
+                      setPartner(formatId(match[0]));
+                    }
+                  }
+                }}
+              />
+            </div>
+            <div className="w-[155px] shrink-0">
+              <div className="text-[12.5px] text-[#555c68] mb-1.5">验证码</div>
+              <Input
+                className="code-input h-9"
+                aria-label="6 位临时协助验证码"
+                autoComplete="one-time-code"
+                placeholder="6 位验证码"
+                value={tempCodeInput}
+                onChange={(e) => {
+                  setTempCodeInput(
+                    e.target.value
+                      .replace(/[^a-z0-9]/gi, "")
+                      .toUpperCase()
+                      .slice(0, 8)
+                  );
+                  setRedeemError("");
+                }}
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={!canSubmitRedeem}
+              className={`uu-btn h-9 px-6 rounded-[6px] text-[13px] font-medium shrink-0 ${
+                canSubmitRedeem
+                  ? "uu-btn-primary bg-[#266eff] hover:bg-[#1a5be6] text-white border-[#266eff]"
+                  : "bg-[#c7ccd4] border-[#c7ccd4] text-white !opacity-100 cursor-default"
+              }`}
+            >
+              {redeeming ? "连接中…" : "连接"}
+            </button>
+          </div>
+
+          {isSelfCode && <p className="error text-[12px] mt-2">不能输入本机的协助 ID</p>}
           {redeemError && (
-            <p role="alert" className="error text-xs break-words">
+            <p role="alert" className="error text-[12px] mt-2 break-words">
               {redeemError}
             </p>
           )}
-          <Button
-            type="submit"
-            variant="primary"
-            disabled={!canSubmitRedeem}
-            loading={redeeming}
-            loadingText="正在核验协助凭据…"
-            fullWidth
-          >
-            兑换凭据并连接
-          </Button>
-          <button
-            type="button"
-            className="link"
-            onClick={() => ui.openLanPairModal("redeem")}
-          >
-            改用局域网 IP + 6 位信任码配对
-          </button>
         </form>
-      </div>
 
-      <div className="between section-line">
-        <h2>最近协助记录</h2>
-        {nav.recentAssistIds.length > 0 && (
-          <button type="button" className="meta" onClick={nav.clearRecentAssist}>
-            清除记录
-          </button>
-        )}
-      </div>
+        <div className="uu-divider h-px bg-[#eef0f4]" />
 
-      <div className="grouped">
-        {nav.recentAssistIds.length === 0 && (
-          <p className="empty">暂无最近协助记录，成功连接伙伴后将自动保存在此处</p>
-        )}
-        {nav.recentAssistIds.map((code) => {
-          const digits = code.replace(/\D/g, "");
-          const fav = ui.favoritesState.find(
-            (f) => f.device_id === digits || f.nine_digit_code?.replace(/\D/g, "") === digits
-          );
-          const d = nav.target(code);
-          return (
-            <div className="list-row" key={code}>
+        <div className="px-5 py-4">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-[13px] font-medium text-[#1f2329]">最近连接</span>
+            {nav.recentAssistIds.length > 0 && (
               <button
                 type="button"
-                className="row-main"
-                onClick={() => setPartner(code)}
-                title="填入设备 ID"
+                onClick={nav.clearRecentAssist}
+                className="text-[12.5px] text-[#555c68] hover:text-[#1f2329] inline-flex items-center gap-1"
               >
-                <OsTile os={d.os} online={d.online} />
-                <b className="truncate flex-1">{fav?.remark || fav?.name || d.name}</b>
-                <span className="mono">{code}</span>
+                <Trash2 size={13} />
+                清除记录
               </button>
-              <button
-                type="button"
-                className={fav ? "star" : ""}
-                title={fav ? "取消收藏" : "收藏伙伴"}
-                onClick={() => {
-                  if (fav) {
-                    void ui.removePartnerFavorite(fav.device_id).catch(() => {});
-                  } else {
-                    void ui
-                      .addPartnerFavorite({
-                        device_id: digits || code,
-                        nine_digit_code: digits.length === 9 ? digits : null,
-                        name: d.name,
-                        remark: d.name,
-                        os: d.os,
-                      })
-                      .catch(() => {});
-                  }
-                }}
-              >
-                <Star size={16} fill={fav ? "currentColor" : "none"} />
-              </button>
-              <button type="button" className="link" onClick={() => nav.assist(code)}>
-                连接
-              </button>
-              <IconButton
-                icon={X}
-                title="移除记录"
-                onClick={() => nav.removeRecentAssist(code)}
-              />
+            )}
+          </div>
+
+          {nav.recentAssistIds.length === 0 ? (
+            <p className="text-[12.5px] text-[#8f959e] py-2">
+              暂无最近连接记录，成功协助后将显示在此处
+            </p>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {nav.recentAssistIds.map((code) => {
+                const digits = code.replace(/\D/g, "");
+                const fav = ui.favoritesState.find(
+                  (f) =>
+                    f.device_id === digits ||
+                    f.nine_digit_code?.replace(/\D/g, "") === digits
+                );
+                const d = nav.target(code);
+                return (
+                  <div
+                    key={code}
+                    className="h-8 px-2.5 rounded-[6px] border border-[#e5e7ec] bg-white hover:border-[#c8d0de] flex items-center justify-between gap-1 text-[12px] text-[#1f2329]"
+                  >
+                    <button
+                      type="button"
+                      title={fav ? "取消收藏" : "收藏设备"}
+                      onClick={() => {
+                        if (fav) {
+                          void ui.removePartnerFavorite(fav.device_id).catch(() => {});
+                        } else {
+                          void ui
+                            .addPartnerFavorite({
+                              device_id: digits || code,
+                              nine_digit_code: digits.length === 9 ? digits : null,
+                              name: d.name,
+                              remark: d.name,
+                              os: d.os,
+                            })
+                            .catch(() => {});
+                        }
+                      }}
+                      className={
+                        fav ? "text-[#f59e0b]" : "text-[#b8bec8] hover:text-[#f59e0b]"
+                      }
+                    >
+                      <Star size={12} fill={fav ? "currentColor" : "none"} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPartner(code)}
+                      title="填入伙伴设备 ID"
+                      className="mono text-[12px] truncate flex-1 text-center"
+                    >
+                      {digits || code}
+                    </button>
+                    <button
+                      type="button"
+                      title="移除记录"
+                      aria-label="移除记录"
+                      onClick={() => nav.removeRecentAssist(code)}
+                      className="text-[#b8bec8] hover:text-[#555c68]"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
+          )}
+        </div>
       </div>
     </div>
   );
@@ -628,7 +713,7 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
         if (!nextOpen) ui.closeLanPairModal();
       }}
     >
-      <DialogContent size="md" glass className="sheet">
+      <DialogContent size="md" className="sheet bg-white">
         <DialogClose />
         <DialogHeader>
           <DialogTitle>局域网设备配对与信任码</DialogTitle>
@@ -692,10 +777,7 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                     />
                   </div>
 
-                  <div
-                    className="relative w-44 h-44 p-2 rounded-xl border flex items-center justify-center bg-white"
-                    style={{ borderColor: "var(--line)" }}
-                  >
+                  <div className="relative w-44 h-44 p-2 rounded-[8px] border border-[#e5e7ec] flex items-center justify-center bg-white">
                     {qrSvg ? (
                       <svg
                         role="img"
@@ -704,7 +786,7 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                         className={`w-full h-full transition-opacity ${
                           loadingTicket || remainingSecs === 0 ? "opacity-30" : "opacity-100"
                         }`}
-                        fill="#111827"
+                        fill="#1f2329"
                         shapeRendering="crispEdges"
                       >
                         <path d={qrSvg.path} />
@@ -716,8 +798,7 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                       <button
                         type="button"
                         onClick={() => void generateTicket(preset)}
-                        className="absolute inset-0 flex items-center justify-center bg-white/85 font-medium"
-                        style={{ color: "var(--blue)" }}
+                        className="absolute inset-0 flex items-center justify-center bg-white/90 font-medium text-[#266eff]"
                       >
                         已过期 · 点击刷新
                       </button>
@@ -729,12 +810,11 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                       <button
                         type="button"
                         onClick={() => void handleCopy(ticket.code, "6 位信任码")}
-                        className="inline-flex items-center gap-2 px-4 py-1.5 rounded-lg border mono text-2xl tracking-widest"
-                        style={{ borderColor: "var(--line)", background: "var(--tint)" }}
+                        className="inline-flex items-center gap-2 px-4 py-1.5 rounded-[8px] border border-[#e5e7ec] bg-[#f7f8fa] mono text-2xl tracking-widest text-[#1f2329]"
                         title="点击复制 6 位信任码"
                       >
                         <span>{formatSixDigitCode(ticket.code)}</span>
-                        <Copy size={15} />
+                        <Copy size={15} className="text-[#555c68]" />
                       </button>
                       <div className="flex flex-wrap items-center justify-center gap-2 meta mono">
                         <span>{store.localHost.local_ip}</span>
@@ -964,14 +1044,14 @@ export function ConnectionOverlays({
           if (!open) void handleCancelConnection();
         }}
       >
-        <DialogContent size="sm" glass className="sheet connect">
+        <DialogContent size="sm" className="sheet connect bg-white">
           {conn && connTargetUi && (
             <motion.div
               className="form"
               key={isFailed ? "failed" : "connecting"}
-              initial={{ opacity: 0, y: 7 }}
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              transition={{ type: "spring", stiffness: 400, damping: 29 }}
+              transition={{ duration: 0.16 }}
             >
               {isFailed ? (
                 <CircleAlert className="error" />
@@ -988,7 +1068,8 @@ export function ConnectionOverlays({
               </DialogTitle>
 
               <p className="meta break-words">
-                {connTargetUi.name}　·　{connTargetUi.ip !== "—" ? connTargetUi.ip : connTargetUi.deviceCode}
+                {connTargetUi.name} ·{" "}
+                {connTargetUi.ip !== "—" ? connTargetUi.ip : connTargetUi.deviceCode}
               </p>
 
               <div className="flex flex-wrap justify-center gap-1.5">
@@ -1061,51 +1142,53 @@ export function ConnectionOverlays({
         </DialogContent>
       </Dialog>
 
-      {/* 2. Real Incoming LAN Pair SAS Approval Dialog */}
+      {/* 2. Real Incoming LAN Pair SAS Approval Dialog (C03 Explicit Host Tool Consent) */}
       <Dialog
         open={incomingOpen}
         onOpenChange={(open) => {
           if (!open) ui.setLanPairIncomingHidden(true);
         }}
       >
-        <DialogContent size="sm" glass className="sheet connect">
+        <DialogContent size="sm" className="sheet connect bg-white">
           {incomingPair && (
             <motion.div
               className="form"
-              initial={{ opacity: 0, y: 7 }}
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              transition={{ type: "spring", stiffness: 400, damping: 29 }}
+              transition={{ duration: 0.16 }}
             >
-              <ShieldCheck />
+              <ShieldCheck className="text-[#266eff]" />
               <DialogTitle>局域网连接确认</DialogTitle>
               <div className="flex items-center justify-center gap-2">
                 <OsTile size="sm" os={incomingPair.client_os} />
                 <b>{incomingPair.client_name}</b>
               </div>
               <p className="meta mono">
-                证书指纹 {shortSpki(incomingPair.client_spki_sha256) ?? incomingPair.client_spki_sha256}
+                证书指纹{" "}
+                {shortSpki(incomingPair.client_spki_sha256) ?? incomingPair.client_spki_sha256}
               </p>
 
-              <div className="verify-sas">
+              <div className="verify-sas rounded-[8px] border border-[#d6e6ff] bg-[#e8f2ff]/60 px-4 py-3">
                 <small>6 位安全核验码（SAS）</small>
-                <b className="mono">{incomingPair.sas_code}</b>
+                <b className="mono text-[#1f2329]">{incomingPair.sas_code}</b>
                 <small>请核对对方屏幕显示的 6 位数字与此处完全一致</small>
               </div>
 
               <fieldset
-                className="w-full rounded-xl border p-3 text-left flex flex-col gap-2"
-                style={{ borderColor: "var(--line)", background: "var(--tint)" }}
+                className="w-full rounded-[8px] border border-[#e5e7ec] bg-[#f7f8fa] p-3 text-left flex flex-col gap-2"
                 data-testid="lan-pair-tool-consent"
               >
                 <div className="between gap-2">
-                  <legend className="text-xs font-medium">主机工具显式授权（默认全部关闭）</legend>
+                  <legend className="text-xs font-medium text-[#1f2329]">
+                    主机工具显式授权（默认全部关闭）
+                  </legend>
                   <small className="meta">最小权限</small>
                 </div>
                 <div className="grid grid-cols-2 gap-x-3 gap-y-2">
                   {HOST_TOOL_CONSENT_OPTIONS.map((opt) => (
                     <label
                       key={opt.key}
-                      className="flex items-center gap-2 text-xs cursor-pointer select-none"
+                      className="flex items-center gap-2 text-xs text-[#1f2329] cursor-pointer select-none"
                       title={opt.description}
                     >
                       <input
@@ -1169,13 +1252,13 @@ export function ConnectionOverlays({
           if (!open) nav.closeOverlay();
         }}
       >
-        <DialogContent size="sm" glass className="sheet connect">
+        <DialogContent size="sm" className="sheet connect bg-white">
           {assistOverlay && (
             <form className="form" onSubmit={(e) => void handleAssistOverlaySubmit(e)}>
-              <KeyRound />
+              <KeyRound className="text-[#266eff]" />
               <DialogTitle>输入远程协助验证码</DialogTitle>
               <p className="meta break-words">
-                {assistOverlay.device.name}　·　{assistOverlay.device.deviceCode}
+                {assistOverlay.device.name} · {assistOverlay.device.deviceCode}
               </p>
               <Input
                 autoFocus

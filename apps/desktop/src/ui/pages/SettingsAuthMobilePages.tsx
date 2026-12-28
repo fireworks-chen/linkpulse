@@ -3,18 +3,21 @@ import { Badge, Button, Input, Select, Switch, useToast } from "@pikoloo/darwin-
 import { motion } from "motion/react";
 import {
   CheckCircle2,
+  ChevronRight,
+  ClipboardCheck,
   Eye,
   EyeOff,
-  Keyboard,
+  FolderOpen,
+  FolderSync,
+  Globe,
+  LayoutGrid,
   Lock,
   LogOut,
   Monitor,
-  Network,
   Pencil,
-  Plus,
+  Power,
   QrCode,
   RefreshCw,
-  RotateCcw,
   Server,
   Shield,
   X,
@@ -55,7 +58,6 @@ import {
   isHostControllerOnly,
   Mark,
   OsTile,
-  Segment,
   Sheet,
   shortSpki,
   TccPermissionsCard,
@@ -64,21 +66,66 @@ import {
 import { desktopStore, useDesktopStore, type DesktopStore } from "../store";
 import type { AppNavActions, SettingsTab } from "../types";
 
-const tabs = [
-  ["general", "常规", Monitor],
-  ["security", "安全", Shield],
-  ["keyboard", "键盘", Keyboard],
-  ["network", "网络", Network],
-] as const;
+const SETTINGS_TABS: ReadonlyArray<readonly [SettingsTab, string]> = [
+  ["general", "常规"],
+  ["security", "安全"],
+  ["keyboard", "键盘"],
+  ["network", "网络"],
+];
 
-function Row({ label, subtitle, children }: { label: string; subtitle?: string; children: ReactNode }) {
+function SettingCardRow({
+  icon,
+  label,
+  subtitle,
+  indented = false,
+  children,
+}: {
+  icon?: ReactNode;
+  label: string;
+  subtitle?: string;
+  indented?: boolean;
+  children: ReactNode;
+}) {
   return (
-    <div className="between gap-3">
-      <div className="min-w-0">
-        <span>{label}</span>
-        {subtitle && <small className="block">{subtitle}</small>}
+    <div
+      className={`uu-card-row px-5 py-4 flex items-center justify-between gap-4 ${
+        indented ? "pl-[54px] border-t border-[#eef0f4]" : ""
+      }`}
+    >
+      <div className="flex items-center gap-3.5 min-w-0">
+        {!indented && icon && <span className="text-[#374151] shrink-0">{icon}</span>}
+        <div className="min-w-0">
+          <div className="text-[14px] text-[#1f2329]">{label}</div>
+          {subtitle && (
+            <div className="text-[12px] text-[#8f959e] mt-0.5 leading-snug">{subtitle}</div>
+          )}
+        </div>
       </div>
-      {children}
+      <div className="flex items-center gap-2.5 shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function UuSwitchControl({
+  checked,
+  disabled,
+  ariaLabel,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  ariaLabel: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center gap-2.5 shrink-0">
+      <span className="text-[13px] text-[#555c68]">{checked ? "开" : "关"}</span>
+      <Switch
+        aria-label={ariaLabel}
+        checked={checked}
+        disabled={disabled}
+        onChange={onChange}
+      />
     </div>
   );
 }
@@ -112,12 +159,21 @@ function KeySettings() {
 
   function renderKeyRow(s: DesktopShortcutBinding, local = false) {
     return (
-      <Row key={s.id} label={s.label}>
-        <div className="flex gap-1 items-center">
+      <div
+        key={s.id}
+        className="pl-[24px] pr-5 py-3 flex items-center justify-between gap-3 text-[13.5px]"
+      >
+        <span className="text-[#1f2329] truncate">{s.label}</span>
+        <div className="flex items-center gap-1.5 shrink-0">
           {s.keys.map((key) => (
-            <kbd key={key}>{key}</kbd>
+            <kbd
+              key={key}
+              className="inline-flex items-center justify-center min-w-[26px] h-6 px-2 rounded-[5px] bg-[#e8f2ff] text-[#266eff] text-[12px] font-medium"
+            >
+              {key}
+            </kbd>
           ))}
-          {!s.keys.length && <small>未设置</small>}
+          {!s.keys.length && <small className="text-[#8f959e]">未设置</small>}
           {local ? (
             <IconButton
               icon={X}
@@ -130,37 +186,70 @@ function KeySettings() {
               }
             />
           ) : (
-            <IconButton icon={Pencil} title="修改快捷键" disabled={saving} onClick={() => edit(s)} />
+            <IconButton
+              icon={Pencil}
+              title="修改快捷键"
+              disabled={saving}
+              onClick={() => edit(s)}
+            />
           )}
         </div>
-      </Row>
+      </div>
     );
   }
 
   return (
     <>
-      <div className="between section-line">
-        <h2>仅本机响应</h2>
-        <IconButton
-          icon={Plus}
-          title="添加本机快捷键"
-          onClick={() => edit({ id: "", keys: [], label: "" })}
-        />
+      <div className="uu-card overflow-hidden">
+        <div className="px-5 py-4 flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[14px] font-medium text-[#1f2329]">仅本机响应</div>
+            <div className="text-[12px] text-[#8f959e] mt-0.5">
+              远控时按下以下快捷键，仅在控制端本地响应，不会发送到被控端。
+            </div>
+          </div>
+          <button
+            type="button"
+            className="uu-btn h-8 px-4 rounded-[6px] border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
+            onClick={() => edit({ id: "", keys: [], label: "" })}
+          >
+            添加
+          </button>
+        </div>
+        <div className="border-t border-[#eef0f4] divide-y divide-[#eef0f4]">
+          {localKeys.length > 0 ? (
+            localKeys.map((k) => renderKeyRow(k, true))
+          ) : (
+            <div className="px-5 py-3.5 text-[13px] text-[#8f959e]">当前暂无配置</div>
+          )}
+        </div>
       </div>
-      {localKeys.length > 0 && (
-        <div className="grouped">{localKeys.map((k) => renderKeyRow(k, true))}</div>
-      )}
-      <div className="between section-line">
-        <h2>功能快捷键</h2>
-        <IconButton
-          icon={RotateCcw}
-          title="还原默认按键"
-          disabled={saving}
-          onClick={() => void commitShortcuts({ shortcuts: DEFAULT_DESKTOP_SHORTCUTS })}
-        />
+
+      <div className="uu-card overflow-hidden">
+        <div className="px-5 py-4 flex items-center justify-between gap-3 border-b border-[#eef0f4]">
+          <div>
+            <div className="text-[14px] font-medium text-[#1f2329]">功能快捷键</div>
+            <div className="text-[12px] text-[#8f959e] mt-0.5">
+              按下以下快捷键时，仅在本地触发对应功能，不会发送到被控端。
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={saving}
+            className="uu-btn h-8 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
+            onClick={() => void commitShortcuts({ shortcuts: DEFAULT_DESKTOP_SHORTCUTS })}
+          >
+            还原默认按键
+          </button>
+        </div>
+        <div className="divide-y divide-[#eef0f4]">{shortcuts.map((k) => renderKeyRow(k))}</div>
       </div>
-      <div className="grouped">{shortcuts.map((k) => renderKeyRow(k))}</div>
-      <Sheet title={draft?.label || "添加本机快捷键"} open={!!draft} close={() => setDraft(undefined)}>
+
+      <Sheet
+        title={draft?.label || "添加本机快捷键"}
+        open={!!draft}
+        close={() => setDraft(undefined)}
+      >
         {draft && (
           <div className="form">
             {!draft.id && (
@@ -390,17 +479,13 @@ export function TrustedDevicesPanel({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="between section-line">
+      <div className="between">
         <div className="flex items-center gap-2">
-          <h2>已信任设备管理</h2>
+          <h2 className="text-[13.5px] font-semibold text-[#1f2329]">已信任设备管理</h2>
           <Badge variant="secondary">{clients.length + hosts.length}</Badge>
         </div>
         <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => ui.openLanPairModal()}
-          >
+          <Button size="sm" variant="secondary" onClick={() => ui.openLanPairModal()}>
             <QrCode size={13} />
             信任码配对
           </Button>
@@ -439,7 +524,9 @@ export function TrustedDevicesPanel({
             );
             const activeTools = (spkiKey && toolDrafts[spkiKey]) || savedTools;
             const enabledToolCount = Object.values(activeTools).filter(Boolean).length;
-            const hasUnsavedTools = Boolean(spkiKey && !toolPermissionsEqual(activeTools, savedTools));
+            const hasUnsavedTools = Boolean(
+              spkiKey && !toolPermissionsEqual(activeTools, savedTools)
+            );
             const savingTools = Boolean(spkiKey && savingToolsSpki === spkiKey);
             return (
               <div key={client.uuid} className="flex flex-col gap-2.5 py-3 px-4">
@@ -492,13 +579,14 @@ export function TrustedDevicesPanel({
 
                 {/* C03: Host-side explicit tool consent per paired controller SPKI (defaults to TOOL_PERMISSION_NONE) */}
                 <div
-                  className="rounded-lg border px-3 py-2.5 flex flex-col gap-2"
-                  style={{ borderColor: "var(--line)", background: "var(--tint)" }}
+                  className="rounded-[8px] border border-[#e5e7ec] bg-[#f7f8fa] px-3 py-2.5 flex flex-col gap-2"
                   data-testid={`trusted-client-tool-consent-${client.uuid}`}
                 >
                   <div className="between flex-wrap gap-2">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-medium">主机工具显式授权（:48191）</span>
+                      <span className="text-xs font-medium text-[#1f2329]">
+                        主机工具显式授权（:48191）
+                      </span>
                       <Badge variant={enabledToolCount > 0 ? "info" : "secondary"}>
                         {enabledToolCount > 0 ? `已开放 ${enabledToolCount} 项` : "默认全部关闭"}
                       </Badge>
@@ -540,7 +628,7 @@ export function TrustedDevicesPanel({
                       {HOST_TOOL_CONSENT_OPTIONS.map((opt) => (
                         <label
                           key={opt.key}
-                          className="flex items-center gap-2 text-xs cursor-pointer select-none"
+                          className="flex items-center gap-2 text-xs text-[#1f2329] cursor-pointer select-none"
                           title={opt.description}
                         >
                           <input
@@ -600,7 +688,8 @@ export function TrustedDevicesPanel({
                       <Badge variant="secondary">{formatTrustOrigin(host.origin)}</Badge>
                     </div>
                     <small className="mono">
-                      {host.last_known_addr ?? "局域网已固定"} · {shortSpki(host.spki_sha256) ?? "SPKI 已固定"}
+                      {host.last_known_addr ?? "局域网已固定"} ·{" "}
+                      {shortSpki(host.spki_sha256) ?? "SPKI 已固定"}
                     </small>
                   </div>
                 </div>
@@ -654,8 +743,8 @@ function AuthPolicySelector() {
             onClick={() => void handleSelect(opt.value)}
             className="w-full text-left px-4 py-3 flex items-start justify-between gap-3 transition-colors"
             style={{
-              background: selected ? "var(--selection)" : "transparent",
-              color: selected ? "var(--selected)" : "var(--text)",
+              background: selected ? "var(--uu-blue-soft, #e8f2ff)" : "transparent",
+              color: selected ? "var(--uu-blue, #266eff)" : "var(--ink-1, #1f2329)",
             }}
           >
             <div className="min-w-0 flex-1">
@@ -663,7 +752,7 @@ function AuthPolicySelector() {
                 <b>{opt.title}</b>
                 <Badge variant={selected ? "info" : "secondary"}>{opt.badge}</Badge>
               </div>
-              <small className="block mt-1 leading-relaxed">{opt.subtitle}</small>
+              <small className="block mt-1 leading-relaxed text-[#555c68]">{opt.subtitle}</small>
             </div>
             <div className="pt-0.5 shrink-0">
               {busy ? (
@@ -671,10 +760,7 @@ function AuthPolicySelector() {
               ) : selected ? (
                 <CheckCircle2 size={17} />
               ) : (
-                <span
-                  className="inline-block w-4 h-4 rounded-full border"
-                  style={{ borderColor: "var(--line)" }}
-                />
+                <span className="inline-block w-4 h-4 rounded-full border border-[#d8dde6]" />
               )}
             </div>
           </button>
@@ -706,6 +792,7 @@ export function SettingsPage({
   const clientLock = ui.clientLockState;
 
   const [receiveDirDraft, setReceiveDirDraft] = useState(dp?.receive_dir ?? "~/Downloads/LinkPulse");
+  const [editingReceiveDir, setEditingReceiveDir] = useState(false);
   const [proxyHostDraft, setProxyHostDraft] = useState(dp?.proxy_host ?? "127.0.0.1");
   const [proxyPortDraft, setProxyPortDraft] = useState(dp?.proxy_port ? String(dp.proxy_port) : "");
   const [proxyCheckMsg, setProxyCheckMsg] = useState("");
@@ -753,7 +840,13 @@ export function SettingsPage({
     const protocol: ProxyProtocol = dp?.proxy_protocol ?? "none";
     const parsedPort = proxyPortDraft.trim() ? Number(proxyPortDraft.trim()) : null;
     if (protocol !== "none") {
-      if (!proxyHostDraft.trim() || !parsedPort || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      if (
+        !proxyHostDraft.trim() ||
+        !parsedPort ||
+        !Number.isInteger(parsedPort) ||
+        parsedPort < 1 ||
+        parsedPort > 65535
+      ) {
         setProxyCheckMsg("请输入有效的代理主机地址和 1-65535 端口");
         return;
       }
@@ -818,26 +911,38 @@ export function SettingsPage({
   const assistCodeMode = ui.assistIdentityState?.code_mode ?? dp?.assist_code_mode ?? "temporary";
 
   return (
-    <div className="page settings">
-      <div className="settings-tabs">
-        {tabs.map(([key, name, Icon]) => (
-          <button
-            key={key}
-            type="button"
-            aria-pressed={key === initialTab}
-            onClick={() => nav.navigate({ kind: "settings", tab: key })}
-          >
-            <Icon size={17} />
-            {name}
-          </button>
-        ))}
+    <div className="uu-page max-w-[720px]">
+      <h1 className="uu-page-title text-[22px] font-bold mb-4">设置</h1>
+
+      {/* 4 Underline Tabs (1:1 UU Remote) */}
+      <div className="uu-tabs flex items-center gap-7 mb-5">
+        {SETTINGS_TABS.map(([key, name]) => {
+          const active = key === initialTab;
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={active}
+              onClick={() => nav.navigate({ kind: "settings", tab: key })}
+              className={`uu-tab pb-2 text-[14px] relative transition-colors ${
+                active
+                  ? "uu-tab-active text-[#1f2329] font-medium"
+                  : "text-[#555c68] hover:text-[#1f2329]"
+              }`}
+            >
+              {name}
+              {active && (
+                <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-4 h-[2.5px] rounded-full bg-[#266eff]" />
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {prefsUnavailable && initialTab !== "security" && (
         <div
           role="status"
-          className="rounded-xl border px-4 py-2.5 mt-4 meta"
-          style={{ borderColor: "var(--line)", background: "var(--paper)" }}
+          className="uu-notice-banner mb-4 px-4 py-3 rounded-[8px] bg-[#f7f8fa] border border-[#eef0f4] text-[12.5px] text-[#555c68]"
         >
           持久化偏好设置接口（desktop_prefs）当前尚未在本地客户端启用，变更可能无法跨重启持久化。
         </div>
@@ -845,28 +950,137 @@ export function SettingsPage({
 
       <motion.div
         key={initialTab}
-        initial={{ opacity: 0.3, y: 3 }}
+        initial={{ opacity: 0.35, y: 3 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.16 }}
+        transition={{ duration: 0.14 }}
+        className="uu-settings-list space-y-3"
       >
+        {/* Tab 1: 常规 (Single-column UU white cards) */}
         {initialTab === "general" && (
           <>
-            <h2>外观与窗口</h2>
-            <div className="grouped">
-              <Row label="外观">
-                <Segment
-                  items={["浅色", "暗色"] as const}
-                  value={nav.theme === "dark" ? "暗色" : "浅色"}
-                  onChange={(v) => nav.setTheme(v === "暗色" ? "dark" : "light")}
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow icon={<Power size={16} />} label="开机自动启动">
+                <UuSwitchControl
+                  ariaLabel="开机自动启动"
+                  checked={Boolean(dp?.auto_start)}
+                  onChange={(v) => void patchPrefs({ auto_start: v })}
                 />
-              </Row>
-              <Row label="关闭窗口时" subtitle="控制点击窗口关闭按钮后是最小化到系统托盘还是直接退出">
+              </SettingCardRow>
+              <SettingCardRow
+                indented
+                label="允许局域网唤醒"
+                subtitle="协助配置本设备支持 Wake-on-LAN 远程开机"
+              >
+                <UuSwitchControl
+                  ariaLabel="允许远程唤醒"
+                  checked={dp?.allow_wol ?? true}
+                  onChange={(v) => void patchPrefs({ allow_wol: v })}
+                />
+              </SettingCardRow>
+            </div>
+
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<Monitor size={16} />}
+                label="被控时防止休眠"
+                subtitle="休眠将导致电脑无法远程控制（强烈推荐开启）"
+              >
+                <UuSwitchControl
+                  ariaLabel="被控时防止电脑休眠"
+                  checked={dp?.prevent_sleep_when_hosted ?? true}
+                  onChange={(v) => void patchPrefs({ prevent_sleep_when_hosted: v })}
+                />
+              </SettingCardRow>
+            </div>
+
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<RefreshCw size={16} />}
+                label="自动更新"
+                subtitle="开启后会在电脑闲时自动检查更新，避免打扰"
+              >
+                <UuSwitchControl
+                  ariaLabel="自动检查更新"
+                  checked={dp?.auto_update ?? true}
+                  onChange={(v) => void patchPrefs({ auto_update: v })}
+                />
+              </SettingCardRow>
+            </div>
+
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<FolderSync size={16} />}
+                label="拖入文件显示发送浮窗"
+                subtitle="开启后，可在被控时拖拽文件向主控端快速发送"
+              >
+                <UuSwitchControl
+                  ariaLabel="拖入文件时显示发送浮窗"
+                  checked={dp?.drag_file_send_float ?? true}
+                  onChange={(v) => void patchPrefs({ drag_file_send_float: v })}
+                />
+              </SettingCardRow>
+            </div>
+
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<ClipboardCheck size={16} />}
+                label="自动识别剪贴板设备 ID"
+                subtitle="开启后，可检测剪贴板中的 9 位协助 ID 快速发起远控"
+              >
+                <UuSwitchControl
+                  ariaLabel="粘贴时自动识别 9 位设备 ID"
+                  checked={Boolean(dp?.detect_clipboard_device_id)}
+                  onChange={(v) => void patchPrefs({ detect_clipboard_device_id: v })}
+                />
+              </SettingCardRow>
+            </div>
+
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<FolderOpen size={16} />}
+                label="文件接收路径"
+                subtitle={dp?.receive_dir ?? receiveDirDraft}
+              >
+                <button
+                  type="button"
+                  title="修改接收路径"
+                  aria-label="修改接收路径"
+                  onClick={() => setEditingReceiveDir((prev) => !prev)}
+                  className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
+                >
+                  {editingReceiveDir ? "收起" : "修改"}
+                </button>
+              </SettingCardRow>
+              {editingReceiveDir && (
+                <div className="pl-[54px] pr-5 py-3 border-t border-[#eef0f4] flex items-center gap-2">
+                  <Input
+                    aria-label="默认文件接收目录"
+                    value={receiveDirDraft}
+                    onChange={(e) => setReceiveDirDraft(e.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={receiveDirDraft.trim() === (dp?.receive_dir ?? "")}
+                    onClick={async () => {
+                      await patchPrefs({ receive_dir: receiveDirDraft.trim() });
+                      setEditingReceiveDir(false);
+                    }}
+                  >
+                    保存
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow icon={<Monitor size={16} />} label="关闭主窗口行为">
                 <Select
-                  className="w-44"
+                  className="w-40"
                   value={currentCloseAction}
                   options={[
-                    { value: "后台运行", label: "隐藏到托盘（后台运行）" },
-                    { value: "退出应用", label: "退出应用" },
+                    { value: "后台运行", label: "隐藏至系统托盘" },
+                    { value: "退出应用", label: "退出程序" },
                   ]}
                   onChange={(e) => {
                     const isExit = e.target.value === "退出应用";
@@ -876,142 +1090,74 @@ export function SettingsPage({
                     });
                   }}
                 />
-              </Row>
-            </div>
-
-            <h2>启动与运行</h2>
-            <div className="grouped">
-              <Row label="开机自动启动">
-                <Switch
-                  aria-label="开机自动启动"
-                  checked={Boolean(dp?.auto_start)}
-                  onChange={(v) => void patchPrefs({ auto_start: v })}
-                />
-              </Row>
-              <Row label="允许远程唤醒 (Wake-on-LAN)">
-                <Switch
-                  aria-label="允许远程唤醒"
-                  checked={dp?.allow_wol ?? true}
-                  onChange={(v) => void patchPrefs({ allow_wol: v })}
-                />
-              </Row>
-              <Row label="被控时防止电脑休眠">
-                <Switch
-                  aria-label="被控时防止电脑休眠"
-                  checked={dp?.prevent_sleep_when_hosted ?? true}
-                  onChange={(v) => void patchPrefs({ prevent_sleep_when_hosted: v })}
-                />
-              </Row>
-              <Row label="自动检查更新">
-                <Switch
-                  aria-label="自动检查更新"
-                  checked={dp?.auto_update ?? true}
-                  onChange={(v) => void patchPrefs({ auto_update: v })}
-                />
-              </Row>
-            </div>
-
-            <h2>交互与文件传输</h2>
-            <div className="grouped">
-              <Row
-                label="拖入文件时显示发送浮窗"
-                subtitle="将文件拖至桌面边缘或远控窗口时显示快速发送浮窗（受能力门控约束）"
-              >
-                <Switch
-                  aria-label="拖入文件时显示发送浮窗"
-                  checked={dp?.drag_file_send_float ?? true}
-                  onChange={(v) => void patchPrefs({ drag_file_send_float: v })}
-                />
-              </Row>
-              <Row label="粘贴时自动识别 9 位设备 ID">
-                <Switch
-                  aria-label="粘贴时自动识别 9 位设备 ID"
-                  checked={Boolean(dp?.detect_clipboard_device_id)}
-                  onChange={(v) => void patchPrefs({ detect_clipboard_device_id: v })}
-                />
-              </Row>
-              <Row label="默认文件接收目录">
-                <div className="flex items-center gap-2 w-1/2 justify-end">
-                  <Input
-                    aria-label="默认文件接收目录"
-                    value={receiveDirDraft}
-                    onChange={(e) => setReceiveDirDraft(e.target.value)}
-                  />
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={receiveDirDraft.trim() === (dp?.receive_dir ?? "")}
-                    onClick={() => void patchPrefs({ receive_dir: receiveDirDraft.trim() })}
-                  >
-                    保存
-                  </Button>
-                </div>
-              </Row>
+              </SettingCardRow>
             </div>
           </>
         )}
 
+        {/* Tab 2: 安全 (ONLY 5 primary UU white cards + 1 collapsed <details> drawer) */}
         {initialTab === "security" && (
           <>
-            <h2>本机被控运行态诊断</h2>
-            <HostDiagnosticsPanel />
-
-            <h2>系统权限引导（macOS TCC · P1 → P0）</h2>
-            <TccPermissionsCard />
-
-            <h2>远程鉴权策略（RemoteAuthPolicy）</h2>
-            <AuthPolicySelector />
-
-            <TrustedDevicesPanel store={storeProp} />
-
-            <h2>远程访问与协助开关</h2>
-            <div className="grouped">
-              <Row
-                label="本机允许被远程"
+            {/* Card 1: 允许同账号控制本设备 + 允许本机被远程 */}
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<Monitor size={16} />}
+                label="允许同账号控制本设备"
+              >
+                <UuSwitchControl
+                  ariaLabel="允许同账号设备控制本机"
+                  checked={dp?.allow_same_account ?? true}
+                  onChange={(v) => void patchPrefs({ allow_same_account: v })}
+                />
+              </SettingCardRow>
+              <SettingCardRow
+                indented
+                label="允许本机被远程"
                 subtitle={
                   controllerOnly
-                    ? "当前设备仅支持主控模式，不支持开启被控"
-                    : `${store.localHost.local_ip}:${hostStatus?.capabilities.stream_http_port ?? store.localHost.host_port} · 关闭后立即断开会话并停服`
+                    ? "当前设备仅支持主控模式，暂不支持开启被控"
+                    : "关闭后将立即断开当前远控会话并停止被控服务"
                 }
               >
-                <Switch
-                  aria-label="本机允许被远程"
+                <UuSwitchControl
+                  ariaLabel="本机允许被远程"
                   checked={allowRemoteOn}
                   disabled={controllerOnly}
                   onChange={(v) => void ui.toggleAllowRemote(v)}
                 />
-              </Row>
-              <Row label="允许同账号设备控制本机">
-                <Switch
-                  aria-label="允许同账号设备控制本机"
-                  checked={dp?.allow_same_account ?? true}
-                  onChange={(v) => void patchPrefs({ allow_same_account: v })}
-                />
-              </Row>
-              <Row label="允许他人远程协助">
-                <Switch
-                  aria-label="允许他人远程协助"
+              </SettingCardRow>
+            </div>
+
+            {/* Card 2: 允许他人远程协助 */}
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<LayoutGrid size={16} />}
+                label="允许他人远程协助"
+              >
+                <UuSwitchControl
+                  ariaLabel="允许他人远程协助"
                   checked={ui.assistIdentityState?.allow_assist ?? dp?.allow_assist ?? true}
                   disabled={controllerOnly}
                   onChange={(v) =>
                     void ui.updateAssistConfig(v, assistCodeMode).catch(() => {})
                   }
                 />
-              </Row>
-              <Row label="被协助时允许文件互传" subtitle="默认关闭（最小权限原则），仅按需开启">
-                <Switch
-                  aria-label="被协助时允许文件互传"
-                  checked={Boolean(dp?.allow_assist_file_transfer)}
-                  onChange={(v) => void patchPrefs({ allow_assist_file_transfer: v })}
-                />
-              </Row>
-              <Row label="远程协助验证方式">
+              </SettingCardRow>
+            </div>
+
+            {/* Card 3: 远程协助连接方式 */}
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<Shield size={16} />}
+                label="远程协助连接方式"
+                subtitle="通过本机【设备 ID】和【设备验证码】即可发起远程协助"
+              >
                 <Select
-                  className="w-44"
+                  className="w-40"
                   value={assistCodeMode}
                   options={[
-                    { value: "temporary", label: "临时验证码" },
-                    { value: "manual_only", label: "手动确认" },
+                    { value: "temporary", label: "仅使用临时验证码" },
+                    { value: "manual_only", label: "手动确认连接" },
                   ]}
                   onChange={(e) => {
                     const nextMode =
@@ -1024,13 +1170,29 @@ export function SettingsPage({
                       .catch(() => {});
                   }}
                 />
-              </Row>
+              </SettingCardRow>
             </div>
 
-            <h2>客户端本地锁定</h2>
-            <div className="grouped">
-              <Row
-                label="启用客户端锁定密码"
+            {/* Card 4: 被远程协助时允许文件互传 */}
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<FolderSync size={16} />}
+                label="被远程协助时允许文件互传"
+                subtitle="开启后，可通过复制粘贴、拖拽与主控端双向传输文件"
+              >
+                <UuSwitchControl
+                  ariaLabel="被协助时允许文件互传"
+                  checked={Boolean(dp?.allow_assist_file_transfer)}
+                  onChange={(v) => void patchPrefs({ allow_assist_file_transfer: v })}
+                />
+              </SettingCardRow>
+            </div>
+
+            {/* Card 5: 客户端锁定 */}
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<Lock size={16} />}
+                label="客户端锁定"
                 subtitle={
                   lockUnavailable
                     ? "客户端锁定服务当前未启用"
@@ -1038,11 +1200,11 @@ export function SettingsPage({
                       ? clientLock.algorithm === "argon2id"
                         ? "已开启 · Argon2id 安全哈希保护"
                         : "已开启本地密码锁定"
-                      : "开启后支持一键锁定桌面客户端，防止他人误操作"
+                      : "防止客户端设置被修改，保障数据与使用安全"
                 }
               >
-                <Switch
-                  aria-label="客户端锁定"
+                <UuSwitchControl
+                  ariaLabel="客户端锁定"
                   checked={Boolean(clientLock?.enabled)}
                   disabled={lockUnavailable}
                   onChange={(checked) => {
@@ -1052,13 +1214,13 @@ export function SettingsPage({
                     setLockSheet(checked ? "set" : "clear");
                   }}
                 />
-              </Row>
+              </SettingCardRow>
               {clientLock?.enabled && (
-                <Row label="锁定操作">
+                <SettingCardRow indented label="锁定密码管理">
                   <div className="flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="secondary"
+                    <button
+                      type="button"
+                      className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
                       onClick={() => {
                         setLockPassDraft("");
                         setLockConfirmDraft("");
@@ -1067,113 +1229,130 @@ export function SettingsPage({
                       }}
                     >
                       修改密码
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="primary"
+                    </button>
+                    <button
+                      type="button"
+                      className="uu-btn uu-btn-primary h-7 px-3 rounded-[6px] bg-[#266eff] hover:bg-[#1a5be6] text-white text-[12.5px] inline-flex items-center gap-1"
                       onClick={() => void ui.lockClientNow()}
                     >
-                      <Lock size={13} />
+                      <Lock size={12} />
                       立即锁定
-                    </Button>
+                    </button>
                   </div>
-                </Row>
+                </SettingCardRow>
               )}
             </div>
+
+            {/* Collapsed-by-default Advanced Security Drawer (Preserves 100% SSR & Admin Surfaces) */}
+            <details className="uu-advanced-drawer uu-card overflow-hidden">
+              <summary className="px-5 py-4 flex items-center justify-between gap-3 cursor-pointer list-none select-none hover:bg-[#fafbfc]">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <Shield size={16} className="text-[#374151] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[14px] text-[#1f2329]">已信任设备与高级安全</div>
+                    <div className="text-[12px] text-[#8f959e] mt-0.5">
+                      管理已配对设备与主机工具授权、鉴权策略及本机运行态诊断
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={15} className="text-[#8f959e] shrink-0" />
+              </summary>
+              <div className="px-5 pb-5 pt-4 border-t border-[#eef0f4] flex flex-col gap-5">
+                <TrustedDevicesPanel store={storeProp} />
+
+                <div className="flex flex-col gap-2">
+                  <h2 className="text-[13.5px] font-semibold text-[#1f2329]">远程鉴权策略</h2>
+                  <AuthPolicySelector />
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <h2 className="text-[13.5px] font-semibold text-[#1f2329]">本机被控运行态诊断</h2>
+                  <HostDiagnosticsPanel />
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <h2 className="text-[13.5px] font-semibold text-[#1f2329]">
+                    系统权限引导（macOS TCC · P1 → P0）
+                  </h2>
+                  <TccPermissionsCard />
+                </div>
+              </div>
+            </details>
           </>
         )}
 
+        {/* Tab 3: 键盘 */}
         {initialTab === "keyboard" && (
           <>
             <KeySettings />
-            <h2>远控 macOS 按键映射</h2>
-            <div className="grouped">
-              <Row label="Windows 键映射为">
-                <Select
-                  className="w-44"
-                  value={dp?.win_key_map ?? "Command"}
-                  options={[
-                    { value: "Command", label: "Command" },
-                    { value: "Control", label: "Control" },
-                    { value: "Option", label: "Option" },
-                  ]}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === "Command" || val === "Control" || val === "Option") {
-                      void patchPrefs({ win_key_map: val });
-                    }
-                  }}
-                />
-              </Row>
-              <Row label="Alt 键映射为">
-                <Select
-                  className="w-44"
-                  value={dp?.alt_key_map ?? "Option"}
-                  options={[
-                    { value: "Option", label: "Option" },
-                    { value: "Command", label: "Command" },
-                    { value: "Control", label: "Control" },
-                  ]}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === "Option" || val === "Command" || val === "Control") {
-                      void patchPrefs({ alt_key_map: val });
-                    }
-                  }}
-                />
-              </Row>
+
+            <div className="uu-card overflow-hidden">
+              <div className="px-5 py-4 border-b border-[#eef0f4] flex items-center justify-between">
+                <span className="text-[14px] font-medium text-[#1f2329]">macOS 按键映射</span>
+                <button
+                  type="button"
+                  className="uu-btn h-8 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb]"
+                  onClick={() =>
+                    void patchPrefs({ win_key_map: "Command", alt_key_map: "Option" })
+                  }
+                >
+                  还原默认按键
+                </button>
+              </div>
+              <div className="divide-y divide-[#eef0f4]">
+                <div className="pl-[24px] pr-5 py-3 flex items-center justify-between text-[13.5px]">
+                  <span className="text-[#1f2329]">Win 键映射为</span>
+                  <Select
+                    className="w-36"
+                    value={dp?.win_key_map ?? "Command"}
+                    options={[
+                      { value: "Command", label: "Command" },
+                      { value: "Control", label: "Control" },
+                      { value: "Option", label: "Option" },
+                    ]}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === "Command" || val === "Control" || val === "Option") {
+                        void patchPrefs({ win_key_map: val });
+                      }
+                    }}
+                  />
+                </div>
+                <div className="pl-[24px] pr-5 py-3 flex items-center justify-between text-[13.5px]">
+                  <span className="text-[#1f2329]">Alt 键映射为</span>
+                  <Select
+                    className="w-36"
+                    value={dp?.alt_key_map ?? "Option"}
+                    options={[
+                      { value: "Option", label: "Option" },
+                      { value: "Command", label: "Command" },
+                      { value: "Control", label: "Control" },
+                    ]}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === "Option" || val === "Command" || val === "Control") {
+                        void patchPrefs({ alt_key_map: val });
+                      }
+                    }}
+                  />
+                </div>
+              </div>
             </div>
           </>
         )}
 
+        {/* Tab 4: 网络 */}
         {initialTab === "network" && (
           <>
-            <h2>控制服务器（跨网同步 · 可选）</h2>
-            <div className="grouped">
-              <Row label="服务器地址" subtitle="纯局域网直连无需部署控制服务器">
-                <div className="flex items-center gap-2 w-3/5 justify-end">
-                  <Input
-                    aria-label="控制服务器地址"
-                    value={serverDraft}
-                    onChange={(e) => setServerDraft(e.target.value)}
-                    placeholder={DEFAULT_SERVER_URL}
-                    spellCheck={false}
-                  />
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    disabled={savingServer || !serverDraft.trim() || serverDraft.trim() === store.auth.server_url}
-                    loading={savingServer}
-                    onClick={() => void handleSaveServerUrl()}
-                  >
-                    应用
-                  </Button>
-                </div>
-              </Row>
-              <Row label="恢复默认服务器地址">
-                <button
-                  type="button"
-                  className="link"
-                  onClick={() => {
-                    setServerDraft(DEFAULT_SERVER_URL);
-                    void ui.updateServerUrl(DEFAULT_SERVER_URL);
-                  }}
-                >
-                  重置为 {DEFAULT_SERVER_URL}
-                </button>
-              </Row>
-            </div>
-
-            <h2>代理设置</h2>
-            <div className="grouped">
-              <Row label="代理协议">
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow icon={<Globe size={16} />} label="代理设置">
                 <Select
-                  className="w-44"
+                  className="w-40"
                   value={currentProxyLabel}
                   options={[
                     { value: "不使用代理", label: "不使用代理" },
-                    { value: "HTTP", label: "HTTP" },
-                    { value: "SOCKS5", label: "SOCKS5" },
+                    { value: "HTTP", label: "HTTP 代理" },
+                    { value: "SOCKS5", label: "SOCKS5 代理" },
                   ]}
                   onChange={(e) => {
                     const nextProto: ProxyProtocol =
@@ -1186,52 +1365,72 @@ export function SettingsPage({
                     void patchPrefs({ proxy_protocol: nextProto });
                   }}
                 />
-              </Row>
+              </SettingCardRow>
               {currentProxyLabel !== "不使用代理" && (
-                <>
-                  <Row label="服务器地址">
-                    <div className="field">
-                      <Input
-                        aria-label="代理服务器地址"
-                        value={proxyHostDraft}
-                        onChange={(e) => setProxyHostDraft(e.target.value)}
-                        placeholder="127.0.0.1"
-                      />
-                    </div>
-                  </Row>
-                  <Row label="端口">
-                    <div className="field">
-                      <Input
-                        aria-label="代理端口"
-                        value={proxyPortDraft}
-                        onChange={(e) => setProxyPortDraft(e.target.value)}
-                        placeholder="7890"
-                      />
-                    </div>
-                  </Row>
-                  <Row label={proxyCheckMsg || "代理参数"}>
+                <div className="pl-[54px] pr-5 py-3.5 border-t border-[#eef0f4] flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <Input
+                      aria-label="代理服务器地址"
+                      value={proxyHostDraft}
+                      onChange={(e) => setProxyHostDraft(e.target.value)}
+                      placeholder="代理地址 (如 127.0.0.1)"
+                      className="flex-1 min-w-[160px]"
+                    />
+                    <Input
+                      aria-label="代理端口"
+                      value={proxyPortDraft}
+                      onChange={(e) => setProxyPortDraft(e.target.value)}
+                      placeholder="端口"
+                      className="w-28"
+                    />
                     <Button size="sm" variant="primary" onClick={() => void handleSaveProxy()}>
-                      保存代理配置
+                      保存
                     </Button>
-                  </Row>
-                </>
+                  </div>
+                  {proxyCheckMsg && <p className="error text-[12px]">{proxyCheckMsg}</p>}
+                </div>
               )}
             </div>
 
-            <h2>技术架构概览</h2>
-            <div className="grouped">
-              <Row label="串流渲染窗口">
-                <span className="mono">纯原生 GPU（Metal / D3D11）</span>
-              </Row>
-              <Row label="本机被控内核">
-                <span>瞬连内置内核（SudoVDA / ScreenCaptureKit）</span>
-              </Row>
-              <Row label="传输与发现">
-                <span>局域网 mDNS / SPKI mTLS / :48191 安全总线</span>
-              </Row>
-              <Row label="开源协议">
-                <span className="mono">GPL-3.0-or-later</span>
-              </Row>
+            <div className="uu-card overflow-hidden">
+              <SettingCardRow
+                icon={<Server size={16} />}
+                label="控制服务器地址"
+                subtitle="纯局域网直连无需配置；跨网同步可填写自建地址"
+              >
+                <button
+                  type="button"
+                  className="link text-[12.5px]"
+                  onClick={() => {
+                    setServerDraft(DEFAULT_SERVER_URL);
+                    void ui.updateServerUrl(DEFAULT_SERVER_URL);
+                  }}
+                >
+                  恢复默认
+                </button>
+              </SettingCardRow>
+              <div className="pl-[54px] pr-5 py-3.5 border-t border-[#eef0f4] flex items-center gap-2.5">
+                <Input
+                  aria-label="控制服务器地址"
+                  value={serverDraft}
+                  onChange={(e) => setServerDraft(e.target.value)}
+                  placeholder={DEFAULT_SERVER_URL}
+                  spellCheck={false}
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={
+                    savingServer ||
+                    !serverDraft.trim() ||
+                    serverDraft.trim() === store.auth.server_url
+                  }
+                  loading={savingServer}
+                  onClick={() => void handleSaveServerUrl()}
+                >
+                  应用
+                </Button>
+              </div>
             </div>
           </>
         )}
@@ -1490,243 +1689,271 @@ export function LoginAccountPage({ nav }: { nav: AppNavActions }) {
           : "未连接控制服务器";
 
   return (
-    <div className="login">
-      <Mark />
-      <h1>{store.auth.authenticated ? "瞬连账号" : authAction === "register" && tab === "账号登录" ? "注册瞬连账号" : "瞬连 LinkPulse"}</h1>
+    <div className="uu-page max-w-[440px] mx-auto pt-10">
+      <div className="uu-card p-7 flex flex-col items-center gap-4">
+        <Mark />
+        <h1 className="uu-page-title text-[20px] font-bold text-[#1f2329]">
+          {store.auth.authenticated
+            ? "瞬连账号"
+            : authAction === "register" && tab === "账号登录"
+              ? "注册瞬连账号"
+              : "瞬连 LinkPulse"}
+        </h1>
 
-      {store.auth.authenticated && store.auth.user ? (
-        <div className="form w-full">
-          <div className="grouped">
-            <div className="between">
-              昵称 <b>{store.auth.user.display_name || "未设置"}</b>
+        {store.auth.authenticated && store.auth.user ? (
+          <div className="form w-full">
+            <div className="grouped">
+              <div className="between">
+                昵称 <b>{store.auth.user.display_name || "未设置"}</b>
+              </div>
+              <div className="between">
+                账号 <span className="mono">{store.auth.user.account}</span>
+              </div>
+              <div className="between">
+                连接状态
+                <Badge
+                  variant={store.auth.connection_state === "connected" ? "success" : "secondary"}
+                >
+                  {connLabel}
+                </Badge>
+              </div>
+              <div className="between">
+                控制服务器{" "}
+                <span className="mono truncate max-w-[170px]">{store.auth.server_url}</span>
+              </div>
             </div>
-            <div className="between">
-              账号 <span className="mono">{store.auth.user.account}</span>
-            </div>
-            <div className="between">
-              连接状态
-              <Badge variant={store.auth.connection_state === "connected" ? "success" : "secondary"}>
-                {connLabel}
-              </Badge>
-            </div>
-            <div className="between">
-              控制服务器 <span className="mono truncate max-w-[170px]">{store.auth.server_url}</span>
-            </div>
+            <Button variant="primary" onClick={() => nav.navigate({ kind: "all-devices" })}>
+              返回全部设备
+            </Button>
+            <Button
+              variant="destructive"
+              loading={loggingOut}
+              loadingText="正在退出…"
+              onClick={() => void handleLogout()}
+            >
+              <LogOut size={15} />
+              退出登录
+            </Button>
           </div>
-          <Button variant="primary" onClick={() => nav.navigate({ kind: "all-devices" })}>
-            返回我的设备
-          </Button>
-          <Button
-            variant="destructive"
-            loading={loggingOut}
-            loadingText="正在退出…"
-            onClick={() => void handleLogout()}
-          >
-            <LogOut size={15} />
-            退出登录
-          </Button>
-        </div>
-      ) : (
-        <>
-          <p className="meta text-center">
-            可选登录，用于跨网设备同步、收藏伙伴与同账号强鉴权
-          </p>
+        ) : (
+          <>
+            <p className="text-[12.5px] text-[#8f959e] text-center">
+              登录后可跨网同步设备与收藏列表
+            </p>
 
-          <button
-            type="button"
-            className="link text-xs"
-            onClick={() => setServerOpen((v) => !v)}
-          >
-            <Server size={13} />
-            控制服务器：{store.auth.server_url || DEFAULT_SERVER_URL}
-          </button>
+            <button
+              type="button"
+              className="link text-xs"
+              onClick={() => setServerOpen((v) => !v)}
+            >
+              <Server size={13} />
+              控制服务器：{store.auth.server_url || DEFAULT_SERVER_URL}
+            </button>
 
-          {serverOpen && (
-            <div className="w-full flex items-center gap-2">
-              <Input
-                value={serverDraft}
-                onChange={(e) => setServerDraft(e.target.value)}
-                placeholder={DEFAULT_SERVER_URL}
-                spellCheck={false}
-              />
-              <Button
-                size="sm"
-                variant="primary"
-                loading={savingServer}
-                onClick={() => void handleSaveServer()}
-              >
-                保存
-              </Button>
-            </div>
-          )}
-
-          <Segment
-            value={tab}
-            items={["账号登录", "扫码登录"] as const}
-            onChange={(next) => {
-              setTab(next);
-              setNotice("");
-            }}
-          />
-
-          <motion.div
-            className="w-full"
-            key={`${tab}-${authAction}`}
-            initial={{ opacity: 0, y: 5 }}
-            animate={{ opacity: 1, y: 0 }}
-          >
-            {tab === "账号登录" ? (
-              <form className="form" onSubmit={(e) => void handleAccountSubmit(e)}>
+            {serverOpen && (
+              <div className="w-full flex items-center gap-2">
                 <Input
-                  required
-                  value={account}
-                  placeholder="手机号或邮箱"
-                  maxLength={72}
-                  autoComplete="username"
-                  onChange={(e) => {
-                    setAccount(e.target.value);
-                    setNotice("");
-                  }}
+                  value={serverDraft}
+                  onChange={(e) => setServerDraft(e.target.value)}
+                  placeholder={DEFAULT_SERVER_URL}
+                  spellCheck={false}
                 />
-                {authAction === "register" && (
-                  <Input
-                    value={displayName}
-                    placeholder="昵称（选填）"
-                    maxLength={36}
-                    autoComplete="name"
-                    onChange={(e) => setDisplayName(e.target.value)}
-                  />
-                )}
-                <div className="relative flex items-center">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={savingServer}
+                  onClick={() => void handleSaveServer()}
+                >
+                  保存
+                </Button>
+              </div>
+            )}
+
+            <div className="uu-tabs w-full flex items-center justify-center gap-8 border-b border-[#eef0f4]">
+              {(["账号登录", "扫码登录"] as const).map((item) => {
+                const active = tab === item;
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setTab(item);
+                      setNotice("");
+                    }}
+                    className={`uu-tab pb-2.5 text-[14px] relative ${
+                      active
+                        ? "uu-tab-active text-[#1f2329] font-medium"
+                        : "text-[#555c68] hover:text-[#1f2329]"
+                    }`}
+                  >
+                    {item}
+                    {active && (
+                      <span className="absolute left-1/2 -translate-x-1/2 bottom-0 w-5 h-[2px] rounded-full bg-[#266eff]" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <motion.div
+              className="w-full"
+              key={`${tab}-${authAction}`}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.14 }}
+            >
+              {tab === "账号登录" ? (
+                <form className="form" onSubmit={(e) => void handleAccountSubmit(e)}>
                   <Input
                     required
-                    type={showPassword ? "text" : "password"}
-                    value={password}
-                    placeholder={authAction === "register" ? "设置密码（至少 6 位）" : "密码"}
-                    minLength={authAction === "register" ? 6 : undefined}
-                    autoComplete={authAction === "register" ? "new-password" : "current-password"}
+                    value={account}
+                    placeholder="手机号或邮箱"
+                    maxLength={72}
+                    autoComplete="username"
                     onChange={(e) => {
-                      setPassword(e.target.value);
+                      setAccount(e.target.value);
                       setNotice("");
                     }}
                   />
-                  <button
-                    type="button"
-                    aria-label={showPassword ? "隐藏密码" : "显示密码"}
-                    onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-2.5 meta"
+                  {authAction === "register" && (
+                    <Input
+                      value={displayName}
+                      placeholder="昵称（选填）"
+                      maxLength={36}
+                      autoComplete="name"
+                      onChange={(e) => setDisplayName(e.target.value)}
+                    />
+                  )}
+                  <div className="relative flex items-center">
+                    <Input
+                      required
+                      type={showPassword ? "text" : "password"}
+                      value={password}
+                      placeholder={authAction === "register" ? "设置密码（至少 6 位）" : "密码"}
+                      minLength={authAction === "register" ? 6 : undefined}
+                      autoComplete={
+                        authAction === "register" ? "new-password" : "current-password"
+                      }
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        setNotice("");
+                      }}
+                    />
+                    <button
+                      type="button"
+                      aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-2.5 meta"
+                    >
+                      {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    disabled={!account.trim() || !password || submitting}
+                    loading={submitting}
+                    loadingText={authAction === "register" ? "注册中…" : "登录中…"}
                   >
-                    {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                </div>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  disabled={!account.trim() || !password || submitting}
-                  loading={submitting}
-                  loadingText={authAction === "register" ? "注册中…" : "登录中…"}
-                >
-                  {authAction === "register" ? "注册并登录" : "登录"}
-                </Button>
-                <div className="between pt-1">
-                  <button
-                    type="button"
-                    className="meta"
-                    onClick={() => {
-                      setNoticeTone("info");
-                      setNotice("自建 Control Server 请联系管理员重置账号密码");
-                    }}
-                  >
-                    忘记密码
-                  </button>
+                    {authAction === "register" ? "注册并登录" : "登录"}
+                  </Button>
+                  <div className="between pt-1">
+                    <button
+                      type="button"
+                      className="meta"
+                      onClick={() => {
+                        setNoticeTone("info");
+                        setNotice("自建 Control Server 请联系管理员重置账号密码");
+                      }}
+                    >
+                      忘记密码
+                    </button>
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => {
+                        setAuthAction((prev) => (prev === "login" ? "register" : "login"));
+                        setNotice("");
+                      }}
+                    >
+                      {authAction === "login" ? "没有账号？注册账号" : "已有账号？返回登录"}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="form items-center">
+                  <div className="relative w-44 h-44 p-2 rounded-[8px] border border-[#e5e7ec] flex items-center justify-center bg-white">
+                    {qrSvg ? (
+                      <svg
+                        viewBox={`0 0 ${qrSvg.size} ${qrSvg.size}`}
+                        className={`w-full h-full transition-opacity ${
+                          qrLoading || qrStatus === "expired" ? "opacity-30" : "opacity-100"
+                        }`}
+                        fill="#1f2329"
+                        aria-label="登录二维码"
+                        shapeRendering="crispEdges"
+                      >
+                        <path d={qrSvg.path} />
+                      </svg>
+                    ) : (
+                      <span className="meta text-center px-2">
+                        {qrLoading ? "正在生成…" : "未连接服务器"}
+                      </span>
+                    )}
+                    {qrStatus === "expired" && (
+                      <button
+                        type="button"
+                        onClick={() => void loadQrSession()}
+                        className="absolute inset-0 flex items-center justify-center bg-white/90 font-medium text-[#266eff]"
+                      >
+                        已过期 · 点击刷新
+                      </button>
+                    )}
+                  </div>
+                  <p className="meta text-center">
+                    {qrLoading
+                      ? "正在向控制服务器申请扫码会话…"
+                      : qrSession
+                        ? "使用已登录的手机端瞬连扫码确认登录"
+                        : "请先确认上方控制服务器地址可访问"}
+                  </p>
                   <button
                     type="button"
                     className="link"
-                    onClick={() => {
-                      setAuthAction((prev) => (prev === "login" ? "register" : "login"));
-                      setNotice("");
-                    }}
+                    disabled={qrLoading}
+                    onClick={() => void loadQrSession()}
                   >
-                    {authAction === "login" ? "没有账号？注册账号" : "已有账号？返回登录"}
+                    <RefreshCw size={14} />
+                    刷新二维码
                   </button>
                 </div>
-              </form>
-            ) : (
-              <div className="form items-center">
-                <div
-                  className="relative w-44 h-44 p-2 rounded-xl border flex items-center justify-center bg-white"
-                  style={{ borderColor: "var(--line)" }}
-                >
-                  {qrSvg ? (
-                    <svg
-                      viewBox={`0 0 ${qrSvg.size} ${qrSvg.size}`}
-                      className={`w-full h-full transition-opacity ${
-                        qrLoading || qrStatus === "expired" ? "opacity-30" : "opacity-100"
-                      }`}
-                      fill="#111827"
-                      aria-label="登录二维码"
-                      shapeRendering="crispEdges"
-                    >
-                      <path d={qrSvg.path} />
-                    </svg>
-                  ) : (
-                    <span className="meta text-center px-2">
-                      {qrLoading ? "正在生成…" : "未连接服务器"}
-                    </span>
-                  )}
-                  {qrStatus === "expired" && (
-                    <button
-                      type="button"
-                      onClick={() => void loadQrSession()}
-                      className="absolute inset-0 flex items-center justify-center bg-white/85 font-medium"
-                      style={{ color: "var(--blue)" }}
-                    >
-                      已过期 · 点击刷新
-                    </button>
-                  )}
-                </div>
-                <p className="meta text-center">
-                  {qrLoading
-                    ? "正在向控制服务器申请扫码会话…"
-                    : qrSession
-                      ? "使用已登录的手机端瞬连扫码确认登录"
-                      : "请先确认上方控制服务器地址可访问"}
-                </p>
-                <button
-                  type="button"
-                  className="link"
-                  disabled={qrLoading}
-                  onClick={() => void loadQrSession()}
-                >
-                  <RefreshCw size={14} />
-                  刷新二维码
-                </button>
-              </div>
+              )}
+            </motion.div>
+
+            {notice && (
+              <p
+                role={noticeTone === "error" ? "alert" : "status"}
+                className={
+                  noticeTone === "error"
+                    ? "error text-center text-xs break-words"
+                    : "meta text-center text-xs break-words"
+                }
+              >
+                {notice}
+              </p>
             )}
-          </motion.div>
 
-          {notice && (
-            <p
-              role={noticeTone === "error" ? "alert" : "status"}
-              className={
-                noticeTone === "error"
-                  ? "error text-center text-xs break-words"
-                  : "meta text-center text-xs break-words"
-              }
+            <button
+              type="button"
+              className="link text-[13px]"
+              onClick={() => nav.navigate({ kind: "all-devices" })}
             >
-              {notice}
-            </p>
-          )}
-
-          <button
-            type="button"
-            className="link"
-            onClick={() => nav.navigate({ kind: "all-devices" })}
-          >
-            仅使用局域网
-          </button>
-        </>
-      )}
+              仅使用局域网
+            </button>
+          </>
+        )}
+      </div>
     </div>
   );
 }
