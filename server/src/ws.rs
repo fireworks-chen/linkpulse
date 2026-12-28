@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    ops::ControlFlow,
     sync::Arc,
     time::Duration,
 };
@@ -27,7 +28,11 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
-use crate::{db::ClaimSilentPairPinError, error::ApiError, AppState};
+use crate::{
+    db::{ClaimSilentPairPinError, RevocationReplayCursor},
+    error::ApiError,
+    AppState,
+};
 
 /// Bounded outbound signaling queue capacity per WebSocket connection.
 pub const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 256;
@@ -36,7 +41,8 @@ const WS_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_FIRST_FRAME_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_RECONNECT_REVOCATION_LOOKBACK_HOURS: i64 = 24;
-const WS_RECONNECT_REVOCATION_REPLAY_LIMIT: usize = 128;
+const WS_RECONNECT_REVOCATION_PAGE_SIZE: usize = 128;
+const WS_RELIABLE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct ClientConn {
     tx: mpsc::Sender<SignalingMessage>,
@@ -69,6 +75,39 @@ fn try_enqueue_signal(
             false
         }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Reliable backpressure-respecting outbound enqueue for security-critical reconnect
+/// reconciliation messages (`AssistSessionActivated`, `SessionGrantRevoked`, `Snapshot`).
+///
+/// Awaits outbound channel capacity up to `timeout` as the independent WS writer task drains
+/// frames to the socket. Returns `Err(())` if the peer socket closed or stalled past `timeout`
+/// without draining, signaling the WS read loop to tear down the connection rather than leave a
+/// host registered with dropped revocations (N18).
+async fn enqueue_signal_reliable(
+    tx: &mpsc::Sender<SignalingMessage>,
+    conn_id: Option<Uuid>,
+    msg: SignalingMessage,
+    timeout: Duration,
+) -> Result<(), ()> {
+    match tokio::time::timeout(timeout, tx.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => {
+            tracing::warn!(
+                ?conn_id,
+                "Reliable outbound WS signaling enqueue failed: client channel closed"
+            );
+            Err(())
+        }
+        Err(_) => {
+            tracing::warn!(
+                ?conn_id,
+                timeout_secs = timeout.as_secs(),
+                "Reliable outbound WS signaling enqueue timed out under backpressure"
+            );
+            Err(())
+        }
     }
 }
 
@@ -469,7 +508,7 @@ async fn handle_socket(
             Ok(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<SignalingMessage>(&text) {
                     Ok(msg) => {
-                        handle_client_message(
+                        if handle_client_message(
                             &state,
                             &user_id,
                             conn_id,
@@ -478,7 +517,16 @@ async fn handle_socket(
                             &tx,
                             msg,
                         )
-                        .await;
+                        .await
+                        .is_break()
+                        {
+                            tracing::warn!(
+                                %user_id,
+                                %conn_id,
+                                "Closing WebSocket connection after signaling handler aborted reconciliation"
+                            );
+                            break;
+                        }
                     }
                     Err(err) => {
                         let _ = try_enqueue_signal(
@@ -511,6 +559,7 @@ async fn handle_socket(
     }
 
     writer_task.abort();
+    let _ = writer_task.await;
 
     if let Some((device_id, went_offline)) = state.hub.remove_connection(&user_id, conn_id).await {
         if went_offline {
@@ -585,7 +634,7 @@ async fn handle_client_message(
     behind_reverse_proxy: bool,
     tx: &mpsc::Sender<SignalingMessage>,
     msg: SignalingMessage,
-) {
+) -> ControlFlow<()> {
     match msg {
         SignalingMessage::RegisterDevice { mut device } => {
             if device.device_id.trim().is_empty() || device.name.trim().is_empty() {
@@ -596,7 +645,7 @@ async fn handle_client_message(
                         message: "device_id 与 name 不能为空".to_string(),
                     },
                 );
-                return;
+                return ControlFlow::Continue(());
             }
 
             if let Some(existing_device_id) = state.hub.bound_device_id(user_id, conn_id).await {
@@ -608,7 +657,7 @@ async fn handle_client_message(
                             message: "当前连接已绑定其他设备，禁止切换 device_id".to_string(),
                         },
                     );
-                    return;
+                    return ControlFlow::Continue(());
                 }
             }
 
@@ -645,16 +694,22 @@ async fn handle_client_message(
                     if let Ok(mut devices) = state.db.list_devices_for_user(user_id) {
                         let online_ids = state.hub.online_device_ids(user_id).await;
                         apply_online_status(&mut devices, &online_ids);
-                        let _ = try_enqueue_signal(
+                        if enqueue_signal_reliable(
                             tx,
                             Some(conn_id),
                             SignalingMessage::Snapshot { devices },
-                        );
+                            WS_RELIABLE_ENQUEUE_TIMEOUT,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return ControlFlow::Break(());
+                        }
                     }
 
-                    // C13: Reconcile any active, non-revoked, unexpired hosted assist sessions
-                    // whose initial `AssistSessionActivated` push was missed while this host WS
-                    // was offline, replaying them immediately on this socket after RegisterDevice.
+                    // C13 + N18: Reconcile ALL active, non-revoked, unexpired hosted assist
+                    // sessions whose initial `AssistSessionActivated` push was missed while this
+                    // host WS was offline, using backpressure-respecting reliable delivery.
                     let reconcile_now = Utc::now();
                     match state.db.list_active_hosted_assist_activations(
                         user_id,
@@ -664,7 +719,7 @@ async fn handle_client_message(
                         Ok(activations) => {
                             let replay_count = activations.len();
                             for activation in activations {
-                                let _ = try_enqueue_signal(
+                                if enqueue_signal_reliable(
                                     tx,
                                     Some(conn_id),
                                     SignalingMessage::AssistSessionActivated {
@@ -676,7 +731,19 @@ async fn handle_client_message(
                                         allowed_permissions: activation.allowed_permissions,
                                         expires_at: activation.expires_at,
                                     },
-                                );
+                                    WS_RELIABLE_ENQUEUE_TIMEOUT,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    tracing::warn!(
+                                        %user_id,
+                                        %conn_id,
+                                        device_id = %registered_device_id,
+                                        "Aborting RegisterDevice: failed to reliably enqueue AssistSessionActivated"
+                                    );
+                                    return ControlFlow::Break(());
+                                }
                             }
                             if replay_count > 0 {
                                 tracing::info!(
@@ -690,58 +757,88 @@ async fn handle_client_message(
                         Err(err) => {
                             tracing::warn!(
                                 %user_id,
+                                %conn_id,
                                 device_id = %registered_device_id,
                                 error = %err,
-                                "Failed to list active hosted assist activations during RegisterDevice"
+                                "Failed to list active hosted assist activations during RegisterDevice; closing connection"
                             );
+                            return ControlFlow::Break(());
                         }
                     }
 
-                    // C13: Reconcile any recently revoked hosted sessions (primary assist grants,
-                    // derived secondary child tool grants, or direct revoked session grants) whose
-                    // `SessionGrantRevoked` push was missed while this host WS was offline.
-                    match state
-                        .db
-                        .list_recently_revoked_hosted_assist_sessions_for_owner(
-                            user_id,
-                            &registered_device_id,
-                            reconcile_now,
-                            chrono::Duration::hours(WS_RECONNECT_REVOCATION_LOOKBACK_HOURS),
-                            WS_RECONNECT_REVOCATION_REPLAY_LIMIT,
-                        ) {
-                        Ok(revoked_sessions) => {
-                            let revoked_replay_count = revoked_sessions.len();
-                            for revoked in revoked_sessions {
-                                let _ = try_enqueue_signal(
-                                    tx,
-                                    Some(conn_id),
-                                    SignalingMessage::SessionGrantRevoked {
-                                        session_id: revoked.session_id,
-                                        target_device_id: revoked.target_device_id,
-                                        assist_id: revoked.assist_id,
-                                        reason: Some(
-                                            "协助授权在主机离线期间已被撤销".to_string(),
-                                        ),
-                                    },
-                                );
-                            }
-                            if revoked_replay_count > 0 {
-                                tracing::info!(
+                    // C13 + N16 + N18: Paginate through ALL recently revoked hosted sessions
+                    // (root assist grants, derived child secondary tool grants with assist_id=None,
+                    // direct revoked grants, and swept orphan assist tickets) and deliver every
+                    // `SessionGrantRevoked` reliably with backpressure. If reliable enqueue or DB
+                    // pagination fails, abort RegisterDevice and close the socket so a host can
+                    // NEVER remain registered after dropped revocations.
+                    let lookback = chrono::Duration::hours(WS_RECONNECT_REVOCATION_LOOKBACK_HOURS);
+                    let mut cursor: Option<RevocationReplayCursor> = None;
+                    let mut revoked_replay_count = 0usize;
+                    let mut revoked_pages = 0usize;
+                    loop {
+                        let (revoked_sessions, next_cursor) = match state
+                            .db
+                            .list_recently_revoked_hosted_assist_sessions_page_for_owner(
+                                user_id,
+                                &registered_device_id,
+                                reconcile_now,
+                                lookback,
+                                WS_RECONNECT_REVOCATION_PAGE_SIZE,
+                                cursor.as_ref(),
+                            ) {
+                            Ok(page) => page,
+                            Err(err) => {
+                                tracing::warn!(
                                     %user_id,
+                                    %conn_id,
                                     device_id = %registered_device_id,
-                                    revoked_replay_count,
-                                    "Replayed recently revoked hosted SessionGrantRevoked sessions on RegisterDevice"
+                                    error = %err,
+                                    "Failed to list recently revoked hosted assist sessions during RegisterDevice; closing connection"
                                 );
+                                return ControlFlow::Break(());
                             }
+                        };
+                        revoked_pages += 1;
+                        for revoked in revoked_sessions {
+                            if enqueue_signal_reliable(
+                                tx,
+                                Some(conn_id),
+                                SignalingMessage::SessionGrantRevoked {
+                                    session_id: revoked.session_id,
+                                    target_device_id: revoked.target_device_id,
+                                    assist_id: revoked.assist_id,
+                                    reason: Some("协助授权在主机离线期间已被撤销".to_string()),
+                                },
+                                WS_RELIABLE_ENQUEUE_TIMEOUT,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                tracing::warn!(
+                                    %user_id,
+                                    %conn_id,
+                                    device_id = %registered_device_id,
+                                    replayed_so_far = revoked_replay_count,
+                                    "Aborting RegisterDevice: failed to reliably enqueue SessionGrantRevoked"
+                                );
+                                return ControlFlow::Break(());
+                            }
+                            revoked_replay_count += 1;
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                %user_id,
-                                device_id = %registered_device_id,
-                                error = %err,
-                                "Failed to list recently revoked hosted assist sessions during RegisterDevice"
-                            );
+                        match next_cursor {
+                            Some(next) => cursor = Some(next),
+                            None => break,
                         }
+                    }
+                    if revoked_replay_count > 0 {
+                        tracing::info!(
+                            %user_id,
+                            device_id = %registered_device_id,
+                            revoked_replay_count,
+                            revoked_pages,
+                            "Replayed recently revoked hosted SessionGrantRevoked sessions on RegisterDevice"
+                        );
                     }
                 }
                 Err(err) => {
@@ -779,7 +876,7 @@ async fn handle_client_message(
                         message: "device_id 与当前信令连接未绑定或不匹配".to_string(),
                     },
                 );
-                return;
+                return ControlFlow::Continue(());
             }
 
             sanitize_and_enrich_candidates(
@@ -852,7 +949,7 @@ async fn handle_client_message(
                         message: "心跳 device_id 与当前信令连接不匹配".to_string(),
                     },
                 );
-                return;
+                return ControlFlow::Continue(());
             }
 
             state.hub.record_heartbeat(user_id, conn_id, timestamp).await;
@@ -971,7 +1068,7 @@ async fn handle_client_message(
                         error: Some(reason),
                     },
                 );
-                return;
+                return ControlFlow::Continue(());
             }
 
             let delivered = state
@@ -1033,7 +1130,7 @@ async fn handle_client_message(
                         message: "SilentPairResult 发送方与目标设备不匹配".to_string(),
                     },
                 );
-                return;
+                return ControlFlow::Continue(());
             }
             if let Err(reason) = verify_active_grant_for_target(
                 state,
@@ -1055,7 +1152,7 @@ async fn handle_client_message(
                     Some(conn_id),
                     SignalingMessage::Error { message: reason },
                 );
-                return;
+                return ControlFlow::Continue(());
             }
 
             tracing::info!(
@@ -1083,6 +1180,7 @@ async fn handle_client_message(
         }
         _ => {}
     }
+    ControlFlow::Continue(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1531,5 +1629,162 @@ mod tests {
         );
         assert_eq!(cands3.len(), 1);
         assert_eq!(cands3[0].addr, format!("192.168.5.8:{DEFAULT_LINKPULSE_HTTP_PORT}"));
+    }
+
+    #[tokio::test]
+    async fn enqueue_signal_reliable_waits_for_backpressure_and_delivers_all_messages() {
+        let (tx, mut rx) = mpsc::channel::<SignalingMessage>(4);
+        let reader = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some(msg) = rx.recv().await {
+                if let SignalingMessage::Error { message } = msg {
+                    received.push(message);
+                }
+                if received.len() % 4 == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            received
+        });
+
+        for i in 0..32 {
+            enqueue_signal_reliable(
+                &tx,
+                None,
+                SignalingMessage::Error {
+                    message: format!("reliable-{i}"),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("reliable enqueue must await capacity instead of dropping");
+        }
+        drop(tx);
+
+        let received = reader.await.expect("reader task finishes");
+        assert_eq!(received.len(), 32);
+        for (i, msg) in received.iter().enumerate() {
+            assert_eq!(msg, &format!("reliable-{i}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_signal_reliable_returns_err_on_timeout_and_closed_channel() {
+        let (tx, rx) = mpsc::channel::<SignalingMessage>(1);
+        enqueue_signal_reliable(
+            &tx,
+            None,
+            SignalingMessage::Error {
+                message: "fill-slot".to_string(),
+            },
+            Duration::from_millis(100),
+        )
+        .await
+        .expect("first slot fits");
+
+        // Channel full with stalled reader -> MUST time out and return Err(()).
+        let stalled = enqueue_signal_reliable(
+            &tx,
+            None,
+            SignalingMessage::Error {
+                message: "overflow".to_string(),
+            },
+            Duration::from_millis(40),
+        )
+        .await;
+        assert!(
+            stalled.is_err(),
+            "stalled outbound channel must return Err(()) after timeout"
+        );
+
+        // Closed receiver -> MUST fail immediately with Err(()).
+        drop(rx);
+        let closed = enqueue_signal_reliable(
+            &tx,
+            None,
+            SignalingMessage::Error {
+                message: "after-close".to_string(),
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(
+            closed.is_err(),
+            "closed outbound channel must return Err(())"
+        );
+    }
+
+    #[tokio::test]
+    async fn register_device_returns_break_when_reliable_reconciliation_enqueue_fails() {
+        use linkpulse_proto::{DeviceCapabilities, DeviceOs, DeviceRegisterPayload, VideoCodec};
+
+        let db = crate::db::Database::open_in_memory().expect("in-memory sqlite");
+        let alice = db
+            .create_user("ws-abort-alice@example.com", "Alice", "hash")
+            .expect("create alice");
+        let now = Utc::now();
+        let revoked_sid = Uuid::new_v4();
+        db.insert_session_grant(
+            revoked_sid,
+            &alice.user_id,
+            "dev-ws-abort",
+            "tok-abort",
+            Some("spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            &SessionPermission::view_only(),
+            None,
+            now - chrono::Duration::minutes(1),
+            now + chrono::Duration::minutes(10),
+        )
+        .expect("insert grant");
+        db.revoke_session_grant(revoked_sid, &alice.user_id)
+            .expect("revoke grant");
+
+        let state = AppState::new(db, "test-secret".to_string());
+        let conn_id = Uuid::new_v4();
+        let (tx, rx) = mpsc::channel::<SignalingMessage>(1);
+        state
+            .hub
+            .register_connection(&alice.user_id, conn_id, tx.clone())
+            .await;
+        // Close receiver immediately to simulate dropped peer socket during RegisterDevice replay.
+        drop(rx);
+
+        let flow = handle_client_message(
+            &state,
+            &alice.user_id,
+            conn_id,
+            None,
+            false,
+            &tx,
+            SignalingMessage::RegisterDevice {
+                device: DeviceRegisterPayload {
+                    device_id: "dev-ws-abort".to_string(),
+                    name: "Abort Host".to_string(),
+                    os: DeviceOs::Windows,
+                    os_version: "Windows 11".to_string(),
+                    display_label: "1080p".to_string(),
+                    codec_label: "H264".to_string(),
+                    capabilities: DeviceCapabilities {
+                        os: DeviceOs::Windows,
+                        max_resolution: "1920x1080".to_string(),
+                        max_fps: 60,
+                        codecs: vec![VideoCodec::H264],
+                        chroma_444: false,
+                        virtual_display: false,
+                    },
+                    candidates: vec![],
+                    mac_address: None,
+                    allow_remote: true,
+                    probe_port: None,
+                    apollo_http_port: None,
+                    apollo_https_port: None,
+                },
+            },
+        )
+        .await;
+        assert!(
+            flow.is_break(),
+            "N18: RegisterDevice MUST return ControlFlow::Break(()) when reliable enqueue fails"
+        );
     }
 }
