@@ -28,6 +28,7 @@ import {
   ENGINE_EVENT_NAMES,
   EXISTING_TAURI_COMMANDS,
   favoriteAdd,
+  fetchHostStatus,
   fileTransferStart,
   getActiveSession,
   getLastRedeemedAssist,
@@ -36,6 +37,7 @@ import {
   isCommandUnavailableError,
   isTauriRuntime,
   portForwardList,
+  PREVIEW_CONTROLLER_SPKI_SHA256,
   resetBrowserPreviewState,
   respondLanPair,
   sendHostSas,
@@ -1972,5 +1974,164 @@ describe("C03 host-side explicit tool consent (respond_lan_pair & desktop_prefs_
 
     expect(store.getSnapshot().controllerToolConsent[spki]).toEqual(persistedTools);
     store.dispose();
+  });
+});
+
+describe("C12 assist redeem controller SPKI isolation (never substituting host_spki_sha256)", () => {
+  it("never passes hostRuntimeStatus.host_spki_sha256 as controller_spki_sha256 to assist_redeem IPC in Tauri runtime", async () => {
+    setTauriWindowMock(true);
+
+    const localHostSpki =
+      "spki-local-host-engine-deadbeef00112233445566778899aabbccddeeff00112233";
+    const authoritativeClientSpki =
+      "spki-client-identity-1234567890abcdef1234567890abcdef1234567890abcdef";
+    const remoteTargetSpki =
+      "spki-remote-target-fedcba9876543210fedcba9876543210fedcba9876543210fedc";
+
+    const assistGrant = makeGrant({
+      session_id: "sess-c12-tauri-1",
+      target_device_id: "partner-host-c12",
+      token: "lpg_c12_tauri_token",
+      controller_spki_sha256: authoritativeClientSpki,
+      allowed_permissions: {
+        view: true,
+        input: true,
+        tools: { ...TOOL_PERMISSION_NONE, clipboard_read: true },
+      },
+    });
+    const redeemResp: AssistRedeemResponse = {
+      assist_id: "assist-c12-1",
+      target_device_id: "partner-host-c12",
+      target_spki_sha256: remoteTargetSpki,
+      grant: assistGrant,
+    };
+
+    const startRemoteSpy = vi.fn(async (req: SessionRequest) =>
+      makeDescriptor(assistGrant.session_id, req.target_device_id)
+    );
+    const { bridge } = createMockBridge({
+      fetchHostStatus: vi.fn(async (): Promise<HostRuntimeStatus> => ({
+        contract_version: 1,
+        support_level: "full_host",
+        allow_remote: true,
+        engine_installed: true,
+        engine_running: true,
+        view_only_enforced: false,
+        active_sessions: 0,
+        host_spki_sha256: localHostSpki,
+        degradation: null,
+        missing_permissions: [],
+        capabilities: makeHostCaps(),
+        summary: "ready",
+        updated_at: "2026-12-28T00:00:00.000Z",
+      })),
+      assistRedeem,
+      startRemoteSession: startRemoteSpy,
+    });
+
+    const store = createDesktopStore({ bridge });
+    await store.hydrate();
+    expect(store.getSnapshot().hostRuntimeStatus?.host_spki_sha256).toBe(localHostSpki);
+
+    invokeMock.mockResolvedValueOnce(redeemResp);
+
+    const { redeem, session } = await store.connectViaAssistCode(
+      {
+        nine_digit_code: "641730578",
+        temp_code: "K7M9P2",
+        controller_device_id: "local-ctrl-c12",
+        controller_spki_sha256: "",
+        controller_name: "LinkPulse Desktop",
+      },
+      { attemptId: "att-c12-1" }
+    );
+
+    expect(redeem).toEqual(redeemResp);
+    expect(session?.session_id).toBe("sess-c12-tauri-1");
+
+    // Verify assist_redeem IPC received empty controller_spki_sha256 (NEVER localHostSpki or preview SPKI).
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    const [ipcCmd, ipcArgs] = invokeMock.mock.calls[0] as [
+      string,
+      { request: AssistRedeemRequest },
+    ];
+    expect(ipcCmd).toBe("assist_redeem");
+    expect(ipcArgs.request.controller_spki_sha256).toBe("");
+    expect(ipcArgs.request.controller_spki_sha256).not.toBe(localHostSpki);
+    expect(ipcArgs.request.controller_spki_sha256).not.toBe(PREVIEW_CONTROLLER_SPKI_SHA256);
+
+    // Verify follow-up startRemoteSession adopts authoritative backend controller_spki_sha256 from grant.
+    expect(startRemoteSpy).toHaveBeenCalledTimes(1);
+    expect(startRemoteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_device_id: "partner-host-c12",
+        controller_spki_sha256: authoritativeClientSpki,
+      }),
+      expect.objectContaining({
+        sessionGrant: assistGrant,
+        assistId: "assist-c12-1",
+        targetSpkiSha256: remoteTargetSpki,
+      })
+    );
+    expect(startRemoteSpy.mock.calls[0]?.[0].controller_spki_sha256).not.toBe(localHostSpki);
+
+    store.dispose();
+  });
+
+  it("fills deterministic PREVIEW_CONTROLLER_SPKI_SHA256 distinct from host_spki_sha256 in browser-preview assistRedeem fallback", async () => {
+    setTauriWindowMock(false);
+    expect(isTauriRuntime()).toBe(false);
+
+    const previewHostStatus = await fetchHostStatus();
+    expect(previewHostStatus.host_spki_sha256).toBeTruthy();
+    expect(PREVIEW_CONTROLLER_SPKI_SHA256).toMatch(/^spki-[0-9a-f]{64}$/);
+    expect(PREVIEW_CONTROLLER_SPKI_SHA256).not.toBe(previewHostStatus.host_spki_sha256);
+
+    const resp1 = await assistRedeem({
+      nine_digit_code: "987 654 321",
+      temp_code: "ab12cd",
+      controller_device_id: "browser-ctrl",
+      controller_spki_sha256: "",
+      controller_name: "LinkPulse Browser Preview",
+    });
+    expect(resp1.grant.controller_spki_sha256).toBe(PREVIEW_CONTROLLER_SPKI_SHA256);
+    expect(resp1.grant.controller_spki_sha256).not.toBe(previewHostStatus.host_spki_sha256);
+    expect(resp1.grant.controller_spki_sha256).not.toBe(resp1.target_spki_sha256);
+    expect(getLastRedeemedAssist(resp1.grant.session_id)?.assist_id).toBe(resp1.assist_id);
+
+    // Deterministic across repeated empty-SPKI calls.
+    const resp2 = await assistRedeem({
+      nine_digit_code: "987654321",
+      temp_code: "AB12CD",
+      controller_device_id: "browser-ctrl",
+      controller_spki_sha256: "   ",
+      controller_name: "LinkPulse Browser Preview",
+    });
+    expect(resp2.grant.controller_spki_sha256).toBe(PREVIEW_CONTROLLER_SPKI_SHA256);
+
+    // Redeeming a locally created preview ticket enforces temp_code and still binds PREVIEW_CONTROLLER_SPKI_SHA256.
+    const ticket = await assistCreateTicket(SESSION_PERMISSION_CONTROL_ONLY, 900);
+    await expect(
+      assistRedeem({
+        nine_digit_code: ticket.nine_digit_code,
+        temp_code: "WRONG1",
+        controller_device_id: "browser-ctrl",
+        controller_spki_sha256: "",
+        controller_name: "LinkPulse Browser Preview",
+      })
+    ).rejects.toThrow("临时验证码不正确");
+
+    const ticketResp = await assistRedeem({
+      nine_digit_code: ticket.nine_digit_code,
+      temp_code: ticket.temp_code,
+      controller_device_id: "browser-ctrl",
+      controller_spki_sha256: "",
+      controller_name: "LinkPulse Browser Preview",
+    });
+    expect(ticketResp.assist_id).toBe(ticket.assist_id);
+    expect(ticketResp.grant.controller_spki_sha256).toBe(PREVIEW_CONTROLLER_SPKI_SHA256);
+    expect(ticketResp.grant.controller_spki_sha256).not.toBe(previewHostStatus.host_spki_sha256);
+    expect(ticketResp.grant.allowed_permissions).toEqual(SESSION_PERMISSION_CONTROL_ONLY);
+    expect(invokeMock).not.toHaveBeenCalled();
   });
 });

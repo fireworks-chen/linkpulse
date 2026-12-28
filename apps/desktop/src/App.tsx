@@ -15,7 +15,6 @@ import {
 } from "./lib/streamNegotiation";
 import {
   assistCreateTicket,
-  assistRedeem,
   assistRevokeTicket,
   assistSetConfig,
   clientLockClear,
@@ -48,12 +47,14 @@ import {
   type AssistCodeMode,
   type AssistCodeTicket,
   type AssistDeviceIdentity,
+  type AssistRedeemRequest,
   type AssistRedeemResponse,
   type ClientLockStatus,
   type DesktopPreferences,
   type DeviceInfo,
   type HostRuntimeStatus,
   type LinkPulsePermission,
+  type LocalHostState,
   type PairedEngineClient,
   type PartnerFavorite,
   type PermissionKind,
@@ -76,7 +77,13 @@ import {
 } from "./ui/OsIcon";
 import { ConnectionOverlays, StartAssistPage } from "./ui/pages/AssistConnectPages";
 import { AllDevicesPage, DeviceDetailPage, FavoritesPage } from "./ui/pages/DevicePages";
-import { capabilitiesGate, desktopStore, useDesktopStore, useDesktopStoreLifecycle } from "./ui/store";
+import {
+  capabilitiesGate,
+  desktopStore,
+  useDesktopStore,
+  useDesktopStoreLifecycle,
+  type DesktopStore,
+} from "./ui/store";
 import type {
   AppNavActions,
   ConnectionOverlayState,
@@ -150,6 +157,48 @@ function formatError(err: unknown, fallback = "操作失败，请稍后重试"):
   if (typeof err === "string" && err.trim()) return err;
   if (err instanceof Error && err.message.trim()) return err.message;
   return fallback;
+}
+
+/**
+ * Builds the `assist_redeem` IPC request payload from user-entered assist credentials.
+ *
+ * Security invariant (C12): NEVER substitute the local host engine certificate
+ * (`host_spki_sha256`) as `controller_spki_sha256`. Leave `controller_spki_sha256`
+ * empty so the Rust backend (`assist_redeem` in `business_commands.rs`) authoritatively
+ * fills the persistent controller `ClientIdentity::spki_sha256()` (and browser preview
+ * fills its own dedicated deterministic preview controller SPKI).
+ */
+export function buildAssistRedeemRequest(
+  nineDigitCode: string,
+  tempCode: string,
+  localHost?: Pick<LocalHostState, "device_id" | "device_name"> | null
+): AssistRedeemRequest {
+  const cleanNine = nineDigitCode.replace(/\D/g, "");
+  const cleanTemp = tempCode.trim().toUpperCase();
+  return {
+    nine_digit_code: cleanNine,
+    temp_code: cleanTemp,
+    controller_device_id: localHost?.device_id ?? "local-controller",
+    controller_spki_sha256: "",
+    controller_name: localHost?.device_name ?? "LinkPulse Desktop",
+  };
+}
+
+/**
+ * Redeems an assist code through `DesktopStore`, keeping `controller_spki_sha256` empty
+ * so the backend fills the real controller identity SPKI instead of any local host SPKI.
+ */
+export async function redeemAssistCodeWithStore(
+  nineDigitCode: string,
+  tempCode: string,
+  targetStore: Pick<DesktopStore, "getSnapshot" | "redeemAssistCode"> = desktopStore
+): Promise<AssistRedeemResponse> {
+  const request = buildAssistRedeemRequest(
+    nineDigitCode,
+    tempCode,
+    targetStore.getSnapshot().localHost
+  );
+  return targetStore.redeemAssistCode(request);
 }
 
 function initialRouteFromUrl(): UiRoute {
@@ -753,21 +802,8 @@ function AppContent() {
   const redeemAssistCode = useCallback(
     async (nineDigitCode: string, tempCode: string): Promise<AssistRedeemResponse> => {
       const cleanNine = nineDigitCode.replace(/\D/g, "");
-      const cleanTemp = tempCode.trim().toUpperCase();
-      const controllerSpki =
-        hostStatusState?.host_spki_sha256 ?? store.hostRuntimeStatus?.host_spki_sha256 ?? "";
-      const controllerDeviceId = store.localHost.device_id ?? "local-controller";
-      const controllerName = store.localHost.device_name ?? "LinkPulse Desktop";
+      const resp = await redeemAssistCodeWithStore(nineDigitCode, tempCode, desktopStore);
 
-      const resp = await assistRedeem({
-        nine_digit_code: cleanNine,
-        temp_code: cleanTemp,
-        controller_device_id: controllerDeviceId,
-        controller_spki_sha256: controllerSpki,
-        controller_name: controllerName,
-      });
-
-      desktopStore.setActiveGrant(resp.grant);
       const formattedCode = formatId(cleanNine);
       setRecentAssistIds((prev) => {
         const next = [formattedCode, ...prev.filter((id) => id !== formattedCode)].slice(0, 8);
@@ -784,7 +820,7 @@ function AppContent() {
 
       return resp;
     },
-    [connectToDevice, hostStatusState, store.hostRuntimeStatus, store.localHost]
+    [connectToDevice]
   );
 
   const setClientLockPasswordAction = useCallback(

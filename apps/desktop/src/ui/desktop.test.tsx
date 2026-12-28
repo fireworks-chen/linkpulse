@@ -111,7 +111,7 @@ vi.mock("@pikoloo/darwin-ui", () => {
 
 import { AlertProvider, OverlayProvider, ToastProvider, TooltipProvider } from "@pikoloo/darwin-ui";
 
-import { App } from "../App";
+import { App, buildAssistRedeemRequest, redeemAssistCodeWithStore } from "../App";
 import { isSendFloatWindow, RootEntry } from "../main";
 import { DesktopLogin } from "../components/DesktopLogin";
 import { DiagnosticBanner } from "../components/DiagnosticBanner";
@@ -119,12 +119,14 @@ import { LanPairAddDialog } from "../components/LanPairAddDialog";
 import { LanPairConfirmDialog } from "../components/LanPairConfirmDialog";
 import { SettingsDialog } from "../components/SettingsDialog";
 import {
+  assistRedeem,
   DEFAULT_LOCAL_HOST,
   DEFAULT_SERVER_URL,
   desktopPrefsUpdate,
   EXISTING_TAURI_COMMANDS,
   HOST_TOOL_CONSENT_OPTIONS,
   isTauriRuntime,
+  PREVIEW_CONTROLLER_SPKI_SHA256,
   resetBrowserPreviewState,
   respondLanPair,
   V3_TAURI_COMMANDS,
@@ -1678,5 +1680,97 @@ describe("C03 explicit host-side tool consent in LAN pairing dialog and settings
     );
 
     settingsStore.dispose();
+  });
+});
+
+// ===========================================================================
+// 6. C12 Regression: App.tsx Assist Redeem Never Substitutes Host SPKI
+// ===========================================================================
+
+describe("C12 regression: App.tsx assist redeem never substitutes local host_spki_sha256 for controller_spki_sha256", () => {
+  it("keeps controller_spki_sha256 empty on assist_redeem IPC even when hostRuntimeStatus.host_spki_sha256 is populated", async () => {
+    setTauriWindowMock(true);
+
+    const localHostEngineSpki =
+      "spki-local-host-engine-99887766554433221100ffeeddccbbaa9988776655443322";
+    const authoritativeControllerSpki =
+      "spki-real-controller-client-0123456789abcdef0123456789abcdef01234567";
+
+    // Pure request builder sanitizes inputs and strictly leaves controller_spki_sha256 empty.
+    const built = buildAssistRedeemRequest("641 730 578", " k7m9p2 ", {
+      device_id: "local-ctrl-host",
+      device_name: "My Controller Mac",
+    });
+    expect(built).toEqual({
+      nine_digit_code: "641730578",
+      temp_code: "K7M9P2",
+      controller_device_id: "local-ctrl-host",
+      controller_spki_sha256: "",
+      controller_name: "My Controller Mac",
+    });
+
+    const redeemedGrant = makeGrant({
+      session_id: "sess-app-c12",
+      target_device_id: "remote-partner-device",
+      controller_spki_sha256: authoritativeControllerSpki,
+    });
+    invokeMock.mockResolvedValueOnce({
+      assist_id: "assist-app-c12",
+      target_device_id: "remote-partner-device",
+      target_spki_sha256:
+        "spki-remote-host-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      grant: redeemedGrant,
+    });
+
+    const { bridge } = createMockBridge({
+      fetchHostStatus: vi.fn(async () =>
+        makeHostStatus({ host_spki_sha256: localHostEngineSpki })
+      ),
+      fetchLocalHostState: vi.fn(async () => ({
+        ...DEFAULT_LOCAL_HOST,
+        device_id: "local-ctrl-host",
+        device_name: "My Controller Mac",
+      })),
+      assistRedeem,
+    });
+    const store = createDesktopStore({ bridge });
+    await store.hydrate();
+
+    // Confirm local host engine SPKI is actively populated in store state.
+    expect(store.getSnapshot().hostRuntimeStatus?.host_spki_sha256).toBe(localHostEngineSpki);
+
+    // Invoke the exact App.tsx redeem path against the hydrated store + real tauriBridge.assistRedeem.
+    const resp = await redeemAssistCodeWithStore("641 730 578", " k7m9p2 ", store);
+
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith("assist_redeem", {
+      request: {
+        nine_digit_code: "641730578",
+        temp_code: "K7M9P2",
+        controller_device_id: "local-ctrl-host",
+        controller_spki_sha256: "",
+        controller_name: "My Controller Mac",
+      },
+    });
+    const sentReq = (
+      invokeMock.mock.calls[0]?.[1] as { request: { controller_spki_sha256: string } }
+    ).request;
+    expect(sentReq.controller_spki_sha256).not.toBe(localHostEngineSpki);
+    expect(sentReq.controller_spki_sha256).not.toBe(PREVIEW_CONTROLLER_SPKI_SHA256);
+
+    // Store captures the backend-authoritative controller SPKI returned inside the grant.
+    expect(resp.grant.controller_spki_sha256).toBe(authoritativeControllerSpki);
+    expect(store.getSnapshot().activeGrant?.controller_spki_sha256).toBe(
+      authoritativeControllerSpki
+    );
+    expect(store.getSnapshot().redeemedAssist?.grant.controller_spki_sha256).toBe(
+      authoritativeControllerSpki
+    );
+
+    // Static guard: App.tsx code must NEVER read `.host_spki_sha256`.
+    const appSource = PRODUCTION_DESKTOP_SOURCES["../App.tsx"];
+    expect(appSource).not.toMatch(/\.host_spki_sha256\b/);
+
+    store.dispose();
   });
 });

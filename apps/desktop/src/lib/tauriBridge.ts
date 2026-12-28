@@ -520,6 +520,14 @@ export const DEFAULT_LOCAL_HOST: LocalHostState = {
   device_name: "本机设备",
 };
 
+/**
+ * Dedicated deterministic controller client SPKI used ONLY in pure browser dev
+ * preview (`!isTauriRuntime()`). Strictly distinct from `DEFAULT_PREVIEW_HOST_STATUS.host_spki_sha256`
+ * and any preview trusted host/client SPKI; NEVER sent in Tauri desktop runtime.
+ */
+export const PREVIEW_CONTROLLER_SPKI_SHA256 =
+  "spki-c7e9b3a15d82406f9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f";
+
 const DEFAULT_PREVIEW_HOST_STATUS: HostRuntimeStatus = {
   contract_version: 1,
   support_level: "full_host",
@@ -1632,11 +1640,98 @@ export async function assistRedeem(
   request: AssistRedeemRequest
 ): Promise<AssistRedeemResponse> {
   if (!isTauriRuntime()) {
-    throw new TauriBridgeError(
-      "assist_redeem",
-      "not_supported_in_preview",
-      "纯浏览器预览模式不支持兑换远程协助凭据，请在桌面客户端中运行"
-    );
+    const cleanNine = request.nine_digit_code.replace(/\D/g, "");
+    const cleanTemp = request.temp_code.trim().toUpperCase();
+    if (cleanNine.length !== 9) {
+      throw new TauriBridgeError(
+        "assist_redeem",
+        "invoke_failed",
+        "请输入有效的 9 位协助设备 ID"
+      );
+    }
+    if (cleanTemp.length < 4) {
+      throw new TauriBridgeError(
+        "assist_redeem",
+        "invoke_failed",
+        "请输入有效的远程协助临时验证码"
+      );
+    }
+
+    // Browser-preview fallback (C12): when controller_spki_sha256 is omitted/empty,
+    // fill a dedicated deterministic preview controller SPKI distinct from any host SPKI.
+    const controllerSpki =
+      request.controller_spki_sha256.trim() || PREVIEW_CONTROLLER_SPKI_SHA256;
+
+    if (browserToken) {
+      const previewRequest: AssistRedeemRequest = {
+        ...request,
+        nine_digit_code: cleanNine,
+        temp_code: cleanTemp,
+        controller_spki_sha256: controllerSpki,
+      };
+      const response = await browserFetchJson<AssistRedeemResponse>("/api/v1/assist/redeem", {
+        method: "POST",
+        body: JSON.stringify(previewRequest),
+      });
+      rememberRedeemedAssist(response);
+      return response;
+    }
+
+    const matchingTicket =
+      browserAssistTicket && browserAssistTicket.nine_digit_code === cleanNine
+        ? browserAssistTicket
+        : null;
+    if (matchingTicket && matchingTicket.temp_code.toUpperCase() !== cleanTemp) {
+      throw new TauriBridgeError(
+        "assist_redeem",
+        "unauthorized",
+        "临时验证码不正确，请核对后重试"
+      );
+    }
+
+    const previewTarget = browserDevices.find((d) => !d.is_self) ?? DEMO_DEVICES[0];
+    const targetDeviceId =
+      matchingTicket?.device_id ?? previewTarget?.device_id ?? `assist-${cleanNine}`;
+    const targetTrustedHost = browserTrustedHosts.find((h) => h.device_id === targetDeviceId);
+    const targetSpki = matchingTicket
+      ? browserAssistIdentity.spki_sha256 ?? DEFAULT_PREVIEW_HOST_STATUS.host_spki_sha256 ?? null
+      : targetTrustedHost?.spki_sha256 ??
+        previewTarget?.spki_sha256 ??
+        "spki-11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+
+    const allowedPermissions = matchingTicket
+      ? {
+          view: matchingTicket.allowed_permissions.view,
+          input: matchingTicket.allowed_permissions.input,
+          tools: { ...matchingTicket.allowed_permissions.tools },
+        }
+      : {
+          view: SESSION_PERMISSION_VIEW_ONLY.view,
+          input: SESSION_PERMISSION_VIEW_ONLY.input,
+          tools: { ...SESSION_PERMISSION_VIEW_ONLY.tools },
+        };
+
+    const response: AssistRedeemResponse = {
+      assist_id: matchingTicket?.assist_id ?? generateLocalId("preview-assist"),
+      target_device_id: targetDeviceId,
+      target_spki_sha256: targetSpki,
+      grant: {
+        session_id: generateLocalId("preview-assist-session"),
+        target_device_id: targetDeviceId,
+        token: generateLocalId("preview-assist-token"),
+        expires_at:
+          matchingTicket?.expires_at ?? new Date(Date.now() + 1800 * 1000).toISOString(),
+        candidates: previewTarget?.candidates ? [...previewTarget.candidates] : [],
+        controller_spki_sha256: controllerSpki,
+        allowed_permissions: allowedPermissions,
+        revoked: false,
+      },
+    };
+    if (matchingTicket) {
+      browserAssistTicket = null;
+    }
+    rememberRedeemedAssist(response);
+    return response;
   }
   const response = await invokeTauriCommand<AssistRedeemResponse>(
     "assist_redeem",
