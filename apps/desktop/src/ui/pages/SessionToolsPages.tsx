@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
-  Button,
-  Card,
   Input,
   Popover,
   PopoverContent,
@@ -14,6 +12,7 @@ import { motion } from "motion/react";
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronUp,
   Eye,
@@ -26,6 +25,7 @@ import {
   Network,
   Pencil,
   PictureInPicture2,
+  PlusCircle,
   Power,
   RefreshCw,
   RotateCcw,
@@ -37,7 +37,6 @@ import {
   Trash2,
   Volume2,
   VolumeX,
-  X,
 } from "lucide-react";
 import {
   isTauriBridgeError,
@@ -52,7 +51,7 @@ import type {
   TerminalSessionInfo,
 } from "../../types";
 import { DesktopScene } from "../DesktopScene";
-import { CopyButton, IconButton, Mark, qualities, Segment, Sheet, Status } from "../OsIcon";
+import { CopyButton, IconButton, Mark, qualities, Segment, Sheet } from "../OsIcon";
 import { capabilitiesGate, desktopStore, useDesktopStore, type DesktopStore } from "../store";
 import type {
   AppNavActions,
@@ -130,6 +129,13 @@ function resolveEffectiveGrant(
     return null;
   }
   return snapshotGrant;
+}
+
+function formatSessionTimestamp(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
 }
 
 export function formatByteSize(bytes: number): string {
@@ -312,7 +318,8 @@ export function resolveTerminalGate(
       independentOfVideo: true,
     };
   }
-  const gate = capabilitiesGate(hostCaps, grant, nowMs !== undefined ? { nowMs } : undefined).terminal;
+  const gate = capabilitiesGate(hostCaps, grant, nowMs !== undefined ? { nowMs } : undefined)
+    .terminal;
   if (!gate.enabled) {
     const isRevoked = Boolean(grant?.revoked) || Boolean(gate.reason?.includes("已被撤销"));
     return {
@@ -758,7 +765,14 @@ export function RemoteSessionPage({
     }
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [fullscreen, nav.prefs.localKeys, nav.prefs.shortcuts, renderWebViewPreview, triggerSendSas, watch]);
+  }, [
+    fullscreen,
+    nav.prefs.localKeys,
+    nav.prefs.shortcuts,
+    renderWebViewPreview,
+    triggerSendSas,
+    watch,
+  ]);
 
   // STRICT ARCHITECTURAL RED LINE:
   // In Tauri desktop runtime, render ONLY the native GPU session control summary.
@@ -778,154 +792,170 @@ export function RemoteSessionPage({
       {
         kind: "terminal",
         label: "远程终端",
-        desc: "独立 :48191 PTY 命令行，无需视频流",
+        desc: "独立 PTY 命令行，无需视频流",
         icon: Terminal,
         gate: gates.terminal,
       },
       {
         kind: "port-forwarding",
         label: "端口映射",
-        desc: "默认锁定 127.0.0.1 安全回环 TCP 转发",
+        desc: "锁定 127.0.0.1 回环 TCP 转发",
         icon: Network,
         gate: gates.portMapping,
       },
       {
         kind: "file-transfer",
         label: "文件传输",
-        desc: "双栏目录浏览与四源统一队列",
+        desc: "双栏目录浏览与统一传输队列",
         icon: FolderSync,
         gate: gates.fileTransfer,
       },
     ];
+    const isConnected = Boolean(activeSession) || d.online;
 
     return (
       <div
-        className="page tools h-full overflow-y-auto"
+        className="uu-tool-window h-full overflow-y-auto bg-[#f7f8fa] text-[#1f2329] px-6 py-5"
         data-testid="native-session-summary"
       >
-        <div className="between mb-5 flex-wrap gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() =>
-                nav.navigate((r.kind === "session" && r.source) || { kind: "device", deviceId: d.id })
-              }
-            >
-              <ArrowLeft size={15} />
-              返回设备页
-            </Button>
-            <div className="min-w-0">
-              <h1 className="truncate">{d.name} · 原生会话控制摘要</h1>
-              <p className="meta">
-                远程画面由原生 GPU 窗口独立渲染（WebView 绝不渲染远程视频帧）
-              </p>
+        <div className="max-w-[760px] mx-auto">
+          <div className="uu-tool-header flex items-center justify-between gap-3 flex-wrap mb-5">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                className="uu-btn inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
+                onClick={() =>
+                  nav.navigate(
+                    (r.kind === "session" && r.source) || { kind: "device", deviceId: d.id }
+                  )
+                }
+              >
+                <ArrowLeft size={14} />
+                <span>返回设备页</span>
+              </button>
+              <div className="min-w-0">
+                <h1 className="text-[18px] font-bold text-[#1f2329] truncate">
+                  {d.name} · 原生会话控制摘要
+                </h1>
+                <p className="text-[12px] text-[#8f959e] mt-0.5">
+                  远程画面由原生 GPU 窗口独立渲染（WebView 绝不渲染远程视频帧）
+                </p>
+              </div>
             </div>
-          </div>
-          <Status
-            online={Boolean(activeSession) || d.online}
-            label={
-              activeSession
+            <span className="inline-flex items-center gap-1.5 text-[12.5px] text-[#555c68] shrink-0">
+              <span
+                className="w-2 h-2 rounded-full"
+                style={{ background: isConnected ? "#22c55e" : "#b8bec8" }}
+              />
+              {activeSession
                 ? effectiveViewOnly
                   ? "原生窗口运行中 · 仅观看"
                   : "原生窗口运行中 · 完整控制"
                 : d.online
                   ? "设备在线 · 独立控制摘要"
-                  : "设备离线"
-            }
-          />
-        </div>
-
-        {actionError && (
-          <div
-            role="alert"
-            className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs flex items-center gap-2 text-red-600 dark:text-red-400"
-          >
-            <ShieldAlert size={15} />
-            <span>{actionError}</span>
-          </div>
-        )}
-
-        <Card className="grouped mb-5">
-          <div className="between">
-            <span>渲染通道</span>
-            <span className="mono">{formatNativeBackendLabel(activeSession?.backend)}</span>
-          </div>
-          <div className="between">
-            <span>会话标识</span>
-            <span className="mono">{activeSession?.session_id ?? "当前无活动视频会话"}</span>
-          </div>
-          <div className="between">
-            <span>控制模式</span>
-            <span>
-              {effectiveViewOnly ? "仅观看模式" : "完整键鼠控制"} · 画质 {quality}
-              {activeSession?.virtual_display ? " · 独立虚拟屏" : ""}
+                  : "设备离线"}
             </span>
           </div>
-          <div className="between">
-            <span>目标主机</span>
-            <span className="mono">
-              {d.systemVersion}
-              {d.ip ? ` · ${d.ip}` : ""}
-            </span>
-          </div>
-        </Card>
 
-        <div className="grouped p-4 mb-5">
-          <div className="between flex-wrap gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={sendingSas}
-                loadingText="正在发送…"
+          {actionError && (
+            <div
+              role="alert"
+              className="mb-4 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-4 py-2.5 text-[12px] text-[#dc2626] flex items-center gap-2"
+            >
+              <ShieldAlert size={14} />
+              <span>{actionError}</span>
+            </div>
+          )}
+
+          {/* Native Session Summary Card */}
+          <div className="uu-card bg-white border border-[#e5e7ec] rounded-lg divide-y divide-[#eef0f4] mb-4">
+            <div className="px-5 py-3.5 flex items-center justify-between gap-4 text-[13px]">
+              <span className="text-[#555c68]">渲染通道</span>
+              <span className="mono text-[#1f2329]">
+                {formatNativeBackendLabel(activeSession?.backend)}
+              </span>
+            </div>
+            <div className="px-5 py-3.5 flex items-center justify-between gap-4 text-[13px]">
+              <span className="text-[#555c68]">会话标识</span>
+              <span className="mono text-[#1f2329]">
+                {activeSession?.session_id ?? "当前无活动视频会话"}
+              </span>
+            </div>
+            <div className="px-5 py-3.5 flex items-center justify-between gap-4 text-[13px]">
+              <span className="text-[#555c68]">控制模式</span>
+              <span className="text-[#1f2329]">
+                {effectiveViewOnly ? "仅观看模式" : "完整键鼠控制"} · 画质 {quality}
+                {activeSession?.virtual_display ? " · 独立虚拟屏" : ""}
+              </span>
+            </div>
+            <div className="px-5 py-3.5 flex items-center justify-between gap-4 text-[13px]">
+              <span className="text-[#555c68]">目标主机</span>
+              <span className="mono text-[#1f2329]">
+                {d.systemVersion}
+                {d.ip ? ` · ${d.ip}` : ""}
+              </span>
+            </div>
+          </div>
+
+          {/* Native Session Actions Card */}
+          <div className="uu-card bg-white border border-[#e5e7ec] rounded-lg px-5 py-3.5 mb-5 flex items-center justify-between flex-wrap gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                className="uu-btn inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
                 disabled={sasDisabled}
                 title={sasHint ?? "向被控端发送 Ctrl+Alt+Del 安全注意序列"}
                 onClick={() => void triggerSendSas()}
               >
-                <Shield size={15} />
-                发送 Ctrl+Alt+Del
-              </Button>
-              <Button
-                variant="destructive"
-                size="sm"
-                loading={disconnecting}
-                loadingText="正在断开…"
+                <Shield size={14} />
+                <span>{sendingSas ? "正在发送…" : "发送 Ctrl+Alt+Del"}</span>
+              </button>
+              <button
+                type="button"
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md border border-[#fecaca] bg-[#fef2f2] text-[12.5px] font-medium text-[#dc2626] hover:bg-[#fee2e2]"
+                disabled={disconnecting}
                 onClick={() => void leave()}
               >
-                <Power size={15} />
-                断开连接
-              </Button>
+                <Power size={14} />
+                <span>{disconnecting ? "正在断开…" : "断开连接"}</span>
+              </button>
             </div>
-            {sasHint && <small className="meta">{sasHint}</small>}
+            {sasHint && <span className="text-[12px] text-[#8f959e]">{sasHint}</span>}
           </div>
-        </div>
 
-        <div className="section-line">
-          <h2>安全工具快捷入口（:48191 业务总线）</h2>
-          <small>支持独立于视频会话运行，权限由目标主机实时门控</small>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {quickTools.map(({ kind, label, desc, icon: Icon, gate }) => (
-            <button
-              key={kind}
-              type="button"
-              className="grouped p-4 text-left flex flex-col gap-2 hover:bg-[var(--hover)] transition-colors"
-              onClick={() => openTool(kind)}
-            >
-              <div className="between w-full">
-                <span className="flex items-center gap-2 font-semibold">
-                  <Icon size={16} />
-                  {label}
-                </span>
-                <Status online={gate.enabled} label={gate.enabled ? "已授权" : "受限"} />
-              </div>
-              <small>{desc}</small>
-              {!gate.enabled && gate.reason && (
-                <small className="error">{gate.reason}</small>
-              )}
-            </button>
-          ))}
+          {/* Standalone Tool Shortcuts */}
+          <div className="flex items-center justify-between mb-2.5">
+            <h2 className="text-[14px] font-semibold text-[#1f2329]">独立工具窗口</h2>
+            <span className="text-[12px] text-[#8f959e]">独立于视频流运行，权限由被控端实时门控</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {quickTools.map(({ kind, label, desc, icon: Icon, gate }) => (
+              <button
+                key={kind}
+                type="button"
+                className="uu-card bg-white border border-[#e5e7ec] rounded-lg p-4 text-left flex flex-col gap-1.5 hover:border-[#266eff] hover:bg-[#fafcff] transition-colors"
+                onClick={() => openTool(kind)}
+              >
+                <div className="flex items-center justify-between w-full gap-2">
+                  <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-[#1f2329]">
+                    <Icon size={15} className="text-[#266eff]" />
+                    {label}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[11.5px] text-[#555c68]">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{ background: gate.enabled ? "#22c55e" : "#b8bec8" }}
+                    />
+                    {gate.enabled ? "可用" : "受限"}
+                  </span>
+                </div>
+                <span className="text-[12px] text-[#8f959e]">{desc}</span>
+                {!gate.enabled && gate.reason && (
+                  <span className="text-[11.5px] text-[#dc2626] mt-0.5">{gate.reason}</span>
+                )}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
     );
@@ -1033,7 +1063,12 @@ export function RemoteSessionPage({
               active={muted}
               onClick={() => setMuted(!muted)}
             />
-            <IconButton icon={Eye} title="观看模式" active={watch} onClick={() => setWatch(!watch)} />
+            <IconButton
+              icon={Eye}
+              title="观看模式"
+              active={watch}
+              onClick={() => setWatch(!watch)}
+            />
             <IconButton icon={Pencil} title="批注" active={ink} onClick={() => setInk(!ink)} />
             <IconButton icon={Maximize} title="切换全屏" onClick={() => void fullscreen()} />
             <Popover>
@@ -1064,7 +1099,11 @@ export function RemoteSessionPage({
       </div>
       {(privacy || stats || locked || mini) && (
         <div className="session-state glass">
-          {stats && <span>预览态 · {fps} FPS · {quality}</span>}
+          {stats && (
+            <span>
+              预览态 · {fps} FPS · {quality}
+            </span>
+          )}
           {privacy && "隐私屏已开启"}
           {locked && "鼠标已锁定"}
           {mini && <button onClick={() => setMini(false)}>还原窗口</button>}
@@ -1089,7 +1128,7 @@ export function RemoteSessionPage({
 }
 
 // ---------------------------------------------------------------------------
-// PortForwardingPage (Real TCP Mapping + 127.0.0.1 Lock + Live Stats)
+// PortForwardingPage (1:1 UU Remote Standalone Sub-Window — ZERO VIP Banner)
 // ---------------------------------------------------------------------------
 
 export function PortForwardingPage({
@@ -1107,7 +1146,8 @@ export function PortForwardingPage({
   const [rules, setRules] = useState<PortForwardRule[]>(initialRules ?? []);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingRule, setEditingRule] = useState<PortForwardRule | null>(null);
   const [formError, setFormError] = useState("");
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [rpcBlocked, setRpcBlocked] = useState(false);
@@ -1141,6 +1181,7 @@ export function PortForwardingPage({
         : null;
 
   const canMutate = effectiveGate.enabled && !disconnectedReason;
+  const isConnected = device.online && effectiveGate.enabled && !disconnectedReason;
 
   const loadRules = useCallback(
     async (silent = false) => {
@@ -1176,7 +1217,8 @@ export function PortForwardingPage({
 
   useEffect(() => {
     setRemoveTarget(undefined);
-    setOpen(false);
+    setModalOpen(false);
+    setEditingRule(null);
     setBannerError(null);
     setRpcBlocked(false);
   }, [device.id]);
@@ -1264,19 +1306,35 @@ export function PortForwardingPage({
     return () => window.clearInterval(timer);
   }, [effectiveGate.enabled, hasEnabledRules, isTauri, loadRules, rpcBlocked]);
 
-  const activeCount = rules.filter((r) => r.enabled).length;
-  const totalConns = rules.reduce((sum, r) => sum + (r.active_connections || 0), 0);
+  function openAddModal() {
+    setEditingRule(null);
+    setFormError("");
+    setModalOpen(true);
+  }
 
-  async function handleAddSubmit(e: React.FormEvent<HTMLFormElement>) {
+  function openEditModal(rule: PortForwardRule) {
+    setEditingRule(rule);
+    setFormError("");
+    setModalOpen(true);
+  }
+
+  function closeFormModal() {
+    setModalOpen(false);
+    setEditingRule(null);
+    setFormError("");
+  }
+
+  async function handleRuleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
     const draft: PortForwardDraft = {
+      id: editingRule?.id,
       name: String(data.get("name") ?? ""),
       localBind: DEFAULT_PORT_FORWARD_BIND,
       localPort: Number(data.get("localPort")),
       remoteHost: String(data.get("host") ?? ""),
       remotePort: Number(data.get("targetPort")),
-      enabled: true,
+      enabled: editingRule ? editingRule.enabled : true,
     };
     setSubmitting(true);
     setFormError("");
@@ -1288,10 +1346,19 @@ export function PortForwardingPage({
         rules,
         effectiveGate
       );
-      setRules((prev) => [...prev.filter((item) => item.id !== saved.id), saved]);
-      setOpen(false);
+      setRules((prev) =>
+        editingRule
+          ? prev.map((item) => (item.id === saved.id ? saved : item))
+          : [...prev.filter((item) => item.id !== saved.id), saved]
+      );
+      closeFormModal();
       setBannerError(null);
-      showToast(`已启用映射 ${formatLocalForwardAddress(saved)}`, { type: "info" });
+      showToast(
+        editingRule
+          ? `已更新映射 ${formatLocalForwardAddress(saved)}`
+          : `已启用映射 ${formatLocalForwardAddress(saved)}`,
+        { type: "info" }
+      );
     } catch (err) {
       setFormError(formatErrorMessage(err));
     } finally {
@@ -1336,55 +1403,36 @@ export function PortForwardingPage({
   }
 
   return (
-    <div className="page tools">
-      <div className="between mb-4 flex-wrap gap-3">
-        <div className="flex items-center gap-3 flex-wrap">
-          <Status
-            online={device.online && effectiveGate.enabled && !disconnectedReason}
-            label={
-              (device.ip ? `${device.ip} · ` : "") +
-              `${activeCount} 条运行中 · ${totalConns} 个活动连接`
-            }
-          />
-          <span className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground mono">
-            <Lock size={11} />
-            仅监听 127.0.0.1
+    <div className="uu-tool-window h-full min-h-0 flex flex-col bg-[#f7f8fa] text-[#1f2329] px-6 py-5 overflow-hidden">
+      {/* Clean UU Header: Device Name + Green Connection Dot */}
+      <div className="uu-tool-header flex items-center justify-between gap-3 mb-4 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h1 className="text-[20px] font-bold tracking-tight text-[#1f2329] truncate">
+            {device.name}
+          </h1>
+          <span className="inline-flex items-center gap-1.5 text-[12.5px] text-[#555c68] shrink-0">
+            <span
+              className="w-2 h-2 rounded-full"
+              style={{ background: isConnected ? "#22c55e" : "#b8bec8" }}
+            />
+            {isConnected ? "已连接" : !effectiveGate.enabled ? "权限受限" : "未连接"}
           </span>
         </div>
-        <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={!effectiveGate.enabled || loading}
-            onClick={() => void loadRules(false)}
-          >
-            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-            刷新
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!canMutate}
-            title={
-              !effectiveGate.enabled
-                ? (effectiveGate.reason ?? "未授予端口映射权限")
-                : (disconnectedReason ?? "添加本地 127.0.0.1 端口映射")
-            }
-            onClick={() => {
-              setOpen(true);
-              setFormError("");
-            }}
-          >
-            添加映射
-          </Button>
-        </div>
+        <span className="inline-flex items-center gap-1 text-[11.5px] text-[#8f959e] mono shrink-0">
+          <Lock size={11} />
+          <span>仅监听 {DEFAULT_PORT_FORWARD_BIND}</span>
+        </span>
       </div>
 
+      {/* Minimal Status / Permission Banners (only when needed) */}
       {!isTauri && (
-        <div className="mb-4 rounded-xl border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground flex items-center gap-2">
-          <AlertTriangle size={14} />
+        <div
+          role="status"
+          className="mb-3 rounded-lg border border-[#e5e7ec] bg-white px-3.5 py-2 text-[12px] text-[#555c68] flex items-center gap-2 shrink-0"
+        >
+          <AlertTriangle size={14} className="text-[#d97706] shrink-0" />
           <span>
-            纯浏览器预览模式 · 规则变更仅保存在当前预览会话，真实本地 TCP 回环转发需在 Tauri 桌面客户端运行。
+            纯浏览器预览模式 · 规则变更仅保存在当前预览会话，真实本地 127.0.0.1 TCP 转发需在 Tauri 桌面客户端运行。
           </span>
         </div>
       )}
@@ -1392,9 +1440,9 @@ export function PortForwardingPage({
       {!effectiveGate.enabled && effectiveGate.reason && (
         <div
           role="alert"
-          className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400 flex items-center gap-2"
+          className="mb-3 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2 text-[12px] text-[#dc2626] flex items-center gap-2 shrink-0"
         >
-          <ShieldAlert size={15} />
+          <ShieldAlert size={14} className="shrink-0" />
           <span>{effectiveGate.reason}</span>
         </div>
       )}
@@ -1402,9 +1450,9 @@ export function PortForwardingPage({
       {disconnectedReason && (
         <div
           role="status"
-          className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300 flex items-center gap-2"
+          className="mb-3 rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3.5 py-2 text-[12px] text-[#b45309] flex items-center gap-2 shrink-0"
         >
-          <AlertTriangle size={15} />
+          <AlertTriangle size={14} className="shrink-0" />
           <span>{disconnectedReason}</span>
         </div>
       )}
@@ -1412,15 +1460,15 @@ export function PortForwardingPage({
       {bannerError && (
         <div
           role="alert"
-          className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400 flex items-center justify-between gap-2"
+          className="mb-3 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2 text-[12px] text-[#dc2626] flex items-center justify-between gap-2 shrink-0"
         >
           <span className="flex items-center gap-2">
-            <ShieldAlert size={15} />
+            <ShieldAlert size={14} />
             {bannerError}
           </span>
           <button
             type="button"
-            className="link text-xs"
+            className="text-[12px] text-[#266eff] hover:underline shrink-0"
             onClick={() => void loadRules(false)}
           >
             重试
@@ -1428,125 +1476,265 @@ export function PortForwardingPage({
         </div>
       )}
 
-      <div className="grouped overflow-x-auto">
-        <table className="port-table">
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>本地监听 (127.0.0.1)</th>
-              <th>目标地址</th>
-              <th>活动连接</th>
-              <th>流量 (发 / 收)</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rules.map((r) => {
-              const localAddr = formatLocalForwardAddress(r);
-              return (
-                <tr key={r.id}>
-                  <td title={r.name}>{r.name}</td>
-                  <td className="mono">{localAddr}</td>
-                  <td className="mono">
-                    {r.remote_host}:{r.remote_port}
-                  </td>
-                  <td className="mono">{r.active_connections}</td>
-                  <td className="mono">
-                    ↑ {formatByteSize(r.bytes_tx)} / ↓ {formatByteSize(r.bytes_rx)}
-                  </td>
-                  <td>
-                    <Status online={r.enabled} label={r.enabled ? "运行中" : "已停止"} />
-                  </td>
-                  <td>
-                    <div className="flex gap-1 items-center">
-                      <Switch
-                        checked={r.enabled}
-                        disabled={!canMutate}
-                        aria-label={r.name}
-                        onChange={(enabled) => void handleToggle(r, enabled)}
-                      />
-                      <CopyButton title={`复制 ${localAddr}`} text={localAddr} />
-                      <IconButton
-                        title="删除规则"
-                        icon={X}
-                        disabled={!canMutate}
-                        onClick={() => setRemoveTarget(r)}
-                      />
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {!rules.length && (
-          <p className="empty">
-            {loading ? "正在加载端口映射规则…" : "暂无映射规则"}
-          </p>
-        )}
-      </div>
+      {/* Single White Bordered Mapping List Card (ZERO VIP Banner!) */}
+      <section className="uu-card flex-1 flex flex-col bg-white border border-[#e5e7ec] rounded-lg overflow-hidden min-h-0">
+        <div className="h-12 px-5 border-b border-[#eef0f4] flex items-center justify-between gap-3 shrink-0">
+          <strong className="text-[14.5px] font-semibold text-[#1f2329]">映射列表</strong>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              title="刷新映射列表"
+              aria-label="刷新映射列表"
+              disabled={!effectiveGate.enabled || loading}
+              onClick={() => void loadRules(false)}
+              className="uu-btn-ghost w-7 h-7 rounded-md inline-flex items-center justify-center text-[#555c68] hover:bg-[#f2f4f7]"
+            >
+              <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+            </button>
+            <button
+              type="button"
+              disabled={!canMutate}
+              title={
+                !effectiveGate.enabled
+                  ? (effectiveGate.reason ?? "未授予端口映射权限")
+                  : (disconnectedReason ?? "添加本地 127.0.0.1 端口映射规则")
+              }
+              onClick={openAddModal}
+              className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[#1f2329] hover:text-[#266eff] transition-colors"
+            >
+              <PlusCircle size={15} />
+              <span>添加</span>
+            </button>
+          </div>
+        </div>
 
-      <Sheet title="添加端口映射" open={open} close={() => setOpen(false)}>
-        <form className="form" onSubmit={(e) => void handleAddSubmit(e)}>
-          <label>
-            名称
-            <Input required autoFocus name="name" maxLength={40} placeholder="例如：内部 Web / PostgreSQL" />
-          </label>
-          <label>
-            本地监听地址（已锁定本机回环，防误暴露公网）
+        <div className="flex-1 overflow-auto min-h-0">
+          <table className="uu-table w-full text-[13px] border-collapse">
+            <thead className="sticky top-0 text-[#8f959e] text-left bg-[#fafbfc] border-b border-[#eef0f4]">
+              <tr>
+                <th className="py-2.5 pl-5 pr-3 font-normal">名称</th>
+                <th className="py-2.5 px-3 font-normal">本地端口</th>
+                <th className="py-2.5 px-3 font-normal">目标地址</th>
+                <th className="py-2.5 px-3 font-normal">目标端口</th>
+                <th className="py-2.5 px-3 font-normal">映射状态</th>
+                <th className="py-2.5 pl-3 pr-5 font-normal text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#eef0f4]">
+              {rules.map((r) => {
+                const localAddr = formatLocalForwardAddress(r);
+                const remoteAddr = `${r.remote_host}:${r.remote_port}`;
+                return (
+                  <tr key={r.id} className="hover:bg-[#fafbfc] transition-colors">
+                    <td className="py-3 pl-5 pr-3 font-medium text-[#1f2329]" title={r.name}>
+                      {r.name}
+                    </td>
+                    <td className="py-3 px-3 mono text-[#1f2329] whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1">
+                        <span>{localAddr}</span>
+                        <CopyButton title={`复制 ${localAddr}`} text={localAddr} />
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 mono text-[#1f2329] whitespace-nowrap" title={remoteAddr}>
+                      {r.remote_host}
+                    </td>
+                    <td className="py-3 px-3 mono text-[#1f2329] whitespace-nowrap">
+                      {r.remote_port}
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <div className="flex flex-col">
+                        <span
+                          className={`inline-flex items-center gap-1 text-[13px] font-medium ${
+                            r.enabled ? "text-[#22c55e]" : "text-[#8f959e]"
+                          }`}
+                        >
+                          {r.enabled ? (
+                            <>
+                              <Check size={13} />
+                              <span>成功</span>
+                            </>
+                          ) : (
+                            <span>已停用</span>
+                          )}
+                        </span>
+                        <span className="text-[11px] text-[#8f959e] mono mt-0.5">
+                          {r.active_connections} 连接 · ↑ {formatByteSize(r.bytes_tx)} / ↓{" "}
+                          {formatByteSize(r.bytes_rx)}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-3 pl-3 pr-5 whitespace-nowrap">
+                      <div className="flex items-center justify-end gap-2">
+                        <Switch
+                          checked={r.enabled}
+                          disabled={!canMutate}
+                          aria-label={r.name}
+                          onChange={(enabled) => void handleToggle(r, enabled)}
+                        />
+                        <button
+                          type="button"
+                          title="编辑规则"
+                          aria-label={`编辑 ${r.name}`}
+                          disabled={!canMutate}
+                          onClick={() => openEditModal(r)}
+                          className="w-7 h-7 rounded-md inline-flex items-center justify-center text-[#555c68] hover:bg-[#eef0f4] hover:text-[#1f2329]"
+                        >
+                          <Pencil size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          title="删除规则"
+                          aria-label={`删除 ${r.name}`}
+                          disabled={!canMutate}
+                          onClick={() => setRemoveTarget(r)}
+                          className="w-7 h-7 rounded-md inline-flex items-center justify-center text-[#555c68] hover:bg-[#fee2e2] hover:text-[#dc2626]"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {!rules.length && (
+            <p className="empty py-12 text-center text-[13px] text-[#8f959e]">
+              {loading ? "正在加载端口映射规则…" : "暂无映射规则，点击右上角「添加」创建"}
+            </p>
+          )}
+        </div>
+      </section>
+
+      {/* Clean 4-Row UU Add / Edit Mapping Rule Dialog */}
+      <Sheet
+        title={editingRule ? "编辑映射规则" : "添加映射规则"}
+        open={modalOpen}
+        close={closeFormModal}
+      >
+        <form
+          key={editingRule?.id ?? "new-rule"}
+          className="flex flex-col gap-3"
+          onSubmit={(e) => void handleRuleSubmit(e)}
+        >
+          <div className="uu-card bg-white border border-[#e5e7ec] rounded-lg px-4 py-3 flex items-center justify-between gap-4">
+            <label htmlFor="pf-rule-name" className="text-[13px] text-[#1f2329] shrink-0">
+              规则名称
+            </label>
             <Input
-              name="localBind"
-              value={DEFAULT_PORT_FORWARD_BIND}
-              readOnly
-              disabled
-              className="mono"
+              id="pf-rule-name"
+              required
+              autoFocus
+              name="name"
+              defaultValue={editingRule?.name ?? ""}
+              maxLength={40}
+              placeholder="请输入名称"
+              className="w-[210px] text-[13px]"
             />
-          </label>
-          <label>
-            远端目标地址
+          </div>
+
+          <div className="uu-card bg-white border border-[#e5e7ec] rounded-lg px-4 py-3 flex items-center justify-between gap-4">
+            <div className="shrink-0">
+              <label htmlFor="pf-local-port" className="text-[13px] text-[#1f2329] block">
+                本地端口
+              </label>
+              <span className="text-[11px] text-[#8f959e] mono">
+                锁定 {DEFAULT_PORT_FORWARD_BIND}
+              </span>
+            </div>
             <Input
+              id="pf-local-port"
+              required
+              name="localPort"
+              type="number"
+              min={1}
+              max={65535}
+              defaultValue={editingRule ? String(editingRule.local_port) : ""}
+              placeholder="请输入端口 (1–65535)"
+              className="w-[210px] mono text-[13px]"
+            />
+          </div>
+
+          <div className="uu-card bg-white border border-[#e5e7ec] rounded-lg px-4 py-3 flex items-center justify-between gap-4">
+            <label htmlFor="pf-target-host" className="text-[13px] text-[#1f2329] shrink-0">
+              目标地址
+            </label>
+            <Input
+              id="pf-target-host"
               required
               name="host"
-              defaultValue={DEFAULT_PORT_FORWARD_BIND}
+              defaultValue={editingRule?.remote_host ?? DEFAULT_PORT_FORWARD_BIND}
               maxLength={100}
-              className="mono"
+              placeholder="请输入目标主机地址"
+              className="w-[210px] mono text-[13px]"
             />
-          </label>
-          <div className="flex gap-3">
-            <label className="flex-1">
-              本地端口
-              <Input required name="localPort" type="number" min={1} max={65535} placeholder="18080" />
-            </label>
-            <label className="flex-1">
-              目标端口
-              <Input required name="targetPort" type="number" min={1} max={65535} placeholder="8080" />
-            </label>
           </div>
-          {formError && <p className="error">{formError}</p>}
-          <Button type="submit" variant="primary" loading={submitting} loadingText="正在启用…">
-            添加并启用
-          </Button>
+
+          <div className="uu-card bg-white border border-[#e5e7ec] rounded-lg px-4 py-3 flex items-center justify-between gap-4">
+            <label htmlFor="pf-target-port" className="text-[13px] text-[#1f2329] shrink-0">
+              目标端口
+            </label>
+            <Input
+              id="pf-target-port"
+              required
+              name="targetPort"
+              type="number"
+              min={1}
+              max={65535}
+              defaultValue={editingRule ? String(editingRule.remote_port) : ""}
+              placeholder="请输入目标端口"
+              className="w-[210px] mono text-[13px]"
+            />
+          </div>
+
+          {formError && <p className="error text-[12px] px-1">{formError}</p>}
+
+          <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[#eef0f4]">
+            <button
+              type="submit"
+              disabled={submitting}
+              className="uu-btn uu-btn-primary h-9 rounded-md border border-[#266eff] bg-[#266eff] text-white text-[13px] font-medium hover:bg-[#1a5be6]"
+            >
+              {submitting ? "正在保存…" : editingRule ? "保存修改" : "保存后立即启用"}
+            </button>
+            <button
+              type="button"
+              onClick={closeFormModal}
+              className="uu-btn h-9 rounded-md border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb]"
+            >
+              取消
+            </button>
+          </div>
         </form>
       </Sheet>
 
+      {/* Delete Confirmation Sheet */}
       <Sheet title="删除映射规则" open={!!removeTarget} close={() => setRemoveTarget(undefined)}>
-        <div className="form">
-          <p>
+        <div className="flex flex-col gap-4">
+          <p className="text-[13px] text-[#555c68] leading-relaxed">
             确认删除「{removeTarget?.name}」（
-            <span className="mono">
+            <span className="mono text-[#1f2329]">
               {removeTarget ? formatLocalForwardAddress(removeTarget) : ""}
             </span>
             ）？删除后将立即停止本地回环监听并断开活动连接。
           </p>
-          <Button
-            variant="destructive"
-            loading={submitting}
-            loadingText="正在删除…"
-            onClick={() => void handleConfirmRemove()}
-          >
-            删除
-          </Button>
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleConfirmRemove()}
+              className="h-9 rounded-md bg-[#e0463c] text-white text-[13px] font-medium hover:bg-[#c7352c]"
+            >
+              {submitting ? "正在删除…" : "确认删除"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setRemoveTarget(undefined)}
+              className="uu-btn h-9 rounded-md border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb]"
+            >
+              取消
+            </button>
+          </div>
         </div>
       </Sheet>
     </div>
@@ -1554,8 +1742,17 @@ export function PortForwardingPage({
 }
 
 // ---------------------------------------------------------------------------
-// TerminalPage (Real ConPTY/PTY via :48191, Independent of Video)
+// TerminalPage (1:1 UU Remote Standalone Sub-Window — Real ConPTY/PTY via :48191)
 // ---------------------------------------------------------------------------
+
+interface ManagedTerminalSession {
+  info: TerminalSessionInfo;
+  label: string;
+  createdAt: string;
+  status: "connected" | "exited" | "revoked" | "error";
+  statusMessage: string | null;
+  output: string;
+}
 
 export function TerminalPage({
   device,
@@ -1579,123 +1776,88 @@ export function TerminalPage({
     [isTauri, resolvedHostCaps, resolvedGrant]
   );
 
-  const [status, setStatus] = useState<TerminalConnectionState>(() =>
-    gate.allowed ? "idle" : gate.status
-  );
-  const [statusMessage, setStatusMessage] = useState<string | null>(() => gate.reason);
-  const [sessionInfo, setSessionInfo] = useState<TerminalSessionInfo | null>(null);
-  const [output, setOutput] = useState("");
+  const [sessions, setSessions] = useState<ManagedTerminalSession[]>([]);
+  const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
   const [cmd, setCmd] = useState("");
   const [dimensions, setDimensions] = useState<{ cols: number; rows: number }>({
     cols: 100,
     rows: 30,
   });
 
-  const terminalIdRef = useRef<string | null>(null);
-  const connectEpochRef = useRef(0);
+  const liveTerminalIdsRef = useRef<Set<string>>(new Set());
+  const sessionSeqRef = useRef(1);
   const mountedRef = useRef(true);
   const viewportRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const dimensionsRef = useRef(dimensions);
   dimensionsRef.current = dimensions;
 
-  const appendOutput = useCallback((chunk: string) => {
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.info.terminal_id === activeTerminalId) ?? null,
+    [activeTerminalId, sessions]
+  );
+
+  const appendSessionOutput = useCallback((terminalId: string, chunk: string) => {
     if (!chunk) return;
-    setOutput((prev) => {
-      const next = prev + chunk;
-      return next.length > MAX_TERMINAL_BUFFER_CHARS
-        ? next.slice(next.length - MAX_TERMINAL_BUFFER_CHARS)
-        : next;
-    });
+    setSessions((prev) =>
+      prev.map((item) => {
+        if (item.info.terminal_id !== terminalId) return item;
+        const combined = item.output + chunk;
+        const trimmed =
+          combined.length > MAX_TERMINAL_BUFFER_CHARS
+            ? combined.slice(combined.length - MAX_TERMINAL_BUFFER_CHARS)
+            : combined;
+        return { ...item, output: trimmed };
+      })
+    );
   }, []);
 
-  const closeActiveTerminal = useCallback(async () => {
-    const activeId = terminalIdRef.current;
-    terminalIdRef.current = null;
-    setSessionInfo(null);
-    if (!activeId) return;
-    try {
-      await closeTerminalSessionAction(bridge, activeId);
-    } catch {
-      // Best-effort close on teardown or disconnect.
-    }
+  const closeAllLiveTerminals = useCallback(async () => {
+    const ids = Array.from(liveTerminalIdsRef.current);
+    liveTerminalIdsRef.current.clear();
+    if (ids.length === 0) return;
+    await Promise.allSettled(ids.map((id) => closeTerminalSessionAction(bridge, id)));
   }, [bridge]);
 
+  // Reset sessions cleanly when target device changes.
   useEffect(() => {
-    setOutput("");
+    void closeAllLiveTerminals();
+    setSessions([]);
+    setActiveTerminalId(null);
+    setListError(null);
     setCmd("");
-  }, [device.id]);
+    sessionSeqRef.current = 1;
+  }, [closeAllLiveTerminals, device.id]);
 
-  const openTerminal = useCallback(async () => {
-    if (!gate.allowed) {
-      setStatus(gate.status);
-      setStatusMessage(gate.reason);
-      return;
-    }
-
-    connectEpochRef.current += 1;
-    const myEpoch = connectEpochRef.current;
-    await closeActiveTerminal();
-    if (!mountedRef.current || myEpoch !== connectEpochRef.current) return;
-
-    setStatus("connecting");
-    setStatusMessage("正在通过 :48191 安全总线建立远端 PTY 会话…");
-
-    try {
-      const info = await openTerminalSessionAction(
-        bridge,
-        device.id,
-        dimensionsRef.current.cols,
-        dimensionsRef.current.rows,
-        gate
-      );
-
-      if (!mountedRef.current || myEpoch !== connectEpochRef.current) {
-        await closeTerminalSessionAction(bridge, info.terminal_id).catch(() => {});
-        return;
-      }
-
-      terminalIdRef.current = info.terminal_id;
-      setSessionInfo(info);
-      setStatus("connected");
-      setStatusMessage(null);
-      appendOutput(
-        `[已连接 ${device.name} · ${info.shell}${info.pid ? ` (PID ${info.pid})` : ""} · ${info.cols}×${info.rows}]\n`
-      );
-    } catch (err) {
-      if (!mountedRef.current || myEpoch !== connectEpochRef.current) return;
-      const msg = formatErrorMessage(err);
-      if (isTauriBridgeError(err) && (err.code === "revoked" || err.code === "unauthorized")) {
-        setStatus("revoked");
-      } else {
-        setStatus("error");
-      }
-      setStatusMessage(msg);
-    }
-  }, [appendOutput, bridge, closeActiveTerminal, device.id, device.name, gate]);
-
-  // Keep status synchronized with live capability gate changes (e.g., mid-session revoke).
+  // Enforce mid-session capability revocation: close all live PTYs immediately.
   useEffect(() => {
     if (!gate.allowed) {
-      connectEpochRef.current += 1;
-      void closeActiveTerminal();
-      setStatus(gate.status);
-      setStatusMessage(gate.reason);
-      return;
+      void closeAllLiveTerminals();
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.status === "connected"
+            ? {
+                ...s,
+                status: gate.status === "revoked" ? "revoked" : "error",
+                statusMessage: gate.reason,
+              }
+            : s
+        )
+      );
     }
-    void openTerminal();
-  }, [closeActiveTerminal, gate.allowed, gate.reason, gate.status, openTerminal]);
+  }, [closeAllLiveTerminals, gate.allowed, gate.reason, gate.status]);
 
-  // Cleanup active PTY on unmount so no orphan shell process remains.
+  // Cleanup all live PTYs on unmount so no orphan shell process remains.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      connectEpochRef.current += 1;
-      const activeId = terminalIdRef.current;
-      terminalIdRef.current = null;
-      if (activeId) {
-        void bridge.terminalClose(activeId).catch(() => {});
+      const ids = Array.from(liveTerminalIdsRef.current);
+      liveTerminalIdsRef.current.clear();
+      for (const id of ids) {
+        void bridge.terminalClose(id).catch(() => {});
       }
     };
   }, [bridge]);
@@ -1712,26 +1874,34 @@ export function TerminalPage({
           listen<unknown>(eventName, (event) => {
             if (cancelled) return;
             const parsed = normalizeTerminalEventPayload(eventName, event.payload);
-            if (!parsed || parsed.terminal_id !== terminalIdRef.current) return;
+            if (!parsed) return;
 
             if (parsed.kind === "output") {
               try {
                 const decoded = decodeBase64ToUtf8(parsed.data_b64);
-                appendOutput(stripAnsiSequences(decoded));
+                appendSessionOutput(parsed.terminal_id, stripAnsiSequences(decoded));
               } catch {
-                appendOutput("\n[终端输出解码异常]\n");
+                appendSessionOutput(parsed.terminal_id, "\n[终端输出解码异常]\n");
               }
             } else if (parsed.kind === "exited") {
-              terminalIdRef.current = null;
-              setSessionInfo(null);
+              liveTerminalIdsRef.current.delete(parsed.terminal_id);
               const detail =
                 parsed.reason ??
                 (parsed.exit_code !== null
                   ? `远端 Shell 已退出 (退出码 ${parsed.exit_code})`
                   : "远端 Shell 会话已退出");
-              setStatus("exited");
-              setStatusMessage(detail);
-              appendOutput(`\n[${detail}]\n`);
+              setSessions((prev) =>
+                prev.map((s) =>
+                  s.info.terminal_id === parsed.terminal_id
+                    ? {
+                        ...s,
+                        status: "exited",
+                        statusMessage: detail,
+                        output: `${s.output}\n[${detail}]\n`,
+                      }
+                    : s
+                )
+              );
             } else if (parsed.kind === "error") {
               const lower = parsed.message.toLowerCase();
               const isRevoked =
@@ -1740,14 +1910,20 @@ export function TerminalPage({
                 parsed.message.includes("撤销") ||
                 parsed.message.includes("未授权");
               if (isRevoked) {
-                terminalIdRef.current = null;
-                setSessionInfo(null);
-                setStatus("revoked");
-              } else {
-                setStatus("error");
+                liveTerminalIdsRef.current.delete(parsed.terminal_id);
               }
-              setStatusMessage(parsed.message);
-              appendOutput(`\n[错误: ${parsed.message}]\n`);
+              setSessions((prev) =>
+                prev.map((s) =>
+                  s.info.terminal_id === parsed.terminal_id
+                    ? {
+                        ...s,
+                        status: isRevoked ? "revoked" : "error",
+                        statusMessage: parsed.message,
+                        output: `${s.output}\n[错误: ${parsed.message}]\n`,
+                      }
+                    : s
+                )
+              );
             }
           })
         )
@@ -1775,12 +1951,12 @@ export function TerminalPage({
         }
       }
     };
-  }, [appendOutput, isTauri]);
+  }, [appendSessionOutput, isTauri]);
 
-  // Observe viewport size and sync PTY cols/rows via bridge.terminalResize.
+  // Observe active terminal viewport size and sync PTY cols/rows via bridge.terminalResize.
   useEffect(() => {
     const el = viewportRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (!el || !activeTerminalId || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
@@ -1790,224 +1966,411 @@ export function TerminalPage({
       );
       setDimensions((prev) => {
         if (prev.cols === next.cols && prev.rows === next.rows) return prev;
-        const activeId = terminalIdRef.current;
-        if (activeId) {
-          void resizeTerminalSessionAction(bridge, activeId, next.cols, next.rows).catch(() => {});
+        if (liveTerminalIdsRef.current.has(activeTerminalId)) {
+          void resizeTerminalSessionAction(bridge, activeTerminalId, next.cols, next.rows).catch(
+            () => {}
+          );
         }
         return next;
       });
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [bridge]);
+  }, [activeTerminalId, bridge]);
 
-  // Auto-scroll to bottom on new PTY output.
+  // Auto-scroll active viewport to bottom on new PTY output.
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [output]);
+  }, [activeSession?.output]);
 
-  const inputDisabled = !gate.allowed || status !== "connected" || !sessionInfo?.terminal_id;
-  const canReconnect =
-    gate.allowed &&
-    (status === "idle" ||
-      status === "exited" ||
-      status === "disconnected" ||
-      status === "error" ||
-      status === "revoked");
+  const handleCreateSession = useCallback(async () => {
+    if (!gate.allowed) {
+      setListError(gate.reason);
+      return;
+    }
+    setCreating(true);
+    setListError(null);
+    try {
+      const info = await openTerminalSessionAction(
+        bridge,
+        device.id,
+        dimensionsRef.current.cols,
+        dimensionsRef.current.rows,
+        gate
+      );
+      if (!mountedRef.current) {
+        await closeTerminalSessionAction(bridge, info.terminal_id).catch(() => {});
+        return;
+      }
+      liveTerminalIdsRef.current.add(info.terminal_id);
+      const label = `session${sessionSeqRef.current}`;
+      sessionSeqRef.current += 1;
+      const created: ManagedTerminalSession = {
+        info,
+        label,
+        createdAt: formatSessionTimestamp(new Date()),
+        status: "connected",
+        statusMessage: null,
+        output: `[已连接 ${device.name} · ${info.shell}${
+          info.pid ? ` (PID ${info.pid})` : ""
+        } · ${info.cols}×${info.rows}]\n`,
+      };
+      setSessions((prev) => [created, ...prev]);
+      setActiveTerminalId(info.terminal_id);
+      setCmd("");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = formatErrorMessage(err);
+      setListError(msg);
+      showToast(msg, { type: "error" });
+    } finally {
+      if (mountedRef.current) setCreating(false);
+    }
+  }, [bridge, device.id, device.name, gate, showToast]);
 
-  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
+  const handleCloseSession = useCallback(
+    async (terminalId: string) => {
+      liveTerminalIdsRef.current.delete(terminalId);
+      try {
+        await closeTerminalSessionAction(bridge, terminalId);
+      } catch {
+        // Best-effort remote PTY close.
+      }
+      setSessions((prev) => prev.filter((s) => s.info.terminal_id !== terminalId));
+      setActiveTerminalId((curr) => (curr === terminalId ? null : curr));
+    },
+    [bridge]
+  );
+
+  async function handleSubmitCommand(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const activeId = terminalIdRef.current;
-    if (inputDisabled || !activeId) return;
+    if (!activeSession || !gate.allowed || activeSession.status !== "connected") return;
+    const targetId = activeSession.info.terminal_id;
     const line = cmd;
     setCmd("");
     try {
-      await sendTerminalCommand(bridge, activeId, line, device.os);
+      await sendTerminalCommand(bridge, targetId, line, device.os);
     } catch (err) {
       const msg = formatErrorMessage(err);
-      if (isTauriBridgeError(err) && (err.code === "revoked" || err.code === "unauthorized")) {
-        terminalIdRef.current = null;
-        setSessionInfo(null);
-        setStatus("revoked");
-      } else {
-        setStatus("error");
+      const isRevoked =
+        isTauriBridgeError(err) && (err.code === "revoked" || err.code === "unauthorized");
+      if (isRevoked) {
+        liveTerminalIdsRef.current.delete(targetId);
       }
-      setStatusMessage(msg);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.info.terminal_id === targetId
+            ? {
+                ...s,
+                status: isRevoked ? "revoked" : "error",
+                statusMessage: msg,
+              }
+            : s
+        )
+      );
       showToast(msg, { type: "error" });
     }
   }
 
   async function handleSendCtrlC() {
-    const activeId = terminalIdRef.current;
-    if (inputDisabled || !activeId) return;
+    if (!activeSession || !gate.allowed || activeSession.status !== "connected") return;
     try {
-      await bridge.terminalWrite(activeId, encodeUtf8ToBase64("\x03"));
+      await bridge.terminalWrite(activeSession.info.terminal_id, encodeUtf8ToBase64("\x03"));
     } catch (err) {
       const msg = formatErrorMessage(err);
-      setStatusMessage(msg);
       showToast(msg, { type: "error" });
     }
   }
 
-  async function handleDisconnect() {
-    connectEpochRef.current += 1;
-    await closeActiveTerminal();
-    setStatus("disconnected");
-    setStatusMessage("已主动断开远端终端会话，可随时一键重连");
-  }
+  // Active PTY Dark Monospace Viewport (Exact UU Remote Open Terminal State)
+  if (activeSession) {
+    const canWrite = gate.allowed && activeSession.status === "connected";
+    const statusDotColor =
+      activeSession.status === "connected"
+        ? "#22c55e"
+        : activeSession.status === "exited"
+          ? "#f59e0b"
+          : "#ef4444";
 
-  const statusLabel: Record<TerminalConnectionState, string> = {
-    preview_unsupported: "纯浏览器预览态",
-    gated: "权限受限",
-    idle: "未连接",
-    connecting: "正在连接…",
-    connected: "PTY 已连接",
-    exited: "会话已退出",
-    disconnected: "已断开",
-    revoked: "授权已撤销",
-    error: "连接异常",
-  };
-
-  return (
-    <div className="h-full flex flex-col">
-      <div className="between px-4 py-2.5 border-b border-border bg-card text-xs flex-wrap gap-2">
-        <div className="flex items-center gap-3 flex-wrap min-w-0">
-          <Status online={status === "connected"} label={statusLabel[status]} />
-          <span className="mono text-muted-foreground truncate">
-            {device.name} · {sessionInfo?.shell ?? device.systemVersion}
-            {sessionInfo?.pid ? ` · PID ${sessionInfo.pid}` : ""}
-          </span>
-          <span className="mono text-muted-foreground">
-            {dimensions.cols}×{dimensions.rows}
-          </span>
-          {!snapshot.activeSession && (
-            <span className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
-              独立工具通道 (:48191) · 无需视频会话
+    return (
+      <div className="uu-tool-window h-full min-h-0 flex flex-col p-0 bg-[#161920] text-[#e5e7eb]">
+        <div className="h-10 px-4 bg-[#1f232c] border-b border-white/10 flex items-center justify-between gap-3 text-[12px] shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{ background: statusDotColor }}
+            />
+            <span className="font-medium text-white truncate">
+              {device.name} — {activeSession.label} ({activeSession.info.shell}
+              {activeSession.info.pid ? ` · PID ${activeSession.info.pid}` : ""})
             </span>
-          )}
-        </div>
-        <div className="flex items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={inputDisabled}
-            onClick={() => void handleSendCtrlC()}
-            title="发送中断信号 (Ctrl+C)"
-          >
-            Ctrl+C
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={!output}
-            onClick={() => setOutput("")}
-            title="清空当前输出缓冲"
-          >
-            <Trash2 size={13} />
-            清屏
-          </Button>
-          {status === "connected" ? (
-            <Button size="sm" variant="destructive" onClick={() => void handleDisconnect()}>
-              <Power size={13} />
-              断开
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={!canReconnect}
-              title={gate.reason ?? "重新建立远端 PTY 终端会话"}
-              onClick={() => void openTerminal()}
+            <span className="mono text-[#8f959e] shrink-0">
+              {dimensions.cols}×{dimensions.rows}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={!canWrite}
+              onClick={() => void handleSendCtrlC()}
+              className="h-7 px-2.5 rounded border border-white/15 text-[11.5px] text-white/85 hover:bg-white/10 disabled:opacity-40"
+              title="发送中断信号 (Ctrl+C)"
             >
-              <RotateCcw size={13} />
-              重新连接
-            </Button>
+              Ctrl+C
+            </button>
+            <button
+              type="button"
+              disabled={!activeSession.output}
+              onClick={() =>
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.info.terminal_id === activeSession.info.terminal_id
+                      ? { ...s, output: "" }
+                      : s
+                  )
+                )
+              }
+              className="h-7 px-2.5 rounded border border-white/15 text-[11.5px] text-white/85 hover:bg-white/10 disabled:opacity-40 inline-flex items-center gap-1"
+            >
+              <Trash2 size={12} />
+              <span>清屏</span>
+            </button>
+            {!canWrite && gate.allowed && (
+              <button
+                type="button"
+                disabled={creating}
+                onClick={() => void handleCreateSession()}
+                className="h-7 px-2.5 rounded bg-[#266eff] text-[11.5px] text-white hover:bg-[#1a5be6] inline-flex items-center gap-1"
+              >
+                <RotateCcw size={12} />
+                <span>新建会话</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleCloseSession(activeSession.info.terminal_id)}
+              className="h-7 px-2.5 rounded border border-red-400/30 text-[11.5px] text-red-300 hover:bg-red-500/20"
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTerminalId(null)}
+              className="h-7 px-2.5 rounded text-[11.5px] text-white/75 hover:text-white hover:bg-white/10 inline-flex items-center gap-1"
+            >
+              <ArrowLeft size={12} />
+              <span>返回会话列表</span>
+            </button>
+          </div>
+        </div>
+
+        {(!gate.allowed || activeSession.statusMessage) && (
+          <div
+            role={
+              !gate.allowed ||
+              activeSession.status === "revoked" ||
+              activeSession.status === "error"
+                ? "alert"
+                : "status"
+            }
+            className="px-4 py-2 text-[12px] bg-[#2a1d20] border-b border-red-500/30 text-red-300 flex items-center gap-2 shrink-0"
+          >
+            <ShieldAlert size={14} className="shrink-0" />
+            <span>{!gate.allowed ? gate.reason : activeSession.statusMessage}</span>
+          </div>
+        )}
+
+        <div
+          ref={viewportRef}
+          className="uu-term-viewport terminal mono flex-1 min-h-0 p-4 overflow-y-auto bg-[#161920] text-[#e5e7eb]"
+          onClick={() => {
+            if (canWrite) inputRef.current?.focus();
+          }}
+        >
+          {activeSession.output ? (
+            <pre className="m-0 whitespace-pre-wrap break-all font-mono text-[13px] leading-relaxed">
+              {activeSession.output}
+            </pre>
+          ) : (
+            <p className="text-[12px] text-white/50">
+              {canWrite ? "PTY 已就绪，请输入命令按 Enter 发送。" : gate.reason ?? "会话已结束"}
+            </p>
           )}
+
+          <form
+            onSubmit={(e) => void handleSubmitCommand(e)}
+            className="mt-2.5 flex items-center gap-2"
+          >
+            <span className="select-none text-[#4ade80]">
+              {device.os === "windows" ? "PTY>" : "$"}
+            </span>
+            <input
+              ref={inputRef}
+              aria-label="远端终端命令输入"
+              value={cmd}
+              disabled={!canWrite}
+              placeholder={
+                canWrite
+                  ? "输入命令按 Enter 发送…"
+                  : (!gate.allowed ? gate.reason : activeSession.statusMessage) ??
+                    "终端未连接，输入已禁用"
+              }
+              onChange={(e) => setCmd(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.ctrlKey &&
+                  e.key.toLowerCase() === "c" &&
+                  !window.getSelection()?.toString()
+                ) {
+                  e.preventDefault();
+                  void handleSendCtrlC();
+                }
+              }}
+              autoFocus={canWrite}
+              spellCheck={false}
+              className="flex-1 bg-transparent text-white placeholder:text-white/40 focus:outline-none font-mono text-[13px]"
+            />
+            <button
+              type="submit"
+              disabled={!canWrite}
+              title="发送命令"
+              aria-label="发送命令"
+              className="w-7 h-7 rounded inline-flex items-center justify-center text-white/75 hover:bg-white/10 disabled:opacity-35"
+            >
+              <Send size={13} />
+            </button>
+          </form>
         </div>
       </div>
+    );
+  }
 
-      {statusMessage && status !== "connected" && (
+  // UU Remote Terminal Session Card List View (Default State)
+  const headerConnected = gate.allowed && device.online;
+  const headerStatusText = !isTauri
+    ? "纯浏览器预览"
+    : !gate.allowed
+      ? gate.status === "revoked"
+        ? "授权已撤销"
+        : "权限受限"
+      : device.online
+        ? "已连接"
+        : "设备离线";
+
+  return (
+    <div className="uu-tool-window h-full min-h-0 flex flex-col bg-[#f7f8fa] text-[#1f2329] px-6 py-5 overflow-y-auto">
+      {/* Clean UU Header: Device Name + Status Dot + Create New Terminal Session Button */}
+      <div className="uu-tool-header flex items-center justify-between gap-4 mb-5 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h1 className="text-[19px] font-bold tracking-tight text-[#1f2329] truncate">
+            {device.name}
+          </h1>
+          <span className="inline-flex items-center gap-1.5 text-[12.5px] text-[#555c68] shrink-0">
+            <span
+              className="w-2 h-2 rounded-full"
+              style={{
+                background: headerConnected
+                  ? "#22c55e"
+                  : gate.status === "revoked"
+                    ? "#e0463c"
+                    : "#b8bec8",
+              }}
+            />
+            {headerStatusText}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          className="uu-btn inline-flex items-center justify-center h-9 px-5 rounded-md border border-[#d8dde6] bg-white text-[13px] font-medium text-[#1f2329] hover:bg-[#f6f8fb] hover:border-[#c8cfdb] shrink-0"
+          disabled={!gate.allowed || creating}
+          title={gate.reason ?? "创建新的远端 PTY 终端会话"}
+          onClick={() => void handleCreateSession()}
+        >
+          {creating ? "正在创建…" : "创建新的终端会话"}
+        </button>
+      </div>
+
+      {/* Minimal Gating / Error Notice Banner */}
+      {(!gate.allowed || listError) && (
         <div
-          role={status === "revoked" || status === "gated" || status === "error" ? "alert" : "status"}
-          className={`px-4 py-2.5 text-xs border-b border-border flex items-center justify-between gap-3 ${
-            status === "revoked" || status === "gated" || status === "error"
-              ? "bg-red-500/10 text-red-600 dark:text-red-400"
-              : "bg-amber-500/10 text-amber-700 dark:text-amber-300"
+          role={!gate.allowed && gate.status !== "preview_unsupported" ? "alert" : "status"}
+          className={`mb-4 rounded-lg border px-4 py-2.5 text-[12px] flex items-center gap-2 shrink-0 ${
+            !gate.allowed && gate.status === "preview_unsupported"
+              ? "border-[#e5e7ec] bg-white text-[#555c68]"
+              : "border-[#fecaca] bg-[#fef2f2] text-[#dc2626]"
           }`}
         >
-          <span className="flex items-center gap-2">
-            {status === "revoked" || status === "gated" || status === "error" ? (
-              <ShieldAlert size={14} />
-            ) : (
-              <AlertTriangle size={14} />
-            )}
-            <span>{statusMessage}</span>
-          </span>
-          {canReconnect && (
-            <Button size="sm" variant="secondary" onClick={() => void openTerminal()}>
-              <RotateCcw size={13} />
-              一键重连
-            </Button>
+          {!gate.allowed && gate.status === "preview_unsupported" ? (
+            <AlertTriangle size={14} className="text-[#d97706] shrink-0" />
+          ) : (
+            <ShieldAlert size={14} className="shrink-0" />
           )}
+          <span>{listError ?? gate.reason}</span>
         </div>
       )}
 
-      <div
-        ref={viewportRef}
-        className="terminal mono flex-1 min-h-0"
-        onClick={() => {
-          if (!inputDisabled) inputRef.current?.focus();
-        }}
-      >
-        <p className="opacity-70 text-xs mb-2">
-          {device.name} · {device.systemVersion} · 普通用户态远端 PTY（UTF-8 / Base64 实时流）
-        </p>
-        {output ? (
-          <pre className="m-0 whitespace-pre-wrap break-all font-mono text-[13px] leading-relaxed">
-            {output}
-          </pre>
-        ) : (
-          <p className="opacity-60 text-xs">
-            {status === "connected"
-              ? "PTY 已就绪，请输入命令并按回车发送至目标主机。"
-              : statusMessage ?? "等待连接远端终端…"}
+      {/* Session Card List */}
+      {sessions.length > 0 ? (
+        <div className="space-y-3">
+          {sessions.map((s) => (
+            <div
+              key={s.info.terminal_id}
+              className="uu-card uu-term-card bg-white border border-[#e5e7ec] rounded-lg px-5 py-4 flex items-center justify-between gap-4"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[15px] font-medium text-[#1f2329]">{s.label}</span>
+                  <span className="mono text-[12px] text-[#555c68]">
+                    {s.info.shell}
+                    {s.info.pid ? ` · PID ${s.info.pid}` : ""}
+                  </span>
+                  {s.status !== "connected" && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#f2f4f7] text-[11px] text-[#8f959e]">
+                      {s.status === "exited"
+                        ? "已退出"
+                        : s.status === "revoked"
+                          ? "授权已撤销"
+                          : "异常"}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[12.5px] text-[#8f959e] mt-1">{s.createdAt}</div>
+              </div>
+
+              <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  className="uu-btn inline-flex items-center justify-center h-8 px-4 rounded-md border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
+                  onClick={() => setActiveTerminalId(s.info.terminal_id)}
+                >
+                  打开终端
+                </button>
+                <button
+                  type="button"
+                  className="uu-btn-ghost inline-flex items-center justify-center h-8 px-3 rounded-md text-[12.5px] text-[#555c68] hover:bg-[#fee2e2] hover:text-[#dc2626]"
+                  onClick={() => void handleCloseSession(s.info.terminal_id)}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="uu-card bg-white border border-[#e5e7ec] rounded-lg px-6 py-10 flex flex-col items-center justify-center text-center gap-2">
+          <Terminal size={28} className="text-[#b8bec8]" />
+          <div className="text-[14px] font-medium text-[#1f2329]">暂无活动终端会话</div>
+          <p className="text-[12.5px] text-[#8f959e] max-w-[420px]">
+            {gate.allowed
+              ? "点击右上角「创建新的终端会话」，无需开启远控画面即可直接操作远端命令行。"
+              : gate.reason}
           </p>
-        )}
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-2 gap-2">
-          <span className="select-none">{device.os === "windows" ? "PTY>" : "$"}</span>
-          <input
-            ref={inputRef}
-            aria-label="远端终端命令输入"
-            value={cmd}
-            disabled={inputDisabled}
-            placeholder={
-              inputDisabled
-                ? statusMessage ?? "终端未连接，输入已禁用"
-                : "输入命令按 Enter 发送（UTF-8 Base64 编码）"
-            }
-            onChange={(e) => setCmd(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.ctrlKey && e.key.toLowerCase() === "c" && !window.getSelection()?.toString()) {
-                e.preventDefault();
-                void handleSendCtrlC();
-              }
-            }}
-            autoFocus={!inputDisabled}
-            spellCheck={false}
-          />
-          <Button
-            type="submit"
-            size="sm"
-            variant="ghost"
-            disabled={inputDisabled}
-            title="发送命令"
-          >
-            <Send size={13} />
-          </Button>
-        </form>
-      </div>
+        </div>
+      )}
     </div>
   );
 }
