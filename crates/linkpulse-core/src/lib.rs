@@ -29,7 +29,7 @@ pub use crate::discovery::{
 };
 pub use crate::engine::{
     merge_device_registry, AuthSessionState, DeviceRegistry, EngineConfig, EngineEvent,
-    LinkPulseEngine, MergedDeviceView,
+    LinkPulseEngine, MergedDeviceView, RevokedSessionEventRecord,
 };
 pub use crate::host_control::{HostControlContract, HostControlError, NoopHostControl};
 pub use crate::lan_pair::{

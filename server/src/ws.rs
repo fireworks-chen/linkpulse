@@ -25,7 +25,7 @@ use linkpulse_proto::{
     SignalingMessage, DEFAULT_LINKPULSE_HTTP_PORT,
 };
 use serde::Deserialize;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Notify, RwLock};
 use uuid::Uuid;
 
 use crate::{
@@ -43,9 +43,11 @@ const WS_FIRST_FRAME_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_RECONNECT_REVOCATION_LOOKBACK_HOURS: i64 = 24;
 const WS_RECONNECT_REVOCATION_PAGE_SIZE: usize = 128;
 const WS_RELIABLE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CRITICAL_LIVE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ClientConn {
     tx: mpsc::Sender<SignalingMessage>,
+    force_close: Arc<Notify>,
     device_id: Option<String>,
     last_heartbeat: DateTime<Utc>,
 }
@@ -118,16 +120,30 @@ impl SignalHub {
         conn_id: Uuid,
         tx: mpsc::Sender<SignalingMessage>,
     ) {
+        let _ = self
+            .register_connection_with_close_notify(user_id, conn_id, tx)
+            .await;
+    }
+
+    pub async fn register_connection_with_close_notify(
+        &self,
+        user_id: &str,
+        conn_id: Uuid,
+        tx: mpsc::Sender<SignalingMessage>,
+    ) -> Arc<Notify> {
+        let force_close = Arc::new(Notify::new());
         let mut users = self.users.write().await;
         let hub = users.entry(user_id.to_string()).or_default();
         hub.connections.insert(
             conn_id,
             ClientConn {
                 tx,
+                force_close: Arc::clone(&force_close),
                 device_id: None,
                 last_heartbeat: Utc::now(),
             },
         );
+        force_close
     }
 
     pub async fn bind_device(&self, user_id: &str, conn_id: Uuid, device_id: String) {
@@ -235,6 +251,76 @@ impl SignalHub {
         delivered
     }
 
+    /// Fail-closed critical delivery for live `SessionGrantRevoked` notifications (N18).
+    ///
+    /// Never silently drops a revocation when a device's outbound queue is saturated:
+    /// awaits channel capacity up to `timeout` outside the hub lock, and if a stalled or
+    /// unresponsive connection still cannot accept the revocation, evicts it from `SignalHub`
+    /// and signals `force_close` so the host disconnects immediately and MUST reconnect and
+    /// reconcile cleanly from scratch.
+    pub async fn send_critical_to_device_with_timeout(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        msg: SignalingMessage,
+        timeout: Duration,
+    ) -> usize {
+        let targets: Vec<(Uuid, mpsc::Sender<SignalingMessage>, Arc<Notify>)> = {
+            let users = self.users.read().await;
+            let Some(hub) = users.get(user_id) else {
+                return 0;
+            };
+            hub.connections
+                .iter()
+                .filter(|(_, conn)| conn.device_id.as_deref() == Some(device_id))
+                .map(|(cid, conn)| (*cid, conn.tx.clone(), Arc::clone(&conn.force_close)))
+                .collect()
+        };
+
+        let mut delivered = 0usize;
+        let mut stalled_or_closed: Vec<(Uuid, Arc<Notify>)> = Vec::new();
+        for (cid, tx, force_close) in targets {
+            match tx.try_send(msg.clone()) {
+                Ok(()) => delivered += 1,
+                Err(mpsc::error::TrySendError::Full(unsent)) => {
+                    match tokio::time::timeout(timeout, tx.send(unsent)).await {
+                        Ok(Ok(())) => delivered += 1,
+                        Ok(Err(_)) | Err(_) => {
+                            tracing::warn!(
+                                %user_id,
+                                %device_id,
+                                conn_id = %cid,
+                                "Critical SessionGrantRevoked could not be enqueued; forcibly disconnecting stalled host socket for mandatory reconnect reconciliation (N18)"
+                            );
+                            stalled_or_closed.push((cid, force_close));
+                        }
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    stalled_or_closed.push((cid, force_close));
+                }
+            }
+        }
+
+        if !stalled_or_closed.is_empty() {
+            let mut users = self.users.write().await;
+            if let Some(hub) = users.get_mut(user_id) {
+                for (cid, _) in &stalled_or_closed {
+                    hub.connections.remove(cid);
+                }
+                if hub.connections.is_empty() {
+                    users.remove(user_id);
+                }
+            }
+            drop(users);
+            for (_, force_close) in stalled_or_closed {
+                force_close.notify_waiters();
+            }
+        }
+
+        delivered
+    }
+
     pub async fn notify_session_grant_revoked(
         &self,
         user_id: &str,
@@ -243,7 +329,7 @@ impl SignalHub {
         assist_id: Option<Uuid>,
         reason: Option<String>,
     ) -> usize {
-        self.send_to_device(
+        self.send_critical_to_device_with_timeout(
             user_id,
             target_device_id,
             SignalingMessage::SessionGrantRevoked {
@@ -252,6 +338,7 @@ impl SignalHub {
                 assist_id,
                 reason,
             },
+            WS_CRITICAL_LIVE_ENQUEUE_TIMEOUT,
         )
         .await
     }
@@ -461,9 +548,9 @@ async fn handle_socket(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<SignalingMessage>(WS_OUTBOUND_CHANNEL_CAPACITY);
 
-    state
+    let force_close = state
         .hub
-        .register_connection(&user_id, conn_id, tx.clone())
+        .register_connection_with_close_notify(&user_id, conn_id, tx.clone())
         .await;
 
     tracing::info!(%user_id, %conn_id, "WebSocket signaling client connected");
@@ -503,7 +590,14 @@ async fn handle_socket(
     });
 
     loop {
-        let incoming = tokio::time::timeout(WS_HEARTBEAT_TIMEOUT, ws_rx.next()).await;
+        let incoming = tokio::select! {
+            biased;
+            _ = force_close.notified() => {
+                tracing::warn!(%user_id, %conn_id, "Closing WebSocket connection due to SignalHub fail-closed eviction (N18)");
+                break;
+            }
+            res = tokio::time::timeout(WS_HEARTBEAT_TIMEOUT, ws_rx.next()) => res,
+        };
         match incoming {
             Ok(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<SignalingMessage>(&text) {
@@ -676,10 +770,11 @@ async fn handle_client_message(
             match state.db.upsert_device(user_id, &device, &online_ids, now) {
                 Ok(mut saved) => {
                     let registered_device_id = saved.device_id.clone();
-                    state
-                        .hub
-                        .bind_device(user_id, conn_id, registered_device_id.clone())
-                        .await;
+
+                    // Broadcast updated online state and deliver refreshed Snapshot first
+                    // (preserving wire ordering expected by RegisterDevice clients), while
+                    // deferring `bind_device` until after Phase 1 reconciliation + running
+                    // Phase 3 post-bind catch-up so concurrent revocations NEVER escape (N18).
                     mark_online(&mut saved);
                     state
                         .hub
@@ -690,10 +785,10 @@ async fn handle_client_message(
                         )
                         .await;
 
-                    // Refresh snapshot for the newly registered client so it has full view.
                     if let Ok(mut devices) = state.db.list_devices_for_user(user_id) {
-                        let online_ids = state.hub.online_device_ids(user_id).await;
-                        apply_online_status(&mut devices, &online_ids);
+                        let mut snap_online_ids = state.hub.online_device_ids(user_id).await;
+                        snap_online_ids.insert(registered_device_id.clone());
+                        apply_online_status(&mut devices, &snap_online_ids);
                         if enqueue_signal_reliable(
                             tx,
                             Some(conn_id),
@@ -707,9 +802,15 @@ async fn handle_client_message(
                         }
                     }
 
-                    // C13 + N18: Reconcile ALL active, non-revoked, unexpired hosted assist
-                    // sessions whose initial `AssistSessionActivated` push was missed while this
-                    // host WS was offline, using backpressure-respecting reliable delivery.
+                    // N18 zero-gap 2-phase reconnect reconciliation:
+                    // Phase 1 runs BEFORE `bind_device` (so live revocations cannot race with
+                    // a saturated replay channel prior to binding), replays ALL active hosted
+                    // assist activations AND ALL paginated recent revocations reliably, then
+                    // Phase 2 binds the device in `SignalHub` (enabling fail-closed live
+                    // `send_critical_to_device_with_timeout`), and Phase 3 executes a post-bind
+                    // catch-up pagination pass deduplicated against Phase 1 so ANY revocation
+                    // committed between Phase 1's DB snapshot and Phase 2's bind is guaranteed
+                    // to be delivered (zero concurrent-interleaving gap!).
                     let reconcile_now = Utc::now();
                     match state.db.list_active_hosted_assist_activations(
                         user_id,
@@ -766,16 +867,11 @@ async fn handle_client_message(
                         }
                     }
 
-                    // C13 + N16 + N18: Paginate through ALL recently revoked hosted sessions
-                    // (root assist grants, derived child secondary tool grants with assist_id=None,
-                    // direct revoked grants, and swept orphan assist tickets) and deliver every
-                    // `SessionGrantRevoked` reliably with backpressure. If reliable enqueue or DB
-                    // pagination fails, abort RegisterDevice and close the socket so a host can
-                    // NEVER remain registered after dropped revocations.
                     let lookback = chrono::Duration::hours(WS_RECONNECT_REVOCATION_LOOKBACK_HOURS);
-                    let mut cursor: Option<RevocationReplayCursor> = None;
+                    let mut replayed_revoked: HashSet<Uuid> = HashSet::new();
                     let mut revoked_replay_count = 0usize;
                     let mut revoked_pages = 0usize;
+                    let mut cursor: Option<RevocationReplayCursor> = None;
                     loop {
                         let (revoked_sessions, next_cursor) = match state
                             .db
@@ -801,6 +897,7 @@ async fn handle_client_message(
                         };
                         revoked_pages += 1;
                         for revoked in revoked_sessions {
+                            replayed_revoked.insert(revoked.session_id);
                             if enqueue_signal_reliable(
                                 tx,
                                 Some(conn_id),
@@ -831,12 +928,84 @@ async fn handle_client_message(
                             None => break,
                         }
                     }
+
+                    // Phase 2: Bind device into `SignalHub` so live critical revocations now also
+                    // target this socket via fail-closed `send_critical_to_device_with_timeout`.
+                    state
+                        .hub
+                        .bind_device(user_id, conn_id, registered_device_id.clone())
+                        .await;
+
+                    // Phase 3: Post-bind catch-up pagination pass for any revocation committed in
+                    // the window between Phase 1's DB snapshot and Phase 2's `bind_device` (N18).
+                    let catchup_now = Utc::now();
+                    let mut catchup_cursor: Option<RevocationReplayCursor> = None;
+                    let mut catchup_count = 0usize;
+                    loop {
+                        let (revoked_sessions, next_cursor) = match state
+                            .db
+                            .list_recently_revoked_hosted_assist_sessions_page_for_owner(
+                                user_id,
+                                &registered_device_id,
+                                catchup_now,
+                                lookback,
+                                WS_RECONNECT_REVOCATION_PAGE_SIZE,
+                                catchup_cursor.as_ref(),
+                            ) {
+                            Ok(page) => page,
+                            Err(err) => {
+                                tracing::warn!(
+                                    %user_id,
+                                    %conn_id,
+                                    device_id = %registered_device_id,
+                                    error = %err,
+                                    "Failed post-bind revocation catch-up during RegisterDevice; closing connection"
+                                );
+                                return ControlFlow::Break(());
+                            }
+                        };
+                        for revoked in revoked_sessions {
+                            if !replayed_revoked.insert(revoked.session_id) {
+                                continue;
+                            }
+                            if enqueue_signal_reliable(
+                                tx,
+                                Some(conn_id),
+                                SignalingMessage::SessionGrantRevoked {
+                                    session_id: revoked.session_id,
+                                    target_device_id: revoked.target_device_id,
+                                    assist_id: revoked.assist_id,
+                                    reason: Some("协助授权在主机重连同步期间已被撤销".to_string()),
+                                },
+                                WS_RELIABLE_ENQUEUE_TIMEOUT,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                tracing::warn!(
+                                    %user_id,
+                                    %conn_id,
+                                    device_id = %registered_device_id,
+                                    "Aborting RegisterDevice: failed to reliably enqueue post-bind catch-up SessionGrantRevoked"
+                                );
+                                return ControlFlow::Break(());
+                            }
+                            catchup_count += 1;
+                            revoked_replay_count += 1;
+                        }
+                        match next_cursor {
+                            Some(next) => catchup_cursor = Some(next),
+                            None => break,
+                        }
+                    }
+
                     if revoked_replay_count > 0 {
                         tracing::info!(
                             %user_id,
                             device_id = %registered_device_id,
                             revoked_replay_count,
                             revoked_pages,
+                            catchup_count,
                             "Replayed recently revoked hosted SessionGrantRevoked sessions on RegisterDevice"
                         );
                     }

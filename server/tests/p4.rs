@@ -5188,3 +5188,206 @@ async fn n18_reconnect_revocation_reconciliation_paginates_past_128_and_survives
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn w10_n18_concurrent_live_revocation_during_register_and_full_queue_never_escapes() {
+    use std::collections::HashSet;
+
+    let db = Database::open_in_memory().expect("in-memory sqlite");
+    let state = AppState::new(
+        db.clone(),
+        "test-jwt-secret-key-for-linkpulse-w10-n18".to_string(),
+    );
+    let hub = state.hub.clone();
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve w10 n18 app");
+    });
+
+    let base_url = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}");
+    let http = reqwest::Client::new();
+
+    let alice = register_user(&http, &base_url, "w10-n18-alice@example.com", "Alice W10 N18").await;
+    let host_device_id = "dev-w10-n18-host";
+    let ctrl_spki =
+        "spki-7777777777777777777777777777777777777777777777777777777777777777";
+
+    // Part A: Fail-closed live `send_critical_to_device_with_timeout` on a saturated outbound
+    // queue MUST NOT silently drop `SessionGrantRevoked` — if the client never drains, it evicts
+    // the connection and fires `force_close`!
+    {
+        let (stalled_tx, _stalled_rx) = tokio::sync::mpsc::channel::<SignalingMessage>(1);
+        stalled_tx
+            .try_send(SignalingMessage::Error {
+                message: "fill-queue".to_string(),
+            })
+            .expect("fill 1-slot channel");
+        let stalled_conn = Uuid::new_v4();
+        let force_close = hub
+            .register_connection_with_close_notify(&alice.user.user_id, stalled_conn, stalled_tx)
+            .await;
+        hub.bind_device(
+            &alice.user.user_id,
+            stalled_conn,
+            "dev-stalled-n18".to_string(),
+        )
+        .await;
+
+        let close_waiter = tokio::spawn({
+            let fc = Arc::clone(&force_close);
+            async move {
+                fc.notified().await;
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let delivered = hub
+            .send_critical_to_device_with_timeout(
+                &alice.user.user_id,
+                "dev-stalled-n18",
+                SignalingMessage::SessionGrantRevoked {
+                    session_id: Uuid::new_v4(),
+                    target_device_id: "dev-stalled-n18".to_string(),
+                    assist_id: None,
+                    reason: Some("critical revoke".to_string()),
+                },
+                Duration::from_millis(60),
+            )
+            .await;
+        assert_eq!(delivered, 0, "stalled undrained socket cannot accept frame");
+        tokio::time::timeout(Duration::from_secs(2), close_waiter)
+            .await
+            .expect("N18: stalled host socket MUST receive force_close when critical revocation cannot enqueue")
+            .unwrap();
+        assert!(
+            !hub.online_device_ids(&alice.user.user_id)
+                .await
+                .contains("dev-stalled-n18"),
+            "N18: stalled host socket MUST be evicted from SignalHub on critical revocation timeout"
+        );
+    }
+
+    // Part B: Concurrent live revocations interleaved DURING a heavy 200-row RegisterDevice
+    // reconciliation MUST ALL be delivered to the reconnecting host (0 escapes)!
+    let mut ws_init = register_device_via_ws(
+        &ws_url,
+        &alice.access_token,
+        sample_device(host_device_id, "W10 N18 Host", true),
+    )
+    .await;
+    ws_init.close(None).await.unwrap();
+    drop(ws_init);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut expected_revoked: HashSet<Uuid> = HashSet::new();
+    let now = chrono::Utc::now();
+    let base_exp = now + chrono::Duration::minutes(30);
+    for i in 0..200i64 {
+        let sid = Uuid::new_v4();
+        db.insert_session_grant(
+            sid,
+            &alice.user.user_id,
+            host_device_id,
+            &format!("tok-pre-{i}-{sid}"),
+            Some(ctrl_spki),
+            &SessionPermission::view_only(),
+            None,
+            now - chrono::Duration::minutes(1),
+            base_exp + chrono::Duration::seconds(i),
+        )
+        .expect("insert pre-revoked grant");
+        db.revoke_session_grant(sid, &alice.user.user_id)
+            .expect("revoke pre-revoked grant");
+        expected_revoked.insert(sid);
+    }
+
+    // Prepare 20 live-interleaved grants with EARLIER `expires_at` keys than Phase 1's rows that
+    // will be revoked via real HTTP concurrently while RegisterDevice runs!
+    let mut live_sids = Vec::new();
+    for i in 0..20i64 {
+        let sid = Uuid::new_v4();
+        db.insert_session_grant(
+            sid,
+            &alice.user.user_id,
+            host_device_id,
+            &format!("tok-live-{i}-{sid}"),
+            Some(ctrl_spki),
+            &SessionPermission::view_only(),
+            None,
+            now - chrono::Duration::minutes(1),
+            base_exp - chrono::Duration::seconds(100 + i),
+        )
+        .expect("insert live grant");
+        live_sids.push(sid);
+        expected_revoked.insert(sid);
+    }
+
+    let mut req = format!("{ws_url}/ws/v1/signal")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", alice.access_token)).unwrap(),
+    );
+    let (mut ws_re, _) = connect_async(req).await.expect("connect reconnect ws");
+    let _ = recv_signal(&mut ws_re).await; // initial Snapshot
+
+    let revoker = tokio::spawn({
+        let http = http.clone();
+        let base_url = base_url.clone();
+        let token = alice.access_token.clone();
+        let live_sids = live_sids.clone();
+        async move {
+            for sid in live_sids {
+                let resp = http
+                    .post(format!("{base_url}/api/v1/sessions/{sid}/revoke"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .expect("revoke live grant");
+                assert!(
+                    resp.status().is_success(),
+                    "revoke {sid} failed: {}",
+                    resp.status()
+                );
+            }
+        }
+    });
+
+    let register_json = serde_json::to_string(&SignalingMessage::RegisterDevice {
+        device: sample_device(host_device_id, "W10 N18 Host", true),
+    })
+    .unwrap();
+    ws_re.send(Message::Text(register_json.into())).await.unwrap();
+
+    let mut received: HashSet<Uuid> = HashSet::new();
+    let drain_all = async {
+        while received.len() < expected_revoked.len() {
+            match recv_signal(&mut ws_re).await {
+                SignalingMessage::SessionGrantRevoked { session_id, .. } => {
+                    received.insert(session_id);
+                }
+                SignalingMessage::DeviceStateUpdated { .. }
+                | SignalingMessage::Snapshot { .. } => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), drain_all)
+        .await
+        .expect("N18 VIOLATED: timed out waiting for all 220 pre+concurrent SessionGrantRevoked frames");
+    revoker.await.unwrap();
+
+    assert_eq!(
+        received, expected_revoked,
+        "N18 VIOLATED: every single pre-existing AND concurrently interleaved revocation MUST reach the host"
+    );
+
+    server_task.abort();
+}

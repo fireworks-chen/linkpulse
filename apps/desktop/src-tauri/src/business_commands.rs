@@ -3842,6 +3842,18 @@ impl DesktopClipboardManager {
                                         },
                                     }
                                 };
+                                let ack = match ack {
+                                    ClipboardMessage::Ack {
+                                        seq,
+                                        accepted: false,
+                                        reason: Some(reason),
+                                    } => ClipboardMessage::Ack {
+                                        seq,
+                                        accepted: false,
+                                        reason: Some(sanitize_clipboard_ack_reason(&reason)),
+                                    },
+                                    other => other,
+                                };
                                 let _ = tx_reply.send(BusFrame::Clipboard(ack)).await;
                             }
                             ClipboardMessage::FileOffer {
@@ -3893,6 +3905,18 @@ impl DesktopClipboardManager {
                                         accepted: true,
                                         reason: None,
                                     }
+                                };
+                                let ack = match ack {
+                                    ClipboardMessage::Ack {
+                                        seq,
+                                        accepted: false,
+                                        reason: Some(reason),
+                                    } => ClipboardMessage::Ack {
+                                        seq,
+                                        accepted: false,
+                                        reason: Some(sanitize_clipboard_ack_reason(&reason)),
+                                    },
+                                    other => other,
                                 };
                                 let _ = tx_reply.send(BusFrame::Clipboard(ack)).await;
                             }
@@ -4044,8 +4068,15 @@ impl DesktopClipboardManager {
                                                         break;
                                                     }
                                                     Err(err) => {
+                                                        // N17: Log raw OS error & local path ONLY locally; NEVER leak
+                                                        // host filesystem paths over wire `ClipboardMessage::Ack`!
+                                                        tracing::warn!(
+                                                            file = %desc.name,
+                                                            error = %err,
+                                                            "Inbound clipboard FileRequest local file metadata check failed"
+                                                        );
                                                         invalid_file_reason = Some(format!(
-                                                            "本地剪贴板通告文件不存在或不可读取 ({}): {err}",
+                                                            "本地剪贴板通告文件不存在或不可读取: {}",
                                                             desc.name
                                                         ));
                                                         break;
@@ -4103,9 +4134,19 @@ impl DesktopClipboardManager {
                                                         )
                                                         .await
                                                     {
-                                                        enqueue_err = Some(format!(
-                                                            "入队本地剪贴板文件发送失败: {err}"
-                                                        ));
+                                                        // N17: `build_validated_record` errors may include local
+                                                        // `path.display()`. Log locally and send ONLY a sanitized
+                                                        // wire-safe reason in `ClipboardMessage::Ack`!
+                                                        tracing::warn!(
+                                                            %transfer_id,
+                                                            error = %err,
+                                                            "Inbound clipboard FileRequest enqueue failed"
+                                                        );
+                                                        enqueue_err = Some(
+                                                            sanitize_clipboard_ack_reason(
+                                                                &err.to_string(),
+                                                            ),
+                                                        );
                                                         break;
                                                     }
                                                 }
@@ -4130,6 +4171,18 @@ impl DesktopClipboardManager {
                                             }
                                         }
                                     }
+                                };
+                                let ack = match ack {
+                                    ClipboardMessage::Ack {
+                                        seq,
+                                        accepted: false,
+                                        reason: Some(reason),
+                                    } => ClipboardMessage::Ack {
+                                        seq,
+                                        accepted: false,
+                                        reason: Some(sanitize_clipboard_ack_reason(&reason)),
+                                    },
+                                    other => other,
                                 };
                                 let _ = tx_reply.send(BusFrame::Clipboard(ack)).await;
                             }
@@ -4503,6 +4556,45 @@ async fn request_clipboard_files_and_enqueue(
     }
 
     Ok(items)
+}
+
+/// Sanitizes any wire-facing `ClipboardMessage::Ack` rejection reason so absolute local paths
+/// (Windows drive letters, UNC prefixes, POSIX `/Users/`/`/home/`/`/tmp/`/`/var/`, or raw OS
+/// error payloads containing host filesystem paths) are NEVER disclosed over `:48191` (N17).
+fn sanitize_clipboard_ack_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "剪贴板文件请求处理失败".to_string();
+    }
+    let has_windows_drive = trimmed
+        .as_bytes()
+        .windows(2)
+        .enumerate()
+        .any(|(i, w)| {
+            w[0].is_ascii_alphabetic()
+                && w[1] == b':'
+                && (i == 0
+                    || !trimmed.as_bytes()[i - 1].is_ascii_alphanumeric())
+                && trimmed
+                    .as_bytes()
+                    .get(i + 2)
+                    .is_some_and(|next| *next == b'\\' || *next == b'/')
+        });
+    let has_path_leak = has_windows_drive
+        || trimmed.contains("\\\\")
+        || trimmed.contains('\\')
+        || trimmed.contains("/Users/")
+        || trimmed.contains("/home/")
+        || trimmed.contains("/tmp/")
+        || trimmed.contains("/var/")
+        || trimmed.contains("/private/")
+        || trimmed.contains("/etc/")
+        || trimmed.contains("os error");
+    if has_path_leak {
+        "入队本地剪贴板文件发送失败：目标文件不可用、类型不符或无访问权限".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Resolves concrete local file paths for offered `ClipboardFileDescriptor`s so both host-side
@@ -7634,21 +7726,6 @@ impl BusinessRuntime {
                     }
                 };
                 let now = Utc::now();
-                if !local_state.allow_remote {
-                    // I18: Authoritative send-float handler invalidates any stale hosted record
-                    // for this `session_id` AND clears overlay when hosting is disabled so
-                    // `refresh_live_send_float_gate` cannot restore a rejected grant later.
-                    shared.assist.invalidate_hosted_session(session_id);
-                    shared.send_float.sync_hosted_session(
-                        false,
-                        None,
-                        None,
-                        false,
-                        false,
-                        app_opt.as_ref(),
-                    );
-                    return;
-                }
                 let recorded = shared.assist.record_activated_hosted_session(
                     assist_id,
                     session_id,
@@ -7678,17 +7755,37 @@ impl BusinessRuntime {
                     return;
                 };
 
+                if !local_state.allow_remote {
+                    // I18 + N19: Hosting is disabled — persist `file_upload = false` on the hosted
+                    // record (so re-enabling `allow_remote` + gate refresh CANNOT restore a
+                    // rejected send-float grant) while preserving authoritative lifecycle/expiry
+                    // tracking so the expiry reaper remains intact!
+                    shared.assist.downgrade_hosted_session_file_upload(session_id);
+                    shared.send_float.sync_hosted_session(
+                        false,
+                        None,
+                        None,
+                        false,
+                        false,
+                        app_opt.as_ref(),
+                    );
+                    return;
+                }
+
                 let host_control = host_control_opt.unwrap_or_else(|| engine.host_control());
                 let trust_store = trust_store_opt.unwrap_or_else(|| engine.trust_store());
                 let clients = host_control.list_clients().await.unwrap_or_default();
                 let live_bus_sessions = engine.active_hosted_bus_sessions();
 
-                // I18: Validate THIS incoming activation's SPKI/device identity and effective
-                // permissions so rejected/unverified records are purged from `live_hosted_sessions`
-                // and downgraded/bus-narrowed records persist `file_upload = false` — preventing
-                // any subsequent `refresh_live_send_float_gate` from restoring a rejected grant!
+                // I18 + N19: Validate THIS incoming activation's SPKI/device identity and effective
+                // permissions. When identity verification fails (e.g. disconnected or mismatched
+                // client) or live `:48191` bus intersection narrows `file_upload`, persist
+                // `file_upload = false` on `live_hosted_sessions[session_id]` WITHOUT deleting its
+                // authoritative lifecycle/expiry entry — preventing `refresh_live_send_float_gate`
+                // from restoring a rejected upload grant while ensuring the expiry reaper STILL
+                // disconnects any later-confirmed media session at `expires_at`!
                 if !verify_hosted_activation_identity(&clients, trust_store.as_ref(), &rec) {
-                    shared.assist.invalidate_hosted_session(session_id);
+                    shared.assist.downgrade_hosted_session_file_upload(session_id);
                 } else {
                     let rec_spki = normalize_spki_sha256(&rec.controller_spki_sha256).ok();
                     let clients_for_rec: Vec<PairedEngineClient> = clients
@@ -7799,6 +7896,56 @@ impl BusinessRuntime {
         }
     }
 
+    /// Lossless lag-recovery helper for `BusinessRuntime`'s `EngineEvent` broadcast consumer (C13).
+    ///
+    /// Replays every missed `SessionGrantRevoked` record from [`LinkPulseEngine`]'s durable
+    /// revocation journal since `last_revoked_seq` AND sweeps any tracked hosted sessions marked
+    /// revoked in the engine so broadcast lag can never skip tool/transfer/send-float teardown.
+    async fn recover_lagged_revocations_for_runtime(
+        last_revoked_seq: u64,
+        shared: &Arc<AssistReaperShared>,
+        engine: &Arc<LinkPulseEngine>,
+    ) -> u64 {
+        let (new_seq, missed) = engine.recent_revoked_sessions_since(last_revoked_seq);
+        let mut handled: HashSet<Uuid> = HashSet::new();
+        for rec in missed {
+            handled.insert(rec.session_id);
+            Self::handle_engine_event_for_runtime(
+                shared,
+                engine,
+                EngineEvent::SessionGrantRevoked {
+                    session_id: rec.session_id,
+                    target_device_id: rec.target_device_id,
+                    assist_id: rec.assist_id,
+                    reason: rec.reason,
+                },
+            )
+            .await;
+        }
+        let local_device_id = engine.local_host_state().device_id;
+        let remaining_hosted: Vec<(Uuid, Uuid)> = shared
+            .assist
+            .active_hosted_sessions(Utc::now())
+            .into_iter()
+            .filter(|s| !handled.contains(&s.session_id) && engine.is_session_revoked(s.session_id))
+            .map(|s| (s.session_id, s.assist_id))
+            .collect();
+        for (sid, assist_id) in remaining_hosted {
+            Self::handle_engine_event_for_runtime(
+                shared,
+                engine,
+                EngineEvent::SessionGrantRevoked {
+                    session_id: sid,
+                    target_device_id: local_device_id.clone(),
+                    assist_id: Some(assist_id),
+                    reason: Some("会话授权已在广播拥塞期间撤销，已自动补全清理".to_string()),
+                },
+            )
+            .await;
+        }
+        new_seq
+    }
+
     /// Binds live desktop engine/streaming/authority/host_control handles to the background reaper
     /// & transfer worker and subscribes once to `EngineEvent`s (`AssistSessionActivated`,
     /// `SessionGrantRevoked`, and account identity transitions) (C13 + I18 + N06).
@@ -7837,6 +7984,7 @@ impl BusinessRuntime {
             }
         };
         if should_subscribe {
+            let mut last_revoked_seq = state.engine.latest_revoked_session_seq();
             let mut events_rx = state.engine.subscribe();
             let engine_weak = Arc::downgrade(&state.engine);
             let shared = Arc::clone(&self.reaper_shared);
@@ -7856,14 +8004,26 @@ impl BusinessRuntime {
                                         break;
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                     if let Some(engine) = engine_weak.upgrade() {
+                                        tracing::warn!(
+                                            skipped,
+                                            last_revoked_seq,
+                                            "BusinessRuntime EngineEvent broadcast lagged; recovering missed SessionGrantRevoked events from durable engine journal (C13)"
+                                        );
                                         let acct = current_authenticated_account_id(&engine);
                                         let _ = sync_account_identity_across_runtime(
                                             &shared,
                                             acct.as_deref(),
                                         )
                                         .await;
+                                        last_revoked_seq =
+                                            Self::recover_lagged_revocations_for_runtime(
+                                                last_revoked_seq,
+                                                &shared,
+                                                &engine,
+                                            )
+                                            .await;
                                     }
                                     continue;
                                 }
@@ -7944,6 +8104,31 @@ impl BusinessRuntime {
             host_control: Some(host_control),
             trust_store,
             hosted_media_sessions: None,
+            streaming: Arc::downgrade(streaming),
+            app_handle: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_test_reaper_with_host_control_and_media_sessions(
+        &self,
+        authority: Arc<dyn SessionAuthority>,
+        streaming: &Arc<LiveStreamingController>,
+        host_control: Arc<dyn HostControlContract>,
+        trust_store: Arc<TrustStore>,
+        hosted_media_sessions: Arc<Mutex<HashMap<Uuid, crate::HostedMediaSessionRecord>>>,
+    ) {
+        let mut guard = self
+            .reaper_shared
+            .bindings
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(AssistReaperBindings {
+            authority,
+            engine: None,
+            host_control: Some(host_control),
+            trust_store: Some(trust_store),
+            hosted_media_sessions: Some(hosted_media_sessions),
             streaming: Arc::downgrade(streaming),
             app_handle: None,
         });
@@ -9200,10 +9385,27 @@ async fn refresh_live_send_float_gate_with_handles(
     // I18: Merge Control-Server-pushed `AssistSessionActivated` AND live authorized `:48191` bus
     // sessions via permission intersection (`assist_perms ∩ bus_perms`), NEVER discarding narrower
     // bus permissions and NEVER reading unredeemed local assist tickets!
+    let active_hosted = business.assist.active_hosted_sessions(Utc::now());
     let live_sessions = merge_hosted_send_float_sessions(
-        business.assist.active_hosted_sessions(Utc::now()),
+        active_hosted.clone(),
         engine.active_hosted_bus_sessions(),
     );
+    // I18: Persist any newly observed bus-narrowing `file_upload = false` downgrade onto
+    // `live_hosted_sessions` immediately so disconnecting the narrower bus later can NEVER
+    // silently restore a downgraded upload grant without a fresh valid activation!
+    for hosted in &active_hosted {
+        if hosted.allowed_permissions.tools.file_upload {
+            let still_allowed = live_sessions.iter().any(|merged| {
+                merged.session_id == hosted.session_id
+                    && merged.effective_permissions.tools.file_upload
+            });
+            if !still_allowed {
+                business
+                    .assist
+                    .downgrade_hosted_session_file_upload(hosted.session_id);
+            }
+        }
+    }
     let decision =
         evaluate_hosted_send_float_file_upload_grant(&clients, trust_store, &live_sessions);
 
@@ -21104,9 +21306,15 @@ mod tests {
         )
         .await;
         assert!(!runtime.send_float.gate_state().file_upload_granted);
+        let retained_after_unverified = runtime.assist.active_hosted_sessions(Utc::now());
+        assert_eq!(
+            retained_after_unverified.len(),
+            1,
+            "N19: valid unexpired activation must retain lifecycle/expiry record while denying send-float!"
+        );
         assert!(
-            runtime.assist.active_hosted_sessions(Utc::now()).is_empty(),
-            "I18 violation: unverified SPKI activation MUST purge stale hosted record!"
+            !retained_after_unverified[0].allowed_permissions.tools.file_upload,
+            "I18: unverified SPKI activation MUST persist file_upload=false downgrade!"
         );
         // Restore client SPKI WITHOUT sending a fresh valid activation -> refresh MUST stay disabled!
         hc.clients.lock().unwrap()[0].spki_sha256 = Some(ctrl_spki.clone());
@@ -21319,7 +21527,16 @@ mod tests {
         )
         .await;
         assert!(!runtime.send_float.gate_state().active_hosted_session);
-        assert!(runtime.assist.active_hosted_sessions(Utc::now()).is_empty());
+        let retained_after_disallow = runtime.assist.active_hosted_sessions(Utc::now());
+        assert_eq!(
+            retained_after_disallow.len(),
+            1,
+            "N19: allow_remote=false must retain lifecycle/expiry record while denying send-float!"
+        );
+        assert!(
+            !retained_after_disallow[0].allowed_permissions.tools.file_upload,
+            "I18: allow_remote=false MUST persist file_upload=false downgrade!"
+        );
 
         let _ = engine.set_allow_remote(true).await;
         refresh_live_send_float_gate_with_handles(
@@ -21334,6 +21551,601 @@ mod tests {
         assert!(
             !g7.active_hosted_session && !g7.file_upload_granted,
             "I18 violation: gate refresh restored grant rejected while allow_remote=false ({g7:?})!"
+        );
+
+        engine.shutdown().await;
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w10_n17_desktop_clipboard_inbound_file_request_ack_never_leaks_local_paths() {
+        let sentinel = "secret_desktop_user_n17_private_folder";
+        let dir = temp_dir("w10-n17-ack").join(sentinel);
+        fs::create_dir_all(&dir).unwrap();
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+
+        // 1. Direct sanitizer check on Windows, UNC, and POSIX path errors (including `build_validated_record` format).
+        let win_err = format!(
+            "待上传本地文件不存在: C:\\Users\\{sentinel}\\Documents\\secret.bin (os error 2)"
+        );
+        let sanitized_win = sanitize_clipboard_ack_reason(&win_err);
+        assert!(!sanitized_win.contains(sentinel), "must strip sentinel: {sanitized_win}");
+        assert!(!sanitized_win.contains(":\\"), "must strip drive letter: {sanitized_win}");
+        assert!(!sanitized_win.contains("os error"), "must strip raw os error: {sanitized_win}");
+
+        let posix_err = format!("读取本地文件元信息失败 (/Users/{sentinel}/notes.txt): os error 13");
+        let sanitized_posix = sanitize_clipboard_ack_reason(&posix_err);
+        assert!(!sanitized_posix.contains(sentinel));
+        assert!(!sanitized_posix.contains("/Users/"));
+
+        // 2. Live inbound `ClipboardMessage::FileRequest` on `DesktopClipboardManager` where the
+        //    offered file inside `dir` (containing `sentinel`) disappears BEFORE the peer requests it!
+        let secret_file = dir.join("disappearing.txt");
+        fs::write(&secret_file, b"temp payload").unwrap();
+        let desc = ClipboardFileDescriptor {
+            id: "n17-desc-1".to_string(),
+            name: "disappearing.txt".to_string(),
+            size_bytes: 12,
+            is_dir: false,
+            sha256: None,
+        };
+
+        let (mut peer_stream, ctrl_stream) = BusStream::pair(BusStreamKind::Clipboard, 16);
+        let sid = Uuid::new_v4();
+        runtime.clipboard.attach_subscription_stream_with_context(
+            "host-n17".to_string(),
+            "ctrl-n17".to_string(),
+            ctrl_stream,
+            None,
+            Some(sid),
+            SessionPermission::tools_only(ToolPermission {
+                clipboard_read: true,
+                clipboard_write: true,
+                file_upload: true,
+                file_download: true,
+                ..ToolPermission::none()
+            }),
+            Some(Arc::clone(&runtime.transfers)),
+            None,
+        );
+        runtime.clipboard.commit_local_file_offer_with_paths(
+            "host-n17",
+            1,
+            vec![(desc.clone(), secret_file.to_string_lossy().to_string())],
+        );
+
+        // Delete the file before peer sends `FileRequest`, forcing rejection on the live wire!
+        fs::remove_file(&secret_file).unwrap();
+        let req_tid = Uuid::new_v4();
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+                transfer_id: req_tid,
+                descriptor_ids: vec!["n17-desc-1".to_string()],
+            }))
+            .await
+            .unwrap();
+        let ack_frame = tokio::time::timeout(Duration::from_secs(3), peer_stream.recv())
+            .await
+            .expect("must receive Ack")
+            .unwrap();
+        match ack_frame {
+            BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq,
+                accepted: false,
+                reason: Some(reason),
+            }) => {
+                assert_eq!(seq, ClipboardMessage::file_request_ack_seq(req_tid));
+                assert!(
+                    !reason.contains(sentinel) && !reason.contains(":\\") && !reason.contains("os error"),
+                    "N17 violation: wire ClipboardMessage::Ack leaked local path/OS error: {reason}"
+                );
+            }
+            other => panic!("expected rejected sanitized Ack, got {other:?}"),
+        }
+
+        // Also test replacing the file with a directory (hits `build_validated_record`/type rejection)
+        fs::create_dir_all(&secret_file).unwrap();
+        let req_tid2 = Uuid::new_v4();
+        peer_stream
+            .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+                transfer_id: req_tid2,
+                descriptor_ids: vec!["n17-desc-1".to_string()],
+            }))
+            .await
+            .unwrap();
+        let ack_frame2 = tokio::time::timeout(Duration::from_secs(3), peer_stream.recv())
+            .await
+            .expect("must receive Ack 2")
+            .unwrap();
+        match ack_frame2 {
+            BusFrame::Clipboard(ClipboardMessage::Ack {
+                seq,
+                accepted: false,
+                reason: Some(reason),
+            }) => {
+                assert_eq!(seq, ClipboardMessage::file_request_ack_seq(req_tid2));
+                assert!(
+                    !reason.contains(sentinel) && !reason.contains(":\\"),
+                    "N17 violation: directory rejection leaked local path: {reason}"
+                );
+            }
+            other => panic!("expected rejected sanitized Ack 2, got {other:?}"),
+        }
+
+        runtime.clipboard.close_for_bus_session(sid);
+        drop(runtime);
+        let _ = fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+    }
+
+    #[tokio::test]
+    async fn w10_n19_disconnected_activation_preserves_expiry_reaping_while_denying_send_float() {
+        use linkpulse_proto::{
+            EngineOtpTicket, HostRuntimeStatus, LinkPulsePermission, PermissionKind,
+        };
+
+        struct RecordingHostControl {
+            clients: Mutex<Vec<PairedEngineClient>>,
+            disconnects: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait]
+        impl HostControlContract for RecordingHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                let active = self.clients.lock().unwrap().iter().filter(|c| c.connected).count();
+                Ok(HostRuntimeStatus {
+                    engine_installed: true,
+                    engine_running: true,
+                    allow_remote: true,
+                    active_sessions: active as u32,
+                    ..HostRuntimeStatus::unsupported("mock")
+                })
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(&self, _: &str) -> Result<EngineOtpTicket, linkpulse_core::HostControlError> {
+                Err(linkpulse_core::HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(&self, _: &str, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, linkpulse_core::HostControlError> {
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(&self, _: &str, _: LinkPulsePermission, _: bool) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, client_uuid: Option<&str>) -> Result<(), linkpulse_core::HostControlError> {
+                self.disconnects.lock().unwrap().push(client_uuid.map(ToOwned::to_owned));
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(&self, _: PermissionKind) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("w10-n19-expiry");
+        let ctrl_spki =
+            "spki-9191919191919191919191919191919191919191919191919191919191919191".to_string();
+        let hc = Arc::new(RecordingHostControl {
+            clients: Mutex::new(Vec::new()), // Controller NOT connected yet when activation arrives!
+            disconnects: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.device_name_override = Some("local-host-n19".to_string());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let _ = engine.set_allow_remote(true).await;
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let hms: Arc<Mutex<HashMap<Uuid, crate::HostedMediaSessionRecord>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let streaming = Arc::new(LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        )));
+        runtime.bind_test_reaper_with_host_control_and_media_sessions(
+            engine.session_authority(),
+            &streaming,
+            Arc::clone(&hc) as Arc<dyn HostControlContract>,
+            engine.trust_store(),
+            Arc::clone(&hms),
+        );
+
+        let assist_id = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        let exp = Utc::now() + ChronoDuration::seconds(30);
+        let local_dev = engine.local_host_state().device_id;
+
+        // 1. Valid `AssistSessionActivated` arrives BEFORE controller connects (e.g. WS replay).
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id,
+                session_id: sid,
+                target_device_id: local_dev.clone(),
+                controller_device_id: "ctrl-n19".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: exp,
+            },
+        )
+        .await;
+
+        // Send-float MUST remain denied, while lifecycle/expiry record MUST remain tracked!
+        assert!(!runtime.send_float.gate_state().file_upload_granted);
+        let tracked = runtime.assist.active_hosted_sessions(Utc::now());
+        assert_eq!(tracked.len(), 1, "N19: disconnected activation MUST preserve expiry record!");
+        assert_eq!(tracked[0].session_id, sid);
+        assert!(tracked[0].allowed_permissions.view);
+        assert!(!tracked[0].allowed_permissions.tools.file_upload);
+
+        // 2. Controller subsequently connects and `hosted_media_sessions` confirms media ownership.
+        hc.clients.lock().unwrap().push(PairedEngineClient {
+            uuid: "eng-n19-uuid".to_string(),
+            name: "Ctrl N19".to_string(),
+            connected: true,
+            spki_sha256: Some(ctrl_spki.clone()),
+            permission: LinkPulsePermission::full_control(),
+            always_use_virtual_display: false,
+            paired_at: None,
+        });
+        assert!(crate::record_hosted_media_session(
+            hms.as_ref(),
+            sid,
+            Some("ctrl-n19"),
+            Some(&ctrl_spki),
+            Some("eng-n19-uuid"),
+            true,
+            None,
+        ));
+
+        // 3. When `expires_at` arrives, expiry reaper MUST fire targeted disconnect_session!
+        let reaped =
+            reap_expired_assist_sessions(&runtime.reaper_shared, exp + ChronoDuration::seconds(2))
+                .await;
+        assert_eq!(reaped, 1, "N19: expiry reaper MUST reap preserved hosted activation at expires_at");
+        assert_eq!(
+            hc.disconnects.lock().unwrap().as_slice(),
+            &[Some("eng-n19-uuid".to_string())],
+            "N19: expiry reaper MUST disconnect confirmed media session at expires_at"
+        );
+
+        engine.shutdown().await;
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w10_i18_refresh_only_bus_narrowing_persists_downgrade_after_bus_disconnect() {
+        use linkpulse_core::foundation::BusTlsClientConfig;
+        use linkpulse_proto::{
+            EngineOtpTicket, HostRuntimeStatus, LinkPulsePermission, PermissionKind,
+        };
+
+        struct MockHostControl {
+            clients: Mutex<Vec<PairedEngineClient>>,
+        }
+        #[async_trait]
+        impl HostControlContract for MockHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                let active = self.clients.lock().unwrap().iter().filter(|c| c.connected).count();
+                Ok(HostRuntimeStatus {
+                    engine_installed: true,
+                    engine_running: true,
+                    allow_remote: true,
+                    active_sessions: active as u32,
+                    ..HostRuntimeStatus::unsupported("mock")
+                })
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(&self, _: &str) -> Result<EngineOtpTicket, linkpulse_core::HostControlError> {
+                Err(linkpulse_core::HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(&self, _: &str, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, linkpulse_core::HostControlError> {
+                Ok(self.clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(&self, _: &str, _: LinkPulsePermission, _: bool) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, _: Option<&str>) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(&self, _: PermissionKind) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("w10-i18-refresh-only");
+        let ctrl_id = ClientIdentity::generate_ephemeral().expect("ctrl id");
+        let ctrl_spki = ctrl_id.spki_sha256().expect("ctrl spki");
+        let hc = Arc::new(MockHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-refresh-i18".to_string(),
+                name: "Ctrl Refresh I18".to_string(),
+                connected: true,
+                spki_sha256: Some(ctrl_spki.clone()),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                paired_at: None,
+            }]),
+        });
+
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.device_name_override = Some("local-host-i18-refresh".to_string());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = true;
+        cfg.lan_ctrl_port = 0;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let _ = engine.set_allow_remote(true).await;
+
+        engine
+            .trust_store()
+            .upsert_controller_with_tools(
+                TrustedControllerRecord {
+                    client_device_id: "ctrl-refresh-i18".to_string(),
+                    client_name: "Ctrl Refresh I18".to_string(),
+                    client_os: DeviceOs::Windows,
+                    client_spki_sha256: ctrl_spki.clone(),
+                    engine_client_uuid: Some("eng-refresh-i18".to_string()),
+                    account_id: None,
+                    origin: TrustOrigin::LanOtpQr,
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    trusted_at: Utc::now(),
+                    last_seen_at: None,
+                },
+                ToolPermission {
+                    file_upload: true,
+                    terminal: true,
+                    ..ToolPermission::none()
+                },
+            )
+            .expect("seed controller");
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let hms: Arc<Mutex<HashMap<Uuid, crate::HostedMediaSessionRecord>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let streaming = Arc::new(LiveStreamingController::from_identity(Arc::new(ctrl_id.clone())));
+        runtime.bind_test_reaper_with_host_control_and_media_sessions(
+            engine.session_authority(),
+            &streaming,
+            Arc::clone(&hc) as Arc<dyn HostControlContract>,
+            engine.trust_store(),
+            Arc::clone(&hms),
+        );
+
+        let local_dev = engine.local_host_state().device_id;
+        let sid = Uuid::new_v4();
+        let future_exp = Utc::now() + ChronoDuration::minutes(10);
+
+        // 1. Valid positive `AssistSessionActivated` enables `send_float`.
+        BusinessRuntime::handle_engine_event_for_runtime(
+            &runtime.reaper_shared,
+            &engine,
+            EngineEvent::AssistSessionActivated {
+                assist_id: Uuid::new_v4(),
+                session_id: sid,
+                target_device_id: local_dev.clone(),
+                controller_device_id: "ctrl-refresh-i18".to_string(),
+                controller_spki_sha256: ctrl_spki.clone(),
+                allowed_permissions: SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: ToolPermission {
+                        file_upload: true,
+                        ..ToolPermission::none()
+                    },
+                },
+                expires_at: future_exp,
+            },
+        )
+        .await;
+        assert!(runtime.send_float.gate_state().file_upload_granted);
+
+        // 2. Narrower `:48191` bus (`file_upload: false`) connects AFTER activation; NO second
+        //    `AssistSessionActivated` arrives — ONLY `refresh_live_send_float_gate_with_handles` observes it!
+        let bus_handle = engine.bus_handle().expect("bus handle");
+        let host_spki = engine.lan_pair_tls_spki().expect("host spki");
+        let narrow_sid = Uuid::new_v4();
+        let narrow_tok = "lpg_w10_i18_refresh_only".to_string();
+        engine.session_authority().register_grant(SessionGrant {
+            session_id: narrow_sid,
+            target_device_id: local_dev,
+            token: narrow_tok.clone(),
+            expires_at: future_exp,
+            candidates: vec![],
+            controller_spki_sha256: Some(ctrl_spki.clone()),
+            allowed_permissions: SessionPermission::tools_only(ToolPermission {
+                terminal: true,
+                file_upload: false,
+                ..ToolPermission::none()
+            }),
+            revoked: false,
+        });
+        let bus_client = BusClient::connect_addr(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, bus_handle.local_addr().port())),
+            &BusTlsClientConfig {
+                identity: DeviceIdentityRef {
+                    device_id: "ctrl-refresh-i18".to_string(),
+                    spki_sha256: ctrl_spki,
+                    cert_pem: Some(ctrl_id.cert_pem().to_string()),
+                    key_pem: Some(ctrl_id.key_pem().to_string()),
+                },
+                expected_server_spki_sha256: Some(host_spki),
+            },
+        )
+        .await
+        .expect("connect narrow bus");
+        let mut bus_ctrl = bus_client.open_stream(BusStreamKind::Control).await.unwrap();
+        bus_client.hello(&mut bus_ctrl, HostCapabilities::default()).await.unwrap();
+        let auth = bus_client
+            .authorize_session(
+                &mut bus_ctrl,
+                narrow_sid,
+                Some(narrow_tok),
+                SessionPermission::tools_only(ToolPermission {
+                    terminal: true,
+                    file_upload: false,
+                    ..ToolPermission::none()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(auth, ControlMessage::AuthorizeResult { allowed: true, .. }));
+
+        // Refresh observes narrower bus -> MUST disable send-float AND persist `file_upload=false`!
+        refresh_live_send_float_gate_with_handles(
+            &engine,
+            hc.as_ref(),
+            &engine.trust_store(),
+            &runtime,
+            None,
+        )
+        .await;
+        assert!(!runtime.send_float.gate_state().file_upload_granted);
+
+        // 3. Disconnect narrower bus and call refresh again -> MUST NOT restore previous upload grant!
+        drop(bus_ctrl);
+        drop(bus_client);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.active_hosted_bus_sessions().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        refresh_live_send_float_gate_with_handles(
+            &engine,
+            hc.as_ref(),
+            &engine.trust_store(),
+            &runtime,
+            None,
+        )
+        .await;
+        let final_gate = runtime.send_float.gate_state();
+        assert!(
+            !final_gate.file_upload_granted && !final_gate.active_hosted_session,
+            "I18 violation: disconnecting refresh-observed narrow bus restored upload grant ({final_gate:?})!"
+        );
+
+        engine.shutdown().await;
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w10_c13_business_runtime_lagged_broadcast_recovers_missed_revocation() {
+        let dir = temp_dir("w10-c13-biz-lag");
+        let mut cfg = linkpulse_core::EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let _ = engine.set_allow_remote(true).await;
+
+        let runtime = BusinessRuntime::new_with_reaper_interval(dir.clone(), Duration::from_secs(60));
+        let hms: Arc<Mutex<HashMap<Uuid, crate::HostedMediaSessionRecord>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let streaming = Arc::new(LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen id"),
+        )));
+        runtime.bind_test_reaper_with_host_control_and_media_sessions(
+            engine.session_authority(),
+            &streaming,
+            engine.host_control(),
+            engine.trust_store(),
+            Arc::clone(&hms),
+        );
+
+        let sid = Uuid::new_v4();
+        let assist_id = Uuid::new_v4();
+        let local_dev = engine.local_host_state().device_id;
+        let spki = "spki-c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c13c";
+        runtime.assist.record_activated_hosted_session(
+            assist_id,
+            sid,
+            local_dev.clone(),
+            "ctrl-c13-lag".to_string(),
+            spki.to_string(),
+            SessionPermission::view_only(),
+            Utc::now() + ChronoDuration::minutes(10),
+            Utc::now(),
+        );
+        assert_eq!(runtime.assist.active_hosted_sessions(Utc::now()).len(), 1);
+
+        let before_seq = engine.latest_revoked_session_seq();
+        let mut lagged_rx = engine.subscribe();
+
+        // Emit revocation + 1100 extra events to guarantee `RecvError::Lagged` on `lagged_rx`!
+        engine.record_and_broadcast_session_grant_revoked(
+            sid,
+            local_dev.clone(),
+            Some(assist_id),
+            Some("lagged revocation".to_string()),
+        );
+        for _ in 0..1100 {
+            engine.record_and_broadcast_session_grant_revoked(
+                Uuid::new_v4(),
+                local_dev.clone(),
+                None,
+                None,
+            );
+        }
+        assert!(matches!(
+            lagged_rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+
+        let after_seq = BusinessRuntime::recover_lagged_revocations_for_runtime(
+            before_seq,
+            &runtime.reaper_shared,
+            &engine,
+        )
+        .await;
+        assert!(after_seq > before_seq);
+        assert!(
+            runtime.assist.active_hosted_sessions(Utc::now()).is_empty(),
+            "C13: lagged BusinessRuntime consumer MUST recover missed revocation and purge hosted assist!"
         );
 
         engine.shutdown().await;

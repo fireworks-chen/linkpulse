@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
@@ -669,6 +669,74 @@ fn should_require_grant_for_tools(
     policy != RemoteAuthPolicy::LanLocalTrust || has_active_control_account
 }
 
+const ENGINE_EVENT_BROADCAST_CAPACITY: usize = 1024;
+const MAX_REVOKED_SESSION_JOURNAL_ENTRIES: usize = 4096;
+
+/// Durable revocation journal record retained on [`LinkPulseEngine`] so desktop consumers that
+/// experience `broadcast::RecvError::Lagged` during high-volume reconnect bursts can recover
+/// EVERY missed `SessionGrantRevoked` event deterministically without dropping hosted media
+/// disconnection or tool teardown (C13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedSessionEventRecord {
+    pub seq: u64,
+    pub session_id: Uuid,
+    pub target_device_id: String,
+    pub assist_id: Option<Uuid>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RevokedSessionJournal {
+    next_seq: u64,
+    entries: VecDeque<RevokedSessionEventRecord>,
+    revoked_ids: HashSet<Uuid>,
+}
+
+impl RevokedSessionJournal {
+    fn record(
+        &mut self,
+        session_id: Uuid,
+        target_device_id: String,
+        assist_id: Option<Uuid>,
+        reason: Option<String>,
+    ) -> RevokedSessionEventRecord {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let rec = RevokedSessionEventRecord {
+            seq: self.next_seq,
+            session_id,
+            target_device_id,
+            assist_id,
+            reason,
+        };
+        if !session_id.is_nil() {
+            self.revoked_ids.insert(session_id);
+        }
+        while self.entries.len() >= MAX_REVOKED_SESSION_JOURNAL_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(rec.clone());
+        rec
+    }
+
+    fn latest_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    fn since(&self, after_seq: u64) -> (u64, Vec<RevokedSessionEventRecord>) {
+        let missed = self
+            .entries
+            .iter()
+            .filter(|rec| rec.seq > after_seq)
+            .cloned()
+            .collect();
+        (self.next_seq, missed)
+    }
+
+    fn is_revoked(&self, session_id: Uuid) -> bool {
+        !session_id.is_nil() && self.revoked_ids.contains(&session_id)
+    }
+}
+
 pub struct LinkPulseEngine {
     store: Arc<dyn CredentialStore>,
     trust_store: Arc<TrustStore>,
@@ -688,6 +756,7 @@ pub struct LinkPulseEngine {
     _rtt_responder: Option<RttResponder>,
     signaling: AsyncMutex<Option<SignalingRuntime>>,
     events_tx: broadcast::Sender<EngineEvent>,
+    revoked_journal: StdMutex<RevokedSessionJournal>,
     background_tasks: AsyncMutex<Vec<JoinHandle<()>>>,
 }
 
@@ -961,7 +1030,7 @@ impl LinkPulseEngine {
             None
         };
 
-        let (events_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(ENGINE_EVENT_BROADCAST_CAPACITY);
         let shared = Arc::new(RwLock::new(SharedState {
             persisted,
             profile,
@@ -1100,6 +1169,7 @@ impl LinkPulseEngine {
             _rtt_responder: rtt_responder,
             signaling: AsyncMutex::new(None),
             events_tx,
+            revoked_journal: StdMutex::new(RevokedSessionJournal::default()),
             background_tasks: AsyncMutex::new(Vec::new()),
         });
 
@@ -1136,6 +1206,67 @@ impl LinkPulseEngine {
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Records a `SessionGrantRevoked` event into the durable in-memory revocation journal
+    /// BEFORE broadcasting it to subscribers, so lagged desktop consumers can recover every
+    /// missed revocation deterministically on `broadcast::RecvError::Lagged` (C13).
+    pub fn record_and_broadcast_session_grant_revoked(
+        &self,
+        session_id: Uuid,
+        target_device_id: String,
+        assist_id: Option<Uuid>,
+        reason: Option<String>,
+    ) -> u64 {
+        let seq = {
+            let mut guard = self
+                .revoked_journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .record(
+                    session_id,
+                    target_device_id.clone(),
+                    assist_id,
+                    reason.clone(),
+                )
+                .seq
+        };
+        let _ = self.events_tx.send(EngineEvent::SessionGrantRevoked {
+            session_id,
+            target_device_id,
+            assist_id,
+            reason,
+        });
+        seq
+    }
+
+    /// Returns the latest monotonic sequence number recorded in the revocation journal (C13).
+    pub fn latest_revoked_session_seq(&self) -> u64 {
+        self.revoked_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_seq()
+    }
+
+    /// Returns `(latest_seq, missed_records)` for all `SessionGrantRevoked` events strictly
+    /// newer than `after_seq`, enabling lossless desktop recovery after broadcast lag (C13).
+    pub fn recent_revoked_sessions_since(
+        &self,
+        after_seq: u64,
+    ) -> (u64, Vec<RevokedSessionEventRecord>) {
+        self.revoked_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .since(after_seq)
+    }
+
+    /// Returns true if `session_id` has been marked revoked on this engine instance (C13).
+    pub fn is_session_revoked(&self, session_id: Uuid) -> bool {
+        self.revoked_journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_revoked(session_id)
     }
 
     pub fn trust_store(&self) -> Arc<TrustStore> {
@@ -2974,12 +3105,12 @@ impl LinkPulseEngine {
                 if let Some(bus) = self.bus_handle() {
                     let _ = bus.revoke_session(session_id, reason_str).await;
                 }
-                let _ = self.events_tx.send(EngineEvent::SessionGrantRevoked {
+                self.record_and_broadcast_session_grant_revoked(
                     session_id,
                     target_device_id,
                     assist_id,
                     reason,
-                });
+                );
             }
             SignalingMessage::RelayTunnelRequested { ticket } => {
                 let session_id = ticket.session_id;

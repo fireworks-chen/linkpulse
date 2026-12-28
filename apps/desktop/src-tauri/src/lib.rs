@@ -3132,6 +3132,72 @@ async fn handle_session_grant_revoked_event(
     }
 }
 
+/// Lossless desktop lag-recovery helper for `broadcast::RecvError::Lagged` (C13).
+///
+/// Replays every missed `SessionGrantRevoked` record from [`LinkPulseEngine`]'s durable
+/// revocation journal since `last_revoked_seq`, and additionally sweeps `hosted_media_sessions`
+/// against [`LinkPulseEngine::is_session_revoked`] so even bursts exceeding journal capacity
+/// can NEVER leave an already-confirmed hosted media session running.
+#[allow(clippy::too_many_arguments)]
+async fn recover_lagged_revocations_for_host(
+    last_revoked_seq: u64,
+    engine: &LinkPulseEngine,
+    streaming: &LiveStreamingController,
+    host_control: &dyn HostControlContract,
+    hosted_media_sessions: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    send_float: &send_float::SendFloatController,
+    app_handle: Option<&AppHandle>,
+) -> u64 {
+    let (new_seq, missed) = engine.recent_revoked_sessions_since(last_revoked_seq);
+    let mut handled: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for rec in missed {
+        handled.insert(rec.session_id);
+        handle_session_grant_revoked_event(
+            rec.session_id,
+            &rec.target_device_id,
+            rec.assist_id,
+            rec.reason.as_deref(),
+            engine,
+            streaming,
+            host_control,
+            hosted_media_sessions,
+            send_float,
+            app_handle,
+        )
+        .await;
+    }
+
+    // Belt-and-suspenders sweep for any tracked hosted media session marked revoked in engine
+    // even if a massive burst wrapped the bounded journal entries.
+    let local_device_id = engine.local_host_state().device_id;
+    let remaining_revoked_sids: Vec<Uuid> = {
+        let guard = hosted_media_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .keys()
+            .copied()
+            .filter(|sid| !handled.contains(sid) && engine.is_session_revoked(*sid))
+            .collect()
+    };
+    for sid in remaining_revoked_sids {
+        handle_session_grant_revoked_event(
+            sid,
+            &local_device_id,
+            None,
+            Some("会话授权已在广播拥塞期间撤销，已自动补全断开"),
+            engine,
+            streaming,
+            host_control,
+            hosted_media_sessions,
+            send_float,
+            app_handle,
+        )
+        .await;
+    }
+    new_seq
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -3214,6 +3280,7 @@ pub fn run() {
                 });
             }
 
+            let mut last_revoked_seq = engine.latest_revoked_session_seq();
             let mut events = engine.subscribe();
             let handle = app.handle().clone();
             let engine_for_events = Arc::clone(&engine);
@@ -3626,7 +3693,24 @@ pub fn run() {
                                 Some(&handle),
                             );
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                last_revoked_seq,
+                                "Desktop host EngineEvent broadcast lagged; recovering missed SessionGrantRevoked events from durable engine journal (C13)"
+                            );
+                            last_revoked_seq = recover_lagged_revocations_for_host(
+                                last_revoked_seq,
+                                engine_for_events.as_ref(),
+                                streaming_for_events.as_ref(),
+                                host_control_for_events.as_ref(),
+                                hosted_media_sessions_for_events.as_ref(),
+                                business_for_events.send_float.as_ref(),
+                                Some(&handle),
+                            )
+                            .await;
+                            continue;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                     }
@@ -7616,6 +7700,103 @@ mod tests {
         assert!(!gate.file_permission_granted);
         assert!(business.send_float.evaluate_gate().is_err());
         assert!(business.send_float.set_visible(true, None).is_err());
+
+        engine.shutdown().await;
+        drop(business);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn w10_c13_lagged_broadcast_consumer_recovers_missed_revocation_and_disconnects_confirmed_media() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!("lp-w10-c13-host-lag-{}", Uuid::new_v4()));
+        let spki = "spki-4242424242424242424242424242424242424242424242424242424242424242";
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "eng-lag-uuid".to_string(),
+                name: "Lag Ctrl".to_string(),
+                connected: true,
+                spki_sha256: Some(spki.to_string()),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                paired_at: None,
+            }]),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let business = Arc::new(business_commands::BusinessRuntime::new(dir.clone()));
+        let streaming = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+
+        let sid_confirmed = Uuid::new_v4();
+        assert!(record_hosted_media_session(
+            &hosted_media_sessions,
+            sid_confirmed,
+            Some("ctrl-lag"),
+            Some(spki),
+            Some("eng-lag-uuid"),
+            true,
+            None,
+        ));
+
+        let local_dev = engine.local_host_state().device_id;
+        let before_seq = engine.latest_revoked_session_seq();
+        let mut lagged_rx = engine.subscribe();
+
+        // Emit target revocation followed by >1024 extra events so `lagged_rx` genuinely lags!
+        engine.record_and_broadcast_session_grant_revoked(
+            sid_confirmed,
+            local_dev.clone(),
+            None,
+            Some("offline replay burst".to_string()),
+        );
+        for _ in 0..1100 {
+            engine.record_and_broadcast_session_grant_revoked(
+                Uuid::new_v4(),
+                local_dev.clone(),
+                None,
+                None,
+            );
+        }
+        assert!(matches!(
+            lagged_rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+
+        // Recovering via `recover_lagged_revocations_for_host` MUST disconnect the confirmed media!
+        let after_seq = recover_lagged_revocations_for_host(
+            before_seq,
+            &engine,
+            &streaming,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &business.send_float,
+            None,
+        )
+        .await;
+        assert!(after_seq > before_seq);
+        assert!(
+            !hosted_media_sessions.lock().unwrap().contains_key(&sid_confirmed),
+            "C13: lagged recovery must remove revoked hosted_media_sessions record"
+        );
+        let calls = hc.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|c| c == "disconnect:Some(\"eng-lag-uuid\")"),
+            "C13: lagged recovery MUST invoke targeted disconnect_session for confirmed media; saw {calls:?}"
+        );
 
         engine.shutdown().await;
         drop(business);
