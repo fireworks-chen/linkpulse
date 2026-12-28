@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use linkpulse_core::business::clipboard::{ClipboardBackend, SystemClipboardBackend};
+use linkpulse_core::business::clipboard::{
+    ClipboardBackend, ClipboardModule, SystemClipboardBackend,
+};
 use linkpulse_core::business::file_transfer::{TransferConfig, TransferManager};
 use linkpulse_core::business::port_mapping::{PortForwardClient, PortForwardPolicy as CorePortForwardPolicy};
 use linkpulse_core::business::{PortMappingModule, TerminalModule};
@@ -6120,6 +6122,7 @@ pub(crate) struct BusinessRuntime {
     pub(crate) terminals: Arc<DesktopTerminalManager>,
     pub(crate) port_forwards: Arc<DesktopPortForwardManager>,
     pub(crate) clipboard: Arc<DesktopClipboardManager>,
+    pub(crate) host_clipboard: Arc<ClipboardModule>,
     pub(crate) assist: Arc<DesktopAssistManager>,
     pub(crate) partners: Arc<DesktopPartnerStore>,
     transfer_sink: Arc<dyn TransferSink>,
@@ -6163,6 +6166,7 @@ impl BusinessRuntime {
         let terminals = Arc::new(DesktopTerminalManager::new());
         let port_forwards = Arc::new(DesktopPortForwardManager::open(&data_dir));
         let clipboard = Arc::new(DesktopClipboardManager::new());
+        let host_clipboard = Arc::new(ClipboardModule::default());
         let assist = Arc::new(DesktopAssistManager::new());
         let partners = Arc::new(DesktopPartnerStore::open(&data_dir));
 
@@ -6193,6 +6197,7 @@ impl BusinessRuntime {
             terminals,
             port_forwards,
             clipboard,
+            host_clipboard,
             assist,
             partners,
             transfer_sink,
@@ -6202,6 +6207,10 @@ impl BusinessRuntime {
             reaper_task: Mutex::new(Some(reaper_task)),
             revocation_listener_task: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn host_clipboard_module(&self) -> Arc<ClipboardModule> {
+        Arc::clone(&self.host_clipboard)
     }
 
     pub(crate) fn transfer_wiring(&self) -> (Arc<dyn TransferSink>, Option<Arc<dyn TransferSink>>) {

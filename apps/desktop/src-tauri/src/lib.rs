@@ -2169,7 +2169,7 @@ fn attach_business_runtime_transfer_sink(
     let mut registry = BusinessRegistry::new();
     registry.register(Arc::new(TerminalModule::default()));
     registry.register(Arc::new(PortMappingModule::default()));
-    registry.register(Arc::new(ClipboardModule::default()));
+    registry.register(business.host_clipboard_module());
     registry.register(Arc::new(FileTransferModule::new(Arc::clone(
         &shared_transfer_manager,
     ))));

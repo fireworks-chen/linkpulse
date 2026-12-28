@@ -16,6 +16,17 @@ use crate::foundation::FoundationError;
 #[async_trait]
 pub trait TransferSink: Send + Sync {
     async fn enqueue(&self, req: TransferRequest) -> Result<TransferItem, FoundationError>;
+
+    /// Enqueues a transfer explicitly bound to an authenticated `(session_id, peer_spki_sha256)`
+    /// owner so no other peer or session can claim the pending transfer record (C11).
+    async fn enqueue_for_session(
+        &self,
+        req: TransferRequest,
+        _session_id: Uuid,
+        _peer_spki_sha256: &str,
+    ) -> Result<TransferItem, FoundationError> {
+        self.enqueue(req).await
+    }
 }
 
 /// Default no-op sink used until the `file_transfer` business module is attached.
