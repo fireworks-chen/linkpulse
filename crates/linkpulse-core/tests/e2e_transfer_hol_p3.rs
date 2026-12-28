@@ -2632,3 +2632,502 @@ async fn p3_path_traversal_and_symlink_escape_attacks_blocked_over_tls_h2() {
     let _ = std::fs::remove_dir(&link_escape).or_else(|_| std::fs::remove_file(&link_escape));
     server_handle.shutdown();
 }
+
+// ============================================================================
+// C11 Regression: Authenticated Clipboard-to-Transfer Owner & Metadata Binding
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c11_clipboard_transfer_owner_binding_blocks_cross_peer_and_cross_session_hijack_e2e() {
+    use linkpulse_core::business::clipboard::ClipboardSessionKey;
+    use linkpulse_core::business::file_transfer::TransferOwner;
+
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
+
+    let host_root = TempTestDir::new("c11-host");
+    let peer_a_root = TempTestDir::new("c11-peer-a");
+
+    // Prepare upload source on Peer A and local download source on Host.
+    let upload_bytes = make_deterministic_payload(48 * 1024 + 17, 41);
+    let upload_sha = sha256_hex(&upload_bytes);
+    let upload_src = peer_a_root.path().join("peer_a_paste.bin");
+    std::fs::write(&upload_src, &upload_bytes).unwrap();
+
+    let download_bytes = make_deterministic_payload(40 * 1024 + 29, 73);
+    let download_sha = sha256_hex(&download_bytes);
+    std::fs::create_dir_all(host_root.path().join("clipboard")).unwrap();
+    let host_offer_file = host_root.path().join("clipboard").join("host_shared.bin");
+    std::fs::write(&host_offer_file, &download_bytes).unwrap();
+
+    let host_id =
+        generate_self_signed_identity("host-c11-e2e", &["localhost", "127.0.0.1"]).unwrap();
+    let peer_a_id =
+        generate_self_signed_identity("peer-a-c11", &["localhost", "127.0.0.1"]).unwrap();
+    let peer_b_id =
+        generate_self_signed_identity("peer-b-c11", &["localhost", "127.0.0.1"]).unwrap();
+
+    let host_transfer = Arc::new(FileTransferModule::with_root(host_root.path()));
+    let (host_clipboard, _) = ClipboardModule::with_memory_backend("host-c11-e2e");
+    let host_clipboard = Arc::new(host_clipboard);
+
+    let mut registry = BusinessRegistry::new();
+    registry.register(Arc::clone(&host_transfer) as Arc<dyn BusinessModule>);
+    registry.register(Arc::clone(&host_clipboard) as Arc<dyn BusinessModule>);
+
+    let perm = full_p3_permissions();
+    let server_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(registry),
+    )
+    .with_authority(Arc::new(StaticAuthority::new(perm)))
+    .with_host_capabilities(full_p3_capabilities())
+    .with_transfer_sink(Arc::clone(&host_transfer.manager) as Arc<dyn TransferSink>)
+    .start()
+    .await
+    .expect("start c11 bus server");
+
+    let route = prepared_loopback_route(server_handle.local_addr());
+
+    // Session A1: legitimate owner (peer_a_id, sid_a1).
+    let sid_a1 = Uuid::new_v4();
+    let client_a1 = BusClient::connect_pinned(&route, &peer_a_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+    let mut ctrl_a1 = client_a1.open_stream(BusStreamKind::Control).await.unwrap();
+    assert!(matches!(
+        client_a1
+            .authorize_session(&mut ctrl_a1, sid_a1, None, perm)
+            .await
+            .unwrap(),
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+    let mut clip_a1 = client_a1.open_stream(BusStreamKind::Clipboard).await.unwrap();
+    let mut xfer_a1 = client_a1.open_stream(BusStreamKind::Transfer).await.unwrap();
+
+    // Session A2: SAME peer_a_id SPKI, DIFFERENT session_id (sid_a2).
+    let sid_a2 = Uuid::new_v4();
+    let client_a2 = BusClient::connect_pinned(&route, &peer_a_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+    let mut ctrl_a2 = client_a2.open_stream(BusStreamKind::Control).await.unwrap();
+    assert!(matches!(
+        client_a2
+            .authorize_session(&mut ctrl_a2, sid_a2, None, perm)
+            .await
+            .unwrap(),
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+    let mut xfer_a2 = client_a2.open_stream(BusStreamKind::Transfer).await.unwrap();
+
+    // Session B: DIFFERENT peer_b_id SPKI and DIFFERENT session_id (sid_b).
+    let sid_b = Uuid::new_v4();
+    let client_b = BusClient::connect_pinned(&route, &peer_b_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+    let mut ctrl_b = client_b.open_stream(BusStreamKind::Control).await.unwrap();
+    assert!(matches!(
+        client_b
+            .authorize_session(&mut ctrl_b, sid_b, None, perm)
+            .await
+            .unwrap(),
+        ControlMessage::AuthorizeResult { allowed: true, .. }
+    ));
+    let mut xfer_b = client_b.open_stream(BusStreamKind::Transfer).await.unwrap();
+
+    let owner_a1 = TransferOwner::new(&peer_a_id.spki_sha256, sid_a1);
+    let owner_a2 = TransferOwner::new(&peer_a_id.spki_sha256, sid_a2);
+    let owner_b = TransferOwner::new(&peer_b_id.spki_sha256, sid_b);
+
+    // =========================================================================
+    // Part 1: Peer A enqueues ClipboardFile Upload -> Peer B & Session A2 rejected, Peer A succeeds
+    // =========================================================================
+    let tid_up = Uuid::new_v4();
+    clip_a1
+        .send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+            origin_device_id: "peer-a-c11".to_string(),
+            seq: 1,
+            files: vec![ClipboardFileDescriptor {
+                id: "clip-up-1".to_string(),
+                name: "peer_a_paste.bin".to_string(),
+                size_bytes: upload_bytes.len() as u64,
+                is_dir: false,
+                sha256: Some(upload_sha.clone()),
+            }],
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), clip_a1.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq: 1,
+            accepted: true,
+            reason: None,
+        }))
+    ));
+
+    clip_a1
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id: tid_up,
+            descriptor_ids: vec!["clip-up-1".to_string()],
+        }))
+        .await
+        .unwrap();
+    let up_ack_seq = ClipboardMessage::file_request_ack_seq(tid_up);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), clip_a1.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == up_ack_seq
+    ));
+
+    assert!(host_transfer.manager.get_item_for_owner(&owner_a1, tid_up).is_some());
+    assert!(host_transfer.manager.get_item_for_owner(&owner_a2, tid_up).is_none());
+    assert!(host_transfer.manager.get_item_for_owner(&owner_b, tid_up).is_none());
+
+    // 1a. Peer B (different SPKI + session) tries StartUpload claiming tid_up -> REJECTED!
+    xfer_b
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_up,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "peer_a_paste.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: upload_bytes.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_b).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if transfer_id == tid_up && r.contains("权限不足")
+    ));
+
+    // 1b. Session A2 (SAME SPKI, DIFFERENT session_id) tries StartUpload claiming tid_up -> REJECTED!
+    xfer_a2
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_up,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "peer_a_paste.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: upload_bytes.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a2).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if transfer_id == tid_up && r.contains("权限不足")
+    ));
+
+    // 1c. Peer B tries StartDownload claiming tid_up -> REJECTED!
+    xfer_b
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_up,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "peer_a_paste.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_b).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if transfer_id == tid_up && r.contains("权限不足")
+    ));
+
+    // 1d. Peer A1 with mismatched direction, mismatched file_name, or mismatched source_kind -> REJECTED!
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_up,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "peer_a_paste.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_up
+    ));
+
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_up,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "hijacked_other_name.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: upload_bytes.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_up
+    ));
+
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_up,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "peer_a_paste.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: upload_bytes.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Rename,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_up
+    ));
+
+    // Pending record MUST remain completely intact for legitimate Peer A1!
+    assert_eq!(
+        host_transfer.manager.get_item(tid_up).unwrap().state,
+        TransferState::Pending
+    );
+
+    // 1e. Legitimate Peer A1 with matching (session_id, peer_spki_sha256) and metadata completes cleanly!
+    let ctrl_a_mgr = TransferManager::with_root(peer_a_root.path());
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let uploaded = ctrl_a_mgr
+        .upload_file(
+            &mut xfer_a1,
+            TransferRequest {
+                transfer_id: tid_up,
+                direction: TransferDirection::Upload,
+                source_kind: TransferSourceKind::ClipboardFile,
+                local_path: upload_src.to_string_lossy().into_owned(),
+                remote_dir: "clipboard".to_string(),
+                conflict_policy: ConflictPolicy::Overwrite,
+            },
+            &mut cancel_rx,
+        )
+        .await
+        .expect("Peer A1 legitimate ClipboardFile upload must succeed");
+    assert_eq!(uploaded.state, TransferState::Completed);
+    assert_eq!(uploaded.sha256.as_deref(), Some(upload_sha.as_str()));
+    assert_eq!(
+        compute_file_sha256(&host_root.path().join("clipboard").join("peer_a_paste.bin"))
+            .await
+            .unwrap(),
+        upload_sha
+    );
+
+    // =========================================================================
+    // Part 2: Host offers local ClipboardFile to Peer A1 -> Peer B & A2 StartDownload rejected, A1 succeeds
+    // =========================================================================
+    let clip_owner_a1 = ClipboardSessionKey::new(&peer_a_id.spki_sha256, sid_a1);
+    host_clipboard
+        .register_local_file_offer(
+            &clip_owner_a1,
+            ClipboardFileDescriptor {
+                id: "host-dl-1".to_string(),
+                name: "host_shared.bin".to_string(),
+                size_bytes: download_bytes.len() as u64,
+                is_dir: false,
+                sha256: Some(download_sha.clone()),
+            },
+            host_offer_file.to_string_lossy().into_owned(),
+        )
+        .expect("register local host file offer for Peer A1");
+
+    let tid_dl = Uuid::new_v4();
+    clip_a1
+        .send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+            transfer_id: tid_dl,
+            descriptor_ids: vec!["host-dl-1".to_string()],
+        }))
+        .await
+        .unwrap();
+    let dl_ack_seq = ClipboardMessage::file_request_ack_seq(tid_dl);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), clip_a1.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == dl_ack_seq
+    ));
+
+    assert!(host_transfer.manager.get_item_for_owner(&owner_a1, tid_dl).is_some());
+    assert!(host_transfer.manager.get_item_for_owner(&owner_a2, tid_dl).is_none());
+    assert!(host_transfer.manager.get_item_for_owner(&owner_b, tid_dl).is_none());
+
+    // 2a. Peer B attempts StartDownload claiming Peer A1's tid_dl -> REJECTED!
+    xfer_b
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "host_shared.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_b).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if transfer_id == tid_dl && r.contains("权限不足")
+    ));
+
+    // 2b. Session A2 (SAME SPKI, DIFFERENT session_id) attempts StartDownload -> REJECTED!
+    xfer_a2
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "host_shared.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a2).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            reason: Some(ref r),
+            ..
+        } if transfer_id == tid_dl && r.contains("权限不足")
+    ));
+
+    // 2c. Peer A1 mismatched direction (StartUpload) or mismatched filename -> REJECTED!
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "host_shared.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 16,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_dl
+    ));
+
+    xfer_a1
+        .send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid_dl,
+            direction: TransferDirection::Download,
+            source_kind: TransferSourceKind::ClipboardFile,
+            file_name: "peer_a_paste.bin".to_string(),
+            remote_dir: "clipboard".to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_transfer_msg(&mut xfer_a1).await,
+        TransferMessage::Accept {
+            transfer_id,
+            accepted: false,
+            ..
+        } if transfer_id == tid_dl
+    ));
+
+    // 2d. Legitimate Peer A1 downloads host_shared.bin cleanly with verified SHA-256!
+    let downloaded = ctrl_a_mgr
+        .download_file(
+            &mut xfer_a1,
+            TransferRequest {
+                transfer_id: tid_dl,
+                direction: TransferDirection::Download,
+                source_kind: TransferSourceKind::ClipboardFile,
+                local_path: "downloads/host_shared.bin".to_string(),
+                remote_dir: "clipboard".to_string(),
+                conflict_policy: ConflictPolicy::Overwrite,
+            },
+            "host_shared.bin",
+            &mut cancel_rx,
+        )
+        .await
+        .expect("Peer A1 legitimate ClipboardFile download must succeed");
+    assert_eq!(downloaded.state, TransferState::Completed);
+    assert_eq!(downloaded.sha256.as_deref(), Some(download_sha.as_str()));
+    assert_eq!(
+        compute_file_sha256(&peer_a_root.path().join("downloads").join("host_shared.bin"))
+            .await
+            .unwrap(),
+        download_sha
+    );
+
+    server_handle.shutdown();
+}

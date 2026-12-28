@@ -40,8 +40,9 @@ use crate::{
         },
         bus::{BusServerHandle, LiveAuthorizedBusSession},
         p2p_relay::{
-            format_lprelay_handshake, resolve_relay_url_against_control_base, P2pRelayConfig,
-            P2pRelayTransport, RelayEndpoint, RelayHostTunnel, RelayTicketProvider,
+            format_lprelay_handshake, resolve_and_verify_controller_relay_url,
+            resolve_and_verify_trusted_relay_url, P2pRelayConfig, P2pRelayTransport, RelayEndpoint,
+            RelayHostTunnel, RelayTicketProvider,
         },
         tls::{generate_self_signed_identity, BusTlsServerConfig},
         transport::UnifiedRouteSelector,
@@ -105,6 +106,10 @@ pub struct EngineConfig {
     pub relay_transport: Option<Arc<dyn TransportLayer>>,
     /// Optional custom [`RelayTicketProvider`] used when constructing the default [`P2pRelayTransport`].
     pub relay_ticket_provider: Option<Arc<dyn RelayTicketProvider>>,
+    /// Explicit allowlist of additional trusted relay origins (e.g. `wss://relay.linkpulse.dev:8443`)
+    /// accepted alongside the configured Control Server origin when dialing host/controller relay
+    /// tunnels (N10). Empty by default so ONLY the configured Control Server origin is trusted.
+    pub allowed_relay_origins: Vec<String>,
     /// Optional custom [`BusinessRegistry`] for the unified `:48191` bus listener
     /// (defaults to [`crate::business::build_default_registry`]).
     pub business_registry: Option<Arc<BusinessRegistry>>,
@@ -136,6 +141,7 @@ impl fmt::Debug for EngineConfig {
             .field("has_secret_vault", &self.secret_vault.is_some())
             .field("has_relay_transport", &self.relay_transport.is_some())
             .field("has_relay_ticket_provider", &self.relay_ticket_provider.is_some())
+            .field("allowed_relay_origins", &self.allowed_relay_origins)
             .field("has_custom_business_registry", &self.business_registry.is_some())
             .field("has_transfer_sink", &self.transfer_sink.is_some())
             .finish()
@@ -167,6 +173,7 @@ impl EngineConfig {
             secret_vault: None,
             relay_transport: None,
             relay_ticket_provider: None,
+            allowed_relay_origins: Vec::new(),
             business_registry: None,
             transfer_sink: None,
         }
@@ -181,6 +188,12 @@ impl EngineConfig {
     /// Configures a custom [`RelayTicketProvider`] for the built-in [`P2pRelayTransport`] fallback.
     pub fn with_relay_ticket_provider(mut self, provider: Arc<dyn RelayTicketProvider>) -> Self {
         self.relay_ticket_provider = Some(provider);
+        self
+    }
+
+    /// Configures additional explicitly trusted relay origins alongside the Control Server origin (N10).
+    pub fn with_allowed_relay_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_relay_origins = origins;
         self
     }
 
@@ -459,6 +472,7 @@ struct RelaySessionContext {
 /// (`POST /api/v1/relay/ticket`) whenever authenticated.
 struct ControlServerEngineRelayTicketProvider {
     shared: Arc<RwLock<SharedState>>,
+    allowed_relay_origins: Vec<String>,
     http: reqwest::Client,
     http_no_proxy: reqwest::Client,
     session_contexts: RwLock<HashMap<String, RelaySessionContext>>,
@@ -467,12 +481,13 @@ struct ControlServerEngineRelayTicketProvider {
 impl fmt::Debug for ControlServerEngineRelayTicketProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ControlServerEngineRelayTicketProvider")
+            .field("allowed_relay_origins", &self.allowed_relay_origins)
             .finish()
     }
 }
 
 impl ControlServerEngineRelayTicketProvider {
-    fn new(shared: Arc<RwLock<SharedState>>) -> Self {
+    fn new(shared: Arc<RwLock<SharedState>>, allowed_relay_origins: Vec<String>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -484,6 +499,7 @@ impl ControlServerEngineRelayTicketProvider {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             shared,
+            allowed_relay_origins,
             http,
             http_no_proxy,
             session_contexts: RwLock::new(HashMap::new()),
@@ -624,9 +640,16 @@ impl RelayTicketProvider for ControlServerEngineRelayTicketProvider {
             )));
         }
 
-        let ticket = resp.json::<RelayTicket>().await.map_err(|err| {
+        let mut ticket = resp.json::<RelayTicket>().await.map_err(|err| {
             TransportError::DialFailed(format!("解析控制服务器中转票据失败: {err}"))
         })?;
+        // N10: Resolve relative relay paths and enforce trusted origin pinning fail-closed BEFORE
+        // returning the ticket to the controller relay bridge.
+        ticket.relay_url = resolve_and_verify_controller_relay_url(
+            &ticket.relay_url,
+            &base_url,
+            &self.allowed_relay_origins,
+        )?;
         Ok(Some(ticket))
     }
 
@@ -655,6 +678,8 @@ pub struct LinkPulseEngine {
     session_authority: Arc<DefaultSessionAuthority>,
     route_selector: RwLock<Arc<UnifiedRouteSelector>>,
     default_relay_ticket_provider: Arc<ControlServerEngineRelayTicketProvider>,
+    default_relay_transport: Arc<P2pRelayTransport>,
+    allowed_relay_origins: Vec<String>,
     shared: Arc<RwLock<SharedState>>,
     discovery: Option<Arc<LanDiscovery>>,
     lan_pair_server: Option<Arc<LanPairingServer>>,
@@ -1026,21 +1051,31 @@ impl LinkPulseEngine {
             }
         }
 
-        let default_relay_ticket_provider =
-            Arc::new(ControlServerEngineRelayTicketProvider::new(Arc::clone(&shared)));
+        let allowed_relay_origins = config.allowed_relay_origins.clone();
+        let initial_server_url = shared
+            .read()
+            .expect("shared state poisoned")
+            .persisted
+            .server_url
+            .clone();
+        let default_relay_ticket_provider = Arc::new(ControlServerEngineRelayTicketProvider::new(
+            Arc::clone(&shared),
+            allowed_relay_origins.clone(),
+        ));
+        let default_relay_provider: Arc<dyn RelayTicketProvider> = match config.relay_ticket_provider
+        {
+            Some(custom_provider) => custom_provider,
+            None => Arc::clone(&default_relay_ticket_provider) as Arc<dyn RelayTicketProvider>,
+        };
+        let default_relay_transport = Arc::new(
+            P2pRelayTransport::new(P2pRelayConfig::default())
+                .with_ticket_provider(default_relay_provider)
+                .with_trusted_server_url(initial_server_url)
+                .with_allowed_relay_origins(allowed_relay_origins.clone()),
+        );
         let fallback_transport: Arc<dyn TransportLayer> = match config.relay_transport {
             Some(custom) => custom,
-            None => {
-                let provider: Arc<dyn RelayTicketProvider> = match config.relay_ticket_provider {
-                    Some(custom_provider) => custom_provider,
-                    None => Arc::clone(&default_relay_ticket_provider)
-                        as Arc<dyn RelayTicketProvider>,
-                };
-                Arc::new(
-                    P2pRelayTransport::new(P2pRelayConfig::default())
-                        .with_ticket_provider(provider),
-                )
-            }
+            None => Arc::clone(&default_relay_transport) as Arc<dyn TransportLayer>,
         };
         let route_selector = RwLock::new(Arc::new(UnifiedRouteSelector::with_fallback(
             fallback_transport,
@@ -1055,6 +1090,8 @@ impl LinkPulseEngine {
             session_authority,
             route_selector,
             default_relay_ticket_provider,
+            default_relay_transport,
+            allowed_relay_origins,
             shared,
             discovery,
             lan_pair_server,
@@ -1129,18 +1166,22 @@ impl LinkPulseEngine {
         self.set_relay_transport(Some(transport));
     }
 
+    /// Returns the configured explicit allowlist of additional trusted relay origins (N10).
+    pub fn allowed_relay_origins(&self) -> &[String] {
+        &self.allowed_relay_origins
+    }
+
     /// Replaces or clears the relay fallback [`TransportLayer`] on this engine's
     /// [`UnifiedRouteSelector`]. Passing `None` restores the built-in Control Server
     /// [`P2pRelayTransport`] fallback.
     pub fn set_relay_transport(&self, transport: Option<Arc<dyn TransportLayer>>) {
         let fallback: Arc<dyn TransportLayer> = match transport {
             Some(custom) => custom,
-            None => Arc::new(
-                P2pRelayTransport::new(P2pRelayConfig::default()).with_ticket_provider(
-                    Arc::clone(&self.default_relay_ticket_provider)
-                        as Arc<dyn RelayTicketProvider>,
-                ),
-            ),
+            None => {
+                self.default_relay_transport
+                    .set_trusted_server_url(Some(self.server_url()));
+                Arc::clone(&self.default_relay_transport) as Arc<dyn TransportLayer>
+            }
         };
         let mut guard = self
             .route_selector
@@ -1289,8 +1330,15 @@ impl LinkPulseEngine {
             ));
         }
 
-        let resolved_url = resolve_relay_url_against_control_base(&ticket.relay_url, &server_url)
-            .map_err(|err| CoreError::Transport(err.to_string()))?;
+        // N10: Strictly resolve relative relay paths against `server_url` and enforce origin
+        // pinning + anti-downgrade against `server_url` / `self.allowed_relay_origins` BEFORE
+        // spawning `RelayHostTunnel::connect` (zero outbound dial on untrusted relay endpoints!).
+        let resolved_url = resolve_and_verify_trusted_relay_url(
+            &ticket.relay_url,
+            &server_url,
+            &self.allowed_relay_origins,
+        )
+        .map_err(|err| CoreError::Transport(err.to_string()))?;
         match RelayEndpoint::parse(&resolved_url)
             .map_err(|err| CoreError::Transport(err.to_string()))?
         {
@@ -1660,6 +1708,8 @@ impl LinkPulseEngine {
             self.cancel_all_relay_host_tunnels();
             self.stop_signaling().await;
             self.default_relay_ticket_provider.clear_session_contexts();
+            self.default_relay_transport
+                .set_trusted_server_url(Some(self.server_url()));
             if let Some(ref dir) = self.default_account_directory {
                 dir.clear_credentials();
                 if let Ok(client) = ControlClient::new(&self.server_url()) {

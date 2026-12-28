@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaph
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::foundation::tls::{normalize_spki_sha256, verify_spki_sha256_constant_time};
 use crate::foundation::{
     BusStream, BusinessContext, BusinessModule, FoundationError, TokenBucketLimiter, TransferSink,
 };
@@ -2238,17 +2239,40 @@ pub struct TransferOwner {
 
 impl TransferOwner {
     pub fn new(owner_spki_sha256: impl Into<String>, session_id: Uuid) -> Self {
+        let raw = owner_spki_sha256.into();
+        let normalized = normalize_spki_sha256(&raw).unwrap_or_else(|_| raw.trim().to_string());
         Self {
-            owner_spki_sha256: owner_spki_sha256.into(),
+            owner_spki_sha256: normalized,
             session_id,
         }
     }
 
-    pub fn from_context(ctx: &BusinessContext) -> Self {
-        Self {
-            owner_spki_sha256: ctx.peer_spki_sha256.clone(),
-            session_id: ctx.session_id,
+    /// Strictly validates and constructs a canonical authenticated owner bound to
+    /// `(session_id, normalized peer_spki_sha256)` (C11).
+    pub fn try_new(owner_spki_sha256: &str, session_id: Uuid) -> Result<Self, FoundationError> {
+        if session_id.is_nil() {
+            return Err(FoundationError::InvalidInput(
+                "session_id 不能为全零 UUID".to_string(),
+            ));
         }
+        let normalized = normalize_spki_sha256(owner_spki_sha256)?;
+        Ok(Self {
+            owner_spki_sha256: normalized,
+            session_id,
+        })
+    }
+
+    pub fn from_context(ctx: &BusinessContext) -> Self {
+        Self::new(&ctx.peer_spki_sha256, ctx.session_id)
+    }
+
+    /// Constant-time authenticated ownership check comparing both exact `session_id` and
+    /// constant-time SPKI SHA-256 equality (C11).
+    pub fn matches(&self, other: &Self) -> bool {
+        if self.session_id != other.session_id {
+            return false;
+        }
+        verify_spki_sha256_constant_time(&self.owner_spki_sha256, &other.owner_spki_sha256)
     }
 }
 
@@ -2736,7 +2760,7 @@ impl ManagerState {
         self.restart_resume_grants
             .get(&transfer_id)
             .map(|grant| {
-                grant.owner_spki_sha256 == owner_spki_sha256
+                verify_spki_sha256_constant_time(&grant.owner_spki_sha256, owner_spki_sha256)
                     && grant.original_session_id == original_session_id
                     && grant.new_session_id == new_session_id
             })
@@ -2757,7 +2781,7 @@ impl ManagerState {
             .restart_resume_grants
             .get(&transfer_id)
             .map(|grant| {
-                grant.owner_spki_sha256 == owner_spki_sha256
+                verify_spki_sha256_constant_time(&grant.owner_spki_sha256, owner_spki_sha256)
                     && grant.original_session_id == original_session_id
                     && grant.new_session_id == new_session_id
             })
@@ -3091,11 +3115,7 @@ impl TransferManager {
                 "transfer_id 不能为空 UUID".to_string(),
             ));
         }
-        if owner_spki_sha256.trim().is_empty() {
-            return Err(FoundationError::InvalidInput(
-                "owner_spki_sha256 不能为空".to_string(),
-            ));
-        }
+        let normalized_spki = normalize_spki_sha256(owner_spki_sha256)?;
         if original_session_id.is_nil() || new_session_id.is_nil() {
             return Err(FoundationError::InvalidInput(
                 "original_session_id 与 new_session_id 均不能为空 UUID".to_string(),
@@ -3120,8 +3140,10 @@ impl TransferManager {
                     )));
                 }
                 if let Some(ref existing_owner) = existing.owner {
-                    if existing_owner.owner_spki_sha256 != owner_spki_sha256
-                        || existing_owner.session_id != original_session_id
+                    if !verify_spki_sha256_constant_time(
+                        &existing_owner.owner_spki_sha256,
+                        &normalized_spki,
+                    ) || existing_owner.session_id != original_session_id
                     {
                         return Err(FoundationError::Unauthorized(format!(
                             "重启续传授权失败：传输任务 {transfer_id} 的原所有权或会话标识不匹配"
@@ -3157,7 +3179,7 @@ impl TransferManager {
                 "持久化暂存记录 {transfer_id} 方向不是 Upload，拒绝授权"
             )));
         }
-        if persisted.owner_spki_sha256 != owner_spki_sha256
+        if !verify_spki_sha256_constant_time(&persisted.owner_spki_sha256, &normalized_spki)
             || persisted.session_id != original_session_id
         {
             return Err(FoundationError::Unauthorized(format!(
@@ -3184,7 +3206,7 @@ impl TransferManager {
         guard.restart_resume_grants.insert(
             transfer_id,
             RestartResumeGrant {
-                owner_spki_sha256: owner_spki_sha256.to_string(),
+                owner_spki_sha256: normalized_spki,
                 original_session_id,
                 new_session_id,
                 granted_at: now,
@@ -3266,7 +3288,7 @@ impl TransferManager {
             .order
             .iter()
             .filter_map(|id| guard.entries.get(id))
-            .filter(|entry| entry.owner.as_ref() == Some(owner))
+            .filter(|entry| entry.owner.as_ref().is_some_and(|o| o.matches(owner)))
             .map(|entry| entry.item.clone())
             .collect()
     }
@@ -3301,7 +3323,7 @@ impl TransferManager {
     ) -> Option<TransferItem> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entries.get(&transfer_id)?;
-        if entry.owner.as_ref() == Some(owner) {
+        if entry.owner.as_ref().is_some_and(|o| o.matches(owner)) {
             Some(entry.item.clone())
         } else {
             None
@@ -3350,7 +3372,7 @@ impl TransferManager {
                     FoundationError::InvalidInput(format!("未找到传输任务: {transfer_id}"))
                 })?;
                 if let Some(owner) = required_owner {
-                    if entry.owner.as_ref() != Some(owner) {
+                    if !entry.owner.as_ref().is_some_and(|o| o.matches(owner)) {
                         return Err(FoundationError::Unauthorized(format!(
                             "权限不足：无法暂停其他会话或对等端的传输任务 ({transfer_id})"
                         )));
@@ -3428,7 +3450,7 @@ impl TransferManager {
                 FoundationError::InvalidInput(format!("未找到传输任务: {transfer_id}"))
             })?;
             if let Some(owner) = required_owner {
-                if entry.owner.as_ref() != Some(owner) {
+                if !entry.owner.as_ref().is_some_and(|o| o.matches(owner)) {
                     return Err(FoundationError::Unauthorized(format!(
                         "权限不足：无法恢复其他会话或对等端的传输任务 ({transfer_id})"
                     )));
@@ -3496,7 +3518,7 @@ impl TransferManager {
                     FoundationError::InvalidInput(format!("未找到传输任务: {transfer_id}"))
                 })?;
                 if let Some(owner) = required_owner {
-                    if entry.owner.as_ref() != Some(owner) {
+                    if !entry.owner.as_ref().is_some_and(|o| o.matches(owner)) {
                         return Err(FoundationError::Unauthorized(format!(
                             "权限不足：无法取消其他会话或对等端的传输任务 ({transfer_id})"
                         )));
@@ -3598,18 +3620,22 @@ impl TransferManager {
                 if let Some(existing) = guard.entries.get(&id) {
                     if let Some(ref req_owner) = owner {
                         if let Some(ref existing_owner) = existing.owner {
-                            if existing_owner != req_owner {
+                            if !existing_owner.matches(req_owner) {
                                 let authorized_rebind = is_resume
                                     && rebind_from_session == Some(existing_owner.session_id)
-                                    && existing_owner.owner_spki_sha256
-                                        == req_owner.owner_spki_sha256
+                                    && verify_spki_sha256_constant_time(
+                                        &existing_owner.owner_spki_sha256,
+                                        &req_owner.owner_spki_sha256,
+                                    )
                                     && guard
                                         .restart_resume_grants
                                         .get(&id)
                                         .map(|g| {
-                                            g.owner_spki_sha256 == req_owner.owner_spki_sha256
-                                                && g.original_session_id
-                                                    == existing_owner.session_id
+                                            verify_spki_sha256_constant_time(
+                                                &g.owner_spki_sha256,
+                                                &req_owner.owner_spki_sha256,
+                                            ) && g.original_session_id
+                                                == existing_owner.session_id
                                                 && g.new_session_id == req_owner.session_id
                                         })
                                         .unwrap_or(false);
@@ -3644,10 +3670,26 @@ impl TransferManager {
                                 "续传元数据或冲突策略与原始传输任务 {id} 不一致"
                             )));
                         }
-                    } else if existing.item.state != TransferState::Pending {
-                        return Err(FoundationError::InvalidInput(format!(
-                            "传输任务 ID 已存在且不可重复启动: {id}"
-                        )));
+                    } else {
+                        if existing.item.state != TransferState::Pending {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "传输任务 ID 已存在且不可重复启动: {id}"
+                            )));
+                        }
+                        if existing.item.source_kind == TransferSourceKind::ClipboardFile
+                            && item.source_kind != TransferSourceKind::ClipboardFile
+                        {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "传输任务 {id} 来源类型与待执行剪贴板队列记录不匹配"
+                            )));
+                        }
+                        if !existing.original_file_name.is_empty()
+                            && existing.original_file_name != original_file_name
+                        {
+                            return Err(FoundationError::InvalidInput(format!(
+                                "传输任务 {id} 文件名与待执行队列记录不匹配"
+                            )));
+                        }
                     }
                 }
 
@@ -3808,8 +3850,10 @@ impl TransferManager {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.entries.get_mut(&transfer_id) {
             // NEVER let an unauthorized caller overwrite or mark another owner's live entry!
-            if existing.owner.is_some() && existing.owner != owner {
-                return;
+            if let Some(ref existing_owner) = existing.owner {
+                if !owner.as_ref().is_some_and(|o| existing_owner.matches(o)) {
+                    return;
+                }
             }
             if existing.item.state == TransferState::Active
                 || existing.item.state == TransferState::Paused
@@ -3965,19 +4009,23 @@ impl TransferManager {
         let Some(entry) = guard.entries.get(&transfer_id) else {
             return Ok(None);
         };
-        let rebind_from_session = if entry.owner.as_ref() == Some(owner) {
+        let rebind_from_session = if entry.owner.as_ref().is_some_and(|o| o.matches(owner)) {
             None
         } else if let Some(ref existing_owner) = entry.owner {
-            let grant_matches = existing_owner.owner_spki_sha256 == owner.owner_spki_sha256
-                && guard
-                    .restart_resume_grants
-                    .get(&transfer_id)
-                    .map(|g| {
-                        g.owner_spki_sha256 == owner.owner_spki_sha256
-                            && g.original_session_id == existing_owner.session_id
-                            && g.new_session_id == owner.session_id
-                    })
-                    .unwrap_or(false);
+            let grant_matches = verify_spki_sha256_constant_time(
+                &existing_owner.owner_spki_sha256,
+                &owner.owner_spki_sha256,
+            ) && guard
+                .restart_resume_grants
+                .get(&transfer_id)
+                .map(|g| {
+                    verify_spki_sha256_constant_time(
+                        &g.owner_spki_sha256,
+                        &owner.owner_spki_sha256,
+                    ) && g.original_session_id == existing_owner.session_id
+                        && g.new_session_id == owner.session_id
+                })
+                .unwrap_or(false);
             if grant_matches {
                 Some(existing_owner.session_id)
             } else {
@@ -4030,11 +4078,13 @@ impl TransferManager {
         owner: &TransferOwner,
         transfer_id: Uuid,
         direction: TransferDirection,
+        source_kind: TransferSourceKind,
+        clean_name: &str,
     ) -> Result<(), FoundationError> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.entries.get(&transfer_id) {
             if let Some(ref existing_owner) = existing.owner {
-                if existing_owner != owner {
+                if !existing_owner.matches(owner) {
                     return Err(FoundationError::Unauthorized(format!(
                         "权限不足：传输任务 {transfer_id} 归属于其他会话或对等端"
                     )));
@@ -4042,13 +4092,27 @@ impl TransferManager {
             }
             if existing.item.direction != direction {
                 return Err(FoundationError::InvalidInput(format!(
-                    "传输任务 {transfer_id} 方向冲突"
+                    "传输任务 {transfer_id} 方向冲突（预期 {:?}，收到 {:?}）",
+                    existing.item.direction, direction
                 )));
             }
             if existing.item.state != TransferState::Pending {
                 return Err(FoundationError::InvalidInput(format!(
                     "传输任务 {transfer_id} 已存在（当前状态 {:?}），禁止覆盖启动",
                     existing.item.state
+                )));
+            }
+            if existing.item.source_kind == TransferSourceKind::ClipboardFile
+                && source_kind != TransferSourceKind::ClipboardFile
+            {
+                return Err(FoundationError::InvalidInput(format!(
+                    "传输任务 {transfer_id} 来源类型与待执行剪贴板队列记录不匹配"
+                )));
+            }
+            if !existing.original_file_name.is_empty() && existing.original_file_name != clean_name {
+                return Err(FoundationError::InvalidInput(format!(
+                    "传输任务 {transfer_id} 文件名与待执行队列记录不匹配（预期 {}，收到 {}）",
+                    existing.original_file_name, clean_name
                 )));
             }
         }
@@ -5320,9 +5384,12 @@ impl TransferManager {
     }
 }
 
-#[async_trait]
-impl TransferSink for TransferManager {
-    async fn enqueue(&self, req: TransferRequest) -> Result<TransferItem, FoundationError> {
+impl TransferManager {
+    async fn enqueue_with_owner(
+        &self,
+        req: TransferRequest,
+        owner: Option<TransferOwner>,
+    ) -> Result<TransferItem, FoundationError> {
         let local_trimmed = req.local_path.trim();
         if local_trimmed.is_empty() {
             return Err(FoundationError::InvalidInput(
@@ -5388,7 +5455,7 @@ impl TransferSink for TransferManager {
             req.transfer_id,
             ManagedEntry {
                 item: item.clone(),
-                owner: None,
+                owner,
                 original_file_name: file_name,
                 original_remote_dir: clean_remote_dir,
                 original_total_bytes: total_bytes,
@@ -5400,6 +5467,23 @@ impl TransferSink for TransferManager {
             },
         );
         Ok(item)
+    }
+}
+
+#[async_trait]
+impl TransferSink for TransferManager {
+    async fn enqueue(&self, req: TransferRequest) -> Result<TransferItem, FoundationError> {
+        self.enqueue_with_owner(req, None).await
+    }
+
+    async fn enqueue_for_session(
+        &self,
+        req: TransferRequest,
+        session_id: Uuid,
+        peer_spki_sha256: &str,
+    ) -> Result<TransferItem, FoundationError> {
+        let owner = TransferOwner::try_new(peer_spki_sha256, session_id)?;
+        self.enqueue_with_owner(req, Some(owner)).await
     }
 }
 
@@ -5590,6 +5674,8 @@ impl FileTransferModule {
                 &caller_owner,
                 transfer_id,
                 TransferDirection::Upload,
+                source_kind,
+                &clean_name,
             ) {
                 send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
                 return;
@@ -5737,7 +5823,10 @@ impl FileTransferModule {
                     return;
                 };
                 if persisted.transfer_id != transfer_id
-                    || persisted.owner_spki_sha256 != caller_owner.owner_spki_sha256
+                    || !verify_spki_sha256_constant_time(
+                        &persisted.owner_spki_sha256,
+                        &caller_owner.owner_spki_sha256,
+                    )
                     || persisted.direction != TransferDirection::Upload
                     || persisted.file_name != clean_name
                     || persisted.remote_dir != normalized_remote_dir
@@ -6158,16 +6247,18 @@ impl FileTransferModule {
         self.manager.expire_paused_transfers();
 
         // Check ownership / duplicate / resume validity BEFORE acquiring permit or opening file.
-        let resume_check: Result<bool, String> = {
+        let resume_check: Result<bool, FoundationError> = {
             let guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.entries.get(&transfer_id) {
                 if let Some(ref existing_owner) = existing.owner {
-                    if existing_owner != &caller_owner {
-                        Err(format!(
+                    if !existing_owner.matches(&caller_owner) {
+                        Err(FoundationError::Unauthorized(format!(
                             "权限不足：下载任务 {transfer_id} 归属于其他会话或对等端"
-                        ))
+                        )))
                     } else if existing.item.direction != TransferDirection::Download {
-                        Err(format!("传输任务 {transfer_id} 方向不匹配"))
+                        Err(FoundationError::InvalidInput(format!(
+                            "传输任务 {transfer_id} 方向不匹配"
+                        )))
                     } else {
                         match existing.item.state {
                             TransferState::Paused => {
@@ -6175,19 +6266,40 @@ impl FileTransferModule {
                                     || existing.original_remote_dir != normalized_remote_dir
                                     || existing.item.conflict_policy != conflict_policy
                                 {
-                                    Err("下载续传目标或冲突策略与原始任务不一致".to_string())
+                                    Err(FoundationError::InvalidInput(
+                                        "下载续传目标或冲突策略与原始任务不一致".to_string(),
+                                    ))
                                 } else {
                                     Ok(true)
                                 }
                             }
-                            TransferState::Pending => Ok(false),
-                            other => Err(format!(
+                            TransferState::Pending => {
+                                if existing.item.source_kind == TransferSourceKind::ClipboardFile
+                                    && source_kind != TransferSourceKind::ClipboardFile
+                                {
+                                    Err(FoundationError::InvalidInput(format!(
+                                        "下载任务 {transfer_id} 来源类型与待执行剪贴板队列记录不匹配"
+                                    )))
+                                } else if !existing.original_file_name.is_empty()
+                                    && existing.original_file_name != clean_name
+                                {
+                                    Err(FoundationError::InvalidInput(format!(
+                                        "下载任务 {transfer_id} 文件名与待执行队列记录不匹配（预期 {}，收到 {}）",
+                                        existing.original_file_name, clean_name
+                                    )))
+                                } else {
+                                    Ok(false)
+                                }
+                            }
+                            other => Err(FoundationError::InvalidInput(format!(
                                 "下载任务 {transfer_id} 当前状态 {other:?} 不允许重复启动"
-                            )),
+                            ))),
                         }
                     }
                 } else if existing.item.direction != TransferDirection::Download {
-                    Err(format!("传输任务 {transfer_id} 方向不匹配"))
+                    Err(FoundationError::InvalidInput(format!(
+                        "传输任务 {transfer_id} 方向不匹配"
+                    )))
                 } else {
                     match existing.item.state {
                         TransferState::Paused => {
@@ -6195,15 +6307,34 @@ impl FileTransferModule {
                                 || existing.original_remote_dir != normalized_remote_dir
                                 || existing.item.conflict_policy != conflict_policy
                             {
-                                Err("下载续传目标或冲突策略与原始任务不一致".to_string())
+                                Err(FoundationError::InvalidInput(
+                                    "下载续传目标或冲突策略与原始任务不一致".to_string(),
+                                ))
                             } else {
                                 Ok(true)
                             }
                         }
-                        TransferState::Pending => Ok(false),
-                        other => Err(format!(
+                        TransferState::Pending => {
+                            if existing.item.source_kind == TransferSourceKind::ClipboardFile
+                                && source_kind != TransferSourceKind::ClipboardFile
+                            {
+                                Err(FoundationError::InvalidInput(format!(
+                                    "下载任务 {transfer_id} 来源类型与待执行剪贴板队列记录不匹配"
+                                )))
+                            } else if !existing.original_file_name.is_empty()
+                                && existing.original_file_name != clean_name
+                            {
+                                Err(FoundationError::InvalidInput(format!(
+                                    "下载任务 {transfer_id} 文件名与待执行队列记录不匹配（预期 {}，收到 {}）",
+                                    existing.original_file_name, clean_name
+                                )))
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                        other => Err(FoundationError::InvalidInput(format!(
                             "下载任务 {transfer_id} 当前状态 {other:?} 不允许重复启动"
-                        )),
+                        ))),
                     }
                 }
             } else {
@@ -6212,8 +6343,8 @@ impl FileTransferModule {
         };
         let is_in_memory_resume = match resume_check {
             Ok(v) => v,
-            Err(reason) => {
-                send_accept_rejected(tx, transfer_id, 0, None, reason).await;
+            Err(err) => {
+                send_accept_rejected(tx, transfer_id, 0, None, err.to_string()).await;
                 return;
             }
         };
@@ -6447,7 +6578,7 @@ impl FileTransferModule {
             return;
         };
 
-        if upload.owner != caller_owner {
+        if !upload.owner.matches(&caller_owner) {
             let _ = tx
                 .send(BusFrame::Transfer(TransferMessage::Error {
                     transfer_id,
@@ -6626,7 +6757,7 @@ impl FileTransferModule {
             return Ok(());
         };
 
-        if upload.owner != caller_owner {
+        if !upload.owner.matches(&caller_owner) {
             let _ = tx
                 .send(BusFrame::Transfer(TransferMessage::Error {
                     transfer_id,
@@ -6967,7 +7098,7 @@ impl FileTransferModule {
         let caller_owner = TransferOwner::from_context(ctx);
 
         if let Some(upload) = uploads.get_mut(&transfer_id) {
-            if upload.owner != caller_owner {
+            if !upload.owner.matches(&caller_owner) {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
@@ -7010,7 +7141,7 @@ impl FileTransferModule {
         }
 
         if let Some(dl) = downloads.get(&transfer_id) {
-            if dl.owner != caller_owner {
+            if !dl.owner.matches(&caller_owner) {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
@@ -7073,7 +7204,7 @@ impl FileTransferModule {
         }
 
         if let Some(upload) = uploads.get_mut(&transfer_id) {
-            if upload.owner != caller_owner {
+            if !upload.owner.matches(&caller_owner) {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
@@ -7187,7 +7318,7 @@ impl FileTransferModule {
         }
 
         if let Some(dl) = downloads.get(&transfer_id) {
-            if dl.owner != caller_owner {
+            if !dl.owner.matches(&caller_owner) {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
@@ -7241,7 +7372,7 @@ impl FileTransferModule {
         let caller_owner = TransferOwner::from_context(ctx);
 
         if let Some(upload) = uploads.get(&transfer_id) {
-            if upload.owner != caller_owner {
+            if !upload.owner.matches(&caller_owner) {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,
@@ -7271,7 +7402,7 @@ impl FileTransferModule {
         }
 
         if let Some(dl) = downloads.get(&transfer_id) {
-            if dl.owner != caller_owner {
+            if !dl.owner.matches(&caller_owner) {
                 let _ = tx
                     .send(BusFrame::Transfer(TransferMessage::Error {
                         transfer_id,

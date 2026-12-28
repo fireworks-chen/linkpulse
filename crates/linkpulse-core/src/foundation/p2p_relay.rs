@@ -232,6 +232,7 @@ pub struct ControlClientRelayTicketProvider {
     session_id: RwLock<Option<Uuid>>,
     grant_expires_at: RwLock<Option<DateTime<Utc>>>,
     relay_hint_url: RwLock<Option<String>>,
+    allowed_relay_origins: RwLock<Vec<String>>,
     verify_after_issue: bool,
     last_ticket: RwLock<Option<RelayTicket>>,
 }
@@ -280,6 +281,7 @@ impl ControlClientRelayTicketProvider {
             session_id: RwLock::new(None),
             grant_expires_at: RwLock::new(None),
             relay_hint_url: RwLock::new(None),
+            allowed_relay_origins: RwLock::new(Vec::new()),
             verify_after_issue: true,
             last_ticket: RwLock::new(None),
         })
@@ -342,6 +344,19 @@ impl ControlClientRelayTicketProvider {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(relay_url.into().trim().to_string());
         self
+    }
+
+    /// Configures additional explicitly trusted relay origins alongside the Control Server origin (N10).
+    pub fn with_allowed_relay_origins(self, origins: Vec<String>) -> Self {
+        self.set_allowed_relay_origins(origins);
+        self
+    }
+
+    pub fn set_allowed_relay_origins(&self, origins: Vec<String>) {
+        *self
+            .allowed_relay_origins
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = origins;
     }
 
     pub fn with_verify_after_issue(mut self, verify: bool) -> Self {
@@ -458,16 +473,28 @@ impl ControlClientRelayTicketProvider {
             ));
         }
 
+        // N10: Enforce relay endpoint origin pinning & relative resolution fail-closed BEFORE
+        // ticket verification or any outbound dial. Keep original `ticket.relay_url` intact during
+        // `verify_ticket` so server HMAC verification matches the issued value, then replace it
+        // with the canonical verified URL.
+        let allowed_origins = self
+            .allowed_relay_origins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let verified_relay_url = resolve_and_verify_controller_relay_url(
+            &ticket.relay_url,
+            self.control_client.base_url(),
+            &allowed_origins,
+        )?;
+        let _ = RelayEndpoint::parse(&verified_relay_url)?;
+
         if self.verify_after_issue {
             self.verify_ticket(&ticket, Some(target), Some(session_id))
                 .await?;
         }
 
-        ticket.relay_url = resolve_relay_url_against_control_base(
-            &ticket.relay_url,
-            self.control_client.base_url(),
-        )?;
-        let _ = RelayEndpoint::parse(&ticket.relay_url)?;
+        ticket.relay_url = verified_relay_url;
 
         *self.last_ticket.write().unwrap_or_else(|e| e.into_inner()) = Some(ticket.clone());
         Ok(ticket)
@@ -476,9 +503,10 @@ impl ControlClientRelayTicketProvider {
     /// Derives the default production WebSocket business-bus relay tunnel URL
     /// (`ws(s)://<control_host>/api/v1/relay/tunnel`) from the configured Control Server base URL.
     pub fn default_relay_tunnel_url(&self) -> Result<String, TransportError> {
-        resolve_relay_url_against_control_base(
+        resolve_and_verify_trusted_relay_url(
             "/api/v1/relay/tunnel",
             self.control_client.base_url(),
+            &[],
         )
     }
 
@@ -555,11 +583,22 @@ impl RelayTicketProvider for ControlClientRelayTicketProvider {
             .clone()
             .filter(|s| !s.is_empty())
         {
-            return Some(ConnectionCandidate {
-                candidate_type: CandidateType::Relay,
-                addr: hint,
-                priority: 10,
-            });
+            let allowed_origins = self
+                .allowed_relay_origins
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Ok(verified_hint) = resolve_and_verify_controller_relay_url(
+                &hint,
+                self.control_client.base_url(),
+                &allowed_origins,
+            ) {
+                return Some(ConnectionCandidate {
+                    candidate_type: CandidateType::Relay,
+                    addr: verified_hint,
+                    priority: 10,
+                });
+            }
         }
         None
     }
@@ -883,6 +922,13 @@ pub struct P2pRelayConfig {
     pub controller_spki_sha256: Option<String>,
     /// Upstream connect/handshake timeout used by [`RelayBusBridge`].
     pub relay_dial_timeout: Duration,
+    /// Optional configured Control Server base URL (`http(s)://host[:port]`) used to resolve
+    /// relative `ticket.relay_url` paths and strictly enforce relay origin pinning before
+    /// dialing (N10).
+    pub trusted_server_url: Option<String>,
+    /// Optional explicit allowlist of additional trusted relay origins (e.g.
+    /// `wss://relay.linkpulse.dev:8443`) accepted alongside `trusted_server_url` (N10).
+    pub allowed_relay_origins: Vec<String>,
 }
 
 impl Default for P2pRelayConfig {
@@ -896,6 +942,8 @@ impl Default for P2pRelayConfig {
             expected_server_spki: None,
             controller_spki_sha256: None,
             relay_dial_timeout: DEFAULT_RELAY_DIAL_TIMEOUT,
+            trusted_server_url: None,
+            allowed_relay_origins: Vec::new(),
         }
     }
 }
@@ -914,6 +962,8 @@ impl fmt::Debug for P2pRelayConfig {
             .field("expected_server_spki", &self.expected_server_spki)
             .field("controller_spki_sha256", &self.controller_spki_sha256)
             .field("relay_dial_timeout", &self.relay_dial_timeout)
+            .field("trusted_server_url", &self.trusted_server_url)
+            .field("allowed_relay_origins", &self.allowed_relay_origins)
             .finish()
     }
 }
@@ -930,6 +980,7 @@ impl fmt::Debug for P2pRelayConfig {
 ///    0 Moonlight C patches, 0 7-port loopback media proxies).
 pub struct P2pRelayTransport {
     config: P2pRelayConfig,
+    trusted_server_url: RwLock<Option<String>>,
     last_relay_metrics: Mutex<Option<RelayBridgeMetrics>>,
 }
 
@@ -950,8 +1001,10 @@ impl fmt::Debug for P2pRelayTransport {
 impl P2pRelayTransport {
     /// Creates a new [`P2pRelayTransport`] with the given [`P2pRelayConfig`].
     pub fn new(config: P2pRelayConfig) -> Self {
+        let initial_server_url = config.trusted_server_url.clone();
         Self {
             config,
+            trusted_server_url: RwLock::new(initial_server_url),
             last_relay_metrics: Mutex::new(None),
         }
     }
@@ -1006,6 +1059,32 @@ impl P2pRelayTransport {
     /// Configures the upstream connect/handshake timeout for [`RelayBusBridge`].
     pub fn with_relay_dial_timeout(mut self, timeout: Duration) -> Self {
         self.config.relay_dial_timeout = timeout;
+        self
+    }
+
+    /// Configures the trusted Control Server base URL (`http(s)://host[:port]`) used to resolve
+    /// relative relay paths and pin absolute relay endpoint origins before controller dialing (N10).
+    pub fn with_trusted_server_url(mut self, server_url: impl Into<String>) -> Self {
+        let url = server_url.into();
+        self.config.trusted_server_url = Some(url.clone());
+        *self
+            .trusted_server_url
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(url);
+        self
+    }
+
+    /// Updates the live trusted Control Server base URL enforced during [`Self::prepare_route`].
+    pub fn set_trusted_server_url(&self, server_url: Option<String>) {
+        *self
+            .trusted_server_url
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = server_url;
+    }
+
+    /// Configures additional explicitly allowed relay origins alongside `trusted_server_url` (N10).
+    pub fn with_allowed_relay_origins(mut self, origins: Vec<String>) -> Self {
+        self.config.allowed_relay_origins = origins;
         self
     }
 
@@ -1181,7 +1260,7 @@ impl TransportLayer for P2pRelayTransport {
             };
         };
 
-        let Some(ticket) = provider.acquire_ticket(req).await? else {
+        let Some(mut ticket) = provider.acquire_ticket(req).await? else {
             return Err(TransportError::NoReachableCandidate);
         };
 
@@ -1215,6 +1294,30 @@ impl TransportLayer for P2pRelayTransport {
                 target_device_id = %ticket.target_device_id,
                 "RelayTicket claimed supports_media_direct=true, but P4 enforces honest business-only relay (0 media proxies)"
             );
+        }
+
+        // N10: Resolve relative relay paths and enforce trusted origin pinning BEFORE parsing or
+        // starting the local bridge / dialing upstream!
+        let trusted_server_url = self
+            .trusted_server_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref server_url) = trusted_server_url {
+            ticket.relay_url = resolve_and_verify_controller_relay_url(
+                &ticket.relay_url,
+                server_url,
+                &self.config.allowed_relay_origins,
+            )?;
+        } else if !self.config.allowed_relay_origins.is_empty() {
+            ticket.relay_url = verify_controller_relay_url_against_allowlist_only(
+                &ticket.relay_url,
+                &self.config.allowed_relay_origins,
+            )?;
+        } else if ticket.relay_url.trim().starts_with('/') {
+            return Err(TransportError::DialFailed(
+                "相对中继路径缺少受信任控制服务器地址 (trusted_server_url)，拒绝拨号".to_string(),
+            ));
         }
 
         let endpoint = RelayEndpoint::parse(&ticket.relay_url)?;
@@ -1333,8 +1436,22 @@ impl RelayEndpoint {
                 "中转地址 relay_url 不能为空".to_string(),
             ));
         }
+        if trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace() || c == '\\' || c == '#')
+        {
+            return Err(TransportError::DialFailed(
+                "中转地址 relay_url 包含非法控制字符、空白、反斜杠或片段符".to_string(),
+            ));
+        }
 
         if let Some(rest) = trimmed.strip_prefix("lprelay://") {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.contains('@') {
+                return Err(TransportError::DialFailed(
+                    "中转地址禁止包含 userinfo (@)".to_string(),
+                ));
+            }
             let (host, port) = parse_host_port_authority(rest)?;
             reject_blocked_relay_host(&host)?;
             return Ok(Self::TicketTcp { host, port });
@@ -1352,6 +1469,11 @@ impl RelayEndpoint {
             .or_else(|| trimmed.strip_prefix("wss://"))
         {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.contains('@') {
+                return Err(TransportError::DialFailed(
+                    "WebSocket 中继地址禁止包含 userinfo (@)".to_string(),
+                ));
+            }
             let host = extract_authority_host(authority)?;
             reject_blocked_relay_host(&host)?;
             return Ok(Self::WebSocket {
@@ -1528,9 +1650,593 @@ pub fn build_ws_relay_client_request(
     Ok(ws_req)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrustedOrigin {
+    host: String,
+    is_ipv6: bool,
+    port: u16,
+    is_secure: bool,
+    base_path: String,
+}
+
+impl TrustedOrigin {
+    fn format_authority(&self, default_port: u16) -> String {
+        let host_fmt = if self.is_ipv6 {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_port {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{}", self.port)
+        }
+    }
+
+    fn is_loopback_host(&self) -> bool {
+        if self.host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+fn validate_no_unsafe_url_chars(raw: &str, label: &str) -> Result<(), TransportError> {
+    if raw
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_ascii_whitespace() || c == '\\' || c == '#')
+    {
+        return Err(TransportError::DialFailed(format!(
+            "{label} 包含非法控制字符、空白、反斜杠或片段符"
+        )));
+    }
+    Ok(())
+}
+
+fn canonicalize_url_host(raw_host: &str) -> Result<(String, bool), TransportError> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::DialFailed("中继 URL 缺少主机名".to_string()));
+    }
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| {
+                TransportError::DialFailed(format!("无效的 IPv6 主机格式: {raw_host}"))
+            })?;
+        let ip: Ipv6Addr = inner.parse().map_err(|_| {
+            TransportError::DialFailed(format!("无效的 IPv6 地址: {raw_host}"))
+        })?;
+        reject_blocked_relay_host(&ip.to_string())?;
+        return Ok((ip.to_string(), true));
+    }
+    if trimmed.contains(':') {
+        return Err(TransportError::DialFailed(format!(
+            "主机名包含未加括号的冒号: {raw_host}"
+        )));
+    }
+    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+        reject_blocked_relay_host(&ip.to_string())?;
+        return Ok((ip.to_string(), false));
+    }
+    // Reject IPv4-like non-canonical forms or malformed DNS labels.
+    if trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err(TransportError::DialFailed(format!(
+            "中继 URL 主机名格式非法: {raw_host}"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    reject_blocked_relay_host(&lower)?;
+    Ok((lower, false))
+}
+
+fn parse_authority_host_and_port(
+    authority: &str,
+    default_port: u16,
+) -> Result<(String, bool, u16), TransportError> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::DialFailed(
+            "中继 URL 缺少主机与端口".to_string(),
+        ));
+    }
+    if trimmed.contains('@') {
+        return Err(TransportError::DialFailed(
+            "中继 URL 禁止包含 userinfo (@)".to_string(),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ip_part, tail) = rest.split_once(']').ok_or_else(|| {
+            TransportError::DialFailed(format!("无效的 IPv6 中继地址: {authority}"))
+        })?;
+        let (canonical_host, is_ipv6) = canonicalize_url_host(&format!("[{ip_part}]"))?;
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            let p: u16 = port_str.parse().map_err(|_| {
+                TransportError::DialFailed(format!("中继端口无效: {port_str}"))
+            })?;
+            if p == 0 {
+                return Err(TransportError::DialFailed("中继端口不能为 0".to_string()));
+            }
+            p
+        } else {
+            return Err(TransportError::DialFailed(format!(
+                "无效的 IPv6 端口后缀: {authority}"
+            )));
+        };
+        return Ok((canonical_host, is_ipv6, port));
+    }
+
+    if let Some((host_part, port_str)) = trimmed.rsplit_once(':') {
+        let (canonical_host, is_ipv6) = canonicalize_url_host(host_part)?;
+        let p: u16 = port_str.parse().map_err(|_| {
+            TransportError::DialFailed(format!("中继端口无效: {port_str}"))
+        })?;
+        if p == 0 {
+            return Err(TransportError::DialFailed("中继端口不能为 0".to_string()));
+        }
+        Ok((canonical_host, is_ipv6, p))
+    } else {
+        let (canonical_host, is_ipv6) = canonicalize_url_host(trimmed)?;
+        Ok((canonical_host, is_ipv6, default_port))
+    }
+}
+
+fn parse_trusted_origin(raw: &str, allow_ws_schemes: bool) -> Result<TrustedOrigin, TransportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::DialFailed(
+            "受信任服务器或中继源地址不能为空".to_string(),
+        ));
+    }
+    validate_no_unsafe_url_chars(trimmed, "受信任源地址")?;
+    let (scheme_raw, rest) = trimmed.split_once("://").ok_or_else(|| {
+        TransportError::DialFailed(format!("受信任源地址缺少协议方案: {trimmed}"))
+    })?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (is_secure, default_port) = match scheme.as_str() {
+        "https" => (true, 443u16),
+        "http" => (false, 80u16),
+        "wss" if allow_ws_schemes => (true, 443u16),
+        "ws" if allow_ws_schemes => (false, 80u16),
+        _ => {
+            return Err(TransportError::DialFailed(format!(
+                "不受支持的受信任源协议方案: {scheme_raw}"
+            )));
+        }
+    };
+    if rest.contains('?') {
+        return Err(TransportError::DialFailed(format!(
+            "受信任源地址不应包含查询参数: {trimmed}"
+        )));
+    }
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, is_ipv6, port) = parse_authority_host_and_port(authority, default_port)?;
+    let base_path = raw_path.trim_end_matches('/');
+    if !base_path.is_empty() {
+        if base_path.contains("//")
+            || base_path
+                .split('/')
+                .any(|seg| seg == "." || seg == "..")
+        {
+            return Err(TransportError::DialFailed(format!(
+                "受信任源路径包含非法目录穿越段: {trimmed}"
+            )));
+        }
+    }
+    Ok(TrustedOrigin {
+        host,
+        is_ipv6,
+        port,
+        is_secure,
+        base_path: base_path.to_string(),
+    })
+}
+
+fn has_forbidden_percent_escape(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return true;
+            }
+            let hi = bytes[i + 1].to_ascii_lowercase();
+            let lo = bytes[i + 2].to_ascii_lowercase();
+            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                return true;
+            }
+            // Block encoded `.` (%2e), `/` (%2f), `\` (%5c), NUL (%00), and double-encoding (`%25`).
+            if matches!(
+                (hi, lo),
+                (b'2', b'e') | (b'2', b'f') | (b'5', b'c') | (b'0', b'0') | (b'2', b'5')
+            ) {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn validate_relay_path_and_query(raw_path_and_query: &str) -> Result<String, TransportError> {
+    validate_no_unsafe_url_chars(raw_path_and_query, "中继路径")?;
+    if !raw_path_and_query.starts_with('/') {
+        return Err(TransportError::DialFailed(format!(
+            "中继路径必须以 / 开头: {raw_path_and_query}"
+        )));
+    }
+    if raw_path_and_query.starts_with("//") {
+        return Err(TransportError::DialFailed(format!(
+            "禁止协议相对 URL (//...) 作为中继地址: {raw_path_and_query}"
+        )));
+    }
+
+    let (path_part, query_part) = match raw_path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_path_and_query, None),
+    };
+
+    if path_part.contains("//")
+        || path_part.contains("..")
+        || has_forbidden_percent_escape(path_part)
+    {
+        return Err(TransportError::DialFailed(format!(
+            "中继路径包含非法路径穿越或编码字符: {path_part}"
+        )));
+    }
+    for seg in path_part.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return Err(TransportError::DialFailed(format!(
+                "中继路径禁止包含相对目录穿越段: {path_part}"
+            )));
+        }
+    }
+
+    let allowed_prefix = path_part == "/api/v1/relay/tunnel"
+        || path_part.starts_with("/api/v1/relay/tunnel/")
+        || path_part == "/ws/relay"
+        || path_part.starts_with("/ws/relay/");
+    if !allowed_prefix {
+        return Err(TransportError::DialFailed(format!(
+            "中继路径必须以 /api/v1/relay/tunnel 或 /ws/relay 开头，拒绝: {path_part}"
+        )));
+    }
+
+    match query_part {
+        Some(q) => Ok(format!("{path_part}?{q}")),
+        None => Ok(path_part.to_string()),
+    }
+}
+
+fn parse_allowed_ws_origins(allowed_relay_origins: &[String]) -> Vec<TrustedOrigin> {
+    let mut origins = Vec::new();
+    for raw in allowed_relay_origins {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_trusted_origin(trimmed, true) {
+            Ok(origin) => origins.push(origin),
+            Err(err) => {
+                tracing::warn!(
+                    origin = trimmed,
+                    error = %err,
+                    "Ignoring invalid entry in allowed_relay_origins"
+                );
+            }
+        }
+    }
+    origins
+}
+
+/// Resolves a relative relay path (e.g. `"/api/v1/relay/tunnel"` or `"/ws/relay"`) strictly
+/// against `trusted_server_url`, or verifies an absolute `ws://` / `wss://` relay URL against
+/// `trusted_server_url` and `allowed_relay_origins` BEFORE any outbound socket dial (N10).
+///
+/// Security guarantees:
+/// - Relative paths (`/...`): rejects `//...` protocol-relative URLs, path traversal (`..` and
+///   encoded `%2e`/`%2f`/`%5c`/`%00`), requires `/api/v1/relay/tunnel` or `/ws/relay`, and
+///   resolves strictly against `trusted_server_url` (`https://` -> `wss://`, `http://` -> `ws://`).
+/// - Absolute `ws://` / `wss://` URLs: requires path starting with `/api/v1/relay/tunnel` or
+///   `/ws/relay`, rejects userinfo (`@`), backslashes, fragments, traversal, and blocked proxy
+///   TUN IPs, and STRICTLY requires `(host, effective_port)` AND scheme security (never
+///   downgrading `https://` / `wss://` to cleartext `ws://`) to match EITHER `trusted_server_url`
+///   OR an entry in `allowed_relay_origins`.
+pub fn resolve_and_verify_trusted_relay_url(
+    raw_relay_url: &str,
+    trusted_server_url: &str,
+    allowed_relay_origins: &[String],
+) -> Result<String, TransportError> {
+    let trimmed = raw_relay_url.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::DialFailed(
+            "中转地址 relay_url 不能为空".to_string(),
+        ));
+    }
+    validate_no_unsafe_url_chars(trimmed, "中转地址 relay_url")?;
+
+    let server_origin = parse_trusted_origin(trusted_server_url, false)?;
+
+    // 1. Relative relay path: strictly resolve against `trusted_server_url`.
+    if trimmed.starts_with('/') {
+        let validated_path = validate_relay_path_and_query(trimmed)?;
+        let (ws_scheme, default_port) = if server_origin.is_secure {
+            ("wss", 443u16)
+        } else {
+            ("ws", 80u16)
+        };
+        let authority = server_origin.format_authority(default_port);
+        return Ok(format!(
+            "{ws_scheme}://{authority}{}{validated_path}",
+            server_origin.base_path
+        ));
+    }
+
+    // 2. Absolute WebSocket URL (`ws://` or `wss://`): strictly enforce path + origin + TLS floor.
+    let (scheme_raw, rest) = trimmed.split_once("://").ok_or_else(|| {
+        TransportError::DialFailed(format!(
+            "中继地址必须为相对路径或绝对 ws:// / wss:// URL: {trimmed}"
+        ))
+    })?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (cand_is_secure, default_port) = match scheme.as_str() {
+        "wss" => (true, 443u16),
+        "ws" => (false, 80u16),
+        _ => {
+            return Err(TransportError::DialFailed(format!(
+                "不支持的中继协议方案 ({scheme_raw})，仅允许 ws:// 或 wss://"
+            )));
+        }
+    };
+
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => {
+            return Err(TransportError::DialFailed(format!(
+                "中继 URL 缺少有效路径 (/api/v1/relay/tunnel 或 /ws/relay): {trimmed}"
+            )));
+        }
+    };
+    let (cand_host, cand_is_ipv6, cand_port) =
+        parse_authority_host_and_port(authority, default_port)?;
+    let validated_path = validate_relay_path_and_query(path_and_query)?;
+
+    let mut trusted_origins = Vec::with_capacity(1 + allowed_relay_origins.len());
+    trusted_origins.push(server_origin);
+    trusted_origins.extend(parse_allowed_ws_origins(allowed_relay_origins));
+
+    let mut host_port_matched_but_downgraded = false;
+    let mut origin_allowed = false;
+    for origin in &trusted_origins {
+        if origin.host == cand_host && origin.port == cand_port {
+            if origin.is_secure && !cand_is_secure {
+                host_port_matched_but_downgraded = true;
+            } else {
+                origin_allowed = true;
+                break;
+            }
+        }
+    }
+
+    if !origin_allowed {
+        if host_port_matched_but_downgraded {
+            return Err(TransportError::DialFailed(format!(
+                "安全拦截：拒绝将受信任 HTTPS/WSS 中继源降级为明文 ws:// ({trimmed})"
+            )));
+        }
+        return Err(TransportError::DialFailed(format!(
+            "安全拦截：中继端点源 ({cand_host}:{cand_port}) 未在受信任服务器或 allowed_relay_origins 白名单内，拒绝拨号"
+        )));
+    }
+
+    let canonical_origin = TrustedOrigin {
+        host: cand_host,
+        is_ipv6: cand_is_ipv6,
+        port: cand_port,
+        is_secure: cand_is_secure,
+        base_path: String::new(),
+    };
+    let canonical_authority = canonical_origin.format_authority(default_port);
+    Ok(format!("{scheme}://{canonical_authority}{validated_path}"))
+}
+
+/// Controller-side relay URL resolver and origin verifier used by [`ControlClientRelayTicketProvider`],
+/// [`P2pRelayTransport`], and [`crate::engine::LinkPulseEngine`].
+///
+/// - Relative paths (`/...`) and absolute `ws://` / `wss://` URLs are delegated strictly to
+///   [`resolve_and_verify_trusted_relay_url`].
+/// - Authenticated `lprelay://host:port` endpoints are accepted ONLY when explicitly allowlisted
+///   in `allowed_relay_origins` (`lprelay://host:port`) OR when `trusted_server_url` is a
+///   non-TLS loopback `http://` server on the exact same canonical loopback host.
+pub fn resolve_and_verify_controller_relay_url(
+    raw_relay_url: &str,
+    trusted_server_url: &str,
+    allowed_relay_origins: &[String],
+) -> Result<String, TransportError> {
+    let trimmed = raw_relay_url.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::DialFailed(
+            "中转地址 relay_url 不能为空".to_string(),
+        ));
+    }
+    validate_no_unsafe_url_chars(trimmed, "中转地址 relay_url")?;
+
+    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("lprelay://") {
+        let server_origin = parse_trusted_origin(trusted_server_url, false)?;
+        let rest = &trimmed[10..];
+        let (cand_host, cand_is_ipv6, cand_port) = parse_lprelay_authority(rest)?;
+
+        let explicitly_allowlisted = allowed_relay_origins.iter().any(|entry| {
+            let e = entry.trim();
+            if e.len() >= 10 && e[..10].eq_ignore_ascii_case("lprelay://") {
+                if let Ok((allow_host, _, allow_port)) = parse_lprelay_authority(&e[10..]) {
+                    return allow_host == cand_host && allow_port == cand_port;
+                }
+            }
+            false
+        });
+
+        let same_loopback_http_dev = !server_origin.is_secure
+            && server_origin.is_loopback_host()
+            && server_origin.host == cand_host;
+
+        if !explicitly_allowlisted && !same_loopback_http_dev {
+            return Err(TransportError::DialFailed(format!(
+                "安全拦截：lprelay:// 中继端点 ({cand_host}:{cand_port}) 未在受信任源或 allowed_relay_origins 白名单内，拒绝拨号"
+            )));
+        }
+
+        let host_fmt = if cand_is_ipv6 {
+            format!("[{cand_host}]")
+        } else {
+            cand_host
+        };
+        return Ok(format!("lprelay://{host_fmt}:{cand_port}"));
+    }
+
+    resolve_and_verify_trusted_relay_url(trimmed, trusted_server_url, allowed_relay_origins)
+}
+
+fn parse_lprelay_authority(rest: &str) -> Result<(String, bool, u16), TransportError> {
+    if rest.contains(['/', '?', '#']) {
+        return Err(TransportError::DialFailed(format!(
+            "lprelay:// 地址不应包含路径或查询参数: lprelay://{rest}"
+        )));
+    }
+    if rest.contains('@') {
+        return Err(TransportError::DialFailed(
+            "lprelay:// 地址禁止包含 userinfo (@)".to_string(),
+        ));
+    }
+    let (host_raw, port) = parse_host_port_authority(rest)?;
+    let (canonical_host, is_ipv6) = if host_raw.contains(':') {
+        canonicalize_url_host(&format!("[{host_raw}]"))?
+    } else {
+        canonicalize_url_host(&host_raw)?
+    };
+    Ok((canonical_host, is_ipv6, port))
+}
+
+fn verify_controller_relay_url_against_allowlist_only(
+    raw_relay_url: &str,
+    allowed_relay_origins: &[String],
+) -> Result<String, TransportError> {
+    let trimmed = raw_relay_url.trim();
+    if trimmed.is_empty() {
+        return Err(TransportError::DialFailed(
+            "中转地址 relay_url 不能为空".to_string(),
+        ));
+    }
+    validate_no_unsafe_url_chars(trimmed, "中转地址 relay_url")?;
+    if trimmed.starts_with('/') {
+        return Err(TransportError::DialFailed(
+            "相对中继路径缺少受信任控制服务器地址 (trusted_server_url)，拒绝拨号".to_string(),
+        ));
+    }
+    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("lprelay://") {
+        let (cand_host, cand_is_ipv6, cand_port) = parse_lprelay_authority(&trimmed[10..])?;
+        let matched = allowed_relay_origins.iter().any(|entry| {
+            let e = entry.trim();
+            if e.len() >= 10 && e[..10].eq_ignore_ascii_case("lprelay://") {
+                if let Ok((allow_host, _, allow_port)) = parse_lprelay_authority(&e[10..]) {
+                    return allow_host == cand_host && allow_port == cand_port;
+                }
+            }
+            false
+        });
+        if !matched {
+            return Err(TransportError::DialFailed(format!(
+                "安全拦截：lprelay:// 中继端点 ({cand_host}:{cand_port}) 未在 allowed_relay_origins 白名单内"
+            )));
+        }
+        let host_fmt = if cand_is_ipv6 {
+            format!("[{cand_host}]")
+        } else {
+            cand_host
+        };
+        return Ok(format!("lprelay://{host_fmt}:{cand_port}"));
+    }
+
+    let (scheme_raw, rest) = trimmed.split_once("://").ok_or_else(|| {
+        TransportError::DialFailed(format!("中继地址缺少有效协议方案: {trimmed}"))
+    })?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (cand_is_secure, default_port) = match scheme.as_str() {
+        "wss" => (true, 443u16),
+        "ws" => (false, 80u16),
+        _ => {
+            return Err(TransportError::DialFailed(format!(
+                "不支持的中继协议方案 ({scheme_raw})"
+            )));
+        }
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => {
+            return Err(TransportError::DialFailed(format!(
+                "中继 URL 缺少有效路径 (/api/v1/relay/tunnel 或 /ws/relay): {trimmed}"
+            )));
+        }
+    };
+    let (cand_host, cand_is_ipv6, cand_port) =
+        parse_authority_host_and_port(authority, default_port)?;
+    let validated_path = validate_relay_path_and_query(path_and_query)?;
+    let origins = parse_allowed_ws_origins(allowed_relay_origins);
+    let mut matched = false;
+    let mut downgraded = false;
+    for origin in &origins {
+        if origin.host == cand_host && origin.port == cand_port {
+            if origin.is_secure && !cand_is_secure {
+                downgraded = true;
+            } else {
+                matched = true;
+                break;
+            }
+        }
+    }
+    if !matched {
+        if downgraded {
+            return Err(TransportError::DialFailed(format!(
+                "安全拦截：拒绝将受信任 HTTPS/WSS 中继白名单源降级为明文 ws:// ({trimmed})"
+            )));
+        }
+        return Err(TransportError::DialFailed(format!(
+            "安全拦截：中继端点源 ({cand_host}:{cand_port}) 未在 allowed_relay_origins 白名单内"
+        )));
+    }
+    let canonical_origin = TrustedOrigin {
+        host: cand_host,
+        is_ipv6: cand_is_ipv6,
+        port: cand_port,
+        is_secure: cand_is_secure,
+        base_path: String::new(),
+    };
+    Ok(format!(
+        "{scheme}://{}{validated_path}",
+        canonical_origin.format_authority(default_port)
+    ))
+}
+
 /// Resolves a potentially relative relay path (e.g. `/api/v1/relay/tunnel`) against the Control
 /// Server HTTP(S) base URL into an explicit `ws://` / `wss://` endpoint while leaving full
 /// `lprelay://` / `ws://` / `wss://` URLs untouched.
+///
+/// For full origin pinning and anti-downgrade validation before dialing, callers SHOULD use
+/// [`resolve_and_verify_trusted_relay_url`].
 pub fn resolve_relay_url_against_control_base(
     raw_relay_url: &str,
     control_base_url: &str,
@@ -1542,17 +2248,7 @@ pub fn resolve_relay_url_against_control_base(
         ));
     }
     if trimmed.starts_with('/') {
-        let base = control_base_url.trim().trim_end_matches('/');
-        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-            format!("wss://{rest}")
-        } else if let Some(rest) = base.strip_prefix("http://") {
-            format!("ws://{rest}")
-        } else {
-            return Err(TransportError::DialFailed(format!(
-                "无法根据控制服务器地址解析相对中继路径: {base}"
-            )));
-        };
-        return Ok(format!("{ws_base}{trimmed}"));
+        return resolve_and_verify_trusted_relay_url(trimmed, control_base_url, &[]);
     }
     Ok(trimmed.to_string())
 }
@@ -3631,6 +4327,200 @@ mod tests {
             )
             .unwrap(),
             "lprelay://127.0.0.1:48191"
+        );
+    }
+
+    #[test]
+    fn n10_resolve_and_verify_trusted_relay_url_enforces_origin_path_and_tls_floor() {
+        // 1. Valid relative paths resolve strictly against trusted_server_url.
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "/api/v1/relay/tunnel",
+                "https://control.linkpulse.dev/",
+                &[],
+            )
+            .expect("relative https -> wss"),
+            "wss://control.linkpulse.dev/api/v1/relay/tunnel"
+        );
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "/ws/relay",
+                "https://control.linkpulse.dev:8443",
+                &[],
+            )
+            .expect("relative /ws/relay with custom port"),
+            "wss://control.linkpulse.dev:8443/ws/relay"
+        );
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "/api/v1/relay/tunnel",
+                "http://127.0.0.1:8787",
+                &[],
+            )
+            .expect("relative http -> ws"),
+            "ws://127.0.0.1:8787/api/v1/relay/tunnel"
+        );
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "/api/v1/relay/tunnel?role=host",
+                "https://control.linkpulse.dev",
+                &[],
+            )
+            .expect("relative with query"),
+            "wss://control.linkpulse.dev/api/v1/relay/tunnel?role=host"
+        );
+
+        // 2. Valid absolute URLs matching trusted_server_url (including case, default port, IPv6).
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "WSS://Control.LinkPulse.Dev:443/api/v1/relay/tunnel",
+                "https://control.linkpulse.dev",
+                &[],
+            )
+            .expect("canonicalized default wss port"),
+            "wss://control.linkpulse.dev/api/v1/relay/tunnel"
+        );
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "ws://127.0.0.1:8787/ws/relay",
+                "http://127.0.0.1:8787",
+                &[],
+            )
+            .expect("matching loopback http/ws"),
+            "ws://127.0.0.1:8787/ws/relay"
+        );
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "ws://[0:0:0:0:0:0:0:1]:8787/api/v1/relay/tunnel",
+                "http://[::1]:8787",
+                &[],
+            )
+            .expect("canonicalized IPv6 loopback"),
+            "ws://[::1]:8787/api/v1/relay/tunnel"
+        );
+
+        // 3. Explicit allowed_relay_origins allowlist works while preserving TLS floor & port pin.
+        let allowlist = vec!["wss://relay-eu.linkpulse.dev:8443".to_string()];
+        assert_eq!(
+            resolve_and_verify_trusted_relay_url(
+                "wss://relay-eu.linkpulse.dev:8443/api/v1/relay/tunnel",
+                "https://control.linkpulse.dev",
+                &allowlist,
+            )
+            .expect("explicitly allowed wss relay origin"),
+            "wss://relay-eu.linkpulse.dev:8443/api/v1/relay/tunnel"
+        );
+        assert!(
+            resolve_and_verify_trusted_relay_url(
+                "ws://relay-eu.linkpulse.dev:8443/api/v1/relay/tunnel",
+                "https://control.linkpulse.dev",
+                &allowlist,
+            )
+            .is_err(),
+            "allowed wss:// origin MUST NOT downgrade to ws://"
+        );
+        assert!(
+            resolve_and_verify_trusted_relay_url(
+                "wss://relay-eu.linkpulse.dev:9443/api/v1/relay/tunnel",
+                "https://control.linkpulse.dev",
+                &allowlist,
+            )
+            .is_err(),
+            "port mismatch against allowed origin MUST be rejected"
+        );
+
+        // 4. Fail-closed rejection of ALL untrusted origins, downgrades, traversal, smuggling.
+        let rejected_against_https = [
+            "ws://evil.attacker:9999/api/v1/relay/tunnel",
+            "wss://evil.attacker/api/v1/relay/tunnel",
+            "ws://control.linkpulse.dev/api/v1/relay/tunnel",
+            "ws://control.linkpulse.dev:443/api/v1/relay/tunnel",
+            "wss://control.linkpulse.dev:8443/api/v1/relay/tunnel",
+            "//evil.attacker/api/v1/relay/tunnel",
+            "/\\evil.attacker/api/v1/relay/tunnel",
+            "/api/v1/relay/tunnel/../../admin",
+            "/api/v1/relay/tunnel/%2e%2e/admin",
+            "/api/v1/relay/tunnel/%2E%2E/admin",
+            "/api/v1/relay/tunnel/%252e%252e/admin",
+            "/ws/relay/../secret",
+            "/api/v1/relay/tunnel//sub",
+            "/ws/relay-evil",
+            "/api/v1/relay/tunnel-evil",
+            "/api/v1/admin",
+            "/api/v1/relay/tunnel#frag",
+            "/api/v1/relay/tunnel\r\nX-Injected: 1",
+            "wss://control.linkpulse.dev@evil.attacker/api/v1/relay/tunnel",
+            "wss://control.linkpulse.dev",
+            "wss://control.linkpulse.dev/",
+            "https://control.linkpulse.dev/api/v1/relay/tunnel",
+            "http://control.linkpulse.dev/api/v1/relay/tunnel",
+            "lprelay://control.linkpulse.dev:443",
+            "tcp://control.linkpulse.dev:443",
+            "",
+        ];
+        for bad in rejected_against_https {
+            assert!(
+                resolve_and_verify_trusted_relay_url(bad, "https://control.linkpulse.dev", &[])
+                    .is_err(),
+                "resolve_and_verify_trusted_relay_url MUST reject {bad:?}"
+            );
+        }
+
+        // Same host+port https -> ws downgrade on custom port MUST also fail closed.
+        assert!(resolve_and_verify_trusted_relay_url(
+            "ws://control.linkpulse.dev:8443/api/v1/relay/tunnel",
+            "https://control.linkpulse.dev:8443",
+            &[],
+        )
+        .is_err());
+
+        // Untrusted port on loopback MUST fail closed.
+        assert!(resolve_and_verify_trusted_relay_url(
+            "ws://127.0.0.1:9999/api/v1/relay/tunnel",
+            "http://127.0.0.1:8787",
+            &[],
+        )
+        .is_err());
+
+        // Proxy fake-IP TUN MUST fail closed even if server URL is spoofed.
+        assert!(resolve_and_verify_trusted_relay_url(
+            "/api/v1/relay/tunnel",
+            "http://198.18.0.1:8787",
+            &[],
+        )
+        .is_err());
+
+        // Controller helper rejects remote lprelay:// and https -> lprelay://, while allowing
+        // explicit allowlist or local loopback http dev server.
+        assert!(resolve_and_verify_controller_relay_url(
+            "lprelay://evil.attacker:48191",
+            "http://127.0.0.1:8787",
+            &[],
+        )
+        .is_err());
+        assert!(resolve_and_verify_controller_relay_url(
+            "lprelay://127.0.0.1:48191",
+            "https://control.linkpulse.dev",
+            &[],
+        )
+        .is_err());
+        assert_eq!(
+            resolve_and_verify_controller_relay_url(
+                "lprelay://127.0.0.1:48999",
+                "http://127.0.0.1:8787",
+                &[],
+            )
+            .expect("loopback dev lprelay"),
+            "lprelay://127.0.0.1:48999"
+        );
+        assert_eq!(
+            resolve_and_verify_controller_relay_url(
+                "lprelay://relay.corp.internal:48191",
+                "https://control.linkpulse.dev",
+                &["lprelay://relay.corp.internal:48191".to_string()],
+            )
+            .expect("explicitly allowlisted lprelay"),
+            "lprelay://relay.corp.internal:48191"
         );
     }
 }
