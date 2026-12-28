@@ -524,29 +524,6 @@ pub async fn create_session(
 ) -> Result<Json<SessionGrant>, ApiError> {
     state.maybe_cleanup_expired_records();
 
-    let Some(device) = state
-        .db
-        .get_device_for_user(&user.user_id, &req.target_device_id)?
-    else {
-        return Err(ApiError::NotFound("目标设备不存在或不属于当前账号".to_string()));
-    };
-
-    if !state
-        .hub
-        .is_device_online(&user.user_id, &req.target_device_id)
-        .await
-    {
-        return Err(ApiError::Conflict(
-            "目标设备当前离线，可先尝试局域网唤醒".to_string(),
-        ));
-    }
-
-    if !device.allow_remote {
-        return Err(ApiError::Forbidden(
-            "目标设备已关闭「允许本机被远程」开关".to_string(),
-        ));
-    }
-
     let mut controller_spki_sha256 = match req.controller_spki_sha256.as_deref() {
         Some(raw) => Some(validate_spki_sha256(raw)?),
         None => None,
@@ -584,7 +561,7 @@ pub async fn create_session(
         None => None,
     };
 
-    let allowed_permissions = resolve_session_permissions(&req)?;
+    let requested_permissions = resolve_session_permissions(&req)?;
     let client_unique_id = req
         .client_unique_id
         .as_deref()
@@ -593,14 +570,114 @@ pub async fn create_session(
         .map(ToOwned::to_owned);
 
     let now = Utc::now();
-    let expires_at = now + Duration::seconds(state.grant_ttl_secs.max(1));
+    let default_expires_at = now + Duration::seconds(state.grant_ttl_secs.max(1));
+
+    let (
+        host_owner_user_id,
+        redeemer_user_id,
+        parent_session_id,
+        device,
+        allowed_permissions,
+        expires_at,
+    ) = if let Some(device) = state
+        .db
+        .get_device_for_user(&user.user_id, &req.target_device_id)?
+    {
+        if !state
+            .hub
+            .is_device_online(&user.user_id, &req.target_device_id)
+            .await
+        {
+            return Err(ApiError::Conflict(
+                "目标设备当前离线，可先尝试局域网唤醒".to_string(),
+            ));
+        }
+        if !device.allow_remote {
+            return Err(ApiError::Forbidden(
+                "目标设备已关闭「允许本机被远程」开关".to_string(),
+            ));
+        }
+        (
+            user.user_id.clone(),
+            None,
+            None,
+            device,
+            requested_permissions,
+            default_expires_at,
+        )
+    } else {
+        // C12 cross-account media-first -> tool-open secondary grant path:
+        // Strictly tool-only (`view == false && input == false`), SPKI-bound, intersected with
+        // an active unexpired non-revoked parent assist SessionGrant redeemed by `user.user_id`,
+        // capped to `parent_grant.expires_at`, and linked via `parent_session_id` so parent
+        // revocation cascades atomically to all derived tool grants.
+        if requested_permissions.view
+            || requested_permissions.input
+            || !requested_permissions.tools.has_any()
+        {
+            return Err(ApiError::NotFound(
+                "目标设备不存在或不属于当前账号".to_string(),
+            ));
+        }
+        let Some(spki) = controller_spki_sha256.as_deref() else {
+            return Err(ApiError::Forbidden(
+                "跨账号协助工具授权必须绑定主控端 SPKI 指纹".to_string(),
+            ));
+        };
+        let Some((parent_grant, host_device)) = state
+            .db
+            .find_active_cross_account_assist_grant(&user.user_id, &req.target_device_id, spki, now)?
+        else {
+            return Err(ApiError::NotFound(
+                "目标设备不存在或不属于当前账号".to_string(),
+            ));
+        };
+        if !state
+            .hub
+            .is_device_online(&parent_grant.user_id, &host_device.device_id)
+            .await
+        {
+            return Err(ApiError::Conflict(
+                "目标设备当前离线，可先尝试局域网唤醒".to_string(),
+            ));
+        }
+        if !host_device.allow_remote {
+            return Err(ApiError::Forbidden(
+                "目标设备已关闭「允许本机被远程」开关".to_string(),
+            ));
+        }
+        let intersected = requested_permissions.intersect(&parent_grant.allowed_permissions);
+        let scoped_tools = SessionPermission::tools_only(intersected.tools);
+        if !scoped_tools.tools.has_any() {
+            return Err(ApiError::Forbidden(
+                "当前远程协助授权未授予请求的工具权限，已按最小权限原则拒绝".to_string(),
+            ));
+        }
+        let bounded_expires_at = default_expires_at.min(parent_grant.expires_at);
+        if bounded_expires_at <= now {
+            return Err(ApiError::Forbidden(
+                "关联远程协助授权已过期，拒绝签发工具会话授权".to_string(),
+            ));
+        }
+        (
+            parent_grant.user_id,
+            Some(user.user_id.clone()),
+            Some(parent_grant.session_id),
+            host_device,
+            scoped_tools,
+            bounded_expires_at,
+        )
+    };
+
     let session_id = Uuid::new_v4();
     let token = format!("lpg_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let token_hash = hash_grant_token(&token);
 
-    state.db.insert_session_grant(
+    state.db.insert_session_grant_with_parent(
         session_id,
-        &user.user_id,
+        &host_owner_user_id,
+        redeemer_user_id.as_deref(),
+        parent_session_id,
         &device.device_id,
         &token_hash,
         controller_spki_sha256.as_deref(),
@@ -619,7 +696,7 @@ pub async fn create_session(
             let _ = state
                 .hub
                 .send_to_device(
-                    &user.user_id,
+                    &host_owner_user_id,
                     &device.device_id,
                     SignalingMessage::SilentPairCertificate {
                         session_id,
@@ -721,16 +798,16 @@ pub async fn revoke_session(
             .map_err(|err| ApiError::BadRequest(format!("撤权请求格式无效: {err}")))?
     };
 
-    let Some((owner_user_id, target_device_id)) = state
+    let Some((owner_user_id, target_device_id, child_session_ids)) = state
         .db
-        .revoke_session_grant_with_owner(session_id, &user.user_id)?
+        .revoke_session_grant_with_children(session_id, &user.user_id)?
     else {
         return Err(ApiError::NotFound(
             "会话授权不存在或不属于当前账号".to_string(),
         ));
     };
 
-    let notified = state
+    let mut notified = state
         .hub
         .notify_session_grant_revoked(
             &owner_user_id,
@@ -740,6 +817,18 @@ pub async fn revoke_session(
             req.reason.clone(),
         )
         .await;
+    for child_sid in child_session_ids {
+        notified += state
+            .hub
+            .notify_session_grant_revoked(
+                &owner_user_id,
+                &target_device_id,
+                child_sid,
+                None,
+                req.reason.clone(),
+            )
+            .await;
+    }
 
     tracing::info!(
         caller_user_id = %user.user_id,

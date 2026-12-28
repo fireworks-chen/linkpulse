@@ -155,6 +155,7 @@ impl Database {
                 session_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
                 redeemer_user_id TEXT,
+                parent_session_id TEXT,
                 target_device_id TEXT NOT NULL,
                 token_hash TEXT NOT NULL,
                 controller_spki_sha256 TEXT,
@@ -183,6 +184,7 @@ impl Database {
             "ALTER TABLE qr_sessions ADD COLUMN poll_secret_hash TEXT",
             "ALTER TABLE qr_sessions ADD COLUMN creator_ip TEXT",
             "ALTER TABLE session_grants ADD COLUMN redeemer_user_id TEXT",
+            "ALTER TABLE session_grants ADD COLUMN parent_session_id TEXT",
             "ALTER TABLE session_grants ADD COLUMN controller_spki_sha256 TEXT",
             "ALTER TABLE session_grants ADD COLUMN allowed_permissions_json TEXT",
             "ALTER TABLE session_grants ADD COLUMN client_unique_id TEXT",
@@ -203,6 +205,13 @@ impl Database {
             [],
         )
         .map_err(|err| ApiError::Database(format!("create redeemer index failed: {err}")))?;
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_session_grants_parent
+             ON session_grants(parent_session_id)",
+            [],
+        )
+        .map_err(|err| ApiError::Database(format!("create parent index failed: {err}")))?;
 
         let generated_instance_id = Uuid::new_v4().to_string();
         conn.execute(
@@ -818,11 +827,44 @@ impl Database {
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<(), ApiError> {
+        self.insert_session_grant_with_parent(
+            session_id,
+            user_id,
+            redeemer_user_id,
+            None,
+            target_device_id,
+            token_hash,
+            controller_spki_sha256,
+            allowed_permissions,
+            client_unique_id,
+            now,
+            expires_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_session_grant_with_parent(
+        &self,
+        session_id: Uuid,
+        user_id: &str,
+        redeemer_user_id: Option<&str>,
+        parent_session_id: Option<Uuid>,
+        target_device_id: &str,
+        token_hash: &str,
+        controller_spki_sha256: Option<&str>,
+        allowed_permissions: &SessionPermission,
+        client_unique_id: Option<&str>,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), ApiError> {
         let allowed_permissions_json = serde_json::to_string(allowed_permissions)
             .map_err(|err| ApiError::Internal(err.to_string()))?;
         let normalized_redeemer = redeemer_user_id
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let parent_str = parent_session_id
+            .filter(|id| !id.is_nil())
+            .map(|id| id.to_string());
         let conn = self
             .conn
             .lock()
@@ -830,14 +872,15 @@ impl Database {
 
         conn.execute(
             "INSERT INTO session_grants (
-                session_id, user_id, redeemer_user_id, target_device_id, token_hash,
-                controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                session_id, user_id, redeemer_user_id, parent_session_id, target_device_id,
+                token_hash, controller_spki_sha256, allowed_permissions_json, client_unique_id,
                 consumed, revoked, pin_pair_claimed, expires_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, ?10, ?11)",
             params![
                 session_id.to_string(),
                 user_id,
                 normalized_redeemer,
+                parent_str,
                 target_device_id,
                 token_hash,
                 controller_spki_sha256,
@@ -849,6 +892,95 @@ impl Database {
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
         Ok(())
+    }
+
+    /// Finds an active, unexpired, non-revoked root cross-account assist [`SessionGrantRecord`]
+    /// bound to `(redeemer_user_id, target_device_id, controller_spki_sha256)` along with the
+    /// host owner's [`DeviceInfo`], enabling media-first cross-account redeemers to mint a
+    /// strictly scoped secondary tool-only grant bounded by the parent assist grant (C12).
+    pub fn find_active_cross_account_assist_grant(
+        &self,
+        redeemer_user_id: &str,
+        target_device_id: &str,
+        controller_spki_sha256: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(SessionGrantRecord, DeviceInfo)>, ApiError> {
+        let matched_grant = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| ApiError::Database("mutex poisoned".to_string()))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT session_id, user_id, redeemer_user_id, target_device_id, token_hash,
+                            controller_spki_sha256, allowed_permissions_json, client_unique_id,
+                            consumed, revoked, pin_pair_claimed, expires_at
+                     FROM session_grants
+                     WHERE redeemer_user_id = ?1
+                       AND target_device_id = ?2
+                       AND parent_session_id IS NULL
+                       AND revoked = 0",
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            let rows = stmt
+                .query_map(params![redeemer_user_id, target_device_id], |row| {
+                    let sid_raw: String = row.get(0)?;
+                    let session_id = Uuid::parse_str(&sid_raw).unwrap_or_else(|_| Uuid::nil());
+                    let permissions_raw: Option<String> = row.get(6)?;
+                    let allowed_permissions = permissions_raw
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<SessionPermission>(raw).ok())
+                        .unwrap_or_else(SessionPermission::view_only);
+                    let expires_raw: String = row.get(11)?;
+                    let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or_else(|_| {
+                            DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now)
+                        });
+                    Ok(SessionGrantRecord {
+                        session_id,
+                        user_id: row.get(1)?,
+                        redeemer_user_id: row.get(2)?,
+                        target_device_id: row.get(3)?,
+                        token_hash: row.get(4)?,
+                        controller_spki_sha256: row.get(5)?,
+                        allowed_permissions,
+                        client_unique_id: row.get(7)?,
+                        consumed: row.get::<_, i64>(8)? != 0,
+                        revoked: row.get::<_, i64>(9)? != 0,
+                        pin_pair_claimed: row.get::<_, i64>(10)? != 0,
+                        expires_at,
+                    })
+                })
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+
+            let mut best: Option<SessionGrantRecord> = None;
+            for row in rows {
+                let rec = row.map_err(|err| ApiError::Database(err.to_string()))?;
+                if rec.session_id.is_nil() || rec.revoked || rec.expires_at <= now {
+                    continue;
+                }
+                let spki_ok = rec.controller_spki_sha256.as_deref().is_some_and(|bound| {
+                    ct_eq_bytes(bound.as_bytes(), controller_spki_sha256.as_bytes())
+                });
+                if !spki_ok {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| rec.expires_at > b.expires_at) {
+                    best = Some(rec);
+                }
+            }
+            best
+        };
+
+        let Some(grant) = matched_grant else {
+            return Ok(None);
+        };
+        let Some(device) = self.get_device_for_user(&grant.user_id, target_device_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((grant, device)))
     }
 
     pub fn get_session_grant(
@@ -1115,6 +1247,19 @@ impl Database {
         session_id: Uuid,
         caller_user_id: &str,
     ) -> Result<Option<(String, String)>, ApiError> {
+        Ok(self
+            .revoke_session_grant_with_children(session_id, caller_user_id)?
+            .map(|(owner, target, _)| (owner, target)))
+    }
+
+    /// Atomically revokes `session_id` AND any secondary child grants whose `parent_session_id`
+    /// matches `session_id`, returning `(owner_user_id, target_device_id, child_session_ids)`
+    /// and broadcasting revocation for every revoked session ID.
+    pub fn revoke_session_grant_with_children(
+        &self,
+        session_id: Uuid,
+        caller_user_id: &str,
+    ) -> Result<Option<(String, String, Vec<Uuid>)>, ApiError> {
         let mut conn = self
             .conn
             .lock()
@@ -1139,11 +1284,34 @@ impl Database {
             return Ok(None);
         };
 
+        let mut child_sids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT session_id FROM session_grants
+                     WHERE parent_session_id = ?1 AND user_id = ?2",
+                )
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            let rows = stmt
+                .query_map(params![session_id.to_string(), owner_user_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| ApiError::Database(err.to_string()))?;
+            for row in rows {
+                let raw = row.map_err(|err| ApiError::Database(err.to_string()))?;
+                if let Ok(cid) = Uuid::parse_str(&raw) {
+                    if !cid.is_nil() && cid != session_id {
+                        child_sids.push(cid);
+                    }
+                }
+            }
+        }
+
         tx.execute(
             "UPDATE session_grants SET revoked = 1
-             WHERE session_id = ?1
-               AND (user_id = ?2 OR (redeemer_user_id IS NOT NULL AND redeemer_user_id = ?2))",
-            params![session_id.to_string(), caller_user_id],
+             WHERE (session_id = ?1 OR parent_session_id = ?1)
+               AND user_id = ?2",
+            params![session_id.to_string(), owner_user_id],
         )
         .map_err(|err| ApiError::Database(err.to_string()))?;
 
@@ -1152,8 +1320,11 @@ impl Database {
 
         drop(conn);
         self.notify_session_revoked(session_id);
+        for cid in &child_sids {
+            self.notify_session_revoked(*cid);
+        }
 
-        Ok(Some((owner_user_id, target)))
+        Ok(Some((owner_user_id, target, child_sids)))
     }
 }
 

@@ -4013,6 +4013,7 @@ pub(crate) struct ActiveHostedAssistSession {
 pub(crate) struct ExpiredAssistSession {
     pub(crate) assist_id: Uuid,
     pub(crate) session_id: Option<Uuid>,
+    pub(crate) secondary_bus_session_id: Option<Uuid>,
     pub(crate) target_device_id: Option<String>,
     pub(crate) controller_device_id: Option<String>,
     pub(crate) controller_spki_sha256: Option<String>,
@@ -4215,6 +4216,27 @@ impl DesktopAssistManager {
         // Drop evicted AuthorizedBusHandles OUTSIDE the mutex so HTTP/2 clients & RouteLeases close immediately!
         drop(evicted_handles);
         evicted_sids
+    }
+
+    /// Unconditionally drains and drops ALL cached `AuthorizedBusHandle`s (returning both primary
+    /// assist `session_id` keys and any distinct secondary `bus_session_id`s) for full account
+    /// purge / logout / server-URL transitions (N06).
+    pub(crate) fn drain_all_cached_bus_handles(&self) -> Vec<Uuid> {
+        let (dropped, sids) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped = Vec::new();
+            let mut sids = Vec::new();
+            for (key, entry) in guard.assist_bus_handles.drain() {
+                sids.push(key);
+                if entry.bus_session_id != key {
+                    sids.push(entry.bus_session_id);
+                }
+                dropped.push(entry);
+            }
+            (dropped, sids)
+        };
+        drop(dropped);
+        sids
     }
 
     /// Stores an account-bound controller-side redeemed `AssistRedeemResponse` for `:48191` SPKI
@@ -4486,6 +4508,112 @@ impl DesktopAssistManager {
             .len()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn test_seed_cached_assist_bus_handle(
+        &self,
+        account_id: Option<&str>,
+        assist_session_id: Uuid,
+        bus_session_id: Uuid,
+        target_device_id: &str,
+        effective_permissions: SessionPermission,
+        expires_at: DateTime<Utc>,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use linkpulse_core::foundation::{
+            BusServer, BusServerConfig, BusTlsClientConfig, BusTlsServerConfig, BusinessRegistry,
+            DeviceIdentityRef,
+        };
+        use linkpulse_core::transport::{PreparedRoute, RouteKind, RouteLease};
+        use linkpulse_proto::{CandidateType, ConnectionCandidate};
+        use linkpulse_stream::ClientIdentity;
+
+        #[derive(Debug)]
+        struct DropFlagLease(Arc<AtomicBool>);
+        impl RouteLease for DropFlagLease {
+            fn label(&self) -> &'static str {
+                "test-drop-flag-lease"
+            }
+        }
+        impl Drop for DropFlagLease {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let make_id = |dev_id: &str| {
+            let id = ClientIdentity::generate_ephemeral().expect("gen ephemeral identity");
+            let spki = id.spki_sha256().expect("spki");
+            DeviceIdentityRef {
+                device_id: dev_id.to_string(),
+                spki_sha256: spki,
+                cert_pem: Some(id.cert_pem().to_string()),
+                key_pem: Some(id.key_pem().to_string()),
+            }
+        };
+        let server_id = make_id("test-srv");
+        let client_id = make_id("test-cli");
+        let server = BusServer::new(
+            BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: BusTlsServerConfig {
+                    identity: server_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(BusinessRegistry::new()),
+        )
+        .start()
+        .await
+        .expect("start test bus server");
+        let addr = server.local_addr();
+
+        let client = BusClient::connect_addr(
+            addr,
+            &BusTlsClientConfig {
+                identity: client_id,
+                expected_server_spki_sha256: Some(server_id.spki_sha256),
+            },
+        )
+        .await
+        .expect("connect test bus client");
+        let control = client
+            .open_stream(BusStreamKind::Control)
+            .await
+            .expect("open control stream");
+        let dropped = Arc::new(AtomicBool::new(false));
+        let prepared = PreparedRoute {
+            dial_host: "127.0.0.1".to_string(),
+            stream_http_port: 48189,
+            stream_https_port: 48184,
+            lan_ctrl_port: addr.port(),
+            kind: RouteKind::Relay,
+            is_remote: true,
+            mtu_packet_size: 1024,
+            candidate: ConnectionCandidate {
+                candidate_type: CandidateType::Relay,
+                addr: addr.to_string(),
+                priority: 10,
+            },
+            transport_name: "test-relay",
+            lease: Box::new(DropFlagLease(Arc::clone(&dropped))),
+        };
+        let _keep_server = server;
+        self.cache_assist_bus_handle(
+            account_id,
+            assist_session_id,
+            bus_session_id,
+            target_device_id.to_string(),
+            effective_permissions,
+            expires_at,
+            Arc::new(AuthorizedBusHandle {
+                client,
+                _control: control,
+                _prepared_route: prepared,
+            }),
+        );
+        dropped
+    }
+
     /// Marks a remote-issued assist ticket as `pending_remote_revoke` after Control Server
     /// revocation failed so the background reaper keeps retrying until acknowledged (N02 + C13).
     pub(crate) fn mark_pending_remote_revoke(
@@ -4568,6 +4696,7 @@ impl DesktopAssistManager {
                     expired.push(ExpiredAssistSession {
                         assist_id: sess.assist_id,
                         session_id: Some(sess.session_id),
+                        secondary_bus_session_id: None,
                         target_device_id: Some(sess.target_device_id.clone()),
                         controller_device_id: Some(sess.controller_device_id.clone()),
                         controller_spki_sha256: Some(sess.controller_spki_sha256.clone()),
@@ -4588,6 +4717,7 @@ impl DesktopAssistManager {
                         expired.push(ExpiredAssistSession {
                             assist_id: entry.ticket.assist_id,
                             session_id: entry.redeemed_session_id,
+                            secondary_bus_session_id: None,
                             target_device_id: Some(entry.ticket.device_id.clone()),
                             controller_device_id: entry.redeemed_by_device_id.clone(),
                             controller_spki_sha256: entry.redeemed_by_spki.clone(),
@@ -4607,6 +4737,7 @@ impl DesktopAssistManager {
                         expired.push(ExpiredAssistSession {
                             assist_id: resp.assist_id,
                             session_id: Some(resp.grant.session_id),
+                            secondary_bus_session_id: None,
                             target_device_id: Some(resp.target_device_id.clone()),
                             controller_device_id: None,
                             controller_spki_sha256: resp.grant.controller_spki_sha256.clone(),
@@ -4627,6 +4758,23 @@ impl DesktopAssistManager {
                 .collect();
             for k in expired_bus_keys {
                 if let Some(h) = guard.assist_bus_handles.remove(&k) {
+                    let secondary = (h.bus_session_id != k).then_some(h.bus_session_id);
+                    if let Some(existing) = expired.iter_mut().find(|e| e.session_id == Some(k)) {
+                        if existing.secondary_bus_session_id.is_none() {
+                            existing.secondary_bus_session_id = secondary;
+                        }
+                    } else {
+                        expired.push(ExpiredAssistSession {
+                            assist_id: Uuid::nil(),
+                            session_id: Some(k),
+                            secondary_bus_session_id: secondary,
+                            target_device_id: Some(h.target_device_id.clone()),
+                            controller_device_id: None,
+                            controller_spki_sha256: None,
+                            media_allowed: false,
+                            is_hosted_session: false,
+                        });
+                    }
                     displaced.push(h);
                 }
             }
@@ -5876,6 +6024,7 @@ async fn reap_expired_assist_sessions(shared: &AssistReaperShared, now: DateTime
                 expired.push(ExpiredAssistSession {
                     assist_id: resp.assist_id,
                     session_id: Some(resp.grant.session_id),
+                    secondary_bus_session_id: None,
                     target_device_id: Some(resp.target_device_id),
                     controller_device_id: None,
                     controller_spki_sha256: resp.grant.controller_spki_sha256,
@@ -5892,7 +6041,7 @@ async fn reap_expired_assist_sessions(shared: &AssistReaperShared, now: DateTime
             shared,
             exp.assist_id,
             exp.session_id,
-            None,
+            exp.secondary_bus_session_id,
             exp.target_device_id.as_deref(),
             exp.controller_device_id.as_deref(),
             exp.controller_spki_sha256.as_deref(),

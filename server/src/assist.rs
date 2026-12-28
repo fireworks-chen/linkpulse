@@ -655,6 +655,20 @@ impl AssistStore {
         owner_user_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<(String, Option<Uuid>, bool)>, ApiError> {
+        Ok(self
+            .revoke_ticket_with_db_and_children(db, assist_id, owner_user_id, now)?
+            .map(|(device_id, grant_session_id, grant_revoked, _)| {
+                (device_id, grant_session_id, grant_revoked)
+            }))
+    }
+
+    pub fn revoke_ticket_with_db_and_children(
+        &self,
+        db: &crate::db::Database,
+        assist_id: Uuid,
+        owner_user_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(String, Option<Uuid>, bool, Vec<Uuid>)>, ApiError> {
         let mut conn = self
             .conn
             .lock()
@@ -691,12 +705,34 @@ impl AssistStore {
         .map_err(|err| ApiError::Database(err.to_string()))?;
 
         let grant_session_id = grant_raw.and_then(|s| Uuid::parse_str(&s).ok());
+        let mut child_session_ids = Vec::new();
         let grant_revoked = if let Some(session_id) = grant_session_id {
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT session_id FROM session_grants
+                         WHERE parent_session_id = ?1 AND user_id = ?2",
+                    )
+                    .map_err(|err| ApiError::Database(err.to_string()))?;
+                let rows = stmt
+                    .query_map(params![session_id.to_string(), owner_user_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(|err| ApiError::Database(err.to_string()))?;
+                for row in rows {
+                    let raw = row.map_err(|err| ApiError::Database(err.to_string()))?;
+                    if let Ok(cid) = Uuid::parse_str(&raw) {
+                        if !cid.is_nil() && cid != session_id {
+                            child_session_ids.push(cid);
+                        }
+                    }
+                }
+            }
             let rows = tx
                 .execute(
                     "UPDATE session_grants
                      SET revoked = 1
-                     WHERE session_id = ?1 AND user_id = ?2",
+                     WHERE (session_id = ?1 OR parent_session_id = ?1) AND user_id = ?2",
                     params![session_id.to_string(), owner_user_id],
                 )
                 .map_err(|err| ApiError::Database(err.to_string()))?;
@@ -712,8 +748,16 @@ impl AssistStore {
         if let Some(session_id) = grant_session_id {
             db.notify_session_revoked(session_id);
         }
+        for cid in &child_session_ids {
+            db.notify_session_revoked(*cid);
+        }
 
-        Ok(Some((device_id, grant_session_id, grant_revoked)))
+        Ok(Some((
+            device_id,
+            grant_session_id,
+            grant_revoked,
+            child_session_ids,
+        )))
     }
 
     pub fn get_ticket_state(
@@ -1222,15 +1266,15 @@ async fn revoke_ticket(
             .map_err(|err| ApiError::BadRequest(format!("撤权请求格式无效: {err}")))?
     };
 
-    let Some((device_id, grant_session_id, grant_revoked)) =
-        store.revoke_ticket_with_db(&state.db, assist_id, &user.user_id, Utc::now())?
+    let Some((device_id, grant_session_id, grant_revoked, child_session_ids)) =
+        store.revoke_ticket_with_db_and_children(&state.db, assist_id, &user.user_id, Utc::now())?
     else {
         return Err(ApiError::NotFound(
             "远程协助票据不存在或不属于当前账号".to_string(),
         ));
     };
 
-    let notified = if let Some(session_id) = grant_session_id {
+    let mut notified = if let Some(session_id) = grant_session_id {
         state
             .hub
             .notify_session_grant_revoked(
@@ -1244,6 +1288,18 @@ async fn revoke_ticket(
     } else {
         0
     };
+    for child_sid in child_session_ids {
+        notified += state
+            .hub
+            .notify_session_grant_revoked(
+                &user.user_id,
+                &device_id,
+                child_sid,
+                Some(assist_id),
+                req.reason.clone(),
+            )
+            .await;
+    }
 
     tracing::info!(
         user_id = %user.user_id,

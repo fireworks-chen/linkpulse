@@ -295,6 +295,7 @@ pub(crate) struct HostedMediaSessionRecord {
     pub(crate) peer_device_id: Option<String>,
     pub(crate) peer_spki_sha256: Option<String>,
     pub(crate) host_client_uuid: Option<String>,
+    pub(crate) view_permitted: bool,
     pub(crate) media_confirmed: bool,
     pub(crate) account_id: Option<String>,
     pub(crate) recorded_at: chrono::DateTime<Utc>,
@@ -380,6 +381,7 @@ async fn handle_account_identity_transition(
     hosted_media_sessions: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
     business: &business_commands::BusinessRuntime,
     prev_account_id: Option<&str>,
+    next_account_id: Option<&str>,
     purge_all_account_entries: bool,
     app_handle: Option<&AppHandle>,
 ) {
@@ -405,7 +407,14 @@ async fn handle_account_identity_transition(
             if let Some(peer_uuid) =
                 resolve_hosted_client_uuid_for_record(&rec, &trust_store, host_control).await
             {
-                let _ = host_control.disconnect_session(Some(&peer_uuid)).await;
+                if !has_other_confirmed_media_session_for_peer(
+                    hosted_media_sessions,
+                    rec.session_id,
+                    rec.peer_spki_sha256.as_deref(),
+                    Some(&peer_uuid),
+                ) {
+                    let _ = host_control.disconnect_session(Some(&peer_uuid)).await;
+                }
             }
         }
     }
@@ -413,38 +422,79 @@ async fn handle_account_identity_transition(
     // 2. Tear down any active host send-float overlay so old-account drop context never lingers.
     business.send_float.on_account_identity_changed(app_handle);
 
-    // 3. Drain all cached redeemed/consumed assist grants and close their cached bus handles & tools.
-    let far_future = Utc::now() + chrono::Duration::days(3650);
-    let mut drained_sessions: Vec<(Uuid, Option<Uuid>, Option<String>)> = Vec::new();
-    for exp in business.assist.reap_expired(far_future) {
-        drained_sessions.push((exp.assist_id, exp.session_id, exp.controller_spki_sha256));
+    // 3. Synchronize account identity across BOTH `DesktopAssistManager` and
+    //    `LiveStreamingController` FIRST (dropping prior-account cached `AuthorizedBusHandle`s
+    //    and collecting BOTH primary assist `session_id`s AND secondary `bus_session_id`s, N06).
+    let mut sids_to_close: Vec<(Uuid, Option<String>)> = Vec::new();
+    let push_sid = |list: &mut Vec<(Uuid, Option<String>)>, sid: Uuid, spki: Option<String>| {
+        if sid.is_nil() {
+            return;
+        }
+        if let Some(existing) = list.iter_mut().find(|(s, _)| *s == sid) {
+            if existing.1.is_none() && spki.is_some() {
+                existing.1 = spki;
+            }
+        } else {
+            list.push((sid, spki));
+        }
+    };
+
+    for sid in business.assist.sync_account_identity(next_account_id) {
+        push_sid(&mut sids_to_close, sid, None);
     }
-    for resp in streaming.reap_expired_redeemed_assist_grants(far_future) {
-        let sid = Some(resp.grant.session_id);
-        if !drained_sessions.iter().any(|(_, s, _)| *s == sid) {
-            drained_sessions.push((resp.assist_id, sid, resp.grant.controller_spki_sha256));
+    streaming.sync_account_identity(next_account_id);
+
+    if purge_all_account_entries {
+        for sid in business.assist.drain_all_cached_bus_handles() {
+            push_sid(&mut sids_to_close, sid, None);
         }
     }
 
-    for (assist_id, session_id, spki) in drained_sessions {
-        streaming.remove_redeemed_assist_grant(assist_id, session_id);
-        if let Some(sid) = session_id.filter(|s| !s.is_nil()) {
-            business.assist.remove_cached_assist_bus_handle(sid);
-            business.terminals.close_sessions_for_bus_session(sid).await;
-            business.port_forwards.shutdown_for_bus_session(sid).await;
-            business.clipboard.close_for_bus_session(sid);
-            business
-                .transfers
-                .clear_active_window_drop_context_if_session(sid);
-            business.transfers.cancel_for_session(sid, reason);
-            let _ = linkpulse_core::foundation::SessionAuthority::revoke_session(
-                engine.session_authority().as_ref(),
-                sid,
-                spki.as_deref().unwrap_or(""),
-                reason,
-            )
-            .await;
+    // 4. Drain remaining cached redeemed/consumed assist grants and collect both primary &
+    //    secondary `bus_session_id`s so every open tool stream and transfer is terminated.
+    let far_future = Utc::now() + chrono::Duration::days(3650);
+    for exp in business.assist.reap_expired(far_future) {
+        streaming.remove_redeemed_assist_grant(exp.assist_id, exp.session_id);
+        if let Some(sid) = exp.session_id {
+            push_sid(&mut sids_to_close, sid, exp.controller_spki_sha256.clone());
         }
+        if let Some(sec_sid) = exp.secondary_bus_session_id {
+            push_sid(&mut sids_to_close, sec_sid, exp.controller_spki_sha256);
+        }
+    }
+    for resp in streaming.reap_expired_redeemed_assist_grants(far_future) {
+        streaming.remove_redeemed_assist_grant(resp.assist_id, Some(resp.grant.session_id));
+        push_sid(
+            &mut sids_to_close,
+            resp.grant.session_id,
+            resp.grant.controller_spki_sha256,
+        );
+    }
+
+    let mut idx = 0;
+    while idx < sids_to_close.len() {
+        let (sid, spki) = sids_to_close[idx].clone();
+        idx += 1;
+        if let Some(secondary) = business
+            .assist
+            .remove_cached_assist_bus_handle_with_secondary(sid)
+        {
+            push_sid(&mut sids_to_close, secondary, spki.clone());
+        }
+        business.terminals.close_sessions_for_bus_session(sid).await;
+        business.port_forwards.shutdown_for_bus_session(sid).await;
+        business.clipboard.close_for_bus_session(sid);
+        business
+            .transfers
+            .clear_active_window_drop_context_if_session(sid);
+        business.transfers.cancel_for_session(sid, reason);
+        let _ = linkpulse_core::foundation::SessionAuthority::revoke_session(
+            engine.session_authority().as_ref(),
+            sid,
+            spki.as_deref().unwrap_or(""),
+            reason,
+        )
+        .await;
     }
 }
 
@@ -490,6 +540,7 @@ async fn set_server_url(
             &state.hosted_media_sessions,
             &state.business,
             prev_account_id.as_deref(),
+            next_account_id.as_deref(),
             true,
             Some(&app_handle),
         )
@@ -527,6 +578,7 @@ async fn register_account(
             &state.hosted_media_sessions,
             &state.business,
             prev_account_id.as_deref(),
+            next_account_id.as_deref(),
             true,
             Some(&app_handle),
         )
@@ -563,6 +615,7 @@ async fn login_account(
             &state.hosted_media_sessions,
             &state.business,
             prev_account_id.as_deref(),
+            next_account_id.as_deref(),
             true,
             Some(&app_handle),
         )
@@ -587,6 +640,7 @@ async fn logout_account(
         &state.hosted_media_sessions,
         &state.business,
         prev_account_id.as_deref(),
+        None,
         true,
         Some(&app_handle),
     )
@@ -631,6 +685,7 @@ async fn poll_qr_login(
             &state.hosted_media_sessions,
             &state.business,
             prev_account_id.as_deref(),
+            next_account_id.as_deref(),
             true,
             Some(&app_handle),
         )
@@ -2150,6 +2205,29 @@ pub(crate) fn record_hosted_media_session(
     media_confirmed: bool,
     account_id: Option<&str>,
 ) -> bool {
+    record_hosted_media_session_with_flags(
+        tracker,
+        session_id,
+        peer_device_id,
+        peer_spki_sha256,
+        host_client_uuid,
+        media_confirmed,
+        media_confirmed,
+        account_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_hosted_media_session_with_flags(
+    tracker: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    session_id: Uuid,
+    peer_device_id: Option<&str>,
+    peer_spki_sha256: Option<&str>,
+    host_client_uuid: Option<&str>,
+    view_permitted: bool,
+    media_confirmed: bool,
+    account_id: Option<&str>,
+) -> bool {
     if session_id.is_nil() {
         return false;
     }
@@ -2178,6 +2256,7 @@ pub(crate) fn record_hosted_media_session(
         if norm_account.is_some() {
             existing.account_id = norm_account;
         }
+        existing.view_permitted = existing.view_permitted || view_permitted || media_confirmed;
         existing.media_confirmed = existing.media_confirmed || media_confirmed;
         existing.recorded_at = now;
         return true;
@@ -2199,6 +2278,7 @@ pub(crate) fn record_hosted_media_session(
             peer_device_id: norm_peer,
             peer_spki_sha256: norm_spki,
             host_client_uuid: norm_uuid,
+            view_permitted: view_permitted || media_confirmed,
             media_confirmed,
             account_id: norm_account,
             recorded_at: now,
@@ -2248,22 +2328,127 @@ fn enrich_confirmed_hosted_media_uuids(
     let Ok(mut guard) = tracker.lock() else {
         return;
     };
+    // Collect already-confirmed sessions so pending `view_permitted` assist sessions NEVER
+    // steal media ownership from an independent confirmed media session on the same peer (N07).
+    let already_confirmed: Vec<(Uuid, Option<String>, Option<String>)> = guard
+        .values()
+        .filter(|rec| rec.media_confirmed)
+        .map(|rec| {
+            (
+                rec.session_id,
+                rec.peer_spki_sha256.clone(),
+                rec.host_client_uuid.clone(),
+            )
+        })
+        .collect();
+
     for rec in guard.values_mut() {
-        if !rec.media_confirmed || rec.host_client_uuid.is_some() {
-            continue;
-        }
-        let Some(ref spki) = rec.peer_spki_sha256 else {
+        let matched_live = clients.iter().find(|c| {
+            c.connected
+                && (rec.peer_spki_sha256.as_deref().is_some_and(|spki| {
+                    c.spki_sha256
+                        .as_deref()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
+                }) || rec.host_client_uuid.as_deref() == Some(c.uuid.as_str())
+                    || rec.peer_device_id.as_deref() == Some(c.uuid.as_str()))
+        });
+        let Some(live) = matched_live else {
             continue;
         };
+        if rec.media_confirmed {
+            if rec.host_client_uuid.is_none() {
+                rec.host_client_uuid = Some(live.uuid.clone());
+            }
+            continue;
+        }
+        if !rec.view_permitted {
+            continue;
+        }
+        let owned_by_other = already_confirmed.iter().any(|(other_sid, other_spki, other_uuid)| {
+            *other_sid != rec.session_id
+                && (other_uuid.as_deref() == Some(live.uuid.as_str())
+                    || rec.peer_spki_sha256.as_deref().is_some_and(|spki| {
+                        other_spki
+                            .as_deref()
+                            .is_some_and(|o| o.eq_ignore_ascii_case(spki))
+                    }))
+        });
+        if !owned_by_other {
+            rec.host_client_uuid = Some(live.uuid.clone());
+            rec.media_confirmed = true;
+        }
+    }
+}
+
+fn find_connected_client_uuid_for_record(
+    record: &HostedMediaSessionRecord,
+    trust_store: &TrustStore,
+    clients: &[PairedEngineClient],
+) -> Option<String> {
+    if let Some(spki) = record
+        .peer_spki_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(live) = clients.iter().find(|c| {
             c.connected
                 && c.spki_sha256
                     .as_deref()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case(spki))
         }) {
-            rec.host_client_uuid = Some(live.uuid.clone());
+            return Some(live.uuid.clone());
+        }
+        if let Some(trusted_uuid) = trust_store
+            .get_controller_by_spki(spki)
+            .and_then(|rec| rec.engine_client_uuid)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            if let Some(live) = clients
+                .iter()
+                .find(|c| c.connected && c.uuid == trusted_uuid)
+            {
+                return Some(live.uuid.clone());
+            }
         }
     }
+    if let Some(uuid) = record
+        .host_client_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(live) = clients.iter().find(|c| c.connected && c.uuid == uuid) {
+            return Some(live.uuid.clone());
+        }
+    }
+    if let Some(peer_dev) = record
+        .peer_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(live) = clients.iter().find(|c| c.connected && c.uuid == peer_dev) {
+            return Some(live.uuid.clone());
+        }
+        if let Some(trusted_uuid) = trust_store
+            .list_controllers()
+            .into_iter()
+            .find(|rec| rec.client_device_id == peer_dev)
+            .and_then(|rec| rec.engine_client_uuid)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            if let Some(live) = clients
+                .iter()
+                .find(|c| c.connected && c.uuid == trusted_uuid)
+            {
+                return Some(live.uuid.clone());
+            }
+        }
+    }
+    None
 }
 
 fn purge_account_bound_hosted_media_sessions(
@@ -2404,17 +2589,20 @@ fn handle_assist_session_activated_event(
 
     let account_id = current_authenticated_account_id(engine);
 
-    // N07 + C13: ONLY register a confirmed hosted media session when `allowed_permissions.view == true`.
-    // Tool-only assist sessions (`view == false`) MUST NEVER be tracked as confirmed media sessions
-    // so revoking them can never disconnect an independent media stream for the same peer.
+    // N07 + C13: Record `view_permitted = true` with `media_confirmed = false` upon initial
+    // `AssistSessionActivated` so an unused assist grant NEVER disconnects an unconnected peer
+    // or steals ownership from an independent confirmed media session on the same peer. Live
+    // connected media confirmation promotes `media_confirmed = true` once the peer connects.
+    // Tool-only assist sessions (`view == false`) are NEVER tracked as hosted media sessions.
     if allowed_permissions.view {
-        record_hosted_media_session(
+        record_hosted_media_session_with_flags(
             hosted_media_sessions,
             session_id,
             Some(trimmed_ctrl_dev),
             norm_spki.as_deref(),
             host_client_uuid.as_deref(),
             true,
+            false,
             account_id.as_deref(),
         );
     } else {
@@ -2636,10 +2824,44 @@ async fn handle_session_grant_revoked_event(
 
     if is_local_host_target {
         if let Some(ref record) = hosted_record {
-            if record.media_confirmed && record.session_id == session_id {
-                if let Some(peer_uuid) =
-                    resolve_hosted_client_uuid_for_record(record, &trust_store, host_control).await
-                {
+            if record.session_id == session_id {
+                let target_disconnect_uuid = if record.media_confirmed {
+                    let resolved =
+                        resolve_hosted_client_uuid_for_record(record, &trust_store, host_control)
+                            .await;
+                    resolved.filter(|uuid| {
+                        !has_other_confirmed_media_session_for_peer(
+                            hosted_media_sessions,
+                            session_id,
+                            record.peer_spki_sha256.as_deref(),
+                            Some(uuid.as_str()),
+                        )
+                    })
+                } else if record.view_permitted {
+                    // Pending `view_permitted` assist session: verify the peer ACTUALLY has a
+                    // live connected media client right now AND no independent confirmed media
+                    // session already owns that peer (N07 + C13).
+                    match host_control.list_clients().await {
+                        Ok(clients) => find_connected_client_uuid_for_record(
+                            record,
+                            &trust_store,
+                            &clients,
+                        )
+                        .filter(|uuid| {
+                            !has_other_confirmed_media_session_for_peer(
+                                hosted_media_sessions,
+                                session_id,
+                                record.peer_spki_sha256.as_deref(),
+                                Some(uuid.as_str()),
+                            )
+                        }),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(peer_uuid) = target_disconnect_uuid {
                     if let Err(err) = host_control.disconnect_session(Some(&peer_uuid)).await {
                         tracing::debug!(
                             %session_id,
@@ -2648,13 +2870,14 @@ async fn handle_session_grant_revoked_event(
                             "Targeted host_control.disconnect_session after SessionGrantRevoked returned non-fatal result"
                         );
                     }
+                } else {
+                    tracing::info!(
+                        %session_id,
+                        media_confirmed = record.media_confirmed,
+                        view_permitted = record.view_permitted,
+                        "Skipping host_control.disconnect_session: unconfirmed/unused grant or independent media owns peer (N07)"
+                    );
                 }
-            } else {
-                tracing::info!(
-                    %session_id,
-                    media_confirmed = record.media_confirmed,
-                    "Skipping host_control.disconnect_session for unconfirmed/tool-only session grant revocation (N07)"
-                );
             }
         }
     }
@@ -3003,7 +3226,7 @@ pub fn run() {
                                         let trust_rec = ts_sync.get_controller_by_spki(
                                             &assist.controller_spki_sha256,
                                         );
-                                        let live_client_uuid = clients
+                                        let live_connected_uuid = clients
                                             .iter()
                                             .find(|c| {
                                                 c.connected
@@ -3015,19 +3238,29 @@ pub fn run() {
                                                         },
                                                     )
                                             })
-                                            .map(|c| c.uuid.as_str())
-                                            .or_else(|| {
-                                                trust_rec.as_ref().and_then(|r| {
-                                                    r.engine_client_uuid.as_deref()
-                                                })
-                                            });
-                                        record_hosted_media_session(
+                                            .map(|c| c.uuid.as_str());
+                                        let fallback_uuid = live_connected_uuid.or_else(|| {
+                                            trust_rec
+                                                .as_ref()
+                                                .and_then(|r| r.engine_client_uuid.as_deref())
+                                        });
+                                        let other_owns_peer =
+                                            has_other_confirmed_media_session_for_peer(
+                                                &hosted_sync,
+                                                assist.session_id,
+                                                Some(&assist.controller_spki_sha256),
+                                                fallback_uuid,
+                                            );
+                                        let confirmed =
+                                            live_connected_uuid.is_some() && !other_owns_peer;
+                                        record_hosted_media_session_with_flags(
                                             &hosted_sync,
                                             assist.session_id,
                                             Some(assist.controller_device_id.as_str()),
                                             Some(&assist.controller_spki_sha256),
-                                            live_client_uuid,
+                                            fallback_uuid,
                                             true,
+                                            confirmed,
                                             account_id.as_deref(),
                                         );
                                     }
@@ -3041,8 +3274,8 @@ pub fn run() {
                             assist_id,
                             reason,
                         }) => {
-                            // Snapshot any CONFIRMED media assist session matching this revoked
-                            // session_id into `hosted_media_sessions` synchronously (C13 + N07).
+                            // Snapshot any matching `view == true` assist session as `view_permitted`
+                            // without blindly forcing `media_confirmed = true` (N07 + C13).
                             // Tool-only assist sessions (`view == false`) are NEVER recorded here.
                             let account_id = current_authenticated_account_id(&engine_for_events);
                             for active_assist in
@@ -3055,7 +3288,7 @@ pub fn run() {
                                         .get_controller_by_spki(
                                             &active_assist.controller_spki_sha256,
                                         );
-                                    record_hosted_media_session(
+                                    record_hosted_media_session_with_flags(
                                         &hosted_media_sessions_for_events,
                                         session_id,
                                         Some(active_assist.controller_device_id.as_str()),
@@ -3064,6 +3297,7 @@ pub fn run() {
                                             .as_ref()
                                             .and_then(|r| r.engine_client_uuid.as_deref()),
                                         true,
+                                        false,
                                         account_id.as_deref(),
                                     );
                                 }
@@ -5119,8 +5353,18 @@ mod tests {
         use linkpulse_core::TrustedControllerRecord;
 
         let dir = std::env::temp_dir().join(format!("lp-grant-revoked-{}", Uuid::new_v4()));
+        let assist_spki =
+            "spki-abababababababababababababababababababababababababababababababab";
         let hc = Arc::new(MockAtomicRevokeHostControl {
-            clients: Mutex::new(Vec::new()),
+            clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "peer-assist-1".to_string(),
+                name: "Peer Assist 1".to_string(),
+                permission: LinkPulsePermission::view_only(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: Some(assist_spki.to_string()),
+                paired_at: None,
+            }]),
             fail_revoke: AtomicBool::new(false),
             ignore_perm_update: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
@@ -5163,10 +5407,8 @@ mod tests {
         let send_float = send_float::SendFloatController::new(true);
         let sid_active = Uuid::new_v4();
         let sid_other = Uuid::new_v4();
-        let assist_spki =
-            "spki-abababababababababababababababababababababababababababababababab";
 
-        // Activate a confirmed media + file_upload assist session (`sid_active`) and show send-float.
+        // Activate a media + file_upload assist session (`sid_active`) and show send-float.
         assert!(handle_assist_session_activated_event(
             Uuid::new_v4(),
             sid_active,
@@ -5683,8 +5925,12 @@ mod tests {
             let guard = hosted_media_sessions.lock().unwrap();
             let rec = guard
                 .get(&sid_assist_media)
-                .expect("confirmed media assist must be recorded");
-            assert!(rec.media_confirmed);
+                .expect("view-permitted media assist must be tracked");
+            assert!(rec.view_permitted);
+            assert!(
+                !rec.media_confirmed,
+                "AssistSessionActivated alone must not blindly mark media_confirmed=true before connection verification"
+            );
             assert_eq!(rec.peer_spki_sha256.as_deref(), Some(spki_helper));
         }
 
@@ -5846,6 +6092,7 @@ mod tests {
             &hosted_media_sessions,
             &business,
             Some("user-acct-a"),
+            None,
             true,
             None,
         )
@@ -5884,6 +6131,348 @@ mod tests {
             vec!["disconnect:Some(\"eng-acct-a\")".to_string()],
             "N06: old-account confirmed media session must be disconnected while offline LAN stays untouched"
         );
+
+        engine.shutdown().await;
+        drop(business);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unused_view_assist_revocation_never_disconnects_unconnected_or_independent_media_session() {
+        use std::sync::atomic::AtomicBool;
+        use linkpulse_core::TrustedControllerRecord;
+
+        let dir = std::env::temp_dir().join(format!("lp-n07-unused-assist-{}", Uuid::new_v4()));
+        let spki_peer = "spki-8888888888888888888888888888888888888888888888888888888888888888";
+        let spki_unused =
+            "spki-9999999999999999999999999999999999999999999999999999999999999999";
+
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(vec![
+                PairedEngineClient {
+                    uuid: "eng-peer-indep".to_string(),
+                    name: "Peer Independent".to_string(),
+                    permission: same_account_default_media_permission(),
+                    always_use_virtual_display: false,
+                    connected: true,
+                    spki_sha256: Some(spki_peer.to_string()),
+                    paired_at: None,
+                },
+                PairedEngineClient {
+                    uuid: "eng-helper-idle".to_string(),
+                    name: "Unused Helper".to_string(),
+                    permission: LinkPulsePermission::view_only(),
+                    always_use_virtual_display: false,
+                    connected: false,
+                    spki_sha256: Some(spki_unused.to_string()),
+                    paired_at: None,
+                },
+            ]),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let local_id = engine.local_host_state().device_id;
+
+        engine
+            .trust_store()
+            .upsert_controller(TrustedControllerRecord {
+                client_device_id: "peer-indep".to_string(),
+                client_name: "Peer Independent".to_string(),
+                client_os: DeviceOs::Macos,
+                client_spki_sha256: spki_peer.to_string(),
+                engine_client_uuid: Some("eng-peer-indep".to_string()),
+                permission: same_account_default_media_permission(),
+                always_use_virtual_display: false,
+                origin: TrustOrigin::LanOtpQr,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_seen_at: None,
+            })
+            .expect("seed independent peer");
+
+        let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+        let send_float = send_float::SendFloatController::new(true);
+
+        let sid_indep = Uuid::new_v4();
+        let sid_assist_same_peer = Uuid::new_v4();
+        let sid_assist_idle_peer = Uuid::new_v4();
+
+        // 1. Peer already owns an independent confirmed media session.
+        assert!(record_hosted_media_session(
+            &hosted_media_sessions,
+            sid_indep,
+            Some("peer-indep"),
+            Some(spki_peer),
+            Some("eng-peer-indep"),
+            true,
+            None,
+        ));
+
+        // 2. Same peer redeems an assist grant with `view: true` that does NOT replace `sid_indep`.
+        assert!(handle_assist_session_activated_event(
+            Uuid::new_v4(),
+            sid_assist_same_peer,
+            &local_id,
+            "peer-indep",
+            spki_peer,
+            SessionPermission::view_only(),
+            Utc::now() + chrono::Duration::minutes(10),
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        ));
+
+        // Even after a HostStatusUpdated enrichment pass, `sid_assist_same_peer` must NOT steal
+        // `media_confirmed` ownership from `sid_indep`!
+        let live_clients = hc.clients.lock().unwrap().clone();
+        enrich_confirmed_hosted_media_uuids(&hosted_media_sessions, &live_clients);
+        assert!(
+            !hosted_media_sessions
+                .lock()
+                .unwrap()
+                .get(&sid_assist_same_peer)
+                .unwrap()
+                .media_confirmed,
+            "pending assist grant must not steal media_confirmed while independent session owns peer"
+        );
+
+        // Revoking `sid_assist_same_peer` MUST NOT disconnect `eng-peer-indep`!
+        handle_session_grant_revoked_event(
+            sid_assist_same_peer,
+            &local_id,
+            None,
+            Some("unused assist revoked"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        )
+        .await;
+        assert!(
+            hc.calls.lock().unwrap().is_empty(),
+            "N07: revoking an assist grant for a peer with an independent confirmed media session MUST NOT disconnect media"
+        );
+
+        // 3. Idle helper redeems an assist grant with `view: true` but NEVER connects media (`connected: false`).
+        assert!(handle_assist_session_activated_event(
+            Uuid::new_v4(),
+            sid_assist_idle_peer,
+            &local_id,
+            "helper-idle-dev",
+            spki_unused,
+            SessionPermission::view_only(),
+            Utc::now() + chrono::Duration::minutes(10),
+            &engine,
+            engine.trust_store().as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        ));
+        handle_session_grant_revoked_event(
+            sid_assist_idle_peer,
+            &local_id,
+            None,
+            Some("idle assist revoked"),
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &send_float,
+            None,
+        )
+        .await;
+        assert!(
+            hc.calls.lock().unwrap().is_empty(),
+            "N07: revoking an unused assist media grant (`connected == false`) MUST NOT invoke disconnect_session"
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn n06_account_identity_transition_closes_secondary_bus_session_id_and_drops_cached_handle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use linkpulse_core::foundation::{SessionAuthRequest, SessionAuthority};
+        use linkpulse_proto::{
+            AssistRedeemResponse, ConflictPolicy, SessionGrant, TransferDirection,
+            TransferRequest, TransferSourceKind,
+        };
+
+        let dir = std::env::temp_dir().join(format!("lp-n06-secondary-bus-{}", Uuid::new_v4()));
+        let spki_acct =
+            "spki-7878787878787878787878787878787878787878787878787878787878787878";
+
+        let hc = Arc::new(MockAtomicRevokeHostControl {
+            clients: Mutex::new(Vec::new()),
+            fail_revoke: AtomicBool::new(false),
+            ignore_perm_update: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+        cfg.host_control = Arc::clone(&hc) as Arc<dyn HostControlContract>;
+
+        let engine = LinkPulseEngine::start(cfg).await.expect("start engine");
+        let business = Arc::new(business_commands::BusinessRuntime::new(dir.clone()));
+        let stream_ctrl = LiveStreamingController::from_identity(Arc::new(
+            ClientIdentity::generate_ephemeral().expect("gen client id"),
+        ));
+        let hosted_media_sessions: Mutex<HashMap<Uuid, HostedMediaSessionRecord>> =
+            Mutex::new(HashMap::new());
+
+        let sid_assist = Uuid::new_v4();
+        let sid_secondary_bus = Uuid::new_v4();
+        assert_ne!(sid_assist, sid_secondary_bus);
+
+        let perms = SessionPermission::tools_only(ToolPermission {
+            terminal: true,
+            file_upload: true,
+            ..ToolPermission::none()
+        });
+        let redeemed_resp = AssistRedeemResponse {
+            assist_id: Uuid::new_v4(),
+            target_device_id: "remote-host-sec".to_string(),
+            target_spki_sha256: Some(spki_acct.to_string()),
+            grant: SessionGrant {
+                session_id: sid_assist,
+                target_device_id: "remote-host-sec".to_string(),
+                token: "grant-token-sec".to_string(),
+                expires_at: Utc::now() + chrono::Duration::minutes(10),
+                candidates: vec![],
+                allowed_permissions: perms,
+                controller_spki_sha256: Some(spki_acct.to_string()),
+                revoked: false,
+            },
+        };
+        business
+            .assist
+            .store_redeemed_grant_for_account(Some("user-acct-a"), redeemed_resp.clone());
+        stream_ctrl.store_redeemed_assist_grant_for_account(Some("user-acct-a"), redeemed_resp);
+
+        // Seed a cached AuthorizedBusHandle keyed by `sid_assist` whose active tool bus session is
+        // the DISTINCT secondary `sid_secondary_bus` (C12 media-first -> secondary tool grant).
+        let lease_dropped = business
+            .assist
+            .test_seed_cached_assist_bus_handle(
+                Some("user-acct-a"),
+                sid_assist,
+                sid_secondary_bus,
+                "remote-host-sec",
+                perms,
+                Utc::now() + chrono::Duration::minutes(10),
+            )
+            .await;
+        assert_eq!(business.assist.cached_assist_bus_handle_count(), 1);
+        assert!(!lease_dropped.load(Ordering::SeqCst));
+
+        // Enqueue a transfer bound to `sid_secondary_bus` via transport_session_id so we verify
+        // logout tears down tools/transfers attached to the secondary bus session too!
+        let sample_file = dir.join("n06_secondary.bin");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&sample_file, b"secondary-bus-payload").expect("write sample file");
+        let transfer_id = Uuid::new_v4();
+        let queued = business
+            .transfers
+            .enqueue_for_peer_with_session(
+                "remote-host-sec".to_string(),
+                Some(sid_assist),
+                TransferRequest {
+                    transfer_id,
+                    direction: TransferDirection::Upload,
+                    source_kind: TransferSourceKind::FileManager,
+                    local_path: sample_file.to_string_lossy().to_string(),
+                    remote_dir: "uploads".to_string(),
+                    conflict_policy: ConflictPolicy::Rename,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("enqueue upload");
+        business
+            .transfers
+            .set_test_transport_session_id(queued.transfer_id, sid_secondary_bus);
+
+        // Logout Account A (`next_account_id = None`).
+        handle_account_identity_transition(
+            &engine,
+            &stream_ctrl,
+            hc.as_ref(),
+            &hosted_media_sessions,
+            &business,
+            Some("user-acct-a"),
+            None,
+            true,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            business.assist.cached_assist_bus_handle_count(),
+            0,
+            "N06: logout MUST drop cached AuthorizedBusHandle immediately"
+        );
+        assert!(
+            lease_dropped.load(Ordering::SeqCst),
+            "N06: logout MUST drop underlying RouteLease of cached AuthorizedBusHandle"
+        );
+
+        let transfer_after = business
+            .transfers
+            .list_queue(Some("remote-host-sec"))
+            .into_iter()
+            .find(|t| t.transfer_id == queued.transfer_id)
+            .expect("transfer record exists");
+        assert_eq!(
+            transfer_after.state,
+            linkpulse_proto::TransferState::Cancelled,
+            "N06: logout MUST cancel transfers bound to secondary bus_session_id"
+        );
+
+        // BOTH `sid_assist` AND `sid_secondary_bus` MUST be revoked in SessionAuthority!
+        let local_id = engine.local_host_state().device_id;
+        for sid in [sid_assist, sid_secondary_bus] {
+            let auth_res = engine
+                .session_authority()
+                .authorize(SessionAuthRequest {
+                    session_id: sid,
+                    controller_device_id: "ctrl-a".to_string(),
+                    controller_spki_sha256: spki_acct.to_string(),
+                    target_device_id: local_id.clone(),
+                    requested_permissions: perms,
+                    grant: None,
+                    grant_token: None,
+                    account_assertion: None,
+                    now: Utc::now(),
+                })
+                .await;
+            assert!(
+                auth_res.is_err(),
+                "N06: logout MUST revoke session {sid} in SessionAuthority"
+            );
+        }
 
         engine.shutdown().await;
         drop(business);

@@ -3499,3 +3499,302 @@ async fn c13_i18_assist_redeem_pushes_assist_session_activated_to_host_ws_and_re
     }
     assert_no_signal(&mut ws_host, Duration::from_millis(200)).await;
 }
+
+/// C12 regression: cross-account remote assist redeemer consumes primary assist grant `S1`
+/// for media first, then requests a scoped tool-only secondary grant `S2` via
+/// `POST /api/v1/sessions` + relay ticket via `POST /api/v1/relay/ticket`, and host revocation
+/// of the assist ticket atomically cascades revocation to BOTH `S1` and `S2`.
+#[tokio::test]
+async fn cross_account_assist_media_first_secondary_tool_grant_relay_and_cascade_revoke() {
+    use linkpulse_proto::{QualityPreset, ToolPermission};
+
+    let (http_base, ws_base) = spawn_p4_server().await;
+    let client = reqwest::Client::new();
+
+    let alice = register_user(&client, &http_base, "c12-alice@example.com", "Alice").await;
+    let bob = register_user(&client, &http_base, "c12-bob@example.com", "Bob").await;
+
+    let mut ws_host = register_device_via_ws(
+        &ws_base,
+        &alice.access_token,
+        sample_device("dev-c12-host", "C12 Host", true),
+    )
+    .await;
+
+    let bob_spki = "spki-c12c12c12c12c12c12c12c12c12c12c12c12c12c12c12c12c12c12c12c12c1212";
+    let make_session_req = |requested_permissions: SessionPermission| SessionRequest {
+        target_device_id: "dev-c12-host".to_string(),
+        quality: QualityPreset::Balanced,
+        view_only: false,
+        virtual_display: false,
+        client_width: 1920,
+        client_height: 1080,
+        client_fps: 60,
+        client_cert_pem: None,
+        client_unique_id: Some("bob-uid-12345678".to_string()),
+        client_name: Some("Bob C12".to_string()),
+        controller_spki_sha256: Some(bob_spki.to_string()),
+        requested_permissions: Some(requested_permissions),
+    };
+    let assist_perms = SessionPermission {
+        view: true,
+        input: true,
+        tools: ToolPermission {
+            terminal: true,
+            clipboard_read: true,
+            ..ToolPermission::none()
+        },
+    };
+
+    // 1. Alice issues an assist ticket granting view + input + terminal + clipboard_read (NO file_upload).
+    let ticket: AssistCodeTicket = client
+        .post(format!("{http_base}/api/v1/assist/tickets"))
+        .bearer_auth(&alice.access_token)
+        .json(&CreateAssistTicketRequest {
+            device_id: Some("dev-c12-host".to_string()),
+            allowed_permissions: Some(assist_perms),
+            max_duration_secs: Some(300),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2. Cross-account Bob redeems the assist ticket -> gets primary assist grant S1.
+    let redeemed: AssistRedeemResponse = client
+        .post(format!("{http_base}/api/v1/assist/redeem"))
+        .bearer_auth(&bob.access_token)
+        .json(&AssistRedeemRequest {
+            nine_digit_code: ticket.nine_digit_code.clone(),
+            temp_code: ticket.temp_code.clone(),
+            controller_device_id: "dev-bob-c12".to_string(),
+            controller_spki_sha256: bob_spki.to_string(),
+            controller_name: "Bob C12".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Drain initial AssistSessionActivated frame on host WS.
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::AssistSessionActivated { session_id, .. } => {
+            assert_eq!(session_id, redeemed.grant.session_id);
+        }
+        other => panic!("expected AssistSessionActivated, got {other:?}"),
+    }
+
+    // 3. Bob consumes primary assist grant S1 for media-first streaming.
+    let consume_s1 = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            redeemed.grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: redeemed.grant.token.clone(),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_s1.status(), StatusCode::OK);
+
+    // 4. Cross-account Bob MUST be rejected if requesting media (`view: true`) or out-of-scope tools (`file_upload: true`).
+    let media_escalation = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&bob.access_token)
+        .json(&make_session_req(SessionPermission::view_only()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        media_escalation.status(),
+        StatusCode::NOT_FOUND,
+        "cross-account create_session MUST reject view/input escalation"
+    );
+
+    let tool_escalation = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&bob.access_token)
+        .json(&make_session_req(SessionPermission::tools_only(
+            ToolPermission {
+                file_upload: true,
+                ..ToolPermission::none()
+            },
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        tool_escalation.status(),
+        StatusCode::FORBIDDEN,
+        "cross-account create_session MUST reject tools outside parent assist scope"
+    );
+
+    // 5. Cross-account Bob requests scoped tool-only secondary grant S2 (`terminal: true`,
+    //    `file_upload: true` -> intersected strictly down to `terminal: true`, capped to S1 expiry).
+    let secondary_grant: SessionGrant = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&bob.access_token)
+        .json(&make_session_req(SessionPermission::tools_only(
+            ToolPermission {
+                terminal: true,
+                file_upload: true,
+                ..ToolPermission::none()
+            },
+        )))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(secondary_grant.session_id, redeemed.grant.session_id);
+    assert!(!secondary_grant.allowed_permissions.view);
+    assert!(!secondary_grant.allowed_permissions.input);
+    assert!(secondary_grant.allowed_permissions.tools.terminal);
+    assert!(
+        !secondary_grant.allowed_permissions.tools.file_upload,
+        "secondary tool grant MUST intersect out ungranted tools"
+    );
+    assert!(
+        secondary_grant.expires_at <= redeemed.grant.expires_at,
+        "secondary tool grant MUST NOT outlive parent assist grant"
+    );
+    // Tool-only secondary grant MUST NEVER push SilentPairCertificate to host!
+    assert_no_signal(&mut ws_host, Duration::from_millis(150)).await;
+
+    // 6. Cross-account Bob can mint a business-bus relay ticket for S2, pushing RelayTunnelRequested to Alice's host WS!
+    let relay_resp = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&bob.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-c12-host".to_string(),
+            session_id: secondary_grant.session_id,
+            controller_spki_sha256: bob_spki.to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relay_resp.status(), StatusCode::CREATED);
+    let relay_ticket: RelayTicket = relay_resp.json().await.unwrap();
+    assert_eq!(relay_ticket.session_id, secondary_grant.session_id);
+    assert!(relay_ticket.supports_business_bus);
+    assert!(!relay_ticket.supports_media_direct);
+    match recv_signal(&mut ws_host).await {
+        SignalingMessage::RelayTunnelRequested { ticket } => {
+            assert_eq!(ticket.ticket_id, relay_ticket.ticket_id);
+            assert_eq!(ticket.session_id, secondary_grant.session_id);
+        }
+        other => panic!("expected RelayTunnelRequested on host WS, got {other:?}"),
+    }
+
+    // 7. Cross-account Bob consumes S2 cleanly once; second consume fails with 401.
+    let consume_s2 = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            secondary_grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: secondary_grant.token.clone(),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_s2.status(), StatusCode::OK);
+    let consume_s2_replay = client
+        .post(format!(
+            "{http_base}/api/v1/sessions/{}/consume",
+            secondary_grant.session_id
+        ))
+        .bearer_auth(&bob.access_token)
+        .json(&ConsumeSessionRequest {
+            token: secondary_grant.token.clone(),
+            controller_spki_sha256: Some(bob_spki.to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consume_s2_replay.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. Alice revokes the assist ticket -> atomically cascades revocation to BOTH S1 and S2!
+    let revoke_resp = client
+        .post(format!(
+            "{http_base}/api/v1/assist/tickets/{}/revoke",
+            ticket.assist_id
+        ))
+        .bearer_auth(&alice.access_token)
+        .json(&serde_json::json!({ "reason": "host ended assist" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    let mut revoked_sids = Vec::new();
+    for _ in 0..2 {
+        match recv_signal(&mut ws_host).await {
+            SignalingMessage::SessionGrantRevoked { session_id, .. } => {
+                revoked_sids.push(session_id);
+            }
+            other => panic!("expected SessionGrantRevoked for parent & child grants, got {other:?}"),
+        }
+    }
+    assert!(
+        revoked_sids.contains(&redeemed.grant.session_id),
+        "primary assist grant S1 must receive SessionGrantRevoked"
+    );
+    assert!(
+        revoked_sids.contains(&secondary_grant.session_id),
+        "derived secondary tool grant S2 must receive cascade SessionGrantRevoked"
+    );
+
+    // 9. After revocation, Bob can NO LONGER mint a relay ticket for S2 OR mint a new secondary tool grant!
+    let relay_after_revoke = client
+        .post(format!("{http_base}/api/v1/relay/ticket"))
+        .bearer_auth(&bob.access_token)
+        .json(&RelayTicketRequest {
+            target_device_id: "dev-c12-host".to_string(),
+            session_id: secondary_grant.session_id,
+            controller_spki_sha256: bob_spki.to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        relay_after_revoke.status(),
+        StatusCode::FORBIDDEN,
+        "cascade-revoked S2 must immediately fail relay ticket issuance"
+    );
+
+    let new_secondary_after_revoke = client
+        .post(format!("{http_base}/api/v1/sessions"))
+        .bearer_auth(&bob.access_token)
+        .json(&make_session_req(SessionPermission::tools_only(
+            ToolPermission {
+                terminal: true,
+                ..ToolPermission::none()
+            },
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        new_secondary_after_revoke.status(),
+        StatusCode::NOT_FOUND,
+        "revoked parent assist grant must not authorize new secondary tool grants"
+    );
+}
