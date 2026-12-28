@@ -3651,3 +3651,475 @@ async fn i09_c11_clipboard_offered_file_outside_recv_root_downloads_cleanly_and_
 
     server_handle.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n17_outside_root_clipboard_download_failure_sanitizes_host_paths_on_wire() {
+    use linkpulse_core::business::clipboard::{
+        derive_clipboard_file_transfer_id, ClipboardSessionKey,
+    };
+
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
+    let host_recv_root = TempTestDir::new("n17-host-recv-root");
+    let host_outside_base = TempTestDir::new("n17-outside-base");
+    let sentinel_component = "secret_host_user_n17_private_dir";
+    let sentinel_dir = host_outside_base.path().join(sentinel_component);
+    let sentinel_sub_component = "secret_sub_n17_parent";
+    let sentinel_sub_dir = sentinel_dir.join(sentinel_sub_component);
+    std::fs::create_dir_all(&sentinel_sub_dir).unwrap();
+
+    // Prepare 3 outside-root offered files whose failure modes exercise:
+    //  (1) missing target file (`open_confined_file` NotFound)
+    //  (2) file replaced with a directory (`open_confined_file` PermissionDenied / non-regular)
+    //  (3) missing offered parent directory (`canonicalize(parent_dir)` failure)
+    let vanished_path = sentinel_dir.join("vanished_offer.bin");
+    let dir_swapped_path = sentinel_dir.join("swapped_dir_offer.bin");
+    let vanished_parent_file = sentinel_sub_dir.join("parent_gone_offer.bin");
+    std::fs::write(&vanished_path, b"vanishing-payload").unwrap();
+    std::fs::write(&dir_swapped_path, b"swapped-to-dir-payload").unwrap();
+    std::fs::write(&vanished_parent_file, b"parent-removed-payload").unwrap();
+
+    let host_id =
+        generate_self_signed_identity("host-n17-sanitize", &["localhost", "127.0.0.1"]).unwrap();
+    let ctrl_id =
+        generate_self_signed_identity("ctrl-n17-sanitize", &["localhost", "127.0.0.1"]).unwrap();
+
+    let host_transfer = Arc::new(FileTransferModule::with_root(host_recv_root.path()));
+    let (host_clipboard, _mem_cb) = ClipboardModule::with_memory_backend("host-n17-sanitize");
+    let host_clipboard = Arc::new(host_clipboard);
+
+    let mut registry = BusinessRegistry::new();
+    registry.register(Arc::clone(&host_transfer) as Arc<dyn BusinessModule>);
+    registry.register(Arc::clone(&host_clipboard) as Arc<dyn BusinessModule>);
+
+    let perm = full_p3_permissions();
+    let server_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(registry),
+    )
+    .with_authority(Arc::new(StaticAuthority::new(perm)))
+    .with_host_capabilities(full_p3_capabilities())
+    .with_transfer_sink(Arc::clone(&host_transfer.manager) as Arc<dyn TransferSink>)
+    .start()
+    .await
+    .expect("start bus server for N17");
+
+    let route = prepared_loopback_route(server_handle.local_addr());
+    let client = BusClient::connect_pinned(&route, &ctrl_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+    let sid = Uuid::new_v4();
+    let mut ctrl = client.open_stream(BusStreamKind::Control).await.unwrap();
+    client
+        .authorize_session(&mut ctrl, sid, None, perm)
+        .await
+        .unwrap();
+
+    let mut clip = client.open_stream(BusStreamKind::Clipboard).await.unwrap();
+    let mut xfer = client.open_stream(BusStreamKind::Transfer).await.unwrap();
+
+    let clip_owner = ClipboardSessionKey::new(&ctrl_id.spki_sha256, sid);
+    host_clipboard
+        .publish_local_file_offer(
+            &clip_owner,
+            vec![
+                (
+                    ClipboardFileDescriptor {
+                        id: "n17-d0".to_string(),
+                        name: "vanished_offer.bin".to_string(),
+                        size_bytes: 17,
+                        is_dir: false,
+                        sha256: None,
+                    },
+                    vanished_path.to_string_lossy().into_owned(),
+                ),
+                (
+                    ClipboardFileDescriptor {
+                        id: "n17-d1".to_string(),
+                        name: "swapped_dir_offer.bin".to_string(),
+                        size_bytes: 22,
+                        is_dir: false,
+                        sha256: None,
+                    },
+                    dir_swapped_path.to_string_lossy().into_owned(),
+                ),
+                (
+                    ClipboardFileDescriptor {
+                        id: "n17-d2".to_string(),
+                        name: "parent_gone_offer.bin".to_string(),
+                        size_bytes: 22,
+                        is_dir: false,
+                        sha256: None,
+                    },
+                    vanished_parent_file.to_string_lossy().into_owned(),
+                ),
+            ],
+        )
+        .expect("publish N17 outside-root offers");
+
+    let pushed = tokio::time::timeout(Duration::from_secs(2), clip.recv())
+        .await
+        .expect("timely FileOffer push")
+        .expect("Clipboard stream open");
+    assert!(matches!(
+        pushed,
+        BusFrame::Clipboard(ClipboardMessage::FileOffer { ref files, .. }) if files.len() == 3
+    ));
+
+    let base_tid = Uuid::new_v4();
+    clip.send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+        transfer_id: base_tid,
+        descriptor_ids: vec![
+            "n17-d0".to_string(),
+            "n17-d1".to_string(),
+            "n17-d2".to_string(),
+        ],
+    }))
+    .await
+    .unwrap();
+    let expected_ack_seq = ClipboardMessage::file_request_ack_seq(base_tid);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), clip.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == expected_ack_seq
+    ));
+
+    // Mutate host filesystem BEFORE controller sends StartDownload:
+    std::fs::remove_file(&vanished_path).unwrap();
+    std::fs::remove_file(&dir_swapped_path).unwrap();
+    std::fs::create_dir(&dir_swapped_path).unwrap();
+    std::fs::remove_dir_all(&sentinel_sub_dir).unwrap();
+
+    let sentinel_dir_str = sentinel_dir.to_string_lossy().into_owned();
+    let base_dir_str = host_outside_base.path().to_string_lossy().into_owned();
+    let recv_root_str = host_recv_root.path().to_string_lossy().into_owned();
+
+    let assert_wire_reason_sanitized = |label: &str, reason: &str| {
+        assert!(!reason.trim().is_empty(), "{label}: reason must be non-empty");
+        assert!(
+            !reason.contains(sentinel_component),
+            "{label}: wire reason leaked sentinel host dir `{sentinel_component}`: {reason}"
+        );
+        assert!(
+            !reason.contains(sentinel_sub_component),
+            "{label}: wire reason leaked sentinel subdir `{sentinel_sub_component}`: {reason}"
+        );
+        assert!(
+            !reason.contains(&sentinel_dir_str),
+            "{label}: wire reason leaked full sentinel parent path: {reason}"
+        );
+        assert!(
+            !reason.contains(&base_dir_str),
+            "{label}: wire reason leaked temp base dir path: {reason}"
+        );
+        assert!(
+            !reason.contains(&recv_root_str),
+            "{label}: wire reason leaked host recv_root path: {reason}"
+        );
+        assert!(
+            !reason.contains(":\\") && !reason.contains("\\\\?\\") && !reason.contains('\\'),
+            "{label}: wire reason leaked Windows absolute path / backslash: {reason}"
+        );
+        assert!(
+            !reason.contains("(os error "),
+            "{label}: wire reason leaked raw OS io::Error text: {reason}"
+        );
+        let lower = reason.to_ascii_lowercase();
+        for unix_prefix in ["/users/", "/home/", "/tmp/", "/var/", "/private/"] {
+            assert!(
+                !lower.contains(unix_prefix),
+                "{label}: wire reason leaked Unix host path prefix `{unix_prefix}`: {reason}"
+            );
+        }
+    };
+
+    let cases = [
+        (
+            "removed-outside-root-file",
+            derive_clipboard_file_transfer_id(base_tid, 0),
+            TransferSourceKind::ClipboardFile,
+            "vanished_offer.bin",
+            "clipboard",
+        ),
+        (
+            "replaced-with-directory",
+            derive_clipboard_file_transfer_id(base_tid, 1),
+            TransferSourceKind::ClipboardFile,
+            "swapped_dir_offer.bin",
+            "clipboard",
+        ),
+        (
+            "removed-parent-directory",
+            derive_clipboard_file_transfer_id(base_tid, 2),
+            TransferSourceKind::ClipboardFile,
+            "parent_gone_offer.bin",
+            "clipboard",
+        ),
+        (
+            "missing-in-root-filemanager",
+            Uuid::new_v4(),
+            TransferSourceKind::FileManager,
+            "does_not_exist_fm.bin",
+            "",
+        ),
+    ];
+
+    for (label, tid, source_kind, file_name, remote_dir) in cases {
+        xfer.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: tid,
+            direction: TransferDirection::Download,
+            source_kind,
+            file_name: file_name.to_string(),
+            remote_dir: remote_dir.to_string(),
+            total_bytes: 0,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+
+        match recv_transfer_msg(&mut xfer).await {
+            TransferMessage::Accept {
+                transfer_id,
+                accepted: false,
+                reason: Some(reason),
+                ..
+            } => {
+                assert_eq!(transfer_id, tid);
+                assert_wire_reason_sanitized(label, &reason);
+            }
+            other => panic!("{label}: expected rejected Accept with reason, got {other:?}"),
+        }
+    }
+
+    server_handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn i09_multi_file_outside_root_clipboard_download_delivers_all_files_end_to_end() {
+    use linkpulse_core::business::clipboard::{
+        derive_clipboard_file_transfer_id, ClipboardSessionKey,
+    };
+    use linkpulse_core::business::file_transfer::TransferOwner;
+
+    let _hol_bench_guard = HOL_BENCH_ISOLATION.read().await;
+    let host_recv_root = TempTestDir::new("i09-multi-host-recv-root");
+    let host_outside_a = TempTestDir::new("i09-multi-outside-a");
+    let host_outside_b = TempTestDir::new("i09-multi-outside-b");
+    let ctrl_recv_root = TempTestDir::new("i09-multi-ctrl-root");
+
+    // Create 3 distinct files strictly OUTSIDE `host_recv_root` (spanning two outside directories).
+    let file_specs = [
+        (
+            "multi-d0",
+            "alpha_report.bin",
+            host_outside_a.path().join("alpha_report.bin"),
+            make_deterministic_payload(140 * 1024 + 13, 19),
+        ),
+        (
+            "multi-d1",
+            "beta_notes.txt",
+            host_outside_a.path().join("beta_notes.txt"),
+            make_deterministic_payload(75 * 1024 + 29, 47),
+        ),
+        (
+            "multi-d2",
+            "gamma_archive.dat",
+            host_outside_b.path().join("gamma_archive.dat"),
+            make_deterministic_payload(210 * 1024 + 7, 97),
+        ),
+    ];
+
+    let mut offer_entries = Vec::with_capacity(file_specs.len());
+    let mut expected_shas = Vec::with_capacity(file_specs.len());
+    for (desc_id, name, path, payload) in &file_specs {
+        assert!(
+            !path.starts_with(host_recv_root.path()),
+            "offered file `{name}` must reside strictly outside host_recv_root"
+        );
+        std::fs::write(path, payload).unwrap();
+        let sha = sha256_hex(payload);
+        offer_entries.push((
+            ClipboardFileDescriptor {
+                id: (*desc_id).to_string(),
+                name: (*name).to_string(),
+                size_bytes: payload.len() as u64,
+                is_dir: false,
+                sha256: Some(sha.clone()),
+            },
+            path.to_string_lossy().into_owned(),
+        ));
+        expected_shas.push(sha);
+    }
+
+    let host_id =
+        generate_self_signed_identity("host-i09-multi", &["localhost", "127.0.0.1"]).unwrap();
+    let ctrl_id =
+        generate_self_signed_identity("ctrl-i09-multi", &["localhost", "127.0.0.1"]).unwrap();
+
+    let host_cfg = TransferConfig::with_root(host_recv_root.path())
+        .with_chunk_size(16 * 1024)
+        .with_rate_limit(2 * 1024 * 1024, 64 * 1024)
+        .with_max_concurrent_transfers(4);
+    let host_transfer = Arc::new(FileTransferModule::with_config(host_cfg));
+    let (host_clipboard, _mem_cb) = ClipboardModule::with_memory_backend("host-i09-multi");
+    let host_clipboard = Arc::new(host_clipboard);
+
+    let mut registry = BusinessRegistry::new();
+    registry.register(Arc::clone(&host_transfer) as Arc<dyn BusinessModule>);
+    registry.register(Arc::clone(&host_clipboard) as Arc<dyn BusinessModule>);
+
+    let perm = full_p3_permissions();
+    let server_handle = BusServer::new(
+        BusServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: true,
+            },
+        },
+        Arc::new(registry),
+    )
+    .with_authority(Arc::new(StaticAuthority::new(perm)))
+    .with_host_capabilities(full_p3_capabilities())
+    .with_transfer_sink(Arc::clone(&host_transfer.manager) as Arc<dyn TransferSink>)
+    .start()
+    .await
+    .expect("start bus server for I09 multi-file");
+
+    let route = prepared_loopback_route(server_handle.local_addr());
+    let client = BusClient::connect_pinned(&route, &ctrl_id, &host_id.spki_sha256)
+        .await
+        .unwrap();
+    let sid = Uuid::new_v4();
+    let mut ctrl = client.open_stream(BusStreamKind::Control).await.unwrap();
+    client
+        .authorize_session(&mut ctrl, sid, None, perm)
+        .await
+        .unwrap();
+
+    let mut clip = client.open_stream(BusStreamKind::Clipboard).await.unwrap();
+    let mut xfer = client.open_stream(BusStreamKind::Transfer).await.unwrap();
+
+    // 1. Host publishes all 3 outside-root files in ONE FileOffer.
+    let clip_owner = ClipboardSessionKey::new(&ctrl_id.spki_sha256, sid);
+    host_clipboard
+        .publish_local_file_offer(&clip_owner, offer_entries)
+        .expect("publish 3 outside-root local offers");
+
+    let pushed = tokio::time::timeout(Duration::from_secs(2), clip.recv())
+        .await
+        .expect("timely 3-file FileOffer push")
+        .expect("Clipboard stream open");
+    match pushed {
+        BusFrame::Clipboard(ClipboardMessage::FileOffer { files, .. }) => {
+            assert_eq!(files.len(), 3);
+            assert_eq!(files[0].id, "multi-d0");
+            assert_eq!(files[1].id, "multi-d1");
+            assert_eq!(files[2].id, "multi-d2");
+        }
+        other => panic!("expected 3-file FileOffer, got {other:?}"),
+    }
+
+    // 2. Controller sends ONE FileRequest referencing all 3 descriptors -> host queues all 3
+    //    under deterministic `derive_clipboard_file_transfer_id(base_tid, 0..3)`.
+    let base_tid = Uuid::new_v4();
+    clip.send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+        transfer_id: base_tid,
+        descriptor_ids: vec![
+            "multi-d0".to_string(),
+            "multi-d1".to_string(),
+            "multi-d2".to_string(),
+        ],
+    }))
+    .await
+    .unwrap();
+    let expected_ack_seq = ClipboardMessage::file_request_ack_seq(base_tid);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), clip.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == expected_ack_seq
+    ));
+
+    let owner = TransferOwner::new(&ctrl_id.spki_sha256, sid);
+    for idx in 0..3 {
+        let derived_tid = derive_clipboard_file_transfer_id(base_tid, idx);
+        let queued = host_transfer
+            .manager
+            .get_item_for_owner(&owner, derived_tid)
+            .expect("each derived transfer_id must be queued for authenticated owner");
+        assert_eq!(queued.source_kind, TransferSourceKind::ClipboardFile);
+        assert_eq!(queued.direction, TransferDirection::Download);
+        assert_eq!(queued.state, TransferState::Pending);
+    }
+
+    // 3. Controller downloads ALL 3 files on the SAME authenticated session using the
+    //    deterministic transfer IDs `derive_clipboard_file_transfer_id(base_tid, 0..3)`!
+    let ctrl_mgr = TransferManager::with_root(ctrl_recv_root.path());
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+
+    for (idx, (_desc_id, name, _host_path, expected_payload)) in file_specs.iter().enumerate() {
+        let derived_tid = derive_clipboard_file_transfer_id(base_tid, idx);
+        let downloaded = ctrl_mgr
+            .download_file(
+                &mut xfer,
+                TransferRequest {
+                    transfer_id: derived_tid,
+                    direction: TransferDirection::Download,
+                    source_kind: TransferSourceKind::ClipboardFile,
+                    local_path: format!("clipboard_batch/{name}"),
+                    remote_dir: "clipboard".to_string(),
+                    conflict_policy: ConflictPolicy::Overwrite,
+                },
+                name,
+                &mut cancel_rx,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("multi-file outside-root download idx={idx} ({name}) failed: {err}")
+            });
+
+        assert_eq!(downloaded.transfer_id, derived_tid);
+        assert_eq!(downloaded.state, TransferState::Completed);
+        assert_eq!(downloaded.source_kind, TransferSourceKind::ClipboardFile);
+        assert_eq!(
+            downloaded.sha256.as_deref(),
+            Some(expected_shas[idx].as_str())
+        );
+        assert_eq!(
+            downloaded.remote_path,
+            format!("clipboard/{name}"),
+            "wire path for idx={idx} must stay sanitized"
+        );
+
+        let saved_path = ctrl_recv_root
+            .path()
+            .join("clipboard_batch")
+            .join(name);
+        assert_eq!(std::fs::read(&saved_path).unwrap(), *expected_payload);
+        assert_eq!(
+            compute_file_sha256(&saved_path).await.unwrap(),
+            expected_shas[idx]
+        );
+    }
+
+    assert!(find_part_files(ctrl_recv_root.path()).is_empty());
+    assert!(find_part_files(host_recv_root.path()).is_empty());
+
+    server_handle.shutdown();
+}

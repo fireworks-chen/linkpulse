@@ -5,8 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use linkpulse_core::business::build_default_registry;
 use linkpulse_core::business::clipboard::{
-    compute_text_sha256, ClipboardConfig, ClipboardModule, ClipboardSessionKey,
-    MemoryClipboardBackend, DEFAULT_MAX_TEXT_BYTES,
+    compute_text_sha256, derive_clipboard_file_transfer_id, ClipboardConfig, ClipboardModule,
+    ClipboardSessionKey, MemoryClipboardBackend, DEFAULT_MAX_TEXT_BYTES,
 };
 use linkpulse_core::foundation::bus::{BusClient, BusServer, BusServerConfig};
 use linkpulse_core::foundation::context::{
@@ -1043,6 +1043,10 @@ async fn file_clipboard_offer_and_request_handoff_to_transfer_sink() {
         assert_eq!(recorded[0].source_kind, TransferSourceKind::ClipboardFile);
         assert_eq!(recorded[0].direction, TransferDirection::Upload);
         assert_eq!(recorded[0].local_path, "design-spec.pdf");
+        assert_eq!(
+            recorded[1].transfer_id,
+            derive_clipboard_file_transfer_id(req_transfer_id, 1)
+        );
         assert_eq!(recorded[1].source_kind, TransferSourceKind::ClipboardFile);
         assert_eq!(recorded[1].direction, TransferDirection::Upload);
         assert_eq!(recorded[1].local_path, "assets.zip");
@@ -1858,4 +1862,187 @@ async fn c11_file_request_enqueues_with_authenticated_session_owner_on_transfer_
     drop(peer_a);
     task_a.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn i09_deterministic_multi_file_transfer_ids_across_handle_and_enqueue() {
+    // 1. Pure derivation properties: idx 0 == base; idx 1, 2 deterministic across repeated calls & distinct.
+    let base_a = Uuid::new_v4();
+    let base_b = Uuid::new_v4();
+    let d0 = derive_clipboard_file_transfer_id(base_a, 0);
+    let d1 = derive_clipboard_file_transfer_id(base_a, 1);
+    let d2 = derive_clipboard_file_transfer_id(base_a, 2);
+
+    assert_eq!(d0, base_a);
+    assert_eq!(d1, derive_clipboard_file_transfer_id(base_a, 1));
+    assert_eq!(d2, derive_clipboard_file_transfer_id(base_a, 2));
+    assert_ne!(d0, d1);
+    assert_ne!(d0, d2);
+    assert_ne!(d1, d2);
+    assert_ne!(d1, derive_clipboard_file_transfer_id(base_b, 1));
+    assert_eq!(d1.get_version_num(), 5);
+    assert_eq!(d2.get_version_num(), 5);
+    assert_eq!(d1.get_variant(), uuid::Variant::RFC4122);
+    assert_eq!(d2.get_variant(), uuid::Variant::RFC4122);
+
+    let all_tools = ToolPermission {
+        clipboard_read: true,
+        clipboard_write: true,
+        file_upload: true,
+        file_download: true,
+        ..ToolPermission::none()
+    };
+
+    let make_desc = |id: &str, name: &str| ClipboardFileDescriptor {
+        id: id.to_string(),
+        name: name.to_string(),
+        size_bytes: 128,
+        is_dir: false,
+        sha256: None,
+    };
+
+    // 2. handle_file_request (local offers -> Download) AND handle_file_request (remote offers -> Upload)
+    //    AND enqueue_remote_file_request ALL derive exact deterministic transfer IDs for indices 0..3.
+    let sink = Arc::new(RecordingTransferSink::default());
+    let (module, _mem) = ClipboardModule::with_memory_backend("host-i09-det");
+    let module = Arc::new(module);
+    let (ctx, _cancel) = build_context("ctrl-i09", all_tools, Arc::clone(&sink) as _);
+    let owner = ClipboardSessionKey::from_context(&ctx);
+
+    let local_descs = vec![
+        (make_desc("loc-0", "one.bin"), "/tmp/one.bin".to_string()),
+        (make_desc("loc-1", "two.bin"), "/tmp/two.bin".to_string()),
+        (make_desc("loc-2", "three.bin"), "/tmp/three.bin".to_string()),
+    ];
+    module
+        .build_local_file_offer(&owner, local_descs)
+        .expect("register 3 local offers");
+
+    let (mut peer, host_stream) = BusStream::pair(BusStreamKind::Clipboard, 32);
+    let task = tokio::spawn({
+        let m = Arc::clone(&module);
+        let c = Arc::clone(&ctx);
+        async move { m.handle(c, host_stream).await }
+    });
+
+    // 2a. Local file offer request -> Download with deterministic IDs 0, 1, 2.
+    let local_base_tid = Uuid::new_v4();
+    peer.send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+        transfer_id: local_base_tid,
+        descriptor_ids: vec![
+            "loc-0".to_string(),
+            "loc-1".to_string(),
+            "loc-2".to_string(),
+        ],
+    }))
+    .await
+    .unwrap();
+    let local_ack_seq = ClipboardMessage::file_request_ack_seq(local_base_tid);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), peer.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == local_ack_seq
+    ));
+
+    let rec_after_local = sink.recorded();
+    assert_eq!(rec_after_local.len(), 3);
+    for (idx, req) in rec_after_local.iter().enumerate() {
+        assert_eq!(
+            req.transfer_id,
+            derive_clipboard_file_transfer_id(local_base_tid, idx)
+        );
+        assert_eq!(req.direction, TransferDirection::Download);
+        assert_eq!(req.source_kind, TransferSourceKind::ClipboardFile);
+    }
+
+    // 2b. Remote FileOffer -> inbound FileRequest (Upload) AND local enqueue_remote_file_request (Download).
+    let remote_descs = vec![
+        make_desc("rem-0", "alpha.txt"),
+        make_desc("rem-1", "beta.txt"),
+        make_desc("rem-2", "gamma.txt"),
+    ];
+    peer.send(BusFrame::Clipboard(ClipboardMessage::FileOffer {
+        origin_device_id: "ctrl-i09".to_string(),
+        seq: 1,
+        files: remote_descs,
+    }))
+    .await
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), peer.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq: 1,
+            accepted: true,
+            reason: None,
+        }))
+    ));
+
+    let remote_base_tid = Uuid::new_v4();
+    peer.send(BusFrame::Clipboard(ClipboardMessage::FileRequest {
+        transfer_id: remote_base_tid,
+        descriptor_ids: vec![
+            "rem-0".to_string(),
+            "rem-1".to_string(),
+            "rem-2".to_string(),
+        ],
+    }))
+    .await
+    .unwrap();
+    let remote_ack_seq = ClipboardMessage::file_request_ack_seq(remote_base_tid);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), peer.recv())
+            .await
+            .unwrap(),
+        Some(BusFrame::Clipboard(ClipboardMessage::Ack {
+            seq,
+            accepted: true,
+            reason: None,
+        })) if seq == remote_ack_seq
+    ));
+
+    let rec_after_remote = sink.recorded();
+    assert_eq!(rec_after_remote.len(), 6);
+    for idx in 0..3 {
+        assert_eq!(
+            rec_after_remote[3 + idx].transfer_id,
+            derive_clipboard_file_transfer_id(remote_base_tid, idx)
+        );
+        assert_eq!(rec_after_remote[3 + idx].direction, TransferDirection::Upload);
+    }
+
+    // 2c. enqueue_remote_file_request produces the exact same deterministic IDs for indices 0..3.
+    let enqueue_base_tid = Uuid::new_v4();
+    let enqueued_items = module
+        .enqueue_remote_file_request(
+            &ctx,
+            enqueue_base_tid,
+            &[
+                "rem-0".to_string(),
+                "rem-1".to_string(),
+                "rem-2".to_string(),
+            ],
+            Some("clipboard"),
+            TransferDirection::Download,
+        )
+        .await
+        .expect("enqueue_remote_file_request 3 items");
+    assert_eq!(enqueued_items.len(), 3);
+    for (idx, item) in enqueued_items.iter().enumerate() {
+        assert_eq!(
+            item.transfer_id,
+            derive_clipboard_file_transfer_id(enqueue_base_tid, idx)
+        );
+        assert_eq!(item.source_kind, TransferSourceKind::ClipboardFile);
+        assert_eq!(item.direction, TransferDirection::Download);
+    }
+
+    drop(peer);
+    task.await.unwrap().unwrap();
 }

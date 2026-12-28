@@ -5101,3 +5101,256 @@ async fn c11_resume_rejects_source_kind_mismatch_for_upload_and_download() {
         task.await.unwrap().unwrap();
     }
 }
+
+#[tokio::test]
+async fn c11_persisted_resume_metadata_missing_source_kind_fails_closed() {
+    const EXPECTED_MISSING_SOURCE_KIND_ERR: &str =
+        "断点续传元数据缺少受信任的来源类型 (source_kind)，拒绝恢复";
+
+    let host_root = TempTestDir::new("c11-missing-sk-host");
+    let ctrl_root = TempTestDir::new("c11-missing-sk-ctrl");
+    let payload = make_deterministic_payload(128 * 1024 + 17, 107);
+    let split = DEFAULT_CHUNK_SIZE_BYTES;
+
+    let spki = "c".repeat(64);
+    let sid = Uuid::new_v4();
+    let tools = ToolPermission {
+        file_upload: true,
+        file_download: true,
+        ..ToolPermission::none()
+    };
+
+    // --- 1. Host persisted upload staging metadata (`.lp.part.meta`) omitting `source_kind` ---
+    let staging_tid = Uuid::new_v4();
+    let host_mod = Arc::new(FileTransferModule::with_root(host_root.path()));
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&host_mod.manager),
+            "ctrl-c11-legacy",
+            &spki,
+            sid,
+            tools,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let m = Arc::clone(&host_mod);
+        let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+        s.send(BusFrame::Transfer(TransferMessage::Start {
+            transfer_id: staging_tid,
+            direction: TransferDirection::Upload,
+            source_kind: TransferSourceKind::FileManager,
+            file_name: "legacy_stage.bin".to_string(),
+            remote_dir: "vault".to_string(),
+            total_bytes: payload.len() as u64,
+            resume_offset: 0,
+            conflict_policy: ConflictPolicy::Overwrite,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_transfer_msg(&mut s).await,
+            TransferMessage::Accept { accepted: true, resume_offset: 0, .. }
+        ));
+        s.send(BusFrame::Transfer(TransferMessage::Chunk {
+            transfer_id: staging_tid,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&payload[..split]),
+            eof: false,
+        }))
+        .await
+        .unwrap();
+        let _ = recv_transfer_msg(&mut s).await;
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // Verify normal write includes `source_kind`, then strip `source_kind` to simulate legacy/tampered JSON.
+    let part_path = staging_part_path_for(
+        &host_root.path().join("vault").join("legacy_stage.bin"),
+        staging_tid,
+    );
+    let meta_path = staging_meta_path_for(&part_path);
+    assert!(part_path.exists() && meta_path.exists());
+    let mut meta_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    assert!(
+        meta_val.get("source_kind").is_some() && !meta_val["source_kind"].is_null(),
+        "normal host write must persist authoritative source_kind"
+    );
+    meta_val
+        .as_object_mut()
+        .expect("staging meta JSON object")
+        .remove("source_kind");
+    std::fs::write(&meta_path, serde_json::to_vec(&meta_val).unwrap()).unwrap();
+
+    // Fresh restarted host module reading disk `.lp.part.meta`:
+    let restarted_host = Arc::new(FileTransferModule::with_root(host_root.path()));
+
+    // 1a. `authorize_restart_resume` MUST fail closed when persisted `source_kind` is missing!
+    let grant_err = restarted_host.manager.authorize_restart_resume(
+        staging_tid,
+        &spki,
+        sid,
+        Uuid::new_v4(),
+    );
+    assert!(
+        matches!(
+            grant_err,
+            Err(FoundationError::InvalidInput(ref msg)) if msg == EXPECTED_MISSING_SOURCE_KIND_ERR
+        ),
+        "authorize_restart_resume must reject missing source_kind fail-closed, got {grant_err:?}"
+    );
+
+    // 1b. Same-session disk resume (`handle_start_upload`) MUST fail closed for EVERY source_kind!
+    {
+        let (ctx, _cancel) = build_test_context_with_identity(
+            Arc::clone(&restarted_host.manager),
+            "ctrl-c11-legacy",
+            &spki,
+            sid,
+            tools,
+        );
+        let (mut s, srv) = BusStream::pair(BusStreamKind::Transfer, 32);
+        let m = Arc::clone(&restarted_host);
+        let task = tokio::spawn(async move { m.handle(ctx, srv).await });
+
+        for attempted_kind in [
+            TransferSourceKind::FileManager,
+            TransferSourceKind::ClipboardFile,
+            TransferSourceKind::WindowDrop,
+        ] {
+            s.send(BusFrame::Transfer(TransferMessage::Start {
+                transfer_id: staging_tid,
+                direction: TransferDirection::Upload,
+                source_kind: attempted_kind,
+                file_name: "legacy_stage.bin".to_string(),
+                remote_dir: "vault".to_string(),
+                total_bytes: payload.len() as u64,
+                resume_offset: split as u64,
+                conflict_policy: ConflictPolicy::Overwrite,
+            }))
+            .await
+            .unwrap();
+            match recv_transfer_msg(&mut s).await {
+                TransferMessage::Accept {
+                    transfer_id,
+                    accepted: false,
+                    reason: Some(reason),
+                    ..
+                } => {
+                    assert_eq!(transfer_id, staging_tid);
+                    assert_eq!(
+                        reason, EXPECTED_MISSING_SOURCE_KIND_ERR,
+                        "disk staging resume with missing source_kind must reject explicitly for {attempted_kind:?}"
+                    );
+                }
+                other => panic!(
+                    "expected rejected Accept for missing staging source_kind ({attempted_kind:?}), got {other:?}"
+                ),
+            }
+        }
+
+        drop(s);
+        task.await.unwrap().unwrap();
+    }
+
+    // --- 2. Controller persisted upload metadata (`.<tid>.lp.upload.meta`) omitting `source_kind` ---
+    let ctrl_up_tid = Uuid::new_v4();
+    let local_src_path = ctrl_root.path().join("legacy_ctrl_upload.bin");
+    std::fs::write(&local_src_path, &payload).unwrap();
+    let ctrl_up_meta_path = ctrl_root
+        .path()
+        .join(format!(".{ctrl_up_tid}.lp.upload.meta"));
+    let ctrl_up_json = serde_json::json!({
+        "transfer_id": ctrl_up_tid,
+        "local_path": local_src_path.to_string_lossy(),
+        "file_name": "legacy_ctrl_upload.bin",
+        "remote_dir": "uploads",
+        "total_bytes": payload.len() as u64,
+        "transferred_bytes": split as u64,
+        "conflict_policy": ConflictPolicy::Overwrite
+    });
+    std::fs::write(
+        &ctrl_up_meta_path,
+        serde_json::to_vec(&ctrl_up_json).unwrap(),
+    )
+    .unwrap();
+
+    let ctrl_mgr_up = TransferManager::with_root(ctrl_root.path());
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (mut ctrl_up_stream, _unused_peer) = BusStream::pair(BusStreamKind::Transfer, 8);
+    let up_req = TransferRequest {
+        transfer_id: ctrl_up_tid,
+        direction: TransferDirection::Upload,
+        source_kind: TransferSourceKind::FileManager,
+        local_path: local_src_path.to_string_lossy().into_owned(),
+        remote_dir: "uploads".to_string(),
+        conflict_policy: ConflictPolicy::Overwrite,
+    };
+    let up_resume_err = ctrl_mgr_up
+        .resume_upload(&mut ctrl_up_stream, up_req.clone(), &mut cancel_rx)
+        .await;
+    assert!(
+        matches!(
+            up_resume_err,
+            Err(FoundationError::InvalidInput(ref msg)) if msg == EXPECTED_MISSING_SOURCE_KIND_ERR
+        ),
+        "controller resume_upload must fail closed when persisted source_kind is omitted, got {up_resume_err:?}"
+    );
+    let up_start_err = ctrl_mgr_up
+        .upload_file(&mut ctrl_up_stream, up_req, &mut cancel_rx)
+        .await;
+    assert!(
+        matches!(
+            up_start_err,
+            Err(FoundationError::InvalidInput(ref msg)) if msg == EXPECTED_MISSING_SOURCE_KIND_ERR
+        ),
+        "controller upload_file picking up persisted meta without source_kind must fail closed, got {up_start_err:?}"
+    );
+
+    // --- 3. Controller persisted download metadata (`.<dest>.<tid>.lp.part.meta`) omitting `source_kind` ---
+    let ctrl_dl_tid = Uuid::new_v4();
+    let dl_dir = ctrl_root.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let canonical_dl_final = std::fs::canonicalize(&dl_dir)
+        .unwrap()
+        .join("legacy_ctrl_download.bin");
+    let ctrl_dl_part = staging_part_path_for(&canonical_dl_final, ctrl_dl_tid);
+    let ctrl_dl_meta = staging_meta_path_for(&ctrl_dl_part);
+    std::fs::write(&ctrl_dl_part, &payload[..split]).unwrap();
+    let ctrl_dl_json = serde_json::json!({
+        "transfer_id": ctrl_dl_tid,
+        "remote_file_name": "legacy_ctrl_download.bin",
+        "remote_dir": "clipboard",
+        "local_rel_path": "downloads/legacy_ctrl_download.bin",
+        "final_path": canonical_dl_final.to_string_lossy(),
+        "conflict_policy": ConflictPolicy::Overwrite
+    });
+    std::fs::write(&ctrl_dl_meta, serde_json::to_vec(&ctrl_dl_json).unwrap()).unwrap();
+
+    let ctrl_mgr_dl = TransferManager::with_root(ctrl_root.path());
+    let (mut ctrl_dl_stream, _unused_peer_dl) = BusStream::pair(BusStreamKind::Transfer, 8);
+    let dl_req = TransferRequest {
+        transfer_id: ctrl_dl_tid,
+        direction: TransferDirection::Download,
+        source_kind: TransferSourceKind::ClipboardFile,
+        local_path: "downloads/legacy_ctrl_download.bin".to_string(),
+        remote_dir: "clipboard".to_string(),
+        conflict_policy: ConflictPolicy::Overwrite,
+    };
+    let dl_resume_err = ctrl_mgr_dl
+        .resume_download(
+            &mut ctrl_dl_stream,
+            dl_req,
+            "legacy_ctrl_download.bin",
+            &mut cancel_rx,
+        )
+        .await;
+    assert!(
+        matches!(
+            dl_resume_err,
+            Err(FoundationError::InvalidInput(ref msg)) if msg == EXPECTED_MISSING_SOURCE_KIND_ERR
+        ),
+        "controller resume_download must fail closed when persisted source_kind is omitted, got {dl_resume_err:?}"
+    );
+}
