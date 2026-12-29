@@ -9,6 +9,7 @@
 pub mod apollo_http;
 pub mod ffi;
 pub mod identity;
+pub mod otp_cipher;
 pub mod session;
 
 use thiserror::Error;
@@ -20,6 +21,9 @@ pub use apollo_http::{
     DEFAULT_APOLLO_HTTPS_PORT, DEFAULT_APOLLO_HTTP_PORT,
 };
 pub use identity::ClientIdentity;
+pub use otp_cipher::{
+    RsaOaepEnvelopeCipher, SealedOtpCiphertext, ZeroizingBytes, RSA_OAEP_HYBRID_OTP_ALG,
+};
 pub use session::{
     AudioSampleSink, ConnectionEventListener, MoonlightSession, OpusAudioConfig, StreamConfig,
     StreamTelemetry, VideoFrameSink, VideoFrameType, VideoSetupInfo, DEFAULT_LAN_MTU_PACKET_SIZE,

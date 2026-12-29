@@ -14,7 +14,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use linkpulse_core::business::clipboard::{ClipboardModule, MemoryClipboardBackend};
 use linkpulse_core::business::file_transfer::FileTransferModule;
@@ -24,9 +24,16 @@ use linkpulse_core::foundation::bus::BusServerHandle;
 use linkpulse_core::foundation::tls::{generate_self_signed_identity, BusTlsServerConfig};
 use linkpulse_core::foundation::{BusServer, BusServerConfig, BusinessRegistry, DeviceIdentityRef};
 use linkpulse_core::host_control::{HostControlContract, HostControlError};
-use linkpulse_core::lan_pair::{LanPairHostMetadata, LanPairingServer};
+use linkpulse_core::lan_pair::{
+    LanPairError, LanPairHostMetadata, LanPairingServer, OtpEnvelopeCipher, OtpEnvelopePayload,
+    RSA_OAEP_HYBRID_OTP_ALG,
+};
 use linkpulse_core::{
     AuthSessionState, TrustOrigin, TrustStore, TrustedControllerRecord, TrustedHostRecord,
+};
+use linkpulse_stream::otp_cipher::{RsaOaepEnvelopeCipher, ZeroizingBytes};
+use linkpulse_stream::{
+    server_spki_sha256_from_der, server_spki_sha256_from_pem, ClientIdentity, PairingCrypto,
 };
 use linkpulse_ffi::{
     list_cached_devices, lp_ffi_abi_version, lp_ffi_client_create, lp_ffi_client_destroy,
@@ -40,18 +47,108 @@ use linkpulse_ffi::{
 };
 use linkpulse_proto::{
     AudioCaptureMode, ConflictPolicy, ConnectionState, DeviceInfo, DeviceOs, DeviceStatus,
-    EngineOtpTicket, HostCapabilities, HostRuntimeStatus, HostSupportLevel, LinkPulsePermission,
-    PairedEngineClient, PermissionKind, PermissionPreset, QualityPreset, SessionGrant,
-    SessionPermission, SessionRequest, ToolPermission, TransferDirection, TransferItem,
-    TransferRequest, TransferSourceKind, TransferState, VirtualDisplayCapability,
+    EncryptedOtpEnvelope, EngineOtpTicket, HostCapabilities, HostRuntimeStatus, HostSupportLevel,
+    LinkPulsePermission, PairedEngineClient, PermissionKind, PermissionPreset, QualityPreset,
+    SessionGrant, SessionPermission, SessionRequest, ToolPermission, TransferDirection,
+    TransferItem, TransferRequest, TransferSourceKind, TransferState, VirtualDisplayCapability,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+struct TestRsaOaepOtpCipher {
+    inner: RsaOaepEnvelopeCipher,
+}
+
+impl TestRsaOaepOtpCipher {
+    fn new(identity: Arc<ClientIdentity>) -> Self {
+        Self {
+            inner: RsaOaepEnvelopeCipher::new(identity),
+        }
+    }
+}
+
+impl OtpEnvelopeCipher for TestRsaOaepOtpCipher {
+    fn algorithm(&self) -> &str {
+        RSA_OAEP_HYBRID_OTP_ALG
+    }
+
+    fn seal(
+        &self,
+        recipient_cert_pem: &str,
+        recipient_spki_sha256: &str,
+        payload: &OtpEnvelopePayload,
+        context_secret: &[u8],
+    ) -> Result<EncryptedOtpEnvelope, LanPairError> {
+        let plaintext = ZeroizingBytes::new(
+            serde_json::to_vec(payload)
+                .map_err(|err| LanPairError::Cipher(format!("serialize otp: {err}")))?,
+        );
+        let sealed = self
+            .inner
+            .seal_bytes(
+                recipient_cert_pem,
+                recipient_spki_sha256,
+                &plaintext,
+                context_secret,
+            )
+            .map_err(|err| LanPairError::Cipher(err.to_string()))?;
+        Ok(EncryptedOtpEnvelope {
+            algorithm: sealed.algorithm.to_string(),
+            recipient_spki_sha256: sealed.recipient_spki_sha256,
+            ciphertext_b64: sealed.ciphertext_b64,
+            expires_at: payload.expires_at,
+        })
+    }
+
+    fn open(
+        &self,
+        envelope: &EncryptedOtpEnvelope,
+        expected_recipient_spki: &str,
+        context_secret: &[u8],
+    ) -> Result<OtpEnvelopePayload, LanPairError> {
+        let plaintext = self
+            .inner
+            .open_envelope_bytes(envelope, expected_recipient_spki, context_secret)
+            .map_err(|err| LanPairError::Cipher(err.to_string()))?;
+        serde_json::from_slice(&plaintext)
+            .map_err(|err| LanPairError::Cipher(format!("parse otp: {err}")))
+    }
+}
+
 struct MockOtpHostControl {
     host_spki_sha256: String,
+    stream_http_port: u16,
+    stream_https_port: u16,
+    pin: String,
+    passphrase: String,
+    otp_ttl_offset_secs: i64,
+    on_status_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl MockOtpHostControl {
+    fn new(host_spki_sha256: String, stream_http_port: u16, stream_https_port: u16) -> Self {
+        Self {
+            host_spki_sha256,
+            stream_http_port,
+            stream_https_port,
+            pin: "8421".to_string(),
+            passphrase: "ffi-tls-pinned-otp-passphrase".to_string(),
+            otp_ttl_offset_secs: 300,
+            on_status_hook: Mutex::new(None),
+        }
+    }
+
+    fn with_expired_otp(mut self) -> Self {
+        self.otp_ttl_offset_secs = -60;
+        self
+    }
+
+    fn with_on_status_hook(self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        *self.on_status_hook.lock().unwrap() = Some(hook);
+        self
+    }
 }
 
 impl HostControlContract for MockOtpHostControl {
@@ -62,7 +159,23 @@ impl HostControlContract for MockOtpHostControl {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async { Ok(HostRuntimeStatus::unsupported("mock host")) })
+        if let Some(hook) = self.on_status_hook.lock().unwrap().take() {
+            hook();
+        }
+        let spki = self.host_spki_sha256.clone();
+        let http_port = self.stream_http_port;
+        let https_port = self.stream_https_port;
+        Box::pin(async move {
+            let mut st = HostRuntimeStatus::unsupported("mock host");
+            st.allow_remote = true;
+            st.engine_installed = true;
+            st.engine_running = true;
+            st.host_spki_sha256 = Some(spki.clone());
+            st.capabilities.stream_http_port = http_port;
+            st.capabilities.stream_https_port = https_port;
+            st.capabilities.media_spki_sha256 = Some(spki);
+            Ok(st)
+        })
     }
 
     fn probe<'life0, 'async_trait>(
@@ -73,7 +186,7 @@ impl HostControlContract for MockOtpHostControl {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async { Ok(HostRuntimeStatus::unsupported("mock host")) })
+        self.status()
     }
 
     fn set_allow_remote<'life0, 'async_trait>(
@@ -84,7 +197,7 @@ impl HostControlContract for MockOtpHostControl {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async { Ok(HostRuntimeStatus::unsupported("mock host")) })
+        self.status()
     }
 
     fn issue_engine_otp<'life0, 'life1, 'async_trait>(
@@ -97,11 +210,20 @@ impl HostControlContract for MockOtpHostControl {
         Self: 'async_trait,
     {
         let spki = self.host_spki_sha256.clone();
+        let pin = self.pin.clone();
+        let passphrase = self.passphrase.clone();
+        let ttl_offset_secs = self.otp_ttl_offset_secs;
         Box::pin(async move {
+            let now = SystemTime::now();
+            let expires_sys = if ttl_offset_secs >= 0 {
+                now + Duration::from_secs(ttl_offset_secs as u64)
+            } else {
+                now - Duration::from_secs(ttl_offset_secs.unsigned_abs())
+            };
             Ok(EngineOtpTicket {
-                pin: "8421".to_string(),
-                passphrase: "ffi-tls-pinned-otp-passphrase".to_string(),
-                expires_at: HostRuntimeStatus::unsupported("").updated_at,
+                pin,
+                passphrase,
+                expires_at: expires_sys.into(),
                 host_spki_sha256: Some(spki),
             })
         })
@@ -498,6 +620,7 @@ struct MobileSessionRequestExtras<'a> {
     grant_token: Option<&'a str>,
     host_addr: Option<&'a str>,
     host_spki_sha256: Option<&'a str>,
+    media_spki_sha256: Option<&'a str>,
     allow_business_bus_only_fallback: Option<bool>,
 }
 
@@ -540,6 +663,9 @@ fn make_mobile_session_request_json(
     }
     if let Some(spki) = extras.host_spki_sha256 {
         map.insert("host_spki_sha256".to_string(), json!(spki));
+    }
+    if let Some(media_spki) = extras.media_spki_sha256 {
+        map.insert("media_spki_sha256".to_string(), json!(media_spki));
     }
     if let Some(fallback) = extras.allow_business_bus_only_fallback {
         map.insert(
@@ -1266,19 +1392,54 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
         generate_self_signed_identity("host-win-pinned", &["localhost", "127.0.0.1"]).unwrap();
     let wrong_id =
         generate_self_signed_identity("host-mitm-wrong", &["localhost", "127.0.0.1"]).unwrap();
+    let host_pair_status = Arc::new(AtomicBool::new(false));
+    let validated_http_client_spki = Arc::new(Mutex::new(None::<String>));
+    let apollo_https = MockApolloHttpsServer::start_with_otp_pairing(
+        host_id.cert_pem.as_deref().unwrap(),
+        host_id.key_pem.as_deref().unwrap(),
+        Arc::clone(&host_pair_status),
+        Arc::clone(&validated_http_client_spki),
+        alloc_unused_port(),
+    );
+    let apollo_http = MockApolloOtpHttpServer::start_with_pairing_gate(
+        host_id.cert_pem.as_deref().unwrap(),
+        host_id.key_pem.as_deref().unwrap(),
+        "8421",
+        "ffi-tls-pinned-otp-passphrase",
+        Arc::clone(&validated_http_client_spki),
+        None,
+    );
+    let host_cipher_id = Arc::new(
+        ClientIdentity::from_pem(
+            "0123456789ABCDEF".to_string(),
+            host_id.cert_pem.clone().unwrap(),
+            host_id.key_pem.clone().unwrap(),
+        )
+        .expect("build host stream identity"),
+    );
 
     let (pair_server, bus_server, ticket, plain_port, plain_captured) = server_rt.block_on(async {
         let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
-        let host_control: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl {
-            host_spki_sha256: host_id.spki_sha256.clone(),
-        });
-        let meta = LanPairHostMetadata::new(
+        let host_control: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl::new(
+            host_id.spki_sha256.clone(),
+            apollo_http.port,
+            apollo_https.port,
+        ));
+        let mut meta = LanPairHostMetadata::new(
             "host-win-pinned",
             "Gaming Rig",
             DeviceOs::Windows,
             "127.0.0.1",
             host_id.spki_sha256.clone(),
         );
+        meta.stream_http_port = apollo_http.port;
+        meta.stream_https_port = apollo_https.port;
+        meta.capabilities.stream_http_port = apollo_http.port;
+        meta.capabilities.stream_https_port = apollo_https.port;
+        meta.capabilities.media_spki_sha256 = Some(host_id.spki_sha256.clone());
+
+        let otp_cipher: Arc<dyn OtpEnvelopeCipher> =
+            Arc::new(TestRsaOaepOtpCipher::new(host_cipher_id));
         let pair_server = LanPairingServer::bind_tls(
             "127.0.0.1:0".parse().unwrap(),
             BusTlsServerConfig {
@@ -1288,7 +1449,7 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
             meta,
             Arc::clone(&host_trust),
             host_control,
-            None,
+            Some(otp_cipher),
             None,
             None,
         )
@@ -1411,7 +1572,9 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
         let captured_str = String::from_utf8_lossy(&plain_captured.lock().unwrap()).to_string();
         assert!(!captured_str.contains(&ticket.code));
 
-        // 4. Legitimate pinned LAN pair redemption succeeds and persists to BOTH TrustStores!
+        // 4. Legitimate pinned LAN pair redemption completes RSA-OAEP OTP unsealing +
+        //    Apollo mTLS `pair_with_otp_strict` and persists BOTH bus & media SPKIs to TrustStore!
+        assert!(!host_pair_status.load(Ordering::Acquire));
         assert_eq!(
             lp_ffi_redeem_lan_pair_json(
                 handle,
@@ -1426,6 +1589,14 @@ fn redeem_lan_pair_enforces_full_spki_tls13_pinning_and_revoke_disconnects_real_
             serde_json::from_str(&take_owned_json(out_record)).unwrap();
         assert_eq!(record.device_id, "host-win-pinned");
         assert_eq!(record.spki_sha256, host_id.spki_sha256);
+        assert_eq!(
+            record.media_spki_sha256.as_deref(),
+            Some(host_id.spki_sha256.as_str())
+        );
+        assert!(
+            host_pair_status.load(Ordering::Acquire),
+            "redeem_lan_pair_json MUST complete Apollo mTLS pairchallenge before persisting trust"
+        );
 
         // 5. Connect to the real TLS 1.3 BusServer using the newly paired TrustStore record
         //    (explicitly opting into bus-only fallback since only `:48191` bus is running; SPKI comes from TrustStore!)
@@ -2682,6 +2853,176 @@ extern "C" {
     fn SSL_read(ssl: *mut c_void, buf: *mut c_void, num: c_int) -> c_int;
     fn SSL_write(ssl: *mut c_void, buf: *const c_void, num: c_int) -> c_int;
     fn SSL_shutdown(ssl: *mut c_void) -> c_int;
+    fn SSL_get1_peer_certificate(ssl: *const c_void) -> *mut c_void;
+    fn BIO_new_mem_buf(buf: *const c_void, len: c_int) -> *mut c_void;
+    fn BIO_free_all(bio: *mut c_void);
+    fn PEM_read_bio_X509(
+        bio: *mut c_void,
+        out: *mut *mut c_void,
+        cb: *const c_void,
+        user_data: *mut c_void,
+    ) -> *mut c_void;
+    fn X509_free(x: *mut c_void);
+    fn X509_get0_signature(
+        psig: *mut *const c_void,
+        palg: *mut *const c_void,
+        x: *const c_void,
+    );
+    fn ASN1_STRING_get0_data(x: *const c_void) -> *const u8;
+    fn ASN1_STRING_length(x: *const c_void) -> c_int;
+    fn i2d_X509(x: *const c_void, out: *mut *mut u8) -> c_int;
+    fn X509_get_pubkey(x: *mut c_void) -> *mut c_void;
+    fn EVP_PKEY_free(pkey: *mut c_void);
+    fn EVP_MD_CTX_new() -> *mut c_void;
+    fn EVP_MD_CTX_free(ctx: *mut c_void);
+    fn EVP_sha256() -> *const c_void;
+    fn EVP_DigestVerifyInit(
+        ctx: *mut c_void,
+        pctx: *mut *mut c_void,
+        md: *const c_void,
+        engine: *mut c_void,
+        pkey: *mut c_void,
+    ) -> c_int;
+    fn EVP_DigestVerify(
+        ctx: *mut c_void,
+        sigret: *const u8,
+        siglen: usize,
+        tbs: *const u8,
+        tbslen: usize,
+    ) -> c_int;
+    fn ERR_clear_error();
+}
+
+struct OwnedX509(*mut c_void);
+
+impl OwnedX509 {
+    fn from_pem(pem: &str) -> Result<Self, String> {
+        let len = c_int::try_from(pem.len()).map_err(|_| "PEM too large".to_string())?;
+        unsafe {
+            let bio = BIO_new_mem_buf(pem.as_ptr() as *const c_void, len);
+            if bio.is_null() {
+                return Err("BIO_new_mem_buf failed".to_string());
+            }
+            let cert = PEM_read_bio_X509(bio, ptr::null_mut(), ptr::null(), ptr::null_mut());
+            BIO_free_all(bio);
+            if cert.is_null() {
+                ERR_clear_error();
+                return Err("PEM_read_bio_X509 failed".to_string());
+            }
+            Ok(Self(cert))
+        }
+    }
+}
+
+impl Drop for OwnedX509 {
+    fn drop(&mut self) {
+        unsafe {
+            X509_free(self.0);
+        }
+    }
+}
+
+struct OwnedEvpPkey(*mut c_void);
+
+impl Drop for OwnedEvpPkey {
+    fn drop(&mut self) {
+        unsafe {
+            EVP_PKEY_free(self.0);
+        }
+    }
+}
+
+struct OwnedMdCtx(*mut c_void);
+
+impl Drop for OwnedMdCtx {
+    fn drop(&mut self) {
+        unsafe {
+            EVP_MD_CTX_free(self.0);
+        }
+    }
+}
+
+fn x509_cert_signature_bytes_from_pem(pem: &str) -> Result<Vec<u8>, String> {
+    let cert = OwnedX509::from_pem(pem)?;
+    unsafe {
+        let mut psig: *const c_void = ptr::null();
+        let mut palg: *const c_void = ptr::null();
+        X509_get0_signature(&mut psig, &mut palg, cert.0 as *const c_void);
+        if psig.is_null() {
+            return Err("X509_get0_signature returned null".to_string());
+        }
+        let data = ASN1_STRING_get0_data(psig);
+        let len = ASN1_STRING_length(psig);
+        if data.is_null() || len <= 0 {
+            return Err("empty X.509 certificate signature".to_string());
+        }
+        Ok(std::slice::from_raw_parts(data, len as usize).to_vec())
+    }
+}
+
+fn x509_verify_sha256_signature_from_pem(
+    pem: &str,
+    data: &[u8],
+    sig: &[u8],
+) -> Result<bool, String> {
+    if sig.is_empty() {
+        return Ok(false);
+    }
+    let cert = OwnedX509::from_pem(pem)?;
+    unsafe {
+        let pkey_ptr = X509_get_pubkey(cert.0);
+        if pkey_ptr.is_null() {
+            ERR_clear_error();
+            return Err("X509_get_pubkey failed".to_string());
+        }
+        let pkey = OwnedEvpPkey(pkey_ptr);
+        let ctx_ptr = EVP_MD_CTX_new();
+        if ctx_ptr.is_null() {
+            return Err("EVP_MD_CTX_new failed".to_string());
+        }
+        let ctx = OwnedMdCtx(ctx_ptr);
+        if EVP_DigestVerifyInit(
+            ctx.0,
+            ptr::null_mut(),
+            EVP_sha256(),
+            ptr::null_mut(),
+            pkey.0,
+        ) != 1
+        {
+            ERR_clear_error();
+            return Err("EVP_DigestVerifyInit failed".to_string());
+        }
+        let rc = EVP_DigestVerify(
+            ctx.0,
+            sig.as_ptr(),
+            sig.len(),
+            data.as_ptr(),
+            data.len(),
+        );
+        if rc != 1 {
+            ERR_clear_error();
+        }
+        Ok(rc == 1)
+    }
+}
+
+unsafe fn ssl_peer_spki_sha256(ssl: *const c_void) -> Option<String> {
+    let cert_ptr = SSL_get1_peer_certificate(ssl);
+    if cert_ptr.is_null() {
+        return None;
+    }
+    let cert = OwnedX509(cert_ptr);
+    let der_len = i2d_X509(cert.0 as *const c_void, ptr::null_mut());
+    if der_len <= 0 {
+        return None;
+    }
+    let mut der = vec![0u8; der_len as usize];
+    let mut out_ptr = der.as_mut_ptr();
+    let written = i2d_X509(cert.0 as *const c_void, &mut out_ptr);
+    if written != der_len {
+        return None;
+    }
+    server_spki_sha256_from_der(&der).ok()
 }
 
 unsafe extern "C" fn accept_any_client_mtls_cert(_preverify: c_int, _store: *mut c_void) -> c_int {
@@ -2706,6 +3047,38 @@ struct MockApolloHttpsServer {
 
 impl MockApolloHttpsServer {
     fn start(cert_pem: &str, key_pem: &str, config: MockApolloConfig) -> Self {
+        Self::start_inner(
+            cert_pem,
+            key_pem,
+            Arc::new(AtomicBool::new(config.pair_status)),
+            None,
+            config.rtsp_port,
+        )
+    }
+
+    fn start_with_otp_pairing(
+        cert_pem: &str,
+        key_pem: &str,
+        pair_status: Arc<AtomicBool>,
+        validated_http_client_spki: Arc<Mutex<Option<String>>>,
+        rtsp_port: u16,
+    ) -> Self {
+        Self::start_inner(
+            cert_pem,
+            key_pem,
+            pair_status,
+            Some(validated_http_client_spki),
+            rtsp_port,
+        )
+    }
+
+    fn start_inner(
+        cert_pem: &str,
+        key_pem: &str,
+        pair_status: Arc<AtomicBool>,
+        validated_http_client_spki: Option<Arc<Mutex<Option<String>>>>,
+        rtsp_port: u16,
+    ) -> Self {
         let pem_dir = TempDirGuard::new("mock-apollo-tls");
         let cert_path = pem_dir.path.join("server_cert.pem");
         let key_path = pem_dir.path.join("server_key.pem");
@@ -2747,6 +3120,8 @@ impl MockApolloHttpsServer {
         let reqs_bg = Arc::clone(&requests);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
+        let pair_status_bg = Arc::clone(&pair_status);
+        let validated_client_bg = validated_http_client_spki;
         let send_ctx = SendSslCtx(ctx_ptr);
 
         let handle = thread::spawn(move || {
@@ -2803,8 +3178,35 @@ impl MockApolloHttpsServer {
                                     .to_string();
                                 reqs_bg.lock().unwrap().push(target.clone());
 
-                                let body = if target.starts_with("/serverinfo") {
-                                    let paired = if config.pair_status { "1" } else { "0" };
+                                let body = if target.starts_with("/pair")
+                                    && target.contains("phrase=pairchallenge")
+                                {
+                                    let peer_spki = ssl_peer_spki_sha256(ssl as *const c_void);
+                                    let http_validated =
+                                        validated_client_bg.as_ref().is_some_and(|gate| {
+                                            let expected = gate.lock().unwrap();
+                                            peer_spki.is_some() && *expected == peer_spki
+                                        });
+                                    if http_validated {
+                                        pair_status_bg.store(true, Ordering::Release);
+                                        concat!(
+                                            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                            r#"<root status_code="200"><paired>1</paired></root>"#
+                                        )
+                                        .to_string()
+                                    } else {
+                                        concat!(
+                                            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                                            r#"<root status_code="200"><paired>0</paired></root>"#
+                                        )
+                                        .to_string()
+                                    }
+                                } else if target.starts_with("/serverinfo") {
+                                    let paired = if pair_status_bg.load(Ordering::Acquire) {
+                                        "1"
+                                    } else {
+                                        "0"
+                                    };
                                     format!(
                                         concat!(
                                             r#"<?xml version="1.0" encoding="utf-8"?>"#,
@@ -2841,7 +3243,7 @@ impl MockApolloHttpsServer {
                                             r#"<sessionUrl0>rtsp://127.0.0.1:{rtsp}</sessionUrl0>"#,
                                             r#"</root>"#
                                         ),
-                                        rtsp = config.rtsp_port
+                                        rtsp = rtsp_port
                                     )
                                 } else if target.starts_with("/resume") {
                                     format!(
@@ -2852,7 +3254,7 @@ impl MockApolloHttpsServer {
                                             r#"<sessionUrl0>rtsp://127.0.0.1:{rtsp}</sessionUrl0>"#,
                                             r#"</root>"#
                                         ),
-                                        rtsp = config.rtsp_port
+                                        rtsp = rtsp_port
                                     )
                                 } else if target.starts_with("/cancel") {
                                     concat!(
@@ -3431,6 +3833,30 @@ fn c17_split_cert_bus_and_apollo_uses_authenticated_media_spki_and_rejects_mitm(
                 mitm_apollo.recorded_requests().is_empty(),
                 "MITM Apollo server must receive ZERO requests when split-cert media_spki_sha256 fails"
             );
+
+            // 3. Conflicting explicit `req.media_spki_sha256` pointing at `mitm_id` MUST NOT
+            //    override authenticated Hello `host_caps.media_spki_sha256` (`apollo_id`), even
+            //    with `allow_business_bus_only_fallback: true`!
+            let conflicting_req = make_mobile_session_request_json(
+                "host-split",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    media_spki_sha256: Some(&mitm_id.spki_sha256),
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut conflict_desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(handle, conflicting_req.as_ptr(), &mut conflict_desc_ptr),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(conflict_desc_ptr.is_null());
+            assert!(
+                mitm_apollo.recorded_requests().is_empty(),
+                "MITM Apollo server must receive ZERO requests when explicit media_spki_sha256 conflicts with authenticated Hello"
+            );
             lp_ffi_client_destroy(handle);
         }
     }
@@ -3505,5 +3931,1453 @@ fn c17_mobile_session_descriptor_negotiated_video_codec_and_format_contract() {
         }
 
         lp_ffi_client_destroy(handle);
+    }
+}
+
+fn hex_encode_lower_test(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode_test(raw: &str) -> Result<Vec<u8>, String> {
+    let s = raw.trim();
+    if s.len() % 2 != 0 {
+        return Err("odd hex length".to_string());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex".to_string())?;
+        let lo = (bytes[i + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex".to_string())?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+fn parse_query_params(target: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some((_, query)) = target.split_once('?') else {
+        return map;
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+#[derive(Default)]
+struct MockOtpPairState {
+    aes_key: Option<[u8; 16]>,
+    server_secret: Option<[u8; 16]>,
+    server_challenge: Option<[u8; 16]>,
+    client_cert_pem: Option<String>,
+    client_spki: Option<String>,
+    client_cert_sig: Option<Vec<u8>>,
+    client_challenge_hash: Option<[u8; 32]>,
+}
+
+/// Real-protocol mock Apollo HTTP `/pair` server implementing all 4 HTTP stages of
+/// `ApolloClient::pair_with_otp_strict` (`getservercert` + `otpauth` verification ->
+/// `clientchallenge` -> `serverchallengeresp` -> `clientpairingsecret`), verifying BOTH
+/// the client challenge hash (`SHA256(server_challenge || client_cert_sig || client_secret)`)
+/// AND the client X.509 RSA-SHA256 signature over `client_secret` before unlocking HTTPS
+/// `pairchallenge`.
+struct MockApolloOtpHttpServer {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockApolloOtpHttpServer {
+    fn start(cert_pem: &str, key_pem: &str, expected_pin: &str, expected_passphrase: &str) -> Self {
+        Self::start_with_pairing_gate(
+            cert_pem,
+            key_pem,
+            expected_pin,
+            expected_passphrase,
+            Arc::new(Mutex::new(None)),
+            None,
+        )
+    }
+
+    fn start_with_pairing_gate(
+        cert_pem: &str,
+        key_pem: &str,
+        expected_pin: &str,
+        expected_passphrase: &str,
+        validated_http_client_spki: Arc<Mutex<Option<String>>>,
+        on_stage1_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let server_identity = ClientIdentity::from_pem(
+            "0123456789ABCDEF".to_string(),
+            cert_pem.to_string(),
+            key_pem.to_string(),
+        )
+        .expect("construct mock Apollo server identity");
+        let server_cert_hex = hex_encode_lower_test(server_identity.cert_pem().as_bytes());
+        let server_cert_sig = server_identity
+            .cert_signature_bytes()
+            .expect("server cert signature bytes");
+
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock Apollo OTP HTTP server");
+        listener
+            .set_nonblocking(true)
+            .expect("set mock Apollo HTTP nonblocking");
+        let port = listener.local_addr().unwrap().port();
+
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_bg = Arc::clone(&requests);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let pin = expected_pin.to_string();
+        let passphrase = expected_passphrase.to_string();
+
+        let handle = thread::spawn(move || {
+            let mut state = MockOtpPairState::default();
+            let mut stage1_hook = on_stage1_hook;
+            while !shutdown_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+                        let mut raw_req = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw_req.extend_from_slice(&chunk[..n]);
+                                    if raw_req.windows(4).any(|w| w == b"\r\n\r\n")
+                                        || raw_req.len() > 65536
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+
+                        let req_text = String::from_utf8_lossy(&raw_req);
+                        let target = req_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        reqs_bg.lock().unwrap().push(target.clone());
+
+                        let params = parse_query_params(&target);
+                        let body = if target.starts_with("/unpair") {
+                            state = MockOtpPairState::default();
+                            *validated_http_client_spki.lock().unwrap() = None;
+                            r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>1</paired></root>"#
+                                .to_string()
+                        } else if target.starts_with("/pair") {
+                            if params.get("phrase").map(String::as_str) == Some("getservercert") {
+                                if let Some(hook) = stage1_hook.take() {
+                                    hook();
+                                }
+                                let salt_hex = params.get("salt").cloned().unwrap_or_default();
+                                let otpauth = params.get("otpauth").cloned().unwrap_or_default();
+                                let clientcert_hex =
+                                    params.get("clientcert").cloned().unwrap_or_default();
+                                let expected_otpauth = PairingCrypto::compute_otp_auth_hash(
+                                    &pin,
+                                    &salt_hex,
+                                    &passphrase,
+                                )
+                                .unwrap_or_default();
+                                let salt_bytes = hex_decode_test(&salt_hex).unwrap_or_default();
+                                let client_cert_pem = hex_decode_test(&clientcert_hex)
+                                    .ok()
+                                    .and_then(|b| String::from_utf8(b).ok());
+                                let parsed_client = client_cert_pem.as_deref().and_then(|pem| {
+                                    let spki = server_spki_sha256_from_pem(pem).ok()?;
+                                    let sig = x509_cert_signature_bytes_from_pem(pem).ok()?;
+                                    Some((spki, sig))
+                                });
+
+                                if otpauth.eq_ignore_ascii_case(&expected_otpauth)
+                                    && !salt_bytes.is_empty()
+                                    && parsed_client.is_some()
+                                {
+                                    let (client_spki, client_cert_sig) = parsed_client.unwrap();
+                                    state = MockOtpPairState {
+                                        aes_key: PairingCrypto::derive_aes_key(&salt_bytes, &pin)
+                                            .ok(),
+                                        server_secret: None,
+                                        server_challenge: None,
+                                        client_cert_pem,
+                                        client_spki: Some(client_spki),
+                                        client_cert_sig: Some(client_cert_sig),
+                                        client_challenge_hash: None,
+                                    };
+                                    format!(
+                                        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>1</paired><plaincert>{server_cert_hex}</plaincert></root>"#
+                                    )
+                                } else {
+                                    state = MockOtpPairState::default();
+                                    r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
+                                        .to_string()
+                                }
+                            } else if let Some(challenge_hex) = params.get("clientchallenge") {
+                                if let (Some(aes_key), Ok(enc_challenge)) =
+                                    (state.aes_key, hex_decode_test(challenge_hex))
+                                {
+                                    let client_challenge =
+                                        PairingCrypto::aes_128_ecb_decrypt(&aes_key, &enc_challenge)
+                                            .expect("decrypt clientchallenge");
+                                    let server_secret = PairingCrypto::random_bytes::<16>()
+                                        .expect("random server_secret");
+                                    let server_challenge = PairingCrypto::random_bytes::<16>()
+                                        .expect("random server_challenge");
+                                    let server_resp = PairingCrypto::compute_challenge_hash(
+                                        &client_challenge,
+                                        &server_cert_sig,
+                                        &server_secret,
+                                    )
+                                    .expect("compute server challenge hash");
+
+                                    let mut plain_resp = Vec::with_capacity(48);
+                                    plain_resp.extend_from_slice(&server_resp);
+                                    plain_resp.extend_from_slice(&server_challenge);
+                                    let enc_resp =
+                                        PairingCrypto::aes_128_ecb_encrypt(&aes_key, &plain_resp)
+                                            .expect("encrypt challengeresponse");
+                                    state.server_secret = Some(server_secret);
+                                    state.server_challenge = Some(server_challenge);
+                                    let resp_hex = hex_encode_lower_test(&enc_resp);
+                                    format!(
+                                        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>1</paired><challengeresponse>{resp_hex}</challengeresponse></root>"#
+                                    )
+                                } else {
+                                    r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
+                                        .to_string()
+                                }
+                            } else if let Some(client_hash_hex) = params.get("serverchallengeresp")
+                            {
+                                if let (Some(aes_key), Some(server_secret), Ok(enc_hash)) = (
+                                    state.aes_key,
+                                    state.server_secret,
+                                    hex_decode_test(client_hash_hex),
+                                ) {
+                                    let decrypted_hash =
+                                        PairingCrypto::aes_128_ecb_decrypt(&aes_key, &enc_hash)
+                                            .ok();
+                                    if let Some(hash_bytes) =
+                                        decrypted_hash.filter(|b| b.len() == 32)
+                                    {
+                                        let mut client_hash = [0u8; 32];
+                                        client_hash.copy_from_slice(&hash_bytes);
+                                        state.client_challenge_hash = Some(client_hash);
+
+                                        let pkey = server_identity
+                                            .private_key()
+                                            .expect("server private key");
+                                        let server_sig =
+                                            PairingCrypto::sign_sha256(&pkey, &server_secret)
+                                                .expect("sign server_secret");
+                                        let mut pairing_secret =
+                                            Vec::with_capacity(16 + server_sig.len());
+                                        pairing_secret.extend_from_slice(&server_secret);
+                                        pairing_secret.extend_from_slice(&server_sig);
+                                        let secret_hex = hex_encode_lower_test(&pairing_secret);
+                                        format!(
+                                            r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>1</paired><pairingsecret>{secret_hex}</pairingsecret></root>"#
+                                        )
+                                    } else {
+                                        state = MockOtpPairState::default();
+                                        r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
+                                            .to_string()
+                                    }
+                                } else {
+                                    r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
+                                        .to_string()
+                                }
+                            } else if let Some(client_secret_hex) =
+                                params.get("clientpairingsecret")
+                            {
+                                let raw = hex_decode_test(client_secret_hex).unwrap_or_default();
+                                let verified = if raw.len() > 16 {
+                                    let client_secret = &raw[..16];
+                                    let client_sig = &raw[16..];
+                                    match (
+                                        state.client_cert_pem.as_deref(),
+                                        state.client_spki.clone(),
+                                        state.client_cert_sig.as_deref(),
+                                        state.server_challenge,
+                                        state.client_challenge_hash,
+                                    ) {
+                                        (
+                                            Some(cert_pem),
+                                            Some(client_spki),
+                                            Some(cert_sig),
+                                            Some(server_challenge),
+                                            Some(expected_client_hash),
+                                        ) => {
+                                            let hash_ok = PairingCrypto::compute_challenge_hash(
+                                                &server_challenge,
+                                                cert_sig,
+                                                client_secret,
+                                            )
+                                            .is_ok_and(|actual| actual == expected_client_hash);
+                                            let sig_ok = x509_verify_sha256_signature_from_pem(
+                                                cert_pem,
+                                                client_secret,
+                                                client_sig,
+                                            )
+                                            .unwrap_or(false);
+                                            if hash_ok && sig_ok {
+                                                Some(client_spki)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                state = MockOtpPairState::default();
+                                if let Some(paired_spki) = verified {
+                                    *validated_http_client_spki.lock().unwrap() = Some(paired_spki);
+                                    r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>1</paired></root>"#
+                                        .to_string()
+                                } else {
+                                    r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
+                                        .to_string()
+                                }
+                            } else {
+                                r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><paired>0</paired></root>"#
+                                    .to_string()
+                            }
+                        } else {
+                            r#"<?xml version="1.0" encoding="utf-8"?><root status_code="404"/>"#
+                                .to_string()
+                        };
+
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            requests,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn recorded_requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockApolloOtpHttpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Split-cert mobile LAN redeem E2E regression:
+/// 1. Host runs distinct `:48191` bus cert (`bus_id`) and `:48184` media cert (`apollo_id`).
+/// 2. Weak legacy `sha256-ctr-hmac-v1` OTP envelopes and MITM media certs during redeem MUST
+///    fail closed with `ErrUnauthorized`, persisting ZERO TrustStore records and ZERO events.
+/// 3. Authentic split-cert redeem completes pinned banner -> pinned redeem -> shared RSA-OAEP
+///    OTP unsealing -> `ApolloClient::pair_with_otp_strict`, flips `PairStatus` 0 -> 1, persists
+///    BOTH `spki_sha256` (bus) AND `media_spki_sha256` (media) plus `DeviceOs::Macos`, and
+///    subsequent `start_session_json` uses the persisted `media_spki_sha256` even when bus
+///    `Hello` omits `media_spki_sha256` (while still rejecting a MITM Apollo server fail-closed).
+#[test]
+fn redeem_lan_pair_split_cert_completes_otp_media_pairing_persists_media_spki_and_rejects_mitm() {
+    let _moonlight_guard = MOONLIGHT_C_SINGLETON_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let bus_id =
+        generate_self_signed_identity("host-mac-split-redeem", &["localhost", "127.0.0.1"])
+            .unwrap();
+    let apollo_id =
+        generate_self_signed_identity("host-mac-split-apollo", &["localhost", "127.0.0.1"])
+            .unwrap();
+    let mitm_id =
+        generate_self_signed_identity("host-mac-split-mitm", &["localhost", "127.0.0.1"]).unwrap();
+    assert_ne!(bus_id.spki_sha256, apollo_id.spki_sha256);
+    assert_ne!(apollo_id.spki_sha256, mitm_id.spki_sha256);
+
+    let server_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build server tokio runtime");
+    let rtsp_probe = MockRtspProbeListener::start();
+
+    let host_cipher_id = Arc::new(
+        ClientIdentity::from_pem(
+            "0123456789ABCDEF".to_string(),
+            bus_id.cert_pem.clone().unwrap(),
+            bus_id.key_pem.clone().unwrap(),
+        )
+        .expect("host cipher identity"),
+    );
+
+    // Case A: Weak legacy `sha256-ctr-hmac-v1` OTP envelope MUST fail closed without persisting trust.
+    {
+        let client_dir = TempDirGuard::new("split-redeem-legacy-reject");
+        let host_dir = TempDirGuard::new("split-host-legacy-reject");
+        let apollo_https = MockApolloHttpsServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: false,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let apollo_http = MockApolloOtpHttpServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            "8421",
+            "ffi-tls-pinned-otp-passphrase",
+        );
+
+        let (pair_server, ticket) = server_rt.block_on(async {
+            let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+            let hc: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl::new(
+                apollo_id.spki_sha256.clone(),
+                apollo_http.port,
+                apollo_https.port,
+            ));
+            let mut meta = LanPairHostMetadata::new(
+                "host-mac-split-redeem",
+                "Split MacBook",
+                DeviceOs::Macos,
+                "127.0.0.1",
+                bus_id.spki_sha256.clone(),
+            );
+            meta.stream_http_port = apollo_http.port;
+            meta.stream_https_port = apollo_https.port;
+            meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+            // Passing `None` cipher makes LanPairingServer seal with legacy `sha256-ctr-hmac-v1`.
+            let srv = LanPairingServer::bind_tls(
+                "127.0.0.1:0".parse().unwrap(),
+                BusTlsServerConfig {
+                    identity: bus_id.clone(),
+                    require_client_auth: false,
+                },
+                meta,
+                host_trust,
+                hc,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("bind legacy-cipher pair server");
+            let ticket = srv
+                .create_trust_code(PermissionPreset::FullControl, None)
+                .expect("create ticket");
+            (srv, ticket)
+        });
+
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+        let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+        let code_c = CString::new(ticket.code).unwrap();
+        let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+            let mut out_record: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record
+                ),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(out_record.is_null());
+            assert!(
+                apollo_http.recorded_requests().is_empty(),
+                "Apollo HTTP /pair must not be contacted when OTP envelope algorithm is rejected"
+            );
+            assert!(collector.snapshot().is_empty());
+            let ts = TrustStore::open(&client_dir.path).unwrap();
+            assert!(ts.list_hosts().is_empty());
+            lp_ffi_client_destroy(handle);
+        }
+        pair_server.shutdown();
+    }
+
+    // Case B: MITM media server presenting `mitm_id` while pinned banner advertises `apollo_id`
+    // MUST fail closed during `pair_with_otp_strict` with ZERO TrustStore persistence!
+    {
+        let client_dir = TempDirGuard::new("split-redeem-mitm-reject");
+        let host_dir = TempDirGuard::new("split-host-mitm-reject");
+        let mitm_https = MockApolloHttpsServer::start(
+            mitm_id.cert_pem.as_deref().unwrap(),
+            mitm_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: false,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let mitm_http = MockApolloOtpHttpServer::start(
+            mitm_id.cert_pem.as_deref().unwrap(),
+            mitm_id.key_pem.as_deref().unwrap(),
+            "8421",
+            "ffi-tls-pinned-otp-passphrase",
+        );
+
+        let (pair_server, ticket) = server_rt.block_on(async {
+            let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+            let hc: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl::new(
+                apollo_id.spki_sha256.clone(),
+                mitm_http.port,
+                mitm_https.port,
+            ));
+            let mut meta = LanPairHostMetadata::new(
+                "host-mac-split-redeem",
+                "Split MacBook",
+                DeviceOs::Macos,
+                "127.0.0.1",
+                bus_id.spki_sha256.clone(),
+            );
+            meta.stream_http_port = mitm_http.port;
+            meta.stream_https_port = mitm_https.port;
+            meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+            let cipher: Arc<dyn OtpEnvelopeCipher> =
+                Arc::new(TestRsaOaepOtpCipher::new(Arc::clone(&host_cipher_id)));
+            let srv = LanPairingServer::bind_tls(
+                "127.0.0.1:0".parse().unwrap(),
+                BusTlsServerConfig {
+                    identity: bus_id.clone(),
+                    require_client_auth: false,
+                },
+                meta,
+                host_trust,
+                hc,
+                Some(cipher),
+                None,
+                None,
+            )
+            .await
+            .expect("bind mitm-media test pair server");
+            let ticket = srv
+                .create_trust_code(PermissionPreset::FullControl, None)
+                .expect("create ticket");
+            (srv, ticket)
+        });
+
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+        let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+        let code_c = CString::new(ticket.code).unwrap();
+        let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+            let mut out_record: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record
+                ),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(out_record.is_null());
+            assert!(
+                mitm_https.recorded_requests().is_empty(),
+                "MITM HTTPS must receive zero requests after plaincert SPKI mismatch"
+            );
+            assert!(collector.snapshot().is_empty());
+            let ts = TrustStore::open(&client_dir.path).unwrap();
+            assert!(ts.list_hosts().is_empty());
+            lp_ffi_client_destroy(handle);
+        }
+        pair_server.shutdown();
+    }
+
+    // Case C: Authentic split-cert macOS host redeem succeeds end-to-end, persists distinct
+    // `spki_sha256` (bus) and `media_spki_sha256` (Apollo), and subsequent `start_session_json`
+    // uses the persisted `media_spki_sha256` even when Bus Hello omits `media_spki_sha256`!
+    {
+        let client_dir = TempDirGuard::new("split-redeem-e2e-ok");
+        let host_dir = TempDirGuard::new("split-host-e2e-ok");
+        let apollo_paired = Arc::new(AtomicBool::new(false));
+        let validated_http_client_spki = Arc::new(Mutex::new(None::<String>));
+        let apollo_https = MockApolloHttpsServer::start_with_otp_pairing(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            Arc::clone(&apollo_paired),
+            Arc::clone(&validated_http_client_spki),
+            rtsp_probe.port,
+        );
+        let apollo_http = MockApolloOtpHttpServer::start_with_pairing_gate(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            "8421",
+            "ffi-tls-pinned-otp-passphrase",
+            Arc::clone(&validated_http_client_spki),
+            None,
+        );
+
+        let (pair_server, ticket) = server_rt.block_on(async {
+            let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+            let hc: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl::new(
+                apollo_id.spki_sha256.clone(),
+                apollo_http.port,
+                apollo_https.port,
+            ));
+            let mut meta = LanPairHostMetadata::new(
+                "host-mac-split-redeem",
+                "Split MacBook Air",
+                DeviceOs::Macos,
+                "127.0.0.1",
+                bus_id.spki_sha256.clone(),
+            );
+            meta.stream_http_port = apollo_http.port;
+            meta.stream_https_port = apollo_https.port;
+            meta.capabilities.stream_http_port = apollo_http.port;
+            meta.capabilities.stream_https_port = apollo_https.port;
+            meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+            let cipher: Arc<dyn OtpEnvelopeCipher> =
+                Arc::new(TestRsaOaepOtpCipher::new(Arc::clone(&host_cipher_id)));
+            let srv = LanPairingServer::bind_tls(
+                "127.0.0.1:0".parse().unwrap(),
+                BusTlsServerConfig {
+                    identity: bus_id.clone(),
+                    require_client_auth: false,
+                },
+                meta,
+                host_trust,
+                hc,
+                Some(cipher),
+                None,
+                None,
+            )
+            .await
+            .expect("bind split-cert pair server");
+            let ticket = srv
+                .create_trust_code(PermissionPreset::FullControl, None)
+                .expect("create ticket");
+            (srv, ticket)
+        });
+
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+        let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+        let code_c = CString::new(ticket.code).unwrap();
+        let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+            assert!(!apollo_paired.load(Ordering::Acquire));
+
+            let mut out_record: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record
+                ),
+                LpFfiStatus::Ok
+            );
+            let record: TrustedHostRecord =
+                serde_json::from_str(&take_owned_json(out_record)).unwrap();
+            assert_eq!(record.device_id, "host-mac-split-redeem");
+            assert_eq!(record.os, DeviceOs::Macos);
+            assert_eq!(record.spki_sha256, bus_id.spki_sha256);
+            assert_eq!(
+                record.media_spki_sha256.as_deref(),
+                Some(apollo_id.spki_sha256.as_str())
+            );
+            assert!(
+                apollo_paired.load(Ordering::Acquire),
+                "Apollo HTTPS pairchallenge must flip PairStatus to 1"
+            );
+            assert!(
+                apollo_http
+                    .recorded_requests()
+                    .iter()
+                    .any(|r| r.contains("phrase=getservercert")),
+                "real HTTP OTP pairing steps must execute"
+            );
+            let events = collector.snapshot();
+            assert!(
+                events.iter().any(|e| {
+                    e["type"] == "host_paired"
+                        && e["spki_sha256"] == bus_id.spki_sha256
+                        && e["media_spki_sha256"] == apollo_id.spki_sha256
+                }),
+                "host_paired event must include verified media_spki_sha256, got {events:?}"
+            );
+
+            // Persisted TrustStore record must retain BOTH bus SPKI and media SPKI across reloads.
+            let persisted = TrustStore::open(&client_dir.path)
+                .unwrap()
+                .get_host("host-mac-split-redeem")
+                .expect("persisted split-cert host");
+            assert_eq!(persisted.spki_sha256, bus_id.spki_sha256);
+            assert_eq!(
+                persisted.media_spki_sha256.as_deref(),
+                Some(apollo_id.spki_sha256.as_str())
+            );
+
+            // Start a real `:48191` BusServer whose Hello leaves `media_spki_sha256 = None` to
+            // prove `start_session_json` falls back to persisted `trusted_record.media_spki_sha256`!
+            let host_bus = TestHostBus::start_with_identities_and_stream_ports(
+                "host-mac-split-redeem",
+                bus_id.clone(),
+                None,
+                apollo_http.port,
+                apollo_https.port,
+                rtsp_probe.port,
+            );
+            let (ctrl_dev_id, ctrl_spki) = read_controller_identity(handle);
+            host_bus.trust_controller(
+                &ctrl_dev_id,
+                &ctrl_spki,
+                LinkPulsePermission::full_control(),
+                ToolPermission::all_enabled(),
+            );
+            let bus_addr = format!("127.0.0.1:{}", host_bus.server.local_addr().port());
+            let req = make_mobile_session_request_json(
+                "host-mac-split-redeem",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    host_addr: Some(&bus_addr),
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            apollo_https.clear_requests();
+            let mut desc_ptr: *mut c_char = ptr::null_mut();
+            let st = lp_ffi_start_session_json(handle, req.as_ptr(), &mut desc_ptr);
+            assert_eq!(
+                st,
+                LpFfiStatus::Ok,
+                "start_session using persisted TrustStore media_spki_sha256 failed; events={:?}",
+                collector.snapshot()
+            );
+            let _ = take_owned_json(desc_ptr);
+            let https_reqs = apollo_https.recorded_requests();
+            assert!(
+                https_reqs.iter().any(|r| r.starts_with("/serverinfo")),
+                "must negotiate /serverinfo via persisted media_spki_sha256, got {https_reqs:?}"
+            );
+            assert!(
+                https_reqs.iter().any(|r| r.starts_with("/applist")),
+                "must reach /applist after OTP-paired PairStatus=1, got {https_reqs:?}"
+            );
+            assert!(
+                https_reqs.iter().any(|r| r.starts_with("/launch")),
+                "must reach /launch after OTP pairing, got {https_reqs:?}"
+            );
+
+            // Subsequent connect against a MITM Apollo server using the same persisted TrustStore
+            // record MUST STILL fail closed with `ErrUnauthorized` and ZERO requests sent to MITM!
+            let mitm_apollo = MockApolloHttpsServer::start(
+                mitm_id.cert_pem.as_deref().unwrap(),
+                mitm_id.key_pem.as_deref().unwrap(),
+                MockApolloConfig {
+                    pair_status: true,
+                    rtsp_port: rtsp_probe.port,
+                },
+            );
+            let mitm_bus = TestHostBus::start_with_identities_and_stream_ports(
+                "host-mac-split-redeem",
+                bus_id.clone(),
+                None,
+                apollo_http.port,
+                mitm_apollo.port,
+                rtsp_probe.port,
+            );
+            mitm_bus.trust_controller(
+                &ctrl_dev_id,
+                &ctrl_spki,
+                LinkPulsePermission::full_control(),
+                ToolPermission::all_enabled(),
+            );
+            let mitm_bus_addr = format!("127.0.0.1:{}", mitm_bus.server.local_addr().port());
+            let mitm_req = make_mobile_session_request_json(
+                "host-mac-split-redeem",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    host_addr: Some(&mitm_bus_addr),
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut mitm_desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(handle, mitm_req.as_ptr(), &mut mitm_desc_ptr),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(mitm_desc_ptr.is_null());
+            assert!(
+                mitm_apollo.recorded_requests().is_empty(),
+                "MITM Apollo server must receive ZERO HTTP requests when persisted media_spki_sha256 mismatches"
+            );
+
+            // Conflicting explicit `req.media_spki_sha256` (`mitm_id`) MUST NOT override
+            // persisted `trusted_record.media_spki_sha256` (`apollo_id`) even when Bus Hello
+            // omits `media_spki_sha256` and `allow_business_bus_only_fallback: true` is set!
+            let conflict_mitm_req = make_mobile_session_request_json(
+                "host-mac-split-redeem",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    host_addr: Some(&mitm_bus_addr),
+                    media_spki_sha256: Some(&mitm_id.spki_sha256),
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut conflict_desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(
+                    handle,
+                    conflict_mitm_req.as_ptr(),
+                    &mut conflict_desc_ptr
+                ),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(conflict_desc_ptr.is_null());
+            assert!(
+                mitm_apollo.recorded_requests().is_empty(),
+                "MITM Apollo server must receive ZERO HTTP requests when explicit media_spki_sha256 conflicts with persisted trust"
+            );
+
+            // Matching explicit `req.media_spki_sha256` (uppercase) agrees with persisted trust
+            // and succeeds cleanly against the authentic split-cert Apollo server.
+            let matching_upper = apollo_id.spki_sha256.to_ascii_uppercase();
+            let matching_req = make_mobile_session_request_json(
+                "host-mac-split-redeem",
+                false,
+                None,
+                MobileSessionRequestExtras {
+                    host_addr: Some(&bus_addr),
+                    media_spki_sha256: Some(&matching_upper),
+                    allow_business_bus_only_fallback: Some(true),
+                    ..Default::default()
+                },
+            );
+            apollo_https.clear_requests();
+            let mut matching_desc_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_start_session_json(handle, matching_req.as_ptr(), &mut matching_desc_ptr),
+                LpFfiStatus::Ok
+            );
+            let _ = take_owned_json(matching_desc_ptr);
+            assert!(
+                apollo_https
+                    .recorded_requests()
+                    .iter()
+                    .any(|r| r.starts_with("/launch")),
+                "matching explicit media_spki_sha256 must reach /launch"
+            );
+
+            lp_ffi_client_destroy(handle);
+        }
+        pair_server.shutdown();
+    }
+
+    // Case D: Expired OTP ticket (`otp_payload.expires_at <= now`) MUST fail closed with
+    // `ErrUnauthorized` BEFORE contacting Apollo HTTP or writing TrustStore!
+    {
+        let client_dir = TempDirGuard::new("split-redeem-expired-otp");
+        let host_dir = TempDirGuard::new("split-host-expired-otp");
+        let apollo_https = MockApolloHttpsServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: false,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let apollo_http = MockApolloOtpHttpServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            "8421",
+            "ffi-tls-pinned-otp-passphrase",
+        );
+
+        let (pair_server, ticket) = server_rt.block_on(async {
+            let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+            let hc: Arc<dyn HostControlContract> = Arc::new(
+                MockOtpHostControl::new(
+                    apollo_id.spki_sha256.clone(),
+                    apollo_http.port,
+                    apollo_https.port,
+                )
+                .with_expired_otp(),
+            );
+            let mut meta = LanPairHostMetadata::new(
+                "host-mac-split-redeem",
+                "Split MacBook Expired",
+                DeviceOs::Macos,
+                "127.0.0.1",
+                bus_id.spki_sha256.clone(),
+            );
+            meta.stream_http_port = apollo_http.port;
+            meta.stream_https_port = apollo_https.port;
+            meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+            let cipher: Arc<dyn OtpEnvelopeCipher> =
+                Arc::new(TestRsaOaepOtpCipher::new(Arc::clone(&host_cipher_id)));
+            let srv = LanPairingServer::bind_tls(
+                "127.0.0.1:0".parse().unwrap(),
+                BusTlsServerConfig {
+                    identity: bus_id.clone(),
+                    require_client_auth: false,
+                },
+                meta,
+                host_trust,
+                hc,
+                Some(cipher),
+                None,
+                None,
+            )
+            .await
+            .expect("bind expired-otp pair server");
+            let ticket = srv
+                .create_trust_code(PermissionPreset::FullControl, None)
+                .expect("create ticket");
+            (srv, ticket)
+        });
+
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+        let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+        let code_c = CString::new(ticket.code).unwrap();
+        let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+            let mut out_record: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record
+                ),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(out_record.is_null());
+            assert!(
+                apollo_http.recorded_requests().is_empty(),
+                "Apollo HTTP must not be contacted for an expired OTP ticket"
+            );
+            assert!(collector.snapshot().is_empty());
+            assert!(TrustStore::open(&client_dir.path).unwrap().list_hosts().is_empty());
+            lp_ffi_client_destroy(handle);
+        }
+        pair_server.shutdown();
+    }
+
+    // Case E: Blank banner `device_id` and corrupted blank existing `TrustStore` SPKI MUST fail
+    // closed with `ErrUnauthorized` BEFORE contacting Apollo HTTP or mutating TrustStore!
+    {
+        // E1: Blank banner `device_id`
+        let client_dir = TempDirGuard::new("split-redeem-blank-banner-id");
+        let host_dir = TempDirGuard::new("split-host-blank-banner-id");
+        let apollo_https = MockApolloHttpsServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: false,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let apollo_http = MockApolloOtpHttpServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            "8421",
+            "ffi-tls-pinned-otp-passphrase",
+        );
+        let (pair_server, ticket) = server_rt.block_on(async {
+            let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+            let hc: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl::new(
+                apollo_id.spki_sha256.clone(),
+                apollo_http.port,
+                apollo_https.port,
+            ));
+            let mut meta = LanPairHostMetadata::new(
+                "   ",
+                "Blank Banner Host",
+                DeviceOs::Macos,
+                "127.0.0.1",
+                bus_id.spki_sha256.clone(),
+            );
+            meta.stream_http_port = apollo_http.port;
+            meta.stream_https_port = apollo_https.port;
+            meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+            let cipher: Arc<dyn OtpEnvelopeCipher> =
+                Arc::new(TestRsaOaepOtpCipher::new(Arc::clone(&host_cipher_id)));
+            let srv = LanPairingServer::bind_tls(
+                "127.0.0.1:0".parse().unwrap(),
+                BusTlsServerConfig {
+                    identity: bus_id.clone(),
+                    require_client_auth: false,
+                },
+                meta,
+                host_trust,
+                hc,
+                Some(cipher),
+                None,
+                None,
+            )
+            .await
+            .expect("bind blank-id pair server");
+            let ticket = srv
+                .create_trust_code(PermissionPreset::FullControl, None)
+                .expect("create ticket");
+            (srv, ticket)
+        });
+        let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+        let code_c = CString::new(ticket.code).unwrap();
+        let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            let mut out_record: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record
+                ),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(out_record.is_null());
+            assert!(apollo_http.recorded_requests().is_empty());
+            assert!(TrustStore::open(&client_dir.path).unwrap().list_hosts().is_empty());
+            lp_ffi_client_destroy(handle);
+        }
+        pair_server.shutdown();
+
+        // E2: Corrupted existing TrustStore record with blank SPKI
+        let client_dir = TempDirGuard::new("split-redeem-blank-trust-spki");
+        let host_dir = TempDirGuard::new("split-host-blank-trust-spki");
+        {
+            let ts = TrustStore::open(&client_dir.path).unwrap();
+            ts.upsert_host(TrustedHostRecord {
+                device_id: "host-mac-split-redeem".to_string(),
+                name: "Corrupted Record".to_string(),
+                os: DeviceOs::Macos,
+                spki_sha256: "   ".to_string(),
+                media_spki_sha256: None,
+                origin: TrustOrigin::LanOtpQr,
+                last_known_addr: None,
+                stream_http_port: None,
+                stream_https_port: None,
+                lan_ctrl_port: None,
+                mac_address: None,
+                account_id: None,
+                trusted_at: HostRuntimeStatus::unsupported("").updated_at,
+                last_connected_at: None,
+            })
+            .unwrap();
+        }
+        let apollo_https = MockApolloHttpsServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            MockApolloConfig {
+                pair_status: false,
+                rtsp_port: rtsp_probe.port,
+            },
+        );
+        let apollo_http = MockApolloOtpHttpServer::start(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            "8421",
+            "ffi-tls-pinned-otp-passphrase",
+        );
+        let (pair_server, ticket) = server_rt.block_on(async {
+            let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+            let hc: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl::new(
+                apollo_id.spki_sha256.clone(),
+                apollo_http.port,
+                apollo_https.port,
+            ));
+            let mut meta = LanPairHostMetadata::new(
+                "host-mac-split-redeem",
+                "Split MacBook",
+                DeviceOs::Macos,
+                "127.0.0.1",
+                bus_id.spki_sha256.clone(),
+            );
+            meta.stream_http_port = apollo_http.port;
+            meta.stream_https_port = apollo_https.port;
+            meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+            let cipher: Arc<dyn OtpEnvelopeCipher> =
+                Arc::new(TestRsaOaepOtpCipher::new(Arc::clone(&host_cipher_id)));
+            let srv = LanPairingServer::bind_tls(
+                "127.0.0.1:0".parse().unwrap(),
+                BusTlsServerConfig {
+                    identity: bus_id.clone(),
+                    require_client_auth: false,
+                },
+                meta,
+                host_trust,
+                hc,
+                Some(cipher),
+                None,
+                None,
+            )
+            .await
+            .expect("bind blank-trust pair server");
+            let ticket = srv
+                .create_trust_code(PermissionPreset::FullControl, None)
+                .expect("create ticket");
+            (srv, ticket)
+        });
+        let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+        let code_c = CString::new(ticket.code).unwrap();
+        let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            let mut out_record: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record
+                ),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(out_record.is_null());
+            assert!(apollo_http.recorded_requests().is_empty());
+            let rec = TrustStore::open(&client_dir.path)
+                .unwrap()
+                .get_host("host-mac-split-redeem")
+                .expect("corrupted record must remain untouched");
+            assert_eq!(rec.spki_sha256, "   ");
+            lp_ffi_client_destroy(handle);
+        }
+        pair_server.shutdown();
+    }
+
+    // Case F: Intervening revocation TOCTOU during async Apollo pairing MUST be detected
+    // atomically before TrustStore commit, returning `ErrUnauthorized` with ZERO trust persisted!
+    {
+        let client_dir = TempDirGuard::new("split-redeem-toctou-revoke");
+        let host_dir = TempDirGuard::new("split-host-toctou-revoke");
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+
+        unsafe {
+            let handle = lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null());
+            assert_eq!(
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None),
+                LpFfiStatus::Ok
+            );
+
+            let handle_addr = handle as usize;
+            let revoke_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let target = CString::new("host-mac-split-redeem").unwrap();
+                let st = lp_ffi_revoke_host(handle_addr as *mut LpClientHandle, target.as_ptr());
+                assert_eq!(st, LpFfiStatus::Ok);
+            });
+
+            let apollo_paired = Arc::new(AtomicBool::new(false));
+            let validated_http_client_spki = Arc::new(Mutex::new(None::<String>));
+            let apollo_https = MockApolloHttpsServer::start_with_otp_pairing(
+                apollo_id.cert_pem.as_deref().unwrap(),
+                apollo_id.key_pem.as_deref().unwrap(),
+                Arc::clone(&apollo_paired),
+                Arc::clone(&validated_http_client_spki),
+                rtsp_probe.port,
+            );
+            let apollo_http = MockApolloOtpHttpServer::start_with_pairing_gate(
+                apollo_id.cert_pem.as_deref().unwrap(),
+                apollo_id.key_pem.as_deref().unwrap(),
+                "8421",
+                "ffi-tls-pinned-otp-passphrase",
+                Arc::clone(&validated_http_client_spki),
+                Some(revoke_hook),
+            );
+
+            let (pair_server, ticket) = server_rt.block_on(async {
+                let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+                let hc: Arc<dyn HostControlContract> = Arc::new(MockOtpHostControl::new(
+                    apollo_id.spki_sha256.clone(),
+                    apollo_http.port,
+                    apollo_https.port,
+                ));
+                let mut meta = LanPairHostMetadata::new(
+                    "host-mac-split-redeem",
+                    "Split MacBook TOCTOU",
+                    DeviceOs::Macos,
+                    "127.0.0.1",
+                    bus_id.spki_sha256.clone(),
+                );
+                meta.stream_http_port = apollo_http.port;
+                meta.stream_https_port = apollo_https.port;
+                meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+                let cipher: Arc<dyn OtpEnvelopeCipher> =
+                    Arc::new(TestRsaOaepOtpCipher::new(Arc::clone(&host_cipher_id)));
+                let srv = LanPairingServer::bind_tls(
+                    "127.0.0.1:0".parse().unwrap(),
+                    BusTlsServerConfig {
+                        identity: bus_id.clone(),
+                        require_client_auth: false,
+                    },
+                    meta,
+                    host_trust,
+                    hc,
+                    Some(cipher),
+                    None,
+                    None,
+                )
+                .await
+                .expect("bind toctou pair server");
+                let ticket = srv
+                    .create_trust_code(PermissionPreset::FullControl, None)
+                    .expect("create ticket");
+                (srv, ticket)
+            });
+
+            let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+            let code_c = CString::new(ticket.code).unwrap();
+            let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+            let mut out_record: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record
+                ),
+                LpFfiStatus::ErrUnauthorized
+            );
+            assert!(out_record.is_null());
+            assert!(
+                TrustStore::open(&client_dir.path)
+                    .unwrap()
+                    .list_hosts()
+                    .is_empty(),
+                "revoked host must NOT be persisted to TrustStore after intervening revocation"
+            );
+            let evs = collector.snapshot();
+            assert!(
+                evs.iter().any(|e| e["type"] == "host_revoked"),
+                "expected intervening host_revoked event, got {evs:?}"
+            );
+            assert!(
+                !evs.iter().any(|e| e["type"] == "host_paired"),
+                "must NOT emit host_paired after intervening revocation, got {evs:?}"
+            );
+
+            drop(apollo_http);
+            drop(apollo_https);
+            pair_server.shutdown();
+            lp_ffi_client_destroy(handle);
+        }
+    }
+
+    // Case G: Intervening revocation during asynchronous banner retrieval (`GET /lp/v1/info`)
+    // MUST be detected against the pre-banner mutation sequence, aborting BEFORE Step 2 redeem
+    // and BEFORE Apollo pairing with ZERO TrustStore persistence!
+    {
+        let client_dir = TempDirGuard::new("split-redeem-toctou-banner-revoke");
+        let host_dir = TempDirGuard::new("split-host-toctou-banner-revoke");
+        let collector = Box::new(EventCollector::new());
+        let collector_ptr = (&*collector as *const EventCollector) as *mut c_void;
+
+        let handle = unsafe { lp_ffi_client_create(client_dir.path_cstr().as_ptr(), ptr::null()) };
+        assert!(!handle.is_null());
+        assert_eq!(
+            unsafe {
+                lp_ffi_set_callbacks(handle, collector_ptr, Some(collect_event_cb), None, None)
+            },
+            LpFfiStatus::Ok
+        );
+
+        let handle_addr = handle as usize;
+        let banner_revoke_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let target = CString::new("host-mac-split-redeem").unwrap();
+            let st = unsafe {
+                lp_ffi_revoke_host(handle_addr as *mut LpClientHandle, target.as_ptr())
+            };
+            assert_eq!(st, LpFfiStatus::Ok);
+        });
+
+        let apollo_paired = Arc::new(AtomicBool::new(false));
+        let validated_http_client_spki = Arc::new(Mutex::new(None::<String>));
+        let apollo_https = MockApolloHttpsServer::start_with_otp_pairing(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            Arc::clone(&apollo_paired),
+            Arc::clone(&validated_http_client_spki),
+            rtsp_probe.port,
+        );
+        let apollo_http = MockApolloOtpHttpServer::start_with_pairing_gate(
+            apollo_id.cert_pem.as_deref().unwrap(),
+            apollo_id.key_pem.as_deref().unwrap(),
+            "8421",
+            "ffi-tls-pinned-otp-passphrase",
+            Arc::clone(&validated_http_client_spki),
+            None,
+        );
+
+        let (pair_server, host_trust, ticket) = server_rt.block_on(async {
+            let host_trust = Arc::new(TrustStore::open(&host_dir.path).unwrap());
+            let hc: Arc<dyn HostControlContract> = Arc::new(
+                MockOtpHostControl::new(
+                    apollo_id.spki_sha256.clone(),
+                    apollo_http.port,
+                    apollo_https.port,
+                )
+                .with_on_status_hook(banner_revoke_hook),
+            );
+            let mut meta = LanPairHostMetadata::new(
+                "host-mac-split-redeem",
+                "Split MacBook Banner TOCTOU",
+                DeviceOs::Macos,
+                "127.0.0.1",
+                bus_id.spki_sha256.clone(),
+            );
+            meta.stream_http_port = apollo_http.port;
+            meta.stream_https_port = apollo_https.port;
+            meta.capabilities.media_spki_sha256 = Some(apollo_id.spki_sha256.clone());
+
+            let cipher: Arc<dyn OtpEnvelopeCipher> =
+                Arc::new(TestRsaOaepOtpCipher::new(Arc::clone(&host_cipher_id)));
+            let srv = LanPairingServer::bind_tls(
+                "127.0.0.1:0".parse().unwrap(),
+                BusTlsServerConfig {
+                    identity: bus_id.clone(),
+                    require_client_auth: false,
+                },
+                meta,
+                Arc::clone(&host_trust),
+                hc,
+                Some(cipher),
+                None,
+                None,
+            )
+            .await
+            .expect("bind banner-toctou pair server");
+            let ticket = srv
+                .create_trust_code(PermissionPreset::FullControl, None)
+                .expect("create ticket");
+            (srv, host_trust, ticket)
+        });
+
+        let addr_c = CString::new(format!("127.0.0.1:{}", pair_server.port())).unwrap();
+        let code_c = CString::new(ticket.code).unwrap();
+        let bus_spki_c = CString::new(bus_id.spki_sha256.clone()).unwrap();
+        let mut out_record: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                lp_ffi_redeem_lan_pair_json(
+                    handle,
+                    addr_c.as_ptr(),
+                    code_c.as_ptr(),
+                    bus_spki_c.as_ptr(),
+                    &mut out_record,
+                )
+            },
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert!(out_record.is_null());
+        assert!(
+            host_trust.list_controllers().is_empty(),
+            "client must abort right after banner retrieval BEFORE transmitting the 6-digit redeem code"
+        );
+        assert!(
+            apollo_http.recorded_requests().is_empty(),
+            "Apollo HTTP must NOT be contacted after banner-stage revocation"
+        );
+        assert!(
+            TrustStore::open(&client_dir.path)
+                .unwrap()
+                .list_hosts()
+                .is_empty(),
+            "revoked host must NOT be persisted to TrustStore after banner-stage revocation"
+        );
+        let evs = collector.snapshot();
+        assert!(
+            evs.iter().any(|e| e["type"] == "host_revoked"),
+            "expected intervening host_revoked event, got {evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| e["type"] == "host_paired"),
+            "must NOT emit host_paired after banner-stage revocation, got {evs:?}"
+        );
+
+        drop(apollo_http);
+        drop(apollo_https);
+        pair_server.shutdown();
+        unsafe { lp_ffi_client_destroy(handle) };
     }
 }

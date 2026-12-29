@@ -54,7 +54,10 @@ use linkpulse_core::foundation::tls::{
     normalize_spki_sha256, parse_identity_cert_and_key, verify_spki_sha256_constant_time,
 };
 use linkpulse_core::foundation::{BusClient, BusStream, DeviceIdentityRef, FoundationError};
-use linkpulse_core::lan_pair::{normalize_trust_code, redeem_lan_trust_code_pinned, LanPairError};
+use linkpulse_core::lan_pair::{
+    fetch_lan_host_banner_pinned, normalize_trust_code, redeem_envelope_context,
+    redeem_lan_trust_code_pinned, LanPairError, OtpEnvelopePayload,
+};
 use linkpulse_core::storage::{CredentialStore, FileCredentialStore};
 use linkpulse_core::{
     merge_device_registry, NoopRouteLease, PreparedRoute, RouteKind, TrustOrigin, TrustStore,
@@ -69,6 +72,7 @@ use linkpulse_proto::{
     DEFAULT_LINKPULSE_RTSP_PORT, HOST_CONTRACT_VERSION,
 };
 use linkpulse_stream::ffi as stream_ffi;
+use linkpulse_stream::otp_cipher::RsaOaepEnvelopeCipher;
 use linkpulse_stream::session::recommended_bitrate_kbps;
 use linkpulse_stream::{
     ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
@@ -756,6 +760,71 @@ impl ActiveSession {
     }
 }
 
+/// Serializes trust-store mutations (`redeem_lan_pair_json` commit and `revoke_host`) and
+/// tracks per-key monotonic generations so concurrent redemptions or revocations across async
+/// Apollo pairing are deterministically detected and rejected fail-closed.
+#[derive(Default)]
+struct TrustMutationState {
+    next_seq: u64,
+    key_seq: HashMap<String, u64>,
+}
+
+impl TrustMutationState {
+    fn record_key(&mut self, key: &str, seq: u64) {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            self.key_seq.insert(trimmed.to_string(), seq);
+        }
+    }
+
+    fn record_mutation(
+        &mut self,
+        device_id: Option<&str>,
+        bus_spki: Option<&str>,
+        media_spki: Option<&str>,
+        raw_target: Option<&str>,
+    ) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if let Some(id) = device_id {
+            self.record_key(id, seq);
+        }
+        if let Some(spki) = bus_spki {
+            if let Ok(norm) = normalize_spki_sha256(spki) {
+                self.record_key(&norm, seq);
+            } else {
+                self.record_key(spki, seq);
+            }
+        }
+        if let Some(media) = media_spki {
+            if let Ok(norm) = normalize_spki_sha256(media) {
+                self.record_key(&norm, seq);
+            } else {
+                self.record_key(media, seq);
+            }
+        }
+        if let Some(target) = raw_target {
+            self.record_key(target, seq);
+            if let Ok(norm) = normalize_spki_sha256(target) {
+                self.record_key(&norm, seq);
+            }
+        }
+    }
+
+    fn current_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    fn max_seq(&self, device_id: &str, bus_spki: &str, media_spki: Option<&str>) -> u64 {
+        let mut max = self.key_seq.get(device_id).copied().unwrap_or(0);
+        max = max.max(self.key_seq.get(bus_spki).copied().unwrap_or(0));
+        if let Some(media) = media_spki {
+            max = max.max(self.key_seq.get(media).copied().unwrap_or(0));
+        }
+        max
+    }
+}
+
 /// Thread-safe (`Send + Sync`) mobile controller client behind opaque `LpClientHandle`.
 pub(crate) struct MobileClient {
     runtime: Option<tokio::runtime::Runtime>,
@@ -768,6 +837,7 @@ pub(crate) struct MobileClient {
     stream_identity: ClientIdentity,
     credential_store: FileCredentialStore,
     trust_store: Arc<TrustStore>,
+    trust_mutation_state: Mutex<TrustMutationState>,
     callbacks: Arc<CallbackRegistry>,
     active_session: Mutex<Option<Arc<ActiveSession>>>,
     tools: Arc<MobileToolsBridge>,
@@ -848,6 +918,7 @@ impl MobileClient {
             stream_identity,
             credential_store,
             trust_store,
+            trust_mutation_state: Mutex::new(TrustMutationState::default()),
             callbacks: Arc::new(CallbackRegistry::new()),
             active_session: Mutex::new(None),
             tools,
@@ -1049,8 +1120,68 @@ impl MobileClient {
             .clone()
             .ok_or(LpFfiStatus::ErrInternal)?;
 
+        // Capture global monotonic trust mutation sequence BEFORE the first network operation
+        // so revocations or concurrent redemptions arriving during banner retrieval, code
+        // redemption, or Apollo pairing are deterministically detected and rejected fail-closed.
+        let pre_banner_seq = {
+            let guard = self
+                .trust_mutation_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.current_seq()
+        };
+
+        // Step 1: Fetch SPKI-pinned `:48191` host banner over TLS 1.3 + ALPN `h2` BEFORE
+        // transmitting a single byte of the 6-digit trust code. Resolves authoritative host OS
+        // and split-cert `:48184` media SPKI (`capabilities.media_spki_sha256`).
+        let host_for_banner = host.clone();
+        let spki_for_banner = normalized_expected_spki.clone();
+        let banner = self
+            .block_on_future(async move {
+                fetch_lan_host_banner_pinned(&host_for_banner, port, &spki_for_banner).await
+            })?
+            .map_err(map_lan_pair_error)?;
+
+        let banner_spki = normalize_spki_sha256(&banner.host_spki_sha256)
+            .map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+        if !verify_spki_sha256_constant_time(&banner_spki, &normalized_expected_spki) {
+            return Err(LpFfiStatus::ErrUnauthorized);
+        }
+        if banner.device_id.trim().is_empty()
+            || banner.device_id.trim() != banner.device_id
+            || banner.device_id.chars().any(|c| c == '\0' || c.is_control())
+        {
+            return Err(LpFfiStatus::ErrUnauthorized);
+        }
+
+        let expected_media_spki = match banner.capabilities.media_spki_sha256.as_deref() {
+            Some(raw) => normalize_spki_sha256(raw).map_err(|_| LpFfiStatus::ErrUnauthorized)?,
+            None => normalized_expected_spki.clone(),
+        };
+
+        let existing_before_redeem = {
+            let guard = self
+                .trust_mutation_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.max_seq(
+                &banner.device_id,
+                &normalized_expected_spki,
+                Some(&expected_media_spki),
+            ) > pre_banner_seq
+            {
+                return Err(LpFfiStatus::ErrUnauthorized);
+            }
+            let existing = self.trust_store.get_host(&banner.device_id);
+            if let Some(ref rec) = existing {
+                verify_existing_host_trust_record(rec, &normalized_expected_spki)?;
+            }
+            existing
+        };
+
+        // Step 2: Redeem the 6-digit trust code over the verified SPKI-pinned TLS 1.3 channel.
         let req = LanRedeemRequest {
-            code: normalized_code,
+            code: normalized_code.clone(),
             client_device_id: self.device_id.clone(),
             client_name: self.device_name.clone(),
             client_os: mobile_controller_os(),
@@ -1067,30 +1198,162 @@ impl MobileClient {
             })?
             .map_err(map_lan_pair_error)?;
 
-        let existing = self.trust_store.get_host(&redeemed.host_device_id);
-        let trusted_at = HostRuntimeStatus::unsupported("").updated_at;
-        let last_known_addr = format_host_port(&host, redeemed.stream_http_port);
+        let redeemed_spki = normalize_spki_sha256(&redeemed.host_spki_sha256)
+            .map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+        if !verify_spki_sha256_constant_time(&redeemed_spki, &normalized_expected_spki) {
+            return Err(LpFfiStatus::ErrUnauthorized);
+        }
+        if redeemed.host_device_id.trim().is_empty() || redeemed.host_device_id != banner.device_id
+        {
+            return Err(LpFfiStatus::ErrUnauthorized);
+        }
 
-        let record = TrustedHostRecord {
-            device_id: redeemed.host_device_id.clone(),
-            name: redeemed.host_device_name.clone(),
-            os: existing.as_ref().map(|e| e.os).unwrap_or(DeviceOs::Windows),
-            spki_sha256: redeemed.host_spki_sha256.clone(),
-            media_spki_sha256: None,
-            origin: TrustOrigin::LanOtpQr,
-            last_known_addr: Some(last_known_addr),
-            stream_http_port: Some(redeemed.stream_http_port),
-            stream_https_port: Some(redeemed.stream_https_port),
-            lan_ctrl_port: Some(port),
-            mac_address: existing.and_then(|e| e.mac_address),
-            account_id: None,
-            trusted_at,
-            last_connected_at: None,
+        // Fail fast before Apollo pairing if trust state was modified or revoked since pre-banner.
+        {
+            let guard = self
+                .trust_mutation_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current = self.trust_store.get_host(&redeemed.host_device_id);
+            let seq_now = guard.max_seq(
+                &redeemed.host_device_id,
+                &normalized_expected_spki,
+                Some(&expected_media_spki),
+            );
+            if current != existing_before_redeem || seq_now > pre_banner_seq {
+                return Err(LpFfiStatus::ErrUnauthorized);
+            }
+            if let Some(ref rec) = current {
+                verify_existing_host_trust_record(rec, &normalized_expected_spki)?;
+            }
+        }
+
+        // Step 3: Unseal the RSA-OAEP-SHA256 + AES-256-GCM OTP envelope using the shared
+        // zero-Tauri cipher (strictly rejecting weak legacy algorithms, expired tickets, and
+        // invalid payloads).
+        let otp_context = redeem_envelope_context(&normalized_code, &normalized_expected_spki);
+        let otp_cipher = RsaOaepEnvelopeCipher::new(Arc::new(self.stream_identity.clone()));
+        let otp_plaintext = otp_cipher
+            .open_envelope_bytes(
+                &redeemed.otp_envelope,
+                &self.identity.spki_sha256,
+                &otp_context,
+            )
+            .map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+        let otp_payload: OtpEnvelopePayload =
+            serde_json::from_slice(&otp_plaintext).map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+        let now = HostRuntimeStatus::unsupported("").updated_at;
+        if otp_payload.fallback_pin_only
+            || otp_payload.pin.trim().is_empty()
+            || otp_payload.passphrase.trim().is_empty()
+            || otp_payload.expires_at <= now
+            || redeemed.otp_envelope.expires_at <= now
+        {
+            return Err(LpFfiStatus::ErrUnauthorized);
+        }
+
+        // Step 4: Execute strict SPKI-pinned Apollo mTLS OTP pairing (`pair_with_otp_strict`)
+        // against the host's media ports before writing anything to `TrustStore`.
+        let stream_http_port = if redeemed.stream_http_port > 0 {
+            redeemed.stream_http_port
+        } else if banner.stream_http_port > 0 {
+            banner.stream_http_port
+        } else {
+            DEFAULT_LINKPULSE_HTTP_PORT
+        };
+        let stream_https_port = if redeemed.stream_https_port > 0 {
+            redeemed.stream_https_port
+        } else if banner.stream_https_port > 0 {
+            banner.stream_https_port
+        } else {
+            DEFAULT_LINKPULSE_HTTPS_PORT
         };
 
-        self.trust_store
-            .upsert_host(record.clone())
-            .map_err(|_| LpFfiStatus::ErrInternal)?;
+        let host_for_pair = host.clone();
+        let device_name_for_pair = self.device_name.clone();
+        let stream_identity_for_pair = self.stream_identity.clone();
+        let expected_media_for_pair = expected_media_spki.clone();
+        let otp_pin = otp_payload.pin;
+        let otp_passphrase = otp_payload.passphrase;
+        let paired = self.block_on_future(async move {
+            let apollo = ApolloClient::new(
+                &host_for_pair,
+                stream_http_port,
+                stream_https_port,
+                stream_identity_for_pair,
+            )
+            .map_err(|_| LpFfiStatus::ErrInternal)?
+            .with_device_name(&device_name_for_pair)
+            .try_with_pinned_server_spki(&expected_media_for_pair)
+            .map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+
+            tokio::time::timeout(
+                APOLLO_MEDIA_TIMEOUT,
+                apollo.pair_with_otp_strict(&otp_pin, &otp_passphrase, &expected_media_for_pair),
+            )
+            .await
+            .map_err(|_| LpFfiStatus::ErrNotConnected)?
+            .map_err(map_apollo_pair_error)
+        })??;
+
+        let verified_media_spki = normalize_spki_sha256(&paired.server_spki_sha256)
+            .map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+        if !verify_spki_sha256_constant_time(&verified_media_spki, &expected_media_spki) {
+            return Err(LpFfiStatus::ErrUnauthorized);
+        }
+
+        // Step 5: Atomically revalidate TrustStore state under `trust_mutation_state` (rejecting
+        // intervening replacement or revocation across async Apollo pairing), persist BOTH verified
+        // bus SPKI (`:48191`) and verified media SPKI (`:48184`), then emit `host_paired`.
+        let trusted_at = HostRuntimeStatus::unsupported("").updated_at;
+        let last_known_addr = format_host_port(&host, stream_http_port);
+
+        let record = {
+            let mut guard = self
+                .trust_mutation_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_existing = self.trust_store.get_host(&redeemed.host_device_id);
+            let seq_now = guard.max_seq(
+                &redeemed.host_device_id,
+                &normalized_expected_spki,
+                Some(&verified_media_spki),
+            );
+            if current_existing != existing_before_redeem || seq_now > pre_banner_seq {
+                return Err(LpFfiStatus::ErrUnauthorized);
+            }
+            if let Some(ref rec) = current_existing {
+                verify_existing_host_trust_record(rec, &normalized_expected_spki)?;
+            }
+
+            let record = TrustedHostRecord {
+                device_id: redeemed.host_device_id.clone(),
+                name: redeemed.host_device_name.clone(),
+                os: banner.os,
+                spki_sha256: normalized_expected_spki,
+                media_spki_sha256: Some(verified_media_spki),
+                origin: TrustOrigin::LanOtpQr,
+                last_known_addr: Some(last_known_addr),
+                stream_http_port: Some(stream_http_port),
+                stream_https_port: Some(stream_https_port),
+                lan_ctrl_port: Some(port),
+                mac_address: current_existing.and_then(|e| e.mac_address),
+                account_id: None,
+                trusted_at,
+                last_connected_at: None,
+            };
+
+            self.trust_store
+                .upsert_host(record.clone())
+                .map_err(|_| LpFfiStatus::ErrInternal)?;
+            guard.record_mutation(
+                Some(&record.device_id),
+                Some(&record.spki_sha256),
+                record.media_spki_sha256.as_deref(),
+                None,
+            );
+            record
+        };
 
         let event_json = json!({
             "type": "host_paired",
@@ -1098,6 +1361,7 @@ impl MobileClient {
             "name": record.name,
             "host_spki_sha256": record.spki_sha256,
             "spki_sha256": record.spki_sha256,
+            "media_spki_sha256": record.media_spki_sha256,
             "origin": "lan_otp_qr",
             "stream_http_port": record.stream_http_port,
             "stream_https_port": record.stream_https_port,
@@ -1115,20 +1379,35 @@ impl MobileClient {
             return LpFfiStatus::ErrInvalidArg;
         }
 
-        let mut removed = match self.trust_store.remove_host(target) {
-            Ok(rec) => rec,
-            Err(_) => return LpFfiStatus::ErrInternal,
-        };
-        if removed.is_none() {
-            if let Ok(norm_spki) = normalize_spki_sha256(target) {
-                if let Some(found) = self.trust_store.get_host_by_spki(&norm_spki) {
-                    removed = match self.trust_store.remove_host(&found.device_id) {
-                        Ok(rec) => rec,
-                        Err(_) => return LpFfiStatus::ErrInternal,
-                    };
+        let removed = {
+            let mut guard = self
+                .trust_mutation_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut removed = match self.trust_store.remove_host(target) {
+                Ok(rec) => rec,
+                Err(_) => return LpFfiStatus::ErrInternal,
+            };
+            if removed.is_none() {
+                if let Ok(norm_spki) = normalize_spki_sha256(target) {
+                    if let Some(found) = self.trust_store.get_host_by_spki(&norm_spki) {
+                        removed = match self.trust_store.remove_host(&found.device_id) {
+                            Ok(rec) => rec,
+                            Err(_) => return LpFfiStatus::ErrInternal,
+                        };
+                    }
                 }
             }
-        }
+            guard.record_mutation(
+                removed.as_ref().map(|r| r.device_id.as_str()),
+                removed.as_ref().map(|r| r.spki_sha256.as_str()),
+                removed
+                    .as_ref()
+                    .and_then(|r| r.media_spki_sha256.as_deref()),
+                Some(target),
+            );
+            removed
+        };
 
         let canonical_device_id = removed
             .as_ref()
@@ -1376,43 +1655,26 @@ impl MobileClient {
             let media_view_only = req.base.view_only || !effective_permissions.input;
             let dial_host_for_media = dial_host.clone();
             // C17: Resolve Apollo `:48184` HTTPS SPKI pin cleanly for BOTH split-cert desktop
-            // hosts (where `:48191` bus and `:48184` Apollo have distinct certificates) and
-            // co-located single-cert hosts:
-            //   1) Explicit caller-supplied `req.media_spki_sha256` (validated & normalized),
-            //   2) Authenticated `:48191` Hello `host_caps.media_spki_sha256` (trusted over the
-            //      already-SPKI-pinned TLS 1.3 bus!),
-            //   3) Verified `:48191` bus SPKI (`verified_spki`) fallback for single-cert hosts.
-            let spki_for_media = match req
-                .media_spki_sha256
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    host_caps
-                        .media_spki_sha256
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                }) {
-                Some(raw_media_spki) => match normalize_spki_sha256(raw_media_spki) {
-                    Ok(norm) => norm,
-                    Err(_) => {
-                        self.disconnect_uninstalled_bus(
-                            bus_client,
-                            control_stream,
-                            "invalid_media_spki_pin",
-                        );
-                        drop(events_stream);
-                        self.emit_media_negotiation_failure(
-                            &tracker,
-                            &target_device_id,
-                            "invalid_media_spki_pin",
-                            "目标主机媒体通道 SPKI 指纹格式无效，已按 Fail-Closed 拒绝",
-                        );
-                        return Err(LpFfiStatus::ErrUnauthorized);
-                    }
-                },
-                None => verified_spki.clone(),
+            // hosts and single-cert hosts while strictly rejecting any caller-supplied
+            // `req.media_spki_sha256` that conflicts with authenticated Hello or persisted trust.
+            let spki_for_media = match resolve_pinned_media_spki(
+                req.media_spki_sha256.as_deref(),
+                host_caps.media_spki_sha256.as_deref(),
+                trusted_record.as_ref(),
+                &verified_spki,
+            ) {
+                Ok(spki) => spki,
+                Err((status, reason, message)) => {
+                    self.disconnect_uninstalled_bus(bus_client, control_stream, reason);
+                    drop(events_stream);
+                    self.emit_media_negotiation_failure(
+                        &tracker,
+                        &target_device_id,
+                        reason,
+                        &message,
+                    );
+                    return Err(status);
+                }
             };
             let stream_identity_for_media = self.stream_identity.clone();
             let device_name_for_media = self.device_name.clone();
@@ -2596,6 +2858,101 @@ fn write_file_atomic(path: &Path, data: &[u8], restrict_private: bool) -> std::i
     res
 }
 
+fn verify_existing_host_trust_record(
+    existing: &TrustedHostRecord,
+    expected_bus_spki: &str,
+) -> Result<(), LpFfiStatus> {
+    // Reject blank or malformed persisted bus SPKI consistently with `resolve_pinned_host_spki`.
+    let norm_existing =
+        normalize_spki_sha256(&existing.spki_sha256).map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+    if !verify_spki_sha256_constant_time(&norm_existing, expected_bus_spki) {
+        return Err(LpFfiStatus::ErrUnauthorized);
+    }
+    if let Some(ref raw_media) = existing.media_spki_sha256 {
+        normalize_spki_sha256(raw_media).map_err(|_| LpFfiStatus::ErrUnauthorized)?;
+    }
+    Ok(())
+}
+
+fn resolve_pinned_media_spki(
+    explicit_media_spki: Option<&str>,
+    hello_media_spki: Option<&str>,
+    trusted_record: Option<&TrustedHostRecord>,
+    verified_bus_spki: &str,
+) -> Result<String, (LpFfiStatus, &'static str, String)> {
+    let explicit_norm = match explicit_media_spki {
+        Some(raw) => Some(normalize_spki_sha256(raw).map_err(|_| {
+            (
+                LpFfiStatus::ErrUnauthorized,
+                "invalid_media_spki_pin",
+                "请求中的 media_spki_sha256 格式无效，已按 Fail-Closed 拒绝".to_string(),
+            )
+        })?),
+        None => None,
+    };
+
+    let hello_norm = match hello_media_spki {
+        Some(raw) => Some(normalize_spki_sha256(raw).map_err(|_| {
+            (
+                LpFfiStatus::ErrUnauthorized,
+                "invalid_media_spki_pin",
+                "目标主机 Hello 广播的媒体通道 SPKI 指纹格式无效，已按 Fail-Closed 拒绝"
+                    .to_string(),
+            )
+        })?),
+        None => None,
+    };
+
+    let trusted_media_norm = match trusted_record.and_then(|rec| rec.media_spki_sha256.as_deref()) {
+        Some(raw) => Some(normalize_spki_sha256(raw).map_err(|_| {
+            (
+                LpFfiStatus::ErrUnauthorized,
+                "corrupted_trust_media_spki",
+                "本地 TrustStore 中的主机媒体通道 SPKI 无效，已按 Fail-Closed 拒绝连接"
+                    .to_string(),
+            )
+        })?),
+        None => None,
+    };
+
+    if let Some(ref explicit) = explicit_norm {
+        if let Some(ref hello) = hello_norm {
+            if !verify_spki_sha256_constant_time(explicit, hello) {
+                return Err((
+                    LpFfiStatus::ErrUnauthorized,
+                    "media_spki_mismatch",
+                    "请求的 media_spki_sha256 与已鉴权总线 Hello 广播的媒体通道 SPKI 不匹配，已按 Fail-Closed 拒绝"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(ref persisted) = trusted_media_norm {
+            if !verify_spki_sha256_constant_time(explicit, persisted) {
+                return Err((
+                    LpFfiStatus::ErrUnauthorized,
+                    "media_spki_mismatch",
+                    "请求的 media_spki_sha256 与本地信任库已固定的媒体通道 SPKI 不匹配，已按 Fail-Closed 拒绝"
+                        .to_string(),
+                ));
+            }
+        } else if hello_norm.is_none() && trusted_record.is_some() {
+            if !verify_spki_sha256_constant_time(explicit, verified_bus_spki) {
+                return Err((
+                    LpFfiStatus::ErrUnauthorized,
+                    "media_spki_mismatch",
+                    "请求的 media_spki_sha256 与本地已信任单证书主机的固定 SPKI 不匹配，已按 Fail-Closed 拒绝"
+                        .to_string(),
+                ));
+            }
+        }
+        return Ok(explicit.clone());
+    }
+
+    Ok(hello_norm
+        .or(trusted_media_norm)
+        .unwrap_or_else(|| verified_bus_spki.to_string()))
+}
+
 fn resolve_pinned_host_spki(
     trusted: Option<&TrustedHostRecord>,
     explicit_spki: Option<&str>,
@@ -3210,6 +3567,22 @@ fn map_lan_pair_error(err: LanPairError) -> LpFfiStatus {
         LanPairError::Network(_) | LanPairError::Unavailable(_) => LpFfiStatus::ErrNotConnected,
         LanPairError::NotFoundOrExpired => LpFfiStatus::ErrInvalidArg,
         LanPairError::HostControl(_) | LanPairError::Cipher(_) => LpFfiStatus::ErrInternal,
+    }
+}
+
+fn map_apollo_pair_error(err: StreamError) -> LpFfiStatus {
+    match err {
+        StreamError::CertificatePinMismatch { .. }
+        | StreamError::CertificatePinRequired
+        | StreamError::IncorrectPin
+        | StreamError::PairingFailed(_)
+        | StreamError::Crypto(_)
+        | StreamError::RemoteError { .. } => LpFfiStatus::ErrUnauthorized,
+        StreamError::InvalidArgument(_) => LpFfiStatus::ErrInvalidArg,
+        StreamError::ConnectionFailed(_) | StreamError::Http(_) | StreamError::Io(_) => {
+            LpFfiStatus::ErrNotConnected
+        }
+        _ => LpFfiStatus::ErrInternal,
     }
 }
 
@@ -4173,5 +4546,181 @@ mod tests {
         drop(host_rt);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn c17_resolve_pinned_media_spki_rejects_conflicting_explicit_pin_and_malformed_pins() {
+        let bus = "spki-1111111111111111111111111111111111111111111111111111111111111111";
+        let media = "spki-2222222222222222222222222222222222222222222222222222222222222222";
+        let media_upper = "SPKI-2222222222222222222222222222222222222222222222222222222222222222";
+        let mitm = "spki-3333333333333333333333333333333333333333333333333333333333333333";
+
+        let split_rec = TrustedHostRecord {
+            device_id: "host-split".to_string(),
+            name: "Split Host".to_string(),
+            os: DeviceOs::Macos,
+            spki_sha256: bus.to_string(),
+            media_spki_sha256: Some(media.to_string()),
+            origin: TrustOrigin::LanOtpQr,
+            last_known_addr: None,
+            stream_http_port: None,
+            stream_https_port: None,
+            lan_ctrl_port: None,
+            mac_address: None,
+            account_id: None,
+            trusted_at: HostRuntimeStatus::unsupported("").updated_at,
+            last_connected_at: None,
+        };
+        let single_rec = TrustedHostRecord {
+            media_spki_sha256: None,
+            ..split_rec.clone()
+        };
+
+        // Conflicting explicit pin vs authenticated Hello -> ErrUnauthorized
+        assert_eq!(
+            resolve_pinned_media_spki(Some(mitm), Some(media), Some(&single_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        // Conflicting explicit pin vs persisted media_spki_sha256 -> ErrUnauthorized
+        assert_eq!(
+            resolve_pinned_media_spki(Some(mitm), None, Some(&split_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        // Conflicting explicit pin vs persisted single-cert trusted host -> ErrUnauthorized
+        assert_eq!(
+            resolve_pinned_media_spki(Some(mitm), None, Some(&single_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        // Matching explicit pin (case-insensitive) succeeds
+        assert_eq!(
+            resolve_pinned_media_spki(Some(media_upper), Some(media), Some(&split_rec), bus)
+                .unwrap(),
+            media
+        );
+        // Direct-pinned unpaired host (no TrustStore, no Hello media pin) accepts valid explicit pin
+        assert_eq!(
+            resolve_pinned_media_spki(Some(media_upper), None, None, bus).unwrap(),
+            media
+        );
+        // Malformed pins (including empty / whitespace-only explicit and Hello pins) fail closed
+        assert_eq!(
+            resolve_pinned_media_spki(Some("spki-bad"), None, None, bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(
+            resolve_pinned_media_spki(Some(""), None, Some(&split_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(
+            resolve_pinned_media_spki(Some("   "), None, Some(&split_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(
+            resolve_pinned_media_spki(None, Some(""), Some(&split_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        assert_eq!(
+            resolve_pinned_media_spki(None, Some("   "), Some(&split_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        let blank_media_rec = TrustedHostRecord {
+            media_spki_sha256: Some("   ".to_string()),
+            ..split_rec.clone()
+        };
+        assert_eq!(
+            resolve_pinned_media_spki(None, None, Some(&blank_media_rec), bus)
+                .unwrap_err()
+                .0,
+            LpFfiStatus::ErrUnauthorized
+        );
+        // Without explicit pin: Hello -> persisted media -> bus fallback
+        assert_eq!(
+            resolve_pinned_media_spki(None, None, Some(&split_rec), bus).unwrap(),
+            media
+        );
+        assert_eq!(
+            resolve_pinned_media_spki(None, None, Some(&single_rec), bus).unwrap(),
+            bus
+        );
+    }
+
+    #[test]
+    fn verify_existing_host_trust_record_rejects_blank_malformed_and_mismatched_spki() {
+        let bus = "spki-1111111111111111111111111111111111111111111111111111111111111111";
+        let other = "spki-2222222222222222222222222222222222222222222222222222222222222222";
+        let base = TrustedHostRecord {
+            device_id: "host-1".to_string(),
+            name: "Host".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: bus.to_string(),
+            media_spki_sha256: Some(other.to_string()),
+            origin: TrustOrigin::LanOtpQr,
+            last_known_addr: None,
+            stream_http_port: None,
+            stream_https_port: None,
+            lan_ctrl_port: None,
+            mac_address: None,
+            account_id: None,
+            trusted_at: HostRuntimeStatus::unsupported("").updated_at,
+            last_connected_at: None,
+        };
+
+        assert_eq!(verify_existing_host_trust_record(&base, bus), Ok(()));
+        assert_eq!(
+            verify_existing_host_trust_record(
+                &TrustedHostRecord {
+                    spki_sha256: "   ".to_string(),
+                    ..base.clone()
+                },
+                bus
+            ),
+            Err(LpFfiStatus::ErrUnauthorized)
+        );
+        assert_eq!(
+            verify_existing_host_trust_record(
+                &TrustedHostRecord {
+                    spki_sha256: "spki-short".to_string(),
+                    ..base.clone()
+                },
+                bus
+            ),
+            Err(LpFfiStatus::ErrUnauthorized)
+        );
+        assert_eq!(
+            verify_existing_host_trust_record(
+                &TrustedHostRecord {
+                    spki_sha256: other.to_string(),
+                    ..base.clone()
+                },
+                bus
+            ),
+            Err(LpFfiStatus::ErrUnauthorized)
+        );
+        assert_eq!(
+            verify_existing_host_trust_record(
+                &TrustedHostRecord {
+                    media_spki_sha256: Some("   ".to_string()),
+                    ..base
+                },
+                bus
+            ),
+            Err(LpFfiStatus::ErrUnauthorized)
+        );
     }
 }
