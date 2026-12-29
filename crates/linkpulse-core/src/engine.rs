@@ -73,7 +73,7 @@ pub struct EngineConfig {
     pub role: DeviceRole,
     /// Built-in LAN pairing HTTP control port (default `48191`; pass `0` for ephemeral in tests).
     pub lan_ctrl_port: u16,
-    /// Policy governing incoming LAN pairing & sessions (`LanLocalTrust` by default).
+    /// Initial LAN pairing and session policy. An existing trust store takes precedence.
     pub auth_policy: RemoteAuthPolicy,
     /// Cross-platform host controller (`NoopHostControl` by default).
     pub host_control: Arc<dyn HostControlContract>,
@@ -789,13 +789,12 @@ impl LinkPulseEngine {
 
         let trust_store_existed = config.data_dir.join("linkpulse_trust.json").exists();
         let trust_store = Arc::new(TrustStore::open(&config.data_dir)?);
-        let effective_policy =
-            if trust_store_existed && config.auth_policy == RemoteAuthPolicy::LanLocalTrust {
-                trust_store.auth_policy()
-            } else {
-                let _ = trust_store.set_auth_policy(config.auth_policy);
-                config.auth_policy
-            };
+        let effective_policy = if trust_store_existed {
+            trust_store.auth_policy()
+        } else {
+            trust_store.set_auth_policy(config.auth_policy)?;
+            config.auth_policy
+        };
 
         // Wire real ControlServerAccountDirectory automatically unless a custom AccountDirectoryProvider
         // was injected by the caller or test harness.
@@ -913,14 +912,17 @@ impl LinkPulseEngine {
             };
 
             if let Some(mut tls_identity) = tls_identity {
-                // If an explicit TLS identity was supplied together with an explicit host SPKI,
-                // keep `meta.host_spki_sha256` so `start_tls_with_bus` enforces strict consistency.
-                // If we auto-generated the TLS identity for `:48191`, bind metadata directly to
-                // the real TLS certificate SPKI so QR `fp=` and TLS handshake always match.
+                // If an explicit TLS identity was supplied together with an explicit `config.host_spki_sha256`
+                // override, keep `meta.host_spki_sha256` equal to that explicit override so `start_tls_with_bus`
+                // enforces strict consistency. NEVER substitute `initial_host_status.host_spki_sha256` (which is
+                // the separate `:48184` media engine cert SPKI on split-cert Windows/macOS hosts!) here, or
+                // `:48191` fails to bind whenever the media engine is already running at startup.
+                let explicit_host_spki = config
+                    .host_spki_sha256
+                    .clone()
+                    .filter(|s| !s.trim().is_empty());
                 let pair_meta_spki = if explicit_tls_identity.is_some() {
-                    host_spki_sha256
-                        .clone()
-                        .unwrap_or_else(|| tls_identity.spki_sha256.clone())
+                    explicit_host_spki.unwrap_or_else(|| tls_identity.spki_sha256.clone())
                 } else {
                     tls_identity.spki_sha256.clone()
                 };

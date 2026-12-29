@@ -13,7 +13,7 @@ use linkpulse_core::{
     AccountDirectoryProvider, AuthGateError, CoreError, DeviceRole, DiscoveredPeer, EngineConfig,
     EngineEvent, HostControlContract, HostControlError, InMemoryDiscoveryBackend, LanPairError,
     LinkPulseEngine, OtpEnvelopeCipher, RouteKind, Sha256StreamOtpCipher, TrustOrigin,
-    TrustedHostRecord,
+    TrustStore, TrustedHostRecord,
 };
 use linkpulse_proto::{
     apollo_perm_bits, AccountTrustAssertion, CandidateType, ConnectionCandidate, ConnectionState,
@@ -980,6 +980,74 @@ async fn lan_qr_trust_code_redeem_and_three_strike_lockout_e2e() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn start_policy_engine(
+    dir: &std::path::Path,
+    policy: RemoteAuthPolicy,
+) -> Arc<LinkPulseEngine> {
+    let mut cfg = EngineConfig::new(dir.to_path_buf());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = false;
+    cfg.auth_policy = policy;
+    LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start engine for auth policy test")
+}
+
+#[tokio::test]
+async fn fresh_install_persists_configured_auth_policy() {
+    let dir = std::env::temp_dir().join(format!("lp-policy-fresh-{}", Uuid::new_v4()));
+    let preferred = RemoteAuthPolicy::SameAccountPreferred;
+    let engine = start_policy_engine(&dir, preferred).await;
+    assert_eq!(engine.auth_policy(), preferred);
+    assert_eq!(TrustStore::open(&dir).unwrap().auth_policy(), preferred);
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fresh_install_requires_durable_auth_policy() {
+    let dir = std::env::temp_dir().join(format!("lp-policy-blocked-{}", Uuid::new_v4()));
+    std::fs::write(&dir, b"blocked").unwrap();
+    assert!(!TrustStore::open(&dir).unwrap().path().exists());
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.enable_lan_pair_server = false;
+    cfg.auth_policy = RemoteAuthPolicy::SameAccountRequired;
+    let result =
+        LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default())).await;
+    std::fs::remove_file(&dir).unwrap();
+    assert!(matches!(
+        result,
+        Err(CoreError::TrustStore(linkpulse_core::TrustStoreError::Io(_)))
+    ));
+}
+
+#[tokio::test]
+async fn saved_auth_policy_survives_restart_with_different_config() {
+    use RemoteAuthPolicy::{LanLocalTrust, SameAccountPreferred, SameAccountRequired};
+
+    for (saved, configured) in [
+        (SameAccountRequired, SameAccountPreferred),
+        (LanLocalTrust, SameAccountPreferred),
+        (SameAccountPreferred, LanLocalTrust),
+    ] {
+        let dir = std::env::temp_dir().join(format!("lp-policy-restart-{}", Uuid::new_v4()));
+        let engine = start_policy_engine(&dir, configured).await;
+        engine.set_auth_policy(saved).unwrap();
+        engine.shutdown().await;
+        drop(engine);
+        assert_eq!(TrustStore::open(&dir).unwrap().auth_policy(), saved);
+
+        let restarted = start_policy_engine(&dir, configured).await;
+        assert_eq!(restarted.auth_policy(), saved, "boot config {configured:?}");
+        assert_eq!(TrustStore::open(&dir).unwrap().auth_policy(), saved);
+        restarted.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[tokio::test]
 async fn auth_policy_same_account_required_blocks_unauthenticated_lan_e2e() {
     use linkpulse_core::foundation::tls::generate_self_signed_identity;
@@ -1877,6 +1945,58 @@ async fn split_cert_engine_keeps_bus_spki_on_mdns_and_propagates_media_spki_to_b
         }
         other => panic!("expected ControlMessage::Hello, got {other:?}"),
     }
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn split_cert_engine_binds_48191_when_media_engine_already_running_at_startup() {
+    use linkpulse_core::{
+        foundation::tls::generate_self_signed_identity,
+        lan_pair::fetch_lan_host_banner_pinned,
+    };
+
+    let dir = std::env::temp_dir().join(format!("lp-split-cert-boot-{}", Uuid::new_v4()));
+    let bus_tls_id = generate_self_signed_identity("win-boot-split", &["127.0.0.1", "localhost"])
+        .expect("generate bus cert");
+    let bus_spki = bus_tls_id.spki_sha256.clone();
+    let media_spki =
+        "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    assert_ne!(bus_spki, media_spki);
+
+    // Simulates Windows startup where LinkPulseService / linkpulse-engine.exe is ALREADY running
+    // and reports its distinct :48184 media_spki during `LinkPulseEngine::start_with_store`,
+    // while Desktop passes its persisted `:48191` `lan_pair_tls_identity` (`bus_tls_id`) with
+    // `config.host_spki_sha256 == None`.
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.lan_ctrl_port = 0;
+    cfg.host_spki_sha256 = None;
+    cfg.lan_pair_tls_identity = Some(bus_tls_id);
+    cfg.host_control = Arc::new(MockApolloHostControl::new(&media_spki));
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start engine with pre-running split-cert media engine");
+
+    assert!(
+        engine.is_lan_pair_tls_enabled(),
+        ":48191 TLS pairing & bus server MUST bind even when media engine already reports distinct SPKI at startup"
+    );
+    let ctrl_port = engine
+        .lan_ctrl_port()
+        .expect(":48191 listener port must be bound");
+
+    let banner = fetch_lan_host_banner_pinned("127.0.0.1", ctrl_port, &bus_spki)
+        .await
+        .expect("pinned TLS 1.3 banner must succeed on bound :48191");
+    assert_eq!(banner.host_spki_sha256, bus_spki);
+    assert_eq!(
+        banner.capabilities.media_spki_sha256.as_deref(),
+        Some(media_spki.as_str())
+    );
 
     engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
