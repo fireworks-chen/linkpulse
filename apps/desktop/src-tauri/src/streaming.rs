@@ -13,14 +13,15 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use linkpulse_core::{
-    compute_account_hash, compute_sas_code, fetch_lan_host_banner,
+    compute_account_hash, compute_sas_code, fetch_lan_host_banner_pinned,
+    fetch_lan_host_banner_tls,
     foundation::{SessionLifecycleTracker, TransferSink, UnifiedRouteSelector},
     network::{classify_ipv4_addr, EndpointKind},
-    poll_lan_pair_status, request_lan_pair, sas_envelope_context,
+    poll_lan_pair_status_pinned, request_lan_pair_tls_sas, sas_envelope_context,
     storage::{CredentialStore, MemoryCredentialStore},
     AccountDirectoryProvider, AuthGate, AuthGateError, CoreError, EngineEvent, HostControlContract,
-    LinkPulseEngine, OtpEnvelopeCipher, PreparedRoute, RouteRequest, TrustOrigin, TrustStore,
-    TrustedHostRecord,
+    LinkPulseEngine, OtpEnvelopeCipher, OtpEnvelopePayload, PreparedRoute, RouteRequest,
+    TrustOrigin, TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::{
     active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
@@ -1568,6 +1569,10 @@ impl LiveStreamingController {
             .as_ref()
             .map(|h| h.spki_sha256.clone())
             .filter(|s| is_valid_spki_pin(s));
+        let stored_trusted_media_spki = trusted_host
+            .as_ref()
+            .and_then(|h| h.media_spki_sha256.clone())
+            .filter(|s| is_valid_spki_pin(s));
         let assist_target_spki = redeemed_assist
             .as_ref()
             .and_then(|a| a.target_spki_sha256.clone())
@@ -1675,20 +1680,38 @@ impl LiveStreamingController {
 
         let host_ip = prepared_route.dial_host.clone();
 
-        // Proactively fetch live host banner from `:48191` (short timeout so legacy hosts don't stall).
-        // Used ONLY for non-security display capability hints (`max_width`/`max_height`/`max_fps`,
-        // codecs, virtual display readiness), auth policy elevation checks, and diagnostics —
-        // NEVER for SPKI trust pinning.
-        let host_banner = match run_cancellable(
-            &mut cancel_rx,
-            tokio::time::timeout(
-                Duration::from_millis(1200),
-                fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port),
-            ),
-        )
+        // Proactively fetch live host banner from `:48191` over TLS 1.3 + ALPN `h2` (short timeout
+        // so unreachable/legacy hosts don't stall).
+        // - When `trusted_spki` (`:48191` bus SPKI) is already verified, use SPKI-pinned TLS 1.3
+        //   so `capabilities.media_spki_sha256` is cryptographically authenticated.
+        // - When unpaired, use unpinned TLS 1.3 strictly for non-security display capability hints,
+        //   auth policy elevation checks, and diagnostics — NEVER for SPKI trust pinning.
+        let (host_banner, banner_verified_by_pinned_bus) = match run_cancellable(&mut cancel_rx, async {
+            if let Some(ref bus_spki) = trusted_spki {
+                match tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    fetch_lan_host_banner_pinned(&host_ip, prepared_route.lan_ctrl_port, bus_spki),
+                )
+                .await
+                {
+                    Ok(Ok(banner)) => (Some(banner), true),
+                    _ => (None, false),
+                }
+            } else {
+                match tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    fetch_lan_host_banner_tls(&host_ip, prepared_route.lan_ctrl_port),
+                )
+                .await
+                {
+                    Ok(Ok(banner)) => (Some(banner), false),
+                    _ => (None, false),
+                }
+            }
+        })
         .await
         {
-            Ok(res) => res.ok().and_then(Result::ok),
+            Ok(pair) => pair,
             Err(()) => {
                 emitter.emit_ended("远程会话在建立完成前已取消".to_string(), None);
                 return Err("远程会话在建立完成前已取消".to_string());
@@ -1758,7 +1781,26 @@ impl LiveStreamingController {
         .map_err(|err| format!("初始化远程串流客户端失败: {err}"))?
         .with_device_name(&local_host.device_name);
 
-        if let Some(ref spki) = trusted_spki {
+        let authenticated_banner_media_spki = if banner_verified_by_pinned_bus {
+            host_banner
+                .as_ref()
+                .and_then(|b| b.capabilities.media_spki_sha256.as_deref())
+        } else {
+            None
+        };
+        let apollo_pinned_spki = match resolve_expected_media_spki_for_host(
+            stored_trusted_media_spki.as_deref(),
+            trusted_spki.as_deref(),
+            authenticated_banner_media_spki,
+        ) {
+            Ok(spki) => spki,
+            Err(err) => {
+                emitter.emit_ended(err.clone(), None);
+                return Err(err);
+            }
+        };
+
+        if let Some(ref spki) = apollo_pinned_spki {
             apollo = apollo.with_pinned_server_spki(spki.clone());
         }
 
@@ -1790,7 +1832,7 @@ impl LiveStreamingController {
                     || err_str.contains("10061")
                     || err_str.contains("拒绝");
                 if host_banner.is_some()
-                    || fetch_lan_host_banner(&host_ip, prepared_route.lan_ctrl_port)
+                    || fetch_lan_host_banner_tls(&host_ip, prepared_route.lan_ctrl_port)
                         .await
                         .is_ok()
                 {
@@ -1876,7 +1918,7 @@ impl LiveStreamingController {
                     emitter.emit_ended(msg.clone(), None);
                     return Err(msg);
                 }
-                let pairing = match run_lan_interactive_sas_pairing(
+                let lan_pair = match run_lan_interactive_sas_pairing(
                     &apollo,
                     &self.identity,
                     &local_host,
@@ -1926,7 +1968,8 @@ impl LiveStreamingController {
                     device_id: request.target_device_id.clone(),
                     name: device_name.clone(),
                     os: host_os,
-                    spki_sha256: pairing.server_spki_sha256,
+                    spki_sha256: lan_pair.bus_spki_sha256,
+                    media_spki_sha256: Some(lan_pair.pairing.server_spki_sha256),
                     origin: TrustOrigin::LanInteractive,
                     last_known_addr: Some(host_ip.clone()),
                     stream_http_port: Some(prepared_route.stream_http_port),
@@ -2030,11 +2073,20 @@ impl LiveStreamingController {
                     .and_then(|d| d.mac_address.clone())
                     .or_else(|| trusted_host.as_ref().and_then(|h| h.mac_address.clone()));
 
+                let verified_bus_spki = trusted_spki.clone().or_else(|| {
+                    target_view
+                        .as_ref()
+                        .and_then(|v| v.verified_host_spki())
+                        .filter(|s| is_valid_spki_pin(s))
+                        .map(ToOwned::to_owned)
+                });
+                let media_spki = pairing.server_spki_sha256;
                 let _ = trust_store.upsert_host(TrustedHostRecord {
                     device_id: request.target_device_id.clone(),
                     name: device_name.clone(),
                     os: host_os,
-                    spki_sha256: pairing.server_spki_sha256,
+                    spki_sha256: verified_bus_spki.unwrap_or_else(|| media_spki.clone()),
+                    media_spki_sha256: Some(media_spki),
                     origin: TrustOrigin::SameAccount,
                     last_known_addr: Some(host_ip.clone()),
                     stream_http_port: Some(prepared_route.stream_http_port),
@@ -2064,11 +2116,19 @@ impl LiveStreamingController {
                     .map(|d| d.os)
                     .unwrap_or(DeviceOs::Windows);
                 let host_mac = target_device.as_ref().and_then(|d| d.mac_address.clone());
+                let verified_bus_spki = trusted_spki.clone().or_else(|| {
+                    target_view
+                        .as_ref()
+                        .and_then(|v| v.verified_host_spki())
+                        .filter(|s| is_valid_spki_pin(s))
+                        .map(ToOwned::to_owned)
+                });
                 let _ = trust_store.upsert_host(TrustedHostRecord {
                     device_id: request.target_device_id.clone(),
                     name: device_name.clone(),
                     os: host_os,
-                    spki_sha256: spki,
+                    spki_sha256: verified_bus_spki.unwrap_or_else(|| spki.clone()),
+                    media_spki_sha256: Some(spki),
                     origin: if has_control_signaling {
                         TrustOrigin::SameAccount
                     } else {
@@ -4228,18 +4288,65 @@ fn take_active_session_if_matching<T>(
     }
 }
 
+/// Resolves the verified `:48184` media HTTPS SPKI pin for split-cert desktop hosts (`:48191`
+/// bus cert vs `:48184` media cert), single-cert hosts, and legacy pre-v3 trust records:
+/// 1. Explicit persisted `stored_media_spki` (`TrustedHostRecord.media_spki_sha256`),
+/// 2. Authenticated `authenticated_banner_media_spki` (ONLY from SPKI-pinned TLS 1.3 `:48191` banner),
+/// 3. Fallback to `trusted_bus_spki` (single-cert hosts or legacy records where `spki_sha256` was media SPKI).
+fn resolve_expected_media_spki_for_host(
+    stored_media_spki: Option<&str>,
+    trusted_bus_spki: Option<&str>,
+    authenticated_banner_media_spki: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(stored) = stored_media_spki
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_spki_pin(stored) {
+            return Err("本地信任库中记录的媒体通道证书指纹格式无效，已中止连接".to_string());
+        }
+        return Ok(Some(stored.to_ascii_lowercase()));
+    }
+    if let Some(raw_banner_media) = authenticated_banner_media_spki
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_spki_pin(raw_banner_media) {
+            return Err("目标主机媒体通道证书指纹格式无效，已中止连接".to_string());
+        }
+        return Ok(Some(raw_banner_media.to_ascii_lowercase()));
+    }
+    Ok(trusted_bus_spki
+        .map(str::trim)
+        .filter(|s| is_valid_spki_pin(s))
+        .map(|s| s.to_ascii_lowercase()))
+}
+
+struct LanSasExchangeResult {
+    bus_spki_sha256: String,
+    expected_media_spki_sha256: String,
+    otp: OtpEnvelopePayload,
+}
+
+struct LanInteractivePairOutcome {
+    pairing: linkpulse_stream::PairingResult,
+    bus_spki_sha256: String,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_lan_interactive_sas_pairing(
-    apollo: &ApolloClient,
+async fn execute_lan_interactive_sas_exchange<F>(
     identity: &Arc<ClientIdentity>,
     local_host: &linkpulse_proto::LocalHostState,
     effective_view_only: bool,
     device_name: &str,
     host_ip: &str,
-    prepared_route: &PreparedRoute,
-    emitter: &SessionEventEmitter,
+    lan_ctrl_port: u16,
+    mut on_status: F,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<linkpulse_stream::PairingResult, String> {
+) -> Result<LanSasExchangeResult, String>
+where
+    F: FnMut(&str, String),
+{
     let client_spki = identity
         .spki_sha256()
         .map_err(|err| format!("计算本机证书指纹失败: {err}"))?;
@@ -4263,13 +4370,13 @@ async fn run_lan_interactive_sas_pairing(
         account_assertion: None,
     };
 
-    let pair_resp = match run_cancellable(
+    let (pair_resp, tls_bus_spki) = match run_cancellable(
         cancel_rx,
-        request_lan_pair(host_ip, prepared_route.lan_ctrl_port, &req),
+        request_lan_pair_tls_sas(host_ip, lan_ctrl_port, &req),
     )
     .await
     {
-        Ok(Ok(resp)) => resp,
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             return Err(format!(
                 "尚未与 {device_name} 完成局域网信任配对（发起互动配对失败：{err}），请点击「添加设备」通过扫码或 6 位信任码完成配对"
@@ -4280,7 +4387,7 @@ async fn run_lan_interactive_sas_pairing(
 
     let expected_sas = compute_sas_code(
         &client_spki,
-        &pair_resp.host_spki_sha256,
+        &tls_bus_spki,
         &client_nonce,
         &pair_resp.host_nonce,
     );
@@ -4289,7 +4396,7 @@ async fn run_lan_interactive_sas_pairing(
     }
 
     let envelope = if pair_resp.status == LanPairStatus::Approved {
-        emitter.emit_status(
+        on_status(
             "pairing",
             format!("正在与 {device_name} 自动建立信任并连接…"),
         );
@@ -4297,7 +4404,7 @@ async fn run_lan_interactive_sas_pairing(
             .otp_envelope
             .ok_or_else(|| "目标主机已批准配对但未返回凭据信封".to_string())?
     } else {
-        emitter.emit_status(
+        on_status(
             "pairing",
             format!(
                 "请在 {device_name} 确认连接请求（安全码 {}，等待对方点同意…）",
@@ -4322,7 +4429,7 @@ async fn run_lan_interactive_sas_pairing(
             }
             let status = match run_cancellable(
                 cancel_rx,
-                poll_lan_pair_status(host_ip, prepared_route.lan_ctrl_port, pair_resp.request_id),
+                poll_lan_pair_status_pinned(host_ip, lan_ctrl_port, &tls_bus_spki, pair_resp.request_id),
             )
             .await
             {
@@ -4355,7 +4462,7 @@ async fn run_lan_interactive_sas_pairing(
         pair_resp.request_id,
         &client_nonce,
         &pair_resp.host_nonce,
-        &pair_resp.host_spki_sha256,
+        &tls_bus_spki,
     );
     let otp = RsaOaepOtpCipher::new(Arc::clone(identity))
         .open(&envelope, &client_spki, &ctx)
@@ -4368,16 +4475,75 @@ async fn run_lan_interactive_sas_pairing(
         );
     }
 
-    let expected_prefix = is_valid_spki_pin(&pair_resp.host_spki_sha256)
-        .then_some(pair_resp.host_spki_sha256.as_str());
-
-    match run_cancellable(
+    // Fetch authenticated banner over the SAS-verified TLS 1.3 `:48191` pin to resolve the
+    // host's `:48184` media engine SPKI (`capabilities.media_spki_sha256`) for split-cert hosts.
+    let pinned_banner = match run_cancellable(
         cancel_rx,
-        apollo.pair_with_otp(&otp.pin, &otp.passphrase, expected_prefix),
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_lan_host_banner_pinned(host_ip, lan_ctrl_port, &tls_bus_spki),
+        ),
     )
     .await
     {
-        Ok(Ok(res)) => Ok(res),
+        Ok(Ok(Ok(banner))) => Some(banner),
+        Ok(_) => None,
+        Err(()) => return Err("远程会话在建立完成前已取消".to_string()),
+    };
+
+    let expected_media_spki_sha256 = resolve_expected_media_spki_for_host(
+        None,
+        Some(&tls_bus_spki),
+        pinned_banner
+            .as_ref()
+            .and_then(|b| b.capabilities.media_spki_sha256.as_deref()),
+    )?
+    .unwrap_or_else(|| tls_bus_spki.clone());
+
+    Ok(LanSasExchangeResult {
+        bus_spki_sha256: tls_bus_spki,
+        expected_media_spki_sha256,
+        otp,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_lan_interactive_sas_pairing(
+    apollo: &ApolloClient,
+    identity: &Arc<ClientIdentity>,
+    local_host: &linkpulse_proto::LocalHostState,
+    effective_view_only: bool,
+    device_name: &str,
+    host_ip: &str,
+    prepared_route: &PreparedRoute,
+    emitter: &SessionEventEmitter,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<LanInteractivePairOutcome, String> {
+    let exchange = execute_lan_interactive_sas_exchange(
+        identity,
+        local_host,
+        effective_view_only,
+        device_name,
+        host_ip,
+        prepared_route.lan_ctrl_port,
+        |stage, msg| emitter.emit_status(stage, msg),
+        cancel_rx,
+    )
+    .await?;
+
+    let expected_prefix = is_valid_spki_pin(&exchange.expected_media_spki_sha256)
+        .then_some(exchange.expected_media_spki_sha256.as_str());
+
+    match run_cancellable(
+        cancel_rx,
+        apollo.pair_with_otp(&exchange.otp.pin, &exchange.otp.passphrase, expected_prefix),
+    )
+    .await
+    {
+        Ok(Ok(pairing)) => Ok(LanInteractivePairOutcome {
+            pairing,
+            bus_spki_sha256: exchange.bus_spki_sha256,
+        }),
         Ok(Err(err)) => Err(format!("完成局域网 mTLS 证书配对失败: {err}")),
         Err(()) => Err("远程会话在建立完成前已取消".to_string()),
     }
@@ -7517,6 +7683,192 @@ mod tests {
         assert_eq!(tok_live_b.session_id(), Some(sid_b_replacement));
 
         engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_interactive_sas_exchange_uses_tls13_and_resolves_split_cert_media_spki() {
+        use std::net::SocketAddr;
+        use linkpulse_core::{
+            foundation::tls::{generate_self_signed_identity, BusTlsServerConfig},
+            LanPairHostMetadata, LanPairingServer,
+        };
+        use linkpulse_proto::{EngineOtpTicket, HostRuntimeStatus, LanPairDecision, LocalHostState};
+
+        struct SplitCertOtpHostControl {
+            media_spki: String,
+        }
+
+        #[async_trait::async_trait]
+        impl HostControlContract for SplitCertOtpHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                let mut st = HostRuntimeStatus::unsupported("split-cert-sas");
+                st.allow_remote = true;
+                st.engine_installed = true;
+                st.engine_running = true;
+                st.host_spki_sha256 = Some(self.media_spki.clone());
+                Ok(st)
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, linkpulse_core::HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<EngineOtpTicket, linkpulse_core::HostControlError> {
+                Ok(EngineOtpTicket {
+                    pin: "6248".to_string(),
+                    passphrase: "tls13-sas-split-cert-passphrase".to_string(),
+                    expires_at: Utc::now() + chrono::Duration::seconds(180),
+                    host_spki_sha256: Some(self.media_spki.clone()),
+                })
+            }
+            async fn submit_engine_pin(&self, _pin: &str, _client_name: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<linkpulse_proto::PairedEngineClient>, linkpulse_core::HostControlError> {
+                Ok(Vec::new())
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _always_vdisp: bool,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _kind: linkpulse_proto::PermissionKind,
+            ) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), linkpulse_core::HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-streaming-tls-sas-{}", Uuid::new_v4()));
+        let host_trust = Arc::new(TrustStore::open(&dir).expect("trust store"));
+        let client_identity = Arc::new(ClientIdentity::generate_ephemeral().expect("client id"));
+        let bus_tls_id =
+            generate_self_signed_identity("mac-host", &["127.0.0.1", "localhost"]).unwrap();
+        let bus_spki = bus_tls_id.spki_sha256.clone();
+        let media_spki =
+            "spki-7777777777777777777777777777777777777777777777777777777777777777".to_string();
+        assert_ne!(bus_spki, media_spki);
+
+        let mut meta = LanPairHostMetadata::new(
+            "mac-host",
+            "fireworksdeMacBook-Air",
+            DeviceOs::Macos,
+            "127.0.0.1",
+            bus_spki.clone(),
+        );
+        meta.allow_remote = true;
+
+        let cipher: Arc<dyn OtpEnvelopeCipher> =
+            Arc::new(RsaOaepOtpCipher::new(Arc::clone(&client_identity)));
+        let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = LanPairingServer::bind_tls(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            BusTlsServerConfig {
+                identity: bus_tls_id,
+                require_client_auth: false,
+            },
+            meta,
+            host_trust,
+            Arc::new(SplitCertOtpHostControl {
+                media_spki: media_spki.clone(),
+            }),
+            Some(cipher),
+            None,
+            Some(incoming_tx),
+        )
+        .await
+        .expect("bind TLS 1.3 pairing server");
+
+        let server_for_approve = Arc::clone(&server);
+        let approve_task = tokio::spawn(async move {
+            let ev = incoming_rx.recv().await.expect("receive SAS event");
+            server_for_approve
+                .respond_pair_request(ev.request_id, LanPairDecision::ApproveFullControl)
+                .await
+                .expect("approve SAS");
+        });
+
+        let local_host = LocalHostState {
+            allow_remote: true,
+            local_ip: "127.0.0.1".to_string(),
+            host_port: DEFAULT_LINKPULSE_HTTP_PORT,
+            active_sessions: 0,
+            probe_port: 0,
+            device_id: "win-ctrl".to_string(),
+            device_name: "Win Desktop".to_string(),
+            mac_address: None,
+        };
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+
+        let exchange = execute_lan_interactive_sas_exchange(
+            &client_identity,
+            &local_host,
+            false,
+            "fireworksdeMacBook-Air",
+            "127.0.0.1",
+            server.port(),
+            |_, _| {},
+            &mut cancel_rx,
+        )
+        .await
+        .expect("TLS 1.3 interactive SAS exchange must succeed against TLS :48191 server");
+
+        approve_task.await.expect("approve task");
+        assert_eq!(exchange.bus_spki_sha256, bus_spki);
+        assert_eq!(exchange.expected_media_spki_sha256, media_spki);
+        assert_eq!(exchange.otp.pin, "6248");
+        assert_eq!(exchange.otp.passphrase, "tls13-sas-split-cert-passphrase");
+
+        // Also verify split-cert Apollo pin resolution helper.
+        assert_eq!(
+            resolve_expected_media_spki_for_host(
+                Some(&media_spki),
+                Some(&bus_spki),
+                None,
+            )
+            .unwrap()
+            .as_deref(),
+            Some(media_spki.as_str())
+        );
+        assert_eq!(
+            resolve_expected_media_spki_for_host(
+                None,
+                Some(&bus_spki),
+                Some(&media_spki),
+            )
+            .unwrap()
+            .as_deref(),
+            Some(media_spki.as_str())
+        );
+        assert_eq!(
+            resolve_expected_media_spki_for_host(None, Some(&bus_spki), None)
+                .unwrap()
+                .as_deref(),
+            Some(bus_spki.as_str())
+        );
+
+        server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

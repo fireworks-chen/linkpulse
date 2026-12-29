@@ -1,5 +1,6 @@
 mod business_commands;
 mod host_bridge;
+mod host_controlled;
 #[cfg(target_os = "macos")]
 mod mac_host;
 mod otp_cipher;
@@ -54,8 +55,10 @@ use crate::streaming::LiveStreamingController;
 
 const VAULT_KEY_ACCESS_TOKEN: &str = "auth.access_token.jwt";
 const VAULT_KEY_CLIENT_PRIVATE_KEY: &str = "identity.client_private_key.pem";
+const VAULT_KEY_HOST_BUS_PRIVATE_KEY: &str = "identity.host_bus_private_key.pem";
 const CLIENT_UNIQUE_ID_FILE: &str = "unique_id";
 const CLIENT_CERT_FILE: &str = "client_cert.pem";
+const HOST_BUS_CERT_FILE: &str = "host_bus_cert.pem";
 const LEGACY_CLIENT_KEY_FILE: &str = "client_key.pem";
 
 /// OS-Vault-backed [`CredentialStore`] wrapping [`FileCredentialStore`].
@@ -276,6 +279,75 @@ pub(crate) fn load_or_generate_vault_client_identity(
     Ok(identity)
 }
 
+/// Loads or generates the persistent desktop `:48191` TLS 1.3 host identity keeping the private
+/// key strictly inside the OS [`SecretVault`] (`WindowsDpapiVault` / `MacKeychainVault`) so the
+/// host's `:48191` SPKI remains stable across app restarts without writing plaintext keys to disk.
+pub(crate) fn load_or_generate_vault_host_bus_identity(
+    data_dir: &Path,
+    vault: &dyn SecretVault,
+) -> Result<linkpulse_core::foundation::DeviceIdentityRef, String> {
+    use linkpulse_core::foundation::{
+        tls::{generate_self_signed_identity, parse_identity_cert_and_key},
+        DeviceIdentityRef,
+    };
+
+    fs::create_dir_all(data_dir)
+        .map_err(|err| format!("创建主机总线身份目录失败: {err}"))?;
+
+    let cert_path = data_dir.join(HOST_BUS_CERT_FILE);
+    let existing_cert = fs::read_to_string(&cert_path).ok();
+
+    let vault_key = vault
+        .get_secret(VAULT_KEY_HOST_BUS_PRIVATE_KEY)
+        .map_err(|err| {
+            format!("读取 OS Vault 主机总线私钥失败（已按 Fail-Closed 中止）: {err}")
+        })?;
+
+    if let Some(vault_key_bytes) = vault_key {
+        let Some(cert_pem) = existing_cert else {
+            return Err(
+                "OS Vault 中已存在主机总线私钥，但本地 host_bus_cert.pem 缺失，已中止以防覆盖既有指纹"
+                    .to_string(),
+            );
+        };
+        let key_pem = String::from_utf8(vault_key_bytes).map_err(|err| {
+            format!("OS Vault 主机总线私钥编码损坏（非有效 UTF-8 PEM）: {err}")
+        })?;
+        let candidate = DeviceIdentityRef {
+            device_id: "linkpulse-host-bus".to_string(),
+            spki_sha256: String::new(),
+            cert_pem: Some(cert_pem),
+            key_pem: Some(key_pem),
+        };
+        let (_, _, computed_spki) = parse_identity_cert_and_key(&candidate).map_err(|err| {
+            format!("OS Vault 主机总线私钥与本地证书不匹配或已损坏: {err}")
+        })?;
+        return Ok(DeviceIdentityRef {
+            spki_sha256: computed_spki,
+            ..candidate
+        });
+    }
+
+    let generated =
+        generate_self_signed_identity("linkpulse-host-bus", &["localhost", "127.0.0.1", "::1"])
+            .map_err(|err| format!("生成主机总线 TLS 1.3 证书失败: {err}"))?;
+    let cert_pem = generated
+        .cert_pem
+        .as_deref()
+        .ok_or_else(|| "生成的主机总线证书缺少 cert_pem".to_string())?;
+    let key_pem = generated
+        .key_pem
+        .as_deref()
+        .ok_or_else(|| "生成的主机总线证书缺少 key_pem".to_string())?;
+
+    vault
+        .set_secret(VAULT_KEY_HOST_BUS_PRIVATE_KEY, key_pem.as_bytes())
+        .map_err(|err| format!("写入主机总线私钥至 OS Vault 失败: {err}"))?;
+    write_public_identity_file_atomic(&cert_path, cert_pem.as_bytes())?;
+
+    Ok(generated)
+}
+
 const MAX_HOSTED_MEDIA_SESSIONS: usize = 256;
 
 /// Independent host-side active media session tracker record (C13 + N07 + N12).
@@ -317,6 +389,7 @@ pub(crate) struct DesktopState {
     pub(crate) transfer_sink: Arc<dyn TransferSink>,
     pub(crate) client_lock: Arc<prefs::ClientLockStore>,
     pub(crate) hosted_media_sessions: Arc<Mutex<HashMap<Uuid, HostedMediaSessionRecord>>>,
+    pub(crate) host_controlled: Arc<host_controlled::HostControlledTracker>,
     #[allow(dead_code)]
     pub(crate) business: Arc<business_commands::BusinessRuntime>,
 }
@@ -801,7 +874,7 @@ async fn set_allow_remote(
 
 #[tauri::command]
 async fn get_host_status(state: State<'_, DesktopState>) -> Result<HostRuntimeStatus, String> {
-    let status = state
+    let mut status = state
         .host_control
         .status()
         .await
@@ -815,6 +888,12 @@ async fn get_host_status(state: State<'_, DesktopState>) -> Result<HostRuntimeSt
             None,
         )
         .await;
+    }
+    if status.allow_remote && status.engine_running {
+        let tracked_active = state.host_controlled.current_active_sessions();
+        if status.active_sessions < tracked_active {
+            status.active_sessions = tracked_active;
+        }
     }
     Ok(status)
 }
@@ -1164,6 +1243,31 @@ async fn disconnect_host_session(
                 .on_session_ended_or_revoked(false, Some(&app_handle));
         }
     }
+
+    // Immediately reconcile live controlled-host state, floating bar, tray tooltip, and UI events
+    // so clicking "断开" / "断开所有远控" reflects instantly without waiting for the 2s monitor tick.
+    if uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        let cleared = state.host_controlled.clear();
+        host_controlled::destroy_host_controlled_window(&app_handle);
+        tray_lifecycle::update_tray_controlled_status(&app_handle, 0);
+        let _ = app_handle.emit(host_controlled::HOST_CONTROLLED_EVENT_NAME, &cleared);
+    }
+    if let Ok(status) = state.host_control.status().await {
+        let clients = if status.allow_remote && status.engine_running {
+            state.host_control.list_clients().await.ok()
+        } else {
+            Some(Vec::new())
+        };
+        let diff = state.host_controlled.reconcile(
+            status,
+            clients.as_deref(),
+            Some(&state.trust_store),
+            Utc::now().timestamp_millis(),
+        );
+        let _ = state.engine.apply_host_runtime_status(&diff.effective_status);
+        let _ = app_handle.emit("linkpulse://host-runtime-status", &diff.effective_status);
+        host_controlled::sync_host_controlled_ui(&app_handle, &diff);
+    }
     Ok(())
 }
 
@@ -1388,6 +1492,14 @@ fn lookup_existing_pinned_spki_for_redeem(
     None
 }
 
+struct PinnedLanRedeemOutcome {
+    parsed: ParsedPairInput,
+    bus_spki_sha256: String,
+    expected_media_spki_sha256: String,
+    host_os: DeviceOs,
+    redeemed: linkpulse_proto::LanRedeemResponse,
+}
+
 async fn execute_pinned_lan_redeem(
     target_addr: Option<&str>,
     code: &str,
@@ -1395,7 +1507,7 @@ async fn execute_pinned_lan_redeem(
     local_device_id: &str,
     local_device_name: &str,
     identity: &ClientIdentity,
-) -> Result<(ParsedPairInput, String, DeviceOs, linkpulse_proto::LanRedeemResponse), String> {
+) -> Result<PinnedLanRedeemOutcome, String> {
     let parsed = parse_pair_input(target_addr, code)?;
     let cert_pem = identity.cert_pem().to_string();
     let client_spki = identity
@@ -1428,6 +1540,18 @@ async fn execute_pinned_lan_redeem(
             }
         }
     }
+
+    let expected_media_spki_sha256 = match banner
+        .capabilities
+        .media_spki_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => normalize_full_spki(raw)
+            .map_err(|_| "目标主机媒体通道 SPKI 证书指纹格式无效，已中止配对".to_string())?,
+        None => expected_spki.clone(),
+    };
 
     let req_body = LanRedeemRequest {
         code: parsed.code.clone(),
@@ -1469,7 +1593,13 @@ async fn execute_pinned_lan_redeem(
         }
     }
 
-    Ok((parsed, expected_spki, banner.os, redeemed))
+    Ok(PinnedLanRedeemOutcome {
+        parsed,
+        bus_spki_sha256: expected_spki,
+        expected_media_spki_sha256,
+        host_os: banner.os,
+        redeemed,
+    })
 }
 
 #[tauri::command]
@@ -1486,7 +1616,7 @@ async fn redeem_lan_pair_code(
         .spki_sha256()
         .map_err(|err| format!("计算本机证书指纹失败: {err}"))?;
 
-    let (parsed, pre_verified_spki, host_os, redeemed) = execute_pinned_lan_redeem(
+    let outcome = execute_pinned_lan_redeem(
         target_addr.as_deref(),
         &code,
         &state.trust_store,
@@ -1498,9 +1628,9 @@ async fn redeem_lan_pair_code(
 
     // Unseal the one-time OTP envelope using production RSA-OAEP-SHA256 + AES-256-GCM
     // (strictly rejecting weak legacy algorithms) and execute real mTLS pairing.
-    let otp_context = redeem_envelope_context(&parsed.code, &pre_verified_spki);
+    let otp_context = redeem_envelope_context(&outcome.parsed.code, &outcome.bus_spki_sha256);
     let otp_payload = RsaOaepOtpCipher::new(Arc::clone(&identity))
-        .open(&redeemed.otp_envelope, &client_spki, &otp_context)
+        .open(&outcome.redeemed.otp_envelope, &client_spki, &otp_context)
         .map_err(|err| format!("解密局域网配对凭据失败: {err}"))?;
 
     // Security invariant (P1): never skip real mTLS engine pairing or persist TrustStore on
@@ -1508,25 +1638,25 @@ async fn redeem_lan_pair_code(
     validate_redeem_otp_payload(&otp_payload)?;
 
     let apollo = ApolloClient::new(
-        &parsed.host,
-        redeemed.stream_http_port,
-        redeemed.stream_https_port,
+        &outcome.parsed.host,
+        outcome.redeemed.stream_http_port,
+        outcome.redeemed.stream_https_port,
         (*identity).clone(),
     )
     .map_err(|err| format!("初始化远程配对客户端失败: {err}"))?
     .with_device_name(&local.device_name)
-    .with_pinned_server_spki(pre_verified_spki.clone());
+    .with_pinned_server_spki(outcome.expected_media_spki_sha256.clone());
 
     let paired = apollo
         .pair_with_otp(
             &otp_payload.pin,
             &otp_payload.passphrase,
-            Some(&pre_verified_spki),
+            Some(&outcome.expected_media_spki_sha256),
         )
         .await
         .map_err(|err| format!("与目标主机完成 mTLS 证书配对失败: {err}"))?;
-    let verified_spki = paired.server_spki_sha256;
-    if !verified_spki.eq_ignore_ascii_case(&pre_verified_spki) {
+    let verified_media_spki = paired.server_spki_sha256;
+    if !verified_media_spki.eq_ignore_ascii_case(&outcome.expected_media_spki_sha256) {
         return Err("mTLS 证书配对完成后的主机指纹与预校验指纹不一致，已中止信任落盘".to_string());
     }
 
@@ -1534,19 +1664,20 @@ async fn redeem_lan_pair_code(
         .engine
         .devices()
         .into_iter()
-        .find(|d| d.device_id == redeemed.host_device_id)
+        .find(|d| d.device_id == outcome.redeemed.host_device_id)
         .and_then(|d| d.mac_address);
 
     let record = TrustedHostRecord {
-        device_id: redeemed.host_device_id,
-        name: redeemed.host_device_name,
-        os: host_os,
-        spki_sha256: verified_spki,
+        device_id: outcome.redeemed.host_device_id,
+        name: outcome.redeemed.host_device_name,
+        os: outcome.host_os,
+        spki_sha256: outcome.bus_spki_sha256,
+        media_spki_sha256: Some(verified_media_spki),
         origin: TrustOrigin::LanOtpQr,
-        last_known_addr: Some(parsed.host),
-        stream_http_port: Some(redeemed.stream_http_port),
-        stream_https_port: Some(redeemed.stream_https_port),
-        lan_ctrl_port: Some(parsed.lan_ctrl_port),
+        last_known_addr: Some(outcome.parsed.host),
+        stream_http_port: Some(outcome.redeemed.stream_http_port),
+        stream_https_port: Some(outcome.redeemed.stream_https_port),
+        lan_ctrl_port: Some(outcome.parsed.lan_ctrl_port),
         mac_address: existing_mac,
         account_id: None,
         trusted_at: Utc::now(),
@@ -3236,6 +3367,12 @@ pub fn run() {
                     |err| std::io::Error::other(format!("初始化客户端证书身份失败: {err}")),
                 )?,
             );
+            let host_bus_identity =
+                load_or_generate_vault_host_bus_identity(&data_dir, secret_vault.as_ref())
+                    .map_err(|err| {
+                        std::io::Error::other(format!("初始化主机总线 TLS 证书身份失败: {err}"))
+                    })?;
+            config.lan_pair_tls_identity = Some(host_bus_identity);
             let credential_store: Arc<dyn CredentialStore> = Arc::new(VaultCredentialStore::new(
                 &data_dir,
                 Arc::clone(&secret_vault),
@@ -3266,19 +3403,35 @@ pub fn run() {
             let trust_store = engine.trust_store();
             let hosted_media_sessions: Arc<Mutex<HashMap<Uuid, HostedMediaSessionRecord>>> =
                 Arc::new(Mutex::new(HashMap::new()));
+            let host_controlled = Arc::new(host_controlled::HostControlledTracker::new());
 
             // Probe unified HostControlContract in background so the UI opens instantaneously,
             // then sync live host SPKI + capabilities into mDNS & LAN pairing server.
             {
                 let hc_boot = Arc::clone(&host_control);
                 let engine_boot = Arc::clone(&engine);
+                let trust_boot = Arc::clone(&trust_store);
+                let controlled_boot = Arc::clone(&host_controlled);
                 let allow_remote = engine.local_host_state().allow_remote;
                 let handle_boot = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     match hc_boot.probe(allow_remote).await {
                         Ok(status) => {
-                            let _ = handle_boot.emit("linkpulse://host-runtime-status", &status);
-                            let _ = engine_boot.refresh_host_status().await;
+                            let clients = if status.allow_remote && status.engine_running {
+                                hc_boot.list_clients().await.ok()
+                            } else {
+                                None
+                            };
+                            let diff = controlled_boot.reconcile(
+                                status,
+                                clients.as_deref(),
+                                Some(&trust_boot),
+                                Utc::now().timestamp_millis(),
+                            );
+                            let _ = engine_boot.apply_host_runtime_status(&diff.effective_status);
+                            let _ = handle_boot
+                                .emit("linkpulse://host-runtime-status", &diff.effective_status);
+                            host_controlled::sync_host_controlled_ui(&handle_boot, &diff);
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "Initial host_control.probe failed");
@@ -3300,27 +3453,64 @@ pub fn run() {
             let trust_store_for_events = Arc::clone(&trust_store);
             let business_for_events = Arc::clone(&business);
             let hosted_media_sessions_for_events = Arc::clone(&hosted_media_sessions);
+            let host_controlled_for_events = Arc::clone(&host_controlled);
             let silent_pair_spkis: Arc<Mutex<HashMap<Uuid, SilentPairPendingEntry>>> =
                 Arc::new(Mutex::new(HashMap::new()));
             tauri::async_runtime::spawn(async move {
                 // C13: Lightweight 2-second reconciliation tick with zero IPC overhead when idle
-                // (only queries `host_control.list_clients()` when at least one pending unconfirmed
-                // hosted media session exists).
+                // for assist media reconciliation, plus live host-controlled session monitoring
+                // so incoming remote connections surface immediately in the UI & floating bar.
                 let mut media_reconcile_tick = tokio::time::interval(Duration::from_secs(2));
                 media_reconcile_tick
                     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 media_reconcile_tick.tick().await;
+                let mut host_poll_tick: u64 = 0;
                 loop {
                     tokio::select! {
                         _ = media_reconcile_tick.tick() => {
+                            host_poll_tick = host_poll_tick.wrapping_add(1);
+                            let allow_remote_now = engine_for_events.local_host_state().allow_remote;
+                            let had_active_controlled =
+                                host_controlled_for_events.current_active_sessions() > 0;
+
+                            let mut prefetched_clients: Option<Vec<PairedEngineClient>> = None;
+                            if allow_remote_now || had_active_controlled {
+                                if let Ok(status) = host_control_for_events.status().await {
+                                    let should_query_clients = status.allow_remote
+                                        && status.engine_running
+                                        && (status.active_sessions > 0
+                                            || had_active_controlled
+                                            || host_poll_tick % 3 == 0);
+                                    if should_query_clients {
+                                        prefetched_clients =
+                                            host_control_for_events.list_clients().await.ok();
+                                    }
+                                    let diff = host_controlled_for_events.reconcile(
+                                        status,
+                                        prefetched_clients.as_deref(),
+                                        Some(&trust_store_for_events),
+                                        Utc::now().timestamp_millis(),
+                                    );
+                                    if diff.status_changed || diff.controlled_changed {
+                                        let _ = engine_for_events
+                                            .apply_host_runtime_status(&diff.effective_status);
+                                        let _ = handle.emit(
+                                            "linkpulse://host-runtime-status",
+                                            &diff.effective_status,
+                                        );
+                                        host_controlled::sync_host_controlled_ui(&handle, &diff);
+                                    }
+                                }
+                            }
+
                             if has_pending_unconfirmed_hosted_media_sessions(
                                 &hosted_media_sessions_for_events,
-                            ) && engine_for_events.local_host_state().allow_remote
+                            ) && allow_remote_now
                             {
                                 let _ = reconcile_pending_hosted_media_sessions(
                                     host_control_for_events.as_ref(),
                                     hosted_media_sessions_for_events.as_ref(),
-                                    None,
+                                    prefetched_clients.as_deref(),
                                 )
                                 .await;
                             }
@@ -3604,7 +3794,19 @@ pub fn run() {
                                     enrich_confirmed_hosted_media_uuids(&hosted_sync, &clients);
                                 });
                             }
-                            let _ = handle.emit("linkpulse://host-runtime-status", &status);
+                            let diff = host_controlled_for_events.reconcile(
+                                status,
+                                None,
+                                Some(&trust_store_for_events),
+                                Utc::now().timestamp_millis(),
+                            );
+                            if diff.controlled_changed || diff.status_changed {
+                                host_controlled::sync_host_controlled_ui(&handle, &diff);
+                            }
+                            let _ = handle.emit(
+                                "linkpulse://host-runtime-status",
+                                &diff.effective_status,
+                            );
                         }
                         Ok(EngineEvent::SessionGrantRevoked {
                             session_id,
@@ -3739,6 +3941,7 @@ pub fn run() {
                 transfer_sink,
                 client_lock,
                 hosted_media_sessions,
+                host_controlled,
                 business,
             });
             {
@@ -4828,7 +5031,7 @@ mod tests {
         .is_err());
 
         // 4. Legitimate TLS 1.3 + ALPN h2 server with matching full 64-hex SPKI succeeds and unseals OTP!
-        let (parsed, verified_spki, host_os, redeemed) = execute_pinned_lan_redeem(
+        let outcome = execute_pinned_lan_redeem(
             None,
             &ticket.qr_uri,
             &ctrl_trust,
@@ -4838,15 +5041,16 @@ mod tests {
         )
         .await
         .expect("legitimate pinned TLS 1.3 redeem must succeed");
-        assert_eq!(parsed.code, secret_code);
-        assert_eq!(verified_spki, legit_spki);
-        assert_eq!(host_os, DeviceOs::Windows);
-        assert_eq!(redeemed.host_device_id, "win-legit");
+        assert_eq!(outcome.parsed.code, secret_code);
+        assert_eq!(outcome.bus_spki_sha256, legit_spki);
+        assert_eq!(outcome.expected_media_spki_sha256, legit_spki);
+        assert_eq!(outcome.host_os, DeviceOs::Windows);
+        assert_eq!(outcome.redeemed.host_device_id, "win-legit");
 
         let client_spki = client_identity.spki_sha256().unwrap();
-        let otp_ctx = redeem_envelope_context(&parsed.code, &verified_spki);
+        let otp_ctx = redeem_envelope_context(&outcome.parsed.code, &outcome.bus_spki_sha256);
         let otp = RsaOaepOtpCipher::new(Arc::clone(&client_identity))
-            .open(&redeemed.otp_envelope, &client_spki, &otp_ctx)
+            .open(&outcome.redeemed.otp_envelope, &client_spki, &otp_ctx)
             .expect("open sealed OTP envelope");
         assert_eq!(otp.pin, "4829");
         assert_eq!(otp.passphrase, "strong-tls-pinned-passphrase");
@@ -4854,6 +5058,155 @@ mod tests {
 
         mitm_srv.shutdown();
         legit_srv.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_pinned_lan_redeem_resolves_split_cert_media_spki_and_vault_host_bus_identity_persists() {
+        use std::net::SocketAddr;
+        use linkpulse_core::{
+            foundation::tls::{generate_self_signed_identity, BusTlsServerConfig},
+            LanPairHostMetadata, LanPairingServer,
+        };
+
+        // Part 1: Persisted OS-Vault host bus TLS identity stays stable across restarts,
+        // never stores plaintext private keys on disk, and fails closed on vault errors.
+        let dir = std::env::temp_dir().join(format!("lp-host-bus-id-{}", Uuid::new_v4()));
+        let vault = crate::host_bridge::create_secret_vault(&dir);
+        let id1 = load_or_generate_vault_host_bus_identity(&dir, vault.as_ref())
+            .expect("generate persisted host bus TLS identity");
+        let id2 = load_or_generate_vault_host_bus_identity(&dir, vault.as_ref())
+            .expect("reload persisted host bus TLS identity");
+        assert_eq!(id1.spki_sha256, id2.spki_sha256);
+        assert_eq!(id1.cert_pem, id2.cert_pem);
+        assert!(dir.join("host_bus_cert.pem").exists());
+        assert!(!dir.join("host_bus_key.pem").exists());
+
+        // Part 2: Split-cert QR/6-digit redeem returns distinct bus SPKI (:48191) and
+        // authenticated media SPKI (:48184) so ApolloClient pins :48184 correctly!
+        struct SplitCertRedeemHostControl {
+            media_spki: String,
+        }
+        #[async_trait::async_trait]
+        impl HostControlContract for SplitCertRedeemHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                let mut st = HostRuntimeStatus::unsupported("split-cert-redeem");
+                st.allow_remote = true;
+                st.engine_installed = true;
+                st.engine_running = true;
+                st.host_spki_sha256 = Some(self.media_spki.clone());
+                Ok(st)
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+                Ok(linkpulse_proto::EngineOtpTicket {
+                    pin: "1357".to_string(),
+                    passphrase: "split-cert-qr-passphrase".to_string(),
+                    expires_at: Utc::now() + chrono::Duration::seconds(180),
+                    host_spki_sha256: Some(self.media_spki.clone()),
+                })
+            }
+            async fn submit_engine_pin(&self, _pin: &str, _client_name: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                Ok(Vec::new())
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _always_vdisp: bool,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(&self, _kind: PermissionKind) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let host_trust = Arc::new(TrustStore::open(dir.join("host-trust")).unwrap());
+        let ctrl_trust = TrustStore::open(dir.join("ctrl-trust")).unwrap();
+        let client_identity = Arc::new(ClientIdentity::generate_ephemeral().unwrap());
+        let bus_tls_id =
+            generate_self_signed_identity("mac-split", &["127.0.0.1", "localhost"]).unwrap();
+        let bus_spki = bus_tls_id.spki_sha256.clone();
+        let media_spki =
+            "spki-8888888888888888888888888888888888888888888888888888888888888888".to_string();
+        assert_ne!(bus_spki, media_spki);
+
+        let mut meta = LanPairHostMetadata::new(
+            "mac-split",
+            "Split Mac",
+            DeviceOs::Macos,
+            "127.0.0.1",
+            bus_spki.clone(),
+        );
+        meta.allow_remote = true;
+
+        let cipher: Arc<dyn OtpEnvelopeCipher> =
+            Arc::new(RsaOaepOtpCipher::new(Arc::clone(&client_identity)));
+        let srv = LanPairingServer::bind_tls(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            BusTlsServerConfig {
+                identity: bus_tls_id,
+                require_client_auth: false,
+            },
+            meta,
+            host_trust,
+            Arc::new(SplitCertRedeemHostControl {
+                media_spki: media_spki.clone(),
+            }),
+            Some(cipher),
+            None,
+            None,
+        )
+        .await
+        .expect("bind split-cert TLS pairing server");
+
+        let ticket = srv
+            .create_trust_code(
+                PermissionPreset::FullControl,
+                Some(same_account_default_media_permission()),
+            )
+            .expect("create trust code");
+
+        let outcome = execute_pinned_lan_redeem(
+            None,
+            &ticket.qr_uri,
+            &ctrl_trust,
+            "win-ctrl",
+            "Win Desktop",
+            client_identity.as_ref(),
+        )
+        .await
+        .expect("pinned split-cert redeem must succeed");
+        assert_eq!(outcome.bus_spki_sha256, bus_spki);
+        assert_eq!(outcome.expected_media_spki_sha256, media_spki);
+        assert_eq!(outcome.host_os, DeviceOs::Macos);
+        assert_eq!(outcome.redeemed.host_device_id, "mac-split");
+
+        srv.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

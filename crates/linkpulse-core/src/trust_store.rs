@@ -56,6 +56,10 @@ pub struct TrustedHostRecord {
     pub name: String,
     pub os: DeviceOs,
     pub spki_sha256: String,
+    /// Optional verified SPKI SHA-256 of the host's `:48184` media streaming engine when it uses
+    /// a separate certificate from the `:48191` TLS 1.3 pairing/business bus (`spki_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_spki_sha256: Option<String>,
     pub origin: TrustOrigin,
     #[serde(default)]
     pub last_known_addr: Option<String>,
@@ -72,6 +76,19 @@ pub struct TrustedHostRecord {
     pub trusted_at: DateTime<Utc>,
     #[serde(default)]
     pub last_connected_at: Option<DateTime<Utc>>,
+}
+
+impl TrustedHostRecord {
+    /// Returns the verified SPKI SHA-256 to pin on `:48184` media HTTPS mTLS connections:
+    /// prefers `media_spki_sha256` on split-cert desktop hosts and falls back to `spki_sha256`
+    /// for single-cert hosts or legacy trust records.
+    pub fn effective_media_spki(&self) -> &str {
+        self.media_spki_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.spki_sha256.as_str())
+    }
 }
 
 /// Trusted remote controller record persisted on the host side.
@@ -1298,6 +1315,10 @@ mod tests {
             os: DeviceOs::Windows,
             spki_sha256: "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
+            media_spki_sha256: Some(
+                "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    .to_string(),
+            ),
             origin: TrustOrigin::LanInteractive,
             last_known_addr: Some("192.168.1.88".to_string()),
             stream_http_port: Some(48189),
@@ -1334,7 +1355,26 @@ mod tests {
             reloaded.auth_policy(),
             RemoteAuthPolicy::SameAccountPreferred
         );
-        assert_eq!(reloaded.get_host("win-desktop"), Some(host));
+        assert_eq!(reloaded.get_host("win-desktop"), Some(host.clone()));
+        assert_eq!(
+            host.effective_media_spki(),
+            "spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        );
+        let legacy_json = r#"{
+            "device_id": "legacy-win",
+            "name": "Legacy",
+            "os": "windows",
+            "spki_sha256": "spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "origin": "lan_interactive",
+            "trusted_at": "2026-12-27T00:00:00Z"
+        }"#;
+        let legacy_rec: TrustedHostRecord =
+            serde_json::from_str(legacy_json).expect("deserialize legacy TrustedHostRecord");
+        assert_eq!(legacy_rec.media_spki_sha256, None);
+        assert_eq!(
+            legacy_rec.effective_media_spki(),
+            "spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        );
         assert_eq!(
             reloaded.get_controller_by_spki(&ctrl.client_spki_sha256),
             Some(ctrl)

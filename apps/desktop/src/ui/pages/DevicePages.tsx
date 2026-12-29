@@ -37,11 +37,13 @@ import {
 } from "lucide-react";
 import type { DeviceInfo, PartnerFavorite } from "../../types";
 import { DesktopScene } from "../DesktopScene";
+import { formatElapsedDuration } from "../HostControlledBar";
 import {
   CopyButton,
   deriveTargetHostCapabilities,
   formatId,
   formatTrustOrigin,
+  inferControllerOs,
   isHostControllerOnly,
   OsTile,
   Segment,
@@ -171,7 +173,9 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
   const [waking, setWaking] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [stoppingSession, setStoppingSession] = useState(false);
+  const [disconnectingHost, setDisconnectingHost] = useState(false);
   const [ctrlExpanded, setCtrlExpanded] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
     setSheet(null);
@@ -204,6 +208,54 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
       setRefreshing(false);
     }
   };
+
+  const connectedControllers = useMemo(() => {
+    const byUuid = new Map<
+      string,
+      { uuid: string; name: string; viewOnly: boolean; os: MockOs }
+    >();
+    for (const peer of ui.hostControlledPeers ?? []) {
+      byUuid.set(peer.uuid, {
+        uuid: peer.uuid,
+        name: peer.name.trim() || "远程控制端",
+        viewOnly: Boolean(peer.view_only),
+        os: inferControllerOs(peer.name, peer.os),
+      });
+    }
+    for (const client of ui.trustedClientsState) {
+      if (!client.connected) continue;
+      if (!byUuid.has(client.uuid)) {
+        const isViewOnly =
+          Boolean(hostStatus?.view_only_enforced) ||
+          (!client.permission.input_mouse &&
+            !client.permission.input_keyboard &&
+            !client.permission.input_touch);
+        byUuid.set(client.uuid, {
+          uuid: client.uuid,
+          name: client.name.trim() || "远程控制端",
+          viewOnly: isViewOnly,
+          os: inferControllerOs(client.name),
+        });
+      }
+    }
+    return Array.from(byUuid.values());
+  }, [hostStatus?.view_only_enforced, ui.hostControlledPeers, ui.trustedClientsState]);
+
+  const effectiveActiveHostSessions = Math.max(
+    hostStatus?.active_sessions ?? store.localHost.active_sessions ?? 0,
+    connectedControllers.length
+  );
+  const isLocalControlled = Boolean(d?.isLocal && effectiveActiveHostSessions > 0);
+  const isSessionActiveForTimer = Boolean(
+    d && (store.activeSession?.target_device_id === d.id || isLocalControlled)
+  );
+
+  useEffect(() => {
+    if (!isSessionActiveForTimer) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isSessionActiveForTimer]);
 
   if (!d) {
     return (
@@ -318,6 +370,18 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
     }
   };
 
+  const handleDisconnectHost = async (uuid: string | null) => {
+    if (disconnectingHost) return;
+    setDisconnectingHost(true);
+    try {
+      await ui.disconnectActiveHostSession(uuid);
+    } catch {
+      // Toast surfaced inside context action
+    } finally {
+      setDisconnectingHost(false);
+    }
+  };
+
   const handleWake = async () => {
     if (waking) return;
     setWaking(true);
@@ -424,12 +488,13 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
         </DropdownMenu>
       </div>
 
-      {/* 2A. Conditional Status Banner: Active Session Targeting This Device */}
+      {/* 2A. Conditional Status Banner: Outbound Active Session Targeting This Device */}
       {isSessionActive && (
         <div
           className={`uu-ctrl-banner mb-4 rounded-[8px] overflow-hidden border ${
             ctrlExpanded ? "border-[#8cb5ff]" : "border-[#d6e6ff]"
           }`}
+          data-testid="device-controlled-banner"
         >
           <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-[#e8f2ff]">
             <div className="flex items-center gap-2.5 text-[13.5px] min-w-0">
@@ -459,7 +524,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
           </div>
           {ctrlExpanded && (
             <div className="uu-ctrl-banner-body bg-white px-4 py-3 border-t border-[#d6e6ff]">
-              <div className="text-[12px] text-[#8f959e] mb-2.5">当前控制端</div>
+              <div className="text-[12px] text-[#8f959e] mb-2.5">本账号设备</div>
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
                   <OsTile os={localControllerOs} online size="md" />
@@ -476,6 +541,9 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
                       <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
                         {store.activeSession?.view_only ? "观看模式" : "远程控制"}
                       </span>
+                      <span className="mono">
+                        连接时长 {formatElapsedDuration(ui.outboundSessionSinceMs, nowMs)}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -490,6 +558,122 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* 2A-2. Conditional Status Banner: Local Device Is Currently Being Controlled */}
+      {!isSessionActive && isLocalControlled && (
+        <div
+          className={`uu-ctrl-banner mb-4 rounded-[8px] overflow-hidden border ${
+            ctrlExpanded ? "border-[#8cb5ff]" : "border-[#d6e6ff]"
+          }`}
+          data-testid="local-host-controlled-banner"
+        >
+          <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-[#e8f2ff]">
+            <div className="flex items-center gap-2.5 text-[13.5px] min-w-0">
+              <Radio size={15} className="text-[#266eff] shrink-0" />
+              <strong className="text-[#266eff] font-semibold shrink-0">被控中</strong>
+              <span className="w-px h-3.5 bg-[#bdd4fa] shrink-0" />
+              <span className="text-[#266eff] truncate">
+                当前有 {effectiveActiveHostSessions} 台设备正在控制此电脑
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={disconnectingHost}
+                onClick={() => void handleDisconnectHost(null)}
+                className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
+              >
+                {disconnectingHost ? "断开中…" : "断开所有远控"}
+              </button>
+              <button
+                type="button"
+                aria-label={ctrlExpanded ? "收起远控详情" : "展开远控详情"}
+                onClick={() => setCtrlExpanded((prev) => !prev)}
+                className="w-6 h-6 rounded hover:bg-[#d8e8ff] inline-flex items-center justify-center text-[#266eff]"
+              >
+                {ctrlExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+              </button>
+            </div>
+          </div>
+          {ctrlExpanded && (
+            <div className="uu-ctrl-banner-body bg-white px-4 py-3 border-t border-[#d6e6ff]">
+              <div className="text-[12px] text-[#8f959e] mb-2.5">当前控制端</div>
+              <div className="flex flex-col gap-3">
+                {connectedControllers.length > 0 ? (
+                  connectedControllers.map((client) => (
+                    <div
+                      key={client.uuid}
+                      className="flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <OsTile os={client.os} online size="md" />
+                        <div className="min-w-0">
+                          <div className="text-[14px] font-medium text-[#1f2329] truncate">
+                            {client.name}
+                          </div>
+                          <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[#8f959e]">
+                            <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
+                              {client.viewOnly ? "观看模式" : "远程控制"}
+                            </span>
+                            <span className="mono">
+                              连接时长 {formatElapsedDuration(ui.hostControlledSinceMs, nowMs)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={disconnectingHost}
+                        onClick={() => void handleDisconnectHost(client.uuid)}
+                        className="uu-btn h-7 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
+                      >
+                        断开远控
+                      </button>
+                    </div>
+                  ))
+                ) : (
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <OsTile os="windows" online size="md" />
+                      <div className="min-w-0">
+                        <div className="text-[14px] font-medium text-[#1f2329]">远程控制端</div>
+                        <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[#8f959e]">
+                          <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
+                            {hostStatus?.view_only_enforced ? "观看模式" : "远程控制"}
+                          </span>
+                          <span className="mono">
+                            连接时长 {formatElapsedDuration(ui.hostControlledSinceMs, nowMs)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={disconnectingHost}
+                      onClick={() => void handleDisconnectHost(null)}
+                      className="uu-btn h-7 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
+                    >
+                      断开远控
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 2A-3. Remote Device Controlled By Another Device */}
+      {!isSessionActive && !isLocalControlled && rawDevice?.status === "in_session" && (
+        <div className="uu-ctrl-banner mb-4 rounded-[8px] overflow-hidden border border-[#d6e6ff]">
+          <div className="px-4 py-2.5 flex items-center gap-2.5 text-[13.5px] bg-[#e8f2ff]">
+            <Radio size={15} className="text-[#266eff] shrink-0" />
+            <strong className="text-[#266eff] font-semibold shrink-0">被控中</strong>
+            <span className="w-px h-3.5 bg-[#bdd4fa] shrink-0" />
+            <span className="text-[#266eff] truncate">此设备正在被其他设备控制</span>
+          </div>
         </div>
       )}
 
@@ -724,6 +908,11 @@ export function AllDevicesPage({ nav }: { nav: AppNavActions }) {
 
   const hostStatus = ui.hostStatusState ?? store.hostRuntimeStatus;
   const controllerOnly = isHostControllerOnly(hostStatus);
+  const activeHostSessions = Math.max(
+    hostStatus?.active_sessions ?? store.localHost.active_sessions ?? 0,
+    ui.hostControlledPeers?.length ?? 0,
+    ui.trustedClientsState.filter((c) => c.connected).length
+  );
   const computers = nav.devices.filter((d) => d.category === "computer");
   const mobiles = nav.devices.filter((d) => d.category === "mobile");
 
@@ -819,6 +1008,23 @@ export function AllDevicesPage({ nav }: { nav: AppNavActions }) {
                           本机
                         </span>
                       )}
+                      {(() => {
+                        const raw = ui.getRawDevice(d.id);
+                        const ctrlCount =
+                          (store.activeSession?.target_device_id === d.id ? 1 : 0) +
+                          (d.isLocal ? activeHostSessions : 0) +
+                          (!d.isLocal &&
+                          store.activeSession?.target_device_id !== d.id &&
+                          raw?.status === "in_session"
+                            ? 1
+                            : 0);
+                        return ctrlCount > 0 ? (
+                          <span className="uu-nav-ctrl-pill" title="被控中">
+                            <Radio size={10} />
+                            {ctrlCount}
+                          </span>
+                        ) : null;
+                      })()}
                     </button>
                     <div className="flex items-center gap-1.5 shrink-0 text-[#555c68]">
                       <button

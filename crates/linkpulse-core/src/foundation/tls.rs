@@ -266,10 +266,96 @@ impl SpkiServerCertVerifier {
 
     /// Returns the verified canonical SPKI SHA-256 string once certificate verification succeeds.
     pub fn verified_spki(&self) -> Option<String> {
+        let verified_spki = self.verified_spki.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        verified_spki
+    }
+}
+
+/// TLS 1.3 server certificate verifier that validates certificate syntax and TLS 1.3
+/// `CertificateVerify` private-key possession without a pre-existing SPKI pin, extracting the
+/// peer's canonical `"spki-<64hex>"` fingerprint for **Track A interactive SAS pairing** (where
+/// human visual comparison of the 6-digit SAS cryptographically binds the extracted SPKI) or
+/// non-security capability banner probes.
+///
+/// MUST NEVER be used for trust-code redemption (`/lp/v1/pair/redeem`), authenticated `:48191`
+/// business bus sessions, or writing unverified SPKIs to `TrustStore`.
+#[derive(Debug)]
+pub struct Tls13ExtractSpkiServerCertVerifier {
+    provider: Arc<CryptoProvider>,
+    verified_spki: Mutex<Option<String>>,
+}
+
+impl Tls13ExtractSpkiServerCertVerifier {
+    pub fn new() -> Self {
+        Self {
+            provider: ring_crypto_provider(),
+            verified_spki: Mutex::new(None),
+        }
+    }
+
+    pub fn verified_spki(&self) -> Option<String> {
         self.verified_spki
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+impl Default for Tls13ExtractSpkiServerCertVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServerCertVerifier for Tls13ExtractSpkiServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let actual_spki = compute_spki_sha256_id_from_der_cert(end_entity.as_ref())
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        let _ = parse_spki_sha256_digest(&actual_spki)
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+
+        if let Ok(mut guard) = self.verified_spki.lock() {
+            *guard = Some(actual_spki);
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Err(TlsError::General(
+            "TLS 1.2 is disabled; LinkPulse requires TLS 1.3".to_string(),
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -606,6 +692,35 @@ impl BusTlsClientConfig {
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|err| {
                 FoundationError::Internal(format!("配置首次配对 TLS 1.3 客户端失败: {err}"))
+            })?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
+            .with_no_client_auth();
+
+        cfg.alpn_protocols = if alpn_protocols.is_empty() {
+            vec![BUS_ALPN_H2.to_vec()]
+        } else {
+            alpn_protocols
+        };
+
+        Ok((Arc::new(cfg), verifier))
+    }
+
+    /// Builds a strict **TLS 1.3 only + ALPN `h2`** client config for first-time Track A
+    /// interactive SAS pairing or non-security capability banner probes where the peer's SPKI
+    /// is extracted from the verified TLS 1.3 handshake (`CertificateVerify`).
+    ///
+    /// MUST NEVER be used for trust-code redemption (`/lp/v1/pair/redeem`) or `:48191` bus streams.
+    pub fn build_tls13_sas_bootstrap_client_config(
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<(Arc<rustls::ClientConfig>, Arc<Tls13ExtractSpkiServerCertVerifier>), FoundationError>
+    {
+        let verifier = Arc::new(Tls13ExtractSpkiServerCertVerifier::new());
+        let provider = ring_crypto_provider();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|err| {
+                FoundationError::Internal(format!("配置 TLS 1.3 SAS 配对客户端失败: {err}"))
             })?
             .dangerous()
             .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)

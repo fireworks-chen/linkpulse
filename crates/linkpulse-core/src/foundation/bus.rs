@@ -230,7 +230,7 @@ impl BusServer {
             registry: self.registry,
             authority: self.authority,
             _default_permission_cap: self.default_permission_cap,
-            host_capabilities,
+            host_capabilities: RwLock::new(host_capabilities),
             transfer_sink: self.transfer_sink,
             scheduler: Arc::clone(&scheduler),
             sessions: RwLock::new(HashMap::new()),
@@ -489,6 +489,20 @@ impl BusServerHandle {
         Ok(())
     }
 
+    /// Updates the live [`HostCapabilities`] advertised in `:48191` `ControlMessage::Hello`
+    /// and injected into newly opened [`BusinessContext`] instances (e.g. after async
+    /// `host_control.probe()` resolves the media engine's `:48184` `media_spki_sha256`).
+    pub fn update_host_capabilities(&self, mut caps: HostCapabilities) {
+        caps.lan_ctrl_port = self.local_addr.port();
+        caps.tools.bus_tls_h2 = true;
+        if let Ok(mut guard) = self.state.host_capabilities.write() {
+            if caps.media_spki_sha256.is_none() {
+                caps.media_spki_sha256 = guard.media_spki_sha256.clone();
+            }
+            *guard = caps;
+        }
+    }
+
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let sessions: Vec<Arc<ConnectionSession>> = {
@@ -527,7 +541,7 @@ struct BusServerState {
     registry: Arc<BusinessRegistry>,
     authority: Option<Arc<dyn SessionAuthority>>,
     _default_permission_cap: SessionPermission,
-    host_capabilities: HostCapabilities,
+    host_capabilities: RwLock<HostCapabilities>,
     transfer_sink: Arc<dyn TransferSink>,
     scheduler: Arc<StreamScheduler>,
     sessions: RwLock<HashMap<Uuid, Arc<ConnectionSession>>>,
@@ -1053,7 +1067,11 @@ impl ConnectionSession {
             peer_device_id,
             peer_spki_sha256,
             effective_permissions,
-            host_capabilities: state.host_capabilities.clone(),
+            host_capabilities: state
+                .host_capabilities
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             cancel_rx,
             event_tx: self.event_tx.clone(),
             transfer_sink: Arc::clone(&state.transfer_sink),
@@ -1697,13 +1715,18 @@ async fn run_control_stream(
                         .write()
                         .unwrap_or_else(|e| e.into_inner()) = device_id;
 
+                    let capabilities = state
+                        .host_capabilities
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if send_control_reply(
                         &mut send_stream,
                         ControlMessage::Hello {
                             protocol_version: BUS_PROTOCOL_VERSION,
                             device_id: state.server_device_id.clone(),
                             spki_sha256: state.server_spki_sha256.clone(),
-                            capabilities: state.host_capabilities.clone(),
+                            capabilities,
                         },
                     )
                     .await

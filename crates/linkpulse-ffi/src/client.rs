@@ -1076,6 +1076,7 @@ impl MobileClient {
             name: redeemed.host_device_name.clone(),
             os: existing.as_ref().map(|e| e.os).unwrap_or(DeviceOs::Windows),
             spki_sha256: redeemed.host_spki_sha256.clone(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanOtpQr,
             last_known_addr: Some(last_known_addr),
             stream_http_port: Some(redeemed.stream_http_port),

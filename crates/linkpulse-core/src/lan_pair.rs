@@ -1507,6 +1507,11 @@ impl LanPairingServer {
         if let Some(ip) = local_ip.filter(|s| !s.trim().is_empty()) {
             guard.meta.local_ip = ip;
         }
+        let updated_caps = guard.meta.capabilities.clone();
+        drop(guard);
+        if let Some(ref bus) = self.bus_handle {
+            bus.update_host_capabilities(updated_caps);
+        }
     }
 
     pub fn list_pending_requests(&self) -> Vec<LanPairIncomingEvent> {
@@ -1944,11 +1949,15 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
     };
 
     if let Ok(runtime_status) = state.host_control.status().await {
+        let prev_media_spki = meta.capabilities.media_spki_sha256.clone();
+        let status_media_spki = runtime_status
+            .host_spki_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         if state.tls_cert_spki.is_none() {
-            if let Some(spki) = runtime_status
-                .host_spki_sha256
-                .filter(|s| !s.trim().is_empty())
-            {
+            if let Some(spki) = status_media_spki.clone() {
                 meta.host_spki_sha256 = spki;
             }
         }
@@ -1958,9 +1967,14 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
             if state.bus_enabled {
                 caps.tools = default_tool_capabilities();
             }
+            if caps.media_spki_sha256.is_none() {
+                caps.media_spki_sha256 = status_media_spki.or(prev_media_spki);
+            }
             meta.stream_http_port = caps.stream_http_port;
             meta.stream_https_port = caps.stream_https_port;
             meta.capabilities = caps;
+        } else if meta.capabilities.media_spki_sha256.is_none() {
+            meta.capabilities.media_spki_sha256 = status_media_spki;
         }
     }
 
@@ -2671,6 +2685,70 @@ pub async fn verify_host_tls_spki_before_redeem(
     Ok(verified_spki)
 }
 
+/// Fetches `GET /lp/v1/info` over **TLS 1.3 + ALPN `h2`** without a pre-existing SPKI pin.
+///
+/// Strictly enforces TLS 1.3 + ALPN `h2`, verifies private-key possession via TLS 1.3
+/// `CertificateVerify`, and verifies that `banner.host_spki_sha256` matches the peer's TLS
+/// certificate SPKI. Intended ONLY for non-security display capability hints and diagnostics
+/// before trust is established — callers MUST NEVER treat the returned SPKI as a trust anchor!
+pub async fn fetch_lan_host_banner_tls(
+    host: &str,
+    lan_ctrl_port: u16,
+) -> Result<LanHostBanner, LanPairError> {
+    let (mut sender, tls_spki, conn_task) =
+        connect_tls13_h2_extract_spki(host, lan_ctrl_port).await?;
+    let res = send_pinned_h2_request::<(), LanHostBanner>(
+        &mut sender,
+        hyper::Method::GET,
+        "/lp/v1/info",
+        None,
+    )
+    .await;
+    conn_task.abort();
+    let banner = res?;
+    if !verify_spki_sha256_constant_time(&banner.host_spki_sha256, &tls_spki) {
+        return Err(LanPairError::SpkiMismatch(format!(
+            "主机响应中的 host_spki_sha256 ({}) 与 TLS 1.3 证书指纹 ({}) 不一致",
+            banner.host_spki_sha256, tls_spki
+        )));
+    }
+    Ok(banner)
+}
+
+/// Initiates first-time Track A interactive SAS pairing (`POST /lp/v1/pair/request`) over
+/// **TLS 1.3 + ALPN `h2`**, extracting the peer's verified TLS 1.3 certificate SPKI (`tls_spki`)
+/// and enforcing `resp.host_spki_sha256 == tls_spki`.
+///
+/// Security invariant:
+/// - Returns `(resp, tls_spki)`. The caller MUST verify the 6-digit SAS code against `tls_spki`
+///   and MUST use [`poll_lan_pair_status_pinned`] / [`fetch_lan_host_banner_pinned`] pinned to
+///   `tls_spki` for all subsequent pairing steps.
+/// - Never falls back to plaintext HTTP or TLS 1.2.
+pub async fn request_lan_pair_tls_sas(
+    host: &str,
+    lan_ctrl_port: u16,
+    req: &LanPairRequest,
+) -> Result<(LanPairRequestResponse, String), LanPairError> {
+    let (mut sender, tls_spki, conn_task) =
+        connect_tls13_h2_extract_spki(host, lan_ctrl_port).await?;
+    let res = send_pinned_h2_request(
+        &mut sender,
+        hyper::Method::POST,
+        "/lp/v1/pair/request",
+        Some(req),
+    )
+    .await;
+    conn_task.abort();
+    let body: LanPairRequestResponse = res?;
+    if !verify_spki_sha256_constant_time(&body.host_spki_sha256, &tls_spki) {
+        return Err(LanPairError::SpkiMismatch(format!(
+            "主机响应中的 host_spki_sha256 ({}) 与 TLS 1.3 证书指纹 ({}) 不一致",
+            body.host_spki_sha256, tls_spki
+        )));
+    }
+    Ok((body, tls_spki))
+}
+
 /// Fetches `GET /lp/v1/info` over a **TLS 1.3 + ALPN `h2` SPKI-pinned** tunnel, verifying the
 /// server's certificate SPKI in constant time before sending any HTTP data.
 pub async fn fetch_lan_host_banner_pinned(
@@ -2786,6 +2864,68 @@ pub async fn redeem_lan_trust_code_pinned(
 }
 
 const MAX_PAIR_H2_BODY_BYTES: usize = 64 * 1024;
+
+async fn connect_tls13_h2_extract_spki(
+    host: &str,
+    lan_ctrl_port: u16,
+) -> Result<
+    (
+        hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+        String,
+        JoinHandle<()>,
+    ),
+    LanPairError,
+> {
+    let (tls_cfg, verifier) =
+        BusTlsClientConfig::build_tls13_sas_bootstrap_client_config(vec![BUS_ALPN_H2.to_vec()])
+            .map_err(|err| LanPairError::InvalidRequest(err.to_string()))?;
+
+    let dial_addr = format_pair_dial_addr(host, lan_ctrl_port);
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&dial_addr))
+        .await
+        .map_err(|_| LanPairError::Network(format!("连接配对服务端 {dial_addr} 超时")))?
+        .map_err(|err| LanPairError::Network(format!("连接配对服务端失败: {err}")))?;
+    let _ = tcp.set_nodelay(true);
+
+    let connector = TlsConnector::from(tls_cfg);
+    let tls_stream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(tls_server_name(host), tcp),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(io_err)) => {
+            return Err(LanPairError::Network(format!(
+                "TLS 1.3 配对握手失败: {io_err}"
+            )));
+        }
+        Err(_) => {
+            return Err(LanPairError::Network("TLS 1.3 配对握手超时".to_string()));
+        }
+    };
+
+    let (_, client_conn) = tls_stream.get_ref();
+    verify_tls13_h2_negotiated(client_conn)
+        .map_err(|err| LanPairError::Network(err.to_string()))?;
+    let verified_spki = extract_peer_spki_sha256(client_conn)
+        .map_err(|err| LanPairError::Network(err.to_string()))?
+        .or_else(|| verifier.verified_spki())
+        .ok_or_else(|| LanPairError::SpkiMismatch("无法提取服务端 TLS 证书指纹".to_string()))?;
+
+    let (sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+            .await
+            .map_err(|err| LanPairError::Network(format!("HTTP/2 配对握手失败: {err}")))?;
+
+    let conn_task = tokio::spawn(async move {
+        if let Err(err) = conn.await {
+            tracing::debug!(error = %err, "TLS SAS pairing HTTP/2 connection ended");
+        }
+    });
+
+    Ok((sender, verified_spki, conn_task))
+}
 
 async fn connect_pinned_pairing_h2(
     host: &str,
@@ -4531,6 +4671,140 @@ mod tests {
             .open(&redeemed.otp_envelope, &client_id.spki_sha256, &ctx)
             .expect("unseal OTP");
         assert_eq!(otp.pin, "7391");
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tls13_interactive_sas_pairing_and_banner_succeed_against_tls_server_and_preserve_media_spki() {
+        use crate::foundation::tls::generate_self_signed_identity;
+
+        let dir = std::env::temp_dir().join(format!("lp-tls-sas-{}", Uuid::new_v4()));
+        let trust_store = Arc::new(TrustStore::open(&dir).expect("trust store"));
+
+        let bus_host = generate_self_signed_identity("host-split-cert", &["127.0.0.1", "localhost"])
+            .expect("bus cert");
+        let media_spki =
+            "spki-9999999999999999999999999999999999999999999999999999999999999999".to_string();
+        assert_ne!(bus_host.spki_sha256, media_spki);
+
+        let client_id = generate_self_signed_identity("ctrl-sas", &["localhost"]).expect("client");
+
+        // Simulate macOS/Windows split-cert host: :48191 serves `bus_host` cert, while
+        // `host_control.status()` reports `:48184` media cert `media_spki` (even if
+        // `capabilities.media_spki_sha256` was left `None` like macOS gate.rs!).
+        let mock_host = Arc::new(MockHostControl::new(&media_spki));
+        let meta = LanPairHostMetadata::new(
+            "host-split-cert",
+            "Split-Cert MacBook",
+            DeviceOs::Macos,
+            "127.0.0.1",
+            bus_host.spki_sha256.clone(),
+        );
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+        let server = LanPairingServer::bind_tls(
+            "127.0.0.1:0".parse().unwrap(),
+            BusTlsServerConfig {
+                identity: bus_host.clone(),
+                require_client_auth: false,
+            },
+            meta,
+            Arc::clone(&trust_store),
+            mock_host,
+            None,
+            None,
+            Some(incoming_tx),
+        )
+        .await
+        .expect("bind TLS lan pair server");
+
+        // Plaintext HTTP must still fail against the TLS 1.3 :48191 listener.
+        let sas_req = LanPairRequest {
+            request_id: Uuid::new_v4(),
+            client_device_id: client_id.device_id.clone(),
+            client_name: "Win Desktop".to_string(),
+            client_os: DeviceOs::Windows,
+            client_spki_sha256: client_id.spki_sha256.clone(),
+            client_cert_pem: client_id.cert_pem.clone().unwrap(),
+            client_nonce: "client-nonce-sas-1".to_string(),
+            requested_permission: PermissionPreset::FullControl,
+            account_assertion: None,
+        };
+        assert!(
+            request_lan_pair("127.0.0.1", server.port(), &sas_req)
+                .await
+                .is_err(),
+            "plaintext request_lan_pair must fail against TLS 1.3 server"
+        );
+
+        // 1. Unpinned TLS 1.3 banner probe succeeds and exposes split-cert media_spki_sha256.
+        let banner = fetch_lan_host_banner_tls("127.0.0.1", server.port())
+            .await
+            .expect("TLS 1.3 banner probe must succeed");
+        assert_eq!(banner.host_spki_sha256, bus_host.spki_sha256);
+        assert_eq!(
+            banner.capabilities.media_spki_sha256.as_deref(),
+            Some(media_spki.as_str()),
+            "GET /lp/v1/info must surface media engine SPKI in capabilities.media_spki_sha256"
+        );
+
+        // 2. Track A interactive SAS initiation over TLS 1.3 + ALPN h2 succeeds and binds TLS SPKI.
+        let (pair_resp, tls_spki) =
+            request_lan_pair_tls_sas("127.0.0.1", server.port(), &sas_req)
+                .await
+                .expect("TLS 1.3 SAS pair request must succeed");
+        assert_eq!(tls_spki, bus_host.spki_sha256);
+        assert_eq!(pair_resp.host_spki_sha256, tls_spki);
+        assert_eq!(pair_resp.status, LanPairStatus::Pending);
+
+        let expected_sas = compute_sas_code(
+            &client_id.spki_sha256,
+            &tls_spki,
+            &sas_req.client_nonce,
+            &pair_resp.host_nonce,
+        );
+        assert_eq!(pair_resp.sas_code, expected_sas);
+
+        let incoming = incoming_rx.recv().await.expect("incoming SAS event");
+        assert_eq!(incoming.request_id, pair_resp.request_id);
+        assert_eq!(incoming.sas_code, expected_sas);
+
+        // 3. Host approves; controller polls via SPKI-pinned TLS 1.3 and unseals OTP.
+        server
+            .respond_pair_request(pair_resp.request_id, LanPairDecision::ApproveFullControl)
+            .await
+            .expect("approve SAS request");
+
+        let status = poll_lan_pair_status_pinned(
+            "127.0.0.1",
+            server.port(),
+            &tls_spki,
+            pair_resp.request_id,
+        )
+        .await
+        .expect("pinned poll status");
+        assert_eq!(status.status, LanPairStatus::Approved);
+        let env = status.otp_envelope.expect("otp envelope");
+        let ctx = sas_envelope_context(
+            pair_resp.request_id,
+            &sas_req.client_nonce,
+            &pair_resp.host_nonce,
+            &tls_spki,
+        );
+        let otp = Sha256StreamOtpCipher::new()
+            .open(&env, &client_id.spki_sha256, &ctx)
+            .expect("unseal SAS OTP");
+        assert_eq!(otp.pin, "7391");
+
+        // 4. Subsequent SPKI-pinned banner fetch returns authenticated split-cert media_spki_sha256.
+        let pinned_banner = fetch_lan_host_banner_pinned("127.0.0.1", server.port(), &tls_spki)
+            .await
+            .expect("pinned banner after SAS");
+        assert_eq!(
+            pinned_banner.capabilities.media_spki_sha256.as_deref(),
+            Some(media_spki.as_str())
+        );
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

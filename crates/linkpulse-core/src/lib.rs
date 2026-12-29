@@ -33,11 +33,13 @@ pub use crate::engine::{
 };
 pub use crate::host_control::{HostControlContract, HostControlError, NoopHostControl};
 pub use crate::lan_pair::{
-    compute_account_hash, compute_sas_code, fetch_lan_host_banner, normalize_trust_code,
-    poll_lan_pair_status, redeem_envelope_context, redeem_lan_trust_code, request_lan_pair,
-    sas_envelope_context, verify_client_cert_pem_spki, LanPairError, LanPairHostMetadata,
-    LanPairIncomingEvent, LanPairingServer, OtpEnvelopeCipher, OtpEnvelopePayload,
-    Sha256StreamOtpCipher, MAX_FAILED_PAIR_ATTEMPTS, MAX_LIMITER_ENTRIES,
+    compute_account_hash, compute_sas_code, fetch_lan_host_banner, fetch_lan_host_banner_pinned,
+    fetch_lan_host_banner_tls, normalize_trust_code, poll_lan_pair_status,
+    poll_lan_pair_status_pinned, redeem_envelope_context, redeem_lan_trust_code,
+    redeem_lan_trust_code_pinned, request_lan_pair, request_lan_pair_pinned,
+    request_lan_pair_tls_sas, sas_envelope_context, verify_client_cert_pem_spki, LanPairError,
+    LanPairHostMetadata, LanPairIncomingEvent, LanPairingServer, OtpEnvelopeCipher,
+    OtpEnvelopePayload, Sha256StreamOtpCipher, MAX_FAILED_PAIR_ATTEMPTS, MAX_LIMITER_ENTRIES,
     MAX_PENDING_PAIR_REQUESTS, PAIR_COOLDOWN_SECS, PAIR_REQUEST_TTL_SECS, RSA_OAEP_HYBRID_OTP_ALG,
     TRUST_CODE_TTL_SECS,
 };

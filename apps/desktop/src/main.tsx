@@ -4,6 +4,7 @@ import "@pikoloo/darwin-ui/styles.css";
 import "./base.css";
 import "./index.css";
 import { App, type StandaloneToolWindowKind, type StandaloneToolWindowTarget } from "./App";
+import { HostControlledBar } from "./ui/HostControlledBar";
 import { SendFloat } from "./ui/SendFloat";
 
 /**
@@ -14,6 +15,16 @@ export function isSendFloatWindow(
   search: string = typeof window !== "undefined" ? window.location.search : ""
 ): boolean {
   return new URLSearchParams(search).get("window") === "send-float";
+}
+
+/**
+ * Returns true when the WebView window was opened as the dedicated host-controlled floating
+ * status bar (`index.html?window=host-controlled`, matching `host_controlled.rs`).
+ */
+export function isHostControlledWindow(
+  search: string = typeof window !== "undefined" ? window.location.search : ""
+): boolean {
+  return new URLSearchParams(search).get("window") === "host-controlled";
 }
 
 /**
@@ -36,6 +47,9 @@ export function parseStandaloneToolWindow(
 export function RootEntry({ search }: { search?: string } = {}) {
   if (isSendFloatWindow(search)) {
     return <SendFloat />;
+  }
+  if (isHostControlledWindow(search)) {
+    return <HostControlledBar search={search} />;
   }
   const toolWindow = parseStandaloneToolWindow(search);
   if (toolWindow) {

@@ -273,11 +273,25 @@ export interface PairedEngineClient {
   paired_at?: string | null;
 }
 
+export interface HostControlledPeer {
+  uuid: string;
+  name: string;
+  view_only: boolean;
+  os?: DeviceOs | null;
+}
+
+export interface HostControlledSnapshot {
+  active_sessions: number;
+  controllers: HostControlledPeer[];
+  started_at_ms?: number | null;
+}
+
 export interface TrustedHostRecord {
   device_id: string;
   name: string;
   os: DeviceOs;
   spki_sha256: string;
+  media_spki_sha256?: string | null;
   origin: TrustOrigin;
   last_known_addr?: string | null;
   stream_http_port?: number | null;

@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   AlertProvider,
   OverlayProvider,
@@ -63,6 +64,8 @@ import {
   type ClientLockStatus,
   type DesktopPreferences,
   type DeviceInfo,
+  type HostControlledPeer,
+  type HostControlledSnapshot,
   type HostRuntimeStatus,
   type LinkPulsePermission,
   type LocalHostState,
@@ -390,6 +393,9 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
   const [hostStatusState, setHostStatusState] = useState<HostRuntimeStatus | null>(
     store.hostRuntimeStatus
   );
+  const [hostControlledPeers, setHostControlledPeers] = useState<HostControlledPeer[]>([]);
+  const [hostControlledSinceMs, setHostControlledSinceMs] = useState<number | null>(null);
+  const [outboundSessionSinceMs, setOutboundSessionSinceMs] = useState<number | null>(null);
   const [authPolicyState, setAuthPolicyState] = useState<RemoteAuthPolicy>(store.authPolicy);
   const [qualityPresetState, setQualityPresetState] = useState<QualityPreset>(store.qualityPreset);
   const [trustedClientsState, setTrustedClientsState] = useState<PairedEngineClient[]>(
@@ -427,11 +433,81 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     grant: SessionGrant | null;
   } | null>(null);
   const lastIncomingPairIdRef = useRef<string | null>(null);
+  const prevActiveHostSessionsRef = useRef<number>(
+    store.hostRuntimeStatus?.active_sessions ?? store.localHost.active_sessions ?? 0
+  );
 
   // Sync store push updates & hydration snapshots into local mirrors
   useEffect(() => {
     setHostStatusState(store.hostRuntimeStatus);
   }, [store.hostRuntimeStatus]);
+
+  // Listen to real-time controlled-host snapshots emitted by Rust `host_controlled.rs`
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    void listen<HostControlledSnapshot>("linkpulse://host-controlled-state", (event) => {
+      if (!active) return;
+      const snap = event.payload;
+      setHostControlledPeers(snap?.controllers ?? []);
+      setHostControlledSinceMs(
+        snap && snap.active_sessions > 0 ? snap.started_at_ms ?? Date.now() : null
+      );
+      if (snap && snap.active_sessions > 0) {
+        void listTrustedClients()
+          .then((clients) => {
+            if (active) setTrustedClientsState(clients);
+          })
+          .catch(() => {});
+      }
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Automatically refresh connected clients & track controlled duration whenever active_sessions changes
+  useEffect(() => {
+    const activeCount =
+      hostStatusState?.active_sessions ?? store.localHost.active_sessions ?? 0;
+    const prevCount = prevActiveHostSessionsRef.current;
+    prevActiveHostSessionsRef.current = activeCount;
+
+    if (activeCount > 0) {
+      setHostControlledSinceMs((prev) => prev ?? Date.now());
+    } else {
+      setHostControlledSinceMs(null);
+      setHostControlledPeers([]);
+    }
+
+    if (activeCount !== prevCount && isTauriRuntime()) {
+      void listTrustedClients()
+        .then((clients) => setTrustedClientsState(clients))
+        .catch(() => {});
+    }
+  }, [hostStatusState?.active_sessions, store.localHost.active_sessions]);
+
+  // Track outbound remote session start timestamp for live ticking 连接时长 HH:MM:SS
+  useEffect(() => {
+    if (store.activeSession) {
+      const parsed = store.connection?.startedAt ? Date.parse(store.connection.startedAt) : NaN;
+      setOutboundSessionSinceMs((prev) =>
+        prev ?? (Number.isFinite(parsed) ? parsed : Date.now())
+      );
+    } else {
+      setOutboundSessionSinceMs(null);
+    }
+  }, [store.activeSession, store.connection?.startedAt]);
   useEffect(() => {
     setAuthPolicyState(store.authPolicy);
   }, [store.authPolicy]);
@@ -1341,6 +1417,9 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
       preferVirtualDisplay,
       setPreferVirtualDisplay,
       hostStatusState,
+      hostControlledPeers,
+      hostControlledSinceMs,
+      outboundSessionSinceMs,
       authPolicyState,
       qualityPresetState,
       trustedClientsState,
@@ -1402,6 +1481,9 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
       disconnectActiveHostSession,
       favoritesState,
       hostStatusState,
+      hostControlledPeers,
+      hostControlledSinceMs,
+      outboundSessionSinceMs,
       lanPairIncomingHidden,
       lanPairModal,
       lockClientNowAction,

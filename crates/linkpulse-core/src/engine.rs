@@ -1009,8 +1009,8 @@ impl LinkPulseEngine {
                 {
                     Ok(server) => {
                         bound_lan_ctrl_port = server.port();
-                        if host_spki_sha256.is_none() {
-                            host_spki_sha256 = server.tls_spki_sha256().map(ToOwned::to_owned);
+                        if let Some(tls_spki) = server.tls_spki_sha256() {
+                            host_spki_sha256 = Some(tls_spki.to_string());
                         }
                         host_transfer_manager = constructed_manager;
                         Some(server)
@@ -2093,11 +2093,18 @@ impl LinkPulseEngine {
             )));
         }
 
+        let lan_tls_spki = self
+            .lan_pair_server
+            .as_ref()
+            .and_then(|s| s.tls_spki_sha256())
+            .map(ToOwned::to_owned);
         let (host_state, update_msg, mdns_ann) = {
             let mut guard = self.shared.write().expect("shared state poisoned");
             guard.persisted.allow_remote = allow;
             guard.active_sessions = runtime_status.active_sessions;
-            if let Some(ref spki) = runtime_status.host_spki_sha256 {
+            if let Some(ref tls_spki) = lan_tls_spki {
+                guard.host_spki_sha256 = Some(tls_spki.clone());
+            } else if let Some(ref spki) = runtime_status.host_spki_sha256 {
                 if !spki.trim().is_empty() {
                     guard.host_spki_sha256 = Some(spki.clone());
                 }
@@ -2160,14 +2167,22 @@ impl LinkPulseEngine {
         Ok(host_state)
     }
 
-    /// Queries the platform [`HostControlContract`] for live status, synchronizes SPKI & capabilities
-    /// into LAN discovery and the pairing banner, and emits [`EngineEvent::HostStatusUpdated`].
-    pub async fn refresh_host_status(&self) -> Result<HostRuntimeStatus, CoreError> {
-        let status = self.host_control.status().await?;
-        let ann = {
+    /// Applies an already-fetched [`HostRuntimeStatus`] snapshot into engine state, updates
+    /// mDNS / LAN pairing metadata, and emits [`EngineEvent::HostStateUpdated`] whenever
+    /// `active_sessions` changes (without performing a redundant `host_control.status()` IPC).
+    pub fn apply_host_runtime_status(&self, status: &HostRuntimeStatus) -> LocalHostState {
+        let lan_tls_spki = self
+            .lan_pair_server
+            .as_ref()
+            .and_then(|s| s.tls_spki_sha256())
+            .map(ToOwned::to_owned);
+        let (ann, host_state, sessions_changed) = {
             let mut guard = self.shared.write().expect("shared state poisoned");
+            let prev_sessions = guard.active_sessions;
             guard.active_sessions = status.active_sessions;
-            if let Some(ref spki) = status.host_spki_sha256 {
+            if let Some(ref tls_spki) = lan_tls_spki {
+                guard.host_spki_sha256 = Some(tls_spki.clone());
+            } else if let Some(ref spki) = status.host_spki_sha256 {
                 if !spki.trim().is_empty() {
                     guard.host_spki_sha256 = Some(spki.clone());
                 }
@@ -2183,7 +2198,25 @@ impl LinkPulseEngine {
                     guard.profile.capabilities.codecs = status.capabilities.codecs.clone();
                 }
             }
-            guard.build_announcement()
+            let host_state = LocalHostState {
+                allow_remote: guard.role.can_host() && guard.persisted.allow_remote,
+                local_ip: guard.profile.local_ip.clone(),
+                host_port: guard.profile.host_port,
+                active_sessions: guard.active_sessions,
+                probe_port: if guard.role.can_host() {
+                    guard.profile.probe_port
+                } else {
+                    0
+                },
+                device_id: guard.profile.device_id.clone(),
+                device_name: guard.profile.device_name.clone(),
+                mac_address: guard.profile.mac_address.clone(),
+            };
+            (
+                guard.build_announcement(),
+                host_state,
+                prev_sessions != status.active_sessions,
+            )
         };
 
         if let Some(ref server) = self.lan_pair_server {
@@ -2196,7 +2229,19 @@ impl LinkPulseEngine {
         if let Some(ref disc) = self.discovery {
             let _ = disc.update_announcement(&ann);
         }
+        if sessions_changed {
+            let _ = self
+                .events_tx
+                .send(EngineEvent::HostStateUpdated(host_state.clone()));
+        }
+        host_state
+    }
 
+    /// Queries the platform [`HostControlContract`] for live status, synchronizes SPKI & capabilities
+    /// into LAN discovery and the pairing banner, and emits [`EngineEvent::HostStatusUpdated`].
+    pub async fn refresh_host_status(&self) -> Result<HostRuntimeStatus, CoreError> {
+        let status = self.host_control.status().await?;
+        let _ = self.apply_host_runtime_status(&status);
         let _ = self
             .events_tx
             .send(EngineEvent::HostStatusUpdated(status.clone()));
@@ -3917,6 +3962,7 @@ mod tests {
                 name: "主力工作站".to_string(),
                 os: DeviceOs::Windows,
                 spki_sha256: trusted_spki.to_string(),
+                media_spki_sha256: None,
                 origin: TrustOrigin::LanInteractive,
                 last_known_addr: Some("192.168.1.50".to_string()),
                 stream_http_port: Some(48189),
@@ -3932,6 +3978,7 @@ mod tests {
                 name: "卧室台式机".to_string(),
                 os: DeviceOs::Windows,
                 spki_sha256: offline_spki.to_string(),
+                media_spki_sha256: None,
                 origin: TrustOrigin::LanOtpQr,
                 last_known_addr: Some("192.168.1.60".to_string()),
                 stream_http_port: Some(48189),
@@ -4149,6 +4196,7 @@ mod tests {
             name: "主力工作站".to_string(),
             os: DeviceOs::Windows,
             spki_sha256: pinned_spki.to_string(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanInteractive,
             last_known_addr: Some("192.168.1.50".to_string()),
             stream_http_port: Some(48189),
@@ -4410,6 +4458,7 @@ mod tests {
                 name: "Trusted Host".to_string(),
                 os: DeviceOs::Macos,
                 spki_sha256: trusted_spki.to_string(),
+                media_spki_sha256: None,
                 origin: TrustOrigin::LanInteractive,
                 last_known_addr: Some("192.168.10.50".to_string()),
                 stream_http_port: Some(48189),
@@ -4847,6 +4896,7 @@ mod tests {
                 name: "Relay Target".to_string(),
                 os: DeviceOs::Windows,
                 spki_sha256: host_spki.to_string(),
+                media_spki_sha256: None,
                 origin: TrustOrigin::LanInteractive,
                 last_known_addr: None,
                 stream_http_port: Some(48189),

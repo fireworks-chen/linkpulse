@@ -46,7 +46,9 @@ import {
   type DesktopPreferences,
   type DesktopShortcutBinding,
   type DeviceInfo,
+  type DeviceOs,
   type HostCapabilities,
+  type HostControlledPeer,
   type HostDegradationCode,
   type HostRuntimeStatus,
   type HostSupportLevel,
@@ -81,6 +83,31 @@ export function Mark({ size = 24 }: { size?: number }) {
       <Activity size={Math.round(size * 0.66)} strokeWidth={2.5} />
     </span>
   );
+}
+
+export function inferControllerOs(
+  name: string | null | undefined,
+  explicitOs?: DeviceOs | null
+): MockOs {
+  if (explicitOs) return explicitOs;
+  const lower = (name ?? "").toLowerCase();
+  if (lower.includes("mac") || lower.includes("imac") || lower.includes("darwin")) {
+    return "macos";
+  }
+  if (lower.includes("iphone") || lower.includes("ipad")) {
+    return "ios";
+  }
+  if (
+    lower.includes("android") ||
+    lower.includes("xiaomi") ||
+    lower.includes("pixel") ||
+    lower.includes("huawei") ||
+    lower.includes("oppo") ||
+    lower.includes("vivo")
+  ) {
+    return "android";
+  }
+  return "windows";
 }
 
 export function OsTile({
@@ -631,6 +658,9 @@ export interface DesktopUiContextValue {
   preferVirtualDisplay: boolean;
   setPreferVirtualDisplay: (enabled: boolean) => void;
   hostStatusState: HostRuntimeStatus | null;
+  hostControlledPeers?: HostControlledPeer[];
+  hostControlledSinceMs?: number | null;
+  outboundSessionSinceMs?: number | null;
   authPolicyState: RemoteAuthPolicy;
   qualityPresetState: QualityPreset;
   trustedClientsState: PairedEngineClient[];

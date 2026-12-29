@@ -1026,6 +1026,7 @@ async fn engine_offline_lan_discovery_trust_pinning_and_revocation_full_pipeline
             name: redeemed.host_device_name.clone(),
             os: DeviceOs::Windows,
             spki_sha256: redeemed.host_spki_sha256.clone(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanOtpQr,
             last_known_addr: Some("127.0.0.1".to_string()),
             stream_http_port: Some(redeemed.stream_http_port),

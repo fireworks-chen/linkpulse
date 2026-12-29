@@ -329,6 +329,22 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Updates the system tray tooltip to reflect live controlled-host session status.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn update_tray_controlled_status(app: &AppHandle, active_sessions: u32) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let tip = if active_sessions > 0 {
+            format!("瞬连 LinkPulse — 本机被控中（{active_sessions} 台设备正在控制）")
+        } else {
+            "瞬连 LinkPulse — 局域网超低延迟远控".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn update_tray_controlled_status(_app: &AppHandle, _active_sessions: u32) {}
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn setup_tray(_app: &App) -> tauri::Result<()> {
     Ok(())
@@ -443,6 +459,16 @@ fn disconnect_all_remote_sessions(app: &AppHandle) {
                     "host_control.disconnect_session returned non-fatal result during tray disconnect"
                 );
             }
+            crate::host_controlled::destroy_host_controlled_window(&app_handle);
+            update_tray_controlled_status(&app_handle, 0);
+            if let Some(state) = app_handle.try_state::<DesktopState>() {
+                let cleared = state.host_controlled.clear();
+                let _ = app_handle.emit(crate::host_controlled::HOST_CONTROLLED_EVENT_NAME, &cleared);
+                if let Ok(status) = state.host_control.status().await {
+                    let _ = state.engine.apply_host_runtime_status(&status);
+                    let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
+                }
+            }
             let _ = app_handle.emit("linkpulse://host-notice", "已断开当前远程连接");
         }
     });
@@ -463,6 +489,7 @@ async fn perform_graceful_shutdown(app: &AppHandle) {
     }
 
     STARTED_MINIMIZED_IDLE.store(false, Ordering::Release);
+    crate::host_controlled::destroy_host_controlled_window(app);
 
     let handles = app.try_state::<DesktopState>().map(|s| {
         (

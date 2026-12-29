@@ -435,6 +435,7 @@ async fn lan_discovery_merges_without_account_login() {
             name: "主力工作站".to_string(),
             os: DeviceOs::Windows,
             spki_sha256: trusted_spki.to_string(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanInteractive,
             last_known_addr: Some("127.0.0.1".to_string()),
             stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
@@ -454,6 +455,7 @@ async fn lan_discovery_merges_without_account_login() {
             name: "离线渲染机".to_string(),
             os: DeviceOs::Windows,
             spki_sha256: offline_spki.to_string(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanOtpQr,
             last_known_addr: Some("192.168.1.99".to_string()),
             stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
@@ -587,6 +589,7 @@ async fn offline_trusted_host_wol_without_account_or_server() {
             os: DeviceOs::Windows,
             spki_sha256: "spki-7878787878787878787878787878787878787878787878787878787878787878"
                 .to_string(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanInteractive,
             last_known_addr: Some("192.168.1.44".to_string()),
             stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
@@ -1218,6 +1221,7 @@ async fn engine_secret_vault_jwt_and_unified_virtual_mesh_route_e2e() {
             os: DeviceOs::Windows,
             spki_sha256: "spki-efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
                 .to_string(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanInteractive,
             last_known_addr: Some("100.88.10.20".to_string()),
             stream_http_port: Some(DEFAULT_LINKPULSE_HTTP_PORT),
@@ -1693,4 +1697,187 @@ async fn bus_server_verifies_real_control_server_grant_token_via_engine_session_
     ctrl_engine.shutdown().await;
     let _ = std::fs::remove_dir_all(&host_dir);
     let _ = std::fs::remove_dir_all(&ctrl_dir);
+}
+
+#[tokio::test]
+async fn split_cert_engine_keeps_bus_spki_on_mdns_and_propagates_media_spki_to_banner_and_bus() {
+    use linkpulse_core::{
+        foundation::{
+            bus::BusClient,
+            tls::generate_self_signed_identity,
+        },
+        lan_pair::{fetch_lan_host_banner_pinned, parse_pair_qr_uri},
+        discovery::InMemoryDiscoveryBackend,
+        HostControlContract, HostControlError, NoopRouteLease, PreparedRoute, RouteKind,
+    };
+    use linkpulse_proto::{
+        BusStreamKind, CandidateType, ConnectionCandidate, ControlMessage, EngineOtpTicket,
+        HostRuntimeStatus, LinkPulsePermission, PairedEngineClient, PermissionKind,
+        DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
+    };
+    use std::sync::RwLock as StdRwLock;
+
+    struct DeferredMediaSpkiHostControl {
+        media_spki: StdRwLock<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostControlContract for DeferredMediaSpkiHostControl {
+        async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+            let spki = self.media_spki.read().unwrap().clone();
+            let mut st = HostRuntimeStatus::unsupported("split-cert test");
+            st.allow_remote = true;
+            st.engine_installed = true;
+            st.engine_running = spki.is_some();
+            st.host_spki_sha256 = spki;
+            // Deliberately leave capabilities.media_spki_sha256 = None (matching macOS gate.rs).
+            st.capabilities.media_spki_sha256 = None;
+            Ok(st)
+        }
+        async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+        async fn set_allow_remote(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+            self.status().await
+        }
+        async fn issue_engine_otp(&self, _client_name: &str) -> Result<EngineOtpTicket, HostControlError> {
+            Err(HostControlError::Unsupported)
+        }
+        async fn submit_engine_pin(&self, _pin: &str, _client_name: &str) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+            Ok(Vec::new())
+        }
+        async fn update_client_permission(
+            &self,
+            _uuid: &str,
+            _perm: LinkPulsePermission,
+            _always_vdisp: bool,
+        ) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn send_sas(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn open_permission_settings(&self, _kind: PermissionKind) -> Result<(), HostControlError> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<(), HostControlError> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("lp-split-cert-e2e-{}", Uuid::new_v4()));
+    let bus_tls_id = generate_self_signed_identity("host-split", &["127.0.0.1", "localhost"])
+        .expect("generate bus cert");
+    let ctrl_tls_id = generate_self_signed_identity("ctrl-split", &["127.0.0.1", "localhost"])
+        .expect("generate ctrl cert");
+    let bus_spki = bus_tls_id.spki_sha256.clone();
+    let media_spki =
+        "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    assert_ne!(bus_spki, media_spki);
+
+    let disc_backend = Arc::new(InMemoryDiscoveryBackend::new());
+    let host_control = Arc::new(DeferredMediaSpkiHostControl {
+        media_spki: StdRwLock::new(None),
+    });
+
+    let mut cfg = EngineConfig::new(dir.clone());
+    cfg.enable_mdns = false;
+    cfg.enable_udp_discovery = false;
+    cfg.lan_ctrl_port = 0;
+    cfg.discovery_backend = Some(Arc::clone(&disc_backend) as Arc<dyn linkpulse_core::LanBrowserBackend>);
+    cfg.lan_pair_tls_identity = Some(bus_tls_id.clone());
+    cfg.host_control = Arc::clone(&host_control) as Arc<dyn HostControlContract>;
+
+    let engine = LinkPulseEngine::start_with_store(cfg, Arc::new(MemoryCredentialStore::default()))
+        .await
+        .expect("start split-cert engine");
+    let ctrl_port = engine.lan_ctrl_port().expect("lan ctrl port");
+
+    // Simulate async host_control.probe() finishing AFTER startup with distinct :48184 media SPKI.
+    *host_control.media_spki.write().unwrap() = Some(media_spki.clone());
+    let live_status = host_control.status().await.expect("live status");
+    engine.apply_host_runtime_status(&live_status);
+
+    // 1. mDNS announcement `fp` MUST stay anchored to `:48191` bus_spki (NOT overwritten with media_spki)!
+    let announced = disc_backend
+        .last_announcement()
+        .expect("recorded announcement");
+    assert_eq!(
+        announced.host_spki_sha256.as_deref(),
+        Some(bus_spki.as_str()),
+        "mDNS fp must remain anchored to :48191 TLS bus SPKI on split-cert hosts"
+    );
+
+    // 2. QR URI `fp` MUST match bus_spki.
+    let ticket = engine
+        .create_lan_trust_code(PermissionPreset::FullControl)
+        .expect("create trust code");
+    let parsed_qr = parse_pair_qr_uri(&ticket.qr_uri).expect("parse QR");
+    assert_eq!(parsed_qr.host_spki_sha256, bus_spki);
+
+    // 3. Pinned GET /lp/v1/info MUST return bus_spki in host_spki_sha256 and media_spki in capabilities.media_spki_sha256.
+    let banner = fetch_lan_host_banner_pinned("127.0.0.1", ctrl_port, &bus_spki)
+        .await
+        .expect("fetch pinned banner");
+    assert_eq!(banner.host_spki_sha256, bus_spki);
+    assert_eq!(
+        banner.capabilities.media_spki_sha256.as_deref(),
+        Some(media_spki.as_str())
+    );
+
+    // 4. Unified :48191 BusClient Hello MUST also carry live capabilities.media_spki_sha256!
+    let route = PreparedRoute {
+        dial_host: "127.0.0.1".to_string(),
+        stream_http_port: DEFAULT_LINKPULSE_HTTP_PORT,
+        stream_https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
+        lan_ctrl_port: ctrl_port,
+        kind: RouteKind::LanDirect,
+        is_remote: false,
+        mtu_packet_size: 1392,
+        candidate: ConnectionCandidate {
+            candidate_type: CandidateType::LanIpv4,
+            addr: format!("127.0.0.1:{ctrl_port}"),
+            priority: 100,
+        },
+        transport_name: "lan-direct-test",
+        lease: Box::new(NoopRouteLease),
+    };
+    let bus_client = BusClient::connect_pinned(&route, &ctrl_tls_id, &bus_spki)
+        .await
+        .expect("connect unified :48191 bus client");
+    let mut control = bus_client
+        .open_stream(BusStreamKind::Control)
+        .await
+        .expect("open control stream");
+    let hello = bus_client
+        .hello(&mut control, linkpulse_proto::HostCapabilities::default())
+        .await
+        .expect("receive bus Hello");
+    match hello {
+        ControlMessage::Hello {
+            spki_sha256,
+            capabilities,
+            ..
+        } => {
+            assert_eq!(spki_sha256, bus_spki);
+            assert_eq!(
+                capabilities.media_spki_sha256.as_deref(),
+                Some(media_spki.as_str()),
+                "unified :48191 Bus Hello must reflect live media_spki_sha256 updated after probe"
+            );
+        }
+        other => panic!("expected ControlMessage::Hello, got {other:?}"),
+    }
+
+    engine.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

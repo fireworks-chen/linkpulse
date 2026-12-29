@@ -4558,6 +4558,7 @@ async fn n10_relay_endpoint_origin_pinning_blocks_untrusted_downgrade_and_relati
             name: "Host N10".to_string(),
             os: DeviceOs::Windows,
             spki_sha256: host_tls_spki.clone(),
+            media_spki_sha256: None,
             origin: linkpulse_core::TrustOrigin::LanInteractive,
             last_known_addr: None,
             stream_http_port: Some(48189),

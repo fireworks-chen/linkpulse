@@ -455,6 +455,7 @@ impl TestHostBus {
             name: "Pinned Test Host".to_string(),
             os: DeviceOs::Windows,
             spki_sha256: self.host_identity.spki_sha256.clone(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanOtpQr,
             last_known_addr: Some(self.addr()),
             stream_http_port: Some(self.stream_http_port),

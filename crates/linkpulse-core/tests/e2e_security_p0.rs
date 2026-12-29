@@ -3382,6 +3382,7 @@ async fn i14_authenticated_engine_auto_attaches_control_server_relay_fallback() 
             name: "Remote Relay Host".to_string(),
             os: DeviceOs::Windows,
             spki_sha256: host_spki.to_string(),
+            media_spki_sha256: None,
             origin: TrustOrigin::LanInteractive,
             last_known_addr: None,
             stream_http_port: Some(48189),

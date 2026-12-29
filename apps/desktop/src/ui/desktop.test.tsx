@@ -112,7 +112,12 @@ vi.mock("@pikoloo/darwin-ui", () => {
 import { AlertProvider, OverlayProvider, ToastProvider, TooltipProvider } from "@pikoloo/darwin-ui";
 
 import { App, buildAssistRedeemRequest, redeemAssistCodeWithStore } from "../App";
-import { isSendFloatWindow, RootEntry } from "../main";
+import { isHostControlledWindow, isSendFloatWindow, RootEntry } from "../main";
+import {
+  formatElapsedDuration,
+  HostControlledBar,
+  parseHostControlledFromUrl,
+} from "./HostControlledBar";
 import { DesktopLogin } from "../components/DesktopLogin";
 import { DiagnosticBanner } from "../components/DiagnosticBanner";
 import { LanPairAddDialog } from "../components/LanPairAddDialog";
@@ -1732,6 +1737,108 @@ describe("C12 regression: App.tsx assist redeem never substitutes local host_spk
     // Static guard: App.tsx code must NEVER read `.host_spki_sha256`.
     const appSource = PRODUCTION_DESKTOP_SOURCES["../App.tsx"];
     expect(appSource).not.toMatch(/\.host_spki_sha256\b/);
+
+    store.dispose();
+  });
+});
+
+describe("Controlled-host visual effects: HostControlledBar, AppShell blue card, and DeviceDetailPage banner", () => {
+  it("mounts <HostControlledBar /> on ?window=host-controlled and formats elapsed duration cleanly", () => {
+    expect(isHostControlledWindow("?window=host-controlled&count=1&name=Mac")).toBe(true);
+    expect(isHostControlledWindow("?window=send-float")).toBe(false);
+    expect(isHostControlledWindow("")).toBe(false);
+
+    expect(formatElapsedDuration(1_000, 3_665_000)).toBe("01:01:04");
+    expect(formatElapsedDuration(null, 5_000)).toBe("00:00:00");
+
+    const parsed = parseHostControlledFromUrl(
+      "?window=host-controlled&count=1&name=fireworksdeMacBook-Air&view_only=0&started_at=1000"
+    );
+    expect(parsed.active_sessions).toBe(1);
+    expect(parsed.controllers[0]?.name).toBe("fireworksdeMacBook-Air");
+    expect(parsed.controllers[0]?.view_only).toBe(false);
+
+    const html = renderToStaticMarkup(
+      RootEntry({
+        search:
+          "?window=host-controlled&count=1&name=fireworksdeMacBook-Air&view_only=0&started_at=1000",
+      })
+    );
+    expect(html).toContain('data-testid="host-controlled-bar"');
+    expect(html).toContain("fireworksdeMacBook-Air 正在控制此电脑");
+    expect(html).toContain("断开");
+
+    const multiHtml = renderToStaticMarkup(
+      createElement(HostControlledBar as (props: { initialSnapshot: { active_sessions: number; controllers: Array<{ uuid: string; name: string; view_only: boolean }>; started_at_ms: number } }) => ReactElement, {
+        initialSnapshot: {
+          active_sessions: 2,
+          controllers: [
+            { uuid: "u1", name: "MacBook-Air", view_only: false },
+            { uuid: "u2", name: "iPad Pro", view_only: true },
+          ],
+          started_at_ms: Date.now() - 65_000,
+        },
+      })
+    );
+    expect(multiHtml).toContain("当前有 2 台设备正在控制此电脑");
+  });
+
+  it("renders UU blue sidebar 本机被控中 card in AppShell and 被控中 banner on local DeviceDetailPage when hosted", async () => {
+    const localDevice: MockDevice = {
+      id: "local-win-pc",
+      deviceCode: "641 730 578",
+      os: "windows",
+      category: "computer",
+      name: "FIREWORKS",
+      online: true,
+      isLocal: true,
+      ip: "192.168.5.10",
+      resolution: "3840x2160",
+      lastSeen: "在线",
+      systemVersion: "Windows 11",
+    };
+
+    const { bridge } = createMockBridge({
+      fetchHostStatus: vi.fn(async () => makeHostStatus({ active_sessions: 1 })),
+      fetchLocalHostState: vi.fn(async () => ({
+        ...DEFAULT_LOCAL_HOST,
+        device_id: "local-win-pc",
+        device_name: "FIREWORKS",
+        active_sessions: 1,
+      })),
+    });
+    const store = createDesktopStore({ bridge });
+    await store.hydrate();
+
+    const ui = makeUiContext({
+      hostStatusState: makeHostStatus({ active_sessions: 1 }),
+      trustedClientsState: [],
+      hostControlledPeers: [
+        { uuid: "mac-ctrl-1", name: "fireworksdeMacBook-Air", view_only: false, os: "macos" },
+      ],
+      hostControlledSinceMs: Date.now() - 12_000,
+    });
+    const nav = makeNav({
+      devices: [localDevice],
+      route: { kind: "device", deviceId: "local-win-pc" },
+    });
+
+    const shellHtml = renderWithProviders(
+      createElement(AppShell, {
+        nav,
+        store,
+        children: createElement(DeviceDetailPage, { nav, device: localDevice }),
+      }),
+      ui
+    );
+
+    expect(shellHtml).toContain('data-testid="sidebar-host-controlled-card"');
+    expect(shellHtml).toContain("本机被控中");
+    expect(shellHtml).toContain("当前有 1 台设备正在控制此电脑");
+    expect(shellHtml).toContain('data-testid="local-host-controlled-banner"');
+    expect(shellHtml).toContain("被控中");
+    expect(shellHtml).toContain("断开所有远控");
+    expect(shellHtml).not.toContain("mac-ctrl-1");
 
     store.dispose();
   });

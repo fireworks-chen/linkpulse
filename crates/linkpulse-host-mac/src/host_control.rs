@@ -480,8 +480,9 @@ async fn ensure_runtime_monitor_running_inner(inner: &Arc<MacHostInner>, initial
                                             || p.audio_degraded != snap.audio_degraded
                                             || p.audio_state != snap.audio_state
                                             || p.view_only_enforced != snap.view_only_enforced
+                                            || p.active_sessions != snap.active_sessions
                                     })
-                                    .unwrap_or(false);
+                                    .unwrap_or(snap.active_sessions > 0);
                                 st.last_health = Some(snap.clone());
                                 is_diff
                             };
@@ -1041,13 +1042,14 @@ async fn build_live_status_with_display(
         false
     };
 
-    let capabilities = build_apple_silicon_capabilities_with_display(
+    let mut capabilities = build_apple_silicon_capabilities_with_display(
         hw,
         display_mode,
         support_level,
         audio_mode,
         vd_cap,
     );
+    capabilities.media_spki_sha256 = host_spki_sha256.clone();
 
     HostRuntimeStatus {
         contract_version: HOST_CONTRACT_VERSION,
