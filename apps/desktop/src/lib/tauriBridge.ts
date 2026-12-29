@@ -21,6 +21,7 @@ import {
   type DeviceInfo,
   type DeviceRemarkRecord,
   type DeviceRemarkRequest,
+  type HostControlledSnapshot,
   type HostRuntimeStatus,
   type LanPairDecision,
   type LanPairIncomingEvent,
@@ -128,7 +129,7 @@ export type DesktopPrefsUpdatePatch = Partial<DesktopPreferences> & {
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
 
-/** All 33 existing Tauri commands registered in `apps/desktop/src-tauri/src/lib.rs`. */
+/** All 34 existing Tauri commands registered in `apps/desktop/src-tauri/src/lib.rs`. */
 export const EXISTING_TAURI_COMMANDS = [
   "get_auth_state",
   "set_server_url",
@@ -143,6 +144,7 @@ export const EXISTING_TAURI_COMMANDS = [
   "get_local_host_state",
   "set_allow_remote",
   "get_host_status",
+  "get_host_controlled_state",
   "recheck_host",
   "list_trusted_clients",
   "update_client_permission",
@@ -211,7 +213,7 @@ export const V3_TAURI_COMMANDS = [
   "client_lock_now",
 ] as const;
 
-/** All 9 real engine events emitted by the desktop Rust backend. */
+/** All 10 real engine events emitted by the desktop Rust backend. */
 export const ENGINE_EVENT_NAMES = [
   "linkpulse://devices-updated",
   "linkpulse://host-state-updated",
@@ -220,6 +222,7 @@ export const ENGINE_EVENT_NAMES = [
   "linkpulse://session-status",
   "linkpulse://session-ended",
   "linkpulse://host-runtime-status",
+  "linkpulse://host-controlled-state",
   "linkpulse://host-notice",
   "linkpulse://lan-pair-incoming",
 ] as const;
@@ -988,6 +991,17 @@ export async function fetchHostStatus(): Promise<HostRuntimeStatus> {
     return { ...browserHostStatus };
   }
   return invokeTauriCommand<HostRuntimeStatus>("get_host_status");
+}
+
+export async function getHostControlledState(): Promise<HostControlledSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      active_sessions: browserHostStatus.active_sessions,
+      controllers: [],
+      started_at_ms: null,
+    };
+  }
+  return invokeTauriCommand<HostControlledSnapshot>("get_host_controlled_state");
 }
 
 export async function recheckHost(): Promise<HostRuntimeStatus> {
@@ -2043,7 +2057,7 @@ export async function clientLockNow(): Promise<ClientLockStatus> {
 }
 
 // ---------------------------------------------------------------------------
-// Real-Time Engine Event Subscription (All 9 Events with Guaranteed Cleanup)
+// Real-Time Engine Event Subscription (All 10 Events with Guaranteed Cleanup)
 // ---------------------------------------------------------------------------
 
 export interface EngineEventHandlers {
@@ -2054,6 +2068,7 @@ export interface EngineEventHandlers {
   onSessionStatus?: (payload: SessionStatusEvent) => void;
   onSessionEnded?: (payload: SessionEndedEvent) => void;
   onHostRuntimeStatus?: (status: HostRuntimeStatus) => void;
+  onHostControlledState?: (snapshot: HostControlledSnapshot) => void;
   onHostNotice?: (message: string) => void;
   onLanPairIncoming?: (request: LanPairIncomingEvent) => void;
 }
@@ -2086,6 +2101,9 @@ export async function subscribeEngineEvents(
     }),
     listen<HostRuntimeStatus>("linkpulse://host-runtime-status", (event) => {
       handlers.onHostRuntimeStatus?.(event.payload);
+    }),
+    listen<HostControlledSnapshot>("linkpulse://host-controlled-state", (event) => {
+      handlers.onHostControlledState?.(event.payload);
     }),
     listen<string>("linkpulse://host-notice", (event) => {
       handlers.onHostNotice?.(event.payload);
@@ -2143,6 +2161,7 @@ export interface DesktopBridge {
   fetchLocalHostState: typeof fetchLocalHostState;
   updateAllowRemote: typeof updateAllowRemote;
   fetchHostStatus: typeof fetchHostStatus;
+  getHostControlledState?: typeof getHostControlledState;
   recheckHost: typeof recheckHost;
   listTrustedClients: typeof listTrustedClients;
   updateClientPermission: typeof updateClientPermission;
@@ -2219,6 +2238,7 @@ export const tauriBridge: DesktopBridge = {
   fetchLocalHostState,
   updateAllowRemote,
   fetchHostStatus,
+  getHostControlledState,
   recheckHost,
   listTrustedClients,
   updateClientPermission,

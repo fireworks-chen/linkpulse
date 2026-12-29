@@ -29,6 +29,7 @@ import {
   type DeviceInfo,
   type DiagnosticNotice,
   type HostCapabilities,
+  type HostControlledSnapshot,
   type HostRuntimeStatus,
   type LanPairDecision,
   type LanPairIncomingEvent,
@@ -61,6 +62,11 @@ import type {
 
 const MAX_NOTICES = 20;
 const MAX_TRACKED_KEYS = 512;
+const DEFAULT_HOST_CONTROLLED: HostControlledSnapshot = {
+  active_sessions: 0,
+  controllers: [],
+  started_at_ms: null,
+};
 
 function allowGate(): FeatureGate {
   return { enabled: true, reason: null };
@@ -573,6 +579,8 @@ function createInitialSnapshot(runtime: "tauri" | "browser_preview"): DesktopSto
     devices: [],
     localHost: { ...DEFAULT_LOCAL_HOST },
     hostRuntimeStatus: null,
+    hostControlled: { ...DEFAULT_HOST_CONTROLLED },
+    hostControlledAuthoritative: false,
     trustedHosts: [],
     trustedClients: [],
     activeSession: null,
@@ -678,6 +686,9 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
   let devicesFetchEpoch = 0;
   let favoritesFetchEpoch = 0;
   let remarksFetchEpoch = 0;
+  let hostControlledEventEpoch = 0;
+  let hostRuntimeStatusEventEpoch = 0;
+  let localHostEventEpoch = 0;
 
   // Session event sequencing & deduplication state
   let activeBackendAttemptId: string | null = null;
@@ -1028,6 +1039,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
       setState((prev) => ({ ...prev, devices }));
     },
     onHostStateUpdated: (localHost: LocalHostState) => {
+      localHostEventEpoch += 1;
       setState((prev) => ({ ...prev, localHost }));
     },
     onConnectionStateChanged: (connectionState: ConnectionState) => {
@@ -1055,7 +1067,47 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
       handleSessionEnded(payload);
     },
     onHostRuntimeStatus: (hostRuntimeStatus: HostRuntimeStatus) => {
+      hostRuntimeStatusEventEpoch += 1;
       setState((prev) => ({ ...prev, hostRuntimeStatus }));
+    },
+    onHostControlledState: (hostControlled: HostControlledSnapshot) => {
+      hostControlledEventEpoch += 1;
+      const normalized: HostControlledSnapshot = hostControlled
+        ? {
+            active_sessions: Math.max(0, hostControlled.active_sessions ?? 0),
+            controllers: Array.isArray(hostControlled.controllers)
+              ? hostControlled.controllers
+              : [],
+            started_at_ms:
+              (hostControlled.active_sessions ?? 0) > 0
+                ? hostControlled.started_at_ms ?? null
+                : null,
+          }
+        : { ...DEFAULT_HOST_CONTROLLED };
+      setState((prev) => {
+        const isZero = normalized.active_sessions === 0;
+        const nextLocalHost =
+          prev.localHost.active_sessions !== normalized.active_sessions
+            ? { ...prev.localHost, active_sessions: normalized.active_sessions }
+            : prev.localHost;
+        const nextHostRuntimeStatus =
+          prev.hostRuntimeStatus &&
+          prev.hostRuntimeStatus.active_sessions !== normalized.active_sessions
+            ? { ...prev.hostRuntimeStatus, active_sessions: normalized.active_sessions }
+            : prev.hostRuntimeStatus;
+        const nextTrustedClients =
+          isZero && prev.trustedClients.some((c) => c.connected)
+            ? prev.trustedClients.map((c) => (c.connected ? { ...c, connected: false } : c))
+            : prev.trustedClients;
+        return {
+          ...prev,
+          hostControlled: normalized,
+          hostControlledAuthoritative: true,
+          localHost: nextLocalHost,
+          hostRuntimeStatus: nextHostRuntimeStatus,
+          trustedClients: nextTrustedClients,
+        };
+      });
     },
     onHostNotice: (message: string) => {
       setState((prev) => ({
@@ -1276,6 +1328,9 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
       const myFavEpoch = favoritesFetchEpoch;
       remarksFetchEpoch += 1;
       const myRemarksEpoch = remarksFetchEpoch;
+      const capturedHostControlledEpoch = hostControlledEventEpoch;
+      const capturedHostRuntimeStatusEpoch = hostRuntimeStatusEventEpoch;
+      const capturedLocalHostEpoch = localHostEventEpoch;
 
       const [
         authPolicy,
@@ -1283,6 +1338,7 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         devices,
         localHost,
         hostRuntimeStatus,
+        hostControlledSnap,
         trustedHosts,
         trustedClients,
         activeSession,
@@ -1292,6 +1348,9 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
         bridge.fetchDevices(),
         bridge.fetchLocalHostState(),
         bridge.fetchHostStatus().catch(() => null),
+        bridge.getHostControlledState
+          ? bridge.getHostControlledState().catch(() => null)
+          : Promise.resolve(null),
         bridge.listTrustedHosts(),
         bridge.listTrustedClients().catch(() => []),
         bridge.getActiveSession().catch(() => null),
@@ -1366,58 +1425,101 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
             }
           : snapshot.clientLock;
 
-      setState((prev) => ({
-        ...prev,
-        runtime: bridge.isTauriRuntime() ? "tauri" : "browser_preview",
-        hydrated: true,
-        loading: false,
-        auth,
-        authPolicy,
-        qualityPreset,
-        devices: myDevicesEpoch === devicesFetchEpoch ? devices : prev.devices,
-        localHost,
-        hostRuntimeStatus,
-        trustedHosts,
-        trustedClients,
-        activeSession,
-        assistIdentity: assistRes.ok
-          ? assistRes.value
-          : accountChanged
-            ? null
-            : prev.assistIdentity,
-        favorites:
-          myFavEpoch === favoritesFetchEpoch
-            ? favRes.ok
-              ? favRes.value
-              : accountChanged
-                ? []
-                : prev.favorites
-            : prev.favorites,
-        deviceRemarks:
-          myRemarksEpoch === remarksFetchEpoch
-            ? remarkRes.ok
-              ? remarkRes.value
-              : accountChanged
-                ? {}
-                : prev.deviceRemarks
-            : prev.deviceRemarks,
-        desktopPrefs: prefsRes.ok ? prefsRes.value : prev.desktopPrefs,
-        controllerToolConsent:
-          prefsRes.ok && prefsRes.value?.controller_tool_permissions
-            ? normalizeControllerToolConsentMap(prefsRes.value.controller_tool_permissions) ??
-              prev.controllerToolConsent
-            : prev.controllerToolConsent,
-        clientLock: nextClientLock,
-        unavailableCommands: Array.from(unavailable),
-        notices: lockReadFailedUnexpectedly
-          ? appendNotice(
-              prev.notices,
-              "error",
-              "本地客户端锁定文件损坏",
-              lockRes.error.message || "本地客户端锁定文件损坏，已按安全策略保持锁定"
-            )
-          : prev.notices,
-      }));
+      setState((prev) => {
+        const hostControlledFresh = capturedHostControlledEpoch === hostControlledEventEpoch;
+        const nextHostControlled: HostControlledSnapshot =
+          hostControlledFresh && hostControlledSnap
+            ? {
+                active_sessions: Math.max(0, hostControlledSnap.active_sessions ?? 0),
+                controllers: Array.isArray(hostControlledSnap.controllers)
+                  ? hostControlledSnap.controllers
+                  : [],
+                started_at_ms:
+                  (hostControlledSnap.active_sessions ?? 0) > 0
+                    ? hostControlledSnap.started_at_ms ?? null
+                    : null,
+              }
+            : prev.hostControlled;
+        const nextHostControlledAuthoritative =
+          (hostControlledFresh && hostControlledSnap !== null) ||
+          prev.hostControlledAuthoritative;
+
+        // Guard related host-session hydration fields so stale pre-disconnect hydrate responses
+        // cannot resurrect `active_sessions > 0` or `connected: true` after a newer push arrived.
+        const nextLocalHost =
+          capturedLocalHostEpoch !== localHostEventEpoch
+            ? prev.localHost
+            : nextHostControlledAuthoritative
+              ? { ...localHost, active_sessions: nextHostControlled.active_sessions }
+              : localHost;
+
+        const nextHostRuntimeStatus =
+          capturedHostRuntimeStatusEpoch !== hostRuntimeStatusEventEpoch
+            ? prev.hostRuntimeStatus
+            : hostRuntimeStatus && nextHostControlledAuthoritative
+              ? { ...hostRuntimeStatus, active_sessions: nextHostControlled.active_sessions }
+              : hostRuntimeStatus;
+
+        const nextTrustedClients =
+          nextHostControlledAuthoritative && nextHostControlled.active_sessions === 0
+            ? trustedClients.map((c) => (c.connected ? { ...c, connected: false } : c))
+            : trustedClients;
+
+        return {
+          ...prev,
+          runtime: bridge.isTauriRuntime() ? "tauri" : "browser_preview",
+          hydrated: true,
+          loading: false,
+          auth,
+          authPolicy,
+          qualityPreset,
+          devices: myDevicesEpoch === devicesFetchEpoch ? devices : prev.devices,
+          localHost: nextLocalHost,
+          hostRuntimeStatus: nextHostRuntimeStatus,
+          hostControlled: nextHostControlled,
+          hostControlledAuthoritative: nextHostControlledAuthoritative,
+          trustedHosts,
+          trustedClients: nextTrustedClients,
+          activeSession,
+          assistIdentity: assistRes.ok
+            ? assistRes.value
+            : accountChanged
+              ? null
+              : prev.assistIdentity,
+          favorites:
+            myFavEpoch === favoritesFetchEpoch
+              ? favRes.ok
+                ? favRes.value
+                : accountChanged
+                  ? []
+                  : prev.favorites
+              : prev.favorites,
+          deviceRemarks:
+            myRemarksEpoch === remarksFetchEpoch
+              ? remarkRes.ok
+                ? remarkRes.value
+                : accountChanged
+                  ? {}
+                  : prev.deviceRemarks
+              : prev.deviceRemarks,
+          desktopPrefs: prefsRes.ok ? prefsRes.value : prev.desktopPrefs,
+          controllerToolConsent:
+            prefsRes.ok && prefsRes.value?.controller_tool_permissions
+              ? normalizeControllerToolConsentMap(prefsRes.value.controller_tool_permissions) ??
+                prev.controllerToolConsent
+              : prev.controllerToolConsent,
+          clientLock: nextClientLock,
+          unavailableCommands: Array.from(unavailable),
+          notices: lockReadFailedUnexpectedly
+            ? appendNotice(
+                prev.notices,
+                "error",
+                "本地客户端锁定文件损坏",
+                lockRes.error.message || "本地客户端锁定文件损坏，已按安全策略保持锁定"
+              )
+            : prev.notices,
+        };
+      });
     } catch (err) {
       const message = formatErrorMessage(err);
       if (isClientLockedError(err)) {
@@ -1479,6 +1581,9 @@ export function createDesktopStore(deps: DesktopStoreDeps = {}): DesktopStore {
     devicesFetchEpoch += 1;
     favoritesFetchEpoch += 1;
     remarksFetchEpoch += 1;
+    hostControlledEventEpoch += 1;
+    hostRuntimeStatusEventEpoch += 1;
+    localHostEventEpoch += 1;
     activeConnectEpoch = null;
     releaseEngineListeners();
   };
@@ -2201,29 +2306,34 @@ export function useDesktopSelector<T>(
 }
 
 /**
- * Mounts real Tauri event listeners + initial hydration and guarantees 100% listener cleanup on unmount.
+ * Mounts real Tauri event listeners BEFORE initial hydration and guarantees 100% listener cleanup
+ * on unmount, preventing live disconnect events from racing ahead of subscription registration.
  */
 export function useDesktopStoreLifecycle(store: DesktopStore = desktopStore): void {
   useEffect(() => {
     let cancelled = false;
     let stopEvents: (() => void) | null = null;
 
-    void store
-      .start()
-      .then((unlisten) => {
+    const boot = async () => {
+      try {
+        const unlisten = await store.start();
         if (cancelled) {
           unlisten();
-        } else {
-          stopEvents = unlisten;
+          return;
         }
-      })
-      .catch(() => {
+        stopEvents = unlisten;
+      } catch {
         // Subscription failures are surfaced cleanly without crashing mount.
-      });
+      }
+      if (cancelled) return;
+      try {
+        await store.hydrate();
+      } catch {
+        // Hydration failures are recorded in store.lastError / notices.
+      }
+    };
 
-    void store.hydrate().catch(() => {
-      // Hydration failures are recorded in store.lastError / notices.
-    });
+    void boot();
 
     return () => {
       cancelled = true;

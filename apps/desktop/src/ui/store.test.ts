@@ -209,6 +209,11 @@ function createMockBridge(overrides: Partial<DesktopBridge> = {}) {
       summary: "ready",
       updated_at: "2026-12-27T00:00:00.000Z",
     })),
+    getHostControlledState: vi.fn(async () => ({
+      active_sessions: 0,
+      controllers: [],
+      started_at_ms: null,
+    })),
     recheckHost: vi.fn(),
     listTrustedClients: vi.fn(async () => []),
     updateClientPermission: vi.fn(),
@@ -929,13 +934,15 @@ describe("DesktopStore cancellation, re-entrancy races, and listener cleanup", (
   });
 });
 
-describe("TauriBridge 33+ commands, strict Tauri runtime semantics, and stream negotiation", () => {
-  it("freezes all 33 existing Tauri commands and all 9 engine event names", () => {
-    expect(EXISTING_TAURI_COMMANDS).toHaveLength(33);
+describe("TauriBridge 34+ commands, strict Tauri runtime semantics, and stream negotiation", () => {
+  it("freezes all 34 existing Tauri commands and all 10 engine event names", () => {
+    expect(EXISTING_TAURI_COMMANDS).toHaveLength(34);
     expect(EXISTING_TAURI_COMMANDS).toContain("confirm_qr_login");
     expect(EXISTING_TAURI_COMMANDS).toContain("send_host_sas");
     expect(EXISTING_TAURI_COMMANDS).toContain("get_active_session");
-    expect(ENGINE_EVENT_NAMES).toHaveLength(9);
+    expect(EXISTING_TAURI_COMMANDS).toContain("get_host_controlled_state");
+    expect(ENGINE_EVENT_NAMES).toHaveLength(10);
+    expect(ENGINE_EVENT_NAMES).toContain("linkpulse://host-controlled-state");
   });
 
   it("invokes confirm_qr_login, send_host_sas, and get_active_session with exact IPC names in Tauri runtime", async () => {
@@ -1037,7 +1044,7 @@ describe("TauriBridge 33+ commands, strict Tauri runtime semantics, and stream n
       })
     ).rejects.toThrow("event registration failed");
 
-    expect(createdUnlisteners.length).toBe(8);
+    expect(createdUnlisteners.length).toBe(9);
     for (const fn of createdUnlisteners) {
       expect(fn).toHaveBeenCalledTimes(1);
     }
@@ -1057,9 +1064,9 @@ describe("TauriBridge 33+ commands, strict Tauri runtime semantics, and stream n
     expect(html).toBe("<div>tauri:same_account_preferred:0</div>");
   });
 
-  it("registers all 9 listeners via @tauri-apps/api/event and releases every single one on cleanup", async () => {
+  it("registers all 10 listeners via @tauri-apps/api/event and releases every single one on cleanup", async () => {
     setTauriWindowMock(true);
-    const unlisteners = Array.from({ length: 9 }, () => vi.fn());
+    const unlisteners = Array.from({ length: 10 }, () => vi.fn());
     let idx = 0;
     listenMock.mockImplementation(async () => unlisteners[idx++]);
 
@@ -1071,11 +1078,12 @@ describe("TauriBridge 33+ commands, strict Tauri runtime semantics, and stream n
       onSessionStatus: vi.fn(),
       onSessionEnded: vi.fn(),
       onHostRuntimeStatus: vi.fn(),
+      onHostControlledState: vi.fn(),
       onHostNotice: vi.fn(),
       onLanPairIncoming: vi.fn(),
     });
 
-    expect(listenMock).toHaveBeenCalledTimes(9);
+    expect(listenMock).toHaveBeenCalledTimes(10);
     const registeredNames = listenMock.mock.calls.map((call) => call[0]);
     expect(registeredNames).toEqual([...ENGINE_EVENT_NAMES]);
 
@@ -2133,5 +2141,95 @@ describe("C12 assist redeem controller SPKI isolation (never substituting host_s
     expect(ticketResp.grant.controller_spki_sha256).not.toBe(previewHostStatus.host_spki_sha256);
     expect(ticketResp.grant.allowed_permissions).toEqual(SESSION_PERMISSION_CONTROL_ONLY);
     expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale hydrate getHostControlledState response and related host slices when a newer disconnect push arrived mid-hydrate", async () => {
+    const staleHydratePull = createDeferred<{
+      active_sessions: number;
+      controllers: Array<{ uuid: string; name: string; view_only: boolean; os: "macos" }>;
+      started_at_ms: number | null;
+    }>();
+
+    const { bridge, getHandlers } = createMockBridge({
+      getHostControlledState: vi.fn(() => staleHydratePull.promise),
+      fetchLocalHostState: vi.fn(async () => ({
+        ...DEFAULT_LOCAL_HOST,
+        active_sessions: 1,
+      })),
+      fetchHostStatus: vi.fn(async () => ({
+        contract_version: 1,
+        support_level: "full_host" as const,
+        allow_remote: true,
+        engine_installed: true,
+        engine_running: true,
+        view_only_enforced: false,
+        active_sessions: 1,
+        host_spki_sha256: "spki-local",
+        degradation: null,
+        missing_permissions: [],
+        capabilities: makeHostCaps(),
+        summary: "stale active during hydrate",
+        updated_at: "2026-12-27T00:00:00.000Z",
+      })),
+      listTrustedClients: vi.fn(async () => [
+        {
+          uuid: "mac-1",
+          name: "fireworksdeMacBook-Air",
+          permission: {
+            view: true,
+            list_apps: true,
+            launch: true,
+            input_mouse: true,
+            input_keyboard: true,
+            input_touch: true,
+            input_pen: true,
+            input_controller: true,
+            clipboard_read: false,
+            clipboard_write: false,
+            file_transfer: false,
+            server_cmd: false,
+          },
+          always_use_virtual_display: false,
+          connected: true,
+          spki_sha256: null,
+          paired_at: null,
+        },
+      ]),
+    });
+    const store = createDesktopStore({ bridge });
+    await store.start();
+
+    const hydratePromise = store.hydrate();
+    // Wait a tick so hydrate has dispatched getHostControlledState
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // While hydrate is in flight, a newer live push arrives with disconnect (0 sessions)
+    getHandlers()?.onHostControlledState?.({
+      active_sessions: 0,
+      controllers: [],
+      started_at_ms: null,
+    });
+
+    // Now the stale hydrate response resolves with old active_sessions = 1 + connected client ->
+    // MUST NOT resurrect hostControlled, localHost, hostRuntimeStatus, or trustedClients[].connected!
+    staleHydratePull.resolve({
+      active_sessions: 1,
+      controllers: [
+        { uuid: "mac-1", name: "fireworksdeMacBook-Air", view_only: false, os: "macos" },
+      ],
+      started_at_ms: 1_700_000_000_000,
+    });
+    await hydratePromise;
+
+    const snap = store.getSnapshot();
+    expect(snap.hostControlledAuthoritative).toBe(true);
+    expect(snap.hostControlled.active_sessions).toBe(0);
+    expect(snap.hostControlled.controllers).toEqual([]);
+    expect(snap.localHost.active_sessions).toBe(0);
+    expect(snap.hostRuntimeStatus?.active_sessions).toBe(0);
+    expect(snap.trustedClients).toHaveLength(1);
+    expect(snap.trustedClients[0]?.connected).toBe(false);
+    store.dispose();
   });
 });

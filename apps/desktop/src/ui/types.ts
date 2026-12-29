@@ -6,6 +6,7 @@ import type {
   DesktopPreferences,
   DeviceInfo,
   DiagnosticNotice,
+  HostControlledSnapshot,
   HostRuntimeStatus,
   LanPairIncomingEvent,
   LocalHostState,
@@ -258,6 +259,9 @@ export interface DesktopStoreSnapshot {
   devices: DeviceInfo[];
   localHost: LocalHostState;
   hostRuntimeStatus: HostRuntimeStatus | null;
+  hostControlled: HostControlledSnapshot;
+  /** True once `hostControlled` is backed by an authoritative push or `get_host_controlled_state` pull. */
+  hostControlledAuthoritative: boolean;
   trustedHosts: TrustedHostRecord[];
   trustedClients: PairedEngineClient[];
   activeSession: NativeSessionDescriptor | null;

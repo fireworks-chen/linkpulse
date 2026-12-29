@@ -356,12 +356,14 @@ pub fn probe_mac_permission_status(
 /// opens the matching macOS System Settings privacy pane.
 ///
 /// When `kinds` is empty, defaults to requesting `[Accessibility, ScreenRecording]`.
-/// Returns `(latest_status, screen_recording_was_requested)`.
+/// Returns `(latest_status, screen_recording_settings_opened)` where the boolean only flips to
+/// `true` once opening System Settings for Screen Recording / System Audio actually succeeds
+/// (preserving any prior `true` value and never firing prematurely on `autoRequestOnOpen`).
 pub fn request_mac_permissions_with_adapter(
     adapter: &dyn MacPlatformAdapter,
     kinds: &[PermissionKind],
     open_settings: bool,
-    previously_prompted_screen_recording: bool,
+    previously_opened_screen_recording_settings: bool,
     min_major_override: Option<u32>,
 ) -> (MacPermissionStatus, bool) {
     let effective_kinds: Vec<PermissionKind> = if kinds.is_empty() {
@@ -376,7 +378,7 @@ pub fn request_mac_permissions_with_adapter(
         dedup
     };
 
-    let mut screen_recording_requested = previously_prompted_screen_recording;
+    let mut screen_recording_settings_opened = previously_opened_screen_recording_settings;
     let mut pane_to_open: Option<PermissionKind> = None;
 
     for &kind in &effective_kinds {
@@ -392,12 +394,6 @@ pub fn request_mac_permissions_with_adapter(
             if pane_to_open.is_none() {
                 pane_to_open = Some(kind);
             }
-            if matches!(
-                kind,
-                PermissionKind::ScreenRecording | PermissionKind::SystemAudio
-            ) {
-                screen_recording_requested = true;
-            }
             let _ = request_permission_with_adapter(adapter, kind);
         }
     }
@@ -405,16 +401,24 @@ pub fn request_mac_permissions_with_adapter(
     if open_settings {
         let target_pane = pane_to_open.or_else(|| effective_kinds.first().copied());
         if let Some(pane) = target_pane {
-            let _ = adapter.open_permission_settings(pane);
+            let opened = adapter.open_permission_settings(pane);
+            if opened
+                && matches!(
+                    pane,
+                    PermissionKind::ScreenRecording | PermissionKind::SystemAudio
+                )
+            {
+                screen_recording_settings_opened = true;
+            }
         }
     }
 
     let status = probe_mac_permission_status_with_adapter(
         adapter,
-        screen_recording_requested,
+        screen_recording_settings_opened,
         min_major_override,
     );
-    (status, screen_recording_requested)
+    (status, screen_recording_settings_opened)
 }
 
 /// Requests macOS TCC permissions against the live host OS and optionally opens System Settings.
@@ -458,6 +462,7 @@ mod tests {
         os_major: u32,
         os_minor: u32,
         os_patch: u32,
+        open_settings_succeeds: AtomicBool,
         opened_panes: Mutex<Vec<PermissionKind>>,
     }
 
@@ -471,6 +476,7 @@ mod tests {
                 os_major: 27,
                 os_minor: 3,
                 os_patch: 1,
+                open_settings_succeeds: AtomicBool::new(true),
                 opened_panes: Mutex::new(Vec::new()),
             }
         }
@@ -513,7 +519,7 @@ mod tests {
         }
         fn open_permission_settings(&self, kind: PermissionKind) -> bool {
             self.opened_panes.lock().unwrap().push(kind);
-            true
+            self.open_settings_succeeds.load(Ordering::Acquire)
         }
         fn is_screen_locked(&self) -> bool {
             false
@@ -746,38 +752,81 @@ mod tests {
         assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 0);
 
         // Empty `kinds` auto-requests BOTH Accessibility and Screen Recording without opening System Settings.
-        let (snap1, sc_prompted) =
+        // Crucially, auto-request on modal open MUST NOT prematurely flip `screen_recording_may_need_restart`!
+        let (snap1, sc_opened1) =
             request_mac_permissions_with_adapter(&missing, &[], false, false, None);
-        assert!(sc_prompted);
-        assert!(snap1.screen_recording_may_need_restart);
+        assert!(!sc_opened1);
+        assert!(!snap1.screen_recording_may_need_restart);
         assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 1);
         assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 1);
         assert!(missing.opened_panes.lock().unwrap().is_empty());
 
-        // Clicking "去开启" on Accessibility triggers request + opens Privacy_Accessibility.
+        // Clicking "去开启" on Accessibility triggers request + opens Privacy_Accessibility (does NOT flip SC restart hint).
         missing.accessibility.store(false, Ordering::Release);
-        let (_, sc_prompted2) = request_mac_permissions_with_adapter(
+        let (snap_ax, sc_opened2) = request_mac_permissions_with_adapter(
             &missing,
             &[PermissionKind::Accessibility],
             true,
-            sc_prompted,
+            sc_opened1,
             None,
         );
-        assert!(sc_prompted2);
+        assert!(!sc_opened2);
+        assert!(!snap_ax.screen_recording_may_need_restart);
         assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             *missing.opened_panes.lock().unwrap(),
             vec![PermissionKind::Accessibility]
         );
 
+        // If opening Screen Recording settings fails, restart hint stays false.
+        missing
+            .open_settings_succeeds
+            .store(false, Ordering::Release);
+        let (snap_sc_fail, sc_opened_fail) = request_mac_permissions_with_adapter(
+            &missing,
+            &[PermissionKind::ScreenRecording],
+            true,
+            sc_opened2,
+            None,
+        );
+        assert!(!sc_opened_fail);
+        assert!(!snap_sc_fail.screen_recording_may_need_restart);
+
+        // Once opening Screen Recording settings succeeds, restart hint flips true and is preserved across subsequent probes.
+        missing.open_settings_succeeds.store(true, Ordering::Release);
+        let (snap_sc_ok, sc_opened3) = request_mac_permissions_with_adapter(
+            &missing,
+            &[PermissionKind::ScreenRecording],
+            true,
+            sc_opened_fail,
+            None,
+        );
+        assert!(sc_opened3);
+        assert!(snap_sc_ok.screen_recording_may_need_restart);
+
+        // Subsequent non-SC open or failed open preserves the prior valid `true` state.
+        missing
+            .open_settings_succeeds
+            .store(false, Ordering::Release);
+        let (snap_preserved, sc_opened4) = request_mac_permissions_with_adapter(
+            &missing,
+            &[PermissionKind::Accessibility],
+            true,
+            sc_opened3,
+            None,
+        );
+        assert!(sc_opened4);
+        assert!(snap_preserved.screen_recording_may_need_restart);
+
         // Once both are granted, auto-request skips OS prompts and clears restart hint.
         missing.accessibility.store(true, Ordering::Release);
         missing.screen_recording.store(true, Ordering::Release);
-        let (snap2, _) =
-            request_mac_permissions_with_adapter(&missing, &[], false, sc_prompted2, None);
+        let (snap2, sc_opened5) =
+            request_mac_permissions_with_adapter(&missing, &[], false, sc_opened4, None);
+        assert!(sc_opened5);
         assert!(snap2.all_required_granted());
         assert!(!snap2.screen_recording_may_need_restart);
-        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 3);
     }
 }

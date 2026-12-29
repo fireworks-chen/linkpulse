@@ -39,10 +39,10 @@ import { isClientLockedError, isTauriRuntime, logoutAccount } from "../lib/tauri
 import { formatElapsedDuration } from "./HostControlledBar";
 import {
   degradationInfo,
-  inferControllerOs,
   isHostControllerOnly,
   Mark,
   OsTile,
+  selectHostControlledSummary,
   Sheet,
   useDesktopUi,
 } from "./OsIcon";
@@ -143,41 +143,30 @@ export function AppShell({
         null;
 
   const computers = nav.devices.filter((d) => d.category === "computer");
-  const connectedControllers = useMemo(() => {
-    const byUuid = new Map<
-      string,
-      { uuid: string; name: string; viewOnly: boolean; os: ReturnType<typeof inferControllerOs> }
-    >();
-    for (const peer of ui.hostControlledPeers ?? []) {
-      byUuid.set(peer.uuid, {
-        uuid: peer.uuid,
-        name: peer.name.trim() || "远程控制端",
-        viewOnly: Boolean(peer.view_only),
-        os: inferControllerOs(peer.name, peer.os),
-      });
-    }
-    for (const client of ui.trustedClientsState) {
-      if (!client.connected) continue;
-      if (!byUuid.has(client.uuid)) {
-        const isViewOnly =
-          Boolean(hostStatus?.view_only_enforced) ||
-          (!client.permission.input_mouse &&
-            !client.permission.input_keyboard &&
-            !client.permission.input_touch);
-        byUuid.set(client.uuid, {
-          uuid: client.uuid,
-          name: client.name.trim() || "远程控制端",
-          viewOnly: isViewOnly,
-          os: inferControllerOs(client.name),
-        });
-      }
-    }
-    return Array.from(byUuid.values());
-  }, [hostStatus?.view_only_enforced, ui.hostControlledPeers, ui.trustedClientsState]);
-
-  const activeHostSessions = Math.max(
-    hostStatus?.active_sessions ?? store.localHost.active_sessions ?? 0,
-    connectedControllers.length
+  const {
+    activeSessions: activeHostSessions,
+    controllers: connectedControllers,
+    startedAtMs: effectiveHostControlledSinceMs,
+  } = useMemo(
+    () =>
+      selectHostControlledSummary({
+        hostControlled: store.hostControlled,
+        hostControlledAuthoritative: store.hostControlledAuthoritative,
+        fallbackPeers: ui.hostControlledPeers,
+        fallbackStartedAtMs: ui.hostControlledSinceMs,
+        trustedClients: ui.trustedClientsState,
+        hostStatus,
+        localHost: store.localHost,
+      }),
+    [
+      hostStatus,
+      store.hostControlled,
+      store.hostControlledAuthoritative,
+      store.localHost,
+      ui.hostControlledPeers,
+      ui.hostControlledSinceMs,
+      ui.trustedClientsState,
+    ]
   );
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -705,7 +694,7 @@ export function AppShell({
                               {client.viewOnly ? "观看模式" : "远程控制"}
                             </span>
                             <span className="mono">
-                              连接时长 {formatElapsedDuration(ui.hostControlledSinceMs, nowMs)}
+                              连接时长 {formatElapsedDuration(effectiveHostControlledSinceMs, nowMs)}
                             </span>
                           </div>
                         </div>
@@ -732,7 +721,7 @@ export function AppShell({
                           {hostStatus?.view_only_enforced ? "观看模式" : "远程控制"}
                         </span>
                         <span className="mono">
-                          连接时长 {formatElapsedDuration(ui.hostControlledSinceMs, nowMs)}
+                          连接时长 {formatElapsedDuration(effectiveHostControlledSinceMs, nowMs)}
                         </span>
                       </div>
                     </div>

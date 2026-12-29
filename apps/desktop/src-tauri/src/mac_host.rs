@@ -32,11 +32,58 @@ pub fn create_host_controller(
     #[cfg(target_os = "macos")]
     {
         use linkpulse_host_mac::{MacHostConfig, MacHostController};
-        use tauri::Emitter;
+        use tauri::Manager;
 
         let handle_for_cb = app_handle.clone();
         let config = MacHostConfig::new(data_dir).with_status_callback(Arc::new(move |status| {
-            let _ = handle_for_cb.emit("linkpulse://host-runtime-status", &status);
+            let handle = handle_for_cb.clone();
+            let tracker = handle
+                .try_state::<Arc<crate::host_controlled::HostControlledTracker>>()
+                .map(|state| Arc::clone(&*state));
+            // Allocate sample generation synchronously at sample creation time (BEFORE spawning
+            // onto the async runtime) so queued callbacks cannot out-rank a newer disconnect/clear.
+            let sample_gen = tracker.as_ref().map(|t| t.begin_generation());
+            tauri::async_runtime::spawn(async move {
+                let clients: Option<&[linkpulse_proto::PairedEngineClient]> =
+                    if !status.allow_remote || !status.engine_running {
+                        Some(&[])
+                    } else {
+                        None
+                    };
+                if let Some(state) = handle.try_state::<crate::DesktopState>() {
+                    let effective_gen =
+                        sample_gen.unwrap_or_else(|| state.host_controlled.begin_generation());
+                    let _ = crate::reconcile_and_broadcast_host_status(
+                        &handle,
+                        &state.engine,
+                        &state.trust_store,
+                        &state.host_controlled,
+                        status,
+                        clients,
+                        effective_gen,
+                        true,
+                        false,
+                    )
+                    .await;
+                } else if let Some(tracker) = tracker {
+                    // Startup window before `app.manage(DesktopState)` finishes: still route
+                    // through the same `HostControlledTracker` with creation-time ordering and
+                    // serialized emission rather than emitting raw status directly.
+                    let effective_gen = sample_gen.unwrap_or_else(|| tracker.begin_generation());
+                    let _ = crate::reconcile_and_broadcast_host_status_opt(
+                        &handle,
+                        None,
+                        None,
+                        &tracker,
+                        status,
+                        clients,
+                        effective_gen,
+                        false,
+                        false,
+                    )
+                    .await;
+                }
+            });
         }));
         Arc::new(MacHostController::new(config))
     }

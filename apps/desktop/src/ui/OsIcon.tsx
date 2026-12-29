@@ -49,10 +49,12 @@ import {
   type DeviceOs,
   type HostCapabilities,
   type HostControlledPeer,
+  type HostControlledSnapshot,
   type HostDegradationCode,
   type HostRuntimeStatus,
   type HostSupportLevel,
   type LinkPulsePermission,
+  type LocalHostState,
   type MacPermissionStatus,
   type PairedEngineClient,
   type PartnerFavorite,
@@ -109,6 +111,94 @@ export function inferControllerOs(
     return "android";
   }
   return "windows";
+}
+
+export interface ConnectedControllerView {
+  uuid: string;
+  name: string;
+  viewOnly: boolean;
+  os: MockOs;
+}
+
+export interface HostControlledSummary {
+  activeSessions: number;
+  controllers: ConnectedControllerView[];
+  startedAtMs: number | null;
+}
+
+/**
+ * Single canonical selector merging `store.hostControlled` (authoritative push/pull snapshot)
+ * with connected `trustedClients` and `hostStatus` for AppShell, DeviceDetailPage, and AllDevicesPage.
+ */
+export function selectHostControlledSummary(params: {
+  hostControlled?: HostControlledSnapshot | null;
+  hostControlledAuthoritative?: boolean;
+  fallbackPeers?: HostControlledPeer[] | null;
+  fallbackStartedAtMs?: number | null;
+  trustedClients?: PairedEngineClient[] | null;
+  hostStatus?: HostRuntimeStatus | null;
+  localHost?: LocalHostState | null;
+}): HostControlledSummary {
+  const snap = params.hostControlled;
+  const authoritative = Boolean(params.hostControlledAuthoritative && snap);
+
+  // Authoritative 0 from `linkpulse://host-controlled-state` or `get_host_controlled_state()`
+  // strictly overrides stale `hostStatus`, `localHost`, `fallbackPeers`, and `trustedClients` so
+  // disconnected banners cannot resurrect from lagging mirrors.
+  if (authoritative && (snap?.active_sessions ?? 0) <= 0) {
+    return { activeSessions: 0, controllers: [], startedAtMs: null };
+  }
+
+  const peers = authoritative
+    ? snap!.controllers
+    : snap && snap.controllers.length > 0
+      ? snap.controllers
+      : params.fallbackPeers ?? [];
+
+  const byUuid = new Map<string, ConnectedControllerView>();
+  for (const peer of peers) {
+    byUuid.set(peer.uuid, {
+      uuid: peer.uuid,
+      name: peer.name.trim() || "远程控制端",
+      viewOnly: Boolean(peer.view_only),
+      os: inferControllerOs(peer.name, peer.os),
+    });
+  }
+  if (!authoritative || byUuid.size === 0) {
+    for (const client of params.trustedClients ?? []) {
+      if (!client.connected) continue;
+      if (!byUuid.has(client.uuid)) {
+        const isViewOnly =
+          Boolean(params.hostStatus?.view_only_enforced) ||
+          (!client.permission.input_mouse &&
+            !client.permission.input_keyboard &&
+            !client.permission.input_touch);
+        byUuid.set(client.uuid, {
+          uuid: client.uuid,
+          name: client.name.trim() || "远程控制端",
+          viewOnly: isViewOnly,
+          os: inferControllerOs(client.name),
+        });
+      }
+    }
+  }
+
+  const controllers = Array.from(byUuid.values());
+  const activeSessions = authoritative
+    ? Math.max(snap!.active_sessions, snap!.controllers.length)
+    : Math.max(
+        snap?.active_sessions ?? 0,
+        params.hostStatus?.active_sessions ?? params.localHost?.active_sessions ?? 0,
+        controllers.length
+      );
+  const startedAtMs =
+    activeSessions > 0
+      ? authoritative
+        ? snap!.started_at_ms ?? null
+        : snap?.started_at_ms ?? params.fallbackStartedAtMs ?? null
+      : null;
+
+  return { activeSessions, controllers, startedAtMs };
 }
 
 export function OsTile({
@@ -995,7 +1085,15 @@ export function HostDiagnosticsPanel() {
 
   const hostStatus = ui.hostStatusState ?? store.hostRuntimeStatus;
   const degradation = degradationInfo(hostStatus?.degradation);
-  const activeSessions = hostStatus?.active_sessions ?? store.localHost.active_sessions;
+  const activeSessions = selectHostControlledSummary({
+    hostControlled: store.hostControlled,
+    hostControlledAuthoritative: store.hostControlledAuthoritative,
+    fallbackPeers: ui.hostControlledPeers,
+    fallbackStartedAtMs: ui.hostControlledSinceMs,
+    trustedClients: ui.trustedClientsState,
+    hostStatus,
+    localHost: store.localHost,
+  }).activeSessions;
   const codecsLabel = hostStatus?.capabilities.codecs.length
     ? hostStatus.capabilities.codecs.map((c) => c.toUpperCase()).join(" / ")
     : "HEVC / H264";

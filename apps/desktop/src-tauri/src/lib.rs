@@ -11,15 +11,16 @@ mod tray_lifecycle;
 #[cfg(target_os = "windows")]
 mod win_host;
 
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -395,7 +396,8 @@ pub(crate) struct DesktopState {
     pub(crate) host_controlled: Arc<host_controlled::HostControlledTracker>,
     #[allow(dead_code)]
     pub(crate) business: Arc<business_commands::BusinessRuntime>,
-    pub(crate) mac_screen_recording_prompted: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    pub(crate) mac_screen_recording_settings_opened: Arc<AtomicBool>,
 }
 
 impl DesktopState {
@@ -843,6 +845,81 @@ async fn apply_allow_remote_change(
     Ok((updated, status))
 }
 
+/// Single authoritative host-status reconciliation & broadcast entrypoint shared across all
+/// commands, background probes, tray disconnects, macOS callbacks, and `EngineEvent` handlers.
+///
+/// Serializes emissions via `host_controlled.lock_emit()` and enforces monotonic sample
+/// generations so older in-flight probes can never resurrect cleared/newer controlled state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_and_broadcast_host_status_opt(
+    app_handle: &AppHandle,
+    engine: Option<&LinkPulseEngine>,
+    trust_store: Option<&TrustStore>,
+    host_controlled: &Arc<host_controlled::HostControlledTracker>,
+    raw_status: HostRuntimeStatus,
+    clients: Option<&[PairedEngineClient]>,
+    sample_gen: u64,
+    apply_to_engine: bool,
+    force_emit: bool,
+) -> Option<HostRuntimeStatus> {
+    let _emit_guard = host_controlled.lock_emit().await;
+    let diff = host_controlled.reconcile_with_generation(
+        sample_gen,
+        raw_status,
+        clients,
+        trust_store,
+        Utc::now().timestamp_millis(),
+    )?;
+    if apply_to_engine && (diff.engine_sync_needed || force_emit) {
+        if let Some(eng) = engine {
+            let _ = eng.apply_host_runtime_status(&diff.effective_status);
+            host_controlled.mark_engine_synced(&diff.effective_status);
+        }
+    }
+    if diff.status_changed || diff.controlled_changed || force_emit {
+        let _ = app_handle.emit("linkpulse://host-runtime-status", &diff.effective_status);
+        host_controlled::sync_host_controlled_ui(app_handle, host_controlled, &diff);
+    }
+    Some(diff.effective_status)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_and_broadcast_host_status(
+    app_handle: &AppHandle,
+    engine: &LinkPulseEngine,
+    trust_store: &TrustStore,
+    host_controlled: &Arc<host_controlled::HostControlledTracker>,
+    raw_status: HostRuntimeStatus,
+    clients: Option<&[PairedEngineClient]>,
+    sample_gen: u64,
+    apply_to_engine: bool,
+    force_emit: bool,
+) -> Option<HostRuntimeStatus> {
+    reconcile_and_broadcast_host_status_opt(
+        app_handle,
+        Some(engine),
+        Some(trust_store),
+        host_controlled,
+        raw_status,
+        clients,
+        sample_gen,
+        apply_to_engine,
+        force_emit,
+    )
+    .await
+}
+
+async fn clear_host_controlled_and_notify(
+    app_handle: &AppHandle,
+    host_controlled: &Arc<host_controlled::HostControlledTracker>,
+) {
+    let _emit_guard = host_controlled.lock_emit().await;
+    let cleared = host_controlled.clear();
+    host_controlled::destroy_host_controlled_window(app_handle);
+    tray_lifecycle::update_tray_controlled_status(app_handle, 0);
+    let _ = app_handle.emit(host_controlled::HOST_CONTROLLED_EVENT_NAME, &cleared);
+}
+
 #[tauri::command]
 async fn set_allow_remote(
     allow: bool,
@@ -850,24 +927,70 @@ async fn set_allow_remote(
     state: State<'_, DesktopState>,
 ) -> Result<LocalHostState, String> {
     state.client_lock.require_unlocked()?;
+    let sample_gen = state.host_controlled.begin_generation();
     match apply_allow_remote_change(&state.engine, allow).await {
         Ok((updated, status)) => {
-            if let Some(status) = status {
-                let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
-            }
             if !allow {
                 clear_hosted_media_sessions(&state.hosted_media_sessions);
                 state
                     .business
                     .send_float
                     .on_session_ended_or_revoked(false, Some(&app_handle));
+                clear_host_controlled_and_notify(&app_handle, &state.host_controlled).await;
+                let post_clear_gen = state.host_controlled.begin_generation();
+                let latest = state.host_control.status().await.ok().or(status);
+                if let Some(st) = latest {
+                    let clients: Option<&[PairedEngineClient]> =
+                        if !st.allow_remote || !st.engine_running {
+                            Some(&[])
+                        } else {
+                            None
+                        };
+                    let _ = reconcile_and_broadcast_host_status(
+                        &app_handle,
+                        &state.engine,
+                        &state.trust_store,
+                        &state.host_controlled,
+                        st,
+                        clients,
+                        post_clear_gen,
+                        true,
+                        true,
+                    )
+                    .await;
+                }
+            } else if let Some(status) = status {
+                let _ = reconcile_and_broadcast_host_status(
+                    &app_handle,
+                    &state.engine,
+                    &state.trust_store,
+                    &state.host_controlled,
+                    status,
+                    None,
+                    sample_gen,
+                    true,
+                    true,
+                )
+                .await;
             }
             Ok(updated)
         }
         Err(err) => {
             tracing::warn!(allow, error = %err, "set_allow_remote failed");
+            let sample_gen = state.host_controlled.begin_generation();
             if let Ok(status) = state.host_control.status().await {
-                let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
+                let _ = reconcile_and_broadcast_host_status(
+                    &app_handle,
+                    &state.engine,
+                    &state.trust_store,
+                    &state.host_controlled,
+                    status,
+                    None,
+                    sample_gen,
+                    true,
+                    true,
+                )
+                .await;
             }
             let current = state.engine.local_host_state();
             let _ = app_handle.emit("linkpulse://host-state-updated", &current);
@@ -876,30 +999,97 @@ async fn set_allow_remote(
     }
 }
 
-#[tauri::command]
-async fn get_host_status(state: State<'_, DesktopState>) -> Result<HostRuntimeStatus, String> {
-    let mut status = state
-        .host_control
+async fn fetch_and_reconcile_host_status_inner(
+    host_control: &dyn HostControlContract,
+    hosted_media_sessions: &Mutex<HashMap<Uuid, HostedMediaSessionRecord>>,
+    trust_store: &TrustStore,
+    host_controlled: &Arc<host_controlled::HostControlledTracker>,
+    engine: Option<&LinkPulseEngine>,
+    app_handle: Option<&AppHandle>,
+) -> Result<HostRuntimeStatus, String> {
+    let sample_gen = host_controlled.begin_generation();
+    let status = host_control
         .status()
         .await
         .map_err(|err| err.to_string())?;
+    let tracked_active = host_controlled.current_active_sessions();
+    let should_query_clients =
+        status.allow_remote && status.engine_running && (status.active_sessions > 0 || tracked_active > 0);
+    let prefetched_clients = if should_query_clients {
+        host_control.list_clients().await.ok()
+    } else if !status.allow_remote || !status.engine_running {
+        Some(Vec::new())
+    } else {
+        None
+    };
+
     // C13: Reconcile any pending unconfirmed view assist grants against live host clients on
-    // ordinary status reads as well (zero extra IPC when no pending grants exist).
+    // ordinary status reads as well (reusing already-fetched clients when available; zero extra
+    // IPC when idle with no pending grants).
     if status.engine_running {
         let _ = reconcile_pending_hosted_media_sessions(
-            state.host_control.as_ref(),
-            state.hosted_media_sessions.as_ref(),
-            None,
+            host_control,
+            hosted_media_sessions,
+            prefetched_clients.as_deref(),
         )
         .await;
     }
-    if status.allow_remote && status.engine_running {
-        let tracked_active = state.host_controlled.current_active_sessions();
-        if status.active_sessions < tracked_active {
-            status.active_sessions = tracked_active;
-        }
+
+    if let (Some(app), Some(eng)) = (app_handle, engine) {
+        let effective = match reconcile_and_broadcast_host_status(
+            app,
+            eng,
+            trust_store,
+            host_controlled,
+            status.clone(),
+            prefetched_clients.as_deref(),
+            sample_gen,
+            true,
+            false,
+        )
+        .await
+        {
+            Some(effective) => effective,
+            None => host_controlled.latest_effective_status_or_clamped(status),
+        };
+        return Ok(effective);
     }
-    Ok(status)
+
+    let _emit_guard = host_controlled.lock_emit().await;
+    let effective = match host_controlled.reconcile_with_generation(
+        sample_gen,
+        status.clone(),
+        prefetched_clients.as_deref(),
+        Some(trust_store),
+        Utc::now().timestamp_millis(),
+    ) {
+        Some(diff) => diff.effective_status,
+        None => host_controlled.latest_effective_status_or_clamped(status),
+    };
+    Ok(effective)
+}
+
+#[tauri::command]
+async fn get_host_status(
+    app_handle: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<HostRuntimeStatus, String> {
+    fetch_and_reconcile_host_status_inner(
+        state.host_control.as_ref(),
+        state.hosted_media_sessions.as_ref(),
+        &state.trust_store,
+        &state.host_controlled,
+        Some(&state.engine),
+        Some(&app_handle),
+    )
+    .await
+}
+
+#[tauri::command]
+fn get_host_controlled_state(
+    state: State<'_, DesktopState>,
+) -> host_controlled::HostControlledSnapshot {
+    state.host_controlled.current_snapshot()
 }
 
 #[tauri::command]
@@ -909,14 +1099,36 @@ async fn recheck_host(
 ) -> Result<HostRuntimeStatus, String> {
     state.client_lock.require_unlocked()?;
     let allow = state.engine.local_host_state().allow_remote;
+    let sample_gen = state.host_controlled.begin_generation();
     let status = state
         .host_control
         .probe(allow)
         .await
         .map_err(|err| err.to_string())?;
-    let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
-    let _ = state.engine.refresh_host_status().await;
-    Ok(status)
+    let clients = if status.allow_remote && status.engine_running {
+        state.host_control.list_clients().await.ok()
+    } else {
+        Some(Vec::new())
+    };
+    let effective = match reconcile_and_broadcast_host_status(
+        &app_handle,
+        &state.engine,
+        &state.trust_store,
+        &state.host_controlled,
+        status.clone(),
+        clients.as_deref(),
+        sample_gen,
+        true,
+        true,
+    )
+    .await
+    {
+        Some(effective) => effective,
+        None => state
+            .host_controlled
+            .latest_effective_status_or_clamped(status),
+    };
+    Ok(effective)
 }
 
 #[tauri::command]
@@ -1201,10 +1413,48 @@ async fn revoke_client(
         Err(failure) => {
             if failure.disable_remote_requested {
                 let _ = state.engine.set_allow_remote(false).await;
-                let _ = state.engine.refresh_host_status().await;
             }
-            if let Some(status) = failure.isolated_status {
-                let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
+            let isolated_stopped = failure
+                .isolated_status
+                .as_ref()
+                .is_some_and(|st| !st.allow_remote || !st.engine_running);
+            // Only clear the controlled indicator immediately when engine isolation actually
+            // confirmed shutdown; otherwise preserve the indicator until a live status sample
+            // confirms inactivity.
+            if isolated_stopped {
+                clear_host_controlled_and_notify(&app_handle, &state.host_controlled).await;
+            }
+            if failure.disable_remote_requested || failure.isolated_status.is_some() {
+                let expected_degradation = failure
+                    .isolated_status
+                    .as_ref()
+                    .and_then(|st| st.degradation);
+                // Always allocate `sample_gen` right before sampling live status rather than
+                // stamping a post-clear generation onto the older `failure.isolated_status`.
+                let sample_gen = state.host_controlled.begin_generation();
+                if let Ok(mut live_status) = state.host_control.status().await {
+                    let live_stopped = !live_status.allow_remote || !live_status.engine_running;
+                    if live_stopped && live_status.degradation.is_none() {
+                        live_status.degradation = expected_degradation;
+                    }
+                    let live_clients = if live_stopped {
+                        Some(Vec::new())
+                    } else {
+                        state.host_control.list_clients().await.ok()
+                    };
+                    let _ = reconcile_and_broadcast_host_status(
+                        &app_handle,
+                        &state.engine,
+                        &state.trust_store,
+                        &state.host_controlled,
+                        live_status,
+                        live_clients.as_deref(),
+                        sample_gen,
+                        true,
+                        true,
+                    )
+                    .await;
+                }
             }
             let _ = app_handle.emit("linkpulse://host-notice", &failure.message);
             Err(failure.message)
@@ -1251,26 +1501,27 @@ async fn disconnect_host_session(
     // Immediately reconcile live controlled-host state, floating bar, tray tooltip, and UI events
     // so clicking "断开" / "断开所有远控" reflects instantly without waiting for the 2s monitor tick.
     if uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
-        let cleared = state.host_controlled.clear();
-        host_controlled::destroy_host_controlled_window(&app_handle);
-        tray_lifecycle::update_tray_controlled_status(&app_handle, 0);
-        let _ = app_handle.emit(host_controlled::HOST_CONTROLLED_EVENT_NAME, &cleared);
+        clear_host_controlled_and_notify(&app_handle, &state.host_controlled).await;
     }
+    let sample_gen = state.host_controlled.begin_generation();
     if let Ok(status) = state.host_control.status().await {
         let clients = if status.allow_remote && status.engine_running {
             state.host_control.list_clients().await.ok()
         } else {
             Some(Vec::new())
         };
-        let diff = state.host_controlled.reconcile(
+        let _ = reconcile_and_broadcast_host_status(
+            &app_handle,
+            &state.engine,
+            &state.trust_store,
+            &state.host_controlled,
             status,
             clients.as_deref(),
-            Some(&state.trust_store),
-            Utc::now().timestamp_millis(),
-        );
-        let _ = state.engine.apply_host_runtime_status(&diff.effective_status);
-        let _ = app_handle.emit("linkpulse://host-runtime-status", &diff.effective_status);
-        host_controlled::sync_host_controlled_ui(&app_handle, &diff);
+            sample_gen,
+            true,
+            true,
+        )
+        .await;
     }
     Ok(())
 }
@@ -1294,20 +1545,21 @@ async fn open_permission_settings(
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
     state.client_lock.require_unlocked()?;
+    state
+        .host_control
+        .open_permission_settings(kind)
+        .await
+        .map_err(|err| err.to_string())?;
     #[cfg(target_os = "macos")]
     if matches!(
         kind,
         PermissionKind::ScreenRecording | PermissionKind::SystemAudio
     ) {
         state
-            .mac_screen_recording_prompted
+            .mac_screen_recording_settings_opened
             .store(true, Ordering::Release);
     }
-    state
-        .host_control
-        .open_permission_settings(kind)
-        .await
-        .map_err(|err| err.to_string())
+    Ok(())
 }
 
 #[tauri::command]
@@ -1316,9 +1568,11 @@ async fn get_mac_permission_status(
 ) -> Result<MacPermissionStatus, String> {
     #[cfg(target_os = "macos")]
     {
-        let prompted = state.mac_screen_recording_prompted.load(Ordering::Acquire);
+        let settings_opened = state
+            .mac_screen_recording_settings_opened
+            .load(Ordering::Acquire);
         tokio::task::spawn_blocking(move || {
-            linkpulse_host_mac::probe_mac_permission_status(prompted)
+            linkpulse_host_mac::probe_mac_permission_status(settings_opened)
         })
         .await
         .map_err(|err| format!("probe macOS permissions failed: {err}"))
@@ -1342,28 +1596,46 @@ async fn request_mac_permissions(
     {
         let req_kinds = kinds.unwrap_or_default();
         let should_open = open_settings.unwrap_or(false);
-        let previously_prompted = state.mac_screen_recording_prompted.load(Ordering::Acquire);
+        let previously_opened = state
+            .mac_screen_recording_settings_opened
+            .load(Ordering::Acquire);
 
-        let (status, sc_prompted) = tokio::task::spawn_blocking(move || {
+        let (status, sc_settings_opened) = tokio::task::spawn_blocking(move || {
             linkpulse_host_mac::request_mac_permissions(
                 &req_kinds,
                 should_open,
-                previously_prompted,
+                previously_opened,
             )
         })
         .await
         .map_err(|err| format!("request macOS permissions failed: {err}"))?;
 
-        if sc_prompted {
+        if sc_settings_opened {
             state
-                .mac_screen_recording_prompted
+                .mac_screen_recording_settings_opened
                 .store(true, Ordering::Release);
         }
 
         if state.engine.local_host_state().allow_remote {
+            let sample_gen = state.host_controlled.begin_generation();
             if let Ok(runtime_status) = state.host_control.probe(true).await {
-                let _ = app_handle.emit("linkpulse://host-runtime-status", &runtime_status);
-                let _ = state.engine.refresh_host_status().await;
+                let clients = if runtime_status.allow_remote && runtime_status.engine_running {
+                    state.host_control.list_clients().await.ok()
+                } else {
+                    Some(Vec::new())
+                };
+                let _ = reconcile_and_broadcast_host_status(
+                    &app_handle,
+                    &state.engine,
+                    &state.trust_store,
+                    &state.host_controlled,
+                    runtime_status,
+                    clients.as_deref(),
+                    sample_gen,
+                    true,
+                    true,
+                )
+                .await;
             }
         }
         Ok(status)
@@ -1376,9 +1648,10 @@ async fn request_mac_permissions(
 }
 
 #[tauri::command]
-fn relaunch_app(app_handle: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+async fn relaunch_app(app_handle: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
     state.client_lock.require_unlocked()?;
-    app_handle.restart();
+    tray_lifecycle::trigger_graceful_restart(&app_handle).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1422,6 +1695,7 @@ fn remove_trusted_host(
 #[tauri::command]
 async fn create_lan_pair_code(
     preset: Option<PermissionPreset>,
+    app_handle: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<LanTrustCodeTicket, String> {
     state.client_lock.require_unlocked()?;
@@ -1430,8 +1704,30 @@ async fn create_lan_pair_code(
         return Err("请先开启「允许本机被远程」后再生成局域网信任配对码".to_string());
     }
 
-    // Refresh host runtime status first so the QR URI carries the live engine SPKI fingerprint.
-    let _ = state.engine.refresh_host_status().await;
+    // Refresh host runtime status first through the generation-guarded reconciler so the QR URI
+    // carries the live engine SPKI fingerprint. Engine sync happens strictly inside `lock_emit()`
+    // via `diff.engine_sync_needed` so concurrent disconnects cannot be overwritten out-of-lock.
+    let sample_gen = state.host_controlled.begin_generation();
+    if let Ok(status) = state.host_control.status().await {
+        let clients: Option<&[PairedEngineClient]> =
+            if !status.allow_remote || !status.engine_running {
+                Some(&[])
+            } else {
+                None
+            };
+        let _ = reconcile_and_broadcast_host_status(
+            &app_handle,
+            &state.engine,
+            &state.trust_store,
+            &state.host_controlled,
+            status,
+            clients,
+            sample_gen,
+            true,
+            false,
+        )
+        .await;
+    }
 
     let permission = match preset.unwrap_or(PermissionPreset::FullControl) {
         PermissionPreset::FullControl => same_account_default_media_permission(),
@@ -3461,6 +3757,11 @@ pub fn run() {
                 &data_dir,
                 Arc::clone(&secret_vault),
             ));
+            // Register the shared `HostControlledTracker` BEFORE constructing `host_control` so
+            // macOS startup status callbacks allocate creation-time generations and reconcile
+            // through the exact same tracker even before `app.manage(DesktopState)` runs.
+            let host_controlled = Arc::new(host_controlled::HostControlledTracker::new());
+            app.manage(Arc::clone(&host_controlled));
             let host_control =
                 crate::host_bridge::create_host_controller(&data_dir, app.handle().clone());
             config.host_control = Arc::clone(&host_control);
@@ -3487,46 +3788,6 @@ pub fn run() {
             let trust_store = engine.trust_store();
             let hosted_media_sessions: Arc<Mutex<HashMap<Uuid, HostedMediaSessionRecord>>> =
                 Arc::new(Mutex::new(HashMap::new()));
-            let host_controlled = Arc::new(host_controlled::HostControlledTracker::new());
-
-            // Probe unified HostControlContract in background so the UI opens instantaneously,
-            // then sync live host SPKI + capabilities into mDNS & LAN pairing server.
-            {
-                let hc_boot = Arc::clone(&host_control);
-                let engine_boot = Arc::clone(&engine);
-                let trust_boot = Arc::clone(&trust_store);
-                let controlled_boot = Arc::clone(&host_controlled);
-                let allow_remote = engine.local_host_state().allow_remote;
-                let handle_boot = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    match hc_boot.probe(allow_remote).await {
-                        Ok(status) => {
-                            let clients = if status.allow_remote && status.engine_running {
-                                hc_boot.list_clients().await.ok()
-                            } else {
-                                None
-                            };
-                            let diff = controlled_boot.reconcile(
-                                status,
-                                clients.as_deref(),
-                                Some(&trust_boot),
-                                Utc::now().timestamp_millis(),
-                            );
-                            let _ = engine_boot.apply_host_runtime_status(&diff.effective_status);
-                            let _ = handle_boot
-                                .emit("linkpulse://host-runtime-status", &diff.effective_status);
-                            host_controlled::sync_host_controlled_ui(&handle_boot, &diff);
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Initial host_control.probe failed");
-                            if let Ok(fallback) = hc_boot.status().await {
-                                let _ = handle_boot
-                                    .emit("linkpulse://host-runtime-status", &fallback);
-                            }
-                        }
-                    }
-                });
-            }
 
             let mut last_revoked_seq = engine.latest_revoked_session_seq();
             let mut events = engine.subscribe();
@@ -3559,6 +3820,7 @@ pub fn run() {
 
                             let mut prefetched_clients: Option<Vec<PairedEngineClient>> = None;
                             if allow_remote_now || had_active_controlled {
+                                let sample_gen = host_controlled_for_events.begin_generation();
                                 if let Ok(status) = host_control_for_events.status().await {
                                     let should_query_clients = status.allow_remote
                                         && status.engine_running
@@ -3569,21 +3831,25 @@ pub fn run() {
                                         prefetched_clients =
                                             host_control_for_events.list_clients().await.ok();
                                     }
-                                    let diff = host_controlled_for_events.reconcile(
+                                    let reconcile_clients = if !status.allow_remote
+                                        || !status.engine_running
+                                    {
+                                        Some(&[][..])
+                                    } else {
+                                        prefetched_clients.as_deref()
+                                    };
+                                    let _ = reconcile_and_broadcast_host_status(
+                                        &handle,
+                                        &engine_for_events,
+                                        &trust_store_for_events,
+                                        &host_controlled_for_events,
                                         status,
-                                        prefetched_clients.as_deref(),
-                                        Some(&trust_store_for_events),
-                                        Utc::now().timestamp_millis(),
-                                    );
-                                    if diff.status_changed || diff.controlled_changed {
-                                        let _ = engine_for_events
-                                            .apply_host_runtime_status(&diff.effective_status);
-                                        let _ = handle.emit(
-                                            "linkpulse://host-runtime-status",
-                                            &diff.effective_status,
-                                        );
-                                        host_controlled::sync_host_controlled_ui(&handle, &diff);
-                                    }
+                                        reconcile_clients,
+                                        sample_gen,
+                                        true,
+                                        false,
+                                    )
+                                    .await;
                                 }
                             }
 
@@ -3807,29 +4073,75 @@ pub fn run() {
                                 wake_window_and_deliver_lan_pair(h, eng, incoming).await;
                             });
                         }
-                        Ok(EngineEvent::HostStatusUpdated(status)) => {
-                            if !status.allow_remote || !status.engine_running {
-                                clear_hosted_media_sessions(&hosted_media_sessions_for_events);
-                                business_for_events
-                                    .send_float
-                                    .on_session_ended_or_revoked(false, Some(&handle));
-                            } else if status.active_sessions > 0 {
-                                // N07: Strictly filter to assist sessions that explicitly grant
-                                // media view (`allowed_permissions.view == true`).
-                                let active_media_assists: Vec<_> = business_for_events
-                                    .assist
-                                    .active_hosted_sessions(Utc::now())
-                                    .into_iter()
-                                    .filter(|assist| assist.allowed_permissions.view)
-                                    .collect();
-                                let account_id =
-                                    current_authenticated_account_id(&engine_for_events);
-                                let hc_sync = Arc::clone(&host_control_for_events);
-                                let ts_sync = Arc::clone(&trust_store_for_events);
-                                let hosted_sync = Arc::clone(&hosted_media_sessions_for_events);
-                                tauri::async_runtime::spawn(async move {
-                                    let Ok(clients) = hc_sync.list_clients().await else {
-                                        return;
+                        Ok(EngineEvent::HostStatusUpdated(_queued_status)) => {
+                            // Do NOT run destructive side effects or allocate a generation on the
+                            // queued `HostStatusUpdated` payload at consumption time (it may
+                            // predate a newer disconnect/enable); treat it strictly as a wakeup
+                            // signal to sample fresh status with a creation-time generation and
+                            // run assist/media reconciliation ONLY on the accepted fresh result.
+                            let h_sync = handle.clone();
+                            let eng_sync = Arc::clone(&engine_for_events);
+                            let hc_sync = Arc::clone(&host_control_for_events);
+                            let ts_sync = Arc::clone(&trust_store_for_events);
+                            let biz_sync = Arc::clone(&business_for_events);
+                            let hosted_sync = Arc::clone(&hosted_media_sessions_for_events);
+                            let controlled_sync = Arc::clone(&host_controlled_for_events);
+                            tauri::async_runtime::spawn(async move {
+                                let sample_gen = controlled_sync.begin_generation();
+                                let Ok(fresh_status) = hc_sync.status().await else {
+                                    return;
+                                };
+                                let tracked_active = controlled_sync.current_active_sessions();
+                                let clients = if fresh_status.allow_remote
+                                    && fresh_status.engine_running
+                                    && (fresh_status.active_sessions > 0 || tracked_active > 0)
+                                {
+                                    hc_sync.list_clients().await.ok()
+                                } else if !fresh_status.allow_remote
+                                    || !fresh_status.engine_running
+                                {
+                                    Some(Vec::new())
+                                } else {
+                                    None
+                                };
+                                let Some(effective) = reconcile_and_broadcast_host_status(
+                                    &h_sync,
+                                    &eng_sync,
+                                    &ts_sync,
+                                    &controlled_sync,
+                                    fresh_status,
+                                    clients.as_deref(),
+                                    sample_gen,
+                                    true,
+                                    false,
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+
+                                if !effective.allow_remote || !effective.engine_running {
+                                    clear_hosted_media_sessions(&hosted_sync);
+                                    biz_sync
+                                        .send_float
+                                        .on_session_ended_or_revoked(false, Some(&h_sync));
+                                } else if effective.active_sessions > 0 {
+                                    // N07: Strictly filter to assist sessions that explicitly grant
+                                    // media view (`allowed_permissions.view == true`).
+                                    let active_media_assists: Vec<_> = biz_sync
+                                        .assist
+                                        .active_hosted_sessions(Utc::now())
+                                        .into_iter()
+                                        .filter(|assist| assist.allowed_permissions.view)
+                                        .collect();
+                                    let account_id =
+                                        current_authenticated_account_id(&eng_sync);
+                                    let live_clients = match clients {
+                                        Some(list) => list,
+                                        None => match hc_sync.list_clients().await {
+                                            Ok(list) => list,
+                                            Err(_) => return,
+                                        },
                                     };
                                     for assist in active_media_assists {
                                         let already_tracked = hosted_sync
@@ -3840,7 +4152,7 @@ pub fn run() {
                                             let trust_rec = ts_sync.get_controller_by_spki(
                                                 &assist.controller_spki_sha256,
                                             );
-                                            let live_connected_uuid = clients
+                                            let live_connected_uuid = live_clients
                                                 .iter()
                                                 .find(|c| {
                                                     c.connected
@@ -3875,22 +4187,12 @@ pub fn run() {
                                             );
                                         }
                                     }
-                                    enrich_confirmed_hosted_media_uuids(&hosted_sync, &clients);
-                                });
-                            }
-                            let diff = host_controlled_for_events.reconcile(
-                                status,
-                                None,
-                                Some(&trust_store_for_events),
-                                Utc::now().timestamp_millis(),
-                            );
-                            if diff.controlled_changed || diff.status_changed {
-                                host_controlled::sync_host_controlled_ui(&handle, &diff);
-                            }
-                            let _ = handle.emit(
-                                "linkpulse://host-runtime-status",
-                                &diff.effective_status,
-                            );
+                                    enrich_confirmed_hosted_media_uuids(
+                                        &hosted_sync,
+                                        &live_clients,
+                                    );
+                                }
+                            });
                         }
                         Ok(EngineEvent::SessionGrantRevoked {
                             session_id,
@@ -4027,13 +4329,72 @@ pub fn run() {
                 hosted_media_sessions,
                 host_controlled,
                 business,
-                mac_screen_recording_prompted: Arc::new(AtomicBool::new(false)),
+                #[cfg(target_os = "macos")]
+                mac_screen_recording_settings_opened: Arc::new(AtomicBool::new(false)),
             });
             {
                 let managed = app.state::<DesktopState>();
                 managed
                     .business
                     .bind_runtime_handles(&managed, Some(app.handle().clone()));
+
+                // Probe unified HostControlContract in background AFTER `DesktopState` is managed
+                // so no pre-`DesktopState` macOS startup callback can allocate a newer generation
+                // than the initial boot probe, then sync live host SPKI + capabilities into mDNS &
+                // LAN pairing server.
+                let hc_boot = Arc::clone(&managed.host_control);
+                let engine_boot = Arc::clone(&managed.engine);
+                let trust_boot = Arc::clone(&managed.trust_store);
+                let controlled_boot = Arc::clone(&managed.host_controlled);
+                let allow_remote = managed.engine.local_host_state().allow_remote;
+                let handle_boot = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let probe_gen = controlled_boot.begin_generation();
+                    match hc_boot.probe(allow_remote).await {
+                        Ok(status) => {
+                            let clients = if status.allow_remote && status.engine_running {
+                                hc_boot.list_clients().await.ok()
+                            } else {
+                                Some(Vec::new())
+                            };
+                            let _ = reconcile_and_broadcast_host_status(
+                                &handle_boot,
+                                &engine_boot,
+                                &trust_boot,
+                                &controlled_boot,
+                                status,
+                                clients.as_deref(),
+                                probe_gen,
+                                true,
+                                true,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Initial host_control.probe failed");
+                            let fallback_gen = controlled_boot.begin_generation();
+                            if let Ok(fallback) = hc_boot.status().await {
+                                let clients = if fallback.allow_remote && fallback.engine_running {
+                                    None
+                                } else {
+                                    Some(Vec::new())
+                                };
+                                let _ = reconcile_and_broadcast_host_status(
+                                    &handle_boot,
+                                    &engine_boot,
+                                    &trust_boot,
+                                    &controlled_boot,
+                                    fallback,
+                                    clients.as_deref(),
+                                    fallback_gen,
+                                    true,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
             }
 
             tray_lifecycle::setup_tray(app)?;
@@ -4055,6 +4416,7 @@ pub fn run() {
             get_local_host_state,
             set_allow_remote,
             get_host_status,
+            get_host_controlled_state,
             recheck_host,
             list_trusted_clients,
             update_client_permission,
@@ -8677,6 +9039,310 @@ mod tests {
 
         engine.shutdown().await;
         drop(business);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_host_status_reconciles_1_to_0_immediately_without_stale_high_water_clamp() {
+        use std::sync::atomic::AtomicU32;
+
+        struct DynamicSessionHostControl {
+            active_sessions: AtomicU32,
+            connected_clients: Mutex<Vec<PairedEngineClient>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostControlContract for DynamicSessionHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                let mut st = HostRuntimeStatus::unsupported("dynamic-session-test");
+                st.allow_remote = true;
+                st.engine_installed = true;
+                st.engine_running = true;
+                st.active_sessions = self.active_sessions.load(Ordering::Acquire);
+                Ok(st)
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(
+                &self,
+                _allow: bool,
+            ) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+                Err(HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(
+                &self,
+                _pin: &str,
+                _client_name: &str,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                Ok(self.connected_clients.lock().unwrap().clone())
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _always_vdisp: bool,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(
+                &self,
+                _uuid: Option<&str>,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _kind: PermissionKind,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-host-status-reconcile-{}", Uuid::new_v4()));
+        let trust_store = TrustStore::open(&dir).expect("trust store");
+        let hosted_media = Mutex::new(HashMap::new());
+        let tracker = Arc::new(host_controlled::HostControlledTracker::new());
+        let hc = DynamicSessionHostControl {
+            active_sessions: AtomicU32::new(0),
+            connected_clients: Mutex::new(vec![PairedEngineClient {
+                uuid: "ctrl-mac".to_string(),
+                name: "fireworksdeMacBook-Air".to_string(),
+                permission: LinkPulsePermission::full_control(),
+                always_use_virtual_display: false,
+                connected: true,
+                spki_sha256: None,
+                paired_at: None,
+            }]),
+        };
+
+        // Seed tracker with active session = 1 (even if status.active_sessions lagged at 0)
+        let seed_clients = hc.list_clients().await.unwrap();
+        let _ = tracker.reconcile(
+            hc.status().await.unwrap(),
+            Some(&seed_clients),
+            Some(&trust_store),
+            1000,
+        );
+        assert_eq!(tracker.current_active_sessions(), 1);
+
+        // While client is still connected, get_host_status reconciles active_sessions == 1
+        let st_active = fetch_and_reconcile_host_status_inner(
+            &hc,
+            &hosted_media,
+            &trust_store,
+            &tracker,
+            None,
+            None,
+        )
+        .await
+        .expect("fetch active status");
+        assert_eq!(st_active.active_sessions, 1);
+        assert_eq!(tracker.current_active_sessions(), 1);
+
+        // Once the controller disconnects, get_host_status MUST immediately drop 1 -> 0
+        // (no stale monotonic high-water clamp returning 1!)
+        hc.connected_clients.lock().unwrap().clear();
+        hc.active_sessions.store(0, Ordering::Release);
+
+        let st_ended = fetch_and_reconcile_host_status_inner(
+            &hc,
+            &hosted_media,
+            &trust_store,
+            &tracker,
+            None,
+            None,
+        )
+        .await
+        .expect("fetch ended status");
+        assert_eq!(st_ended.active_sessions, 0);
+        assert_eq!(tracker.current_active_sessions(), 0);
+        assert!(tracker.current_snapshot().controllers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_and_reconcile_host_status_returns_latest_effective_status_on_stale_rejection() {
+        use linkpulse_proto::{HostCapabilities, HostSupportLevel, HOST_CONTRACT_VERSION};
+
+        struct GatedStaleHostControl {
+            entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostControlContract for GatedStaleHostControl {
+            async fn probe(&self, _allow_remote: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release_rx.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(HostRuntimeStatus {
+                    contract_version: HOST_CONTRACT_VERSION,
+                    support_level: HostSupportLevel::FullHost,
+                    allow_remote: true,
+                    engine_installed: true,
+                    engine_running: true,
+                    view_only_enforced: false,
+                    active_sessions: 1,
+                    host_spki_sha256: None,
+                    degradation: None,
+                    missing_permissions: Vec::new(),
+                    capabilities: HostCapabilities::default(),
+                    summary: "stale active status".to_string(),
+                    updated_at: Utc::now(),
+                })
+            }
+            async fn set_allow_remote(
+                &self,
+                _allow: bool,
+            ) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<linkpulse_proto::EngineOtpTicket, HostControlError> {
+                Err(HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(
+                &self,
+                _pin: &str,
+                _client_name: &str,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                Ok(vec![PairedEngineClient {
+                    uuid: "ctrl-stale".to_string(),
+                    name: "StaleMac".to_string(),
+                    permission: LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    connected: true,
+                    spki_sha256: None,
+                    paired_at: None,
+                }])
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _always_vdisp: bool,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(&self, _uuid: Option<&str>) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _kind: PermissionKind,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-host-stale-reject-{}", Uuid::new_v4()));
+        let trust_store = Arc::new(TrustStore::open(&dir).expect("trust store"));
+        let hosted_media = Arc::new(Mutex::new(HashMap::new()));
+        let tracker = Arc::new(host_controlled::HostControlledTracker::new());
+
+        // Seed tracker with an active session first so `last_effective_status` exists.
+        let initial_status = HostRuntimeStatus {
+            contract_version: HOST_CONTRACT_VERSION,
+            support_level: HostSupportLevel::FullHost,
+            allow_remote: true,
+            engine_installed: true,
+            engine_running: true,
+            view_only_enforced: false,
+            active_sessions: 1,
+            host_spki_sha256: Some("spki-1111111111111111111111111111111111111111111111111111111111111111".to_string()),
+            degradation: None,
+            missing_permissions: Vec::new(),
+            capabilities: HostCapabilities::default(),
+            summary: String::new(),
+            updated_at: Utc::now(),
+        };
+        let _ = tracker.reconcile(initial_status, None, Some(&trust_store), 1000);
+        assert_eq!(tracker.current_active_sessions(), 1);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let hc = Arc::new(GatedStaleHostControl {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+
+        let hc_task = Arc::clone(&hc);
+        let hosted_task = Arc::clone(&hosted_media);
+        let ts_task = Arc::clone(&trust_store);
+        let tracker_task = Arc::clone(&tracker);
+        let probe_handle = tokio::spawn(async move {
+            fetch_and_reconcile_host_status_inner(
+                hc_task.as_ref(),
+                hosted_task.as_ref(),
+                ts_task.as_ref(),
+                &tracker_task,
+                None,
+                None,
+            )
+            .await
+        });
+
+        // Wait until the slow IPC probe has allocated its pre-clear `sample_gen` and entered `status()`.
+        entered_rx.await.expect("probe entered status()");
+
+        // Explicit disconnect clears controlled state while the probe is still in flight.
+        let cleared = tracker.clear();
+        assert_eq!(cleared.active_sessions, 0);
+
+        // Release the stale probe (which still reports active_sessions == 1).
+        release_tx.send(()).expect("release stale probe");
+        let returned = probe_handle
+            .await
+            .expect("probe task join")
+            .expect("probe ok");
+
+        assert_eq!(
+            returned.active_sessions, 0,
+            "rejected stale IPC status read must return latest effective status (0), never stale 1"
+        );
+        assert_eq!(tracker.current_active_sessions(), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

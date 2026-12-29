@@ -3,8 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Radio, X } from "lucide-react";
 import {
   disconnectHostSession,
+  getHostControlledState,
   isTauriRuntime,
-  listTrustedClients,
 } from "../lib/tauriBridge";
 import type {
   HostControlledPeer,
@@ -86,10 +86,14 @@ export function HostControlledBar({
     return () => window.clearInterval(timer);
   }, [snapshot.active_sessions]);
 
-  // Subscribe to real-time controlled-host events & hydrate controller name if missing
+  // Subscribe to real-time controlled-host events FIRST, then perform a single authoritative
+  // mount pull via `getHostControlledState()` (guarded against overwriting newer push events).
+  // Depends ONLY on `closeOverlayWindow` so changing `controllers.length` never tears down and
+  // re-registers Tauri event listeners.
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
+    let receivedPush = false;
     const unlisteners: UnlistenFn[] = [];
 
     const setup = async () => {
@@ -98,6 +102,7 @@ export function HostControlledBar({
           HOST_CONTROLLED_STATE_EVENT,
           (event) => {
             if (!active) return;
+            receivedPush = true;
             const next = event.payload;
             setSnapshot(next);
             if (!next || next.active_sessions <= 0) {
@@ -105,6 +110,10 @@ export function HostControlledBar({
             }
           }
         );
+        if (!active) {
+          u1();
+          return;
+        }
         unlisteners.push(u1);
 
         const u2 = await listen<HostRuntimeStatus>(
@@ -113,44 +122,32 @@ export function HostControlledBar({
             if (!active) return;
             const st = event.payload;
             if (!st.allow_remote || !st.engine_running || st.active_sessions <= 0) {
+              receivedPush = true;
               setSnapshot({ active_sessions: 0, controllers: [], started_at_ms: null });
               void closeOverlayWindow();
-            } else {
-              setSnapshot((prev) => ({
-                ...prev,
-                active_sessions: Math.max(st.active_sessions, prev.controllers.length),
-                started_at_ms: prev.started_at_ms ?? Date.now(),
-              }));
             }
           }
         );
+        if (!active) {
+          u2();
+          return;
+        }
         unlisteners.push(u2);
       } catch {
         // Ignore if listener setup is unavailable in non-Tauri preview
       }
 
-      if (snapshot.controllers.length === 0) {
-        try {
-          const clients = await listTrustedClients();
-          if (!active) return;
-          const connected = clients.filter((c) => c.connected);
-          if (connected.length > 0) {
-            setSnapshot((prev) => ({
-              active_sessions: Math.max(prev.active_sessions, connected.length),
-              controllers: connected.map((c) => ({
-                uuid: c.uuid,
-                name: c.name.trim() || "远程控制端",
-                view_only:
-                  !c.permission.input_mouse &&
-                  !c.permission.input_keyboard &&
-                  !c.permission.input_touch,
-              })),
-              started_at_ms: prev.started_at_ms ?? Date.now(),
-            }));
-          }
-        } catch {
-          // Ignore hydration errors (e.g. client locked)
+      if (!active || receivedPush) return;
+
+      try {
+        const liveSnap = await getHostControlledState();
+        if (!active || receivedPush) return;
+        setSnapshot(liveSnap);
+        if (liveSnap.active_sessions <= 0) {
+          void closeOverlayWindow();
         }
+      } catch {
+        // Keep URL initial-paint snapshot if pull is unavailable
       }
     };
 
@@ -165,7 +162,7 @@ export function HostControlledBar({
         }
       }
     };
-  }, [closeOverlayWindow, snapshot.controllers.length]);
+  }, [closeOverlayWindow]);
 
   const handleDisconnectAll = async () => {
     if (disconnecting) return;

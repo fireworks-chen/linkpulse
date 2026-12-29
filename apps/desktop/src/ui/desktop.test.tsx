@@ -125,6 +125,7 @@ import { LanPairConfirmDialog } from "../components/LanPairConfirmDialog";
 import { SettingsDialog } from "../components/SettingsDialog";
 import {
   canConfirmMacControlled,
+  canEnableMacViewOnly,
   getMacAccessibilityPermissionTitle,
   hasMissingMacPermissions,
   MacPermissionModal,
@@ -172,6 +173,7 @@ import {
   HostDiagnosticsPanel,
   PERMISSION_META,
   PERMISSION_ORDER,
+  selectHostControlledSummary,
   TccPermissionsCard,
   type DesktopUiContextValue,
 } from "./OsIcon";
@@ -743,7 +745,7 @@ describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IP
     expect(violations).toEqual([]);
   });
 
-  it("verifies 100% 1:1 coverage of all 33 existing + 3 macOS permission + 37 v3 = 73 Tauri commands across lib.rs, tauriBridge.ts, and SendFloat.tsx", () => {
+  it("verifies 100% 1:1 coverage of all 34 existing + 3 macOS permission + 37 v3 = 74 Tauri commands across lib.rs, tauriBridge.ts, and SendFloat.tsx", () => {
     const rustLibSource = Object.values(TAURI_RUST_LIB_SOURCES)[0];
     expect(rustLibSource).toBeTruthy();
 
@@ -770,18 +772,18 @@ describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IP
       .filter((entry) => entry.startsWith("business_commands::"))
       .map((entry) => entry.replace(/^business_commands::/, ""));
 
-    expect(rustExisting).toHaveLength(33);
+    expect(rustExisting).toHaveLength(34);
     expect(rustMacPerm).toHaveLength(3);
     expect(rustV3).toHaveLength(37);
-    expect(rustExisting.length + rustMacPerm.length + rustV3.length).toBe(73);
+    expect(rustExisting.length + rustMacPerm.length + rustV3.length).toBe(74);
 
     const bridgeSource = PRODUCTION_DESKTOP_SOURCES["../lib/tauriBridge.ts"];
     const sendFloatSource = PRODUCTION_DESKTOP_SOURCES["./SendFloat.tsx"];
     expect(bridgeSource).toBeTruthy();
     expect(sendFloatSource).toBeTruthy();
 
-    // All 33 existing commands must exist in EXISTING_TAURI_COMMANDS and be invoked in tauriBridge.ts.
-    expect(EXISTING_TAURI_COMMANDS).toHaveLength(33);
+    // All 34 existing commands must exist in EXISTING_TAURI_COMMANDS and be invoked in tauriBridge.ts.
+    expect(EXISTING_TAURI_COMMANDS).toHaveLength(34);
     for (const cmd of rustExisting) {
       expect(EXISTING_TAURI_COMMANDS).toContain(cmd);
       expect(bridgeSource).toContain(`"${cmd}"`);
@@ -816,14 +818,14 @@ describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IP
       expect(sendFloatSource).toContain(`"${cmd}"`);
     }
 
-    // Total unique commands bridged across tauriBridge.ts (33 + 3 + 35) + SendFloat.tsx (2) == 73.
+    // Total unique commands bridged across tauriBridge.ts (34 + 3 + 35) + SendFloat.tsx (2) == 74.
     const allFrontendCommands = new Set<string>([
       ...EXISTING_TAURI_COMMANDS,
       ...MAC_PERMISSION_TAURI_COMMANDS,
       ...V3_TAURI_COMMANDS,
       ...sendFloatV3Commands,
     ]);
-    expect(allFrontendCommands.size).toBe(73);
+    expect(allFrontendCommands.size).toBe(74);
     for (const cmd of [...rustExisting, ...rustMacPerm, ...rustV3]) {
       expect(allFrontendCommands.has(cmd)).toBe(true);
     }
@@ -1385,6 +1387,61 @@ describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts
       })
     );
     expect(nonMacHtml).toBe("");
+
+    // P1 state (Screen Recording granted, Accessibility missing) supports view-only hosting CTA
+    // while keeping full-control confirm (`canConfirmMacControlled`) disabled.
+    const macP1Status = {
+      ...macMissingStatus,
+      screen_recording_granted: true,
+      accessibility_granted: false,
+      screen_recording_may_need_restart: false,
+    };
+    expect(canEnableMacViewOnly(macP1Status)).toBe(true);
+    expect(canConfirmMacControlled(macP1Status)).toBe(false);
+    expect(canEnableMacViewOnly(macMissingStatus)).toBe(false);
+
+    const macP1Html = renderWithProviders(
+      createElement(MacPermissionModal, {
+        open: true,
+        status: macP1Status,
+        enableAllowRemoteOnConfirm: true,
+        onClose: () => {},
+        onAutoRequestMissing: async () => macP1Status,
+        onRequestPermission: async () => macP1Status,
+        onRefreshStatus: async () => macP1Status,
+        onConfirmAllowRemote: async () => {},
+        onRelaunchApp: async () => {},
+      })
+    );
+    expect(macP1Html).toContain('data-testid="mac-perm-view-only"');
+    expect(macP1Html).toContain("仅观看模式开启");
+
+    // When `enableAllowRemoteOnConfirm={false}` (opened from settings while allow_remote is already on),
+    // primary CTA reads "完成" and hides the redundant "仅观看模式开启" button.
+    const configOnlyHtml = renderWithProviders(
+      createElement(MacPermissionModal, {
+        open: true,
+        status: macP1Status,
+        enableAllowRemoteOnConfirm: false,
+        onClose: () => {},
+        onAutoRequestMissing: async () => macP1Status,
+        onRequestPermission: async () => macP1Status,
+        onRefreshStatus: async () => macP1Status,
+        onConfirmAllowRemote: async () => {},
+        onRelaunchApp: async () => {},
+      })
+    );
+    expect(configOnlyHtml).toContain("完成");
+    expect(configOnlyHtml).not.toContain("允许被控");
+    expect(configOnlyHtml).not.toContain('data-testid="mac-perm-view-only"');
+
+    // Static regression guard: `mac-perm-ax-guide-box` must appear exactly once (never duplicated in footer)
+    // and polling useEffect must NOT depend on the `effectiveStatus` object reference.
+    const modalSource = PRODUCTION_DESKTOP_SOURCES["../components/MacPermissionModal.tsx"];
+    expect(modalSource).toBeTruthy();
+    const guideBoxMatches = modalSource.match(/data-testid="mac-perm-ax-guide-box"/g) ?? [];
+    expect(guideBoxMatches).toHaveLength(1);
+    expect(modalSource).not.toMatch(/\[\s*open\s*,\s*effectiveStatus\s*,\s*onRefreshStatus\s*\]/);
   });
 
   it("④ LAN QR / 6-digit trust code modal & SAS confirmation overlay render and generate QR SVG", () => {
@@ -1971,6 +2028,76 @@ describe("Controlled-host visual effects: HostControlledBar, AppShell blue card,
     expect(shellHtml).toContain("被控中");
     expect(shellHtml).toContain("断开所有远控");
     expect(shellHtml).not.toContain("mac-ctrl-1");
+
+    // Shared canonical selector produces deterministic merged state without UI duplication.
+    const merged = selectHostControlledSummary({
+      hostControlled: {
+        active_sessions: 1,
+        controllers: [
+          { uuid: "mac-ctrl-1", name: "fireworksdeMacBook-Air", view_only: false, os: "macos" },
+        ],
+        started_at_ms: 123456,
+      },
+      hostControlledAuthoritative: true,
+      trustedClients: [],
+      hostStatus: makeHostStatus({ active_sessions: 0 }),
+      localHost: { ...DEFAULT_LOCAL_HOST, active_sessions: 0 },
+    });
+    expect(merged.activeSessions).toBe(1);
+    expect(merged.controllers).toHaveLength(1);
+    expect(merged.controllers[0]?.os).toBe("macos");
+    expect(merged.startedAtMs).toBe(123456);
+
+    // Authoritative 0 snapshot MUST override stale hostStatus / localHost / trustedClients / fallbackPeers
+    // so a disconnected banner can NEVER resurrect from lagging mirrors.
+    const authoritativeZero = selectHostControlledSummary({
+      hostControlled: {
+        active_sessions: 0,
+        controllers: [],
+        started_at_ms: null,
+      },
+      hostControlledAuthoritative: true,
+      fallbackPeers: [
+        { uuid: "mac-ctrl-1", name: "fireworksdeMacBook-Air", view_only: false, os: "macos" },
+      ],
+      fallbackStartedAtMs: 123456,
+      trustedClients: [
+        {
+          uuid: "mac-ctrl-1",
+          name: "fireworksdeMacBook-Air",
+          permission: {
+            view: true,
+            list_apps: true,
+            launch: true,
+            input_mouse: true,
+            input_keyboard: true,
+            input_touch: true,
+            input_pen: true,
+            input_controller: true,
+            clipboard_read: false,
+            clipboard_write: false,
+            file_transfer: false,
+            server_cmd: false,
+          },
+          always_use_virtual_display: false,
+          connected: true,
+          spki_sha256: null,
+          paired_at: null,
+        },
+      ],
+      hostStatus: makeHostStatus({ active_sessions: 1 }),
+      localHost: { ...DEFAULT_LOCAL_HOST, active_sessions: 1 },
+    });
+    expect(authoritativeZero.activeSessions).toBe(0);
+    expect(authoritativeZero.controllers).toEqual([]);
+    expect(authoritativeZero.startedAtMs).toBeNull();
+
+    // Static regression guard: HostControlledBar must pull `getHostControlledState` and never
+    // re-subscribe event listeners on `snapshot.controllers.length` changes.
+    const barSource = PRODUCTION_DESKTOP_SOURCES["./HostControlledBar.tsx"];
+    expect(barSource).toContain("getHostControlledState");
+    expect(barSource).not.toMatch(/\[\s*closeOverlayWindow\s*,\s*snapshot\.controllers\.length\s*\]/);
+    expect(barSource).toMatch(/\}\s*,\s*\[\s*closeOverlayWindow\s*\]\s*\)/);
 
     store.dispose();
   });

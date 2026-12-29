@@ -12,7 +12,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -129,8 +129,75 @@ static REBUILDING_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
 /// Keeps the tray process alive if launched with `--minimized` even before any window is shown.
 static STARTED_MINIMIZED_IDLE: AtomicBool = AtomicBool::new(false);
 
-/// Guarantees graceful shutdown runs at most once across tray quit and `RunEvent::Exit`.
-static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+/// Coordinates single-execution graceful teardown with shared completion waiting and single
+/// terminal-action ownership (`exit(0)` / `request_restart()`), preventing concurrent callers from
+/// returning before teardown completes or triggering duplicate terminal actions.
+struct GracefulShutdownGate {
+    started: AtomicBool,
+    done_tx: tokio::sync::watch::Sender<bool>,
+    terminal_claimed: AtomicBool,
+}
+
+impl GracefulShutdownGate {
+    fn new() -> Self {
+        let (done_tx, _rx) = tokio::sync::watch::channel(false);
+        Self {
+            started: AtomicBool::new(false),
+            done_tx,
+            terminal_claimed: AtomicBool::new(false),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        *self.done_tx.borrow()
+    }
+
+    async fn run_once<F, Fut>(&self, teardown: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let mut rx = self.done_tx.subscribe();
+            while !*rx.borrow_and_update() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        struct DoneGuard<'a>(&'a tokio::sync::watch::Sender<bool>);
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                // Use `send_replace` rather than `send`: Tokio's `watch::Sender::send` returns
+                // `Err(SendError)` WITHOUT updating the stored value when `receiver_count == 0`,
+                // which would leave `is_done() == false` on normal single-caller quit/relaunch
+                // and deadlock `RunEvent::Exit`.
+                let _ = self.0.send_replace(true);
+            }
+        }
+        let _guard = DoneGuard(&self.done_tx);
+        teardown().await;
+    }
+
+    fn claim_terminal_action(&self) -> bool {
+        self.terminal_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+/// Process-wide graceful shutdown & terminal-action gate shared across tray quit, relaunch, and `RunEvent::Exit`.
+static SHUTDOWN_GATE: OnceLock<GracefulShutdownGate> = OnceLock::new();
+
+fn shutdown_gate() -> &'static GracefulShutdownGate {
+    SHUTDOWN_GATE.get_or_init(GracefulShutdownGate::new)
+}
 
 struct RebuildGuard;
 
@@ -412,7 +479,7 @@ pub fn handle_run_event(app_handle: &AppHandle, event: tauri::RunEvent) {
         }
         tauri::RunEvent::Exit => {
             tracing::info!("LinkPulse desktop runtime exiting");
-            if !SHUTDOWN_STARTED.load(Ordering::Acquire) {
+            if !shutdown_gate().is_done() {
                 tauri::async_runtime::block_on(perform_graceful_shutdown(app_handle));
             }
         }
@@ -459,15 +526,38 @@ fn disconnect_all_remote_sessions(app: &AppHandle) {
                     "host_control.disconnect_session returned non-fatal result during tray disconnect"
                 );
             }
-            crate::host_controlled::destroy_host_controlled_window(&app_handle);
-            update_tray_controlled_status(&app_handle, 0);
             if let Some(state) = app_handle.try_state::<DesktopState>() {
-                let cleared = state.host_controlled.clear();
-                let _ = app_handle.emit(crate::host_controlled::HOST_CONTROLLED_EVENT_NAME, &cleared);
-                if let Ok(status) = state.host_control.status().await {
-                    let _ = state.engine.apply_host_runtime_status(&status);
-                    let _ = app_handle.emit("linkpulse://host-runtime-status", &status);
+                {
+                    let _emit_guard = state.host_controlled.lock_emit().await;
+                    let cleared = state.host_controlled.clear();
+                    crate::host_controlled::destroy_host_controlled_window(&app_handle);
+                    update_tray_controlled_status(&app_handle, 0);
+                    let _ = app_handle
+                        .emit(crate::host_controlled::HOST_CONTROLLED_EVENT_NAME, &cleared);
                 }
+                let sample_gen = state.host_controlled.begin_generation();
+                if let Ok(status) = state.host_control.status().await {
+                    let clients = if status.allow_remote && status.engine_running {
+                        state.host_control.list_clients().await.ok()
+                    } else {
+                        Some(Vec::new())
+                    };
+                    let _ = crate::reconcile_and_broadcast_host_status(
+                        &app_handle,
+                        &state.engine,
+                        &state.trust_store,
+                        &state.host_controlled,
+                        status,
+                        clients.as_deref(),
+                        sample_gen,
+                        true,
+                        true,
+                    )
+                    .await;
+                }
+            } else {
+                crate::host_controlled::destroy_host_controlled_window(&app_handle);
+                update_tray_controlled_status(&app_handle, 0);
             }
             let _ = app_handle.emit("linkpulse://host-notice", "已断开当前远程连接");
         }
@@ -475,54 +565,67 @@ fn disconnect_all_remote_sessions(app: &AppHandle) {
 }
 
 /// Idempotently shuts down active outbound streams, desktop-owned host controllers, and
-/// `LinkPulseEngine` with bounded timeouts so exit paths never hang or leak local child engines.
+/// `LinkPulseEngine` with bounded timeouts so exit/restart paths never hang or leak child engines.
+///
+/// Concurrent callers await the in-flight teardown completion rather than returning early before
+/// cleanup finishes.
 ///
 /// Note: on Windows, `WindowsHostControlClient::shutdown` preserves the resident system service
 /// `LinkPulseService` and only cleans up any local dev-mode fallback engine owned by this process.
 /// On macOS, `MacHostController::shutdown` cleanly stops the process-owned child streaming engine.
-async fn perform_graceful_shutdown(app: &AppHandle) {
-    if SHUTDOWN_STARTED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
+pub(crate) async fn perform_graceful_shutdown(app: &AppHandle) {
+    shutdown_gate()
+        .run_once(|| async {
+            STARTED_MINIMIZED_IDLE.store(false, Ordering::Release);
+            crate::host_controlled::destroy_host_controlled_window(app);
 
+            let handles = app.try_state::<DesktopState>().map(|s| {
+                (
+                    Arc::clone(&s.streaming),
+                    Arc::clone(&s.host_control),
+                    Arc::clone(&s.engine),
+                )
+            });
+
+            if let Some((streaming, host_control, engine)) = handles {
+                if tokio::time::timeout(Duration::from_secs(3), streaming.stop_session())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "Timed out waiting for active remote streaming session to stop during exit"
+                    );
+                }
+
+                match tokio::time::timeout(Duration::from_secs(3), host_control.shutdown()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "host_control.shutdown failed during exit");
+                    }
+                    Err(_) => {
+                        tracing::warn!("Timed out waiting for host_control.shutdown during exit");
+                    }
+                }
+
+                if tokio::time::timeout(Duration::from_secs(2), engine.shutdown())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("Timed out waiting for LinkPulseEngine.shutdown during exit");
+                }
+            }
+        })
+        .await;
+}
+
+/// Gracefully shuts down streaming sessions, `HostControlContract`, and `LinkPulseEngine` off the
+/// main thread, then triggers Tauri v2's `AppHandle::request_restart()` exactly once so
+/// `RunEvent::Exit` and `cleanup_before_exit()` (including single-instance lock release) run cleanly.
+pub(crate) async fn trigger_graceful_restart(app: &AppHandle) {
     STARTED_MINIMIZED_IDLE.store(false, Ordering::Release);
-    crate::host_controlled::destroy_host_controlled_window(app);
-
-    let handles = app.try_state::<DesktopState>().map(|s| {
-        (
-            Arc::clone(&s.streaming),
-            Arc::clone(&s.host_control),
-            Arc::clone(&s.engine),
-        )
-    });
-
-    if let Some((streaming, host_control, engine)) = handles {
-        if tokio::time::timeout(Duration::from_secs(3), streaming.stop_session())
-            .await
-            .is_err()
-        {
-            tracing::warn!("Timed out waiting for active remote streaming session to stop during exit");
-        }
-
-        match tokio::time::timeout(Duration::from_secs(3), host_control.shutdown()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "host_control.shutdown failed during exit");
-            }
-            Err(_) => {
-                tracing::warn!("Timed out waiting for host_control.shutdown during exit");
-            }
-        }
-
-        if tokio::time::timeout(Duration::from_secs(2), engine.shutdown())
-            .await
-            .is_err()
-        {
-            tracing::warn!("Timed out waiting for LinkPulseEngine.shutdown during exit");
-        }
+    perform_graceful_shutdown(app).await;
+    if shutdown_gate().claim_terminal_action() {
+        app.request_restart();
     }
 }
 
@@ -534,7 +637,9 @@ fn quit_application(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         perform_graceful_shutdown(&app_handle).await;
-        app_handle.exit(0);
+        if shutdown_gate().claim_terminal_action() {
+            app_handle.exit(0);
+        }
     });
 }
 
@@ -597,5 +702,101 @@ mod tests {
         assert_eq!(effective_close_to_tray_preference(Some(&dir)), Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_gate_waits_for_completion_and_claims_terminal_action_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let gate = Arc::new(GracefulShutdownGate::new());
+        let teardown_runs = Arc::new(AtomicUsize::new(0));
+        let teardown_finished = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let g1 = Arc::clone(&gate);
+        let runs1 = Arc::clone(&teardown_runs);
+        let fin1 = Arc::clone(&teardown_finished);
+        let task1 = tokio::spawn(async move {
+            g1.run_once(|| async move {
+                runs1.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                fin1.store(true, Ordering::Release);
+            })
+            .await;
+            g1.claim_terminal_action()
+        });
+
+        started_rx.await.expect("task1 entered teardown");
+
+        // Concurrent second caller (e.g. relaunch_app racing quit_application) MUST NOT return
+        // early before task1's teardown completes!
+        let g2 = Arc::clone(&gate);
+        let runs2 = Arc::clone(&teardown_runs);
+        let fin2 = Arc::clone(&teardown_finished);
+        let task2 = tokio::spawn(async move {
+            g2.run_once(|| async move {
+                runs2.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+            assert!(
+                fin2.load(Ordering::Acquire),
+                "concurrent caller must wait until teardown finishes"
+            );
+            g2.claim_terminal_action()
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!task2.is_finished(), "task2 must still be waiting on teardown");
+        assert!(!gate.is_done());
+
+        release_tx.send(()).expect("release teardown");
+        let (claimed1, claimed2) = tokio::join!(task1, task2);
+        let claimed1 = claimed1.expect("task1 ok");
+        let claimed2 = claimed2.expect("task2 ok");
+
+        assert!(gate.is_done());
+        assert_eq!(teardown_runs.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            claimed1, claimed2,
+            "exactly one caller may claim terminal action (exit/request_restart)"
+        );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_gate_single_caller_completes_with_zero_subscribers() {
+        use std::sync::atomic::AtomicUsize;
+
+        let gate = Arc::new(GracefulShutdownGate::new());
+        assert_eq!(gate.done_tx.receiver_count(), 0);
+        assert!(!gate.is_done());
+
+        let teardown_runs = Arc::new(AtomicUsize::new(0));
+        let runs1 = Arc::clone(&teardown_runs);
+        gate.run_once(|| async move {
+            runs1.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+
+        assert!(
+            gate.is_done(),
+            "single-caller completion with zero subscribers must transition watch state to done"
+        );
+        assert_eq!(teardown_runs.load(Ordering::SeqCst), 1);
+
+        // A subsequent caller (e.g. RunEvent::Exit after single-caller quit or relaunch) must
+        // observe completion immediately without hanging and without re-running teardown.
+        let runs2 = Arc::clone(&teardown_runs);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            gate.run_once(|| async move {
+                runs2.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+        })
+        .await
+        .expect("subsequent waiter after single-caller shutdown must return immediately");
+
+        assert_eq!(teardown_runs.load(Ordering::SeqCst), 1);
     }
 }

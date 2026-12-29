@@ -10,11 +10,14 @@
 //! - Updates the system tray tooltip so the user can always verify controlled status even when
 //!   the main window is closed to tray.
 
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 
 use chrono::Utc;
 use linkpulse_core::TrustStore;
-use linkpulse_proto::{DeviceOs, HostDegradationCode, HostRuntimeStatus, PairedEngineClient};
+use linkpulse_proto::{DeviceOs, HostRuntimeStatus, PairedEngineClient};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 
@@ -45,54 +48,84 @@ pub(crate) struct HostControlledSnapshot {
     pub started_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LastStatusSignature {
-    allow_remote: bool,
-    engine_running: bool,
-    active_sessions: u32,
-    degradation: Option<HostDegradationCode>,
-    view_only_enforced: bool,
-}
-
-impl LastStatusSignature {
-    fn from_status(status: &HostRuntimeStatus) -> Self {
-        Self {
-            allow_remote: status.allow_remote,
-            engine_running: status.engine_running,
-            active_sessions: status.active_sessions,
-            degradation: status.degradation,
-            view_only_enforced: status.view_only_enforced,
-        }
-    }
+/// Compares two [`HostRuntimeStatus`] snapshots across all meaningful runtime fields
+/// (`contract_version`, `support_level`, `allow_remote`, `engine_installed`, `engine_running`,
+/// `view_only_enforced`, `active_sessions`, `host_spki_sha256`, `degradation`,
+/// `missing_permissions`, `capabilities` including `media_spki_sha256`, and `summary`),
+/// ignoring only the volatile `updated_at` timestamp.
+fn host_status_meaningfully_equal(a: &HostRuntimeStatus, b: &HostRuntimeStatus) -> bool {
+    let mut normalized_a = a.clone();
+    normalized_a.updated_at = b.updated_at;
+    normalized_a == *b
 }
 
 /// Transition summary returned by [`HostControlledTracker::reconcile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostControlledDiff {
     pub status_changed: bool,
+    /// `true` whenever `effective_status` differs meaningfully from the last status synced to
+    /// `LinkPulseEngine::apply_host_runtime_status` (or the engine has never been synced yet).
+    pub engine_sync_needed: bool,
     pub controlled_changed: bool,
     pub entered_controlled: bool,
     pub exited_controlled: bool,
+    pub session_epoch: u64,
     pub effective_status: HostRuntimeStatus,
     pub snapshot: HostControlledSnapshot,
 }
 
 #[derive(Debug, Default)]
 struct TrackerInner {
-    last_status: Option<LastStatusSignature>,
+    /// Last `HostRuntimeStatus` actually accepted and broadcast to UI via `reconcile_with_generation`.
+    last_broadcast_status: Option<HostRuntimeStatus>,
+    /// Last `HostRuntimeStatus` actually synced to `LinkPulseEngine::apply_host_runtime_status`.
+    /// Tracked independently from UI broadcast dedup so early pre-`DesktopState` macOS startup
+    /// callbacks (where `engine` is unavailable) can never suppress subsequent engine sync.
+    last_engine_synced_status: Option<HostRuntimeStatus>,
+    /// Latest effective `HostRuntimeStatus` reflecting both accepted reconciliations and `clear()`.
+    last_effective_status: Option<HostRuntimeStatus>,
     last_snapshot: HostControlledSnapshot,
     started_at_ms: Option<i64>,
+    min_accepted_generation: u64,
+    /// Monotonic epoch incremented on controlled-session enter, exit, and `clear()` so async
+    /// floating-bar creation can detect disconnects or rapid reconnects mid-build.
+    controlled_session_epoch: u64,
 }
 
 /// Stateful, race-free tracker reconciling live `HostRuntimeStatus` + connected clients.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct HostControlledTracker {
     inner: Mutex<TrackerInner>,
+    emit_lock: tokio::sync::Mutex<()>,
+    window_lock: tokio::sync::Mutex<()>,
+    generation: AtomicU64,
+}
+
+impl Default for HostControlledTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HostControlledTracker {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Mutex::new(TrackerInner::default()),
+            emit_lock: tokio::sync::Mutex::new(()),
+            window_lock: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Acquires the async emit/reconciliation serialization lock so UI/engine broadcasts stay
+    /// strictly ordered across concurrent probes, disconnects, and EngineEvents.
+    pub(crate) async fn lock_emit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.emit_lock.lock().await
+    }
+
+    /// Allocates a strictly increasing monotonic sample generation before probing host status.
+    pub(crate) fn begin_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(crate) fn current_active_sessions(&self) -> u32 {
@@ -103,15 +136,76 @@ impl HostControlledTracker {
             .active_sessions
     }
 
+    /// Returns the authoritative current controlled-host snapshot (O(1), zero engine IPC).
+    pub(crate) fn current_snapshot(&self) -> HostControlledSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_snapshot
+            .clone()
+    }
+
+    /// Returns the latest accepted effective `HostRuntimeStatus` (reflecting `clear()`), or if no
+    /// reconciliation has succeeded yet before a stale rejection, returns `fallback` clamped to
+    /// the tracker's authoritative `active_sessions`.
+    pub(crate) fn latest_effective_status_or_clamped(
+        &self,
+        mut fallback: HostRuntimeStatus,
+    ) -> HostRuntimeStatus {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref latest) = guard.last_effective_status {
+            return latest.clone();
+        }
+        fallback.active_sessions = guard.last_snapshot.active_sessions;
+        fallback
+    }
+
+    /// Atomically reads `(controlled_session_epoch, current_snapshot)`.
+    pub(crate) fn current_session_snapshot(&self) -> (u64, HostControlledSnapshot) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.controlled_session_epoch, guard.last_snapshot.clone())
+    }
+
+    /// Returns `true` iff `expected_epoch` still corresponds to an active controlled session.
+    pub(crate) fn is_controlled_session_current(&self, expected_epoch: u64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_snapshot.active_sessions > 0
+            && guard.controlled_session_epoch == expected_epoch
+    }
+
+    /// Records that `status` has been applied to `LinkPulseEngine::apply_host_runtime_status`
+    /// under `lock_emit()`, decoupled from UI broadcast deduplication.
+    pub(crate) fn mark_engine_synced(&self, status: &HostRuntimeStatus) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_engine_synced_status = Some(status.clone());
+    }
+
     /// Reconciles raw `HostRuntimeStatus` and optional live engine `clients` into an authoritative
     /// controlled-state snapshot and transition diff.
+    #[cfg(test)]
     pub(crate) fn reconcile(
         &self,
-        mut status: HostRuntimeStatus,
+        status: HostRuntimeStatus,
         clients: Option<&[PairedEngineClient]>,
         trust_store: Option<&TrustStore>,
         now_ms: i64,
     ) -> HostControlledDiff {
+        let gen = self.begin_generation();
+        self.reconcile_with_generation(gen, status, clients, trust_store, now_ms)
+            .expect("fresh generation is always accepted")
+    }
+
+    /// Generation-guarded reconciliation: rejects stale probes whose `sample_gen` precedes an
+    /// already-accepted newer snapshot or explicit `clear()` (preventing pre-disconnect polls from
+    /// resurrecting `active_sessions > 0`).
+    pub(crate) fn reconcile_with_generation(
+        &self,
+        sample_gen: u64,
+        mut status: HostRuntimeStatus,
+        clients: Option<&[PairedEngineClient]>,
+        trust_store: Option<&TrustStore>,
+        now_ms: i64,
+    ) -> Option<HostControlledDiff> {
         let mut controllers: Vec<HostControlledPeer> = Vec::new();
         if status.allow_remote && status.engine_running {
             if let Some(list) = clients {
@@ -146,6 +240,11 @@ impl HostControlledTracker {
         status.active_sessions = effective_active;
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if sample_gen < guard.min_accepted_generation {
+            return None;
+        }
+        guard.min_accepted_generation = sample_gen;
+
         let prev_active = guard.last_snapshot.active_sessions;
 
         if effective_active > 0 {
@@ -168,32 +267,50 @@ impl HostControlledTracker {
             started_at_ms: guard.started_at_ms,
         };
 
-        let next_sig = LastStatusSignature::from_status(&status);
-        let status_changed = guard.last_status.as_ref() != Some(&next_sig);
+        let status_changed = match guard.last_broadcast_status.as_ref() {
+            None => true,
+            Some(prev) => !host_status_meaningfully_equal(prev, &status),
+        };
+        let engine_sync_needed = match guard.last_engine_synced_status.as_ref() {
+            None => true,
+            Some(prev) => !host_status_meaningfully_equal(prev, &status),
+        };
         let controlled_changed = guard.last_snapshot != snapshot;
         let entered_controlled = prev_active == 0 && effective_active > 0;
         let exited_controlled = prev_active > 0 && effective_active == 0;
+        if entered_controlled || exited_controlled {
+            guard.controlled_session_epoch = guard.controlled_session_epoch.wrapping_add(1);
+        }
+        let session_epoch = guard.controlled_session_epoch;
 
-        guard.last_status = Some(next_sig);
+        guard.last_broadcast_status = Some(status.clone());
+        guard.last_effective_status = Some(status.clone());
         guard.last_snapshot = snapshot.clone();
 
-        HostControlledDiff {
+        Some(HostControlledDiff {
             status_changed,
+            engine_sync_needed,
             controlled_changed,
             entered_controlled,
             exited_controlled,
+            session_epoch,
             effective_status: status,
             snapshot,
-        }
+        })
     }
 
-    /// Immediately clears active controlled state (e.g. after explicit local disconnect).
+    /// Immediately clears active controlled state (e.g. after explicit local disconnect) and
+    /// advances both `min_accepted_generation` and `controlled_session_epoch` so older in-flight
+    /// probes or floating-bar builds cannot resurrect state.
     pub(crate) fn clear(&self) -> HostControlledSnapshot {
+        let clear_gen = self.begin_generation();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.min_accepted_generation = guard.min_accepted_generation.max(clear_gen);
+        guard.controlled_session_epoch = guard.controlled_session_epoch.wrapping_add(1);
         guard.started_at_ms = None;
         guard.last_snapshot = HostControlledSnapshot::default();
-        if let Some(ref mut sig) = guard.last_status {
-            sig.active_sessions = 0;
+        if let Some(ref mut eff) = guard.last_effective_status {
+            eff.active_sessions = 0;
         }
         guard.last_snapshot.clone()
     }
@@ -277,6 +394,7 @@ pub(crate) fn build_host_controlled_url(snapshot: &HostControlledSnapshot) -> St
 /// Applies the controlled-state snapshot to the desktop floating bar, tray tooltip, and WebViews.
 pub(crate) fn sync_host_controlled_ui(
     app: &AppHandle,
+    tracker: &Arc<HostControlledTracker>,
     diff: &HostControlledDiff,
 ) {
     let snapshot = &diff.snapshot;
@@ -288,9 +406,10 @@ pub(crate) fn sync_host_controlled_ui(
         // during the same session we don't harass them every 2s — only reopen on `0 -> >0`.
         if diff.entered_controlled {
             let app_clone = app.clone();
-            let snap_clone = snapshot.clone();
+            let tracker_clone = Arc::clone(tracker);
+            let expected_epoch = diff.session_epoch;
             tauri::async_runtime::spawn(async move {
-                ensure_host_controlled_window(&app_clone, &snap_clone);
+                ensure_host_controlled_window(&app_clone, &tracker_clone, expected_epoch).await;
             });
             let controller_label = snapshot
                 .controllers
@@ -319,15 +438,40 @@ pub(crate) fn sync_host_controlled_ui(
 }
 
 /// Creates or refreshes the compact top-center always-on-top `host-controlled` floating bar.
-pub(crate) fn ensure_host_controlled_window(app: &AppHandle, snapshot: &HostControlledSnapshot) {
-    if let Some(window) = app.get_webview_window(HOST_CONTROLLED_WINDOW_LABEL) {
-        let _ = window.set_always_on_top(true);
-        let _ = window.show();
-        let _ = app.emit(HOST_CONTROLLED_EVENT_NAME, snapshot);
+///
+/// Serializes async window construction via `tracker.window_lock` and revalidates `expected_epoch`
+/// under `tracker.lock_emit()` right before showing so an intervening disconnect or rapid session
+/// churn during WebView build destroys obsolete windows instead of showing a zombie bar or
+/// rebroadcasting a stale active snapshot outside the serialization lock.
+pub(crate) async fn ensure_host_controlled_window(
+    app: &AppHandle,
+    tracker: &Arc<HostControlledTracker>,
+    expected_epoch: u64,
+) {
+    let _window_guard = tracker.window_lock.lock().await;
+
+    let (live_epoch, live_snap) = tracker.current_session_snapshot();
+    if live_epoch != expected_epoch || live_snap.active_sessions == 0 {
         return;
     }
 
-    let url = build_host_controlled_url(snapshot);
+    if app
+        .get_webview_window(HOST_CONTROLLED_WINDOW_LABEL)
+        .is_some()
+    {
+        let _emit_guard = tracker.lock_emit().await;
+        if let Some(window) = app.get_webview_window(HOST_CONTROLLED_WINDOW_LABEL) {
+            if !tracker.is_controlled_session_current(expected_epoch) {
+                destroy_webview_window(&window);
+                return;
+            }
+            let _ = window.set_always_on_top(true);
+            let _ = window.show();
+            return;
+        }
+    }
+
+    let url = build_host_controlled_url(&live_snap);
     let builder = WebviewWindowBuilder::new(
         app,
         HOST_CONTROLLED_WINDOW_LABEL,
@@ -345,11 +489,20 @@ pub(crate) fn ensure_host_controlled_window(app: &AppHandle, snapshot: &HostCont
 
     match builder.build() {
         Ok(window) => {
+            let _emit_guard = tracker.lock_emit().await;
+            if !tracker.is_controlled_session_current(expected_epoch) {
+                destroy_webview_window(&window);
+                tracing::debug!(
+                    expected_epoch,
+                    "Destroyed obsolete host-controlled window built during disconnect"
+                );
+                return;
+            }
             position_top_center(&window);
             let _ = window.show();
-            let _ = app.emit(HOST_CONTROLLED_EVENT_NAME, snapshot);
             tracing::info!(
-                active_sessions = snapshot.active_sessions,
+                active_sessions = live_snap.active_sessions,
+                session_epoch = expected_epoch,
                 "Opened host-controlled floating status bar"
             );
         }
@@ -362,17 +515,21 @@ pub(crate) fn ensure_host_controlled_window(app: &AppHandle, snapshot: &HostCont
     }
 }
 
+fn destroy_webview_window(window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    if let Err(err) = window.destroy() {
+        tracing::debug!(
+            error = %err,
+            "Failed to destroy host-controlled window; falling back to close"
+        );
+        let _ = window.close();
+    }
+}
+
 /// Immediately hides and destroys the `host-controlled` floating bar window if open.
 pub(crate) fn destroy_host_controlled_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(HOST_CONTROLLED_WINDOW_LABEL) {
-        let _ = window.hide();
-        if let Err(err) = window.destroy() {
-            tracing::debug!(
-                error = %err,
-                "Failed to destroy host-controlled window; falling back to close"
-            );
-            let _ = window.close();
-        }
+        destroy_webview_window(&window);
     }
 }
 
@@ -495,5 +652,170 @@ mod tests {
         assert!(url.starts_with("index.html?window=host-controlled&count=1&name="));
         assert!(url.contains("&view_only=1&started_at=1700000000000"));
         assert!(!url.contains(' '));
+    }
+
+    #[test]
+    fn stale_generation_after_clear_is_rejected_and_current_snapshot_stays_clean() {
+        let tracker = HostControlledTracker::new();
+        let clients = vec![make_client("u-mac", "fireworksdeMacBook-Air", true, false)];
+
+        // Enter controlled state at gen 1
+        let gen1 = tracker.begin_generation();
+        let d1 = tracker
+            .reconcile_with_generation(gen1, make_status(true, true, 1), Some(&clients), None, 1000)
+            .expect("gen1 accepted");
+        assert_eq!(d1.snapshot.active_sessions, 1);
+        assert_eq!(tracker.current_snapshot().active_sessions, 1);
+        assert_eq!(tracker.current_snapshot().started_at_ms, Some(1000));
+
+        // Background probe starts BEFORE disconnect (gen2)
+        let stale_gen = tracker.begin_generation();
+
+        // Explicit disconnect calls clear() (advances min_accepted_generation past stale_gen)
+        let cleared = tracker.clear();
+        assert_eq!(cleared.active_sessions, 0);
+        assert_eq!(tracker.current_snapshot().active_sessions, 0);
+        assert_eq!(tracker.current_snapshot().started_at_ms, None);
+
+        // Stale pre-disconnect probe finishes late -> MUST be rejected so it cannot resurrect active_sessions=1
+        let dropped = tracker.reconcile_with_generation(
+            stale_gen,
+            make_status(true, true, 1),
+            Some(&clients),
+            None,
+            2000,
+        );
+        assert!(dropped.is_none(), "stale pre-clear probe must be rejected");
+        assert_eq!(tracker.current_snapshot().active_sessions, 0);
+
+        // Fresh post-disconnect probe (gen > clear_gen) is accepted
+        let fresh_gen = tracker.begin_generation();
+        let d_fresh = tracker
+            .reconcile_with_generation(fresh_gen, make_status(true, true, 0), Some(&[]), None, 2500)
+            .expect("fresh post-clear probe accepted");
+        assert_eq!(d_fresh.snapshot.active_sessions, 0);
+        assert!(
+            d_fresh.status_changed,
+            "first post-clear status with active_sessions=0 must emit to sync engine/UI"
+        );
+    }
+
+    #[test]
+    fn status_dedup_detects_spki_capabilities_permissions_install_and_summary_changes() {
+        use linkpulse_proto::PermissionKind;
+
+        let tracker = HostControlledTracker::new();
+        let mut base = make_status(true, true, 0);
+        base.updated_at = Utc::now();
+
+        let d0 = tracker.reconcile(base.clone(), Some(&[]), None, 1000);
+        assert!(d0.status_changed);
+
+        // Changing ONLY volatile `updated_at` must remain deduplicated.
+        let mut only_ts = base.clone();
+        only_ts.updated_at = base.updated_at + chrono::Duration::seconds(5);
+        let d_ts = tracker.reconcile(only_ts, Some(&[]), None, 2000);
+        assert!(!d_ts.status_changed);
+
+        // Changing `host_spki_sha256` must NOT be suppressed.
+        let mut with_host_spki = base.clone();
+        with_host_spki.host_spki_sha256 = Some("spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        let d_host_spki = tracker.reconcile(with_host_spki.clone(), Some(&[]), None, 3000);
+        assert!(d_host_spki.status_changed);
+
+        // Changing `capabilities.media_spki_sha256` must NOT be suppressed.
+        let mut with_media_spki = with_host_spki.clone();
+        with_media_spki.capabilities.media_spki_sha256 =
+            Some("spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+        let d_media_spki = tracker.reconcile(with_media_spki.clone(), Some(&[]), None, 4000);
+        assert!(d_media_spki.status_changed);
+
+        // Changing `missing_permissions` must NOT be suppressed.
+        let mut with_missing = with_media_spki.clone();
+        with_missing.missing_permissions = vec![PermissionKind::Accessibility];
+        let d_missing = tracker.reconcile(with_missing.clone(), Some(&[]), None, 5000);
+        assert!(d_missing.status_changed);
+
+        // Changing `engine_installed` must NOT be suppressed.
+        let mut uninstalled = with_missing.clone();
+        uninstalled.engine_installed = false;
+        let d_inst = tracker.reconcile(uninstalled.clone(), Some(&[]), None, 6000);
+        assert!(d_inst.status_changed);
+
+        // Changing `support_level` must NOT be suppressed.
+        let mut view_only_level = uninstalled.clone();
+        view_only_level.support_level = HostSupportLevel::ViewOnlyHost;
+        let d_level = tracker.reconcile(view_only_level.clone(), Some(&[]), None, 7000);
+        assert!(d_level.status_changed);
+
+        // Changing `summary` must NOT be suppressed.
+        let mut new_summary = view_only_level;
+        new_summary.summary = "media cert rotated".to_string();
+        let d_summary = tracker.reconcile(new_summary, Some(&[]), None, 8000);
+        assert!(d_summary.status_changed);
+    }
+
+    #[test]
+    fn session_epoch_invalidates_obsolete_window_on_clear_and_reconnect() {
+        let tracker = HostControlledTracker::new();
+        let clients = vec![make_client("u-mac", "fireworksdeMacBook-Air", true, false)];
+
+        let d1 = tracker.reconcile(make_status(true, true, 1), Some(&clients), None, 1000);
+        assert!(d1.entered_controlled);
+        let epoch1 = d1.session_epoch;
+        assert!(tracker.is_controlled_session_current(epoch1));
+
+        // Explicit disconnect invalidates epoch1 and clamps latest effective status to 0.
+        let _ = tracker.clear();
+        assert!(!tracker.is_controlled_session_current(epoch1));
+        let fallback_effective =
+            tracker.latest_effective_status_or_clamped(make_status(true, true, 1));
+        assert_eq!(fallback_effective.active_sessions, 0);
+
+        // Rapid reconnect starts a fresh epoch2 != epoch1 so epoch1's delayed window build stays obsolete.
+        let d2 = tracker.reconcile(make_status(true, true, 1), Some(&clients), None, 2000);
+        assert!(d2.entered_controlled);
+        assert_ne!(d2.session_epoch, epoch1);
+        assert!(!tracker.is_controlled_session_current(epoch1));
+        assert!(tracker.is_controlled_session_current(d2.session_epoch));
+    }
+
+    #[test]
+    fn early_startup_reconcile_without_engine_does_not_suppress_subsequent_engine_sync() {
+        let tracker = HostControlledTracker::new();
+        let mut status = make_status(true, true, 0);
+        status.capabilities.media_spki_sha256 =
+            Some("spki-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string());
+
+        // 1. Pre-`DesktopState` startup callback (engine = None): updates UI broadcast state,
+        //    does NOT call `mark_engine_synced`.
+        let d1 = tracker.reconcile(status.clone(), Some(&[]), None, 1000);
+        assert!(d1.status_changed);
+        assert!(d1.engine_sync_needed);
+
+        // 2. Subsequent identical status once `DesktopState` IS managed: UI broadcast can dedup
+        //    (`status_changed == false`), but `engine_sync_needed` MUST remain `true` so
+        //    `LinkPulseEngine::apply_host_runtime_status` still runs inside `lock_emit()`.
+        let d2 = tracker.reconcile(status.clone(), Some(&[]), None, 2000);
+        assert!(!d2.status_changed);
+        assert!(
+            d2.engine_sync_needed,
+            "pre-DesktopState reconcile without engine must not suppress later engine sync"
+        );
+
+        // 3. Once the reconciler actually syncs `engine` and marks it synced, identical ticks
+        //    deduplicate both UI and engine cleanly.
+        tracker.mark_engine_synced(&d2.effective_status);
+        let d3 = tracker.reconcile(status.clone(), Some(&[]), None, 3000);
+        assert!(!d3.status_changed);
+        assert!(!d3.engine_sync_needed);
+
+        // 4. Meaningful change (media cert rotation) flips BOTH back to true.
+        let mut rotated = status;
+        rotated.capabilities.media_spki_sha256 =
+            Some("spki-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string());
+        let d4 = tracker.reconcile(rotated, Some(&[]), None, 4000);
+        assert!(d4.status_changed);
+        assert!(d4.engine_sync_needed);
     }
 }

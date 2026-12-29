@@ -11,7 +11,6 @@ import {
   type ReactNode,
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   AlertProvider,
   OverlayProvider,
@@ -67,8 +66,6 @@ import {
   type ClientLockStatus,
   type DesktopPreferences,
   type DeviceInfo,
-  type HostControlledPeer,
-  type HostControlledSnapshot,
   type HostRuntimeStatus,
   type LinkPulsePermission,
   type LocalHostState,
@@ -401,8 +398,11 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
   const [hostStatusState, setHostStatusState] = useState<HostRuntimeStatus | null>(
     store.hostRuntimeStatus
   );
-  const [hostControlledPeers, setHostControlledPeers] = useState<HostControlledPeer[]>([]);
-  const [hostControlledSinceMs, setHostControlledSinceMs] = useState<number | null>(null);
+  const hostControlledPeers = store.hostControlled.controllers;
+  const hostControlledSinceMs =
+    store.hostControlled.active_sessions > 0
+      ? store.hostControlled.started_at_ms ?? null
+      : null;
   const [outboundSessionSinceMs, setOutboundSessionSinceMs] = useState<number | null>(null);
   const [authPolicyState, setAuthPolicyState] = useState<RemoteAuthPolicy>(store.authPolicy);
   const [qualityPresetState, setQualityPresetState] = useState<QualityPreset>(store.qualityPreset);
@@ -447,69 +447,37 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     grant: SessionGrant | null;
   } | null>(null);
   const lastIncomingPairIdRef = useRef<string | null>(null);
-  const prevActiveHostSessionsRef = useRef<number>(
-    store.hostRuntimeStatus?.active_sessions ?? store.localHost.active_sessions ?? 0
-  );
+  const prevControlledCountRef = useRef<number>(store.hostControlled.active_sessions);
+  const macPermRefreshInFlightRef = useRef<Promise<MacPermissionStatus | null> | null>(null);
+  const macPermissionModalOpenRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    macPermissionModalOpenRef.current = macPermissionModal.open;
+  }, [macPermissionModal.open]);
 
   // Sync store push updates & hydration snapshots into local mirrors
   useEffect(() => {
     setHostStatusState(store.hostRuntimeStatus);
   }, [store.hostRuntimeStatus]);
 
-  // Listen to real-time controlled-host snapshots emitted by Rust `host_controlled.rs`
+  // Refresh trustedClients once whenever authoritative `store.hostControlled.active_sessions` changes.
   useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let active = true;
-    let unlisten: UnlistenFn | null = null;
-    void listen<HostControlledSnapshot>("linkpulse://host-controlled-state", (event) => {
-      if (!active) return;
-      const snap = event.payload;
-      setHostControlledPeers(snap?.controllers ?? []);
-      setHostControlledSinceMs(
-        snap && snap.active_sessions > 0 ? snap.started_at_ms ?? Date.now() : null
-      );
-      if (snap && snap.active_sessions > 0) {
-        void listTrustedClients()
-          .then((clients) => {
-            if (active) setTrustedClientsState(clients);
-          })
-          .catch(() => {});
-      }
-    })
-      .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-      if (unlisten) unlisten();
-    };
-  }, []);
-
-  // Automatically refresh connected clients & track controlled duration whenever active_sessions changes
-  useEffect(() => {
-    const activeCount =
-      hostStatusState?.active_sessions ?? store.localHost.active_sessions ?? 0;
-    const prevCount = prevActiveHostSessionsRef.current;
-    prevActiveHostSessionsRef.current = activeCount;
-
-    if (activeCount > 0) {
-      setHostControlledSinceMs((prev) => prev ?? Date.now());
-    } else {
-      setHostControlledSinceMs(null);
-      setHostControlledPeers([]);
-    }
-
+    const activeCount = store.hostControlled.active_sessions;
+    const prevCount = prevControlledCountRef.current;
+    prevControlledCountRef.current = activeCount;
     if (activeCount !== prevCount && isTauriRuntime()) {
+      let active = true;
       void listTrustedClients()
-        .then((clients) => setTrustedClientsState(clients))
+        .then((clients) => {
+          if (active) setTrustedClientsState(clients);
+        })
         .catch(() => {});
+      return () => {
+        active = false;
+      };
     }
-  }, [hostStatusState?.active_sessions, store.localHost.active_sessions]);
+    return undefined;
+  }, [store.hostControlled.active_sessions]);
 
   // Track outbound remote session start timestamp for live ticking 连接时长 HH:MM:SS
   useEffect(() => {
@@ -562,24 +530,48 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     lastIncomingPairIdRef.current = reqId;
   }, [store.incomingLanPair]);
 
-  // Silently probe live macOS TCC permission status on startup & window focus (zero OS prompts).
+  const refreshMacPermissionStatus = useCallback(async (): Promise<MacPermissionStatus | null> => {
+    if (macPermRefreshInFlightRef.current) {
+      return macPermRefreshInFlightRef.current;
+    }
+    const pending = getMacPermissionStatus()
+      .then((snap) => {
+        setMacPermissionState(snap);
+        return snap;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (macPermRefreshInFlightRef.current === pending) {
+          macPermRefreshInFlightRef.current = null;
+        }
+      });
+    macPermRefreshInFlightRef.current = pending;
+    return pending;
+  }, []);
+
+  // Silently probe live macOS TCC permission status once on startup (main window only) and
+  // attach a `focus` listener strictly on macOS (`snap.is_macos === true`), skipping duplicate
+  // refreshes while `MacPermissionModal` is already actively polling.
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || effectiveStandaloneTool) return;
     let active = true;
-    const probeQuietly = () => {
-      void getMacPermissionStatus()
-        .then((snap) => {
-          if (active) setMacPermissionState(snap);
-        })
-        .catch(() => {});
+    let focusAttached = false;
+    const handleFocus = () => {
+      if (!active || macPermissionModalOpenRef.current) return;
+      void refreshMacPermissionStatus();
     };
-    probeQuietly();
-    window.addEventListener("focus", probeQuietly);
+    void refreshMacPermissionStatus().then((snap) => {
+      if (!active || !snap?.is_macos) return;
+      window.addEventListener("focus", handleFocus);
+      focusAttached = true;
+    });
     return () => {
       active = false;
-      window.removeEventListener("focus", probeQuietly);
+      if (focusAttached) {
+        window.removeEventListener("focus", handleFocus);
+      }
     };
-  }, []);
+  }, [effectiveStandaloneTool, refreshMacPermissionStatus]);
 
   // Sync light/dark theme to documentElement
   useEffect(() => {
@@ -656,16 +648,6 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
       return null;
     }
   }, [showToast]);
-
-  const refreshMacPermissionStatus = useCallback(async (): Promise<MacPermissionStatus | null> => {
-    try {
-      const snap = await getMacPermissionStatus();
-      setMacPermissionState(snap);
-      return snap;
-    } catch {
-      return null;
-    }
-  }, []);
 
   const requestMacPermissionAction = useCallback(
     async (
@@ -1776,12 +1758,15 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
             open={macPermissionModal.open}
             status={macPermissionState}
             autoRequestOnOpen={macPermissionModal.autoRequest}
+            enableAllowRemoteOnConfirm={macPermissionModal.enableAllowRemoteOnConfirm}
             onClose={closeMacPermissionModal}
             onAutoRequestMissing={() => requestMacPermissionAction([], false)}
             onRequestPermission={(kind) => requestMacPermissionAction([kind], true)}
             onRefreshStatus={refreshMacPermissionStatus}
             onConfirmAllowRemote={async () => {
-              await applyAllowRemoteNow(true);
+              if (macPermissionModal.enableAllowRemoteOnConfirm) {
+                await applyAllowRemoteNow(true);
+              }
             }}
             onRelaunchApp={relaunchDesktopApp}
           />

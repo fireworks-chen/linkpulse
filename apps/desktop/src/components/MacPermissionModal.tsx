@@ -25,16 +25,27 @@ export function hasMissingMacPermissions(status: MacPermissionStatus | null | un
   return !status.accessibility_granted || !status.screen_recording_granted;
 }
 
-/** Returns true on macOS once both required TCC permissions are granted. */
+/** Returns true on macOS once both required TCC permissions are granted (P0 full control). */
 export function canConfirmMacControlled(status: MacPermissionStatus | null | undefined): boolean {
   if (!status?.is_macos) return false;
   return Boolean(status.accessibility_granted && status.screen_recording_granted);
+}
+
+/**
+ * Returns true on macOS in P1 state (Screen Recording granted, Accessibility still missing):
+ * matches `crates/linkpulse-host-mac/src/permissions.rs` P1 View-Only host tier which starts in
+ * view-only mode and hot-upgrades seamlessly to P0 full control once Accessibility is granted.
+ */
+export function canEnableMacViewOnly(status: MacPermissionStatus | null | undefined): boolean {
+  if (!status?.is_macos) return false;
+  return Boolean(status.screen_recording_granted && !status.accessibility_granted);
 }
 
 export interface MacPermissionModalProps {
   open: boolean;
   status: MacPermissionStatus | null;
   autoRequestOnOpen?: boolean;
+  enableAllowRemoteOnConfirm?: boolean;
   onClose: () => void;
   onAutoRequestMissing: () => Promise<MacPermissionStatus | null>;
   onRequestPermission: (kind: PermissionKind) => Promise<MacPermissionStatus | null>;
@@ -120,6 +131,7 @@ export function MacPermissionModal({
   open,
   status,
   autoRequestOnOpen = true,
+  enableAllowRemoteOnConfirm = true,
   onClose,
   onAutoRequestMissing,
   onRequestPermission,
@@ -131,20 +143,22 @@ export function MacPermissionModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const autoRequestedForCycleRef = useRef(false);
-  const [busyKind, setBusyKind] = useState<PermissionKind | "confirm" | "relaunch" | "refresh" | null>(
-    null
-  );
+  const [busyKind, setBusyKind] = useState<
+    PermissionKind | "confirm" | "view_only" | "relaunch" | "refresh" | null
+  >(null);
   const [hoveredKind, setHoveredKind] = useState<"accessibility" | "screen_recording" | null>(null);
   const [showAxGuide, setShowAxGuide] = useState(false);
 
   const isServer = typeof window === "undefined";
   const effectiveStatus = status?.is_macos ? status : null;
+  const hasMacStatus = Boolean(effectiveStatus);
+  const missingRequiredPerms = hasMissingMacPermissions(effectiveStatus);
 
   // Sync native <dialog> top-layer modal state via showModal() / close().
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (open && effectiveStatus) {
+    if (open && hasMacStatus) {
       if (!dialog.open && typeof dialog.showModal === "function") {
         dialog.showModal();
         panelRef.current?.focus({ preventScroll: true });
@@ -152,29 +166,27 @@ export function MacPermissionModal({
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open, effectiveStatus]);
+  }, [open, hasMacStatus]);
 
   // Reset per-open auto-request guard when modal closes; auto-request missing TCC permissions
   // once when opened so macOS automatically registers LinkPulse in System Settings.
   useEffect(() => {
-    if (!open || !effectiveStatus) {
+    if (!open || !hasMacStatus) {
       autoRequestedForCycleRef.current = false;
       setShowAxGuide(false);
       return;
     }
-    if (
-      autoRequestOnOpen &&
-      !autoRequestedForCycleRef.current &&
-      hasMissingMacPermissions(effectiveStatus)
-    ) {
+    if (autoRequestOnOpen && !autoRequestedForCycleRef.current && missingRequiredPerms) {
       autoRequestedForCycleRef.current = true;
       void onAutoRequestMissing();
     }
-  }, [open, effectiveStatus, autoRequestOnOpen, onAutoRequestMissing]);
+  }, [open, hasMacStatus, missingRequiredPerms, autoRequestOnOpen, onAutoRequestMissing]);
 
   // Poll live macOS TCC status every 1.5s + immediately on window focus while the modal is open.
+  // Depends strictly on boolean `hasMacStatus` (never the `effectiveStatus` object reference)
+  // so every 1.5s status update does not tear down and recreate the interval or focus listener.
   useEffect(() => {
-    if (!open || !effectiveStatus) return;
+    if (!open || !hasMacStatus) return;
 
     let cancelled = false;
     let inFlight = false;
@@ -195,7 +207,7 @@ export function MacPermissionModal({
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [open, effectiveStatus, onRefreshStatus]);
+  }, [open, hasMacStatus, onRefreshStatus]);
 
   if (!effectiveStatus) {
     return null;
@@ -211,6 +223,7 @@ export function MacPermissionModal({
   const accessibilityGranted = effectiveStatus.accessibility_granted;
   const screenRecordingGranted = effectiveStatus.screen_recording_granted;
   const allGranted = canConfirmMacControlled(effectiveStatus);
+  const canEnableViewOnly = enableAllowRemoteOnConfirm && canEnableMacViewOnly(effectiveStatus);
   const showRestartButton =
     effectiveStatus.screen_recording_may_need_restart && !screenRecordingGranted;
 
@@ -242,7 +255,22 @@ export function MacPermissionModal({
 
   const handleConfirm = async () => {
     if (!allGranted || busyKind) return;
+    if (!enableAllowRemoteOnConfirm) {
+      onClose();
+      return;
+    }
     setBusyKind("confirm");
+    try {
+      await onConfirmAllowRemote();
+      onClose();
+    } finally {
+      setBusyKind(null);
+    }
+  };
+
+  const handleEnableViewOnly = async () => {
+    if (!canEnableViewOnly || busyKind) return;
+    setBusyKind("view_only");
     try {
       await onConfirmAllowRemote();
       onClose();
@@ -460,26 +488,7 @@ export function MacPermissionModal({
             >
               取消
             </button>
-            {isMacOs273Plus && !accessibilityGranted && showAxGuide && (
-            <div
-              data-testid="mac-perm-ax-guide-box"
-              className="mt-3.5 px-3.5 py-2.5 rounded-[8px] bg-[#f7f8fa] border border-[#e5e8ef] text-[12px] text-[#3b424d] leading-relaxed"
-            >
-              <div className="font-semibold text-[#1f2329] mb-1">
-                macOS 27.3+「系统与 App 保护覆盖」开启步骤：
-              </div>
-              <ol className="m-0 pl-4 space-y-0.5">
-                <li>点击上方「去开启」，前往「系统设置 → 隐私与安全 → 系统与 App 保护覆盖」；</li>
-                <li>
-                  点击列表左下角 <strong>「+」</strong>，选择 <strong>瞬连 LinkPulse.app</strong>{" "}
-                  并允许控制整台 Mac 和所有 App；
-                </li>
-                <li>返回本窗口后会自动检测并切换为「已授权」。</li>
-              </ol>
-            </div>
-          )}
-
-          {showRestartButton && (
+            {showRestartButton && (
               <button
                 type="button"
                 data-testid="mac-perm-relaunch"
@@ -489,6 +498,17 @@ export function MacPermissionModal({
               >
                 <RotateCcw size={13} />
                 <span>{busyKind === "relaunch" ? "重启中…" : "重启生效"}</span>
+              </button>
+            )}
+            {canEnableViewOnly && (
+              <button
+                type="button"
+                data-testid="mac-perm-view-only"
+                disabled={busyKind !== null}
+                onClick={() => void handleEnableViewOnly()}
+                className="h-8 px-4 rounded-[7px] bg-[#e8f2ff] hover:bg-[#d8e8ff] text-[13px] font-medium text-[#266eff] border-0 transition-colors"
+              >
+                {busyKind === "view_only" ? "开启中…" : "仅观看模式开启"}
               </button>
             )}
             <button
@@ -503,7 +523,11 @@ export function MacPermissionModal({
                   : "bg-[#f0f2f6] text-[#a7aeb8] !opacity-100 cursor-default"
               }`}
             >
-              {busyKind === "confirm" ? "开启中…" : "允许被控"}
+              {enableAllowRemoteOnConfirm
+                ? busyKind === "confirm"
+                  ? "开启中…"
+                  : "允许被控"
+                : "完成"}
             </button>
           </div>
         </div>

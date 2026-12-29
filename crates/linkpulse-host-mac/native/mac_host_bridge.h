@@ -34,8 +34,6 @@ typedef enum LPMacPrivacyPane {
     LP_MAC_PRIVACY_ACCESSIBILITY = 1,
     LP_MAC_PRIVACY_SYSTEM_AUDIO = 2,
     LP_MAC_PRIVACY_LOCAL_NETWORK = 3,
-    LP_MAC_PRIVACY_INPUT_MONITORING = 4,
-    LP_MAC_PRIVACY_FULL_DISK = 5,
 } LPMacPrivacyPane;
 
 typedef struct LPMacVirtualDisplayHandle LPMacVirtualDisplayHandle;
