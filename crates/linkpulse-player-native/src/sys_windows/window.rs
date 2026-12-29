@@ -3,8 +3,11 @@
 //! Responsibilities:
 //! - Sets `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` and handles live `WM_DPICHANGED` (preserving
 //!   borderless fullscreen monitor lock).
-//! - Applies Windows 11 DWM refined dark chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE`, rounded corners,
-//!   slate caption/border) and embedded LinkPulse application icon.
+//! - Eliminates the Win32 OS titlebar via `WM_NCCALCSIZE` while preserving `WS_OVERLAPPEDWINDOW`
+//!   (`WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX`) + `WM_NCHITTEST`
+//!   (`HTCAPTION` / `HTTOP*`) + DWM frame extension & rounded corners so the single 34px UU
+//!   Direct2D top bar provides native drag, double-click maximize/restore, Aero Snap, Win+Arrow
+//!   snap, resize borders, drop shadow, and maximized monitor-work-area inset with zero double bar.
 //! - Runs an input-prioritized Win32 message loop (`drain_priority_input_messages` ahead of
 //!   `WM_APP_PRESENT`) with `RefCell<WindowRuntime>` + deferred `PostActions` eliminating all
 //!   re-entrant `&mut` aliasing and `WM_NCDESTROY` UAF hazards.
@@ -30,18 +33,20 @@ use std::time::Instant;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
-    MonitorFromWindow, ScreenToClient, UpdateWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    MonitorFromRect, MonitorFromWindow, ScreenToClient, UpdateWindow, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod, TIMERR_NOERROR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -51,23 +56,26 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMenuItemCount,
-    GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, KillTimer,
-    LoadCursorW, LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW,
+    GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsZoomed,
+    KillTimer, LoadCursorW, LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW,
     SetWindowPlacement, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_HREDRAW,
-    CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
-    SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_LEFTBUTTON, TPM_RETURNCMD,
-    TPM_RIGHTALIGN, TPM_TOPALIGN, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_INPUT, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_VISIBLE, XBUTTON1,
+    CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, SET_WINDOW_POS_FLAGS,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN,
+    WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_INPUT,
+    WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_NULL,
+    WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
 };
 
 use crate::geometry::{map_view_point_to_video, MappedVideoPoint};
@@ -426,7 +434,205 @@ const DWMWA_WINDOW_CORNER_PREFERENCE_ID: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE
 const DWMWA_BORDER_COLOR_ID: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const DWMWA_CAPTION_COLOR_ID: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(35);
 const DWMWA_TEXT_COLOR_ID: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(36);
+const DWMWCP_DONOTROUND_VAL: u32 = 1;
 const DWMWCP_ROUND_VAL: u32 = 2;
+
+/// Frameless top resize hit-test height in DIPs when in restored windowed mode.
+/// Disabled (`0`) when maximized so Fitts's Law top-edge hits reach `✕` / `HTCAPTION` at `y = 0`.
+pub(crate) const TOP_RESIZE_BORDER_DIP: f32 = 4.0;
+
+/// Diagonal corner resize zone width/height in DIPs along the top-left and top-right edges.
+pub(crate) const CORNER_RESIZE_DIP: f32 = 10.0;
+
+/// Minimum outer window dimensions in DIPs enforced via `WM_GETMINMAXINFO`.
+pub(crate) const MIN_WINDOW_WIDTH_DIP: f32 = 540.0;
+pub(crate) const MIN_WINDOW_HEIGHT_DIP: f32 = 360.0;
+
+/// Computes the client top coordinate for `WM_NCCALCSIZE` (`wParam == TRUE`) on a framed
+/// (`WS_CAPTION`) frameless-top-bar window after `DefWindowProcW` has already calculated the
+/// exact DPI-aware invisible left/right/bottom resize borders (and maximized work-area insets).
+///
+/// - Restored mode: restores `orig.top`, eliminating the Win32 OS caption bar completely (`0px`)
+///   while preserving native DWM shadow, rounded corners, and Aero Snap alignment.
+/// - Maximized mode: insets `orig.top` by the off-screen window frame thickness so our 34px UU
+///   top bar starts flush at `rcWork.top` with zero clipped pixels.
+#[inline]
+pub(crate) fn compute_frameless_nccalcsize_top(
+    orig: RECT,
+    def_rect: RECT,
+    is_maximized: bool,
+    frame_y: i32,
+) -> i32 {
+    if !is_maximized {
+        orig.top
+    } else {
+        let bottom_inset = (orig.bottom - def_rect.bottom).max(0);
+        let top_inset = if bottom_inset > 0 {
+            bottom_inset
+        } else {
+            frame_y.max(0)
+        };
+        orig.top + top_inset
+    }
+}
+
+/// Pure `WM_NCHITTEST` classifier for the unified frameless 34px UU top bar.
+///
+/// - Fullscreen or mouse-locked: always `HTCLIENT` (never hijacks remote pointer / resize).
+/// - Outer invisible left/right/bottom resize borders from `DefWindowProcW`: preserved as-is,
+///   upgrading top-corner `HTLEFT`/`HTRIGHT` to `HTTOPLEFT`/`HTTOPRIGHT` when restored.
+/// - Restored top edge (`0 <= client_y < top_resize_px`): `HTTOPLEFT` / `HTTOP` / `HTTOPRIGHT`.
+/// - Docked 34px bar (`0 <= client_y < bar_px`): interactive buttons return `HTCLIENT` (so D2D
+///   renders crisp hover/click with zero legacy OS caption button bleed); all remaining bar area
+///   returns `HTCAPTION` (native drag, Aero Snap, double-click maximize/restore, system menu).
+/// - Video canvas (`client_y >= bar_px`): `HTCLIENT`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_frameless_nchittest(
+    def_ht: isize,
+    client_x: i32,
+    client_y: i32,
+    client_w: u32,
+    client_h: u32,
+    dpi: u32,
+    fullscreen: bool,
+    maximized: bool,
+    mouse_locked: bool,
+) -> isize {
+    if fullscreen || mouse_locked {
+        return HTCLIENT as isize;
+    }
+
+    let safe_dpi = dpi.max(96) as f32;
+    let scale = safe_dpi / 96.0;
+    let top_resize_px = if maximized {
+        0
+    } else {
+        (TOP_RESIZE_BORDER_DIP * scale).round() as i32
+    };
+    let corner_px = if maximized {
+        0
+    } else {
+        (CORNER_RESIZE_DIP * scale).round() as i32
+    };
+
+    if def_ht == HTLEFT as isize {
+        return if !maximized && client_y < corner_px {
+            HTTOPLEFT as isize
+        } else {
+            def_ht
+        };
+    }
+    if def_ht == HTRIGHT as isize {
+        return if !maximized && client_y < corner_px {
+            HTTOPRIGHT as isize
+        } else {
+            def_ht
+        };
+    }
+    if def_ht != HTCLIENT as isize {
+        return def_ht;
+    }
+
+    if client_w == 0 || client_h == 0 {
+        return HTCLIENT as isize;
+    }
+
+    let w_i32 = client_w as i32;
+    if !maximized && client_y >= 0 && client_y < top_resize_px {
+        if client_x < corner_px {
+            return HTTOPLEFT as isize;
+        }
+        if client_x >= w_i32 - corner_px {
+            return HTTOPRIGHT as isize;
+        }
+        return HTTOP as isize;
+    }
+
+    let bar_px = compute_top_bar_offset_px(client_h, safe_dpi) as i32;
+    if client_y >= 0 && client_y < bar_px && client_x >= 0 && client_x < w_i32 {
+        let inv_scale = 96.0 / safe_dpi;
+        let dip_x = client_x as f32 * inv_scale;
+        let dip_y = client_y as f32 * inv_scale;
+        let dip_w = client_w as f32 * inv_scale;
+        let layout = HudLayout::compute_for_mode(dip_w, mouse_locked, fullscreen);
+        if layout.hit_test_button(dip_x, dip_y).is_some() {
+            return HTCLIENT as isize;
+        }
+        return HTCAPTION as isize;
+    }
+
+    HTCLIENT as isize
+}
+
+/// Applies Windows 11 DWM frameless light chrome (rounded corners, subtle border, drop shadow
+/// via 1px top DWM frame extension) for windowed mode.
+unsafe fn apply_windowed_dwm_chrome(hwnd: HWND) {
+    let dark = BOOL(0);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const BOOL as *const c_void,
+        size_of::<BOOL>() as u32,
+    );
+    let corner = DWMWCP_ROUND_VAL;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE_ID,
+        &corner as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    // COLORREF is 0x00BBGGRR: caption #F4F6F9, border #E5E7EC, text #1F2329.
+    let caption_color: u32 = 0x00F9_F6F4;
+    let border_color: u32 = 0x00EC_E7E5;
+    let text_color: u32 = 0x0029_231F;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_COLOR_ID,
+        &caption_color as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR_ID,
+        &border_color as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_TEXT_COLOR_ID,
+        &text_color as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    // Extending DWM frame by 1px on top preserves native Windows 10/11 drop shadow and rounded
+    // frame composition after `WM_NCCALCSIZE` eliminates the OS caption bar; the opaque
+    // `DXGI_ALPHA_MODE_IGNORE` D3D11 SwapChain paints cleanly over the entire client area.
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 1,
+        cyBottomHeight: 0,
+    };
+    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+}
+
+/// Disables rounded corners and DWM frame margins during borderless fullscreen so DWM DirectFlip
+/// / Independent Flip stays uninhibited with crisp square corners.
+unsafe fn apply_fullscreen_dwm_chrome(hwnd: HWND) {
+    let corner = DWMWCP_DONOTROUND_VAL;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE_ID,
+        &corner as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+    let zero_margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 0,
+        cyBottomHeight: 0,
+    };
+    let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+}
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
 
@@ -482,6 +688,8 @@ pub(crate) const fn should_install_keyboard_hook(
 pub(crate) struct AbsoluteMouseState {
     pressed_mask: u8,
     captured: bool,
+    hud_captured_buttons: u8,
+    pressed_hud_button: Option<HudButton>,
     swallow_next_lbutton_up: bool,
 }
 
@@ -501,6 +709,8 @@ impl AbsoluteMouseState {
         Self {
             pressed_mask: 0,
             captured: false,
+            hud_captured_buttons: 0,
+            pressed_hud_button: None,
             swallow_next_lbutton_up: false,
         }
     }
@@ -508,16 +718,59 @@ impl AbsoluteMouseState {
     /// Marks that `WM_LBUTTONDOWN` hit the visible HUD so its matching `WM_LBUTTONUP` is consumed
     /// locally rather than leaking an orphan mouse-up event to the remote host.
     pub(crate) fn mark_hud_lbutton_down(&mut self) {
+        self.hud_captured_buttons |= 1 << MOUSE_BUTTON_LEFT;
         self.swallow_next_lbutton_up = true;
     }
 
-    /// Consumes any pending HUD `WM_LBUTTONUP` suppression.
-    pub(crate) fn take_swallow_hud_lbutton_up(&mut self) -> bool {
-        if self.swallow_next_lbutton_up {
-            self.swallow_next_lbutton_up = false;
-            true
+    fn clear_hud_press(&mut self) {
+        self.pressed_hud_button = None;
+        self.hud_captured_buttons = 0;
+        self.swallow_next_lbutton_up = false;
+    }
+
+    fn on_pointer_leave(&mut self) {
+        if !self.captured {
+            self.clear_hud_press();
+        }
+    }
+
+    fn acquire_capture(&mut self) -> bool {
+        !std::mem::replace(&mut self.captured, true)
+    }
+
+    fn release_capture_if_idle(&mut self) -> bool {
+        if self.pressed_mask != 0 || self.hud_captured_buttons != 0 || self.swallow_next_lbutton_up {
+            return false;
+        }
+        std::mem::take(&mut self.captured)
+    }
+
+    fn on_hud_non_left_button_down(&mut self, button: u8) -> CaptureAction {
+        self.hud_captured_buttons |= 1u8 << button;
+        if self.acquire_capture() {
+            CaptureAction::SetCapture
         } else {
-            false
+            CaptureAction::None
+        }
+    }
+
+    fn on_hud_lbutton_down(&mut self, hit: Option<HudButton>) -> CaptureAction {
+        if hit == Some(HudButton::ControlCenter) {
+            // TrackPopupMenuEx takes capture and consumes the matching button-up.
+            self.clear_hud_press();
+            return if self.release_capture_if_idle() {
+                CaptureAction::ReleaseCapture
+            } else {
+                CaptureAction::None
+            };
+        }
+
+        self.pressed_hud_button = hit;
+        self.mark_hud_lbutton_down();
+        if self.acquire_capture() {
+            CaptureAction::SetCapture
+        } else {
+            CaptureAction::None
         }
     }
 
@@ -536,33 +789,59 @@ impl AbsoluteMouseState {
         }
         let bit = Self::button_bit(button);
         self.pressed_mask |= bit;
-        let need_capture = !self.captured;
-        if need_capture {
-            self.captured = true;
-        }
-        (true, need_capture)
+        (true, self.acquire_capture())
     }
 
     /// Handles a button release in absolute mode.
     /// Returns `(forward_to_remote, should_call_release_capture)`:
-    /// - Left-button releases matching a HUD click are consumed locally (`forward = false`).
+    /// - Releases matching a HUD click are consumed locally (`forward = false`).
     /// - All other releases pass through (including over black bars) so remote buttons never stick.
     /// - Releases Win32 capture once all tracked buttons are up.
     pub(crate) fn on_button_up(&mut self, button: u8) -> (bool, bool) {
-        if button == MOUSE_BUTTON_LEFT && self.take_swallow_hud_lbutton_up() {
-            let release_cap = self.captured && self.pressed_mask == 0;
-            if release_cap {
-                self.captured = false;
-            }
-            return (false, release_cap);
+        let mask = 1u8 << button;
+        let mut local = self.hud_captured_buttons & mask != 0;
+        self.hud_captured_buttons &= !mask;
+        if button == MOUSE_BUTTON_LEFT {
+            self.pressed_hud_button = None;
+            local |= std::mem::take(&mut self.swallow_next_lbutton_up);
         }
-        let bit = Self::button_bit(button);
-        self.pressed_mask &= !bit;
-        let release_cap = self.captured && self.pressed_mask == 0;
-        if release_cap {
-            self.captured = false;
+        if !local {
+            self.pressed_mask &= !Self::button_bit(button);
         }
-        (true, release_cap)
+        (!local, self.release_capture_if_idle())
+    }
+
+    fn video_button_down(
+        &mut self,
+        button: u8,
+        inside_video: bool,
+        view_only: bool,
+    ) -> (Option<PlayerInputEvent>, CaptureAction) {
+        let (forward, capture) = self.on_button_down(button, inside_video, view_only);
+        let event = forward.then_some(PlayerInputEvent::MouseButton {
+            button,
+            pressed: true,
+        });
+        let action = if capture {
+            CaptureAction::SetCapture
+        } else {
+            CaptureAction::None
+        };
+        (event, action)
+    }
+
+    fn button_up(&mut self, button: u8) -> (Option<PlayerInputEvent>, CaptureAction) {
+        let (forward, release) = self.on_button_up(button);
+        let event = forward.then_some(PlayerInputEvent::MouseButton {
+            button,
+            pressed: false,
+        });
+        let action = if release {
+            CaptureAction::ReleaseCapture
+        } else {
+            CaptureAction::None
+        };
+        (event, action)
     }
 
     /// Clears capture state and returns `MouseButton { pressed: false }` events for every button
@@ -571,7 +850,7 @@ impl AbsoluteMouseState {
     pub(crate) fn release_all(&mut self) -> (Vec<PlayerInputEvent>, bool) {
         let was_captured = self.captured;
         self.captured = false;
-        self.swallow_next_lbutton_up = false;
+        self.clear_hud_press();
 
         let mut events = Vec::new();
         let all_buttons = [
@@ -881,6 +1160,8 @@ enum CaptureAction {
 /// `WM_NCDESTROY`) back into `player_wnd_proc`.
 enum WindowAction {
     None,
+    Minimize,
+    ToggleMaximize,
     DestroyWindow,
     SetWindowPos {
         rect: RECT,
@@ -930,6 +1211,13 @@ impl PostActions {
         }
     }
 
+    fn with_fallback_capture(mut self, capture: CaptureAction) -> Self {
+        if self.capture == CaptureAction::None {
+            self.capture = capture;
+        }
+        self
+    }
+
     const fn file_drop(paths: Vec<PathBuf>) -> Self {
         Self {
             capture: CaptureAction::None,
@@ -961,6 +1249,7 @@ struct WindowRuntime {
     client_height: u32,
     dpi: u32,
     fullscreen: bool,
+    maximized: bool,
     saved_placement: WINDOWPLACEMENT,
     saved_style: i32,
     saved_ex_style: i32,
@@ -970,7 +1259,6 @@ struct WindowRuntime {
     last_sent_mouse_xy: Option<(i16, i16)>,
     tracking_mouse_leave: bool,
     pointer_in_hud: bool,
-    hud_captured_buttons: u8,
     focused: bool,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
@@ -1004,6 +1292,7 @@ impl WindowRuntime {
         self.hud_state.audio_enabled = self.shared.audio_enabled.load(Ordering::Acquire);
         self.hud_state.view_only = self.shared.view_only.load(Ordering::Acquire);
         self.hud_state.fullscreen = self.fullscreen;
+        self.hud_state.maximized = self.maximized;
         self.hud_state.mouse_locked = self.input.is_mouse_locked();
         self.hud_state.opacity = self.hud_hover.opacity();
         self.hud_state.elapsed_secs = self.session_started_at.elapsed().as_secs();
@@ -1205,31 +1494,22 @@ impl WindowRuntime {
         let shared = Arc::clone(&self.shared);
         self.input.release_pressed_keys(|ev| shared.emit_input(ev));
 
-        let mut window_action = WindowAction::None;
         match decide_escape_chord_outcome(self.input.is_mouse_locked(), self.fullscreen) {
-            EscapeChordOutcome::UnlockMouse => {
-                self.input.set_mouse_lock(false);
-                if self.fullscreen {
-                    self.hud_hover.nudge_reveal(2.0);
-                } else {
-                    self.hud_hover.reset_collapsed();
-                }
-                self.sync_hook_state();
-            }
+            EscapeChordOutcome::UnlockMouse => PostActions::capture(self.handle_toggle_mouse_lock()),
             EscapeChordOutcome::ExitFullscreen => {
-                window_action = self.prepare_toggle_borderless_fullscreen();
+                let window_action = self.prepare_toggle_borderless_fullscreen();
+                self.ensure_hud_timer();
+                self.apply_cursor_for_current_pos();
+                if matches!(window_action, WindowAction::None) {
+                    self.mark_hud_dirty_and_schedule();
+                }
+                PostActions::window(window_action)
             }
             EscapeChordOutcome::Disconnect => {
                 self.shared.emit_control(PlayerControlEvent::Disconnect);
-                return PostActions::none();
+                PostActions::capture(self.release_mouse_capture_and_buttons(true))
             }
         }
-        self.ensure_hud_timer();
-        self.apply_cursor_for_current_pos();
-        if matches!(window_action, WindowAction::None) {
-            self.mark_hud_dirty_and_schedule();
-        }
-        PostActions::window(window_action)
     }
 
     fn dispatch_chord_action(&mut self, action: KeyChordAction) -> PostActions {
@@ -1245,7 +1525,8 @@ impl WindowRuntime {
     fn prepare_open_control_center_menu(&mut self) -> WindowAction {
         let safe_dpi = self.dpi.max(96) as f32;
         let dip_w = self.client_width as f32 * 96.0 / safe_dpi;
-        let layout = HudLayout::compute(dip_w, self.input.is_mouse_locked());
+        let layout =
+            HudLayout::compute_for_mode(dip_w, self.input.is_mouse_locked(), self.fullscreen);
         let px_per_dip = safe_dpi / 96.0;
         let mut anchor = POINT {
             x: (layout.control_center_btn.right * px_per_dip).round() as i32,
@@ -1342,9 +1623,20 @@ impl WindowRuntime {
             HudButton::FullscreenToggle => {
                 PostActions::window(self.prepare_toggle_borderless_fullscreen())
             }
+            HudButton::Minimize => PostActions::window(WindowAction::Minimize),
+            HudButton::MaximizeRestore => PostActions::window(WindowAction::ToggleMaximize),
             HudButton::Disconnect => {
                 self.shared.emit_control(PlayerControlEvent::Disconnect);
-                PostActions::none()
+                self.shared.closed.store(true, Ordering::Release);
+                let capture = self.release_mouse_capture_and_buttons(true);
+                self.last_sent_mouse_xy = None;
+                let shared = Arc::clone(&self.shared);
+                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                PostActions {
+                    capture,
+                    window: WindowAction::DestroyWindow,
+                    dropped_files: None,
+                }
             }
         }
     }
@@ -1383,7 +1675,8 @@ impl WindowRuntime {
                 && (px_y as u32) < bar_px;
         }
         let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
-        HudLayout::compute(dip_w, self.input.is_mouse_locked()).contains_capsule(dip_x, dip_y)
+        HudLayout::compute_for_mode(dip_w, self.input.is_mouse_locked(), self.fullscreen)
+            .contains_capsule(dip_x, dip_y)
     }
 
     fn map_client_point_to_video(&self, px_x: i32, px_y: i32) -> Option<MappedVideoPoint> {
@@ -1444,12 +1737,16 @@ impl WindowRuntime {
             && (px_y as u32) < self.client_height;
         let in_visible_hud = in_client && self.is_pointer_in_visible_hud(px_x, px_y);
         let inside_video = in_client && self.is_point_inside_video(px_x, px_y);
+        let hovered_toolbar_btn = self
+            .hud_state
+            .hovered_button
+            .is_some_and(|btn| !btn.is_window_chrome());
         let desired = compute_desired_cursor(
             self.input.is_mouse_locked(),
             self.shared.view_only.load(Ordering::Acquire),
             self.focused,
             in_client,
-            self.hud_state.hovered_button.is_some(),
+            hovered_toolbar_btn,
             in_visible_hud,
             inside_video,
         );
@@ -1486,69 +1783,49 @@ impl WindowRuntime {
         }
     }
 
-    fn handle_abs_button_down(&mut self, button: u8, px_x: i32, px_y: i32) -> CaptureAction {
+    fn handle_abs_button_down(&mut self, button: u8, px_x: i32, px_y: i32) -> PostActions {
         if self.input.is_mouse_locked() {
-            return CaptureAction::None;
+            return PostActions::none();
         }
         if self.is_pointer_in_visible_hud(px_x, px_y) {
-            self.hud_captured_buttons |= 1u8 << button;
-            if button == MOUSE_BUTTON_LEFT {
-                self.mouse_state.mark_hud_lbutton_down();
+            if button != MOUSE_BUTTON_LEFT {
+                let capture = self.mouse_state.on_hud_non_left_button_down(button);
+                return PostActions::capture(capture);
             }
-            return CaptureAction::None;
+            let (x, y, width) = self.client_to_dip(px_x, px_y);
+            let hit =
+                HudLayout::compute_for_mode(width, false, self.fullscreen).hit_test_button(x, y);
+            let capture = self.mouse_state.on_hud_lbutton_down(hit);
+            if hit == Some(HudButton::ControlCenter) {
+                return self
+                    .handle_hud_button(HudButton::ControlCenter)
+                    .with_fallback_capture(capture);
+            }
+            return PostActions::capture(capture);
         }
         let view_only = self.shared.view_only.load(Ordering::Acquire);
         let inside_video = self.is_point_inside_video(px_x, px_y);
-        let (forward, should_capture) =
-            self.mouse_state
-                .on_button_down(button, inside_video, view_only);
-        if forward {
+        let (event, capture) = self
+            .mouse_state
+            .video_button_down(button, inside_video, view_only);
+        if let Some(event) = event {
             if let Some(pos_ev) = self.map_client_mouse_event(px_x, px_y) {
                 self.send_mouse_pos_immediate(pos_ev);
             }
-            self.shared.emit_input(PlayerInputEvent::MouseButton {
-                button,
-                pressed: true,
-            });
+            self.shared.emit_input(event);
         }
-        if should_capture {
-            CaptureAction::SetCapture
-        } else {
-            CaptureAction::None
-        }
+        PostActions::capture(capture)
     }
 
     fn handle_abs_button_up(&mut self, button: u8) -> CaptureAction {
         if self.input.is_mouse_locked() {
             return CaptureAction::None;
         }
-        let mask = 1u8 << button;
-        let was_hud_down = (self.hud_captured_buttons & mask) != 0;
-        self.hud_captured_buttons &= !mask;
-        if was_hud_down {
-            if button == MOUSE_BUTTON_LEFT {
-                let (_, should_release) = self.mouse_state.on_button_up(button);
-                return if should_release {
-                    CaptureAction::ReleaseCapture
-                } else {
-                    CaptureAction::None
-                };
-            }
-            return CaptureAction::None;
+        let (event, capture) = self.mouse_state.button_up(button);
+        if let Some(event) = event {
+            self.shared.emit_input(event);
         }
-
-        let (forward, should_release) = self.mouse_state.on_button_up(button);
-        if forward {
-            self.shared.emit_input(PlayerInputEvent::MouseButton {
-                button,
-                pressed: false,
-            });
-        }
-        if should_release {
-            CaptureAction::ReleaseCapture
-        } else {
-            CaptureAction::None
-        }
+        capture
     }
 
     fn handle_message(
@@ -1636,6 +1913,38 @@ impl WindowRuntime {
                 (Some(LRESULT(0)), PostActions::capture(capture))
             }
 
+            WM_NCHITTEST => {
+                let def_ht = unsafe { DefWindowProcW(self.hwnd, msg, wparam, lparam) };
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                if unsafe { ScreenToClient(self.hwnd, &mut pt) }.as_bool() {
+                    let ht = classify_frameless_nchittest(
+                        def_ht.0,
+                        pt.x,
+                        pt.y,
+                        self.client_width,
+                        self.client_height,
+                        self.dpi,
+                        self.fullscreen,
+                        self.maximized,
+                        self.input.is_mouse_locked(),
+                    );
+                    (Some(LRESULT(ht)), PostActions::none())
+                } else {
+                    (Some(def_ht), PostActions::none())
+                }
+            }
+
+            WM_NCMOUSEMOVE => {
+                self.mouse_state.on_pointer_leave();
+                if self.hud_state.hovered_button.take().is_some() {
+                    self.mark_hud_dirty_and_schedule();
+                }
+                (None, PostActions::none())
+            }
+
             WM_MOVE => {
                 if self.input.is_mouse_locked() {
                     self.input.update_clip_cursor(true);
@@ -1644,11 +1953,14 @@ impl WindowRuntime {
             }
 
             WM_SIZE => {
-                if wparam.0 as u32 == SIZE_MINIMIZED {
+                let size_type = wparam.0 as u32;
+                if size_type == SIZE_MINIMIZED {
                     self.client_width = 0;
                     self.client_height = 0;
                     return (Some(LRESULT(0)), PostActions::none());
                 }
+                self.maximized = !self.fullscreen && (size_type == SIZE_MAXIMIZED);
+                self.hud_state.maximized = self.maximized;
                 let new_w = (lparam.0 & 0xFFFF) as u32;
                 let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
                 self.client_width = new_w;
@@ -1806,7 +2118,8 @@ impl WindowRuntime {
                 self.ensure_hud_timer();
 
                 let new_hovered_btn = if self.is_bar_visible() {
-                    HudLayout::compute(dip_w, locked).hit_test_button(dip_x, dip_y)
+                    HudLayout::compute_for_mode(dip_w, locked, self.fullscreen)
+                        .hit_test_button(dip_x, dip_y)
                 } else {
                     None
                 };
@@ -1836,6 +2149,7 @@ impl WindowRuntime {
             WM_MOUSELEAVE => {
                 self.tracking_mouse_leave = false;
                 self.pointer_in_hud = false;
+                self.mouse_state.on_pointer_leave();
                 if !self.hud_state.menu_open {
                     self.hud_hover.on_pointer_leave();
                 }
@@ -1851,6 +2165,12 @@ impl WindowRuntime {
                 (Some(LRESULT(0)), PostActions::none())
             }
 
+            WM_CANCELMODE => {
+                // DefWindowProc releases capture and cancels any active native menu.
+                self.release_mouse_capture_and_buttons(false);
+                (None, PostActions::none())
+            }
+
             WM_CAPTURECHANGED => {
                 // Capture lost externally (e.g. UAC prompt or Alt+Tab): flush any held remote
                 // mouse buttons without re-calling ReleaseCapture.
@@ -1860,45 +2180,38 @@ impl WindowRuntime {
                 (Some(LRESULT(0)), PostActions::none())
             }
 
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                 let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if !self.input.is_mouse_locked() && self.is_pointer_in_visible_hud(px_x, px_y) {
-                    let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
-                    let layout = HudLayout::compute(dip_w, false);
-                    self.hud_captured_buttons |= 1u8 << MOUSE_BUTTON_LEFT;
-                    self.mouse_state.mark_hud_lbutton_down();
-                    if let Some(btn) = layout.hit_test_button(dip_x, dip_y) {
-                        let actions = self.handle_hud_button(btn);
-                        return (Some(LRESULT(0)), actions);
-                    }
-                    return (Some(LRESULT(0)), PostActions::none());
-                }
-                let capture = self.handle_abs_button_down(MOUSE_BUTTON_LEFT, px_x, px_y);
-                (Some(LRESULT(0)), PostActions::capture(capture))
+                let button = match msg {
+                    WM_LBUTTONDOWN => MOUSE_BUTTON_LEFT,
+                    WM_RBUTTONDOWN => MOUSE_BUTTON_RIGHT,
+                    _ => MOUSE_BUTTON_MIDDLE,
+                };
+                let actions = self.handle_abs_button_down(button, px_x, px_y);
+                (Some(LRESULT(0)), actions)
             }
 
             WM_LBUTTONUP => {
-                let capture = self.handle_abs_button_up(MOUSE_BUTTON_LEFT);
-                (Some(LRESULT(0)), PostActions::capture(capture))
-            }
-
-            WM_RBUTTONDOWN => {
                 let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let capture = self.handle_abs_button_down(MOUSE_BUTTON_RIGHT, px_x, px_y);
+                let pressed_btn = self.mouse_state.pressed_hud_button;
+                let capture = self.handle_abs_button_up(MOUSE_BUTTON_LEFT);
+                if let Some(btn) = pressed_btn {
+                    if !self.input.is_mouse_locked() && self.is_pointer_in_visible_hud(px_x, px_y) {
+                        let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
+                        let layout = HudLayout::compute_for_mode(dip_w, false, self.fullscreen);
+                        if layout.hit_test_button(dip_x, dip_y) == Some(btn) {
+                            let actions = self.handle_hud_button(btn).with_fallback_capture(capture);
+                            return (Some(LRESULT(0)), actions);
+                        }
+                    }
+                }
                 (Some(LRESULT(0)), PostActions::capture(capture))
             }
 
             WM_RBUTTONUP => {
                 let capture = self.handle_abs_button_up(MOUSE_BUTTON_RIGHT);
-                (Some(LRESULT(0)), PostActions::capture(capture))
-            }
-
-            WM_MBUTTONDOWN => {
-                let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let capture = self.handle_abs_button_down(MOUSE_BUTTON_MIDDLE, px_x, px_y);
                 (Some(LRESULT(0)), PostActions::capture(capture))
             }
 
@@ -1914,14 +2227,14 @@ impl WindowRuntime {
                 } else {
                     MOUSE_BUTTON_X2
                 };
-                let capture = if msg == WM_XBUTTONDOWN {
+                let actions = if msg == WM_XBUTTONDOWN {
                     let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     self.handle_abs_button_down(button, px_x, px_y)
                 } else {
-                    self.handle_abs_button_up(button)
+                    PostActions::capture(self.handle_abs_button_up(button))
                 };
-                (Some(LRESULT(1)), PostActions::capture(capture))
+                (Some(LRESULT(1)), actions)
             }
 
             WM_MOUSEWHEEL => {
@@ -1972,7 +2285,7 @@ impl WindowRuntime {
             WM_INPUT => {
                 let view_only = self.shared.view_only.load(Ordering::Acquire);
                 let shared = Arc::clone(&self.shared);
-                let captured = &mut self.hud_captured_buttons;
+                let captured = &mut self.mouse_state.hud_captured_buttons;
                 self.input
                     .handle_wm_input(lparam, view_only, captured, |ev| shared.emit_input(ev));
                 (Some(LRESULT(0)), PostActions::none())
@@ -2024,7 +2337,6 @@ impl WindowRuntime {
 
             WM_KILLFOCUS => {
                 self.focused = false;
-                self.hud_captured_buttons = 0;
                 self.last_sent_mouse_xy = None;
                 let capture = self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
@@ -2037,7 +2349,6 @@ impl WindowRuntime {
                 let active_state = (wparam.0 & 0xFFFF) as u32;
                 let capture = if active_state == WA_INACTIVE {
                     self.focused = false;
-                    self.hud_captured_buttons = 0;
                     self.last_sent_mouse_xy = None;
                     let cap = self.release_mouse_capture_and_buttons(true);
                     let shared = Arc::clone(&self.shared);
@@ -2143,6 +2454,17 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
 
     match actions.window {
         WindowAction::None => {}
+        WindowAction::Minimize => {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        WindowAction::ToggleMaximize => {
+            let cmd = if IsZoomed(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            let _ = ShowWindow(hwnd, cmd);
+        }
         WindowAction::DestroyWindow => {
             let _ = DestroyWindow(hwnd);
         }
@@ -2168,6 +2490,7 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
             new_style,
             monitor_rect,
         } => {
+            apply_fullscreen_dwm_chrome(hwnd);
             SetWindowLongW(hwnd, GWL_STYLE, new_style);
             let _ = SetWindowPos(
                 hwnd,
@@ -2179,6 +2502,8 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
             with_runtime(hwnd, |rt| {
+                rt.maximized = false;
+                rt.hud_state.maximized = false;
                 if rt.input.is_mouse_locked() {
                     rt.input.update_clip_cursor(true);
                 }
@@ -2194,6 +2519,7 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
         } => {
             SetWindowLongW(hwnd, GWL_STYLE, saved_style);
             SetWindowLongW(hwnd, GWL_EXSTYLE, saved_ex_style);
+            apply_windowed_dwm_chrome(hwnd);
             let _ = SetWindowPlacement(hwnd, &saved_placement);
             let _ = SetWindowPos(
                 hwnd,
@@ -2205,6 +2531,9 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
             );
             with_runtime(hwnd, |rt| {
+                let zoomed = IsZoomed(hwnd).as_bool();
+                rt.maximized = zoomed;
+                rt.hud_state.maximized = zoomed;
                 if rt.input.is_mouse_locked() {
                     rt.input.update_clip_cursor(true);
                 }
@@ -2257,6 +2586,51 @@ unsafe extern "system" fn player_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Handle WM_NCCALCSIZE before GWLP_USERDATA is attached so initial CreateWindowExW geometry
+    // and GetClientRect immediately eliminate the Win32 OS titlebar while preserving invisible
+    // L/R/B resize borders, DWM drop shadow, Aero Snap bounds, and maximized work-area insets.
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 && lparam.0 != 0 {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) != 0 {
+            let nccsp = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            let orig = nccsp.rgrc[0];
+            let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
+            let is_maximized = IsZoomed(hwnd).as_bool();
+            let frame_y = if is_maximized {
+                let mut dpi_x = 96u32;
+                let mut dpi_y = 96u32;
+                let mon = MonitorFromRect(&orig, MONITOR_DEFAULTTONEAREST);
+                let dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                    .is_ok()
+                {
+                    dpi_x.max(96)
+                } else {
+                    GetDpiForWindow(hwnd).max(96)
+                };
+                GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+            } else {
+                0
+            };
+            nccsp.rgrc[0].top =
+                compute_frameless_nccalcsize_top(orig, nccsp.rgrc[0], is_maximized, frame_y);
+            return LRESULT(0);
+        }
+    }
+
+    // Enforce a clean DPI-scaled minimum window size so the unified 34px bar never crushes.
+    if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) != 0 {
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let scale = dpi / 96.0;
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = (MIN_WINDOW_WIDTH_DIP * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (MIN_WINDOW_HEIGHT_DIP * scale).round() as i32;
+            return LRESULT(0);
+        }
+    }
+
     // Handle WM_ERASEBKGND without touching WindowRuntime (BeginPaint can send this synchronously).
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
@@ -2479,43 +2853,18 @@ fn run_ui_thread(
         }
     };
 
-    // Apply Windows 11 DWM light chrome matching the 34px UU `#F4F6F9` top bar seamlessly.
+    // Apply Windows 11 DWM frameless light chrome (rounded corners, border tint, drop shadow)
+    // and force a frame recalculation BEFORE querying GetClientRect for the D3D11 SwapChain.
     unsafe {
-        let dark = BOOL(0);
-        let _ = DwmSetWindowAttribute(
+        apply_windowed_dwm_chrome(hwnd);
+        let _ = SetWindowPos(
             hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const BOOL as *const c_void,
-            size_of::<BOOL>() as u32,
-        );
-        let corner = DWMWCP_ROUND_VAL;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE_ID,
-            &corner as *const u32 as *const c_void,
-            size_of::<u32>() as u32,
-        );
-        // COLORREF is 0x00BBGGRR: caption #F4F6F9, border #E5E7EC, text #1F2329.
-        let caption_color: u32 = 0x00F9_F6F4;
-        let border_color: u32 = 0x00EC_E7E5;
-        let text_color: u32 = 0x0029_231F;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR_ID,
-            &caption_color as *const u32 as *const c_void,
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR_ID,
-            &border_color as *const u32 as *const c_void,
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TEXT_COLOR_ID,
-            &text_color as *const u32 as *const c_void,
-            size_of::<u32>() as u32,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 
@@ -2579,6 +2928,7 @@ fn run_ui_thread(
         client_height: client_h,
         dpi,
         fullscreen: false,
+        maximized: unsafe { IsZoomed(hwnd).as_bool() },
         saved_placement: WINDOWPLACEMENT::default(),
         saved_style: 0,
         saved_ex_style: 0,
@@ -2588,7 +2938,6 @@ fn run_ui_thread(
         last_sent_mouse_xy: None,
         tracking_mouse_leave: false,
         pointer_in_hud: false,
-        hud_captured_buttons: 0,
         focused: false,
         arrow_cursor,
         hand_cursor,
@@ -2682,7 +3031,8 @@ fn drain_priority_input_messages() -> bool {
 }
 
 /// Computes centered outer window geometry `(x, y, width, height)` fitting ~84% of `work_rc`
-/// while preserving video aspect ratio and adjusting non-client frame size for `monitor_dpi`.
+/// while preserving video aspect ratio below the DPI-scaled 34px UU top bar and adding only the
+/// left/right/bottom invisible resize borders kept by `WM_NCCALCSIZE` (zero OS caption height).
 pub(crate) fn compute_initial_window_rect(
     work_rc: RECT,
     video_w: u32,
@@ -2697,14 +3047,15 @@ pub(crate) fn compute_initial_window_rect(
     let max_client_w = (work_w * 0.84).max(960.0);
     let max_client_h = (work_h * 0.84).max(540.0);
     let fit_scale = (max_client_w / safe_vw).min(max_client_h / safe_vh);
-    let init_client_w = (safe_vw * fit_scale).round().max(640.0) as i32;
-    let init_client_h = (safe_vh * fit_scale).round().max(360.0) as i32;
+    let init_video_w = (safe_vw * fit_scale).round().max(640.0) as i32;
+    let init_video_h = (safe_vh * fit_scale).round().max(360.0) as i32;
+    let top_bar_px = compute_top_bar_offset_px(work_h as u32, safe_dpi as f32) as i32;
 
     let mut win_rect = RECT {
         left: 0,
         top: 0,
-        right: init_client_w,
-        bottom: init_client_h,
+        right: init_video_w,
+        bottom: init_video_h + top_bar_px,
     };
     unsafe {
         let _ = AdjustWindowRectExForDpi(
@@ -2715,6 +3066,10 @@ pub(crate) fn compute_initial_window_rect(
             safe_dpi,
         );
     }
+    // `WM_NCCALCSIZE` eliminates the OS caption bar completely (`top = original_top`) while
+    // keeping `DefWindowProcW`'s invisible L/R/B resize borders.
+    win_rect.top = 0;
+
     let outer_w = (win_rect.right - win_rect.left)
         .min(work_rc.right - work_rc.left)
         .max(640);
@@ -2774,5 +3129,172 @@ pub(crate) fn post_ui_message(hwnd_raw: isize, msg: u32) {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_idle(mouse: &AbsoluteMouseState) {
+        assert_eq!(mouse.pressed_hud_button, None);
+        assert_eq!(mouse.hud_captured_buttons, 0);
+        assert!(!mouse.swallow_next_lbutton_up);
+        assert!(!mouse.captured);
+        assert_eq!(mouse.pressed_mask, 0);
+    }
+
+    fn assert_remote_click(mouse: &mut AbsoluteMouseState) {
+        let button = MOUSE_BUTTON_LEFT;
+        let (down, capture) = mouse.video_button_down(button, true, false);
+        assert_eq!(capture, CaptureAction::SetCapture);
+        assert_eq!(
+            down,
+            Some(PlayerInputEvent::MouseButton {
+                button,
+                pressed: true,
+            })
+        );
+        let (up, release) = mouse.button_up(button);
+        assert_eq!(release, CaptureAction::ReleaseCapture);
+        assert_eq!(
+            up,
+            Some(PlayerInputEvent::MouseButton {
+                button,
+                pressed: false,
+            })
+        );
+        assert_idle(mouse);
+    }
+
+    #[test]
+    fn capture_loss_cancels_hud_press_before_next_remote_click() {
+        let mut mouse = AbsoluteMouseState::new();
+        let hit = Some(HudButton::AudioToggle);
+        assert_eq!(mouse.on_hud_lbutton_down(hit), CaptureAction::SetCapture);
+        mouse.on_pointer_leave();
+        assert_eq!(mouse.pressed_hud_button, hit);
+        assert_eq!(mouse.hud_captured_buttons, 1 << MOUSE_BUTTON_LEFT);
+        assert!(mouse.swallow_next_lbutton_up && mouse.captured);
+
+        // WM_CAPTURECHANGED flushes state without issuing a second ReleaseCapture.
+        let (events, was_captured) = mouse.release_all();
+        assert!(was_captured && events.is_empty());
+        assert_idle(&mouse);
+        assert_remote_click(&mut mouse);
+    }
+
+    #[test]
+    fn hud_button_and_blank_bar_release_locally() {
+        for hit in [Some(HudButton::Minimize), None] {
+            let mut mouse = AbsoluteMouseState::new();
+            assert_eq!(mouse.on_hud_lbutton_down(hit), CaptureAction::SetCapture);
+            assert_eq!(mouse.pressed_hud_button, hit);
+            assert_eq!(
+                mouse.button_up(MOUSE_BUTTON_LEFT),
+                (None, CaptureAction::ReleaseCapture)
+            );
+            assert_idle(&mouse);
+            assert_remote_click(&mut mouse);
+        }
+    }
+
+    #[test]
+    fn non_left_hud_capture_survives_leave_and_cancels_cleanly() {
+        for button in [
+            MOUSE_BUTTON_RIGHT,
+            MOUSE_BUTTON_MIDDLE,
+            MOUSE_BUTTON_X1,
+            MOUSE_BUTTON_X2,
+        ] {
+            let mut mouse = AbsoluteMouseState::new();
+            assert_eq!(
+                mouse.on_hud_non_left_button_down(button),
+                CaptureAction::SetCapture
+            );
+            mouse.on_pointer_leave();
+            assert_eq!(
+                mouse.button_up(button),
+                (None, CaptureAction::ReleaseCapture)
+            );
+            assert_idle(&mouse);
+            assert_remote_click(&mut mouse);
+
+            assert_eq!(
+                mouse.on_hud_non_left_button_down(button),
+                CaptureAction::SetCapture
+            );
+            assert_eq!(mouse.release_all(), (vec![], true));
+            assert_idle(&mouse);
+
+            assert_eq!(
+                mouse.on_hud_non_left_button_down(button),
+                CaptureAction::SetCapture
+            );
+            assert_eq!(
+                mouse.video_button_down(MOUSE_BUTTON_LEFT, true, false).1,
+                CaptureAction::None
+            );
+            assert_eq!(mouse.button_up(MOUSE_BUTTON_LEFT).1, CaptureAction::None);
+            assert_eq!(
+                mouse.button_up(button),
+                (None, CaptureAction::ReleaseCapture)
+            );
+            assert_idle(&mouse);
+        }
+    }
+
+    #[test]
+    fn control_center_leaves_next_remote_click_unsuppressed() {
+        let mut mouse = AbsoluteMouseState::new();
+        mouse.mark_hud_lbutton_down();
+        mouse.hud_captured_buttons |= 1 << MOUSE_BUTTON_RIGHT;
+        assert_eq!(
+            mouse.on_hud_lbutton_down(Some(HudButton::ControlCenter)),
+            CaptureAction::None
+        );
+        // The modal menu consumed the up. No WM_LBUTTONUP reaches this window.
+        assert_idle(&mouse);
+        assert_remote_click(&mut mouse);
+    }
+
+    #[test]
+    fn uncaptured_leave_clears_hud_suppression() {
+        let mut mouse = AbsoluteMouseState::new();
+        mouse.hud_captured_buttons = 1 << MOUSE_BUTTON_RIGHT;
+        mouse.mark_hud_lbutton_down();
+        mouse.on_pointer_leave();
+        assert_idle(&mouse);
+    }
+
+    #[test]
+    fn mixed_hud_and_remote_presses_hold_capture_until_last_release() {
+        for remote_first in [true, false] {
+            let mut mouse = AbsoluteMouseState::new();
+            let left = MOUSE_BUTTON_LEFT;
+            let right = MOUSE_BUTTON_RIGHT;
+            assert_eq!(
+                mouse.video_button_down(right, true, false).1,
+                CaptureAction::SetCapture
+            );
+            assert_eq!(mouse.on_hud_lbutton_down(None), CaptureAction::None);
+            let (first, last) = if remote_first {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let (first_event, capture) = mouse.button_up(first);
+            assert_eq!(capture, CaptureAction::None);
+            assert!(mouse.captured);
+            let (last_event, release) = mouse.button_up(last);
+            assert_eq!(release, CaptureAction::ReleaseCapture);
+            let remote_up = Some(PlayerInputEvent::MouseButton {
+                button: right,
+                pressed: false,
+            });
+            assert_eq!(first_event, if remote_first { remote_up } else { None });
+            assert_eq!(last_event, if remote_first { None } else { remote_up });
+            assert_idle(&mouse);
+        }
     }
 }

@@ -1,15 +1,18 @@
 //! Direct2D 1.1 + DirectWrite native UU-style streaming window HUD drawn directly onto the D3D11
 //! SwapChain backbuffer.
 //!
-//! Layout & visual design (1:1 UU Remote, zero VIP/commercial items):
-//! 1. **Top 34px Light-Gray Bar (`#F4F6F9`, bottom 1px hairline `#E5E7EC`)**:
-//!    - Windowed (unlocked): always docked at top (`y = 0..34 DIP`), offsetting video viewport below.
+//! Layout & visual design (1:1 UU Remote, single unified frameless top bar, zero VIP/commercial items):
+//! 1. **Single Unified Top 34px Light-Gray Bar (`#F4F6F9`, bottom 1px hairline `#E5E7EC`)**:
+//!    - Windowed (unlocked): replaces the OS titlebar completely (`WM_NCCALCSIZE`), permanently
+//!      docked at top (`y = 0..34 DIP`), offsetting video viewport cleanly below; blank space acts
+//!      as native `HTCAPTION` for dragging, double-click maximize/restore, and Aero Snap.
 //!    - Fullscreen / mouse-locked: overlaid smoothly on top-edge hover via `HudHoverController`,
 //!      preserving zero Direct2D draw overhead when collapsed (and stats overlay disabled).
 //!    - Left: blue LinkPulse mini badge + device name + white rounded `显示屏 1` tab + 3-bar signal
 //!      strength indicator + monospace elapsed duration (`HH:MM:SS`).
 //!    - Right: (mouse-lock pill when locked) + audio quick-toggle + `控制中心` pill button (opens
-//!      native cascading Win32 `TrackPopupMenuEx`) + hairline divider + fullscreen toggle + `退出`.
+//!      native cascading Win32 `TrackPopupMenuEx`) + fullscreen toggle + hairline divider + native
+//!      vector window controls (`─` minimize, `□`/`❐` maximize/restore, `✕` close/disconnect).
 //! 2. **Bottom-Right Network Stats Overlay (`StatisticsBall`, default visible, toggled via `控制中心 -> 更多`)**:
 //!    - Compact dark translucent monospace card (`rgba(18, 20, 26, 0.78)`, `6px` radius, `14 DIP`
 //!      from bottom-right corner, `Consolas` `11 DIP`), completely click-through so it never steals
@@ -23,12 +26,14 @@
 use std::mem::ManuallyDrop;
 
 use windows::core::{w, Interface};
+use windows_numerics::Vector2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -87,6 +92,17 @@ pub fn compute_top_bar_offset_px(client_h_px: u32, dpi: f32) -> u32 {
     px.min(client_h_px.saturating_sub(1))
 }
 
+#[inline]
+pub(crate) fn top_bar_hairline_height_dip(dpi: f32) -> f32 {
+    96.0 / dpi.max(96.0)
+}
+
+/// Use the same rounded and height-limited pixel boundary as the D3D11 viewport.
+#[inline]
+pub(crate) fn docked_bar_bottom_dip(state: &HudRenderState, client_h_px: u32, dpi: f32) -> f32 {
+    state.video_top_offset_px(client_h_px, dpi) as f32 * (96.0 / dpi.max(96.0))
+}
+
 /// Height of the UU-style top control bar in DIPs.
 pub const UU_TOP_BAR_HEIGHT_DIP: f32 = 34.0;
 
@@ -109,7 +125,17 @@ pub enum HudButton {
     MouseLockToggle,
     SendCtrlAltDel,
     FullscreenToggle,
+    Minimize,
+    MaximizeRestore,
     Disconnect,
+}
+
+impl HudButton {
+    /// Returns `true` for far-right native window caption buttons (`─`, `□`/`❐`, `✕`).
+    #[inline]
+    pub const fn is_window_chrome(self) -> bool {
+        matches!(self, Self::Minimize | Self::MaximizeRestore | Self::Disconnect)
+    }
 }
 
 /// Axis-aligned rectangle in DIPs (top-left origin).
@@ -154,7 +180,7 @@ impl HudRect {
 
     #[inline]
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        !self.is_empty() && x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+        !self.is_empty() && x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
     #[inline]
@@ -179,6 +205,7 @@ pub struct HudRenderState {
     pub audio_enabled: bool,
     pub view_only: bool,
     pub fullscreen: bool,
+    pub maximized: bool,
     pub mouse_locked: bool,
     pub opacity: f32,
     pub hovered_button: Option<HudButton>,
@@ -198,6 +225,7 @@ impl HudRenderState {
             audio_enabled: true,
             view_only,
             fullscreen: false,
+            maximized: false,
             mouse_locked: false,
             opacity: 0.0,
             hovered_button: None,
@@ -321,7 +349,7 @@ pub struct HudLayout {
     pub signal_rect: HudRect,
     /// Elapsed time (and mouse-lock shortcut badge when locked) rect.
     pub telemetry_rect: HudRect,
-    /// Hairline vertical divider between `控制中心` and window quick-actions.
+    /// Hairline vertical divider between session actions (`全屏`) and window caption controls.
     pub separator_x: f32,
     /// Active mouse-lock unlock pill (visible when `mouse_locked == true`).
     pub mouse_lock_btn: HudRect,
@@ -331,48 +359,77 @@ pub struct HudLayout {
     pub control_center_btn: HudRect,
     /// Fullscreen / windowed quick-toggle pill.
     pub fullscreen_btn: HudRect,
-    /// `退出` disconnect button.
+    /// Window minimize (`─`) caption button.
+    pub minimize_btn: HudRect,
+    /// Window maximize / restore (`□` / `❐`) caption button (empty in fullscreen mode).
+    pub maximize_btn: HudRect,
+    /// Far-right window close / disconnect (`✕`) caption button.
     pub disconnect_btn: HudRect,
 }
 
 impl HudLayout {
-    /// Computes the 34px UU top bar layout in DIPs for a viewport of width `dip_width`.
+    /// Computes the 34px UU top bar layout in DIPs for a windowed viewport of width `dip_width`.
     pub fn compute(dip_width: f32, mouse_locked: bool) -> Self {
+        Self::compute_for_mode(dip_width, mouse_locked, false)
+    }
+
+    /// Computes the 34px UU top bar layout in DIPs for either windowed (`fullscreen == false`)
+    /// or borderless fullscreen (`fullscreen == true`) mode.
+    pub fn compute_for_mode(dip_width: f32, mouse_locked: bool, fullscreen: bool) -> Self {
         const BAR_H: f32 = UU_TOP_BAR_HEIGHT_DIP;
         const PAD_X: f32 = 10.0;
         const BTN_H: f32 = 24.0;
         const BTN_TOP: f32 = (BAR_H - BTN_H) * 0.5;
         const BTN_BOTTOM: f32 = BTN_TOP + BTN_H;
         const BTN_GAP: f32 = 6.0;
+        const WIN_BTN_W: f32 = 38.0;
+        const WIN_BTN_BOTTOM: f32 = BAR_H - 1.0;
 
         let safe_w = dip_width.max(320.0);
         let capsule = HudRect::new(0.0, 0.0, safe_w, BAR_H);
 
-        // Right-aligned button cluster (laid out right-to-left).
-        let disconnect_w = 48.0;
+        // Far-right native window caption controls (`─`, `□`/`❐`, `✕`), flush to top-right
+        // edge so Fitts's Law corner hits work effortlessly when maximized.
+        let mut right_cursor = safe_w;
+        let disconnect_btn = HudRect::new(
+            right_cursor - WIN_BTN_W,
+            0.0,
+            right_cursor,
+            WIN_BTN_BOTTOM,
+        );
+        right_cursor = disconnect_btn.left;
+
+        let maximize_btn = if fullscreen {
+            HudRect::empty()
+        } else {
+            let rect = HudRect::new(right_cursor - WIN_BTN_W, 0.0, right_cursor, WIN_BTN_BOTTOM);
+            right_cursor = rect.left;
+            rect
+        };
+
+        let minimize_btn = HudRect::new(
+            right_cursor - WIN_BTN_W,
+            0.0,
+            right_cursor,
+            WIN_BTN_BOTTOM,
+        );
+        let separator_x = minimize_btn.left - 8.0;
+
+        // Session quick-controls left of the hairline divider (laid out right-to-left).
         let fullscreen_w = 48.0;
         let control_center_w = 88.0;
         let audio_w = 54.0;
         let mouse_lock_w = 66.0;
 
-        let mut right_cursor = safe_w - PAD_X;
-        let disconnect_btn = HudRect::new(
-            right_cursor - disconnect_w,
-            BTN_TOP,
-            right_cursor,
-            BTN_BOTTOM,
-        );
-        right_cursor = disconnect_btn.left - BTN_GAP;
-
+        right_cursor = separator_x - 8.0;
         let fullscreen_btn = HudRect::new(
             right_cursor - fullscreen_w,
             BTN_TOP,
             right_cursor,
             BTN_BOTTOM,
         );
-        let separator_x = fullscreen_btn.left - 8.0;
+        right_cursor = fullscreen_btn.left - BTN_GAP;
 
-        right_cursor = separator_x - 8.0;
         let control_center_btn = HudRect::new(
             right_cursor - control_center_w,
             BTN_TOP,
@@ -451,20 +508,26 @@ impl HudLayout {
             audio_btn,
             control_center_btn,
             fullscreen_btn,
+            minimize_btn,
+            maximize_btn,
             disconnect_btn,
         }
     }
 
     /// Hit-tests a pointer coordinate `(dip_x, dip_y)` against interactive top-bar buttons.
     pub fn hit_test_button(&self, dip_x: f32, dip_y: f32) -> Option<HudButton> {
-        if self.control_center_btn.contains(dip_x, dip_y) {
+        if self.disconnect_btn.contains(dip_x, dip_y) {
+            Some(HudButton::Disconnect)
+        } else if self.maximize_btn.contains(dip_x, dip_y) {
+            Some(HudButton::MaximizeRestore)
+        } else if self.minimize_btn.contains(dip_x, dip_y) {
+            Some(HudButton::Minimize)
+        } else if self.fullscreen_btn.contains(dip_x, dip_y) {
+            Some(HudButton::FullscreenToggle)
+        } else if self.control_center_btn.contains(dip_x, dip_y) {
             Some(HudButton::ControlCenter)
         } else if self.audio_btn.contains(dip_x, dip_y) {
             Some(HudButton::AudioToggle)
-        } else if self.fullscreen_btn.contains(dip_x, dip_y) {
-            Some(HudButton::FullscreenToggle)
-        } else if self.disconnect_btn.contains(dip_x, dip_y) {
-            Some(HudButton::Disconnect)
         } else if self.mouse_lock_btn.contains(dip_x, dip_y) {
             Some(HudButton::MouseLockToggle)
         } else {
@@ -475,11 +538,7 @@ impl HudLayout {
     /// Returns `true` if `(dip_x, dip_y)` lies inside the 34px top bar (excludes bottom edge
     /// boundary `dip_y >= 34.0` so row 0 of the video area right below never overlaps the bar).
     pub fn contains_capsule(&self, dip_x: f32, dip_y: f32) -> bool {
-        !self.capsule.is_empty()
-            && dip_x >= self.capsule.left
-            && dip_x <= self.capsule.right
-            && dip_y >= self.capsule.top
-            && dip_y < self.capsule.bottom
+        self.capsule.contains(dip_x, dip_y)
     }
 }
 
@@ -811,13 +870,18 @@ impl HudD2d {
         let scale = 96.0 / safe_dpi;
         let dip_w = client_w_px as f32 * scale;
         let dip_h = client_h_px as f32 * scale;
+        let bar_bottom_dip = if state.is_bar_docked() {
+            docked_bar_bottom_dip(state, client_h_px, safe_dpi)
+        } else {
+            UU_TOP_BAR_HEIGHT_DIP
+        };
 
         unsafe {
             self.dc.SetDpi(safe_dpi, safe_dpi);
             self.dc.BeginDraw();
 
-            if draw_bar {
-                self.draw_top_bar(state, dip_w, bar_alpha);
+            if draw_bar && bar_bottom_dip > 0.0 {
+                self.draw_top_bar(state, dip_w, bar_bottom_dip, safe_dpi, bar_alpha);
             }
 
             if draw_stats {
@@ -828,22 +892,47 @@ impl HudD2d {
         }
     }
 
-    unsafe fn draw_top_bar(&self, state: &HudRenderState, dip_w: f32, alpha: f32) {
-        let layout = HudLayout::compute(dip_w, state.mouse_locked);
+    unsafe fn draw_top_bar(
+        &self,
+        state: &HudRenderState,
+        dip_w: f32,
+        bar_bottom_dip: f32,
+        dpi: f32,
+        alpha: f32,
+    ) {
+        let layout = HudLayout::compute_for_mode(dip_w, state.mouse_locked, state.fullscreen);
+        let hairline_h = top_bar_hairline_height_dip(dpi);
+        let hairline_top = (bar_bottom_dip - hairline_h).max(0.0);
 
-        // 1. Top 34px light-gray bar background (#F4F6F9) + bottom 1px hairline (#E5E7EC).
+        // 1. Top 34px light-gray bar background (#F4F6F9) + bottom 1px hairline (#E5E7EC)
+        //    aligned cleanly to the exact physical video viewport boundary at any DPI.
         self.set_color(rgb_hex(0xF4, 0xF6, 0xF9, alpha));
-        let bar_d2d = layout.capsule.to_d2d();
+        let bar_d2d = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: dip_w,
+            bottom: bar_bottom_dip,
+        };
         self.dc.FillRectangle(&bar_d2d, &self.brush);
 
         self.set_color(rgb_hex(0xE5, 0xE7, 0xEC, alpha));
         let hairline = D2D_RECT_F {
             left: 0.0,
-            top: UU_TOP_BAR_HEIGHT_DIP - 1.0,
+            top: hairline_top,
             right: dip_w,
-            bottom: UU_TOP_BAR_HEIGHT_DIP,
+            bottom: bar_bottom_dip,
         };
         self.dc.FillRectangle(&hairline, &self.brush);
+
+        // A short client can leave less room than the fixed-size buttons and text need.
+        if bar_bottom_dip < UU_TOP_BAR_HEIGHT_DIP {
+            let content = D2D_RECT_F {
+                bottom: hairline_top,
+                ..bar_d2d
+            };
+            self.dc
+                .PushAxisAlignedClip(&content, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
 
         // 2. LinkPulse mini blue badge (#266EFF, radius 4.5, crisp white "LP").
         let badge_rr = D2D1_ROUNDED_RECT {
@@ -1068,17 +1157,7 @@ impl HudD2d {
         };
         self.draw_light_button(layout.control_center_btn, "控制中心 ▾", cc_bg, cc_border, cc_fg);
 
-        // 7d. Vertical hairline divider.
-        self.set_color(rgb_hex(0xD8, 0xDD, 0xE6, alpha));
-        let sep_rect = D2D_RECT_F {
-            left: layout.separator_x,
-            top: 9.0,
-            right: layout.separator_x + 1.0,
-            bottom: UU_TOP_BAR_HEIGHT_DIP - 9.0,
-        };
-        self.dc.FillRectangle(&sep_rect, &self.brush);
-
-        // 7e. Fullscreen / windowed quick-toggle pill.
+        // 7d. Fullscreen / windowed quick-toggle pill.
         let fs_hovered = state.hovered_button == Some(HudButton::FullscreenToggle);
         let (fs_label, fs_bg, fs_border, fs_fg) = if state.fullscreen {
             (
@@ -1105,17 +1184,198 @@ impl HudD2d {
         };
         self.draw_light_button(layout.fullscreen_btn, fs_label, fs_bg, fs_border, fs_fg);
 
-        // 7f. `退出` Disconnect pill.
-        let disc_hovered = state.hovered_button == Some(HudButton::Disconnect);
-        let (disc_bg, disc_fg) = if disc_hovered {
-            (
-                rgb_hex(0xFE, 0xE2, 0xE2, alpha),
-                rgb_hex(0xDC, 0x26, 0x26, alpha),
-            )
-        } else {
-            (rgba(0.0, 0.0, 0.0, 0.0), rgb_hex(0x55, 0x5C, 0x68, alpha))
+        // 7e. Vertical hairline divider separating session controls from window caption controls.
+        self.set_color(rgb_hex(0xD8, 0xDD, 0xE6, alpha));
+        let sep_rect = D2D_RECT_F {
+            left: layout.separator_x,
+            top: 9.0,
+            right: layout.separator_x + 1.0,
+            bottom: (hairline_top - 8.0).max(10.0),
         };
-        self.draw_light_button(layout.disconnect_btn, "退出", disc_bg, None, disc_fg);
+        self.dc.FillRectangle(&sep_rect, &self.brush);
+
+        // 7f. Far-right native vector window controls (`─`, `□`/`❐`, `✕`).
+        self.draw_window_control_buttons(&layout, state, hairline_top, alpha);
+        if bar_bottom_dip < UU_TOP_BAR_HEIGHT_DIP {
+            self.dc.PopAxisAlignedClip();
+        }
+    }
+
+    unsafe fn draw_window_control_buttons(
+        &self,
+        layout: &HudLayout,
+        state: &HudRenderState,
+        bottom_y: f32,
+        alpha: f32,
+    ) {
+        let icon_normal = rgb_hex(0x4E, 0x59, 0x69, alpha);
+        let icon_hover = rgb_hex(0x1F, 0x23, 0x29, alpha);
+        let hover_bg = rgb_hex(0xE5, 0xE9, 0xF0, alpha);
+
+        // Minimize (`─`)
+        if !layout.minimize_btn.is_empty() {
+            let hovered = state.hovered_button == Some(HudButton::Minimize);
+            let rect = D2D_RECT_F {
+                left: layout.minimize_btn.left,
+                top: 0.0,
+                right: layout.minimize_btn.right,
+                bottom: bottom_y,
+            };
+            if hovered {
+                self.set_color(hover_bg);
+                self.dc.FillRectangle(&rect, &self.brush);
+            }
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            self.set_color(if hovered { icon_hover } else { icon_normal });
+            self.dc.DrawLine(
+                Vector2 { X: cx - 5.0, Y: cy },
+                Vector2 { X: cx + 5.0, Y: cy },
+                &self.brush,
+                1.1,
+                None::<&ID2D1StrokeStyle>,
+            );
+        }
+
+        // Maximize / Restore (`□` / `❐`)
+        if !layout.maximize_btn.is_empty() {
+            let hovered = state.hovered_button == Some(HudButton::MaximizeRestore);
+            let rect = D2D_RECT_F {
+                left: layout.maximize_btn.left,
+                top: 0.0,
+                right: layout.maximize_btn.right,
+                bottom: bottom_y,
+            };
+            if hovered {
+                self.set_color(hover_bg);
+                self.dc.FillRectangle(&rect, &self.brush);
+            }
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            self.set_color(if hovered { icon_hover } else { icon_normal });
+            if state.maximized {
+                // Overlapping double-square Windows 11 Restore glyph (`❐`).
+                let front = D2D_RECT_F {
+                    left: cx - 4.5,
+                    top: cy - 2.5,
+                    right: cx + 2.5,
+                    bottom: cy + 4.5,
+                };
+                self.dc
+                    .DrawRectangle(&front, &self.brush, 1.1, None::<&ID2D1StrokeStyle>);
+                // Top and right peeking edges of the rear square (+2 DIP up-right).
+                self.dc.DrawLine(
+                    Vector2 {
+                        X: cx - 2.5,
+                        Y: cy - 2.5,
+                    },
+                    Vector2 {
+                        X: cx - 2.5,
+                        Y: cy - 4.5,
+                    },
+                    &self.brush,
+                    1.1,
+                    None::<&ID2D1StrokeStyle>,
+                );
+                self.dc.DrawLine(
+                    Vector2 {
+                        X: cx - 2.5,
+                        Y: cy - 4.5,
+                    },
+                    Vector2 {
+                        X: cx + 4.5,
+                        Y: cy - 4.5,
+                    },
+                    &self.brush,
+                    1.1,
+                    None::<&ID2D1StrokeStyle>,
+                );
+                self.dc.DrawLine(
+                    Vector2 {
+                        X: cx + 4.5,
+                        Y: cy - 4.5,
+                    },
+                    Vector2 {
+                        X: cx + 4.5,
+                        Y: cy + 2.5,
+                    },
+                    &self.brush,
+                    1.1,
+                    None::<&ID2D1StrokeStyle>,
+                );
+                self.dc.DrawLine(
+                    Vector2 {
+                        X: cx + 4.5,
+                        Y: cy + 2.5,
+                    },
+                    Vector2 {
+                        X: cx + 2.5,
+                        Y: cy + 2.5,
+                    },
+                    &self.brush,
+                    1.1,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            } else {
+                // Crisp single square Maximize glyph (`□`).
+                let sq = D2D_RECT_F {
+                    left: cx - 4.5,
+                    top: cy - 4.5,
+                    right: cx + 4.5,
+                    bottom: cy + 4.5,
+                };
+                self.dc
+                    .DrawRectangle(&sq, &self.brush, 1.1, None::<&ID2D1StrokeStyle>);
+            }
+        }
+
+        // Close / Disconnect (`✕`) with Windows 11 crimson hover (`#E81123`).
+        if !layout.disconnect_btn.is_empty() {
+            let hovered = state.hovered_button == Some(HudButton::Disconnect);
+            let rect = D2D_RECT_F {
+                left: layout.disconnect_btn.left,
+                top: 0.0,
+                right: layout.disconnect_btn.right,
+                bottom: bottom_y,
+            };
+            if hovered {
+                self.set_color(rgb_hex(0xE8, 0x11, 0x23, alpha));
+                self.dc.FillRectangle(&rect, &self.brush);
+            }
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            self.set_color(if hovered {
+                rgba(1.0, 1.0, 1.0, alpha)
+            } else {
+                icon_normal
+            });
+            self.dc.DrawLine(
+                Vector2 {
+                    X: cx - 4.5,
+                    Y: cy - 4.5,
+                },
+                Vector2 {
+                    X: cx + 4.5,
+                    Y: cy + 4.5,
+                },
+                &self.brush,
+                1.15,
+                None::<&ID2D1StrokeStyle>,
+            );
+            self.dc.DrawLine(
+                Vector2 {
+                    X: cx + 4.5,
+                    Y: cy - 4.5,
+                },
+                Vector2 {
+                    X: cx - 4.5,
+                    Y: cy + 4.5,
+                },
+                &self.brush,
+                1.15,
+                None::<&ID2D1StrokeStyle>,
+            );
+        }
     }
 
     unsafe fn draw_light_button(
@@ -1274,5 +1534,65 @@ pub fn probe_d2d_hud_resources() -> Result<(), NativePlayerError> {
         // Also ensure Interface trait stays actively validated.
         let _ = _d2d_factory.as_raw();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_caption_edges_belong_only_to_the_right_button() {
+        let layout = HudLayout::compute(1280.0, false);
+        for (left, right, expected) in [
+            (
+                layout.minimize_btn,
+                layout.maximize_btn,
+                HudButton::MaximizeRestore,
+            ),
+            (
+                layout.maximize_btn,
+                layout.disconnect_btn,
+                HudButton::Disconnect,
+            ),
+        ] {
+            let x = left.right;
+            let y = (left.top + left.bottom) * 0.5;
+            assert_eq!(x, right.left);
+            assert!(!left.contains(x, y));
+            assert!(right.contains(x, y));
+            assert!(!right.contains(x, right.bottom));
+            assert_eq!(layout.hit_test_button(x, y), Some(expected));
+        }
+    }
+
+    #[test]
+    fn top_bar_hairline_is_one_physical_pixel() {
+        assert_eq!(top_bar_hairline_height_dip(96.0), 1.0);
+        assert_eq!(top_bar_hairline_height_dip(144.0), 96.0 / 144.0);
+        assert_eq!(top_bar_hairline_height_dip(192.0), 0.5);
+    }
+
+    #[test]
+    fn docked_bar_ends_at_the_physical_video_boundary() {
+        let state = HudRenderState::new(String::new(), 1280, 720, 60, false);
+        for (dpi, full_height) in [
+            (96.0, 34),
+            (120.0, 43),
+            (144.0, 51),
+            (168.0, 60),
+            (192.0, 68),
+            (100.0, 35), // 35.42 px rounds down.
+        ] {
+            for height in [0, 1, 2, 17, full_height, full_height + 1, 720] {
+                let offset = state.video_top_offset_px(height, dpi);
+                assert_eq!(offset, full_height.min(height.saturating_sub(1)));
+                assert_eq!(
+                    docked_bar_bottom_dip(&state, height, dpi),
+                    offset as f32 * (96.0 / dpi.max(96.0)),
+                    "height {height}, dpi {dpi}"
+                );
+            }
+        }
     }
 }

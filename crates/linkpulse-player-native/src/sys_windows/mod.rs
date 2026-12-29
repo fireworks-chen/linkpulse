@@ -221,7 +221,9 @@ mod tests {
     use std::time::Duration;
 
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HINSTANCE, HWND, RECT, REGDB_E_CLASSNOTREG, S_FALSE, S_OK};
+    use windows::Win32::Foundation::{
+        HINSTANCE, HWND, POINT, RECT, REGDB_E_CLASSNOTREG, S_FALSE, S_OK,
+    };
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
@@ -230,13 +232,19 @@ mod tests {
         DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM,
         DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_Y410, DXGI_FORMAT_YUY2, DXGI_SAMPLE_DESC,
     };
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::CreateEventW;
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongW, RegisterClassExW,
-        GWL_EXSTYLE, WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongW,
+        GetWindowRect, IsZoomed, RegisterClassExW, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM,
+        HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SW_MAXIMIZE,
+        SW_RESTORE, WINDOW_EX_STYLE, WNDCLASSEXW, WS_CAPTION, WS_EX_ACCEPTFILES, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
     };
 
     use super::audio_wasapi::{
@@ -274,16 +282,17 @@ mod tests {
         Win32InputManager, ESCAPE_SHORTCUT, MOUSE_LOCK_SHORTCUT,
     };
     use super::window::{
-        build_control_center_menu_items, compute_desired_cursor, compute_initial_client_size,
-        compute_initial_window_rect, decide_dpi_change_rect, decide_escape_chord_outcome,
-        extract_paths_with_query, parse_hdrop_double_nul_utf16_list, parse_utf16_drop_path,
-        post_ui_message, probe_control_center_popup_menu, query_hdrop_paths,
-        should_install_keyboard_hook, spawn_win32_ui_thread, AbsoluteMouseState,
-        ControlCenterCommand, ControlCenterMenuItem, ControlCenterMenuSnapshot, DesiredCursor,
-        EscapeChordOutcome, FileDropBackend, SharedWindowState, MENU_CMD_CYCLE_QUALITY,
-        MENU_CMD_DISCONNECT, MENU_CMD_DISPLAY_INFO, MENU_CMD_SEND_CTRL_ALT_DEL,
-        MENU_CMD_TOGGLE_AUDIO, MENU_CMD_TOGGLE_FULLSCREEN, MENU_CMD_TOGGLE_MOUSE_LOCK,
-        MENU_CMD_TOGGLE_SHOW_STATS, MENU_CMD_TOGGLE_VIEW_ONLY, WM_APP_CLOSE, WM_APP_PRESENT,
+        build_control_center_menu_items, classify_frameless_nchittest, compute_desired_cursor,
+        compute_frameless_nccalcsize_top, compute_initial_client_size, compute_initial_window_rect,
+        decide_dpi_change_rect, decide_escape_chord_outcome, extract_paths_with_query,
+        parse_hdrop_double_nul_utf16_list, parse_utf16_drop_path, post_ui_message,
+        probe_control_center_popup_menu, query_hdrop_paths, should_install_keyboard_hook,
+        spawn_win32_ui_thread, AbsoluteMouseState, ControlCenterCommand, ControlCenterMenuItem,
+        ControlCenterMenuSnapshot, DesiredCursor, EscapeChordOutcome, FileDropBackend,
+        SharedWindowState, MENU_CMD_CYCLE_QUALITY, MENU_CMD_DISCONNECT, MENU_CMD_DISPLAY_INFO,
+        MENU_CMD_SEND_CTRL_ALT_DEL, MENU_CMD_TOGGLE_AUDIO, MENU_CMD_TOGGLE_FULLSCREEN,
+        MENU_CMD_TOGGLE_MOUSE_LOCK, MENU_CMD_TOGGLE_SHOW_STATS, MENU_CMD_TOGGLE_VIEW_ONLY,
+        WM_APP_CLOSE, WM_APP_PRESENT,
     };
     use crate::{
         NativePlayerConfig, NativePlayerError, NativeVideoCodec, PlayerControlEvent,
@@ -1794,24 +1803,27 @@ mod tests {
         assert_eq!(layout.capsule.right, 1280.0);
         assert_eq!(layout.capsule.bottom, 34.0);
 
-        // Left-to-right non-overlapping ordering.
+        // Left-to-right non-overlapping ordering inside the unified 34px bar:
+        // [LP] [name] [显示屏 1] [signal] [time] ... [声音] [控制中心 ▾] [全屏] | [─] [□] [✕]
         assert!(layout.badge_rect.right < layout.device_name_rect.left);
         assert!(layout.device_name_rect.right < layout.display_tab_rect.left);
         assert!(layout.display_tab_rect.right < layout.signal_rect.left);
         assert!(layout.signal_rect.right < layout.telemetry_rect.left);
         assert!(layout.telemetry_rect.right < layout.audio_btn.left);
         assert!(layout.audio_btn.right < layout.control_center_btn.left);
-        assert!(layout.control_center_btn.right < layout.separator_x);
-        assert!(layout.separator_x < layout.fullscreen_btn.left);
-        assert!(layout.fullscreen_btn.right < layout.disconnect_btn.left);
-        assert!(layout.disconnect_btn.right <= 1280.0);
+        assert!(layout.control_center_btn.right < layout.fullscreen_btn.left);
+        assert!(layout.fullscreen_btn.right < layout.separator_x);
+        assert!(layout.separator_x < layout.minimize_btn.left);
+        assert_eq!(layout.minimize_btn.right, layout.maximize_btn.left);
+        assert_eq!(layout.maximize_btn.right, layout.disconnect_btn.left);
+        assert_eq!(layout.disconnect_btn.right, 1280.0);
 
         // Bar hit containment excludes y >= 34.0 so row 0 of video right below never overlaps.
         assert!(layout.contains_capsule(640.0, 0.0));
         assert!(layout.contains_capsule(640.0, 33.5));
         assert!(!layout.contains_capsule(640.0, 34.0));
 
-        // Exact ControlCenter, AudioToggle, FullscreenToggle, Disconnect hit-testing.
+        // Exact ControlCenter, AudioToggle, FullscreenToggle, Minimize, MaximizeRestore, Disconnect hit-testing.
         let center_of = |r: super::hud_d2d::HudRect| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5);
         let (ccx, ccy) = center_of(layout.control_center_btn);
         assert_eq!(layout.hit_test_button(ccx, ccy), Some(HudButton::ControlCenter));
@@ -1819,15 +1831,45 @@ mod tests {
         assert_eq!(layout.hit_test_button(ax, ay), Some(HudButton::AudioToggle));
         let (fx, fy) = center_of(layout.fullscreen_btn);
         assert_eq!(layout.hit_test_button(fx, fy), Some(HudButton::FullscreenToggle));
+        let (minx, miny) = center_of(layout.minimize_btn);
+        assert_eq!(layout.hit_test_button(minx, miny), Some(HudButton::Minimize));
+        let (maxx, maxy) = center_of(layout.maximize_btn);
+        assert_eq!(
+            layout.hit_test_button(maxx, maxy),
+            Some(HudButton::MaximizeRestore)
+        );
         let (dx, dy) = center_of(layout.disconnect_btn);
         assert_eq!(layout.hit_test_button(dx, dy), Some(HudButton::Disconnect));
+        assert!(HudButton::Minimize.is_window_chrome());
+        assert!(HudButton::MaximizeRestore.is_window_chrome());
+        assert!(HudButton::Disconnect.is_window_chrome());
+        assert!(!HudButton::ControlCenter.is_window_chrome());
         // Clicking blank area on the top bar returns None (still captured by contains_capsule).
         assert_eq!(layout.hit_test_button(640.0, 17.0), None);
 
-        // Narrow window gracefully prevents left/right overlap.
-        let narrow = HudLayout::compute(640.0, false);
-        assert!(narrow.telemetry_rect.right <= narrow.audio_btn.left);
-        assert!(narrow.audio_btn.right < narrow.control_center_btn.left);
+        // Fullscreen mode omits MaximizeRestore (`□`) while keeping Minimize (`─`) and Close (`✕`).
+        let fs_layout = HudLayout::compute_for_mode(1280.0, false, true);
+        assert!(fs_layout.maximize_btn.is_empty());
+        assert_eq!(fs_layout.minimize_btn.right, fs_layout.disconnect_btn.left);
+        assert_eq!(fs_layout.disconnect_btn.right, 1280.0);
+        let (fs_minx, fs_miny) = center_of(fs_layout.minimize_btn);
+        assert_eq!(
+            fs_layout.hit_test_button(fs_minx, fs_miny),
+            Some(HudButton::Minimize)
+        );
+
+        // Narrow windows (640 DIP and 540 DIP min width) prevent left/right overlap cleanly.
+        for narrow_w in [640.0f32, 540.0f32] {
+            let narrow = HudLayout::compute(narrow_w, false);
+            assert!(
+                narrow.telemetry_rect.right <= narrow.audio_btn.left,
+                "telemetry collided with audio_btn at width {narrow_w}"
+            );
+            assert!(narrow.audio_btn.right < narrow.control_center_btn.left);
+            assert!(narrow.control_center_btn.right < narrow.fullscreen_btn.left);
+            assert!(narrow.fullscreen_btn.right < narrow.separator_x);
+            assert!(narrow.separator_x < narrow.minimize_btn.left);
+        }
 
         // Docked viewport offset (DPI-scaled in windowed mode, 0 in fullscreen/mouse-locked).
         assert_eq!(compute_top_bar_offset_px(720, 96.0), 34);
@@ -2011,5 +2053,427 @@ mod tests {
             }
         }
         assert_no_vip_or_commercial(&menu_items);
+    }
+
+    #[test]
+    fn test_frameless_nccalcsize_nchittest_dpi_scaling_and_live_single_top_bar() {
+        // 1. WM_NCCALCSIZE top adjustment: restored removes OS caption (top = orig.top),
+        //    maximized insets top flush to monitor work area across 100%/125%/150%/200% DPI.
+        for &(frame_px, work_top, work_bottom) in &[
+            (8i32, 0i32, 1040i32),   // 100% DPI
+            (10, 0, 1030),           // 125% DPI
+            (12, 40, 1080),          // 150% DPI with top taskbar
+            (16, 0, 2080),           // 200% DPI 4K
+        ] {
+            let restored_orig = RECT {
+                left: 100,
+                top: 80,
+                right: 1380,
+                bottom: 840,
+            };
+            let restored_def = RECT {
+                left: 100 + frame_px,
+                top: 80 + frame_px + 23,
+                right: 1380 - frame_px,
+                bottom: 840 - frame_px,
+            };
+            assert_eq!(
+                compute_frameless_nccalcsize_top(restored_orig, restored_def, false, frame_px),
+                restored_orig.top,
+                "restored window must eliminate OS caption completely (0px top NC height)"
+            );
+
+            let max_orig = RECT {
+                left: -frame_px,
+                top: work_top - frame_px,
+                right: 1920 + frame_px,
+                bottom: work_bottom + frame_px,
+            };
+            let max_def = RECT {
+                left: 0,
+                top: work_top + 23,
+                right: 1920,
+                bottom: work_bottom,
+            };
+            assert_eq!(
+                compute_frameless_nccalcsize_top(max_orig, max_def, true, frame_px),
+                work_top,
+                "maximized window must inset top flush to rcWork.top ({work_top}) with zero HUD clipping"
+            );
+        }
+
+        // 2. WM_NCHITTEST classification across 100% / 125% / 150% / 200% DPI.
+        for &(dpi, expected_bar_px) in &[
+            (96u32, 34i32),
+            (120u32, 43i32),
+            (144u32, 51i32),
+            (192u32, 68i32),
+        ] {
+            let scale = dpi as f32 / 96.0;
+            let client_w = (1280.0 * scale).round() as u32;
+            let client_h = (754.0 * scale).round() as u32;
+            assert_eq!(
+                compute_top_bar_offset_px(client_h, dpi as f32) as i32,
+                expected_bar_px
+            );
+
+            let layout = HudLayout::compute_for_mode(1280.0, false, false);
+            let px = |dip: f32| (dip * scale).round() as i32;
+
+            // Restored mode: top 4 DIP resize band returns HTTOPLEFT / HTTOP / HTTOPRIGHT.
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    1,
+                    1,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTTOPLEFT as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(640.0),
+                    1,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTTOP as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    client_w as i32 - 1,
+                    1,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTTOPRIGHT as isize
+            );
+
+            // Outer invisible left/right borders upgrade to HTTOPLEFT/HTTOPRIGHT near top corner,
+            // while lower outer borders stay HTLEFT/HTRIGHT/HTBOTTOM.
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTLEFT as isize,
+                    -2,
+                    2,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTTOPLEFT as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTRIGHT as isize,
+                    client_w as i32 + 2,
+                    2,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTTOPRIGHT as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTLEFT as isize,
+                    -2,
+                    px(200.0),
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTLEFT as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTBOTTOM as isize,
+                    px(500.0),
+                    client_h as i32 + 2,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTBOTTOM as isize
+            );
+
+            // Draggable empty bar and left identity cluster return HTCAPTION.
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(640.0),
+                    px(17.0),
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTCAPTION as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(20.0),
+                    px(17.0),
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTCAPTION as isize
+            );
+
+            // Interactive toolbar & window caption buttons return HTCLIENT so D2D renders them
+            // without legacy OS caption button bleed.
+            for rect in [
+                layout.audio_btn,
+                layout.control_center_btn,
+                layout.fullscreen_btn,
+                layout.minimize_btn,
+                layout.maximize_btn,
+                layout.disconnect_btn,
+            ] {
+                let bx = px((rect.left + rect.right) * 0.5);
+                let by = px((rect.top + rect.bottom) * 0.5);
+                assert_eq!(
+                    classify_frameless_nchittest(
+                        HTCLIENT as isize,
+                        bx,
+                        by,
+                        client_w,
+                        client_h,
+                        dpi,
+                        false,
+                        false,
+                        false
+                    ),
+                    HTCLIENT as isize
+                );
+            }
+
+            // Maximized Fitts's Law: y = 0 at far top-right hits `✕` (HTCLIENT), and y = 0 in
+            // middle of bar hits HTCAPTION (drag to unmaximize), NOT HTTOP/HTTOPRIGHT!
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    client_w as i32 - 1,
+                    0,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    true,
+                    false
+                ),
+                HTCLIENT as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(640.0),
+                    0,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    true,
+                    false
+                ),
+                HTCAPTION as isize
+            );
+
+            // Exact pixel boundary between docked 34px bar and remote video row 0 (zero off-by-one!):
+            // - pixel `expected_bar_px - 1` is still top bar (`HTCAPTION` in blank middle)
+            // - pixel `expected_bar_px` is row 0 of video (`HTCLIENT`, maps to `video_y == 0`)
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(640.0),
+                    expected_bar_px - 1,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTCAPTION as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(640.0),
+                    expected_bar_px,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    false
+                ),
+                HTCLIENT as isize
+            );
+            let video_view_h = (client_h as i32 - expected_bar_px) as f64;
+            let mapped = crate::geometry::map_view_point_to_video(
+                client_w as f64 * 0.5,
+                0.0,
+                client_w as f64,
+                video_view_h,
+                1920,
+                1080,
+            )
+            .expect("row 0 below bar should map cleanly");
+            assert_eq!(mapped.y, 0);
+
+            // Fullscreen and mouse-locked modes ALWAYS return HTCLIENT everywhere.
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(640.0),
+                    1,
+                    client_w,
+                    client_h,
+                    dpi,
+                    true,
+                    false,
+                    false
+                ),
+                HTCLIENT as isize
+            );
+            assert_eq!(
+                classify_frameless_nchittest(
+                    HTCLIENT as isize,
+                    px(640.0),
+                    1,
+                    client_w,
+                    client_h,
+                    dpi,
+                    false,
+                    false,
+                    true
+                ),
+                HTCLIENT as isize
+            );
+        }
+
+        // 3. Live Win32 native window verification: single unified top bar (0px OS titlebar) +
+        //    native Aero-Snap styles preserved + maximized monitor-work-area top alignment.
+        let cfg = NativePlayerConfig {
+            session_id: uuid::Uuid::new_v4(),
+            device_name: "frameless-bar-test".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 60,
+            codec: NativeVideoCodec::H264,
+            view_only: true,
+            virtual_display: false,
+            on_input: Arc::new(|_| {}),
+            on_control: Arc::new(|_| {}),
+            on_file_drop: None,
+        };
+        let shared = Arc::new(SharedWindowState::new(cfg));
+        let (hwnd_raw, _dev, ui_thread) =
+            spawn_win32_ui_thread(Arc::clone(&shared)).expect("spawn_win32_ui_thread");
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let required = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+            assert_eq!(
+                style & required,
+                required,
+                "frameless window must keep WS_CAPTION|WS_THICKFRAME|WS_MINIMIZEBOX|WS_MAXIMIZEBOX for Aero Snap & resize"
+            );
+
+            let mut win_rc = RECT::default();
+            GetWindowRect(hwnd, &mut win_rc).expect("GetWindowRect");
+            let mut client_origin = POINT { x: 0, y: 0 };
+            assert!(ClientToScreen(hwnd, &mut client_origin).as_bool());
+            assert_eq!(
+                client_origin.y, win_rc.top,
+                "WM_NCCALCSIZE must eliminate the Win32 OS titlebar completely (expected client top {} == window top {})",
+                client_origin.y, win_rc.top
+            );
+
+            // Maximize and verify the 34px HUD top starts flush at monitor `rcWork.top` (0px clipped).
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            for _ in 0..50 {
+                if IsZoomed(hwnd).as_bool() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if IsZoomed(hwnd).as_bool() {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                assert!(GetMonitorInfoW(mon, &mut mi).as_bool());
+
+                let mut max_client_origin = POINT { x: 0, y: 0 };
+                assert!(ClientToScreen(hwnd, &mut max_client_origin).as_bool());
+                let mut max_client_rc = RECT::default();
+                GetClientRect(hwnd, &mut max_client_rc).expect("GetClientRect maximized");
+                assert_eq!(
+                    max_client_origin.y, mi.rcWork.top,
+                    "maximized client top ({}) must sit flush at rcWork.top ({}) so the 34px HUD is never clipped",
+                    max_client_origin.y, mi.rcWork.top
+                );
+                assert!(
+                    max_client_origin.x >= mi.rcWork.left
+                        && max_client_origin.x + max_client_rc.right <= mi.rcWork.right
+                        && max_client_origin.y + max_client_rc.bottom <= mi.rcWork.bottom,
+                    "maximized client rect must fit cleanly within monitor work area"
+                );
+
+                // Restore and verify zero OS caption returns cleanly.
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                for _ in 0..50 {
+                    if !IsZoomed(hwnd).as_bool() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let mut restored_win_rc = RECT::default();
+                GetWindowRect(hwnd, &mut restored_win_rc).expect("GetWindowRect restored");
+                let mut restored_origin = POINT { x: 0, y: 0 };
+                assert!(ClientToScreen(hwnd, &mut restored_origin).as_bool());
+                assert_eq!(restored_origin.y, restored_win_rc.top);
+            }
+        }
+
+        post_ui_message(hwnd_raw, WM_APP_CLOSE);
+        ui_thread.join().expect("UI thread exit cleanly");
     }
 }
