@@ -1,14 +1,4 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Input } from "@pikoloo/darwin-ui";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "../UuPopup";
 import {
   ArrowRight,
   ChevronDown,
@@ -36,8 +26,23 @@ import {
   X,
 } from "lucide-react";
 import type { DeviceInfo, PartnerFavorite } from "../../types";
-import { DesktopScene } from "../DesktopScene";
 import { formatElapsedDuration } from "../HostControlledBar";
+import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  HardwareDisplayStage,
+  Input,
+  StatusPill,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+  UtilityCard,
+} from "../kit";
 import {
   CopyButton,
   deriveTargetHostCapabilities,
@@ -70,7 +75,7 @@ function DeviceInfoSheetContent({
     <div className="grouped">
       <div className="between">
         设备 ID
-        <span className="mono inline-flex items-center">
+        <span className="lp-mono inline-flex items-center gap-1.5">
           {d.deviceCode}
           <CopyButton text={d.deviceCode} />
         </span>
@@ -92,16 +97,16 @@ function DeviceInfoSheetContent({
         </div>
       )}
       <div className="between">
-        局域网 IP <span className="mono">{d.ip}</span>
+        局域网 IP <span className="lp-mono">{d.ip}</span>
       </div>
       {raw?.mac_address && (
         <div className="between">
-          MAC 地址 <span className="mono">{raw.mac_address}</span>
+          MAC 地址 <span className="lp-mono">{raw.mac_address}</span>
         </div>
       )}
       {spki && (
         <div className="between">
-          证书指纹 (SPKI) <span className="mono">{spki}</span>
+          证书指纹 (SPKI) <span className="lp-mono">{spki}</span>
         </div>
       )}
       <div className="between">
@@ -110,11 +115,11 @@ function DeviceInfoSheetContent({
       </div>
       {raw && raw.candidates.length > 0 && (
         <div className="px-4 py-3 flex flex-col gap-1.5">
-          <small>候选连接地址</small>
+          <small className="lp-fine">候选连接地址</small>
           {raw.candidates.map((c) => (
             <div key={`${c.type}-${c.addr}`} className="between">
-              <small>{c.type}</small>
-              <span className="mono">{c.addr}</span>
+              <small className="lp-fine">{c.type}</small>
+              <span className="lp-mono text-[var(--lp-ink)]">{c.addr}</span>
             </div>
           ))}
         </div>
@@ -142,11 +147,7 @@ function DockActionCell({
       onClick={() => {
         if (enabled) onClick();
       }}
-      className={`w-full h-full flex items-center justify-center gap-2 text-[13px] transition-colors ${
-        enabled
-          ? "text-[#1f2329] hover:bg-[#f7f9fc] cursor-pointer"
-          : "text-[#b8bec8] cursor-default !opacity-100"
-      }`}
+      className="lp-strip-item"
     >
       {children}
     </button>
@@ -159,7 +160,7 @@ function DockActionCell({
       <TooltipTrigger asChild>
         <span className="w-full h-full block">{btn}</span>
       </TooltipTrigger>
-      <TooltipContent glass>{reason}</TooltipContent>
+      <TooltipContent>{reason}</TooltipContent>
     </Tooltip>
   );
 }
@@ -167,7 +168,7 @@ function DockActionCell({
 export function DeviceDetailPage({ device: d, nav }: DetailProps) {
   const store = useDesktopStore();
   const ui = useDesktopUi();
-  const [sheet, setSheet] = useState<"info" | "edit" | null>(null);
+  const [sheet, setSheet] = useState<"info" | "edit" | "tools" | null>(null);
   const [remarkDraft, setRemarkDraft] = useState("");
   const [savingRemark, setSavingRemark] = useState(false);
   const [waking, setWaking] = useState(false);
@@ -259,44 +260,44 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
 
   if (!d) {
     return (
-      <div className="uu-page max-w-[720px]">
-        <div className="uu-card p-10 flex flex-col items-center text-center gap-4">
-          <Monitor size={34} className="text-[#266eff]" />
+      <div className="lp-page">
+        <UtilityCard className="p-12 flex flex-col items-center text-center gap-4">
+          <span className="w-12 h-12 rounded-full bg-[var(--lp-parchment)] text-[var(--lp-primary)] inline-flex items-center justify-center">
+            <Monitor size={24} />
+          </span>
           <div>
-            <h1 className="uu-page-title text-[18px] font-semibold mb-1.5">
-              尚未发现可连接设备
-            </h1>
-            <p className="text-[13px] text-[#8f959e] max-w-md leading-relaxed">
+            <h1 className="lp-section-title mb-2">尚未发现可连接设备</h1>
+            <p className="lp-caption max-w-md m-0">
               瞬连会自动发现同一局域网下的在线设备，你也可以通过 6 位信任码配对，或登录账号跨网同步设备。
             </p>
           </div>
-          <div className="flex flex-wrap gap-2.5 justify-center pt-1">
-            <button
-              type="button"
-              className="uu-btn uu-btn-primary inline-flex items-center gap-1.5 h-8 px-4 rounded-[6px] text-[13px] font-medium bg-[#266eff] text-white hover:bg-[#1a5be6]"
+          <div className="flex flex-wrap gap-3 justify-center pt-2">
+            <Button
+              variant="primary"
+              size="md"
               onClick={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
             >
-              <QrCode size={14} />
+              <QrCode size={15} />
               添加设备
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              variant="pearl"
+              size="md"
               disabled={refreshing}
-              className="uu-btn inline-flex items-center gap-1.5 h-8 px-4 rounded-[6px] text-[13px] border border-[#d8dde6] bg-white text-[#1f2329] hover:bg-[#f6f8fb]"
               onClick={() => void handleRefresh()}
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />
               {refreshing ? "扫描中…" : "刷新发现"}
-            </button>
-            <button
-              type="button"
-              className="uu-btn inline-flex items-center gap-1.5 h-8 px-4 rounded-[6px] text-[13px] border border-[#d8dde6] bg-white text-[#1f2329] hover:bg-[#f6f8fb]"
+            </Button>
+            <Button
+              variant="secondary"
+              size="md"
               onClick={() => nav.navigate({ kind: "login" })}
             >
               登录账号
-            </button>
+            </Button>
           </div>
-        </div>
+        </UtilityCard>
       </div>
     );
   }
@@ -329,7 +330,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
       await ui.saveDeviceRemark(d.id, trimmed);
       setSheet(null);
     } catch {
-      // Real backend error already surfaced in toast
+      // Toast surfaced inside context
     } finally {
       setSavingRemark(false);
     }
@@ -342,7 +343,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
       await ui.clearDeviceRemark(d.id);
       setSheet(null);
     } catch {
-      // Real backend error already surfaced in toast
+      // Toast surfaced inside context
     } finally {
       setSavingRemark(false);
     }
@@ -354,7 +355,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
       await ui.removeTrustedHostRecord(d.id);
       nav.navigate({ kind: "all-devices" });
     } catch {
-      // Toast surfaced inside context action
+      // Toast surfaced inside context
     }
   };
 
@@ -376,7 +377,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
     try {
       await ui.disconnectActiveHostSession(uuid);
     } catch {
-      // Toast surfaced inside context action
+      // Toast surfaced inside context
     } finally {
       setDisconnectingHost(false);
     }
@@ -388,7 +389,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
     try {
       await ui.wakeDevice(d.id);
     } catch {
-      // Real backend error already surfaced in toast
+      // Toast surfaced inside context
     } finally {
       setWaking(false);
     }
@@ -411,7 +412,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
         });
       }
     } catch {
-      // Toast surfaced inside context action
+      // Toast surfaced inside context
     }
   };
 
@@ -433,204 +434,273 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
   const terminalEnabled = !dockDisabledReason && gates.terminal.enabled;
   const portMappingEnabled = !dockDisabledReason && gates.portMapping.enabled;
 
-  return (
-    <div className="uu-page max-w-[720px]">
-      {/* 1. Single-Line Header (1:1 UU Remote) */}
-      <div className="uu-device-head flex items-center gap-2.5 mb-5 min-w-0">
-        {d.online ? (
-          <span className="uu-pill-online inline-flex items-center gap-1.5 px-2.5 h-[22px] rounded-full bg-[#1f2329] text-white text-[12px] font-medium shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#18c964]" />
-            在线
-          </span>
-        ) : (
-          <span className="uu-pill-offline inline-flex items-center px-2.5 h-[22px] rounded-full bg-[#eef0f4] text-[#8f959e] text-[12px] font-medium shrink-0">
-            离线
-          </span>
-        )}
-        <h1
-          className={`uu-page-title text-[22px] font-bold tracking-tight truncate ${
-            d.online ? "text-[#1f2329]" : "text-[#555c68]"
-          }`}
-          title={d.name}
+  const stageScreenContent = (
+    <div className="flex flex-col items-center justify-center gap-2.5 px-4 text-center">
+      <OsTile os={d.os} online={d.online} size="lg" accent={d.online} />
+      <div
+        className={`text-[15px] font-semibold tracking-[-0.224px] ${
+          d.online ? "text-white" : "text-[var(--lp-ink-48)]"
+        }`}
+      >
+        {d.online
+          ? isSessionActive
+            ? "已建立远程连接"
+            : isRemoteDenied
+              ? "已禁止被远程控制"
+              : d.resolution || d.systemVersion
+          : "设备已离线"}
+      </div>
+      <div
+        className={`lp-mono text-[12px] ${
+          d.online ? "text-[var(--lp-body-muted)]" : "text-[var(--lp-ink-48)]"
+        }`}
+      >
+        {d.online
+          ? isSessionActive
+            ? `连接时长 ${formatElapsedDuration(ui.outboundSessionSinceMs, nowMs)}`
+            : d.systemVersion || d.ip
+          : `${d.lastSeen}${rawDevice?.mac_address ? ` · ${rawDevice.mac_address}` : ""}`}
+      </div>
+    </div>
+  );
+
+  const stageActions = d.online ? (
+    d.isLocal ? (
+      <Button
+        variant="primary"
+        size="md"
+        onClick={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
+      >
+        <QrCode size={15} />
+        <span>本机配对码</span>
+      </Button>
+    ) : isSessionActive ? (
+      <>
+        <Button
+          variant="primary"
+          size="md"
+          onClick={() =>
+            void ui.connectToDevice(d.id, {
+              viewOnly: Boolean(store.activeSession?.view_only),
+            })
+          }
         >
-          {d.name}
-        </h1>
+          显示远控窗口
+        </Button>
+        <Button
+          variant="pearl"
+          size="md"
+          pill
+          disabled={stoppingSession}
+          onClick={() => void handleStopSession()}
+        >
+          {stoppingSession ? "断开中…" : "断开远控"}
+        </Button>
+      </>
+    ) : !isRemoteDenied ? (
+      <Button
+        variant="primary"
+        size="md"
+        disabled={!gates.remoteDesktop.enabled}
+        title={gates.remoteDesktop.reason ?? "进入远端桌面"}
+        onClick={() => void ui.connectToDevice(d.id, { viewOnly: false })}
+      >
+        <span>进入桌面</span>
+        <ArrowRight size={15} />
+      </Button>
+    ) : null
+  ) : (
+    <Button
+      variant="primary"
+      size="md"
+      disabled={waking}
+      loading={waking}
+      loadingText="发送唤醒中…"
+      onClick={() => void handleWake()}
+    >
+      <Power size={15} />
+      <span>局域网唤醒开机</span>
+    </Button>
+  );
+
+  return (
+    <div className="lp-page">
+      {/* 1. Stitch 01/02/03/04 Apple Device Header */}
+      <div className="flex items-center justify-between gap-4 mb-6">
+        <div className="flex items-center gap-3 min-w-0">
+          <StatusPill online={d.online} />
+          <h1
+            className={`lp-page-title truncate ${
+              d.online ? "text-[var(--lp-ink)]" : "text-[var(--lp-ink-48)]"
+            }`}
+            title={d.name}
+          >
+            {d.name}
+          </h1>
+        </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              aria-label="设备操作"
-              title="设备操作"
-              className="uu-btn-ghost w-7 h-7 rounded-[6px] hover:bg-[#ebeef4] inline-flex items-center justify-center text-[#555c68] shrink-0"
-            >
+            <Button variant="circle" aria-label="设备操作" title="设备操作">
               <MoreVertical size={16} />
-            </button>
+            </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
+          <DropdownMenuContent align="end" className="w-44">
+            <DropdownMenuLabel>设备操作</DropdownMenuLabel>
             <DropdownMenuItem onSelect={() => void handleRefresh()}>
               <RefreshCw size={14} />
-              刷新
+              <span>刷新</span>
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={openRemarkEdit}>
               <Pencil size={14} />
-              重命名
+              <span>重命名</span>
             </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => setSheet("info")}>
+              <Info size={14} />
+              <span>设备信息</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem
+              destructive
               disabled={!isTrustedRemoteHost}
               onSelect={() => {
                 if (isTrustedRemoteHost) void handleDeleteDevice();
               }}
             >
               <Trash2 size={14} />
-              删除设备
+              <span>删除设备</span>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
 
-      {/* 2A. Conditional Status Banner: Outbound Active Session Targeting This Device */}
+      {/* 2A. Stitch 01: Controlled Expanded Card (Outbound Active Session) */}
       {isSessionActive && (
-        <div
-          className={`uu-ctrl-banner mb-4 rounded-[8px] overflow-hidden border ${
-            ctrlExpanded ? "border-[#8cb5ff]" : "border-[#d6e6ff]"
-          }`}
-          data-testid="device-controlled-banner"
-        >
-          <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-[#e8f2ff]">
-            <div className="flex items-center gap-2.5 text-[13.5px] min-w-0">
-              <Radio size={15} className="text-[#266eff] shrink-0" />
-              <strong className="text-[#266eff] font-semibold shrink-0">被控中</strong>
-              <span className="w-px h-3.5 bg-[#bdd4fa] shrink-0" />
-              <span className="text-[#266eff] truncate">本机正在控制此电脑</span>
+        <UtilityCard className="mb-6" data-testid="device-controlled-banner">
+          <div className="lp-ctrl-top">
+            <div className="flex items-center gap-2.5 text-[14px] min-w-0">
+              <Radio size={15} className="text-[var(--lp-primary-on-dark)] shrink-0" />
+              <strong className="font-semibold text-white shrink-0">被控中</strong>
+              <span className="text-[var(--lp-body-muted)] truncate">本机正在控制此电脑</span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
+              <Button
+                variant="pearl"
+                size="xs"
                 disabled={stoppingSession}
                 onClick={() => void handleStopSession()}
-                className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
               >
                 {stoppingSession ? "断开中…" : "断开所有远控"}
-              </button>
+              </Button>
               <button
                 type="button"
                 aria-label={ctrlExpanded ? "收起远控详情" : "展开远控详情"}
                 onClick={() => setCtrlExpanded((prev) => !prev)}
-                className="w-6 h-6 rounded hover:bg-[#d8e8ff] inline-flex items-center justify-center text-[#266eff]"
+                className="w-7 h-7 rounded-full border-0 bg-white/10 hover:bg-white/20 text-white inline-flex items-center justify-center"
               >
                 {ctrlExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
               </button>
             </div>
           </div>
           {ctrlExpanded && (
-            <div className="uu-ctrl-banner-body bg-white px-4 py-3 border-t border-[#d6e6ff]">
-              <div className="text-[12px] text-[#8f959e] mb-2.5">本账号设备</div>
+            <div className="lp-ctrl-body">
+              <div className="lp-fine mb-3">本账号设备</div>
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
                   <OsTile os={localControllerOs} online size="md" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="text-[14px] font-medium text-[#1f2329] truncate">
+                      <span className="text-[14px] font-semibold text-[var(--lp-ink)] truncate">
                         {localControllerName}
                       </span>
-                      <span className="uu-tag-local px-1.5 py-0.5 rounded bg-[#e8f2ff] text-[#266eff] text-[11px] font-medium shrink-0">
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--lp-parchment)] text-[var(--lp-primary)] text-[11px] font-semibold shrink-0">
                         本机
                       </span>
                     </div>
-                    <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[#8f959e]">
-                      <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
+                    <div className="flex items-center gap-2 mt-1 text-[12px] text-[var(--lp-ink-48)]">
+                      <span className="px-2 py-0.5 rounded-full border border-[var(--lp-hairline)] text-[11px] text-[var(--lp-ink-80)]">
                         {store.activeSession?.view_only ? "观看模式" : "远程控制"}
                       </span>
-                      <span className="mono">
+                      <span className="lp-mono">
                         连接时长 {formatElapsedDuration(ui.outboundSessionSinceMs, nowMs)}
                       </span>
                     </div>
                   </div>
                 </div>
-                <button
-                  type="button"
+                <Button
+                  variant="pearl"
+                  size="xs"
                   disabled={stoppingSession}
                   onClick={() => void handleStopSession()}
-                  className="uu-btn h-7 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
                 >
                   断开远控
-                </button>
+                </Button>
               </div>
             </div>
           )}
-        </div>
+        </UtilityCard>
       )}
 
-      {/* 2A-2. Conditional Status Banner: Local Device Is Currently Being Controlled */}
+      {/* 2A-2. Stitch 01: Local Device Controlled Card */}
       {!isSessionActive && isLocalControlled && (
-        <div
-          className={`uu-ctrl-banner mb-4 rounded-[8px] overflow-hidden border ${
-            ctrlExpanded ? "border-[#8cb5ff]" : "border-[#d6e6ff]"
-          }`}
-          data-testid="local-host-controlled-banner"
-        >
-          <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-[#e8f2ff]">
-            <div className="flex items-center gap-2.5 text-[13.5px] min-w-0">
-              <Radio size={15} className="text-[#266eff] shrink-0" />
-              <strong className="text-[#266eff] font-semibold shrink-0">被控中</strong>
-              <span className="w-px h-3.5 bg-[#bdd4fa] shrink-0" />
-              <span className="text-[#266eff] truncate">
+        <UtilityCard className="mb-6" data-testid="local-host-controlled-banner">
+          <div className="lp-ctrl-top">
+            <div className="flex items-center gap-2.5 text-[14px] min-w-0">
+              <Radio size={15} className="text-[var(--lp-primary-on-dark)] shrink-0" />
+              <strong className="font-semibold text-white shrink-0">被控中</strong>
+              <span className="text-[var(--lp-body-muted)] truncate">
                 当前有 {effectiveActiveHostSessions} 台设备正在控制此电脑
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
+              <Button
+                variant="pearl"
+                size="xs"
                 disabled={disconnectingHost}
                 onClick={() => void handleDisconnectHost(null)}
-                className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
               >
                 {disconnectingHost ? "断开中…" : "断开所有远控"}
-              </button>
+              </Button>
               <button
                 type="button"
                 aria-label={ctrlExpanded ? "收起远控详情" : "展开远控详情"}
                 onClick={() => setCtrlExpanded((prev) => !prev)}
-                className="w-6 h-6 rounded hover:bg-[#d8e8ff] inline-flex items-center justify-center text-[#266eff]"
+                className="w-7 h-7 rounded-full border-0 bg-white/10 hover:bg-white/20 text-white inline-flex items-center justify-center"
               >
                 {ctrlExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
               </button>
             </div>
           </div>
           {ctrlExpanded && (
-            <div className="uu-ctrl-banner-body bg-white px-4 py-3 border-t border-[#d6e6ff]">
-              <div className="text-[12px] text-[#8f959e] mb-2.5">当前控制端</div>
+            <div className="lp-ctrl-body">
+              <div className="lp-fine mb-3">当前控制端</div>
               <div className="flex flex-col gap-3">
                 {connectedControllers.length > 0 ? (
                   connectedControllers.map((client) => (
-                    <div
-                      key={client.uuid}
-                      className="flex items-center justify-between gap-3"
-                    >
+                    <div key={client.uuid} className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-3 min-w-0">
                         <OsTile os={client.os} online size="md" />
                         <div className="min-w-0">
-                          <div className="text-[14px] font-medium text-[#1f2329] truncate">
+                          <div className="text-[14px] font-semibold text-[var(--lp-ink)] truncate">
                             {client.name}
                           </div>
-                          <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[#8f959e]">
-                            <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
+                          <div className="flex items-center gap-2 mt-1 text-[12px] text-[var(--lp-ink-48)]">
+                            <span className="px-2 py-0.5 rounded-full border border-[var(--lp-hairline)] text-[11px] text-[var(--lp-ink-80)]">
                               {client.viewOnly ? "观看模式" : "远程控制"}
                             </span>
-                            <span className="mono">
+                            <span className="lp-mono">
                               连接时长 {formatElapsedDuration(ui.hostControlledSinceMs, nowMs)}
                             </span>
                           </div>
                         </div>
                       </div>
-                      <button
-                        type="button"
+                      <Button
+                        variant="pearl"
+                        size="xs"
                         disabled={disconnectingHost}
                         onClick={() => void handleDisconnectHost(client.uuid)}
-                        className="uu-btn h-7 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
                       >
                         断开远控
-                      </button>
+                      </Button>
                     </div>
                   ))
                 ) : (
@@ -638,146 +708,83 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
                     <div className="flex items-center gap-3 min-w-0">
                       <OsTile os="windows" online size="md" />
                       <div className="min-w-0">
-                        <div className="text-[14px] font-medium text-[#1f2329]">远程控制端</div>
-                        <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[#8f959e]">
-                          <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
+                        <div className="text-[14px] font-semibold text-[var(--lp-ink)]">
+                          远程控制端
+                        </div>
+                        <div className="flex items-center gap-2 mt-1 text-[12px] text-[var(--lp-ink-48)]">
+                          <span className="px-2 py-0.5 rounded-full border border-[var(--lp-hairline)] text-[11px] text-[var(--lp-ink-80)]">
                             {hostStatus?.view_only_enforced ? "观看模式" : "远程控制"}
                           </span>
-                          <span className="mono">
+                          <span className="lp-mono">
                             连接时长 {formatElapsedDuration(ui.hostControlledSinceMs, nowMs)}
                           </span>
                         </div>
                       </div>
                     </div>
-                    <button
-                      type="button"
+                    <Button
+                      variant="pearl"
+                      size="xs"
                       disabled={disconnectingHost}
                       onClick={() => void handleDisconnectHost(null)}
-                      className="uu-btn h-7 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
                     >
                       断开远控
-                    </button>
+                    </Button>
                   </div>
                 )}
               </div>
             </div>
           )}
-        </div>
+        </UtilityCard>
       )}
 
       {/* 2A-3. Remote Device Controlled By Another Device */}
       {!isSessionActive && !isLocalControlled && rawDevice?.status === "in_session" && (
-        <div className="uu-ctrl-banner mb-4 rounded-[8px] overflow-hidden border border-[#d6e6ff]">
-          <div className="px-4 py-2.5 flex items-center gap-2.5 text-[13.5px] bg-[#e8f2ff]">
-            <Radio size={15} className="text-[#266eff] shrink-0" />
-            <strong className="text-[#266eff] font-semibold shrink-0">被控中</strong>
-            <span className="w-px h-3.5 bg-[#bdd4fa] shrink-0" />
-            <span className="text-[#266eff] truncate">此设备正在被其他设备控制</span>
+        <UtilityCard className="mb-6">
+          <div className="lp-ctrl-top">
+            <div className="flex items-center gap-2.5 text-[14px]">
+              <Radio size={15} className="text-[var(--lp-primary-on-dark)] shrink-0" />
+              <strong className="font-semibold text-white shrink-0">被控中</strong>
+              <span className="text-[var(--lp-body-muted)]">此设备正在被其他设备控制</span>
+            </div>
           </div>
-        </div>
+        </UtilityCard>
       )}
 
-      {/* 2B. Conditional Status Banner: Remote Device Disallows Remote Control */}
+      {/* 2B. Stitch 04: Remote Device Disallows Remote Control */}
       {isRemoteDenied && (
-        <div
+        <UtilityCard
           role="status"
-          className="uu-notice-banner mb-4 px-4 py-3 rounded-[8px] bg-[#f7f8fa] border border-[#eef0f4] flex items-center gap-2.5 text-[13px] text-[#555c68]"
+          className="mb-6 px-6 py-5 flex items-start gap-3.5"
         >
-          <span className="w-4 h-4 rounded-full bg-[#266eff] text-white text-[11px] font-bold inline-flex items-center justify-center shrink-0">
+          <span className="w-6 h-6 rounded-full bg-[var(--lp-primary)] text-white text-[13px] font-semibold inline-flex items-center justify-center shrink-0 mt-0.5">
             i
           </span>
-          <span>暂不允许远程连接，请在被控端【设置】-【安全】中开启</span>
-        </div>
+          <div>
+            <div className="lp-card-title">暂不允许远程连接</div>
+            <p className="lp-caption mt-1 mb-0">
+              暂不允许远程连接，请在被控端【设置】-【安全】中开启
+            </p>
+          </div>
+        </UtilityCard>
       )}
 
-      {/* 3. Hero Preview Card + Directly Attached 5-Cell Action Strip (ZERO elements below!) */}
-      <div className="uu-hero-card uu-card overflow-hidden">
-        <div
-          className={`uu-hero-preview relative overflow-hidden h-[272px] flex flex-col items-center justify-center ${
-            d.online ? "" : "asleep"
-          }`}
-        >
-          <DesktopScene os={d.os} />
+      {/* 3. Stitch 01/02/03/04: Hardware Display Stage + Directly Attached 5-Cell Action Strip */}
+      <UtilityCard>
+        <HardwareDisplayStage
+          online={d.online}
+          screenContent={stageScreenContent}
+          actions={stageActions}
+          footerNote={
+            !d.online && wolMatchesDevice && store.lastWolEvent ? (
+              <small className="text-[var(--lp-primary)] text-[12px] font-semibold">
+                已向 {store.lastWolEvent.mac_address} 发送唤醒魔术包
+              </small>
+            ) : undefined
+          }
+        />
 
-          {d.online ? (
-            d.isLocal ? (
-              <div className="relative z-10 flex items-center justify-center">
-                <button
-                  type="button"
-                  className="uu-hero-enter inline-flex items-center gap-2 px-5 h-10 rounded-full bg-black/30 hover:bg-black/45 text-white text-[14.5px] font-medium backdrop-blur-sm transition-colors"
-                  onClick={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
-                >
-                  <QrCode size={16} />
-                  <span>本机配对码</span>
-                </button>
-              </div>
-            ) : isSessionActive ? (
-              <div className="absolute inset-0 z-10 bg-[#0f172a]/45 backdrop-blur-[2px] flex flex-col items-center justify-center gap-3">
-                <Monitor size={40} className="text-white/85" strokeWidth={1.5} />
-                <span className="text-white/90 text-[13.5px]">已建立远程连接</span>
-                <div className="flex items-center gap-2.5">
-                  <button
-                    type="button"
-                    className="uu-btn uu-btn-primary h-9 px-5 rounded-[6px] bg-[#266eff] hover:bg-[#1a5be6] text-white text-[13.5px] font-medium shadow-sm"
-                    onClick={() =>
-                      void ui.connectToDevice(d.id, {
-                        viewOnly: Boolean(store.activeSession?.view_only),
-                      })
-                    }
-                  >
-                    显示远控窗口
-                  </button>
-                  <button
-                    type="button"
-                    disabled={stoppingSession}
-                    className="uu-btn h-9 px-4 rounded-[6px] bg-white/15 hover:bg-white/25 border border-white/30 text-white text-[13px]"
-                    onClick={() => void handleStopSession()}
-                  >
-                    断开远控
-                  </button>
-                </div>
-              </div>
-            ) : !isRemoteDenied ? (
-              <div className="relative z-10 flex items-center justify-center">
-                <button
-                  type="button"
-                  className="uu-hero-enter inline-flex items-center gap-2 px-5 h-10 rounded-full bg-black/30 hover:bg-black/45 text-white text-[15px] font-medium backdrop-blur-sm transition-colors"
-                  disabled={!gates.remoteDesktop.enabled}
-                  title={gates.remoteDesktop.reason ?? "进入远端桌面"}
-                  onClick={() => void ui.connectToDevice(d.id, { viewOnly: false })}
-                >
-                  <span>进入桌面</span>
-                  <ArrowRight size={16} />
-                </button>
-              </div>
-            ) : null
-          ) : (
-            <div className="absolute inset-0 z-10 bg-[#0f172a]/40 flex flex-col items-center justify-center text-center gap-2.5 px-4">
-              <span className="text-white/95 text-[15px] font-semibold">设备已离线</span>
-              <span className="text-white/75 text-[12px]">
-                {d.lastSeen}
-                {rawDevice?.mac_address ? ` · ${rawDevice.mac_address}` : ""}
-              </span>
-              <button
-                type="button"
-                disabled={waking}
-                onClick={() => void handleWake()}
-                className="uu-btn uu-btn-primary mt-1 inline-flex items-center gap-1.5 h-8 px-4 rounded-[6px] bg-[#266eff] hover:bg-[#1a5be6] text-white text-[13px] font-medium shadow-sm"
-              >
-                <Power size={14} />
-                {waking ? "发送唤醒中…" : "局域网唤醒开机"}
-              </button>
-              {wolMatchesDevice && store.lastWolEvent && (
-                <small className="text-[#bbf7d0] text-[11.5px]">
-                  已向 {store.lastWolEvent.mac_address} 发送唤醒魔术包
-                </small>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Directly Attached 5-Cell Action Strip (ZERO VIP/限免 badges, ZERO footer banners) */}
-        <div className="uu-hero-dock h-[52px] bg-white grid grid-cols-[1fr_1fr_1fr_1fr_58px] divide-x divide-[#eef0f4] border-t border-[#eef0f4]">
+        {/* Directly Attached 5-Cell Action Strip (ZERO commercial badges) */}
+        <div className="lp-strip">
           <DockActionCell
             enabled={fileTransferEnabled}
             reason={dockDisabledReason ?? gates.fileTransfer.reason}
@@ -810,56 +817,28 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
             <Network size={15} />
             <span>端口映射</span>
           </DockActionCell>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label="更多操作"
-                title="更多工具"
-                className="w-full h-full inline-flex items-center justify-center text-[#1f2329] hover:bg-[#f7f9fc] transition-colors"
-              >
-                <LayoutGrid size={16} />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={openRemarkEdit}>
-                <Pencil size={14} />
-                编辑备注
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => void handleToggleFavorite()}>
-                {isFavorited ? <StarOff size={14} /> : <Star size={14} />}
-                {isFavorited ? "取消收藏" : "收藏设备"}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() =>
-                  ui.openLanPairModal("redeem", d.ip !== "—" ? d.ip : undefined)
-                }
-              >
-                <QrCode size={14} />
-                信任码固定配对
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setSheet("info")}>
-                <Info size={14} />
-                设备信息
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => nav.navigate({ kind: "settings" })}>
-                <Settings size={14} />
-                偏好设置
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <button
+            type="button"
+            aria-label="更多操作"
+            title="更多工具"
+            onClick={() => setSheet("tools")}
+            className="lp-strip-item"
+          >
+            <LayoutGrid size={16} />
+          </button>
         </div>
-      </div>
+      </UtilityCard>
 
-      {/* Remark Edit & Device Info Sheets */}
+      {/* Stitch 05: More Tools Modal + Remark Edit + Device Info Sheets */}
       <Sheet
-        title={sheet === "edit" ? "编辑备注" : "设备信息"}
+        title={sheet === "edit" ? "编辑备注" : sheet === "tools" ? "更多工具" : "设备信息"}
+        size={sheet === "tools" ? "md" : "sm"}
         open={!!sheet}
         close={() => setSheet(null)}
       >
         {sheet === "edit" ? (
           <form className="form" onSubmit={(e) => void handleSaveRemark(e)}>
-            <label>
+            <label className="flex flex-col gap-2 text-[13px] font-semibold text-[var(--lp-ink)]">
               备注名称
               <Input
                 value={remarkDraft}
@@ -869,7 +848,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
                 placeholder={rawDevice?.name || d.name}
               />
             </label>
-            <div className="flex gap-2">
+            <div className="flex gap-2.5 pt-2">
               <Button
                 variant="primary"
                 type="submit"
@@ -882,7 +861,7 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
               </Button>
               {existingRemark && (
                 <Button
-                  variant="secondary"
+                  variant="pearl"
                   type="button"
                   disabled={savingRemark}
                   onClick={() => void handleClearRemark()}
@@ -892,6 +871,123 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
               )}
             </div>
           </form>
+        ) : sheet === "tools" ? (
+          <div className="flex flex-col gap-2.5">
+            <button
+              type="button"
+              disabled={!fileTransferEnabled}
+              onClick={() => {
+                setSheet(null);
+                tool("file-transfer");
+              }}
+              className="lp-modal-row w-full text-left disabled:opacity-45"
+            >
+              <span className="inline-flex items-center gap-3">
+                <FolderSync size={16} />
+                <span>文件传输</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+            <button
+              type="button"
+              disabled={!viewOnlyEnabled}
+              onClick={() => {
+                setSheet(null);
+                void ui.connectToDevice(d.id, { viewOnly: true });
+              }}
+              className="lp-modal-row w-full text-left disabled:opacity-45"
+            >
+              <span className="inline-flex items-center gap-3">
+                <Eye size={16} />
+                <span>观看模式</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+            <button
+              type="button"
+              disabled={!terminalEnabled}
+              onClick={() => {
+                setSheet(null);
+                tool("terminal");
+              }}
+              className="lp-modal-row w-full text-left disabled:opacity-45"
+            >
+              <span className="inline-flex items-center gap-3">
+                <Terminal size={16} />
+                <span>终端</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+            <button
+              type="button"
+              disabled={!portMappingEnabled}
+              onClick={() => {
+                setSheet(null);
+                tool("port-forwarding");
+              }}
+              className="lp-modal-row w-full text-left disabled:opacity-45"
+            >
+              <span className="inline-flex items-center gap-3">
+                <Network size={16} />
+                <span>端口映射</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+            <div className="h-px bg-[var(--lp-divider-soft)] my-1" />
+            <button
+              type="button"
+              onClick={() => {
+                setSheet(null);
+                void handleToggleFavorite();
+              }}
+              className="lp-modal-row w-full text-left"
+            >
+              <span className="inline-flex items-center gap-3">
+                {isFavorited ? <StarOff size={16} /> : <Star size={16} />}
+                <span>{isFavorited ? "取消收藏" : "收藏设备"}</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSheet(null);
+                ui.openLanPairModal("redeem", d.ip !== "—" ? d.ip : undefined);
+              }}
+              className="lp-modal-row w-full text-left"
+            >
+              <span className="inline-flex items-center gap-3">
+                <QrCode size={16} />
+                <span>信任码固定配对</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSheet("info")}
+              className="lp-modal-row w-full text-left"
+            >
+              <span className="inline-flex items-center gap-3">
+                <Info size={16} />
+                <span>设备信息</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSheet(null);
+                nav.navigate({ kind: "settings" });
+              }}
+              className="lp-modal-row w-full text-left"
+            >
+              <span className="inline-flex items-center gap-3">
+                <Settings size={16} />
+                <span>偏好设置</span>
+              </span>
+              <ChevronRight size={15} className="text-[var(--lp-ink-48)]" />
+            </button>
+          </div>
         ) : (
           <DeviceInfoSheetContent device={d} raw={rawDevice} originalName={rawDevice?.name} />
         )}
@@ -922,73 +1018,76 @@ export function AllDevicesPage({ nav }: { nav: AppNavActions }) {
   ];
 
   return (
-    <div className="uu-page max-w-[720px]">
-      <h1 className="uu-page-title text-[22px] font-bold mb-5">全部设备</h1>
+    <div className="lp-page">
+      <h1 className="lp-page-title mb-6">全部设备</h1>
 
-      {/* Dismissible Info Banner (1:1 UU Remote) */}
+      {/* Stitch 06: Dismissible Apple Guide Card */}
       {!bannerDismissed && (
-        <div className="uu-card bg-[#f7f8fa] px-5 py-4 mb-5 flex items-start justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
-            <span className="w-5 h-5 rounded-full bg-[#266eff] text-white text-[11px] font-bold inline-flex items-center justify-center mt-0.5 shrink-0">
+        <UtilityCard className="px-6 py-5 mb-7 flex items-start justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0">
+            <span className="w-6 h-6 rounded-full bg-[var(--lp-primary)] text-white text-[12px] font-semibold inline-flex items-center justify-center mt-0.5 shrink-0">
               i
             </span>
             <div className="min-w-0">
-              <div className="text-[14px] font-semibold text-[#1f2329]">添加你的其他设备</div>
-              <div className="text-[12.5px] text-[#555c68] mt-1">
+              <div className="lp-card-title">添加你的其他设备</div>
+              <p className="lp-caption mt-1 mb-0">
                 在其他设备登录瞬连或通过局域网配对码绑定后，即可进行远程控制与文件传输。
+              </p>
+              <div className="mt-3.5">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
+                >
+                  如何添加设备
+                </Button>
               </div>
-              <button
-                type="button"
-                className="uu-btn mt-3 h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb]"
-                onClick={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
-              >
-                如何添加设备
-              </button>
             </div>
           </div>
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="icon"
             aria-label="关闭提示"
             onClick={() => setBannerDismissed(true)}
-            className="text-[#8f959e] hover:text-[#1f2329] p-1 rounded shrink-0"
+            className="shrink-0"
           >
             <X size={15} />
-          </button>
-        </div>
+          </Button>
+        </UtilityCard>
       )}
 
       {nav.devices.length === 0 ? (
-        <div className="uu-card p-8 flex flex-col items-center text-center gap-3">
-          <Monitor size={30} className="text-[#266eff]" />
-          <b className="text-[14px] text-[#1f2329]">
+        <UtilityCard className="p-10 flex flex-col items-center text-center gap-3.5">
+          <span className="w-11 h-11 rounded-full bg-[var(--lp-parchment)] text-[var(--lp-primary)] inline-flex items-center justify-center">
+            <Monitor size={22} />
+          </span>
+          <b className="text-[16px] font-semibold text-[var(--lp-ink)]">
             {store.loading ? "正在扫描局域网设备…" : "暂未发现设备"}
           </b>
-          <p className="text-[12.5px] text-[#8f959e] max-w-md">
+          <p className="lp-caption max-w-md m-0">
             请确保目标设备已启动瞬连，或通过局域网配对码绑定设备。
           </p>
-          <button
-            type="button"
-            className="uu-btn uu-btn-primary h-8 px-4 rounded-[6px] bg-[#266eff] text-white text-[13px] hover:bg-[#1a5be6]"
-            onClick={() => ui.openLanPairModal("redeem")}
-          >
+          <Button variant="primary" size="sm" onClick={() => ui.openLanPairModal("redeem")}>
             如何添加设备
-          </button>
-        </div>
+          </Button>
+        </UtilityCard>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-6">
           {groups.map(([type, label, list]) => (
-            <details open key={type} className="group">
-              <summary className="flex items-center gap-1.5 text-[13px] text-[#555c68] mb-2.5 font-medium list-none cursor-pointer select-none">
-                <ChevronDown size={14} className="text-[#8f959e]" />
+            <details open key={type}>
+              <summary className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--lp-ink-48)] mb-3 list-none cursor-pointer select-none">
+                <ChevronDown size={14} />
                 <span>
                   {label} {list.length}
                 </span>
               </summary>
-              <div className="space-y-2">
-                {list.map((d) => (
+              <UtilityCard>
+                {list.map((d, idx) => (
                   <div
                     key={d.id}
-                    className="uu-card uu-card-row h-[64px] px-4 flex items-center justify-between gap-3 hover:border-[#cfd6e3] transition-colors"
+                    className={`h-[68px] px-6 flex items-center justify-between gap-3 hover:bg-[var(--lp-pearl)] transition-colors ${
+                      idx > 0 ? "border-t border-[var(--lp-divider-soft)]" : ""
+                    }`}
                   >
                     <button
                       type="button"
@@ -997,14 +1096,18 @@ export function AllDevicesPage({ nav }: { nav: AppNavActions }) {
                           ? nav.navigate({ kind: "device", deviceId: d.id })
                           : setInfo(d)
                       }
-                      className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                      className="flex items-center gap-3.5 min-w-0 flex-1 text-left border-0 bg-transparent p-0"
                     >
                       <OsTile os={d.os} tablet={d.name.includes("iPad")} online={d.online} />
-                      <span className="text-[14px] font-medium text-[#1f2329] truncate">
+                      <span
+                        className={`text-[15px] font-semibold truncate ${
+                          d.online ? "text-[var(--lp-ink)]" : "text-[var(--lp-ink-48)]"
+                        }`}
+                      >
                         {d.name}
                       </span>
                       {d.isLocal && (
-                        <span className="uu-tag-local px-1.5 py-0.5 rounded bg-[#e8f2ff] text-[#266eff] text-[11px] font-medium shrink-0">
+                        <span className="px-2.5 py-0.5 rounded-full bg-[var(--lp-parchment)] text-[var(--lp-primary)] text-[11px] font-semibold shrink-0">
                           本机
                         </span>
                       )}
@@ -1019,39 +1122,39 @@ export function AllDevicesPage({ nav }: { nav: AppNavActions }) {
                             ? 1
                             : 0);
                         return ctrlCount > 0 ? (
-                          <span className="uu-nav-ctrl-pill" title="被控中">
+                          <span className="lp-ctrl-pill !ml-0" title="被控中">
                             <Radio size={10} />
                             {ctrlCount}
                           </span>
                         ) : null;
                       })()}
                     </button>
-                    <div className="flex items-center gap-1.5 shrink-0 text-[#555c68]">
-                      <button
-                        type="button"
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        variant="ghost"
+                        size="icon"
                         title={`${d.name} 设备信息`}
                         aria-label={`${d.name} 设备信息`}
                         onClick={() => setInfo(d)}
-                        className="w-7 h-7 rounded-full hover:bg-[#f2f4f7] inline-flex items-center justify-center"
                       >
                         <Info size={16} />
-                      </button>
-                      <button
-                        type="button"
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
                         aria-label={`进入 ${d.name}`}
                         onClick={() =>
                           type === "computer"
                             ? nav.navigate({ kind: "device", deviceId: d.id })
                             : setInfo(d)
                         }
-                        className="w-7 h-7 rounded-full hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#8f959e]"
                       >
-                        <ChevronRight size={15} />
-                      </button>
+                        <ChevronRight size={16} />
+                      </Button>
                     </div>
                   </div>
                 ))}
-              </div>
+              </UtilityCard>
             </details>
           ))}
         </div>
@@ -1112,7 +1215,7 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
       });
       setOpen(false);
     } catch {
-      // Real backend error already surfaced in toast
+      // Toast surfaced inside context
     } finally {
       setSubmitting(false);
     }
@@ -1153,11 +1256,13 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
   };
 
   return (
-    <div className="uu-page max-w-[720px]">
-      <div className="flex items-center justify-between gap-3 mb-5">
-        <h1 className="uu-page-title text-[22px] font-bold">收藏设备</h1>
-        <button
-          type="button"
+    <div className="lp-page">
+      {/* Stitch 08: Favorites Header */}
+      <div className="flex items-center justify-between gap-3 mb-7">
+        <h1 className="lp-page-title">收藏设备</h1>
+        <Button
+          variant="secondary"
+          size="sm"
           disabled={favUnavailable}
           title={favUnavailable ? "收藏设备服务当前未启用" : undefined}
           onClick={() => {
@@ -1166,29 +1271,25 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
             setOs("windows");
             setOpen(true);
           }}
-          className="uu-btn inline-flex items-center gap-1.5 h-8 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb]"
         >
           <Plus size={14} />
           添加收藏设备
-        </button>
+        </Button>
       </div>
 
       {favUnavailable && (
-        <div
-          role="status"
-          className="uu-notice-banner mb-4 px-4 py-3 rounded-[8px] bg-[#f7f8fa] border border-[#eef0f4] text-[12.5px] text-[#555c68]"
-        >
+        <UtilityCard role="status" className="mb-5 px-5 py-3.5 lp-caption">
           收藏设备服务尚未在当前客户端启用，连接控制服务器后可自动同步收藏列表。
-        </div>
+        </UtilityCard>
       )}
 
       {ui.favoritesState.length === 0 ? (
-        <div className="uu-card py-12 px-6 text-center text-[13px] text-[#8f959e]">
+        <UtilityCard className="py-14 px-6 text-center lp-caption">
           暂无收藏设备，点击右上角「添加收藏设备」或从设备详情菜单收藏
-        </div>
+        </UtilityCard>
       ) : (
-        <div className="space-y-2.5">
-          {ui.favoritesState.map((f) => {
+        <UtilityCard>
+          {ui.favoritesState.map((f, idx) => {
             const live = ui.getRawDevice(f.device_id);
             const isOnline = live
               ? live.status === "online" || live.status === "in_session"
@@ -1198,21 +1299,25 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
             return (
               <div
                 key={f.device_id}
-                className="uu-card uu-card-row px-5 h-[66px] flex items-center justify-between gap-3"
+                className={`h-[80px] px-6 flex items-center justify-between gap-3 ${
+                  idx > 0 ? "border-t border-[var(--lp-divider-soft)]" : ""
+                }`}
               >
                 <div className="flex items-center gap-3.5 min-w-0">
-                  <OsTile os={f.os} online={isOnline || Boolean(f.nine_digit_code)} />
+                  <OsTile os={f.os} online={isOnline || Boolean(f.nine_digit_code)} size="md" />
                   <div className="min-w-0">
-                    <div className="text-[14px] font-medium text-[#1f2329] truncate">
+                    <div className="text-[15px] font-semibold text-[var(--lp-ink)] truncate">
                       {displayName}
                     </div>
-                    <div className="mono text-[12px] text-[#8f959e] mt-0.5">{displayCode}</div>
+                    <div className="lp-mono text-[12.5px] text-[var(--lp-ink-48)] mt-0.5">
+                      {displayCode}
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-2.5 shrink-0">
-                  <button
-                    type="button"
-                    className="uu-btn h-8 px-4 rounded-[6px] border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb]"
+                <div className="flex items-center gap-3 shrink-0">
+                  <Button
+                    variant="primary"
+                    size="sm"
                     onClick={() => {
                       if (live && isOnline) {
                         nav.navigate({ kind: "device", deviceId: live.device_id });
@@ -1222,16 +1327,12 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
                     }}
                   >
                     连接
-                  </button>
+                  </Button>
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <button
-                        type="button"
-                        aria-label="更多操作"
-                        className="w-7 h-7 rounded-[6px] hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#555c68]"
-                      >
+                      <Button variant="circle" aria-label="更多操作">
                         <MoreHorizontal size={16} />
-                      </button>
+                      </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
                       <DropdownMenuItem
@@ -1241,14 +1342,15 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
                         }}
                       >
                         <Pencil size={14} />
-                        编辑备注
+                        <span>编辑备注</span>
                       </DropdownMenuItem>
                       <DropdownMenuItem
+                        destructive
                         disabled={removingId === f.device_id}
                         onSelect={() => void handleRemove(f)}
                       >
                         <StarOff size={14} />
-                        取消收藏
+                        <span>取消收藏</span>
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
@@ -1256,12 +1358,12 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
               </div>
             );
           })}
-        </div>
+        </UtilityCard>
       )}
 
       <Sheet title="添加收藏设备" open={open} close={() => setOpen(false)}>
         <form className="form" onSubmit={(e) => void handleAdd(e)}>
-          <label>
+          <label className="flex flex-col gap-1.5 text-[13px] font-semibold text-[var(--lp-ink)]">
             9 位协助设备 ID
             <Input
               autoFocus
@@ -1271,8 +1373,8 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
               placeholder="例如 641 730 578"
             />
           </label>
-          {validationError && <p className="error">{validationError}</p>}
-          <label>
+          {validationError && <p className="error m-0">{validationError}</p>}
+          <label className="flex flex-col gap-1.5 text-[13px] font-semibold text-[var(--lp-ink)]">
             备注名称
             <Input
               value={note}
@@ -1282,7 +1384,7 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
             />
           </label>
           <div className="between">
-            操作系统
+            <span className="text-[13px] font-semibold text-[var(--lp-ink)]">操作系统</span>
             <Segment
               items={["Windows", "macOS"] as const}
               value={os === "macos" ? "macOS" : "Windows"}
@@ -1307,7 +1409,7 @@ export function FavoritesPage({ nav }: { nav: AppNavActions }) {
         close={() => setEditingFav(null)}
       >
         <form className="form" onSubmit={(e) => void handleSaveEditRemark(e)}>
-          <label>
+          <label className="flex flex-col gap-1.5 text-[13px] font-semibold text-[var(--lp-ink)]">
             备注名称
             <Input
               autoFocus

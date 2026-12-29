@@ -90,7 +90,7 @@ function MacPrivacyGuideIllustration({
       <div className="lp-mac-perm-callout-top">
         <span
           className={`inline-block w-2 h-2 rounded-full shrink-0 ${
-            highlightTone === "red" ? "bg-[#f0483e]" : "bg-[#266eff]"
+            highlightTone === "red" ? "bg-[var(--lp-danger)]" : "bg-[var(--lp-primary)]"
           }`}
         />
         <span className="truncate">{highlightLabel}</span>
@@ -99,8 +99,8 @@ function MacPrivacyGuideIllustration({
       {/* Middle floating toggle card showing 瞬连 LinkPulse turned ON */}
       <div className="lp-mac-perm-callout-toggle">
         <div className="flex items-center gap-2 min-w-0">
-          <Mark size={18} />
-          <span className="text-[12px] font-semibold text-[#1f2329] truncate">瞬连 LinkPulse</span>
+          <Mark size={18} surface="light" />
+          <span className="text-[12px] font-semibold text-[var(--lp-ink)] truncate">瞬连 LinkPulse</span>
         </div>
         <span className="lp-mac-perm-mini-switch">
           <span className="lp-mac-perm-mini-knob" />
@@ -281,10 +281,10 @@ export function MacPermissionModal({
     >
       <div ref={panelRef} tabIndex={-1} className="lp-mac-perm-panel focus:outline-none">
         <div className="px-7 pt-6 pb-5">
-          <h1 id={titleId} className="text-[20px] font-bold text-[#1f2329] tracking-tight m-0">
+          <h1 id={titleId} className="lp-section-title m-0">
             系统权限配置
           </h1>
-          <p className="text-[13px] text-[#555c68] mt-2 mb-0 leading-relaxed">
+          <p className="lp-caption mt-2 mb-0">
             请前往系统设置-“隐私与安全”开启以下权限，以使用瞬连 LinkPulse 完整功能。
           </p>
 
@@ -294,7 +294,7 @@ export function MacPermissionModal({
               highlightTone={highlightTone}
             />
 
-            <div className="rounded-[12px] bg-[#f7f8fa] border border-[#eef0f4] divide-y divide-[#eaedf2] flex flex-col justify-center">
+            <div className="rounded-[18px] bg-[var(--lp-parchment)] border border-[var(--lp-hairline)] divide-y divide-[var(--lp-divider-soft)] flex flex-col justify-center">
               {/* Row 1: Accessibility / macOS 27.3 系统与 App 保护覆盖 */}
               <div
                 className="px-4 py-4 flex items-center justify-between gap-3"
@@ -303,16 +303,16 @@ export function MacPermissionModal({
               >
                 <div className="flex items-start gap-3 min-w-0">
                   <span
-                    className="w-9 h-9 rounded-[9px] bg-[#266eff] text-white inline-flex items-center justify-center shrink-0 mt-0.5 shadow-sm"
+                    className="w-9 h-9 rounded-[11px] bg-[var(--lp-primary)] text-white inline-flex items-center justify-center shrink-0 mt-0.5"
                     aria-hidden="true"
                   >
                     <FolderCog size={18} />
                   </span>
                   <div className="min-w-0">
-                    <div className="text-[14.5px] font-semibold text-[#1f2329] leading-snug">
+                    <div className="text-[14.5px] font-semibold text-[var(--lp-ink)] leading-snug">
                       {accessibilityTitle}
                     </div>
-                    <div className="text-[12px] text-[#555c68] mt-1 leading-relaxed">
+                    <div className="text-[12px] text-[var(--lp-ink-48)] mt-1 leading-relaxed">
                       授权后，在远程时方可支持使用键鼠控制本设备。
                       {isMacOs273Plus && !accessibilityGranted && (
                         <button
@@ -320,7 +320,7 @@ export function MacPermissionModal({
                           data-testid="mac-perm-ax-guide-toggle"
                           aria-expanded={showAxGuide}
                           onClick={() => setShowAxGuide((prev) => !prev)}
-                          className="ml-1 inline text-[12px] font-medium text-[#266eff] hover:underline bg-transparent border-0 p-0"
+                          className="ml-1 inline text-[12px] font-semibold text-[var(--lp-primary)] hover:underline bg-transparent border-0 p-0"
                         >
                           {showAxGuide ? "收起教程" : "查看教程"}
                         </button>
@@ -332,9 +332,9 @@ export function MacPermissionModal({
                   {accessibilityGranted ? (
                     <span
                       data-testid="mac-perm-ax-granted"
-                      className="inline-flex items-center gap-1 text-[13px] font-medium text-[#1f2329]"
+                      className="inline-flex items-center gap-1 text-[13px] font-semibold text-[var(--lp-ink)]"
                     >
-                      <CheckCircle2 size={16} className="text-[#266eff]" />
+                      <CheckCircle2 size={16} className="text-[var(--lp-primary)]" />
                       <span>已授权</span>
                     </span>
                   ) : (
@@ -343,7 +343,7 @@ export function MacPermissionModal({
                       data-testid="mac-perm-ax-open"
                       disabled={busyKind !== null}
                       onClick={() => void handleRequestSingle("accessibility")}
-                      className="h-8 px-3.5 rounded-[7px] bg-[#e9ecf2] hover:bg-[#dfe4ed] text-[13px] font-medium text-[#1f2329] transition-colors"
+                      className="lp-btn lp-btn-pearl lp-btn-size-sm lp-btn-pill"
                     >
                       {busyKind === "accessibility" ? "正在打开…" : "去开启"}
                     </button>
@@ -359,18 +359,18 @@ export function MacPermissionModal({
               >
                 <div className="flex items-start gap-3 min-w-0">
                   <span
-                    className="w-9 h-9 rounded-[9px] bg-[#f0483e] text-white inline-flex items-center justify-center shrink-0 mt-0.5 shadow-sm"
+                    className="w-9 h-9 rounded-[11px] bg-[var(--lp-tile-1)] text-white inline-flex items-center justify-center shrink-0 mt-0.5"
                     aria-hidden="true"
                   >
                     <span className="w-5 h-5 rounded-full border-2 border-white inline-flex items-center justify-center">
-                      <span className="w-2 h-2 rounded-full bg-white" />
+                      <span className="w-2 h-2 rounded-full bg-[var(--lp-primary-on-dark)]" />
                     </span>
                   </span>
                   <div className="min-w-0">
-                    <div className="text-[14.5px] font-semibold text-[#1f2329] leading-snug">
+                    <div className="text-[14.5px] font-semibold text-[var(--lp-ink)] leading-snug">
                       录屏与系统录音
                     </div>
-                    <div className="text-[12px] text-[#555c68] mt-1 leading-relaxed">
+                    <div className="text-[12px] text-[var(--lp-ink-48)] mt-1 leading-relaxed">
                       授权后重启瞬连 LinkPulse，在远程时方可支持观看本设备屏幕。
                     </div>
                   </div>
@@ -379,9 +379,9 @@ export function MacPermissionModal({
                   {screenRecordingGranted ? (
                     <span
                       data-testid="mac-perm-sc-granted"
-                      className="inline-flex items-center gap-1 text-[13px] font-medium text-[#1f2329]"
+                      className="inline-flex items-center gap-1 text-[13px] font-semibold text-[var(--lp-ink)]"
                     >
-                      <CheckCircle2 size={16} className="text-[#266eff]" />
+                      <CheckCircle2 size={16} className="text-[var(--lp-primary)]" />
                       <span>已授权</span>
                     </span>
                   ) : (
@@ -390,7 +390,7 @@ export function MacPermissionModal({
                       data-testid="mac-perm-sc-open"
                       disabled={busyKind !== null}
                       onClick={() => void handleRequestSingle("screen_recording")}
-                      className="h-8 px-3.5 rounded-[7px] bg-[#e9ecf2] hover:bg-[#dfe4ed] text-[13px] font-medium text-[#1f2329] transition-colors"
+                      className="lp-btn lp-btn-pearl lp-btn-size-sm lp-btn-pill"
                     >
                       {busyKind === "screen_recording" ? "正在打开…" : "去开启"}
                     </button>
@@ -403,9 +403,9 @@ export function MacPermissionModal({
           {isMacOs273Plus && !accessibilityGranted && showAxGuide && (
             <div
               data-testid="mac-perm-ax-guide-box"
-              className="mt-3.5 px-3.5 py-2.5 rounded-[8px] bg-[#f7f8fa] border border-[#e5e8ef] text-[12px] text-[#3b424d] leading-relaxed"
+              className="mt-4 px-4 py-3 rounded-[11px] bg-[var(--lp-parchment)] border border-[var(--lp-hairline)] text-[12px] text-[var(--lp-ink-80)] leading-relaxed"
             >
-              <div className="font-semibold text-[#1f2329] mb-1">
+              <div className="font-semibold text-[var(--lp-ink)] mb-1">
                 macOS 27.3+「系统与 App 保护覆盖」开启步骤：
               </div>
               <ol className="m-0 pl-4 space-y-0.5">
@@ -422,7 +422,7 @@ export function MacPermissionModal({
           {showRestartButton && (
             <div
               role="status"
-              className="mt-3.5 px-3.5 py-2 rounded-[8px] bg-[#eef5ff] border border-[#d6e6ff] text-[12px] text-[#1d4ed8] flex items-center justify-between gap-3"
+              className="mt-4 px-4 py-2.5 rounded-[11px] bg-[var(--lp-parchment)] border border-[var(--lp-hairline)] text-[12px] text-[var(--lp-primary)] flex items-center justify-between gap-3"
             >
               <span>
                 已在系统设置中开启「录屏与系统录音」？点击「重启生效」即可让新权限生效。若重编开发版后已勾选仍未识别，请先在系统设置中选中本应用点「-」移除再重新添加。
@@ -433,19 +433,19 @@ export function MacPermissionModal({
           {!effectiveStatus.running_in_app_bundle && (
             <div
               role="status"
-              className="mt-3 px-3.5 py-2 rounded-[8px] bg-[#fff7ed] border border-[#fed7aa] text-[12px] text-[#9a3412]"
+              className="mt-3 px-4 py-2.5 rounded-[11px] bg-[var(--lp-warning-bg)] border border-[var(--lp-warning-border)] text-[12px] text-[var(--lp-warning-ink)]"
             >
               当前以开发裸进程运行，macOS 隐私授权可能归属到启动终端；正式使用请打开已打包的「瞬连 LinkPulse.app」。
             </div>
           )}
         </div>
 
-        <div className="px-7 py-3.5 border-t border-[#eef0f4] bg-[#fcfcfd] flex items-center justify-between gap-3">
+        <div className="px-7 py-4 border-t border-[var(--lp-divider-soft)] bg-[var(--lp-pearl)] flex items-center justify-between gap-3">
           <button
             type="button"
             disabled={busyKind !== null}
             onClick={() => void handleManualRefresh()}
-            className="inline-flex items-center gap-1.5 text-[12.5px] text-[#555c68] hover:text-[#1f2329] bg-transparent border-0 p-1 rounded"
+            className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--lp-ink-48)] hover:text-[var(--lp-ink)] bg-transparent border-0 p-1 rounded"
           >
             <RefreshCw size={13} className={busyKind === "refresh" ? "animate-spin" : ""} />
             <span>重新检测</span>
@@ -456,36 +456,17 @@ export function MacPermissionModal({
               type="button"
               autoFocus={!allGranted}
               onClick={onClose}
-              className="h-8 px-5 rounded-[7px] bg-[#eef0f4] hover:bg-[#e3e7ee] text-[13px] font-medium text-[#1f2329] border-0 transition-colors"
+              className="lp-btn lp-btn-pearl lp-btn-size-sm lp-btn-pill"
             >
               取消
             </button>
-            {isMacOs273Plus && !accessibilityGranted && showAxGuide && (
-            <div
-              data-testid="mac-perm-ax-guide-box"
-              className="mt-3.5 px-3.5 py-2.5 rounded-[8px] bg-[#f7f8fa] border border-[#e5e8ef] text-[12px] text-[#3b424d] leading-relaxed"
-            >
-              <div className="font-semibold text-[#1f2329] mb-1">
-                macOS 27.3+「系统与 App 保护覆盖」开启步骤：
-              </div>
-              <ol className="m-0 pl-4 space-y-0.5">
-                <li>点击上方「去开启」，前往「系统设置 → 隐私与安全 → 系统与 App 保护覆盖」；</li>
-                <li>
-                  点击列表左下角 <strong>「+」</strong>，选择 <strong>瞬连 LinkPulse.app</strong>{" "}
-                  并允许控制整台 Mac 和所有 App；
-                </li>
-                <li>返回本窗口后会自动检测并切换为「已授权」。</li>
-              </ol>
-            </div>
-          )}
-
-          {showRestartButton && (
+            {showRestartButton && (
               <button
                 type="button"
                 data-testid="mac-perm-relaunch"
                 disabled={busyKind !== null}
                 onClick={() => void handleRelaunch()}
-                className="h-8 px-4 rounded-[7px] bg-[#266eff] hover:bg-[#1a5be6] text-[13px] font-medium text-white border-0 inline-flex items-center gap-1.5 transition-colors"
+                className="lp-btn lp-btn-secondary lp-btn-size-sm"
               >
                 <RotateCcw size={13} />
                 <span>{busyKind === "relaunch" ? "重启中…" : "重启生效"}</span>
@@ -497,11 +478,7 @@ export function MacPermissionModal({
               autoFocus={allGranted}
               disabled={!allGranted || busyKind !== null}
               onClick={() => void handleConfirm()}
-              className={`h-8 px-5 rounded-[7px] text-[13px] font-medium border-0 transition-colors ${
-                allGranted
-                  ? "bg-[#266eff] hover:bg-[#1a5be6] text-white"
-                  : "bg-[#f0f2f6] text-[#a7aeb8] !opacity-100 cursor-default"
-              }`}
+              className="lp-btn lp-btn-primary lp-btn-size-sm"
             >
               {busyKind === "confirm" ? "开启中…" : "允许被控"}
             </button>

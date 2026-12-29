@@ -11,9 +11,11 @@ import {
   Tabs,
   TabsList,
   TabsTrigger,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
   useToast,
-} from "@pikoloo/darwin-ui";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./UuPopup";
+} from "./kit";
 import { LayoutGroup } from "motion/react";
 import {
   Activity,
@@ -70,18 +72,24 @@ import {
 import { capabilitiesGate, desktopStore, useDesktopStore } from "./store";
 import type { DesktopStoreSnapshot, MockOs, Quality } from "./types";
 
-export function Mark({ size = 24 }: { size?: number }) {
-  const radius = Math.max(5, Math.round(size * 0.25));
+export function Mark({
+  size = 22,
+  surface = "dark",
+}: {
+  size?: number;
+  surface?: "dark" | "light";
+}) {
+  const radius = Math.max(5, Math.round(size * 0.24));
   return (
     <span
-      className="brand"
+      className={`lp-brand-mark ${surface === "light" ? "lp-brand-mark-light" : ""}`}
       style={{
         width: size,
         height: size,
         borderRadius: radius,
       }}
     >
-      <Activity size={Math.round(size * 0.66)} strokeWidth={2.5} />
+      <Activity size={Math.round(size * 0.6)} strokeWidth={2.2} />
     </span>
   );
 }
@@ -116,19 +124,30 @@ export function OsTile({
   online = true,
   tablet,
   size = "md",
+  accent = false,
 }: {
   os: MockOs;
   online?: boolean;
   tablet?: boolean;
   size?: "sm" | "md" | "lg";
+  accent?: boolean;
 }) {
   const Icon = tablet ? Tablet : Smartphone;
+  const glyphClass = size === "lg" ? "w-5 h-5" : size === "sm" ? "w-3 h-3" : "w-3.5 h-3.5";
   return (
-    <span className={`os-tile ${size} ${os} ${online ? "" : "muted"}`}>
+    <span
+      className={`lp-os-tile ${size} ${os} ${online ? "" : "muted"} ${accent ? "accent" : ""}`.trim()}
+    >
       {os === "ios" || os === "android" ? (
-        <Icon />
+        <Icon size={size === "lg" ? 20 : size === "sm" ? 12 : 14} />
       ) : (
-        <DeviceOsIcon os={os} active={false} offline={!online} />
+        <DeviceOsIcon
+          os={os}
+          active={true}
+          offline={!online}
+          inheritColor={true}
+          className={glyphClass}
+        />
       )}
     </span>
   );
@@ -136,8 +155,8 @@ export function OsTile({
 
 export function Status({ online, label }: { online: boolean; label?: string }) {
   return (
-    <span className="status">
-      <i className={online ? "dot live" : "dot"} />
+    <span className={`lp-status-pill ${online ? "lp-status-pill-on" : "lp-status-pill-off"}`}>
+      {online && <i className="lp-status-pill-on-dot" aria-hidden="true" />}
       {label || (online ? "在线" : "离线")}
     </span>
   );
@@ -159,16 +178,16 @@ export function IconButton({
   return (
     <Button
       type="button"
-      variant="ghost"
+      variant={active ? "primary" : "circle"}
       size="icon"
-      className="icon-btn"
+      className="!w-8 !h-8"
       title={title}
       aria-label={title}
       aria-pressed={active}
       onClick={onClick}
       disabled={disabled}
     >
-      <Icon size={17} />
+      <Icon size={15} />
     </Button>
   );
 }
@@ -207,7 +226,12 @@ export function Segment<T extends string>({
   const id = useId();
   return (
     <LayoutGroup id={id}>
-      <Tabs value={value} onValueChange={(v) => onChange(v as T)} className="segment">
+      <Tabs
+        value={value}
+        onValueChange={(v) => onChange(v as T)}
+        appearance="segment"
+        className="segment"
+      >
         <TabsList>
           {items.map((k) => (
             <TabsTrigger key={k} value={k}>
@@ -240,7 +264,7 @@ export function Sheet({
         if (!v) close();
       }}
     >
-      <DialogContent size={size} glass className="sheet">
+      <DialogContent size={size} className="sheet">
         <DialogClose />
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -771,17 +795,17 @@ export function HostDegradationBanner({
   };
 
   return (
-    <div className="flex flex-col gap-2.5 mb-4">
+    <div className="flex flex-col gap-3 mb-5">
       {(degradation || missingPerms.length > 0) && (
         <div
           role={degradation?.tone === "error" ? "alert" : "status"}
-          className="rounded-lg border px-4 py-3 flex flex-col gap-2.5"
+          className="rounded-[18px] border px-5 py-4 flex flex-col gap-2.5"
           style={{
             borderColor:
               degradation?.tone === "error"
-                ? "color-mix(in srgb, var(--uu-red) 35%, var(--uu-border))"
-                : "var(--uu-blue-border)",
-            background: "var(--bg-card)",
+                ? "var(--lp-danger-border)"
+                : "var(--lp-hairline)",
+            background: "var(--lp-canvas)",
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -842,13 +866,13 @@ export function HostDegradationBanner({
       {topAlertNotice && (
         <div
           role={topAlertNotice.tone === "error" ? "alert" : "status"}
-          className="rounded-lg border px-4 py-2.5 flex items-center justify-between gap-3"
+          className="rounded-[18px] border px-5 py-3.5 flex items-center justify-between gap-3"
           style={{
             borderColor:
               topAlertNotice.tone === "error"
-                ? "color-mix(in srgb, var(--uu-red) 35%, var(--uu-border))"
-                : "var(--uu-border)",
-            background: "var(--bg-card)",
+                ? "var(--lp-danger-border)"
+                : "var(--lp-hairline)",
+            background: "var(--lp-canvas)",
           }}
         >
           <div className="min-w-0 flex-1">
@@ -928,10 +952,10 @@ export function ActiveNativeSessionBar() {
   return (
     <div
       role="status"
-      className="rounded-lg border px-4 py-3 mb-4 flex flex-wrap items-center justify-between gap-3"
+      className="rounded-[18px] border px-5 py-3.5 mb-5 flex flex-wrap items-center justify-between gap-3"
       style={{
-        borderColor: "var(--uu-blue-border)",
-        background: "var(--uu-blue-soft)",
+        borderColor: "var(--lp-hairline)",
+        background: "var(--lp-canvas)",
       }}
     >
       <div className="flex items-center gap-3 min-w-0">

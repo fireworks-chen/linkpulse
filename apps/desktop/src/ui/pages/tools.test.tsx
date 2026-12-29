@@ -1,11 +1,10 @@
-import { createElement, Fragment, type ReactElement, type ReactNode } from "react";
+import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { invokeMock, listenMock, showToastMock } = vi.hoisted(() => ({
+const { invokeMock, listenMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   listenMock: vi.fn(),
-  showToastMock: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -16,66 +15,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: listenMock,
 }));
 
-vi.mock("@pikoloo/darwin-ui", () => {
-  const PassThrough = ({ children }: { children?: ReactNode }) =>
-    createElement(Fragment, null, children);
-  return {
-    AlertProvider: PassThrough,
-    OverlayProvider: PassThrough,
-    ToastProvider: PassThrough,
-    TooltipProvider: PassThrough,
-    useToast: () => ({ showToast: showToastMock }),
-    Button: ({
-      children,
-      loading,
-      loadingText,
-      variant: _variant,
-      size: _size,
-      ...rest
-    }: Record<string, unknown> & {
-      children?: ReactNode;
-      loading?: boolean;
-      loadingText?: string;
-    }) => createElement("button", rest, loading && loadingText ? loadingText : children),
-    Card: ({ children, ...rest }: Record<string, unknown> & { children?: ReactNode }) =>
-      createElement("div", rest, children),
-    Input: (props: Record<string, unknown>) => createElement("input", props),
-    Switch: ({
-      checked,
-      disabled,
-      "aria-label": ariaLabel,
-    }: {
-      checked?: boolean;
-      disabled?: boolean;
-      "aria-label"?: string;
-    }) =>
-      createElement("input", {
-        type: "checkbox",
-        checked: Boolean(checked),
-        disabled: Boolean(disabled),
-        readOnly: true,
-        "aria-label": ariaLabel,
-      }),
-    Popover: PassThrough,
-    PopoverTrigger: PassThrough,
-    PopoverContent: ({ children }: { children?: ReactNode }) =>
-      createElement("div", { "data-popover": "true" }, children),
-    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
-      open ? createElement("div", { role: "dialog" }, children) : null,
-    DialogBody: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
-    DialogClose: () => null,
-    DialogContent: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
-    DialogHeader: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
-    DialogTitle: ({ children }: { children?: ReactNode }) => createElement("h2", null, children),
-    Tabs: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
-    TabsList: ({ children }: { children?: ReactNode }) =>
-      createElement("div", { role: "tablist" }, children),
-    TabsTrigger: ({ children, value }: { children?: ReactNode; value?: string }) =>
-      createElement("button", { role: "tab", "data-value": value }, children),
-  };
-});
-
-import { AlertProvider, OverlayProvider, ToastProvider, TooltipProvider } from "@pikoloo/darwin-ui";
+import { UiKitProvider } from "../kit";
 
 import {
   DEFAULT_LOCAL_HOST,
@@ -411,21 +351,7 @@ function makeMockBridge(
 }
 
 function renderWithDarwinProviders(element: ReactElement): string {
-  return renderToStaticMarkup(
-    createElement(
-      OverlayProvider,
-      null,
-      createElement(
-        TooltipProvider,
-        null,
-        createElement(
-          AlertProvider,
-          null,
-          createElement(ToastProvider, null, element)
-        )
-      )
-    )
-  );
+  return renderToStaticMarkup(createElement(UiKitProvider, null, element));
 }
 
 afterEach(() => {

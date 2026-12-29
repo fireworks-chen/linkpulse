@@ -679,34 +679,34 @@ export function SendFloat(props: SendFloatProps) {
       }}
     >
       <div
-        className="flex h-full w-full flex-col overflow-hidden rounded-2xl border shadow-xl transition-all duration-150"
+        className="flex h-full w-full flex-col overflow-hidden rounded-[18px] border transition-colors duration-150"
         style={{
-          background: "var(--sheet, rgba(252, 252, 255, 0.92))",
+          background: "var(--lp-frosted-light, rgba(255, 255, 255, 0.94))",
           borderColor:
             gate.authorized && isDragOver
-              ? "var(--blue, #076bd6)"
-              : "var(--line, rgba(0,0,0,0.12))",
-          backdropFilter: "blur(28px) saturate(170%)",
-          WebkitBackdropFilter: "blur(28px) saturate(170%)",
+              ? "var(--lp-primary-focus, #0071e3)"
+              : "var(--lp-hairline, #e0e0e0)",
+          backdropFilter: "saturate(180%) blur(20px)",
+          WebkitBackdropFilter: "saturate(180%) blur(20px)",
         }}
       >
         <header
           data-tauri-drag-region
-          className="flex items-center justify-between border-b px-3 py-2"
-          style={{ borderColor: "var(--line, rgba(0,0,0,0.08))" }}
+          className="flex items-center justify-between border-b px-3.5 py-2.5"
+          style={{ borderColor: "var(--lp-divider-soft, #f0f0f0)" }}
         >
           <div className="flex min-w-0 items-center gap-2">
             <span
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md text-white"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-[6px] text-white"
               style={{
                 background: gate.authorized
-                  ? "linear-gradient(150deg, #3faaff, #0068ee 80%)"
-                  : "var(--sub, #6b7280)",
+                  ? "var(--lp-primary, #0066cc)"
+                  : "var(--lp-ink-48, #7a7a7a)",
               }}
             >
-              <FileUp size={12} strokeWidth={2.4} />
+              <FileUp size={12} strokeWidth={2.2} />
             </span>
-            <span className="truncate text-xs font-semibold">
+            <span className="truncate text-xs font-semibold text-[var(--lp-ink,#1d1d1f)]">
               {gate.authorized ? `发送给 ${resolvedPeerLabel}` : "发送浮窗已停用"}
             </span>
           </div>
@@ -715,8 +715,7 @@ export function SendFloat(props: SendFloatProps) {
             aria-label="关闭发送浮窗"
             title="隐藏发送浮窗"
             onClick={() => void handleClose()}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md opacity-70 transition hover:opacity-100"
-            style={{ background: "transparent" }}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-transparent text-[var(--lp-ink-48,#7a7a7a)] hover:bg-[var(--lp-parchment,#f5f5f7)] hover:text-[var(--lp-ink,#1d1d1f)]"
           >
             <X size={14} />
           </button>

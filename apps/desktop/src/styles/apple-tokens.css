@@ -1,0 +1,1275 @@
+/* ============================================================================
+ * 瞬连 LinkPulse — Apple Design System Tokens & Kit Primitives
+ * Source of truth: Stitch DESIGN.md (getdesign.md/apple)
+ *
+ * Principles:
+ * - Surface alternation: #ffffff / #f5f5f7 / #272729 / #000000
+ * - Single brand interaction accent: Action Blue #0066cc (#0071e3 focus, #2997ff on dark)
+ * - Zero decorative gradients, zero card shadows (sole shadow reserved for hardware stage)
+ * - 1px hairline borders (#e0e0e0 / #f0f0f0), 18px utility cards, 9999px pill controls
+ * - Strict font weight ladder: 300 / 400 / 600 / 700 (never 500)
+ * ============================================================================ */
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Core Apple Color Tokens */
+  --lp-primary: #0066cc;
+  --lp-primary-hover: #0055b3;
+  --lp-primary-focus: #0071e3;
+  --lp-primary-on-dark: #2997ff;
+  --lp-on-primary: #ffffff;
+
+  --lp-ink: #1d1d1f;
+  --lp-body: #1d1d1f;
+  --lp-body-on-dark: #ffffff;
+  --lp-body-muted: #cccccc;
+  --lp-ink-80: #333333;
+  --lp-ink-48: #7a7a7a;
+
+  --lp-divider-soft: #f0f0f0;
+  --lp-hairline: #e0e0e0;
+  --lp-input-border: rgba(0, 0, 0, 0.12);
+
+  --lp-canvas: #ffffff;
+  --lp-parchment: #f5f5f7;
+  --lp-pearl: #fafafc;
+  --lp-tile-1: #272729;
+  --lp-tile-2: #2a2a2c;
+  --lp-tile-3: #252527;
+  --lp-black: #000000;
+  --lp-chip-translucent: #d2d2d7;
+  --lp-chip-translucent-bg: rgba(210, 210, 215, 0.64);
+  --lp-on-dark: #ffffff;
+
+  /* Restrained semantic tones */
+  --lp-danger: #d93025;
+  --lp-danger-soft: #fef2f2;
+  --lp-danger-border: #fecaca;
+  --lp-warning-bg: #fff7ed;
+  --lp-warning-border: #fde6c4;
+  --lp-warning-ink: #9a3412;
+
+  /* Sole permitted drop shadow (hardware device stage only) */
+  --lp-shadow-hardware: 3px 5px 30px rgba(0, 0, 0, 0.22);
+
+  /* Radii */
+  --lp-radius-none: 0px;
+  --lp-radius-xs: 5px;
+  --lp-radius-sm: 8px;
+  --lp-radius-md: 11px;
+  --lp-radius-lg: 18px;
+  --lp-radius-pill: 9999px;
+
+  /* Spacing */
+  --lp-space-xxs: 4px;
+  --lp-space-xs: 8px;
+  --lp-space-sm: 12px;
+  --lp-space-md: 17px;
+  --lp-space-lg: 24px;
+  --lp-space-xl: 32px;
+  --lp-space-xxl: 48px;
+
+  /* Typography — macOS default (SF Pro Display / Text + PingFang SC) */
+  --lp-font-display:
+    "SF Pro Display", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue",
+    "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --lp-font-text:
+    "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue",
+    "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --lp-font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+  /* Tracking tokens (tight Apple negative tracking on macOS/HiDPI) */
+  --lp-track-display: -0.374px;
+  --lp-track-section: 0.231px;
+  --lp-track-card: -0.374px;
+  --lp-track-body: -0.224px;
+  --lp-track-fine: -0.12px;
+
+  /* Scrollbars */
+  --lp-scrollbar-thumb: #c7c7cc;
+  --lp-scrollbar-track: transparent;
+
+  /* Surfaces for translucent frosted pills / menus */
+  --lp-frosted-light: rgba(255, 255, 255, 0.92);
+  --lp-frosted-parchment: rgba(245, 245, 247, 0.84);
+  --lp-backdrop: rgba(29, 29, 31, 0.56);
+}
+
+/* Windows typography & non-Retina DPI ergonomics:
+ * Relax Apple negative tracking so Microsoft YaHei UI at 100%/125% DPI stays sharp without crowding. */
+:root[data-platform="windows"] {
+  --lp-font-display:
+    "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", -apple-system, sans-serif;
+  --lp-font-text:
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, sans-serif;
+  --lp-font-mono: "Cascadia Mono", Consolas, "SF Mono", ui-monospace, monospace;
+  --lp-track-display: -0.16px;
+  --lp-track-section: 0px;
+  --lp-track-card: -0.1px;
+  --lp-track-body: -0.04px;
+  --lp-track-fine: 0px;
+}
+
+@media (max-resolution: 1.5dppx) {
+  :root[data-platform="windows"] {
+    --lp-track-display: 0px;
+    --lp-track-card: 0px;
+    --lp-track-body: 0px;
+    --lp-track-fine: 0px;
+  }
+}
+
+/* Dark theme surface reservation (kept semantic & high-contrast when explicitly selected) */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --lp-primary: #2997ff;
+  --lp-primary-hover: #4ea9ff;
+  --lp-primary-focus: #2997ff;
+  --lp-primary-on-dark: #2997ff;
+  --lp-on-primary: #ffffff;
+
+  --lp-ink: #f5f5f7;
+  --lp-body: #f5f5f7;
+  --lp-body-on-dark: #ffffff;
+  --lp-body-muted: #a1a1a6;
+  --lp-ink-80: #d2d2d7;
+  --lp-ink-48: #86868b;
+
+  --lp-divider-soft: #2c2c2e;
+  --lp-hairline: #38383a;
+  --lp-input-border: rgba(255, 255, 255, 0.16);
+
+  --lp-canvas: #1d1d1f;
+  --lp-parchment: #141416;
+  --lp-pearl: #252527;
+  --lp-tile-1: #272729;
+  --lp-tile-2: #2a2a2c;
+  --lp-tile-3: #1c1c1e;
+  --lp-black: #000000;
+  --lp-chip-translucent: #3a3a3c;
+  --lp-chip-translucent-bg: rgba(99, 99, 102, 0.42);
+
+  --lp-danger: #ff453a;
+  --lp-danger-soft: rgba(255, 69, 58, 0.14);
+  --lp-danger-border: rgba(255, 69, 58, 0.34);
+  --lp-warning-bg: rgba(245, 158, 11, 0.14);
+  --lp-warning-border: rgba(245, 158, 11, 0.34);
+  --lp-warning-ink: #fcd34d;
+
+  --lp-scrollbar-thumb: #48484a;
+  --lp-frosted-light: rgba(29, 29, 31, 0.92);
+  --lp-frosted-parchment: rgba(37, 37, 39, 0.86);
+  --lp-backdrop: rgba(0, 0, 0, 0.68);
+}
+
+/* ============================================================================
+ * Base Reset & Modern Web Guidance Compliant Scrollbars
+ * ============================================================================ */
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  font-family: var(--lp-font-text);
+  font-variant-numeric: tabular-nums;
+  color: var(--lp-ink);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.43;
+  letter-spacing: var(--lp-track-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  background: var(--lp-parchment);
+  overflow: hidden;
+}
+
+/* Float windows (host-controlled / send-float) explicitly opt into transparent body */
+body[data-window-transparent="true"] {
+  background: transparent;
+}
+
+/* Standard scrollbar-color / scrollbar-width with WebKit fallback per Modern Web Guidance */
+.lp-scroll,
+html,
+body,
+aside,
+main {
+  scrollbar-width: thin;
+  scrollbar-color: var(--lp-scrollbar-thumb) var(--lp-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .lp-scroll,
+  html,
+  body,
+  aside,
+  main {
+    scrollbar-width: auto;
+  }
+
+  .lp-scroll::-webkit-scrollbar,
+  aside::-webkit-scrollbar,
+  main::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .lp-scroll::-webkit-scrollbar-thumb,
+  aside::-webkit-scrollbar-thumb,
+  main::-webkit-scrollbar-thumb {
+    background: var(--lp-scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  .lp-scroll::-webkit-scrollbar-track,
+  aside::-webkit-scrollbar-track,
+  main::-webkit-scrollbar-track {
+    background: var(--lp-scrollbar-track);
+  }
+}
+
+button,
+summary {
+  cursor: pointer;
+  font-family: inherit;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+button:focus-visible,
+a:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible,
+[role="switch"]:focus-visible,
+[role="combobox"]:focus-visible {
+  outline: 2px solid var(--lp-primary-focus);
+  outline-offset: 2px;
+}
+
+/* Tauri drag regions */
+button,
+input,
+label,
+select,
+textarea,
+a,
+[role="button"] {
+  -webkit-app-region: no-drag;
+}
+
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+[data-tauri-drag-region] > :is(strong, .lp-brand, .lp-nav-sep) {
+  pointer-events: none;
+}
+
+svg {
+  flex-shrink: 0;
+}
+
+/* ============================================================================
+ * Typography Helpers (strictly 300 / 400 / 600 / 700)
+ * ============================================================================ */
+
+.lp-page-title {
+  font-family: var(--lp-font-display);
+  font-size: 32px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: var(--lp-track-display);
+  color: var(--lp-ink);
+}
+
+.lp-section-title {
+  font-family: var(--lp-font-display);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.19;
+  letter-spacing: var(--lp-track-section);
+  color: var(--lp-ink);
+}
+
+.lp-card-title {
+  font-family: var(--lp-font-text);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: var(--lp-track-card);
+  color: var(--lp-ink);
+}
+
+.lp-caption {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.43;
+  letter-spacing: var(--lp-track-body);
+  color: var(--lp-ink-48);
+}
+
+.lp-fine {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.3;
+  letter-spacing: var(--lp-track-fine);
+  color: var(--lp-ink-48);
+}
+
+.lp-mono {
+  font-family: var(--lp-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+ * Apple Kit Primitives
+ * ============================================================================ */
+
+/* Utility Card — 18px, pure white, 1px hairline, ZERO shadow */
+.lp-card {
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-hairline);
+  border-radius: var(--lp-radius-lg);
+  overflow: hidden;
+}
+
+.lp-card-dark {
+  background: var(--lp-tile-1);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: var(--lp-radius-lg);
+  color: var(--lp-on-dark);
+  overflow: hidden;
+}
+
+/* Buttons — Stitch Apple variants */
+.lp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-family: var(--lp-font-text);
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: var(--lp-track-body);
+  line-height: 1.2;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+  text-decoration: none;
+  user-select: none;
+}
+
+.lp-btn-size-xs {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.lp-btn-size-sm {
+  height: 34px;
+  padding: 0 16px;
+  font-size: 13px;
+}
+
+.lp-btn-size-md {
+  height: 40px;
+  padding: 0 22px;
+  font-size: 14px;
+}
+
+.lp-btn-size-lg {
+  height: 44px;
+  padding: 0 26px;
+  font-size: 14px;
+}
+
+.lp-btn-size-icon {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+}
+
+.lp-btn-primary {
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-primary);
+  color: var(--lp-on-primary);
+}
+
+.lp-btn-primary:hover:not(:disabled) {
+  background: var(--lp-primary-hover);
+}
+
+.lp-btn-primary:disabled {
+  background: var(--lp-chip-translucent);
+  color: var(--lp-ink-48);
+}
+
+.lp-btn-secondary {
+  border-radius: var(--lp-radius-pill);
+  background: transparent;
+  border-color: var(--lp-primary);
+  color: var(--lp-primary);
+}
+
+.lp-btn-secondary:hover:not(:disabled) {
+  background: rgba(0, 102, 204, 0.06);
+}
+
+.lp-btn-secondary:disabled {
+  border-color: var(--lp-hairline);
+  color: var(--lp-ink-48);
+}
+
+.lp-btn-pearl {
+  border-radius: var(--lp-radius-md);
+  background: var(--lp-pearl);
+  color: var(--lp-ink-80);
+  border: 3px solid var(--lp-divider-soft);
+}
+
+.lp-btn-pearl.lp-btn-pill {
+  border-radius: var(--lp-radius-pill);
+}
+
+.lp-btn-pearl:hover:not(:disabled) {
+  background: var(--lp-parchment);
+  color: var(--lp-ink);
+}
+
+.lp-btn-pearl:disabled {
+  opacity: 0.55;
+}
+
+.lp-btn-dark {
+  border-radius: var(--lp-radius-sm);
+  background: var(--lp-ink);
+  color: var(--lp-on-dark);
+}
+
+.lp-btn-dark:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.lp-btn-circle {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-chip-translucent-bg);
+  color: var(--lp-ink);
+}
+
+.lp-btn-circle:hover:not(:disabled) {
+  background: var(--lp-chip-translucent);
+}
+
+.lp-btn-ghost {
+  border-radius: var(--lp-radius-pill);
+  background: transparent;
+  color: var(--lp-ink-80);
+}
+
+.lp-btn-ghost:hover:not(:disabled) {
+  background: var(--lp-parchment);
+  color: var(--lp-ink);
+}
+
+.lp-btn-destructive {
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-danger);
+  color: #ffffff;
+}
+
+.lp-btn-destructive:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.lp-btn-destructive:disabled {
+  background: var(--lp-chip-translucent);
+  color: var(--lp-ink-48);
+}
+
+.lp-btn-full {
+  width: 100%;
+}
+
+/* Apple Pill Input */
+.lp-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 18px;
+  border: 1px solid var(--lp-input-border);
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-canvas);
+  color: var(--lp-ink);
+  font-family: var(--lp-font-text);
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: var(--lp-track-body);
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.lp-input-sm {
+  height: 34px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.lp-input-lg {
+  height: 44px;
+  padding: 0 20px;
+  font-size: 15px;
+}
+
+.lp-input-md-radius {
+  border-radius: var(--lp-radius-md);
+}
+
+.lp-input::placeholder {
+  color: var(--lp-ink-48);
+}
+
+.lp-input:focus {
+  border-color: var(--lp-primary-focus);
+  box-shadow: 0 0 0 1px var(--lp-primary-focus);
+}
+
+.lp-input:disabled {
+  background: var(--lp-parchment);
+  color: var(--lp-ink-48);
+}
+
+/* Badge / Status Pill / Kbd */
+.lp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  border-radius: var(--lp-radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: var(--lp-track-fine);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.lp-badge-default {
+  background: var(--lp-parchment);
+  color: var(--lp-ink-80);
+  border: 1px solid var(--lp-hairline);
+}
+
+.lp-badge-primary,
+.lp-badge-info {
+  background: var(--lp-parchment);
+  color: var(--lp-primary);
+}
+
+.lp-badge-dark {
+  background: var(--lp-ink);
+  color: var(--lp-on-dark);
+}
+
+.lp-badge-outline {
+  background: transparent;
+  color: var(--lp-ink-80);
+  border: 1px solid var(--lp-hairline);
+}
+
+.lp-badge-warning {
+  background: var(--lp-warning-bg);
+  color: var(--lp-warning-ink);
+  border: 1px solid var(--lp-warning-border);
+}
+
+.lp-badge-danger {
+  background: var(--lp-danger-soft);
+  color: var(--lp-danger);
+  border: 1px solid var(--lp-danger-border);
+}
+
+.lp-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  height: 26px;
+  border-radius: var(--lp-radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: var(--lp-track-fine);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.lp-status-pill-on {
+  background: var(--lp-ink);
+  color: var(--lp-on-dark);
+}
+
+.lp-status-pill-on-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-primary-on-dark);
+  display: inline-block;
+}
+
+.lp-status-pill-off {
+  background: var(--lp-chip-translucent-bg);
+  color: var(--lp-ink-48);
+}
+
+.lp-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--lp-radius-xs);
+  background: var(--lp-parchment);
+  border: 1px solid var(--lp-hairline);
+  color: var(--lp-primary);
+  font-family: var(--lp-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Switch (@base-ui/react/switch) — 44×24px pill */
+.lp-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 44px;
+  height: 24px;
+  padding: 2px;
+  border: none;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-chip-translucent);
+  transition: background-color 150ms ease;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.lp-switch[data-checked] {
+  background: var(--lp-primary);
+}
+
+.lp-switch[data-disabled] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lp-switch-thumb {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--lp-radius-pill);
+  background: #ffffff;
+  transition: transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transform: translateX(0);
+}
+
+.lp-switch[data-checked] .lp-switch-thumb {
+  transform: translateX(20px);
+}
+
+/* Select (@base-ui/react/select) — 36px pearl pill trigger + 18px white popup */
+.lp-select-trigger {
+  height: 36px;
+  min-width: 140px;
+  padding: 0 14px 0 16px;
+  border: 1px solid var(--lp-hairline);
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-pearl);
+  color: var(--lp-ink);
+  font-family: var(--lp-font-text);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: var(--lp-track-body);
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.lp-select-trigger:hover:not([data-disabled]) {
+  background: var(--lp-parchment);
+}
+
+.lp-select-trigger[data-popup-open] {
+  border-color: var(--lp-primary-focus);
+}
+
+.lp-select-trigger[data-disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.lp-select-popup {
+  min-width: var(--anchor-width, 160px);
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--lp-radius-lg);
+  border: 1px solid var(--lp-hairline);
+  background: var(--lp-frosted-light);
+  backdrop-filter: saturate(180%) blur(20px);
+  color: var(--lp-ink);
+  z-index: 1200;
+}
+
+.lp-select-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--lp-radius-md);
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--lp-ink);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.lp-select-item[data-highlighted] {
+  background: var(--lp-parchment);
+}
+
+.lp-select-item[data-selected] {
+  color: var(--lp-primary);
+  font-weight: 600;
+}
+
+/* Tabs (@base-ui/react/tabs) — Apple Pill Chips + Segment */
+.lp-tabs-list-pills {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lp-tab-pill {
+  height: 36px;
+  padding: 0 20px;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-hairline);
+  color: var(--lp-ink-80);
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: var(--lp-track-body);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.lp-tab-pill:hover:not([data-active]) {
+  background: var(--lp-pearl);
+  color: var(--lp-ink);
+}
+
+.lp-tab-pill[data-active],
+.lp-tab-pill[aria-selected="true"] {
+  background: var(--lp-ink);
+  border-color: var(--lp-ink);
+  color: var(--lp-on-dark);
+  font-weight: 600;
+}
+
+.lp-tabs-list-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-parchment);
+  border: 1px solid var(--lp-hairline);
+}
+
+.lp-tab-segment {
+  height: 28px;
+  padding: 0 14px;
+  border: none;
+  border-radius: var(--lp-radius-pill);
+  background: transparent;
+  color: var(--lp-ink-48);
+  font-size: 12.5px;
+  font-weight: 400;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.lp-tab-segment[data-active],
+.lp-tab-segment[aria-selected="true"] {
+  background: var(--lp-canvas);
+  color: var(--lp-ink);
+  font-weight: 600;
+}
+
+/* Dialog (@base-ui/react/dialog) — 18px pure white modal, zero shadow */
+.lp-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--lp-backdrop);
+  z-index: 1000;
+}
+
+.lp-dialog-viewport {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 1001;
+  overflow-y: auto;
+}
+
+.lp-dialog-popup {
+  position: relative;
+  width: 100%;
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-hairline);
+  border-radius: var(--lp-radius-lg);
+  color: var(--lp-ink);
+  overflow: hidden;
+  outline: none;
+}
+
+.lp-dialog-sm {
+  max-width: 440px;
+}
+
+.lp-dialog-md {
+  max-width: 520px;
+}
+
+.lp-dialog-lg {
+  max-width: 680px;
+}
+
+.lp-dialog-header {
+  padding: 24px 28px 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-shrink: 0;
+}
+
+.lp-dialog-title {
+  font-family: var(--lp-font-display);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: var(--lp-track-section);
+  color: var(--lp-ink);
+}
+
+.lp-dialog-desc {
+  font-size: 13px;
+  color: var(--lp-ink-48);
+  margin: 6px 0 0;
+  line-height: 1.43;
+}
+
+.lp-dialog-body {
+  padding: 0 28px 24px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.lp-dialog-footer {
+  padding: 16px 28px 22px;
+  border-top: 1px solid var(--lp-divider-soft);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.lp-dialog-close {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-parchment);
+  color: var(--lp-ink-48);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.lp-dialog-close:hover {
+  background: var(--lp-chip-translucent-bg);
+  color: var(--lp-ink);
+}
+
+/* Popover & Menu (@base-ui/react/popover & menu) */
+.lp-positioner {
+  z-index: 1100;
+}
+
+.lp-popover-popup {
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-hairline);
+  border-radius: var(--lp-radius-lg);
+  color: var(--lp-ink);
+  overflow: hidden;
+  outline: none;
+}
+
+.lp-menu-popup {
+  min-width: 196px;
+  padding: 6px 0;
+  background: var(--lp-frosted-light);
+  backdrop-filter: saturate(180%) blur(20px);
+  border: 1px solid var(--lp-hairline);
+  border-radius: var(--lp-radius-lg);
+  color: var(--lp-ink);
+  outline: none;
+}
+
+.lp-menu-label {
+  padding: 10px 18px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: var(--lp-track-fine);
+  color: var(--lp-ink-48);
+  border-bottom: 1px solid var(--lp-divider-soft);
+  background: var(--lp-parchment);
+  margin-top: -6px;
+  margin-bottom: 4px;
+}
+
+.lp-menu-item {
+  width: 100%;
+  padding: 9px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13.5px;
+  font-weight: 400;
+  letter-spacing: var(--lp-track-body);
+  color: var(--lp-ink);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.lp-menu-item[data-highlighted] {
+  background: var(--lp-parchment);
+  color: var(--lp-primary);
+}
+
+.lp-menu-item[data-disabled] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.lp-menu-item-danger {
+  color: var(--lp-danger);
+}
+
+.lp-menu-item-danger[data-highlighted] {
+  background: var(--lp-danger-soft);
+  color: var(--lp-danger);
+}
+
+.lp-menu-sep {
+  height: 1px;
+  background: var(--lp-divider-soft);
+  margin: 5px 14px;
+}
+
+/* Tooltip (@base-ui/react/tooltip) */
+.lp-tooltip-popup {
+  max-width: 260px;
+  padding: 6px 11px;
+  border-radius: var(--lp-radius-sm);
+  background: var(--lp-ink);
+  color: var(--lp-on-dark);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: var(--lp-track-fine);
+  z-index: 1300;
+}
+
+/* Slider (@base-ui/react/slider) — Stitch 14 */
+.lp-slider-root {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  touch-action: none;
+  user-select: none;
+}
+
+.lp-slider-control {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 20px;
+  cursor: pointer;
+}
+
+.lp-slider-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-chip-translucent);
+}
+
+.lp-slider-indicator {
+  height: 100%;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-primary);
+}
+
+.lp-slider-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--lp-radius-pill);
+  background: var(--lp-canvas);
+  border: 2px solid var(--lp-primary);
+  outline: none;
+}
+
+.lp-slider-thumb:focus-visible {
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.28);
+}
+
+/* Toast (@base-ui/react/toast) */
+.lp-toast-viewport {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 1400;
+  max-width: 380px;
+  pointer-events: none;
+}
+
+.lp-toast-root {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px;
+  border-radius: var(--lp-radius-lg);
+  background: var(--lp-tile-1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--lp-on-dark);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.lp-toast-root[data-type="error"] {
+  background: #2b1818;
+  border-color: rgba(255, 69, 58, 0.4);
+}
+
+.lp-toast-close {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.64);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  margin-left: auto;
+  border-radius: var(--lp-radius-pill);
+}
+
+.lp-toast-close:hover {
+  color: #ffffff;
+}
+
+/* Hardware Device Stage — Stitch 01 / 02 / 03 / 04 */
+.lp-device-stage {
+  min-height: 312px;
+  background: var(--lp-tile-1);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  padding: 28px 36px;
+  gap: 18px;
+}
+
+.lp-device-stage-light {
+  min-height: 312px;
+  background: var(--lp-parchment);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  padding: 28px 36px;
+  gap: 16px;
+}
+
+.lp-hardware-display {
+  width: 340px;
+  max-width: 100%;
+  height: 204px;
+  border-radius: 12px;
+  background: var(--lp-black);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--lp-shadow-hardware);
+}
+
+.lp-hardware-display-off {
+  background: #d8d8dd;
+  border-color: var(--lp-hairline);
+  box-shadow: none;
+}
+
+.lp-hardware-screen {
+  flex: 1;
+  border-radius: 6px;
+  background: var(--lp-tile-3);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  position: relative;
+  overflow: hidden;
+}
+
+.lp-hardware-screen-off {
+  background: var(--lp-canvas);
+  border-color: var(--lp-divider-soft);
+}
+
+.lp-hardware-stand {
+  width: 68px;
+  height: 16px;
+  background: #3a3a3d;
+  margin: 0 auto;
+  border-radius: 0 0 4px 4px;
+}
+
+.lp-hardware-stand-off {
+  background: #c7c7cc;
+}
+
+.lp-hardware-base {
+  width: 116px;
+  height: 4px;
+  background: #525256;
+  margin: 0 auto;
+  border-radius: 99px;
+}
+
+.lp-hardware-base-off {
+  background: #b8b8be;
+}
+
+/* Responsive Data Table (Modern Web Guidance sticky headers + accessible region) */
+.lp-table-region {
+  overflow: auto;
+  max-inline-size: 100%;
+  outline: none;
+}
+
+.lp-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+}
+
+.lp-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.lp-table th {
+  text-align: left;
+  padding: 10px 14px;
+  color: var(--lp-ink-48);
+  font-weight: 600;
+  background: var(--lp-parchment);
+  border-bottom: 1px solid var(--lp-divider-soft);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.lp-table td {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--lp-divider-soft);
+  color: var(--lp-ink-48);
+  background: var(--lp-canvas);
+}
+
+.lp-table tbody tr:hover td {
+  background: var(--lp-pearl);
+}
+
+.lp-table tbody tr[data-selected="true"] td {
+  background: rgba(0, 102, 204, 0.06);
+}
+
+.lp-table td:first-child {
+  color: var(--lp-ink);
+  font-weight: 600;
+}
+
+/* Native <dialog> modal scroll containment per Modern Web Guidance */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

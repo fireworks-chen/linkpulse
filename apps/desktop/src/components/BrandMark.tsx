@@ -22,21 +22,27 @@ export function DeviceOsIcon({
   os,
   active,
   offline,
+  inheritColor = false,
+  className = "w-3.5 h-3.5",
 }: {
   os: DeviceOs;
   active: boolean;
   offline: boolean;
+  inheritColor?: boolean;
+  className?: string;
 }) {
-  const colorClass = offline
-    ? "text-on-surface-variant"
-    : active && os === "windows"
-      ? "text-primary"
-      : "text-on-surface-variant";
+  const colorClass = inheritColor
+    ? ""
+    : offline
+      ? "text-on-surface-variant"
+      : active && os === "windows"
+        ? "text-primary"
+        : "text-on-surface-variant";
 
   if (os === "macos" || os === "ios") {
     return (
       <svg
-        className={`w-3.5 h-3.5 shrink-0 ${colorClass}`}
+        className={`${className} shrink-0 ${colorClass}`.trim()}
         viewBox="0 0 16 16"
         fill="currentColor"
         aria-hidden="true"
@@ -48,7 +54,7 @@ export function DeviceOsIcon({
 
   return (
     <svg
-      className={`w-3.5 h-3.5 shrink-0 ${colorClass}`}
+      className={`${className} shrink-0 ${colorClass}`.trim()}
       viewBox="0 0 16 16"
       fill="currentColor"
       aria-hidden="true"
