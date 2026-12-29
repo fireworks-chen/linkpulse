@@ -10,8 +10,9 @@ use std::sync::{
 };
 
 use crate::{
-    geometry::map_view_point_to_video, keymap::map_macos_key_event, NativePlayerConfig,
-    NativePlayerError, NativeVideoCodec, PlayerControlEvent, PlayerInputEvent,
+    geometry::map_view_point_to_video, keymap::map_macos_key_event, CodecPreference, ColorMode,
+    NativePlayerConfig, NativePlayerError, NativeStreamState, NativeVideoCodec,
+    PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode, ResolutionMode, StreamQualityMode,
 };
 
 const LP_CODEC_H264: u32 = 1;
@@ -26,6 +27,19 @@ const LP_CONTROL_WINDOW_CLOSED: u32 = 5;
 const LP_CONTROL_TOGGLE_VIEW_ONLY: u32 = 6;
 const LP_CONTROL_SEND_CTRL_ALT_DEL: u32 = 7;
 const LP_CONTROL_FIRST_FRAME_PRESENTED: u32 = 8;
+const LP_CONTROL_OPEN_FILE_TRANSFER: u32 = 9;
+const LP_CONTROL_OPEN_TERMINAL: u32 = 10;
+const LP_CONTROL_OPEN_PORT_FORWARDING: u32 = 11;
+
+const LP_STREAM_ACTION_SET_RESOLUTION: u32 = 1;
+const LP_STREAM_ACTION_SET_FPS: u32 = 2;
+const LP_STREAM_ACTION_SET_QUALITY_MODE: u32 = 3;
+const LP_STREAM_ACTION_SET_BITRATE: u32 = 4;
+const LP_STREAM_ACTION_SET_CODEC_PREF: u32 = 5;
+const LP_STREAM_ACTION_SET_COLOR_MODE: u32 = 6;
+const LP_STREAM_ACTION_SET_PRIVACY_MODE: u32 = 7;
+const LP_STREAM_ACTION_SET_HOST_MUTED: u32 = 8;
+const LP_STREAM_ACTION_SET_AUTO_LOCK: u32 = 9;
 
 const LP_SUBMIT_OK: i32 = 0;
 const LP_SUBMIT_NEED_IDR: i32 = -1;
@@ -60,8 +74,34 @@ struct LPRawInputEvent {
     mac_modifiers: u64,
 }
 
+#[repr(C)]
+struct LPStreamStateSnapshot {
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    controller_width: u32,
+    controller_height: u32,
+    host_native_width: u32,
+    host_native_height: u32,
+    resolution_mode: u32,
+    virtual_display: bool,
+    virtual_display_supported: bool,
+    quality_mode: u32,
+    custom_bitrate_enabled: bool,
+    custom_bitrate_kbps: u32,
+    codec: u32,
+    codec_preference: u32,
+    color_mode: u32,
+    privacy_mode: u32,
+    host_muted: bool,
+    auto_lock_on_disconnect: bool,
+    reconfiguring: bool,
+}
+
 type LPInputCallback = extern "C" fn(*mut c_void, *const LPRawInputEvent);
 type LPControlCallback = extern "C" fn(*mut c_void, u32, bool);
+type LPStreamControlCallback = extern "C" fn(*mut c_void, u32, u32, u32, u32, i32, u32);
 type LPFileDropCallback = extern "C" fn(*mut c_void, *const *const c_char, usize);
 type LPDestroyCallback = extern "C" fn(*mut c_void);
 
@@ -80,6 +120,7 @@ struct LPPlayerCreateConfig {
     on_control: LPControlCallback,
     on_file_drop: Option<LPFileDropCallback>,
     on_destroy: LPDestroyCallback,
+    on_stream_control: LPStreamControlCallback,
 }
 
 extern "C" {
@@ -114,6 +155,7 @@ extern "C" {
 
     fn lp_player_set_view_only(handle: *mut LPPlayerHandle, view_only: bool);
     fn lp_player_set_audio_enabled(handle: *mut LPPlayerHandle, enabled: bool);
+    fn lp_player_sync_stream_state(handle: *mut LPPlayerHandle, state: *const LPStreamStateSnapshot);
     fn lp_player_rendered_frame_count(handle: *mut LPPlayerHandle) -> u64;
     fn lp_player_close(handle: *mut LPPlayerHandle);
     fn lp_player_release(handle: *mut LPPlayerHandle);
@@ -121,6 +163,7 @@ extern "C" {
     fn lp_native_abi_version() -> u32;
     fn lp_native_supports_hardware_av1() -> bool;
     fn lp_native_primary_display_refresh_hz() -> u32;
+    fn lp_native_primary_display_resolution(out_width: *mut u32, out_height: *mut u32) -> bool;
     fn lp_native_probe_metal_pipeline(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_converter(err_buf: *mut c_char, err_buf_len: usize) -> i32;
     fn lp_native_probe_audio_opus_decode(
@@ -248,6 +291,9 @@ extern "C" fn on_control_trampoline(user_data: *mut c_void, control_kind: u32, b
                     Some(PlayerControlEvent::FirstFramePresented)
                 }
             }
+            LP_CONTROL_OPEN_FILE_TRANSFER => Some(PlayerControlEvent::OpenFileTransfer),
+            LP_CONTROL_OPEN_TERMINAL => Some(PlayerControlEvent::OpenTerminal),
+            LP_CONTROL_OPEN_PORT_FORWARDING => Some(PlayerControlEvent::OpenPortForwarding),
             _ => None,
         };
         if let Some(ev) = event {
@@ -257,6 +303,61 @@ extern "C" fn on_control_trampoline(user_data: *mut c_void, control_kind: u32, b
             if ev == PlayerControlEvent::WindowClosed || !bridge.closed.load(Ordering::Acquire) {
                 (bridge.on_control)(ev);
             }
+        }
+    });
+}
+
+extern "C" fn on_stream_control_trampoline(
+    user_data: *mut c_void,
+    action: u32,
+    arg1: u32,
+    arg2: u32,
+    arg3: u32,
+    arg4: i32,
+    arg5: u32,
+) {
+    if user_data.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: user_data is an Arc<CallbackBridge> kept alive until on_destroy_trampoline.
+        let bridge = unsafe { &*(user_data as *const CallbackBridge) };
+        if bridge.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let event = match action {
+            LP_STREAM_ACTION_SET_RESOLUTION => Some(PlayerControlEvent::SetResolution {
+                mode: ResolutionMode::from_u32(arg1),
+                width: arg2,
+                height: arg3,
+                virtual_display: if arg4 < 0 { None } else { Some(arg4 != 0) },
+                fps: if arg5 == 0 { None } else { Some(arg5) },
+            }),
+            LP_STREAM_ACTION_SET_FPS => Some(PlayerControlEvent::SetFps(arg1)),
+            LP_STREAM_ACTION_SET_QUALITY_MODE => {
+                Some(PlayerControlEvent::SetQualityMode(StreamQualityMode::from_u32(arg1)))
+            }
+            LP_STREAM_ACTION_SET_BITRATE => Some(PlayerControlEvent::SetBitrate {
+                custom: arg1 != 0,
+                bitrate_kbps: arg2,
+            }),
+            LP_STREAM_ACTION_SET_CODEC_PREF => Some(PlayerControlEvent::SetCodecPreference(
+                CodecPreference::from_u32(arg1),
+            )),
+            LP_STREAM_ACTION_SET_COLOR_MODE => {
+                Some(PlayerControlEvent::SetColorMode(ColorMode::from_u32(arg1)))
+            }
+            LP_STREAM_ACTION_SET_PRIVACY_MODE => Some(PlayerControlEvent::SetPrivacyMode(
+                PrivacyScreenMode::from_u32(arg1),
+            )),
+            LP_STREAM_ACTION_SET_HOST_MUTED => Some(PlayerControlEvent::SetHostMuted(arg1 != 0)),
+            LP_STREAM_ACTION_SET_AUTO_LOCK => {
+                Some(PlayerControlEvent::SetAutoLockOnDisconnect(arg1 != 0))
+            }
+            _ => None,
+        };
+        if let Some(ev) = event {
+            (bridge.on_control)(ev);
         }
     });
 }
@@ -374,6 +475,7 @@ impl MacosPlayerInner {
                 None
             },
             on_destroy: on_destroy_trampoline,
+            on_stream_control: on_stream_control_trampoline,
         };
 
         let mut err_buf = [0 as c_char; 512];
@@ -463,6 +565,36 @@ impl MacosPlayerInner {
         }
     }
 
+    pub(crate) fn sync_stream_state(&self, state: NativeStreamState) {
+        if self.bridge.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let ffi_state = LPStreamStateSnapshot {
+            width: state.width,
+            height: state.height,
+            fps: state.fps,
+            bitrate_kbps: state.bitrate_kbps,
+            controller_width: state.controller_width,
+            controller_height: state.controller_height,
+            host_native_width: state.host_native_width,
+            host_native_height: state.host_native_height,
+            resolution_mode: state.resolution_mode as u32,
+            virtual_display: state.virtual_display,
+            virtual_display_supported: state.virtual_display_supported,
+            quality_mode: state.quality_mode as u32,
+            custom_bitrate_enabled: state.custom_bitrate_enabled,
+            custom_bitrate_kbps: state.custom_bitrate_kbps,
+            codec: codec_to_ffi(state.codec),
+            codec_preference: state.codec_preference as u32,
+            color_mode: state.color_mode as u32,
+            privacy_mode: state.privacy_mode as u32,
+            host_muted: state.host_muted,
+            auto_lock_on_disconnect: state.auto_lock_on_disconnect,
+            reconfiguring: state.reconfiguring,
+        };
+        unsafe { lp_player_sync_stream_state(self.handle, &ffi_state) };
+    }
+
     pub(crate) fn rendered_frame_count(&self) -> Option<u64> {
         Some(unsafe { lp_player_rendered_frame_count(self.handle) })
     }
@@ -498,6 +630,14 @@ pub fn supports_hardware_av1() -> bool {
 pub fn primary_display_refresh_hz() -> Option<u32> {
     let hz = unsafe { lp_native_primary_display_refresh_hz() };
     (15..=480).contains(&hz).then_some(hz)
+}
+
+/// Returns the primary macOS display physical pixel resolution `(width, height)`.
+pub fn primary_display_resolution() -> Option<(u32, u32)> {
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let ok = unsafe { lp_native_primary_display_resolution(&mut w, &mut h) };
+    (ok && w >= 320 && h >= 240).then_some((w, h))
 }
 
 /// Headless verification that Metal device initialization, inline NV12 MSL shader

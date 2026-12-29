@@ -24,8 +24,9 @@ use std::{
 };
 
 use linkpulse_player_native::{
-    active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow, NativeVideoCodec,
-    PlayerControlEvent,
+    active_backend, CodecPreference, ColorMode, NativePlayerConfig, NativePlayerError,
+    NativePlayerWindow, NativeVideoCodec, PlayerControlEvent, PrivacyScreenMode, ResolutionMode,
+    StreamQualityMode,
 };
 use uuid::Uuid;
 
@@ -113,7 +114,7 @@ fn player_control_event_and_native_player_config_contract() {
     assert_send_sync::<NativePlayerConfig>();
     assert_send_sync::<NativePlayerWindow>();
 
-    // Exhaustive variant contract for PlayerControlEvent (locks FirstFramePresented presence).
+    // Exhaustive variant contract for PlayerControlEvent (locks FirstFramePresented, tool launches, & live stream controls).
     let variants = [
         PlayerControlEvent::Disconnect,
         PlayerControlEvent::CycleQuality,
@@ -123,13 +124,34 @@ fn player_control_event_and_native_player_config_contract() {
         PlayerControlEvent::SendCtrlAltDel,
         PlayerControlEvent::FirstFramePresented,
         PlayerControlEvent::WindowClosed,
+        PlayerControlEvent::OpenFileTransfer,
+        PlayerControlEvent::OpenTerminal,
+        PlayerControlEvent::OpenPortForwarding,
+        PlayerControlEvent::SetResolution {
+            mode: ResolutionMode::FollowController,
+            width: 2560,
+            height: 1600,
+            virtual_display: Some(true),
+            fps: Some(120),
+        },
+        PlayerControlEvent::SetFps(120),
+        PlayerControlEvent::SetQualityMode(StreamQualityMode::Original),
+        PlayerControlEvent::SetBitrate {
+            custom: true,
+            bitrate_kbps: 80_000,
+        },
+        PlayerControlEvent::SetCodecPreference(CodecPreference::Hevc),
+        PlayerControlEvent::SetColorMode(ColorMode::Hdr10),
+        PlayerControlEvent::SetPrivacyMode(PrivacyScreenMode::CloseDisplay),
+        PlayerControlEvent::SetHostMuted(true),
+        PlayerControlEvent::SetAutoLockOnDisconnect(true),
     ];
     for (i, a) in variants.iter().enumerate() {
         for (j, b) in variants.iter().enumerate() {
             assert_eq!(i == j, a == b);
         }
     }
-    // Exhaustive match guarantees FirstFramePresented stays part of the public enum contract.
+    // Exhaustive match guarantees FirstFramePresented, tool launchers, & live controls stay part of public contract.
     for ev in variants {
         match ev {
             PlayerControlEvent::Disconnect
@@ -139,7 +161,19 @@ fn player_control_event_and_native_player_config_contract() {
             | PlayerControlEvent::ToggleViewOnly(_)
             | PlayerControlEvent::SendCtrlAltDel
             | PlayerControlEvent::FirstFramePresented
-            | PlayerControlEvent::WindowClosed => {}
+            | PlayerControlEvent::WindowClosed
+            | PlayerControlEvent::OpenFileTransfer
+            | PlayerControlEvent::OpenTerminal
+            | PlayerControlEvent::OpenPortForwarding
+            | PlayerControlEvent::SetResolution { .. }
+            | PlayerControlEvent::SetFps(_)
+            | PlayerControlEvent::SetQualityMode(_)
+            | PlayerControlEvent::SetBitrate { .. }
+            | PlayerControlEvent::SetCodecPreference(_)
+            | PlayerControlEvent::SetColorMode(_)
+            | PlayerControlEvent::SetPrivacyMode(_)
+            | PlayerControlEvent::SetHostMuted(_)
+            | PlayerControlEvent::SetAutoLockOnDisconnect(_) => {}
         }
     }
 
@@ -569,6 +603,18 @@ fn macos_ffi_constants_and_struct_layout_match_across_header_objc_and_rust() {
         ("LP_CONTROL_TOGGLE_VIEW_ONLY", 6),
         ("LP_CONTROL_SEND_CTRL_ALT_DEL", 7),
         ("LP_CONTROL_FIRST_FRAME_PRESENTED", 8),
+        ("LP_CONTROL_OPEN_FILE_TRANSFER", 9),
+        ("LP_CONTROL_OPEN_TERMINAL", 10),
+        ("LP_CONTROL_OPEN_PORT_FORWARDING", 11),
+        ("LP_STREAM_ACTION_SET_RESOLUTION", 1),
+        ("LP_STREAM_ACTION_SET_FPS", 2),
+        ("LP_STREAM_ACTION_SET_QUALITY_MODE", 3),
+        ("LP_STREAM_ACTION_SET_BITRATE", 4),
+        ("LP_STREAM_ACTION_SET_CODEC_PREF", 5),
+        ("LP_STREAM_ACTION_SET_COLOR_MODE", 6),
+        ("LP_STREAM_ACTION_SET_PRIVACY_MODE", 7),
+        ("LP_STREAM_ACTION_SET_HOST_MUTED", 8),
+        ("LP_STREAM_ACTION_SET_AUTO_LOCK", 9),
         ("LP_SUBMIT_OK", 0),
         ("LP_SUBMIT_NEED_IDR", -1),
         ("LP_SUBMIT_INVALID_DATA", -2),
@@ -618,6 +664,7 @@ fn macos_ffi_constants_and_struct_layout_match_across_header_objc_and_rust() {
         "on_control",
         "on_file_drop",
         "on_destroy",
+        "on_stream_control",
     ];
     let mut prev_c = 0usize;
     let mut prev_rs = 0usize;
@@ -720,4 +767,121 @@ fn macos_ffi_constants_and_struct_layout_match_across_header_objc_and_rust() {
             && objc.contains("_onFileDrop = config->on_file_drop;"),
         "macos_player.m must wire on_file_drop through canAcceptFileDrop + emitFileDropPaths:"
     );
+}
+
+// ============================================================================
+// 6. Cross-Platform UU-Style Native Toolbar & Fullscreen Floating Ball Contract
+// ============================================================================
+
+#[test]
+fn uu_native_toolbar_and_fullscreen_floating_ball_cross_platform_contract() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let objc = std::fs::read_to_string(manifest.join("native/macos_player.m"))
+        .expect("native/macos_player.m must exist");
+    let win_hud = std::fs::read_to_string(manifest.join("src/sys_windows/hud_d2d.rs"))
+        .expect("src/sys_windows/hud_d2d.rs must exist");
+    let win_wnd = std::fs::read_to_string(manifest.join("src/sys_windows/window.rs"))
+        .expect("src/sys_windows/window.rs must exist");
+    let win_input = std::fs::read_to_string(manifest.join("src/sys_windows/input_raw.rs"))
+        .expect("src/sys_windows/input_raw.rs must exist");
+
+    // 1. macOS 40pt fused titlebar + popovers + fullscreen edge-snapping 44x44 FloatingBall.
+    for required in [
+        "LP_TITLEBAR_HEIGHT_PT",
+        "LP_FLOATING_BALL_SIZE_PT",
+        "40.0",
+        "44.0",
+        "@interface LPDisplayTabView",
+        "@interface LPConnectStateView",
+        "@interface LPFloatingBallView",
+        "@interface LPTitleBarContainerView",
+        "NSWindowStyleMaskFullSizeContentView",
+        "NSWindowToolbarStyleUnifiedCompact",
+        "toggleSecurityPopover",
+        "toggleVirtualDisplayPopover",
+        "toggleStatsPopover",
+        "LPBitrateSliderMenuView",
+        "防窥模式",
+        "被控静音",
+        "自动锁屏",
+        "跟随当前显示屏",
+        "跟随被控端",
+        "LP_CONTROL_OPEN_FILE_TRANSFER",
+        "LP_CONTROL_OPEN_TERMINAL",
+        "LP_CONTROL_OPEN_PORT_FORWARDING",
+        "全屏状态隐藏悬浮球",
+    ] {
+        assert!(
+            objc.contains(required),
+            "macos_player.m missing UU-parity native chrome element `{required}`"
+        );
+    }
+
+    // 2. Windows 40 DIP fused bar + custom frameless caption controls + popovers + fullscreen FloatingBall.
+    let win_hud_prod = production_source_without_tests(&win_hud);
+    let win_wnd_prod = production_source_without_tests(&win_wnd);
+    let win_input_prod = production_source_without_tests(&win_input);
+    for required in [
+        "pub const UU_TOP_BAR_HEIGHT_DIP: f32 = 40.0;",
+        "pub const FLOATING_BALL_SIZE_DIP: f32 = 44.0;",
+        "SecurityShield",
+        "DisplayTab",
+        "VirtualDisplayToggle",
+        "StatsPopover",
+        "FloatingBall",
+        "WindowMinimize",
+        "WindowMaximize",
+        "WindowClose",
+        "pub struct FloatingBallLayout",
+        "pub struct PopoverLayout",
+        "HudPopoverKind::VirtualDisplay",
+        "PopoverCyclePrivacyMode",
+        "PopoverToggleHostMuted",
+        "PopoverToggleAutoLock",
+        "PopoverVdApply",
+    ] {
+        assert!(
+            win_hud_prod.contains(required),
+            "sys_windows/hud_d2d.rs missing `{required}`"
+        );
+    }
+    for required in [
+        "WM_NCCALCSIZE",
+        "WM_NCHITTEST",
+        "HTCAPTION",
+        "DwmExtendFrameIntoClientArea",
+        "WindowAction::MinimizeWindow",
+        "WindowAction::ToggleMaximizeWindow",
+        "MENU_CMD_TOGGLE_VIRTUAL_DISPLAY",
+        "MENU_CMD_TOGGLE_HIDE_FLOATING_BALL",
+        "MENU_CMD_OPEN_FILE_TRANSFER",
+        "MENU_CMD_OPEN_TERMINAL",
+        "MENU_CMD_OPEN_PORT_FORWARDING",
+        "PlayerControlEvent::OpenFileTransfer",
+        "PlayerControlEvent::OpenTerminal",
+        "PlayerControlEvent::OpenPortForwarding",
+        "WM_APP_TOGGLE_FULLSCREEN",
+        "WM_APP_TOGGLE_FLOATING_BALL",
+    ] {
+        assert!(
+            win_wnd_prod.contains(required),
+            "sys_windows/window.rs missing `{required}`"
+        );
+    }
+    assert!(win_input_prod.contains("pub const WM_APP_TOGGLE_FULLSCREEN"));
+    assert!(win_input_prod.contains("pub const WM_APP_TOGGLE_FLOATING_BALL"));
+
+    // 3. Zero VIP / 会员 / 限免 commercial clutter across both macOS and Windows UI labels.
+    for (name, src) in [
+        ("macos_player.m", objc.as_str()),
+        ("sys_windows/hud_d2d.rs", win_hud_prod),
+        ("sys_windows/window.rs", win_wnd_prod),
+    ] {
+        for forbidden in ["\"VIP", "限免\"", "会员\"", "超级会员", "开通会员"] {
+            assert!(
+                !src.contains(forbidden),
+                "{name} must never contain commercial/VIP label `{forbidden}`"
+            );
+        }
+    }
 }

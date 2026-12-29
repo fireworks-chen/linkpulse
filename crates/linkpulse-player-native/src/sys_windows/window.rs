@@ -30,7 +30,8 @@ use std::time::Instant;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
@@ -39,35 +40,38 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod, TIMERR_NOERROR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_F, VK_MENU, VK_SHIFT,
+    VK_CONTROL, VK_F, VK_G, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMenuItemCount,
-    GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, KillTimer,
-    LoadCursorW, LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW,
+    GetMessageW, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsZoomed,
+    KillTimer, LoadCursorW, LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowLongW,
     SetWindowPlacement, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_HREDRAW,
-    CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, PM_REMOVE,
-    SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_LEFTBUTTON, TPM_RETURNCMD,
+    CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NCCALCSIZE_PARAMS,
+    PM_NOREMOVE, PM_REMOVE, SET_WINDOW_POS_FLAGS, SIZE_MINIMIZED, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_TOPALIGN, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE,
     WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_INPUT, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_VISIBLE, XBUTTON1,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
 };
 
 use crate::geometry::{map_view_point_to_video, MappedVideoPoint};
@@ -75,14 +79,17 @@ use crate::sys_windows::d3d11::{
     D3d11Renderer, DecodedVideoFrame, PresentOutcome, SendD3d11Device,
 };
 use crate::sys_windows::hud_d2d::{
-    compute_top_bar_offset_px, HudButton, HudHoverController, HudLayout, HudRenderState,
+    compute_top_bar_offset_px, FloatingBallLayout, HudButton, HudHoverController, HudLayout,
+    HudPopoverKind, HudRenderState, PopoverLayout, WIN_FPS_PRESETS, WIN_RES_PRESETS,
 };
 use crate::sys_windows::input_raw::{
     is_wm_key_repeat, normalize_wheel_delta, KeyChordAction, Win32InputManager,
-    WM_APP_DRAIN_KEY_HOOK, WM_APP_ESCAPE_CHORD, WM_APP_TOGGLE_MOUSE_LOCK,
+    WM_APP_DRAIN_KEY_HOOK, WM_APP_ESCAPE_CHORD, WM_APP_TOGGLE_FLOATING_BALL,
+    WM_APP_TOGGLE_FULLSCREEN, WM_APP_TOGGLE_MOUSE_LOCK,
 };
 use crate::{
-    NativePlayerConfig, NativePlayerError, PlayerControlEvent, PlayerInputEvent,
+    CodecPreference, ColorMode, NativePlayerConfig, NativePlayerError, NativeStreamState,
+    PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode, ResolutionMode, StreamQualityMode,
     MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_X1, MOUSE_BUTTON_X2,
 };
 
@@ -98,7 +105,7 @@ const CLOCK_TIMER_ID: usize = 2;
 const CLOCK_TIMER_INTERVAL_MS: u32 = 1000; // 1 Hz elapsed duration refresh when overlay is visible
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-// Native Win32 cascading `控制中心` popup menu command IDs (1:1 UU hierarchy, zero VIP/限免 items).
+// Native Win32 cascading `控制中心` popup menu command IDs (1:1 UU/macOS hierarchy, zero VIP/限免 items).
 pub const MENU_CMD_DISPLAY_INFO: u32 = 1001;
 pub const MENU_CMD_CYCLE_QUALITY: u32 = 1002;
 pub const MENU_CMD_TOGGLE_FULLSCREEN: u32 = 1003;
@@ -108,6 +115,25 @@ pub const MENU_CMD_SEND_CTRL_ALT_DEL: u32 = 1006;
 pub const MENU_CMD_TOGGLE_MOUSE_LOCK: u32 = 1007;
 pub const MENU_CMD_TOGGLE_SHOW_STATS: u32 = 1008;
 pub const MENU_CMD_DISCONNECT: u32 = 1009;
+pub const MENU_CMD_TOGGLE_VIRTUAL_DISPLAY: u32 = 1010;
+pub const MENU_CMD_TOGGLE_HIDE_FLOATING_BALL: u32 = 1011;
+pub const MENU_CMD_OPEN_FILE_TRANSFER: u32 = 1012;
+pub const MENU_CMD_OPEN_TERMINAL: u32 = 1013;
+pub const MENU_CMD_OPEN_PORT_FORWARDING: u32 = 1014;
+pub const MENU_CMD_RES_FOLLOW_CONTROLLER: u32 = 1020;
+pub const MENU_CMD_RES_FOLLOW_HOST: u32 = 1021;
+pub const MENU_CMD_RES_CUSTOM_BASE: u32 = 1030; // + 0..WIN_RES_PRESETS.len()
+pub const MENU_CMD_QUALITY_BASE: u32 = 1050; // + 0..=5 (Auto..Original)
+pub const MENU_CMD_BITRATE_DISABLE_CUSTOM: u32 = 1060;
+pub const MENU_CMD_BITRATE_MBPS_BASE: u32 = 1061; // + 0..WIN_BITRATE_PRESETS_MBPS.len()
+pub const MENU_CMD_FPS_BASE: u32 = 1080; // + 0..WIN_FPS_PRESETS.len()
+pub const MENU_CMD_COLOR_BASE: u32 = 1090; // + 0..=2 (420 / 444 / HDR10)
+pub const MENU_CMD_CODEC_BASE: u32 = 1100; // + 0..=3 (Auto / H264 / HEVC / AV1)
+pub const MENU_CMD_PRIVACY_BASE: u32 = 1110; // + 0..=2 (Off / Blank / CloseDisplay)
+pub const MENU_CMD_TOGGLE_HOST_MUTED: u32 = 1120;
+pub const MENU_CMD_TOGGLE_AUTO_LOCK: u32 = 1121;
+
+pub const WIN_BITRATE_PRESETS_MBPS: &[u32] = &[5, 10, 20, 35, 50, 80, 100, 120, 150];
 
 /// Actionable commands returned from the native Win32 cascading `控制中心` popup menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,13 +145,34 @@ pub enum ControlCenterCommand {
     SendCtrlAltDel,
     ToggleMouseLock,
     ToggleShowStats,
+    ToggleVirtualDisplay,
+    ToggleHideFloatingBall,
+    OpenFileTransfer,
+    OpenTerminal,
+    OpenPortForwarding,
     Disconnect,
+    SetResolution {
+        mode: ResolutionMode,
+        width: u32,
+        height: u32,
+    },
+    SetQualityMode(StreamQualityMode),
+    SetBitrate {
+        custom: bool,
+        bitrate_kbps: u32,
+    },
+    SetFps(u32),
+    SetColorMode(ColorMode),
+    SetCodecPreference(CodecPreference),
+    SetPrivacyMode(PrivacyScreenMode),
+    ToggleHostMuted,
+    ToggleAutoLock,
 }
 
 impl ControlCenterCommand {
     /// Maps a Win32 `TrackPopupMenuEx(TPM_RETURNCMD)` command ID to its typed action.
     /// Returns `None` for cancelled menus (`0`), display-info readouts, or unknown IDs.
-    pub const fn from_menu_id(cmd_id: u32) -> Option<Self> {
+    pub fn from_menu_id(cmd_id: u32) -> Option<Self> {
         match cmd_id {
             MENU_CMD_CYCLE_QUALITY => Some(Self::CycleQuality),
             MENU_CMD_TOGGLE_FULLSCREEN => Some(Self::ToggleFullscreen),
@@ -134,7 +181,70 @@ impl ControlCenterCommand {
             MENU_CMD_SEND_CTRL_ALT_DEL => Some(Self::SendCtrlAltDel),
             MENU_CMD_TOGGLE_MOUSE_LOCK => Some(Self::ToggleMouseLock),
             MENU_CMD_TOGGLE_SHOW_STATS => Some(Self::ToggleShowStats),
+            MENU_CMD_TOGGLE_VIRTUAL_DISPLAY => Some(Self::ToggleVirtualDisplay),
+            MENU_CMD_TOGGLE_HIDE_FLOATING_BALL => Some(Self::ToggleHideFloatingBall),
+            MENU_CMD_OPEN_FILE_TRANSFER => Some(Self::OpenFileTransfer),
+            MENU_CMD_OPEN_TERMINAL => Some(Self::OpenTerminal),
+            MENU_CMD_OPEN_PORT_FORWARDING => Some(Self::OpenPortForwarding),
             MENU_CMD_DISCONNECT => Some(Self::Disconnect),
+            MENU_CMD_RES_FOLLOW_CONTROLLER => Some(Self::SetResolution {
+                mode: ResolutionMode::FollowController,
+                width: 0,
+                height: 0,
+            }),
+            MENU_CMD_RES_FOLLOW_HOST => Some(Self::SetResolution {
+                mode: ResolutionMode::FollowHost,
+                width: 0,
+                height: 0,
+            }),
+            MENU_CMD_BITRATE_DISABLE_CUSTOM => Some(Self::SetBitrate {
+                custom: false,
+                bitrate_kbps: 0,
+            }),
+            MENU_CMD_TOGGLE_HOST_MUTED => Some(Self::ToggleHostMuted),
+            MENU_CMD_TOGGLE_AUTO_LOCK => Some(Self::ToggleAutoLock),
+            id if id >= MENU_CMD_RES_CUSTOM_BASE
+                && ((id - MENU_CMD_RES_CUSTOM_BASE) as usize) < WIN_RES_PRESETS.len() =>
+            {
+                let (w, h, _) = WIN_RES_PRESETS[(id - MENU_CMD_RES_CUSTOM_BASE) as usize];
+                Some(Self::SetResolution {
+                    mode: ResolutionMode::Custom,
+                    width: w,
+                    height: h,
+                })
+            }
+            id if (MENU_CMD_QUALITY_BASE..=MENU_CMD_QUALITY_BASE + 5).contains(&id) => {
+                Some(Self::SetQualityMode(StreamQualityMode::from_u32(
+                    id - MENU_CMD_QUALITY_BASE,
+                )))
+            }
+            id if id >= MENU_CMD_BITRATE_MBPS_BASE
+                && ((id - MENU_CMD_BITRATE_MBPS_BASE) as usize)
+                    < WIN_BITRATE_PRESETS_MBPS.len() =>
+            {
+                let mbps = WIN_BITRATE_PRESETS_MBPS[(id - MENU_CMD_BITRATE_MBPS_BASE) as usize];
+                Some(Self::SetBitrate {
+                    custom: true,
+                    bitrate_kbps: mbps * 1000,
+                })
+            }
+            id if id >= MENU_CMD_FPS_BASE
+                && ((id - MENU_CMD_FPS_BASE) as usize) < WIN_FPS_PRESETS.len() =>
+            {
+                let hz = WIN_FPS_PRESETS[(id - MENU_CMD_FPS_BASE) as usize];
+                Some(Self::SetFps(hz))
+            }
+            id if (MENU_CMD_COLOR_BASE..=MENU_CMD_COLOR_BASE + 2).contains(&id) => {
+                Some(Self::SetColorMode(ColorMode::from_u32(
+                    id - MENU_CMD_COLOR_BASE,
+                )))
+            }
+            id if (MENU_CMD_CODEC_BASE..=MENU_CMD_CODEC_BASE + 3).contains(&id) => Some(
+                Self::SetCodecPreference(CodecPreference::from_u32(id - MENU_CMD_CODEC_BASE)),
+            ),
+            id if (MENU_CMD_PRIVACY_BASE..=MENU_CMD_PRIVACY_BASE + 2).contains(&id) => Some(
+                Self::SetPrivacyMode(PrivacyScreenMode::from_u32(id - MENU_CMD_PRIVACY_BASE)),
+            ),
             _ => None,
         }
     }
@@ -145,17 +255,35 @@ impl ControlCenterCommand {
 pub struct ControlCenterMenuSnapshot {
     pub anchor_screen_x: i32,
     pub anchor_screen_y: i32,
+    pub align_left: bool,
     pub video_width: u32,
     pub video_height: u32,
+    pub target_fps: u32,
+    pub bitrate_kbps: u32,
+    pub controller_width: u32,
+    pub controller_height: u32,
+    pub host_native_width: u32,
+    pub host_native_height: u32,
+    pub resolution_mode: ResolutionMode,
+    pub quality_mode: StreamQualityMode,
+    pub custom_bitrate_enabled: bool,
+    pub custom_bitrate_kbps: u32,
+    pub color_mode: ColorMode,
+    pub codec_preference: CodecPreference,
+    pub privacy_mode: PrivacyScreenMode,
+    pub host_muted: bool,
+    pub auto_lock_on_disconnect: bool,
     pub audio_enabled: bool,
     pub view_only: bool,
+    pub virtual_display: bool,
     pub fullscreen: bool,
+    pub hide_floating_ball_in_fullscreen: bool,
     pub mouse_locked: bool,
     pub show_stats: bool,
 }
 
 /// Declarative menu item tree used to build the native Win32 cascading `控制中心` popup menu
-/// (also directly unit-tested to enforce 1:1 UU hierarchy and zero VIP/限免 clutter).
+/// (also directly unit-tested to enforce 1:1 UU/macOS hierarchy and zero VIP/限免 clutter).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCenterMenuItem {
     Command {
@@ -170,55 +298,246 @@ pub enum ControlCenterMenuItem {
     Separator,
 }
 
-/// Builds the exact 1:1 UU cascading `控制中心` menu hierarchy with zero VIP/限免 items.
+/// Builds the exact 1:1 UU/macOS cascading `控制中心` menu hierarchy with zero VIP/限免 items.
 pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<ControlCenterMenuItem> {
     let resolution_label = if snap.video_width > 0 && snap.video_height > 0 {
         format!("{}×{}", snap.video_width, snap.video_height)
     } else {
         "自动分辨率".to_string()
     };
+    let display_root_label = if snap.virtual_display {
+        format!("虚拟屏 ({resolution_label})")
+    } else {
+        format!("显示屏 1 ({resolution_label})")
+    };
     let fullscreen_root_label = if snap.fullscreen {
         "退出全屏\tCtrl+Alt+F"
     } else {
-        "全屏\tCtrl+Alt+F"
+        "进入全屏\tCtrl+Alt+F"
     };
+
+    let other_res_children: Vec<ControlCenterMenuItem> = WIN_RES_PRESETS
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h, lbl))| ControlCenterMenuItem::Command {
+            id: MENU_CMD_RES_CUSTOM_BASE + i as u32,
+            label: lbl.to_string(),
+            checked: snap.resolution_mode == ResolutionMode::Custom
+                && snap.video_width == w
+                && snap.video_height == h,
+        })
+        .collect();
+
+    let qual_presets: &[(StreamQualityMode, &str)] = &[
+        (StreamQualityMode::Auto, "自动"),
+        (StreamQualityMode::Smooth, "省流 (8 Mbps)"),
+        (StreamQualityMode::Hd, "高清 (15 Mbps)"),
+        (StreamQualityMode::UltraHd, "超清 (35 Mbps)"),
+        (StreamQualityMode::Bluray, "蓝光 (60 Mbps)"),
+        (StreamQualityMode::Original, "原画 (90 Mbps)"),
+    ];
+    let mut qual_children: Vec<ControlCenterMenuItem> = qual_presets
+        .iter()
+        .map(|&(mode, lbl)| ControlCenterMenuItem::Command {
+            id: MENU_CMD_QUALITY_BASE + mode as u32,
+            label: lbl.to_string(),
+            checked: !snap.custom_bitrate_enabled && snap.quality_mode == mode,
+        })
+        .collect();
+
+    let cur_custom_mbps = (snap.custom_bitrate_kbps + 500) / 1000;
+    let mut bitrate_children: Vec<ControlCenterMenuItem> = WIN_BITRATE_PRESETS_MBPS
+        .iter()
+        .enumerate()
+        .map(|(i, &mbps)| ControlCenterMenuItem::Command {
+            id: MENU_CMD_BITRATE_MBPS_BASE + i as u32,
+            label: format!("{mbps} Mbps"),
+            checked: snap.custom_bitrate_enabled && cur_custom_mbps == mbps,
+        })
+        .collect();
+    bitrate_children.push(ControlCenterMenuItem::Separator);
+    bitrate_children.push(ControlCenterMenuItem::Command {
+        id: MENU_CMD_BITRATE_DISABLE_CUSTOM,
+        label: "关闭自定义码率（恢复画质预设）".to_string(),
+        checked: !snap.custom_bitrate_enabled,
+    });
+
+    let fps_children: Vec<ControlCenterMenuItem> = WIN_FPS_PRESETS
+        .iter()
+        .enumerate()
+        .map(|(i, &hz)| ControlCenterMenuItem::Command {
+            id: MENU_CMD_FPS_BASE + i as u32,
+            label: if hz == 60 {
+                "60 帧 (推荐)".to_string()
+            } else {
+                format!("{hz} 帧")
+            },
+            checked: snap.target_fps == hz,
+        })
+        .collect();
+
+    let color_children = vec![
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_COLOR_BASE,
+            label: "常规色彩 (4:2:0)".to_string(),
+            checked: snap.color_mode == ColorMode::Standard420,
+        },
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_COLOR_BASE + 1,
+            label: "真彩 (4:4:4)".to_string(),
+            checked: snap.color_mode == ColorMode::TrueColor444,
+        },
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_COLOR_BASE + 2,
+            label: "HDR (10-bit)".to_string(),
+            checked: snap.color_mode == ColorMode::Hdr10,
+        },
+    ];
+
+    let codec_children = vec![
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_CODEC_BASE,
+            label: "自动协商 (推荐)".to_string(),
+            checked: snap.codec_preference == CodecPreference::Auto,
+        },
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_CODEC_BASE + 1,
+            label: "H.264".to_string(),
+            checked: snap.codec_preference == CodecPreference::H264,
+        },
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_CODEC_BASE + 2,
+            label: "H.265 (HEVC)".to_string(),
+            checked: snap.codec_preference == CodecPreference::Hevc,
+        },
+        ControlCenterMenuItem::Command {
+            id: MENU_CMD_CODEC_BASE + 3,
+            label: "AV1".to_string(),
+            checked: snap.codec_preference == CodecPreference::Av1,
+        },
+    ];
+
+    qual_children.push(ControlCenterMenuItem::Separator);
+    qual_children.push(ControlCenterMenuItem::Submenu {
+        label: if snap.custom_bitrate_enabled {
+            format!("自定义码率 ({cur_custom_mbps} Mbps)")
+        } else {
+            "自定义码率".to_string()
+        },
+        children: bitrate_children,
+    });
+    qual_children.push(ControlCenterMenuItem::Submenu {
+        label: format!("帧率上限 ({} 帧)", snap.target_fps),
+        children: fps_children,
+    });
+    qual_children.push(ControlCenterMenuItem::Submenu {
+        label: "色彩模式".to_string(),
+        children: color_children,
+    });
+    qual_children.push(ControlCenterMenuItem::Submenu {
+        label: "编码格式".to_string(),
+        children: codec_children,
+    });
 
     vec![
         ControlCenterMenuItem::Submenu {
-            label: "显示屏 1".to_string(),
-            children: vec![ControlCenterMenuItem::Command {
-                id: MENU_CMD_DISPLAY_INFO,
-                label: resolution_label,
-                checked: true,
-            }],
+            label: display_root_label,
+            children: vec![
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_RES_FOLLOW_CONTROLLER,
+                    label: format!(
+                        "跟随当前显示屏 ({}×{})",
+                        snap.controller_width, snap.controller_height
+                    ),
+                    checked: snap.resolution_mode == ResolutionMode::FollowController,
+                },
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_RES_FOLLOW_HOST,
+                    label: format!(
+                        "跟随被控端 ({}×{})",
+                        snap.host_native_width, snap.host_native_height
+                    ),
+                    checked: snap.resolution_mode == ResolutionMode::FollowHost,
+                },
+                ControlCenterMenuItem::Submenu {
+                    label: "其他分辨率".to_string(),
+                    children: other_res_children,
+                },
+                ControlCenterMenuItem::Separator,
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_TOGGLE_VIRTUAL_DISPLAY,
+                    label: if snap.virtual_display {
+                        "关闭虚拟屏（切回物理屏）".to_string()
+                    } else {
+                        "切换至独立虚拟屏".to_string()
+                    },
+                    checked: snap.virtual_display,
+                },
+            ],
         },
         ControlCenterMenuItem::Submenu {
             label: "画质".to_string(),
-            children: vec![ControlCenterMenuItem::Command {
-                id: MENU_CMD_CYCLE_QUALITY,
-                label: "切换画质预设".to_string(),
-                checked: false,
-            }],
+            children: qual_children,
         },
         ControlCenterMenuItem::Submenu {
             label: "窗口".to_string(),
-            children: vec![ControlCenterMenuItem::Command {
-                id: MENU_CMD_TOGGLE_FULLSCREEN,
-                label: "全屏 / 窗口化\tCtrl+Alt+F".to_string(),
-                checked: snap.fullscreen,
-            }],
+            children: vec![
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_TOGGLE_FULLSCREEN,
+                    label: "全屏 / 窗口化\tCtrl+Alt+F".to_string(),
+                    checked: snap.fullscreen,
+                },
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_TOGGLE_HIDE_FLOATING_BALL,
+                    label: "全屏状态隐藏悬浮球\tCtrl+Alt+G".to_string(),
+                    checked: snap.hide_floating_ball_in_fullscreen,
+                },
+            ],
         },
         ControlCenterMenuItem::Submenu {
             label: "声音".to_string(),
-            children: vec![ControlCenterMenuItem::Command {
-                id: MENU_CMD_TOGGLE_AUDIO,
-                label: "开启远端声音".to_string(),
-                checked: snap.audio_enabled,
-            }],
+            children: vec![
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_TOGGLE_AUDIO,
+                    label: "本机播放被控端声音".to_string(),
+                    checked: snap.audio_enabled,
+                },
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_TOGGLE_HOST_MUTED,
+                    label: "被控端静音（禁止被控端外放）".to_string(),
+                    checked: snap.host_muted,
+                },
+            ],
         },
         ControlCenterMenuItem::Submenu {
             label: "安全".to_string(),
             children: vec![
+                ControlCenterMenuItem::Submenu {
+                    label: "防窥模式".to_string(),
+                    children: vec![
+                        ControlCenterMenuItem::Command {
+                            id: MENU_CMD_PRIVACY_BASE,
+                            label: "不启用".to_string(),
+                            checked: snap.privacy_mode == PrivacyScreenMode::Off,
+                        },
+                        ControlCenterMenuItem::Command {
+                            id: MENU_CMD_PRIVACY_BASE + 1,
+                            label: "黑屏防护".to_string(),
+                            checked: snap.privacy_mode == PrivacyScreenMode::BlankScreen,
+                        },
+                        ControlCenterMenuItem::Command {
+                            id: MENU_CMD_PRIVACY_BASE + 2,
+                            label: "关闭显示屏".to_string(),
+                            checked: snap.privacy_mode == PrivacyScreenMode::CloseDisplay,
+                        },
+                    ],
+                },
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_TOGGLE_AUTO_LOCK,
+                    label: "结束远程自动锁屏".to_string(),
+                    checked: snap.auto_lock_on_disconnect,
+                },
+                ControlCenterMenuItem::Separator,
                 ControlCenterMenuItem::Command {
                     id: MENU_CMD_TOGGLE_VIEW_ONLY,
                     label: "仅观看模式".to_string(),
@@ -240,10 +559,30 @@ pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<C
             }],
         },
         ControlCenterMenuItem::Submenu {
+            label: "工具".to_string(),
+            children: vec![
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_OPEN_FILE_TRANSFER,
+                    label: "文件传输".to_string(),
+                    checked: false,
+                },
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_OPEN_TERMINAL,
+                    label: "远程终端".to_string(),
+                    checked: false,
+                },
+                ControlCenterMenuItem::Command {
+                    id: MENU_CMD_OPEN_PORT_FORWARDING,
+                    label: "端口映射".to_string(),
+                    checked: false,
+                },
+            ],
+        },
+        ControlCenterMenuItem::Submenu {
             label: "更多".to_string(),
             children: vec![ControlCenterMenuItem::Command {
                 id: MENU_CMD_TOGGLE_SHOW_STATS,
-                label: "显示网络状态".to_string(),
+                label: "常驻显示网络状态".to_string(),
                 checked: snap.show_stats,
             }],
         },
@@ -347,7 +686,12 @@ unsafe fn open_native_control_center_menu(hwnd: HWND, snap: ControlCenterMenuSna
     }
 
     let _ = SetForegroundWindow(hwnd);
-    let flags = (TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON).0;
+    let align_flag = if snap.align_left {
+        TPM_LEFTALIGN
+    } else {
+        TPM_RIGHTALIGN
+    };
+    let flags = (TPM_RETURNCMD | align_flag | TPM_TOPALIGN | TPM_LEFTBUTTON).0;
     let selected = TrackPopupMenuEx(
         root.handle(),
         flags,
@@ -416,6 +760,20 @@ pub fn primary_display_refresh_hz() -> Option<u32> {
     let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
     if ok.as_bool() && (15..=480).contains(&dm.dmDisplayFrequency) {
         Some(dm.dmDisplayFrequency)
+    } else {
+        None
+    }
+}
+
+/// Returns the primary Windows display's physical pixel resolution `(width, height)`.
+pub fn primary_display_resolution() -> Option<(u32, u32)> {
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+    if ok.as_bool() && dm.dmPelsWidth >= 320 && dm.dmPelsHeight >= 240 {
+        Some((dm.dmPelsWidth, dm.dmPelsHeight))
     } else {
         None
     }
@@ -795,6 +1153,7 @@ impl Drop for WmDropFilesTarget {
 pub(crate) struct SharedWindowState {
     pub closed: AtomicBool,
     pub view_only: AtomicBool,
+    pub virtual_display: AtomicBool,
     pub audio_enabled: AtomicBool,
     pub present_pending: AtomicBool,
     pub video_width: AtomicU32,
@@ -806,6 +1165,7 @@ pub(crate) struct SharedWindowState {
     pub device_generation: AtomicU64,
     pub active_device: Mutex<Option<SendD3d11Device>>,
     pub latest_frame: Mutex<Option<DecodedVideoFrame>>,
+    pub stream_state: Mutex<Option<NativeStreamState>>,
     pub on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync>,
     pub on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync>,
     pub on_file_drop: Option<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
@@ -818,6 +1178,7 @@ impl SharedWindowState {
         Self {
             closed: AtomicBool::new(false),
             view_only: AtomicBool::new(config.view_only),
+            virtual_display: AtomicBool::new(config.virtual_display),
             audio_enabled: AtomicBool::new(true),
             present_pending: AtomicBool::new(false),
             video_width: AtomicU32::new(config.width),
@@ -829,6 +1190,7 @@ impl SharedWindowState {
             device_generation: AtomicU64::new(0),
             active_device: Mutex::new(None),
             latest_frame: Mutex::new(None),
+            stream_state: Mutex::new(None),
             on_input: config.on_input,
             on_control: config.on_control,
             on_file_drop: config.on_file_drop,
@@ -882,6 +1244,8 @@ enum CaptureAction {
 enum WindowAction {
     None,
     DestroyWindow,
+    MinimizeWindow,
+    ToggleMaximizeWindow,
     SetWindowPos {
         rect: RECT,
         flags: SET_WINDOW_POS_FLAGS,
@@ -974,17 +1338,31 @@ struct WindowRuntime {
     focused: bool,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
+    ball_drag_start_dip: Option<(f32, f32)>,
+    ball_origin_at_drag_start: Option<(f32, f32)>,
+    ball_did_drag: bool,
 }
 
 impl WindowRuntime {
     #[inline]
     fn is_bar_docked(&self) -> bool {
-        !self.fullscreen && !self.input.is_mouse_locked()
+        !self.fullscreen
+    }
+
+    #[inline]
+    fn is_floating_ball_visible(&self) -> bool {
+        if !self.fullscreen {
+            return false;
+        }
+        if self.hud_state.menu_open || self.hud_state.floating_ball_dragging {
+            return true;
+        }
+        !self.hud_state.hide_floating_ball_in_fullscreen && self.hud_hover.is_visible()
     }
 
     #[inline]
     fn is_bar_visible(&self) -> bool {
-        self.is_bar_docked() || self.hud_state.menu_open || self.hud_hover.is_visible()
+        self.is_bar_docked()
     }
 
     #[inline]
@@ -997,13 +1375,24 @@ impl WindowRuntime {
     }
 
     fn sync_hud_state_from_shared(&mut self) {
+        if let Ok(guard) = self.shared.stream_state.lock() {
+            if let Some(s) = *guard {
+                self.hud_state.apply_stream_state(s);
+            }
+        }
         self.hud_state.rtt_ms = self.shared.rtt_ms.load(Ordering::Acquire);
         self.hud_state.fps = self.shared.fps.load(Ordering::Acquire);
-        self.hud_state.video_width = self.shared.video_width.load(Ordering::Acquire);
-        self.hud_state.video_height = self.shared.video_height.load(Ordering::Acquire);
+        let vw = self.shared.video_width.load(Ordering::Acquire);
+        let vh = self.shared.video_height.load(Ordering::Acquire);
+        if vw > 0 && vh > 0 {
+            self.hud_state.video_width = vw;
+            self.hud_state.video_height = vh;
+        }
         self.hud_state.audio_enabled = self.shared.audio_enabled.load(Ordering::Acquire);
         self.hud_state.view_only = self.shared.view_only.load(Ordering::Acquire);
+        self.hud_state.virtual_display = self.shared.virtual_display.load(Ordering::Acquire);
         self.hud_state.fullscreen = self.fullscreen;
+        self.hud_state.maximized = !self.fullscreen && unsafe { IsZoomed(self.hwnd).as_bool() };
         self.hud_state.mouse_locked = self.input.is_mouse_locked();
         self.hud_state.opacity = self.hud_hover.opacity();
         self.hud_state.elapsed_secs = self.session_started_at.elapsed().as_secs();
@@ -1023,8 +1412,10 @@ impl WindowRuntime {
     }
 
     fn ensure_hud_timer(&mut self) {
-        let should_run_anim =
-            !self.is_bar_docked() && !self.hud_state.menu_open && self.hud_hover.needs_timer();
+        let should_run_anim = self.fullscreen
+            && !self.hud_state.menu_open
+            && !self.hud_state.floating_ball_dragging
+            && self.hud_hover.needs_timer();
         if should_run_anim && !self.hud_timer_active {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), HUD_TIMER_ID, HUD_TIMER_INTERVAL_MS, None);
@@ -1137,7 +1528,14 @@ impl WindowRuntime {
                         | WS_POPUP.0
                         | WS_VISIBLE.0) as i32;
                     self.fullscreen = true;
-                    self.hud_hover.nudge_reveal(1.5);
+                    self.hud_state.active_popover = HudPopoverKind::None;
+                    self.hud_state.floating_ball_dragging = false;
+                    self.hud_state.floating_ball_drag_pos = None;
+                    if !self.hud_state.hide_floating_ball_in_fullscreen {
+                        self.hud_hover.nudge_reveal(2.4);
+                    } else {
+                        self.hud_hover.reset_collapsed();
+                    }
                     self.ensure_hud_timer();
                     return WindowAction::EnterFullscreen {
                         new_style,
@@ -1147,9 +1545,10 @@ impl WindowRuntime {
                 WindowAction::None
             } else {
                 self.fullscreen = false;
-                if !self.input.is_mouse_locked() {
-                    self.hud_hover.reset_collapsed();
-                }
+                self.hud_state.active_popover = HudPopoverKind::None;
+                self.hud_state.floating_ball_dragging = false;
+                self.hud_state.floating_ball_drag_pos = None;
+                self.hud_hover.reset_collapsed();
                 self.ensure_hud_timer();
                 WindowAction::ExitFullscreen {
                     saved_style: self.saved_style,
@@ -1242,19 +1641,54 @@ impl WindowRuntime {
         }
     }
 
-    fn prepare_open_control_center_menu(&mut self) -> WindowAction {
+    fn prepare_open_control_center_menu(&mut self, anchor_tab: bool) -> WindowAction {
         let safe_dpi = self.dpi.max(96) as f32;
         let dip_w = self.client_width as f32 * 96.0 / safe_dpi;
-        let layout = HudLayout::compute(dip_w, self.input.is_mouse_locked());
+        let dip_h = self.client_height as f32 * 96.0 / safe_dpi;
         let px_per_dip = safe_dpi / 96.0;
+
+        let (anchor_dip_x, anchor_dip_y, align_left) = if self.fullscreen {
+            let fb = FloatingBallLayout::compute(
+                dip_w,
+                dip_h,
+                self.hud_state.floating_ball_edge,
+                self.hud_state.floating_ball_percent,
+                self.hud_state.floating_ball_drag_pos,
+            );
+            match self.hud_state.floating_ball_edge {
+                crate::sys_windows::hud_d2d::FloatingBallEdge::Left => {
+                    (fb.ball.right + 4.0, fb.ball.top, true)
+                }
+                crate::sys_windows::hud_d2d::FloatingBallEdge::Right => {
+                    (fb.ball.left - 4.0, fb.ball.top, false)
+                }
+                crate::sys_windows::hud_d2d::FloatingBallEdge::Top => {
+                    let left_side = (fb.ball.left + fb.ball.right) * 0.5 < dip_w * 0.5;
+                    if left_side {
+                        (fb.ball.left, fb.ball.bottom + 6.0, true)
+                    } else {
+                        (fb.ball.right, fb.ball.bottom + 6.0, false)
+                    }
+                }
+            }
+        } else {
+            let layout = HudLayout::compute(dip_w, self.input.is_mouse_locked());
+            if anchor_tab && !layout.display_tab_rect.is_empty() {
+                (layout.display_tab_rect.left, layout.display_tab_rect.bottom + 4.0, true)
+            } else {
+                (layout.control_center_btn.right, layout.control_center_btn.bottom + 4.0, false)
+            }
+        };
+
         let mut anchor = POINT {
-            x: (layout.control_center_btn.right * px_per_dip).round() as i32,
-            y: ((layout.control_center_btn.bottom + 4.0) * px_per_dip).round() as i32,
+            x: (anchor_dip_x * px_per_dip).round() as i32,
+            y: (anchor_dip_y * px_per_dip).round() as i32,
         };
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut anchor);
         }
 
+        self.hud_state.active_popover = HudPopoverKind::None;
         self.hud_state.menu_open = true;
         // Temporarily suspend WH_KEYBOARD_LL so Up/Down/Enter/Esc navigate the native Win32 menu.
         self.sync_hook_state();
@@ -1264,14 +1698,46 @@ impl WindowRuntime {
         WindowAction::OpenControlCenterMenu(ControlCenterMenuSnapshot {
             anchor_screen_x: anchor.x,
             anchor_screen_y: anchor.y,
+            align_left,
             video_width: self.shared.video_width.load(Ordering::Acquire),
             video_height: self.shared.video_height.load(Ordering::Acquire),
+            target_fps: self.hud_state.target_fps,
+            bitrate_kbps: self.hud_state.bitrate_kbps,
+            controller_width: self.hud_state.controller_width,
+            controller_height: self.hud_state.controller_height,
+            host_native_width: self.hud_state.host_native_width,
+            host_native_height: self.hud_state.host_native_height,
+            resolution_mode: self.hud_state.resolution_mode,
+            quality_mode: self.hud_state.quality_mode,
+            custom_bitrate_enabled: self.hud_state.custom_bitrate_enabled,
+            custom_bitrate_kbps: self.hud_state.custom_bitrate_kbps,
+            color_mode: self.hud_state.color_mode,
+            codec_preference: self.hud_state.codec_preference,
+            privacy_mode: self.hud_state.privacy_mode,
+            host_muted: self.hud_state.host_muted,
+            auto_lock_on_disconnect: self.hud_state.auto_lock_on_disconnect,
             audio_enabled: self.shared.audio_enabled.load(Ordering::Acquire),
             view_only: self.shared.view_only.load(Ordering::Acquire),
+            virtual_display: self.shared.virtual_display.load(Ordering::Acquire),
             fullscreen: self.fullscreen,
+            hide_floating_ball_in_fullscreen: self.hud_state.hide_floating_ball_in_fullscreen,
             mouse_locked: self.input.is_mouse_locked(),
             show_stats: self.hud_state.show_stats,
         })
+    }
+
+    fn toggle_hide_floating_ball_in_fullscreen(&mut self) {
+        self.hud_state.hide_floating_ball_in_fullscreen =
+            !self.hud_state.hide_floating_ball_in_fullscreen;
+        if self.fullscreen {
+            if self.hud_state.hide_floating_ball_in_fullscreen {
+                self.hud_hover.reset_collapsed();
+            } else {
+                self.hud_hover.nudge_reveal(2.4);
+            }
+            self.ensure_hud_timer();
+            self.mark_hud_dirty_and_schedule();
+        }
     }
 
     fn apply_control_center_command(&mut self, cmd: ControlCenterCommand) -> PostActions {
@@ -1299,14 +1765,222 @@ impl WindowRuntime {
                 self.mark_hud_dirty_and_schedule();
                 PostActions::none()
             }
+            ControlCenterCommand::ToggleVirtualDisplay => {
+                let next = !self.shared.virtual_display.load(Ordering::Acquire);
+                self.shared.virtual_display.store(next, Ordering::Release);
+                self.hud_state.virtual_display = next;
+                self.shared
+                    .emit_control(PlayerControlEvent::ToggleVirtualDisplay(next));
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            ControlCenterCommand::SetResolution {
+                mode,
+                width,
+                height,
+            } => {
+                self.shared.emit_control(PlayerControlEvent::SetResolution {
+                    mode,
+                    width,
+                    height,
+                    virtual_display: None,
+                    fps: None,
+                });
+                PostActions::none()
+            }
+            ControlCenterCommand::SetQualityMode(mode) => {
+                self.shared
+                    .emit_control(PlayerControlEvent::SetQualityMode(mode));
+                PostActions::none()
+            }
+            ControlCenterCommand::SetBitrate {
+                custom,
+                bitrate_kbps,
+            } => {
+                self.shared.emit_control(PlayerControlEvent::SetBitrate {
+                    custom,
+                    bitrate_kbps,
+                });
+                PostActions::none()
+            }
+            ControlCenterCommand::SetFps(hz) => {
+                self.shared.emit_control(PlayerControlEvent::SetFps(hz));
+                PostActions::none()
+            }
+            ControlCenterCommand::SetColorMode(mode) => {
+                self.shared
+                    .emit_control(PlayerControlEvent::SetColorMode(mode));
+                PostActions::none()
+            }
+            ControlCenterCommand::SetCodecPreference(pref) => {
+                self.shared
+                    .emit_control(PlayerControlEvent::SetCodecPreference(pref));
+                PostActions::none()
+            }
+            ControlCenterCommand::SetPrivacyMode(mode) => {
+                self.shared
+                    .emit_control(PlayerControlEvent::SetPrivacyMode(mode));
+                PostActions::none()
+            }
+            ControlCenterCommand::ToggleHostMuted => {
+                let next = !self.hud_state.host_muted;
+                self.hud_state.host_muted = next;
+                self.shared
+                    .emit_control(PlayerControlEvent::SetHostMuted(next));
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            ControlCenterCommand::ToggleAutoLock => {
+                let next = !self.hud_state.auto_lock_on_disconnect;
+                self.hud_state.auto_lock_on_disconnect = next;
+                self.shared
+                    .emit_control(PlayerControlEvent::SetAutoLockOnDisconnect(next));
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            ControlCenterCommand::ToggleHideFloatingBall => {
+                self.toggle_hide_floating_ball_in_fullscreen();
+                PostActions::none()
+            }
+            ControlCenterCommand::OpenFileTransfer => {
+                self.shared
+                    .emit_control(PlayerControlEvent::OpenFileTransfer);
+                PostActions::none()
+            }
+            ControlCenterCommand::OpenTerminal => {
+                self.shared.emit_control(PlayerControlEvent::OpenTerminal);
+                PostActions::none()
+            }
+            ControlCenterCommand::OpenPortForwarding => {
+                self.shared
+                    .emit_control(PlayerControlEvent::OpenPortForwarding);
+                PostActions::none()
+            }
             ControlCenterCommand::Disconnect => self.handle_hud_button(HudButton::Disconnect),
         }
     }
 
     fn handle_hud_button(&mut self, btn: HudButton) -> PostActions {
         match btn {
-            HudButton::ControlCenter => {
-                PostActions::window(self.prepare_open_control_center_menu())
+            HudButton::SecurityShield => {
+                self.hud_state.active_popover =
+                    if self.hud_state.active_popover == HudPopoverKind::Security {
+                        HudPopoverKind::None
+                    } else {
+                        HudPopoverKind::Security
+                    };
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::StatsPopover => {
+                self.hud_state.active_popover =
+                    if self.hud_state.active_popover == HudPopoverKind::Stats {
+                        HudPopoverKind::None
+                    } else {
+                        HudPopoverKind::Stats
+                    };
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::DisplayTab => {
+                PostActions::window(self.prepare_open_control_center_menu(true))
+            }
+            HudButton::VirtualDisplayToggle => {
+                if self.hud_state.active_popover == HudPopoverKind::VirtualDisplay {
+                    self.hud_state.active_popover = HudPopoverKind::None;
+                } else {
+                    self.hud_state.reset_vd_draft_from_live();
+                    self.hud_state.active_popover = HudPopoverKind::VirtualDisplay;
+                }
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverCyclePrivacyMode => {
+                let next = match self.hud_state.privacy_mode {
+                    PrivacyScreenMode::Off => PrivacyScreenMode::BlankScreen,
+                    PrivacyScreenMode::BlankScreen => PrivacyScreenMode::CloseDisplay,
+                    PrivacyScreenMode::CloseDisplay => PrivacyScreenMode::Off,
+                };
+                self.hud_state.privacy_mode = next;
+                self.shared
+                    .emit_control(PlayerControlEvent::SetPrivacyMode(next));
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverToggleHostMuted => {
+                let next = !self.hud_state.host_muted;
+                self.hud_state.host_muted = next;
+                self.shared
+                    .emit_control(PlayerControlEvent::SetHostMuted(next));
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverToggleAutoLock => {
+                let next = !self.hud_state.auto_lock_on_disconnect;
+                self.hud_state.auto_lock_on_disconnect = next;
+                self.shared
+                    .emit_control(PlayerControlEvent::SetAutoLockOnDisconnect(next));
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverVdCycleResMode => {
+                self.hud_state.vd_draft_mode = match self.hud_state.vd_draft_mode {
+                    ResolutionMode::FollowController => ResolutionMode::FollowHost,
+                    ResolutionMode::FollowHost => ResolutionMode::Custom,
+                    ResolutionMode::Custom => ResolutionMode::FollowController,
+                };
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverVdCycleCustomRes => {
+                self.hud_state.vd_draft_mode = ResolutionMode::Custom;
+                self.hud_state.vd_draft_preset_idx =
+                    (self.hud_state.vd_draft_preset_idx + 1) % WIN_RES_PRESETS.len();
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverVdCycleFps => {
+                self.hud_state.vd_draft_fps_idx =
+                    (self.hud_state.vd_draft_fps_idx + 1) % WIN_FPS_PRESETS.len();
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverVdApply => {
+                let mode = self.hud_state.vd_draft_mode;
+                let (w, h) = if mode == ResolutionMode::Custom {
+                    let p = WIN_RES_PRESETS[self.hud_state.vd_draft_preset_idx % WIN_RES_PRESETS.len()];
+                    (p.0, p.1)
+                } else {
+                    (0, 0)
+                };
+                let fps = WIN_FPS_PRESETS[self.hud_state.vd_draft_fps_idx % WIN_FPS_PRESETS.len()];
+                let vd = if self.hud_state.virtual_display_supported {
+                    Some(true)
+                } else {
+                    None
+                };
+                self.hud_state.active_popover = HudPopoverKind::None;
+                self.shared.emit_control(PlayerControlEvent::SetResolution {
+                    mode,
+                    width: w,
+                    height: h,
+                    virtual_display: vd,
+                    fps: Some(fps),
+                });
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::PopoverVdSwitchPhysical => {
+                self.hud_state.active_popover = HudPopoverKind::None;
+                self.shared.virtual_display.store(false, Ordering::Release);
+                self.hud_state.virtual_display = false;
+                self.shared
+                    .emit_control(PlayerControlEvent::ToggleVirtualDisplay(false));
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::ControlCenter | HudButton::FloatingBall => {
+                PostActions::window(self.prepare_open_control_center_menu(false))
             }
             HudButton::AudioToggle => {
                 let next = !self.shared.audio_enabled.load(Ordering::Acquire);
@@ -1334,13 +2008,48 @@ impl WindowRuntime {
                 self.mark_hud_dirty_and_schedule();
                 PostActions::capture(capture)
             }
-            HudButton::MouseLockToggle => PostActions::capture(self.handle_toggle_mouse_lock()),
+            HudButton::MouseLockToggle => {
+                self.hud_state.active_popover = HudPopoverKind::None;
+                PostActions::capture(self.handle_toggle_mouse_lock())
+            }
             HudButton::SendCtrlAltDel => {
-                self.shared.emit_control(PlayerControlEvent::SendCtrlAltDel);
+                self.hud_state.active_popover = HudPopoverKind::None;
+                if !self.shared.view_only.load(Ordering::Acquire) {
+                    self.shared.emit_control(PlayerControlEvent::SendCtrlAltDel);
+                }
+                self.mark_hud_dirty_and_schedule();
                 PostActions::none()
             }
             HudButton::FullscreenToggle => {
+                self.hud_state.active_popover = HudPopoverKind::None;
                 PostActions::window(self.prepare_toggle_borderless_fullscreen())
+            }
+            HudButton::PopoverToggleStatsOverlay => {
+                self.hud_state.show_stats = !self.hud_state.show_stats;
+                self.ensure_hud_timer();
+                self.mark_hud_dirty_and_schedule();
+                PostActions::none()
+            }
+            HudButton::WindowMinimize => {
+                self.hud_state.active_popover = HudPopoverKind::None;
+                PostActions::window(WindowAction::MinimizeWindow)
+            }
+            HudButton::WindowMaximize => {
+                self.hud_state.active_popover = HudPopoverKind::None;
+                PostActions::window(WindowAction::ToggleMaximizeWindow)
+            }
+            HudButton::WindowClose => {
+                self.shared.closed.store(true, Ordering::Release);
+                let capture = self.release_mouse_capture_and_buttons(true);
+                self.last_sent_mouse_xy = None;
+                let shared = Arc::clone(&self.shared);
+                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.shared.emit_control(PlayerControlEvent::WindowClosed);
+                PostActions {
+                    capture,
+                    window: WindowAction::DestroyWindow,
+                    dropped_files: None,
+                }
             }
             HudButton::Disconnect => {
                 self.shared.emit_control(PlayerControlEvent::Disconnect);
@@ -1371,19 +2080,76 @@ impl WindowRuntime {
         )
     }
 
+    fn client_dip_height(&self) -> f32 {
+        let safe_dpi = (self.dpi.max(96)) as f32;
+        self.client_height as f32 * 96.0 / safe_dpi
+    }
+
+    fn hit_test_interactive_hud(&self, dip_x: f32, dip_y: f32, dip_w: f32) -> Option<HudButton> {
+        if self.fullscreen {
+            if self.is_floating_ball_visible() {
+                let dip_h = self.client_dip_height();
+                let fb = FloatingBallLayout::compute(
+                    dip_w,
+                    dip_h,
+                    self.hud_state.floating_ball_edge,
+                    self.hud_state.floating_ball_percent,
+                    self.hud_state.floating_ball_drag_pos,
+                );
+                if fb.ball.contains(dip_x, dip_y) {
+                    return Some(HudButton::FloatingBall);
+                }
+            }
+            return None;
+        }
+        let bar = HudLayout::compute(dip_w, self.input.is_mouse_locked());
+        if self.hud_state.active_popover != HudPopoverKind::None {
+            if let Some(pop) = PopoverLayout::compute(self.hud_state.active_popover, &bar, dip_w) {
+                if pop.card.contains(dip_x, dip_y) {
+                    return pop.hit_test_button(self.hud_state.active_popover, dip_x, dip_y);
+                }
+            }
+        }
+        bar.hit_test_button(dip_x, dip_y)
+    }
+
     fn is_pointer_in_visible_hud(&self, px_x: i32, px_y: i32) -> bool {
-        if !self.is_bar_visible() {
-            return false;
-        }
-        if self.is_bar_docked() {
-            let bar_px = self.video_top_offset_px();
-            return px_x >= 0
-                && (px_x as u32) < self.client_width
-                && px_y >= 0
-                && (px_y as u32) < bar_px;
-        }
         let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
-        HudLayout::compute(dip_w, self.input.is_mouse_locked()).contains_capsule(dip_x, dip_y)
+        if self.fullscreen {
+            if !self.is_floating_ball_visible() {
+                return false;
+            }
+            if self.hud_state.floating_ball_dragging {
+                return true;
+            }
+            let dip_h = self.client_dip_height();
+            let fb = FloatingBallLayout::compute(
+                dip_w,
+                dip_h,
+                self.hud_state.floating_ball_edge,
+                self.hud_state.floating_ball_percent,
+                self.hud_state.floating_ball_drag_pos,
+            );
+            return fb.ball.contains(dip_x, dip_y);
+        }
+
+        let bar_px = self.video_top_offset_px();
+        if px_x >= 0
+            && (px_x as u32) < self.client_width
+            && px_y >= 0
+            && (px_y as u32) < bar_px
+        {
+            return true;
+        }
+        if self.hud_state.active_popover != HudPopoverKind::None {
+            let bar = HudLayout::compute(dip_w, self.input.is_mouse_locked());
+            if let Some(pop) = PopoverLayout::compute(self.hud_state.active_popover, &bar, dip_w) {
+                if pop.card.contains(dip_x, dip_y) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn map_client_point_to_video(&self, px_x: i32, px_y: i32) -> Option<MappedVideoPoint> {
@@ -1636,6 +2402,93 @@ impl WindowRuntime {
                 (Some(LRESULT(0)), PostActions::capture(capture))
             }
 
+            WM_APP_TOGGLE_FULLSCREEN => {
+                let shared = Arc::clone(&self.shared);
+                self.input.release_pressed_keys(|ev| shared.emit_input(ev));
+                let action = self.prepare_toggle_borderless_fullscreen();
+                (Some(LRESULT(0)), PostActions::window(action))
+            }
+
+            WM_APP_TOGGLE_FLOATING_BALL => {
+                let shared = Arc::clone(&self.shared);
+                self.input.release_pressed_keys(|ev| shared.emit_input(ev));
+                self.toggle_hide_floating_ball_in_fullscreen();
+                (Some(LRESULT(0)), PostActions::none())
+            }
+
+            WM_NCCALCSIZE => {
+                if wparam.0 != 0 && !self.fullscreen {
+                    let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                    if unsafe { IsZoomed(self.hwnd).as_bool() } {
+                        let monitor =
+                            unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                        let mut mi = MONITORINFO {
+                            cbSize: size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+                            params.rgrc[0] = mi.rcWork;
+                        }
+                    }
+                    return (Some(LRESULT(0)), PostActions::none());
+                }
+                (None, PostActions::none())
+            }
+
+            WM_NCHITTEST => {
+                if self.fullscreen || self.input.is_mouse_locked() {
+                    return (Some(LRESULT(HTCLIENT as isize)), PostActions::none());
+                }
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut win_rc = RECT::default();
+                let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
+                if !zoomed && unsafe { GetWindowRect(self.hwnd, &mut win_rc) }.is_ok() {
+                    let scale = self.dpi.max(96) as f32 / 96.0;
+                    let border = (6.0 * scale).round() as i32;
+                    let top_border = (4.0 * scale).round() as i32;
+                    let on_left = sx < win_rc.left + border;
+                    let on_right = sx >= win_rc.right - border;
+                    let on_top = sy < win_rc.top + top_border;
+                    let on_bottom = sy >= win_rc.bottom - border;
+                    let edge_hit = match (on_left, on_right, on_top, on_bottom) {
+                        (true, _, true, _) => Some(HTTOPLEFT),
+                        (_, true, true, _) => Some(HTTOPRIGHT),
+                        (true, _, _, true) => Some(HTBOTTOMLEFT),
+                        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                        (true, _, _, _) => Some(HTLEFT),
+                        (_, true, _, _) => Some(HTRIGHT),
+                        (_, _, true, _) => Some(HTTOP),
+                        (_, _, _, true) => Some(HTBOTTOM),
+                        _ => None,
+                    };
+                    if let Some(ht) = edge_hit {
+                        return (Some(LRESULT(ht as isize)), PostActions::none());
+                    }
+                }
+                let mut client_pt = POINT { x: sx, y: sy };
+                if unsafe { ScreenToClient(self.hwnd, &mut client_pt) }.as_bool()
+                    && client_pt.y >= 0
+                    && (client_pt.y as u32) < self.video_top_offset_px()
+                {
+                    let (dip_x, dip_y, dip_w) = self.client_to_dip(client_pt.x, client_pt.y);
+                    let layout = HudLayout::compute(dip_w, false);
+                    if layout.hit_test_button(dip_x, dip_y).is_some() {
+                        return (Some(LRESULT(HTCLIENT as isize)), PostActions::none());
+                    }
+                    return (Some(LRESULT(HTCAPTION as isize)), PostActions::none());
+                }
+                (Some(LRESULT(HTCLIENT as isize)), PostActions::none())
+            }
+
+            WM_NCLBUTTONDOWN => {
+                if self.hud_state.active_popover != HudPopoverKind::None {
+                    self.hud_state.active_popover = HudPopoverKind::None;
+                    self.mark_hud_dirty_and_schedule();
+                }
+                (None, PostActions::none())
+            }
+
             WM_MOVE => {
                 if self.input.is_mouse_locked() {
                     self.input.update_clip_cursor(true);
@@ -1653,6 +2506,9 @@ impl WindowRuntime {
                 let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
                 self.client_width = new_w;
                 self.client_height = new_h;
+                self.hud_state.maximized =
+                    !self.fullscreen && unsafe { IsZoomed(self.hwnd).as_bool() };
+                self.hud_state.active_popover = HudPopoverKind::None;
                 if new_w > 0 && new_h > 0 {
                     if let Err(err) = self.renderer.resize(new_w, new_h) {
                         tracing::warn!("D3D11 SwapChain resize failed: {err}");
@@ -1722,10 +2578,10 @@ impl WindowRuntime {
 
             WM_TIMER => {
                 if wparam.0 == HUD_TIMER_ID {
-                    let was_visible = self.is_bar_visible();
+                    let was_visible = self.is_floating_ball_visible();
                     let changed = self.hud_hover.step(HUD_TIMER_INTERVAL_MS as f32 / 1000.0);
                     self.ensure_hud_timer();
-                    let now_visible = self.is_bar_visible();
+                    let now_visible = self.is_floating_ball_visible();
                     if was_visible != now_visible {
                         if !now_visible {
                             self.hud_state.hovered_button = None;
@@ -1796,20 +2652,45 @@ impl WindowRuntime {
                 let px_x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
+                let dip_h = self.client_dip_height();
+
+                // Active drag of the fullscreen Floating Ball: move freely and suppress remote input.
+                if self.hud_state.floating_ball_dragging {
+                    if let (Some((sx, sy)), Some((ox, oy))) =
+                        (self.ball_drag_start_dip, self.ball_origin_at_drag_start)
+                    {
+                        let dx = dip_x - sx;
+                        let dy = dip_y - sy;
+                        if dx.abs() > 4.0 || dy.abs() > 4.0 {
+                            self.ball_did_drag = true;
+                        }
+                        if self.ball_did_drag {
+                            self.hud_state.floating_ball_drag_pos = Some((ox + dx, oy + dy));
+                            self.mark_hud_dirty_and_schedule();
+                        }
+                    }
+                    self.apply_cursor_for_point(px_x, px_y);
+                    return (Some(LRESULT(0)), PostActions::none());
+                }
 
                 let locked = self.input.is_mouse_locked();
-                let hover_changed = if self.is_bar_docked() {
+                let hover_changed = if !self.fullscreen {
                     false
                 } else {
-                    self.hud_hover.on_pointer_move(dip_x, dip_y, dip_w, locked)
+                    self.hud_hover.on_fullscreen_pointer_move(
+                        dip_x,
+                        dip_y,
+                        dip_w,
+                        dip_h,
+                        self.hud_state.floating_ball_edge,
+                        self.hud_state.floating_ball_percent,
+                        locked,
+                        self.hud_state.hide_floating_ball_in_fullscreen,
+                    )
                 };
                 self.ensure_hud_timer();
 
-                let new_hovered_btn = if self.is_bar_visible() {
-                    HudLayout::compute(dip_w, locked).hit_test_button(dip_x, dip_y)
-                } else {
-                    None
-                };
+                let new_hovered_btn = self.hit_test_interactive_hud(dip_x, dip_y, dip_w);
                 self.pointer_in_hud = self.is_pointer_in_visible_hud(px_x, px_y);
 
                 if new_hovered_btn != self.hud_state.hovered_button {
@@ -1865,20 +2746,79 @@ impl WindowRuntime {
                 let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if !self.input.is_mouse_locked() && self.is_pointer_in_visible_hud(px_x, px_y) {
                     let (dip_x, dip_y, dip_w) = self.client_to_dip(px_x, px_y);
-                    let layout = HudLayout::compute(dip_w, false);
                     self.hud_captured_buttons |= 1u8 << MOUSE_BUTTON_LEFT;
                     self.mouse_state.mark_hud_lbutton_down();
-                    if let Some(btn) = layout.hit_test_button(dip_x, dip_y) {
+                    if let Some(btn) = self.hit_test_interactive_hud(dip_x, dip_y, dip_w) {
+                        if btn == HudButton::FloatingBall {
+                            let dip_h = self.client_dip_height();
+                            let fb = FloatingBallLayout::compute(
+                                dip_w,
+                                dip_h,
+                                self.hud_state.floating_ball_edge,
+                                self.hud_state.floating_ball_percent,
+                                self.hud_state.floating_ball_drag_pos,
+                            );
+                            self.hud_state.floating_ball_dragging = true;
+                            self.ball_drag_start_dip = Some((dip_x, dip_y));
+                            self.ball_origin_at_drag_start = Some((fb.ball.left, fb.ball.top));
+                            self.ball_did_drag = false;
+                            return (Some(LRESULT(0)), PostActions::capture(CaptureAction::SetCapture));
+                        }
                         let actions = self.handle_hud_button(btn);
                         return (Some(LRESULT(0)), actions);
                     }
                     return (Some(LRESULT(0)), PostActions::none());
+                }
+                if self.hud_state.active_popover != HudPopoverKind::None {
+                    self.hud_state.active_popover = HudPopoverKind::None;
+                    self.mark_hud_dirty_and_schedule();
                 }
                 let capture = self.handle_abs_button_down(MOUSE_BUTTON_LEFT, px_x, px_y);
                 (Some(LRESULT(0)), PostActions::capture(capture))
             }
 
             WM_LBUTTONUP => {
+                if self.hud_state.floating_ball_dragging {
+                    self.hud_state.floating_ball_dragging = false;
+                    self.ball_drag_start_dip = None;
+                    self.ball_origin_at_drag_start = None;
+                    let did_drag = self.ball_did_drag;
+                    self.ball_did_drag = false;
+                    let _ = self.handle_abs_button_up(MOUSE_BUTTON_LEFT);
+                    if did_drag {
+                        let dip_w = self.client_to_dip(0, 0).2;
+                        let dip_h = self.client_dip_height();
+                        if let Some((bx, by)) = self.hud_state.floating_ball_drag_pos.take() {
+                            let half = crate::sys_windows::hud_d2d::FLOATING_BALL_SIZE_DIP * 0.5;
+                            let (edge, pct) = FloatingBallLayout::snap_for_center(
+                                bx + half,
+                                by + half,
+                                dip_w,
+                                dip_h,
+                            );
+                            self.hud_state.floating_ball_edge = edge;
+                            self.hud_state.floating_ball_percent = pct;
+                        }
+                        self.hud_hover.nudge_reveal(2.0);
+                        self.ensure_hud_timer();
+                        self.mark_hud_dirty_and_schedule();
+                        return (
+                            Some(LRESULT(0)),
+                            PostActions::capture(CaptureAction::ReleaseCapture),
+                        );
+                    } else {
+                        self.hud_state.floating_ball_drag_pos = None;
+                        let action = self.prepare_open_control_center_menu(false);
+                        return (
+                            Some(LRESULT(0)),
+                            PostActions {
+                                capture: CaptureAction::ReleaseCapture,
+                                window: action,
+                                dropped_files: None,
+                            },
+                        );
+                    }
+                }
                 let capture = self.handle_abs_button_up(MOUSE_BUTTON_LEFT);
                 (Some(LRESULT(0)), PostActions::capture(capture))
             }
@@ -1979,10 +2919,10 @@ impl WindowRuntime {
             }
 
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                // Local UU fullscreen shortcut `Ctrl+Alt+F` (windowed mode, without Shift).
-                if !self.fullscreen
-                    && !self.input.is_mouse_locked()
-                    && (wparam.0 as u16) == VK_F.0
+                // Local UU native HUD shortcuts: Ctrl+Alt+F (toggle fullscreen) & Ctrl+Alt+G (toggle fullscreen ball).
+                let vk = wparam.0 as u16;
+                if !self.input.is_mouse_locked()
+                    && (vk == VK_F.0 || vk == VK_G.0)
                     && !is_wm_key_repeat(true, lparam.0)
                 {
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -1991,10 +2931,15 @@ impl WindowRuntime {
                     if ctrl && alt && !shift {
                         let shared = Arc::clone(&self.shared);
                         self.input.release_pressed_keys(|ev| shared.emit_input(ev));
-                        return (
-                            Some(LRESULT(0)),
-                            PostActions::window(self.prepare_toggle_borderless_fullscreen()),
-                        );
+                        if vk == VK_F.0 {
+                            return (
+                                Some(LRESULT(0)),
+                                PostActions::window(self.prepare_toggle_borderless_fullscreen()),
+                            );
+                        } else {
+                            self.toggle_hide_floating_ball_in_fullscreen();
+                            return (Some(LRESULT(0)), PostActions::none());
+                        }
                     }
                 }
                 let view_only = self.shared.view_only.load(Ordering::Acquire);
@@ -2122,6 +3067,10 @@ where
     F: FnOnce(&mut WindowRuntime),
 {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowRuntime>;
+    if ptr.is_null() && msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        // Frameless fused titlebar from the very first CreateWindowExW layout pass.
+        return LRESULT(0);
+    }
     if !ptr.is_null() {
         if let Ok(mut rt) = (*ptr).try_borrow_mut() {
             f(&mut rt);
@@ -2145,6 +3094,17 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
         WindowAction::None => {}
         WindowAction::DestroyWindow => {
             let _ = DestroyWindow(hwnd);
+        }
+        WindowAction::MinimizeWindow => {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        WindowAction::ToggleMaximizeWindow => {
+            let cmd = if IsZoomed(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            let _ = ShowWindow(hwnd, cmd);
         }
         WindowAction::SetWindowPos {
             rect,
@@ -2273,6 +3233,10 @@ unsafe extern "system" fn player_wnd_proc(
     }
 
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowRuntime>;
+    if ptr.is_null() && msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        // Frameless fused titlebar from the very first CreateWindowExW layout pass.
+        return LRESULT(0);
+    }
     if !ptr.is_null() {
         if msg == WM_NCDESTROY {
             // Clear GWLP_USERDATA BEFORE freeing WindowRuntime so any subsequent message sees NULL.
@@ -2479,7 +3443,8 @@ fn run_ui_thread(
         }
     };
 
-    // Apply Windows 11 DWM light chrome matching the 34px UU `#F4F6F9` top bar seamlessly.
+    // Apply Windows 11 DWM rounded corners & 1px top frame extension (preserves native window
+    // drop shadow while our custom WM_NCCALCSIZE removes the redundant OS titlebar).
     unsafe {
         let dark = BOOL(0);
         let _ = DwmSetWindowAttribute(
@@ -2495,10 +3460,10 @@ fn run_ui_thread(
             &corner as *const u32 as *const c_void,
             size_of::<u32>() as u32,
         );
-        // COLORREF is 0x00BBGGRR: caption #F4F6F9, border #E5E7EC, text #1F2329.
-        let caption_color: u32 = 0x00F9_F6F4;
-        let border_color: u32 = 0x00EC_E7E5;
-        let text_color: u32 = 0x0029_231F;
+        // COLORREF is 0x00BBGGRR: caption #ECEEF2, border #DCDFE6, text #1D1D1F.
+        let caption_color: u32 = 0x00F2_EEEC;
+        let border_color: u32 = 0x00E6_DFDC;
+        let text_color: u32 = 0x001F_1D1D;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR_ID,
@@ -2517,6 +3482,13 @@ fn run_ui_thread(
             &text_color as *const u32 as *const c_void,
             size_of::<u32>() as u32,
         );
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 1,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -2554,13 +3526,14 @@ fn run_ui_thread(
         *guard = Some(shared_device.clone());
     }
 
-    let hud_state = HudRenderState::new(
+    let mut hud_state = HudRenderState::new(
         shared.device_name.clone(),
         shared.video_width.load(Ordering::Acquire),
         shared.video_height.load(Ordering::Acquire),
         shared.fps.load(Ordering::Acquire),
         shared.view_only.load(Ordering::Acquire),
     );
+    hud_state.virtual_display = shared.virtual_display.load(Ordering::Acquire);
 
     let hud_hover = HudHoverController::new();
 
@@ -2592,12 +3565,24 @@ fn run_ui_thread(
         focused: false,
         arrow_cursor,
         hand_cursor,
+        ball_drag_start_dip: None,
+        ball_origin_at_drag_start: None,
+        ball_did_drag: false,
     };
     runtime.ensure_hud_timer();
     let runtime_ptr = Box::into_raw(Box::new(RefCell::new(runtime)));
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, runtime_ptr as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
         // Perform initial canvas/HUD present immediately so window shows cleanly.
@@ -2651,7 +3636,7 @@ fn drain_priority_input_messages() -> bool {
                 &mut input_msg,
                 None,
                 WM_APP_DRAIN_KEY_HOOK,
-                WM_APP_TOGGLE_MOUSE_LOCK,
+                WM_APP_TOGGLE_FLOATING_BALL,
                 PM_REMOVE,
             )
             .as_bool()
@@ -2682,7 +3667,7 @@ fn drain_priority_input_messages() -> bool {
 }
 
 /// Computes centered outer window geometry `(x, y, width, height)` fitting ~84% of `work_rc`
-/// while preserving video aspect ratio and adjusting non-client frame size for `monitor_dpi`.
+/// while preserving video aspect ratio below our 40 DIP DPI-scaled fused top bar.
 pub(crate) fn compute_initial_window_rect(
     work_rc: RECT,
     video_w: u32,
@@ -2699,28 +3684,14 @@ pub(crate) fn compute_initial_window_rect(
     let fit_scale = (max_client_w / safe_vw).min(max_client_h / safe_vh);
     let init_client_w = (safe_vw * fit_scale).round().max(640.0) as i32;
     let init_client_h = (safe_vh * fit_scale).round().max(360.0) as i32;
+    let top_bar_px = compute_top_bar_offset_px(work_h as u32, safe_dpi as f32) as i32;
 
-    let mut win_rect = RECT {
-        left: 0,
-        top: 0,
-        right: init_client_w,
-        bottom: init_client_h,
-    };
-    unsafe {
-        let _ = AdjustWindowRectExForDpi(
-            &mut win_rect,
-            WS_OVERLAPPEDWINDOW,
-            false,
-            WINDOW_EX_STYLE(0),
-            safe_dpi,
-        );
-    }
-    let outer_w = (win_rect.right - win_rect.left)
-        .min(work_rc.right - work_rc.left)
-        .max(640);
-    let outer_h = (win_rect.bottom - win_rect.top)
+    // Because WM_NCCALCSIZE integrates our 40 DIP fused bar directly into the client area,
+    // outer dimensions equal client video dimensions + DPI-scaled 40 DIP fused titlebar height.
+    let outer_w = init_client_w.min(work_rc.right - work_rc.left).max(640);
+    let outer_h = (init_client_h + top_bar_px)
         .min(work_rc.bottom - work_rc.top)
-        .max(360);
+        .max(400);
     let pos_x = work_rc.left + ((work_rc.right - work_rc.left) - outer_w) / 2;
     let pos_y = work_rc.top + ((work_rc.bottom - work_rc.top) - outer_h) / 2;
     (pos_x, pos_y, outer_w, outer_h)

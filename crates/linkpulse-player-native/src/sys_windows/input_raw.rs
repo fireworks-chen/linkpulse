@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Orderin
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_Q, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_Z,
+    GetAsyncKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CONTROL, VK_F, VK_G, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_Q, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_SHIFT, VK_Z,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
@@ -55,6 +55,14 @@ pub const WM_APP_ESCAPE_CHORD: u32 = WM_APP + 21;
 /// Custom window message posted asynchronously when the user presses `Ctrl+Alt+Shift+M` or
 /// `Ctrl+Alt+Shift+Z` to toggle relative Raw Input mouse lock.
 pub const WM_APP_TOGGLE_MOUSE_LOCK: u32 = WM_APP + 22;
+
+/// Custom window message posted asynchronously when the user presses `Ctrl+Alt+F` (no Shift)
+/// to toggle borderless fullscreen even while `WH_KEYBOARD_LL` is active.
+pub const WM_APP_TOGGLE_FULLSCREEN: u32 = WM_APP + 23;
+
+/// Custom window message posted asynchronously when the user presses `Ctrl+Alt+G` (no Shift)
+/// to toggle hiding the fullscreen floating ball.
+pub const WM_APP_TOGGLE_FLOATING_BALL: u32 = WM_APP + 24;
 
 /// Canonical shortcut chord specification shared between keyboard capture (`input_raw`) and
 /// Direct2D HUD rendering (`hud_d2d`) so actual bindings and display text can never drift apart.
@@ -331,6 +339,10 @@ static HOOK_M_HELD: AtomicBool = AtomicBool::new(false);
 static HOOK_SUPPRESS_M_UP: AtomicBool = AtomicBool::new(false);
 static HOOK_Z_HELD: AtomicBool = AtomicBool::new(false);
 static HOOK_SUPPRESS_Z_UP: AtomicBool = AtomicBool::new(false);
+static HOOK_F_HELD: AtomicBool = AtomicBool::new(false);
+static HOOK_SUPPRESS_F_UP: AtomicBool = AtomicBool::new(false);
+static HOOK_G_HELD: AtomicBool = AtomicBool::new(false);
+static HOOK_SUPPRESS_G_UP: AtomicBool = AtomicBool::new(false);
 static KEY_HOOK_RING: LockFreeKeyRing = LockFreeKeyRing::new();
 static HOOK_KEY_FILTER: HookKeyFilter = HookKeyFilter::new();
 
@@ -644,13 +656,27 @@ unsafe extern "system" fn ll_keyboard_proc(
                         return LRESULT(1);
                     }
                 }
+                if !is_pressed && vk_u16 == VK_F.0 {
+                    HOOK_F_HELD.store(false, Ordering::Release);
+                    if HOOK_SUPPRESS_F_UP.swap(false, Ordering::AcqRel) {
+                        return LRESULT(1);
+                    }
+                }
+                if !is_pressed && vk_u16 == VK_G.0 {
+                    HOOK_G_HELD.store(false, Ordering::Release);
+                    if HOOK_SUPPRESS_G_UP.swap(false, Ordering::AcqRel) {
+                        return LRESULT(1);
+                    }
+                }
 
-                // Fast local chord detection using canonical `ESCAPE_SHORTCUT` (`Ctrl+Alt+Shift+Q`)
-                // and `MOUSE_LOCK_SHORTCUT` (`Ctrl+Alt+Shift+M/Z`), combining hook-consumed
-                // modifier state with OS async key state.
+                // Fast local chord detection using canonical `ESCAPE_SHORTCUT` (`Ctrl+Alt+Shift+Q`),
+                // `MOUSE_LOCK_SHORTCUT` (`Ctrl+Alt+Shift+M/Z`), and UU fullscreen chords
+                // (`Ctrl+Alt+F` fullscreen toggle, `Ctrl+Alt+G` floating ball visibility toggle).
                 if is_pressed
                     && (ESCAPE_SHORTCUT.vks.contains(&vk_u8)
-                        || MOUSE_LOCK_SHORTCUT.vks.contains(&vk_u8))
+                        || MOUSE_LOCK_SHORTCUT.vks.contains(&vk_u8)
+                        || vk_u16 == VK_F.0
+                        || vk_u16 == VK_G.0)
                 {
                     let mut mods = 0u8;
                     if HOOK_KEY_FILTER.is_consumed(VK_LCONTROL.0 as u8)
@@ -673,6 +699,35 @@ unsafe extern "system" fn ll_keyboard_proc(
                         || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
                     {
                         mods |= KEY_MODIFIER_SHIFT;
+                    }
+                    if (mods & (KEY_MODIFIER_CTRL | KEY_MODIFIER_ALT))
+                        == (KEY_MODIFIER_CTRL | KEY_MODIFIER_ALT)
+                        && (mods & KEY_MODIFIER_SHIFT) == 0
+                    {
+                        if vk_u16 == VK_F.0 {
+                            if !HOOK_F_HELD.swap(true, Ordering::AcqRel) {
+                                HOOK_SUPPRESS_F_UP.store(true, Ordering::Release);
+                                let _ = PostMessageW(
+                                    Some(target_hwnd),
+                                    WM_APP_TOGGLE_FULLSCREEN,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            return LRESULT(1);
+                        }
+                        if vk_u16 == VK_G.0 {
+                            if !HOOK_G_HELD.swap(true, Ordering::AcqRel) {
+                                HOOK_SUPPRESS_G_UP.store(true, Ordering::Release);
+                                let _ = PostMessageW(
+                                    Some(target_hwnd),
+                                    WM_APP_TOGGLE_FLOATING_BALL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            return LRESULT(1);
+                        }
                     }
                     if ESCAPE_SHORTCUT.matches(mods, vk_u8, true) {
                         if !HOOK_Q_HELD.swap(true, Ordering::AcqRel) {
@@ -832,6 +887,8 @@ impl Win32InputManager {
             HOOK_Q_HELD.store(false, Ordering::Release);
             HOOK_M_HELD.store(false, Ordering::Release);
             HOOK_Z_HELD.store(false, Ordering::Release);
+            HOOK_F_HELD.store(false, Ordering::Release);
+            HOOK_G_HELD.store(false, Ordering::Release);
             if let Some(hook) = self.kb_hook.take() {
                 unsafe {
                     let _ = UnhookWindowsHookEx(hook);

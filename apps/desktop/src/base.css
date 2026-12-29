@@ -76,6 +76,42 @@
   padding-left: 80px;
 }
 
+/* Light Apple / UU-aligned 40px fused titlebar for light standalone tool windows */
+.lp-global-nav.lp-global-nav-light {
+  height: 40px;
+  background: #eceef2;
+  color: var(--lp-ink);
+  border-bottom: 1px solid #dcdfe6;
+}
+
+.lp-global-nav.lp-global-nav-light .lp-brand {
+  color: var(--lp-ink);
+  font-size: 13px;
+}
+
+.lp-global-nav.lp-global-nav-light .lp-nav-actions {
+  color: var(--lp-ink-80);
+}
+
+.lp-global-nav.lp-global-nav-light .lp-win-controls {
+  height: 40px;
+}
+
+.lp-global-nav.lp-global-nav-light .lp-win-btn {
+  height: 40px;
+  color: var(--lp-ink);
+}
+
+.lp-global-nav.lp-global-nav-light .lp-win-btn:hover {
+  background: #dce0e8;
+  color: var(--lp-ink);
+}
+
+.lp-global-nav.lp-global-nav-light .lp-win-btn-close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+
 .lp-brand {
   display: inline-flex;
   align-items: center;
@@ -105,6 +141,15 @@
   background: var(--lp-ink);
   border-color: transparent;
   color: var(--lp-on-dark);
+}
+
+.lp-brand-mark-accent {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--lp-primary);
+  border-color: transparent;
+  color: #ffffff;
 }
 
 .lp-nav-actions {

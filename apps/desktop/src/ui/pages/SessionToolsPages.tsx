@@ -2102,7 +2102,12 @@ export function TerminalPage({
 
     return (
       <div className="lp-tool-shell !bg-[var(--lp-tile-3)] !text-[#f5f5f7]">
-        {isStandaloneTerminalWindow && <ToolWindowChrome title={`瞬连 LinkPulse — 终端 (${activeSession.label})`} />}
+        {isStandaloneTerminalWindow && (
+          <ToolWindowChrome
+            tone="dark"
+            title={`瞬连 LinkPulse — 终端 (${activeSession.label})`}
+          />
+        )}
         <div className="h-11 px-4 bg-[var(--lp-tile-1)] border-b border-white/10 flex items-center justify-between gap-3 text-[12px] shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <span
@@ -2238,7 +2243,7 @@ export function TerminalPage({
               }}
               autoFocus={canWrite}
               spellCheck={false}
-              className="flex-1 bg-transparent text-white placeholder:text-white/40 focus:outline-none font-mono text-[13px]"
+              className="flex-1 border-0 outline-none shadow-none appearance-none bg-transparent text-white placeholder:text-white/40 focus:outline-none font-mono text-[13px]"
             />
             <button
               type="submit"

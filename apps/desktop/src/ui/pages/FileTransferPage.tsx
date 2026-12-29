@@ -1053,10 +1053,10 @@ export function FileTransferPage({
                   placeholder={
                     gates.upload.enabled
                       ? "输入本地绝对路径回车添加…"
-                      : (gates.upload.reason ?? "上传不可用")
+                      : "上传暂不可用"
                   }
                   onChange={(e) => setLocalPathDraft(e.target.value)}
-                  className="lp-mono flex-1 min-w-0 h-[30px] px-3.5 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-pearl)] text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none focus:border-[var(--lp-primary-focus)]"
+                  className="lp-mono flex-1 min-w-0 h-[30px] px-3.5 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-pearl)] text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none focus:border-[var(--lp-primary-focus)] disabled:opacity-65"
                 />
                 <Button
                   type="submit"
@@ -1068,13 +1068,13 @@ export function FileTransferPage({
                   <Plus size={13} />
                 </Button>
               </form>
-              <label className="hidden sm:flex items-center gap-1.5 h-[30px] px-3 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] text-[var(--lp-ink-48)] w-[114px] shrink-0">
-                <Search size={12} />
+              <label className="hidden sm:flex items-center gap-1.5 h-[30px] px-3 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] text-[var(--lp-ink-48)] w-[114px] shrink-0 focus-within:border-[var(--lp-primary-focus)]">
+                <Search size={12} className="shrink-0" />
                 <input
                   value={localFilter}
                   placeholder="筛选"
                   onChange={(e) => setLocalFilter(e.target.value)}
-                  className="w-full bg-transparent text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none"
+                  className="w-full min-w-0 border-0 outline-none shadow-none appearance-none bg-transparent text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none"
                 />
               </label>
             </div>
@@ -1087,7 +1087,7 @@ export function FileTransferPage({
                 value={localReceiveDir}
                 onChange={(e) => setLocalReceiveDir(e.target.value)}
                 placeholder="~/Downloads/LinkPulse"
-                className="lp-mono flex-1 min-w-0 bg-transparent text-[11.5px] text-[var(--lp-ink-80)] focus:outline-none focus:text-[var(--lp-ink)]"
+                className="lp-mono flex-1 min-w-0 border-0 outline-none shadow-none appearance-none bg-transparent text-[11.5px] text-[var(--lp-ink-80)] focus:outline-none focus:text-[var(--lp-ink)]"
               />
             </div>
 
@@ -1264,13 +1264,13 @@ export function FileTransferPage({
                 })}
               </div>
 
-              <label className="hidden sm:flex items-center gap-1.5 h-[30px] px-3 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] text-[var(--lp-ink-48)] w-[114px] shrink-0">
-                <Search size={12} />
+              <label className="hidden sm:flex items-center gap-1.5 h-[30px] px-3 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] text-[var(--lp-ink-48)] w-[114px] shrink-0 focus-within:border-[var(--lp-primary-focus)]">
+                <Search size={12} className="shrink-0" />
                 <input
                   value={remoteFilter}
                   placeholder="筛选"
                   onChange={(e) => setRemoteFilter(e.target.value)}
-                  className="w-full bg-transparent text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none"
+                  className="w-full min-w-0 border-0 outline-none shadow-none appearance-none bg-transparent text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none"
                 />
               </label>
             </div>

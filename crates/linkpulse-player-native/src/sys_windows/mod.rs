@@ -24,8 +24,10 @@
 //!   jitter ring buffer, in-band Opus PLC, zero-drop fractional-phase `LinearStereoResampler`,
 //!   `THREAD_PRIORITY_TIME_CRITICAL`, WASAPI `IAudioClient3` / 10ms OS-SRC fallback, and
 //!   `WakeupEventSlot` mutex-guarded `IMMNotificationClient` device hot-swap.
-//! - `hud_d2d`: Direct2D 1.1 + DirectWrite 34px UU-style `#F4F6F9` top bar, native Win32
-//!   cascading `控制中心` popup menu, and click-through bottom-right `StatisticsBall` overlay
+//! - `hud_d2d`: Direct2D 1.1 + DirectWrite 40 DIP UU/macOS-aligned `#ECEEF2` fused top bar with
+//!   integrated Windows caption controls (`—`/`☐`/`✕`), in-window Security/Stats popovers,
+//!   fullscreen draggable edge-snapping `44×44` FloatingBall, native Win32 cascading `控制中心`
+//!   popup menu (including `工具` launchers), and optional click-through `StatisticsBall` overlay
 //!   drawn on the same SwapChain without breaking DirectFlip.
 
 pub mod audio_wasapi;
@@ -43,7 +45,7 @@ pub use audio_wasapi::probe_opus_decoder;
 pub use d3d11::probe_d3d11_pipeline;
 pub use decoder_d3d11va::{is_ffmpeg_d3d11va_available, probe_mf_h264_mft};
 pub use hud_d2d::probe_d2d_hud_resources;
-pub use window::primary_display_refresh_hz;
+pub use window::{primary_display_refresh_hz, primary_display_resolution};
 
 use crate::sys_windows::audio_wasapi::WasapiAudioPlayer;
 use crate::sys_windows::decoder_d3d11va::VideoDecoder;
@@ -51,7 +53,7 @@ use crate::sys_windows::window::{
     post_ui_message, spawn_win32_ui_thread, SharedWindowState, WM_APP_CLOSE, WM_APP_PRESENT,
     WM_APP_SYNC_STATE, WM_APP_TELEMETRY,
 };
-use crate::{NativePlayerConfig, NativePlayerError, NativeVideoCodec};
+use crate::{NativePlayerConfig, NativePlayerError, NativeStreamState, NativeVideoCodec};
 
 /// Thread-safe handle owning the pure-native Windows GPU streaming window and pipelines.
 pub(crate) struct WindowsPlayerInner {
@@ -177,6 +179,25 @@ impl WindowsPlayerInner {
         }
     }
 
+    pub(crate) fn sync_stream_state(&self, state: NativeStreamState) {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.shared
+            .virtual_display
+            .store(state.virtual_display, Ordering::Release);
+        if state.width > 0 && state.height > 0 {
+            self.shared.video_width.store(state.width, Ordering::Release);
+            self.shared
+                .video_height
+                .store(state.height, Ordering::Release);
+        }
+        if let Ok(mut slot) = self.shared.stream_state.lock() {
+            *slot = Some(state);
+        }
+        post_ui_message(self.hwnd_raw.load(Ordering::Acquire), WM_APP_SYNC_STATE);
+    }
+
     pub(crate) fn rendered_frame_count(&self) -> Option<u64> {
         Some(self.shared.rendered_frames.load(Ordering::Acquire))
     }
@@ -264,9 +285,11 @@ mod tests {
     };
     use super::hud_d2d::{
         compute_top_bar_offset_px, escape_shortcut_badge, format_elapsed_duration,
-        format_resolution_badge, mouse_lock_shortcut_badge, probe_d2d_hud_resources, HudButton,
-        HudHoverController, HudLayout, HudRenderState, StatsOverlayLayout, HUD_TRIGGER_ZONE_DIP,
-        STATS_OVERLAY_MARGIN_DIP, UU_TOP_BAR_HEIGHT_DIP,
+        format_resolution_badge, mouse_lock_shortcut_badge, probe_d2d_hud_resources,
+        FloatingBallEdge, FloatingBallLayout, HudButton, HudHoverController, HudLayout,
+        HudPopoverKind, HudRenderState, PopoverLayout, StatsOverlayLayout,
+        FLOATING_BALL_SIZE_DIP, HUD_TRIGGER_ZONE_DIP, STATS_OVERLAY_MARGIN_DIP,
+        UU_TOP_BAR_HEIGHT_DIP,
     };
     use super::input_raw::{
         is_altgr_paired_rmenu, is_altgr_synthetic_lctrl_ll, is_wm_key_repeat, normalize_win32_vk,
@@ -281,13 +304,19 @@ mod tests {
         should_install_keyboard_hook, spawn_win32_ui_thread, AbsoluteMouseState,
         ControlCenterCommand, ControlCenterMenuItem, ControlCenterMenuSnapshot, DesiredCursor,
         EscapeChordOutcome, FileDropBackend, SharedWindowState, MENU_CMD_CYCLE_QUALITY,
-        MENU_CMD_DISCONNECT, MENU_CMD_DISPLAY_INFO, MENU_CMD_SEND_CTRL_ALT_DEL,
-        MENU_CMD_TOGGLE_AUDIO, MENU_CMD_TOGGLE_FULLSCREEN, MENU_CMD_TOGGLE_MOUSE_LOCK,
-        MENU_CMD_TOGGLE_SHOW_STATS, MENU_CMD_TOGGLE_VIEW_ONLY, WM_APP_CLOSE, WM_APP_PRESENT,
+        MENU_CMD_DISCONNECT, MENU_CMD_DISPLAY_INFO, MENU_CMD_OPEN_FILE_TRANSFER,
+        MENU_CMD_OPEN_PORT_FORWARDING, MENU_CMD_OPEN_TERMINAL, MENU_CMD_PRIVACY_BASE,
+        MENU_CMD_QUALITY_BASE, MENU_CMD_RES_CUSTOM_BASE, MENU_CMD_RES_FOLLOW_CONTROLLER,
+        MENU_CMD_RES_FOLLOW_HOST, MENU_CMD_SEND_CTRL_ALT_DEL, MENU_CMD_TOGGLE_AUDIO,
+        MENU_CMD_TOGGLE_AUTO_LOCK, MENU_CMD_TOGGLE_FULLSCREEN, MENU_CMD_TOGGLE_HIDE_FLOATING_BALL,
+        MENU_CMD_TOGGLE_HOST_MUTED, MENU_CMD_TOGGLE_MOUSE_LOCK, MENU_CMD_TOGGLE_SHOW_STATS,
+        MENU_CMD_TOGGLE_VIEW_ONLY, MENU_CMD_TOGGLE_VIRTUAL_DISPLAY, MENU_CMD_BITRATE_MBPS_BASE,
+        MENU_CMD_FPS_BASE, MENU_CMD_COLOR_BASE, MENU_CMD_CODEC_BASE, WM_APP_CLOSE, WM_APP_PRESENT,
     };
     use crate::{
-        NativePlayerConfig, NativePlayerError, NativeVideoCodec, PlayerControlEvent,
-        PlayerInputEvent, KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED,
+        CodecPreference, ColorMode, NativePlayerConfig, NativePlayerError, NativeVideoCodec,
+        PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode, ResolutionMode,
+        StreamQualityMode, KEY_MODIFIER_ALT, KEY_MODIFIER_CTRL, KEY_MODIFIER_EXTENDED,
         KEY_MODIFIER_SHIFT, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT,
     };
 
@@ -460,11 +489,11 @@ mod tests {
             other => panic!("unexpected mapped event: {other:?}"),
         }
 
-        // 5. Direct2D 34px UU top bar layout, hit-testing, and hover animation
+        // 5. Direct2D 40 DIP UU/macOS-aligned fused top bar layout, hit-testing, and hover animation
         let layout = HudLayout::compute(1280.0, false);
-        let cx = (layout.disconnect_btn.left + layout.disconnect_btn.right) * 0.5;
-        let cy = (layout.disconnect_btn.top + layout.disconnect_btn.bottom) * 0.5;
-        assert_eq!(layout.hit_test_button(cx, cy), Some(HudButton::Disconnect));
+        let cx = (layout.win_close_btn.left + layout.win_close_btn.right) * 0.5;
+        let cy = (layout.win_close_btn.top + layout.win_close_btn.bottom) * 0.5;
+        assert_eq!(layout.hit_test_button(cx, cy), Some(HudButton::WindowClose));
 
         let cc_x = (layout.control_center_btn.left + layout.control_center_btn.right) * 0.5;
         let cc_y = (layout.control_center_btn.top + layout.control_center_btn.bottom) * 0.5;
@@ -480,11 +509,11 @@ mod tests {
             Some(HudButton::AudioToggle)
         );
 
-        let fs_x = (layout.fullscreen_btn.left + layout.fullscreen_btn.right) * 0.5;
-        let fs_y = (layout.fullscreen_btn.top + layout.fullscreen_btn.bottom) * 0.5;
+        let max_x = (layout.win_maximize_btn.left + layout.win_maximize_btn.right) * 0.5;
+        let max_y = (layout.win_maximize_btn.top + layout.win_maximize_btn.bottom) * 0.5;
         assert_eq!(
-            layout.hit_test_button(fs_x, fs_y),
-            Some(HudButton::FullscreenToggle)
+            layout.hit_test_button(max_x, max_y),
+            Some(HudButton::WindowMaximize)
         );
 
         let mut hover = HudHoverController::new();
@@ -1785,78 +1814,140 @@ mod tests {
     }
 
     #[test]
-    fn test_uu_34px_top_bar_stats_overlay_and_control_center_menu() {
-        // 1. 34px UU top bar layout invariants across unlocked, locked, and narrow viewports.
-        assert_eq!(UU_TOP_BAR_HEIGHT_DIP, 34.0);
+    fn test_uu_40dip_fused_bar_popovers_floating_ball_and_control_center_menu() {
+        // 1. 40 DIP UU/macOS-aligned fused bar layout invariants + compatible Windows caption controls.
+        assert_eq!(UU_TOP_BAR_HEIGHT_DIP, 40.0);
+        assert_eq!(FLOATING_BALL_SIZE_DIP, 44.0);
         let layout = HudLayout::compute(1280.0, false);
         assert_eq!(layout.capsule.left, 0.0);
         assert_eq!(layout.capsule.top, 0.0);
         assert_eq!(layout.capsule.right, 1280.0);
-        assert_eq!(layout.capsule.bottom, 34.0);
+        assert_eq!(layout.capsule.bottom, 40.0);
 
-        // Left-to-right non-overlapping ordering.
+        // Left-to-right non-overlapping ordering matching macOS/UU + Windows right caption controls.
         assert!(layout.badge_rect.right < layout.device_name_rect.left);
-        assert!(layout.device_name_rect.right < layout.display_tab_rect.left);
-        assert!(layout.display_tab_rect.right < layout.signal_rect.left);
+        assert!(layout.device_name_rect.right < layout.shield_btn.left);
+        assert!(layout.shield_btn.right < layout.display_tab_rect.left);
+        assert!(layout.display_tab_rect.right < layout.plus_btn.left);
+        assert!(layout.plus_btn.right < layout.signal_rect.left);
         assert!(layout.signal_rect.right < layout.telemetry_rect.left);
-        assert!(layout.telemetry_rect.right < layout.audio_btn.left);
+        assert!(layout.connect_state_btn.right < layout.audio_btn.left);
         assert!(layout.audio_btn.right < layout.control_center_btn.left);
         assert!(layout.control_center_btn.right < layout.separator_x);
-        assert!(layout.separator_x < layout.fullscreen_btn.left);
-        assert!(layout.fullscreen_btn.right < layout.disconnect_btn.left);
-        assert!(layout.disconnect_btn.right <= 1280.0);
+        assert!(layout.separator_x < layout.win_minimize_btn.left);
+        assert!(layout.win_minimize_btn.right <= layout.win_maximize_btn.left);
+        assert!(layout.win_maximize_btn.right <= layout.win_close_btn.left);
+        assert_eq!(layout.win_close_btn.right, 1280.0);
 
-        // Bar hit containment excludes y >= 34.0 so row 0 of video right below never overlaps.
+        // Bar hit containment excludes y >= 40.0 so row 0 of video right below never overlaps.
         assert!(layout.contains_capsule(640.0, 0.0));
-        assert!(layout.contains_capsule(640.0, 33.5));
-        assert!(!layout.contains_capsule(640.0, 34.0));
+        assert!(layout.contains_capsule(640.0, 39.5));
+        assert!(!layout.contains_capsule(640.0, 40.0));
 
-        // Exact ControlCenter, AudioToggle, FullscreenToggle, Disconnect hit-testing.
+        // Exact hit-testing of all interactive controls.
         let center_of = |r: super::hud_d2d::HudRect| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5);
-        let (ccx, ccy) = center_of(layout.control_center_btn);
-        assert_eq!(layout.hit_test_button(ccx, ccy), Some(HudButton::ControlCenter));
-        let (ax, ay) = center_of(layout.audio_btn);
-        assert_eq!(layout.hit_test_button(ax, ay), Some(HudButton::AudioToggle));
-        let (fx, fy) = center_of(layout.fullscreen_btn);
-        assert_eq!(layout.hit_test_button(fx, fy), Some(HudButton::FullscreenToggle));
-        let (dx, dy) = center_of(layout.disconnect_btn);
-        assert_eq!(layout.hit_test_button(dx, dy), Some(HudButton::Disconnect));
-        // Clicking blank area on the top bar returns None (still captured by contains_capsule).
-        assert_eq!(layout.hit_test_button(640.0, 17.0), None);
+        for (rect, expected) in [
+            (layout.shield_btn, HudButton::SecurityShield),
+            (layout.display_tab_rect, HudButton::DisplayTab),
+            (layout.plus_btn, HudButton::VirtualDisplayToggle),
+            (layout.connect_state_btn, HudButton::StatsPopover),
+            (layout.audio_btn, HudButton::AudioToggle),
+            (layout.control_center_btn, HudButton::ControlCenter),
+            (layout.win_minimize_btn, HudButton::WindowMinimize),
+            (layout.win_maximize_btn, HudButton::WindowMaximize),
+            (layout.win_close_btn, HudButton::WindowClose),
+        ] {
+            let (x, y) = center_of(rect);
+            assert_eq!(layout.hit_test_button(x, y), Some(expected));
+        }
+        // Blank draggable area returns None (mapped to HTCAPTION in WM_NCHITTEST).
+        assert_eq!(layout.hit_test_button(760.0, 20.0), None);
+
+        // In-window UU Security, Virtual Display & Stats popovers compute and hit-test cleanly.
+        let sec_pop = PopoverLayout::compute(HudPopoverKind::Security, &layout, 1280.0)
+            .expect("security popover layout");
+        let (px1, py1) = center_of(sec_pop.primary_row);
+        assert_eq!(
+            sec_pop.hit_test_button(HudPopoverKind::Security, px1, py1),
+            Some(HudButton::PopoverCyclePrivacyMode)
+        );
+        let (px2, py2) = center_of(sec_pop.secondary_row);
+        assert_eq!(
+            sec_pop.hit_test_button(HudPopoverKind::Security, px2, py2),
+            Some(HudButton::PopoverToggleHostMuted)
+        );
+        let (px3, py3) = center_of(sec_pop.tertiary_row);
+        assert_eq!(
+            sec_pop.hit_test_button(HudPopoverKind::Security, px3, py3),
+            Some(HudButton::PopoverToggleAutoLock)
+        );
+        let vd_pop = PopoverLayout::compute(HudPopoverKind::VirtualDisplay, &layout, 1280.0)
+            .expect("virtual display popover layout");
+        let (vx, vy) = center_of(vd_pop.action_btn);
+        assert_eq!(
+            vd_pop.hit_test_button(HudPopoverKind::VirtualDisplay, vx, vy),
+            Some(HudButton::PopoverVdApply)
+        );
+        let stats_pop = PopoverLayout::compute(HudPopoverKind::Stats, &layout, 1280.0)
+            .expect("stats popover layout");
+        let (px, py) = center_of(stats_pop.action_btn);
+        assert_eq!(
+            stats_pop.hit_test_button(HudPopoverKind::Stats, px, py),
+            Some(HudButton::PopoverToggleStatsOverlay)
+        );
 
         // Narrow window gracefully prevents left/right overlap.
         let narrow = HudLayout::compute(640.0, false);
         assert!(narrow.telemetry_rect.right <= narrow.audio_btn.left);
         assert!(narrow.audio_btn.right < narrow.control_center_btn.left);
+        assert!(narrow.control_center_btn.right < narrow.win_minimize_btn.left);
 
-        // Docked viewport offset (DPI-scaled in windowed mode, 0 in fullscreen/mouse-locked).
-        assert_eq!(compute_top_bar_offset_px(720, 96.0), 34);
-        assert_eq!(compute_top_bar_offset_px(1440, 192.0), 68);
+        // Docked viewport offset (DPI-scaled 40 DIP in windowed mode, 0 in fullscreen).
+        assert_eq!(compute_top_bar_offset_px(720, 96.0), 40);
+        assert_eq!(compute_top_bar_offset_px(1440, 192.0), 80);
         assert_eq!(compute_top_bar_offset_px(1, 96.0), 0);
 
         let mut state = HudRenderState::new("Mac mini".to_string(), 1920, 1080, 60, false);
-        assert!(state.show_stats, "network stats overlay must default to visible");
         assert!(state.is_bar_docked());
         assert_eq!(state.effective_bar_opacity(), 1.0);
-        assert_eq!(state.video_top_offset_px(720, 96.0), 34);
+        assert_eq!(state.effective_floating_ball_opacity(), 0.0);
+        assert_eq!(state.video_top_offset_px(720, 96.0), 40);
 
-        // Fullscreen collapsed + stats disabled => zero Direct2D draw cost!
+        // Fullscreen hides 40 DIP top bar completely and uses edge-snapping 44x44 FloatingBall.
         state.fullscreen = true;
         state.opacity = 0.0;
         assert!(!state.is_bar_docked());
         assert_eq!(state.video_top_offset_px(1080, 96.0), 0);
         assert!(!state.is_bar_visible());
-        assert!(state.has_visible_overlay(), "stats card still visible when show_stats=true");
-        state.show_stats = false;
+        assert!(!state.is_floating_ball_visible());
         assert!(
             !state.has_visible_overlay(),
-            "fullscreen with collapsed bar and show_stats=false must skip Direct2D BeginDraw"
+            "fullscreen with tucked FloatingBall and show_stats=false must skip Direct2D BeginDraw"
         );
         state.menu_open = true;
         assert_eq!(
-            state.effective_bar_opacity(),
+            state.effective_floating_ball_opacity(),
             1.0,
-            "open Control Center menu must keep top bar visible even in fullscreen"
+            "open Control Center menu must keep FloatingBall visible in fullscreen"
+        );
+        state.menu_open = false;
+
+        // FloatingBall geometry & edge snapping (Top / Left / Right).
+        let fb_top = FloatingBallLayout::compute(1920.0, 1080.0, FloatingBallEdge::Top, 0.92, None);
+        assert_eq!(fb_top.ball.width(), 44.0);
+        assert_eq!(fb_top.ball.height(), 44.0);
+        assert_eq!(fb_top.ball.top, 4.0);
+        assert_eq!(
+            FloatingBallLayout::snap_for_center(12.0, 540.0, 1920.0, 1080.0).0,
+            FloatingBallEdge::Left
+        );
+        assert_eq!(
+            FloatingBallLayout::snap_for_center(1900.0, 540.0, 1920.0, 1080.0).0,
+            FloatingBallEdge::Right
+        );
+        assert_eq!(
+            FloatingBallLayout::snap_for_center(960.0, 20.0, 1920.0, 1080.0).0,
+            FloatingBallEdge::Top
         );
 
         // 2. Bottom-right StatisticsBall formatting & click-through positioning.
@@ -1873,7 +1964,7 @@ mod tests {
         stats_state.elapsed_secs = 161;
         assert_eq!(
             stats_state.stats_overlay_lines(),
-            vec!["00:02:41", "UDP P2P", "60 fps", "-- ms", "1080P"]
+            vec!["00:02:41", "D3D11", "60 fps", "-- ms", "1080P"]
         );
         stats_state.rtt_ms = 18;
         stats_state.video_width = 2560;
@@ -1883,7 +1974,7 @@ mod tests {
             stats_state.stats_overlay_lines(),
             vec![
                 "00:02:41",
-                "UDP P2P",
+                "D3D11",
                 "60 fps",
                 "18 ms",
                 "1440P",
@@ -1894,11 +1985,10 @@ mod tests {
         let stats_layout = StatsOverlayLayout::compute(1280.0, 720.0, false, 5);
         assert!((1280.0 - stats_layout.card.right - STATS_OVERLAY_MARGIN_DIP).abs() < 1e-4);
         assert!((720.0 - stats_layout.card.bottom - STATS_OVERLAY_MARGIN_DIP).abs() < 1e-4);
-        // Clicking inside bottom-right stats card must NEVER be intercepted by the 34px top bar.
         let (sx, sy) = center_of(stats_layout.card);
         assert!(!layout.contains_capsule(sx, sy));
 
-        // 3. Native Win32 cascading `控制中心` menu command mapping & 1:1 UU hierarchy (ZERO VIP/限免).
+        // 3. Native Win32 cascading `控制中心` menu command mapping & 1:1 UU/macOS hierarchy (ZERO VIP/限免).
         assert_eq!(ControlCenterCommand::from_menu_id(0), None);
         assert_eq!(ControlCenterCommand::from_menu_id(MENU_CMD_DISPLAY_INFO), None);
         assert_eq!(
@@ -1930,23 +2020,120 @@ mod tests {
             Some(ControlCenterCommand::ToggleShowStats)
         );
         assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_VIRTUAL_DISPLAY),
+            Some(ControlCenterCommand::ToggleVirtualDisplay)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_HIDE_FLOATING_BALL),
+            Some(ControlCenterCommand::ToggleHideFloatingBall)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_OPEN_FILE_TRANSFER),
+            Some(ControlCenterCommand::OpenFileTransfer)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_OPEN_TERMINAL),
+            Some(ControlCenterCommand::OpenTerminal)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_OPEN_PORT_FORWARDING),
+            Some(ControlCenterCommand::OpenPortForwarding)
+        );
+        assert_eq!(
             ControlCenterCommand::from_menu_id(MENU_CMD_DISCONNECT),
             Some(ControlCenterCommand::Disconnect)
+        );
+
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_RES_FOLLOW_CONTROLLER),
+            Some(ControlCenterCommand::SetResolution {
+                mode: ResolutionMode::FollowController,
+                width: 0,
+                height: 0,
+            })
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_RES_FOLLOW_HOST),
+            Some(ControlCenterCommand::SetResolution {
+                mode: ResolutionMode::FollowHost,
+                width: 0,
+                height: 0,
+            })
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_RES_CUSTOM_BASE),
+            Some(ControlCenterCommand::SetResolution {
+                mode: ResolutionMode::Custom,
+                width: 3840,
+                height: 2160,
+            })
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_QUALITY_BASE + 5),
+            Some(ControlCenterCommand::SetQualityMode(StreamQualityMode::Original))
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_BITRATE_MBPS_BASE + 4),
+            Some(ControlCenterCommand::SetBitrate {
+                custom: true,
+                bitrate_kbps: 50_000,
+            })
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_FPS_BASE + 3),
+            Some(ControlCenterCommand::SetFps(120))
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_COLOR_BASE + 2),
+            Some(ControlCenterCommand::SetColorMode(ColorMode::Hdr10))
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_CODEC_BASE + 2),
+            Some(ControlCenterCommand::SetCodecPreference(CodecPreference::Hevc))
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_PRIVACY_BASE + 2),
+            Some(ControlCenterCommand::SetPrivacyMode(PrivacyScreenMode::CloseDisplay))
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_HOST_MUTED),
+            Some(ControlCenterCommand::ToggleHostMuted)
+        );
+        assert_eq!(
+            ControlCenterCommand::from_menu_id(MENU_CMD_TOGGLE_AUTO_LOCK),
+            Some(ControlCenterCommand::ToggleAutoLock)
         );
 
         let snap = ControlCenterMenuSnapshot {
             anchor_screen_x: 1100,
             anchor_screen_y: 80,
+            align_left: false,
             video_width: 2560,
             video_height: 1440,
+            target_fps: 120,
+            bitrate_kbps: 50_000,
+            controller_width: 2560,
+            controller_height: 1600,
+            host_native_width: 2560,
+            host_native_height: 1440,
+            resolution_mode: ResolutionMode::FollowHost,
+            quality_mode: StreamQualityMode::UltraHd,
+            custom_bitrate_enabled: true,
+            custom_bitrate_kbps: 50_000,
+            color_mode: ColorMode::Standard420,
+            codec_preference: CodecPreference::Auto,
+            privacy_mode: PrivacyScreenMode::Off,
+            host_muted: true,
+            auto_lock_on_disconnect: false,
             audio_enabled: true,
             view_only: false,
+            virtual_display: false,
             fullscreen: false,
+            hide_floating_ball_in_fullscreen: false,
             mouse_locked: true,
             show_stats: true,
         };
         let menu_items = build_control_center_menu_items(snap);
-        // Verify live Win32 CreatePopupMenu + AppendMenuW + DestroyMenu succeeds with exact item count.
         let win32_item_count = probe_control_center_popup_menu(snap)
             .expect("Win32 Control Center HMENU creation and population must succeed");
         assert_eq!(win32_item_count as usize, menu_items.len());
@@ -1962,30 +2149,44 @@ mod tests {
         assert_eq!(
             top_labels,
             vec![
-                "显示屏 1",
+                "显示屏 1 (2560×1440)",
                 "画质",
                 "窗口",
                 "声音",
                 "安全",
                 "外设",
+                "工具",
                 "更多",
                 "---",
-                "全屏\tCtrl+Alt+F",
+                "进入全屏\tCtrl+Alt+F",
                 "退出远控",
             ]
         );
 
-        // Verify Display submenu shows checked `{w}×{h}` and zero VIP/限免 labels anywhere.
+        // Verify Display submenu includes Follow Controller, Follow Host, Other Resolutions, & Virtual Display toggle.
         match &menu_items[0] {
             ControlCenterMenuItem::Submenu { children, .. } => {
-                assert_eq!(
-                    children,
-                    &vec![ControlCenterMenuItem::Command {
-                        id: MENU_CMD_DISPLAY_INFO,
-                        label: "2560×1440".to_string(),
-                        checked: true,
-                    }]
-                );
+                assert_eq!(children.len(), 5);
+                assert!(matches!(
+                    &children[0],
+                    ControlCenterMenuItem::Command { id, checked: false, .. }
+                        if *id == MENU_CMD_RES_FOLLOW_CONTROLLER
+                ));
+                assert!(matches!(
+                    &children[1],
+                    ControlCenterMenuItem::Command { id, checked: true, .. }
+                        if *id == MENU_CMD_RES_FOLLOW_HOST
+                ));
+                assert!(matches!(
+                    &children[2],
+                    ControlCenterMenuItem::Submenu { label, children: res_list }
+                        if label == "其他分辨率" && res_list.len() == 7
+                ));
+                assert!(matches!(
+                    &children[4],
+                    ControlCenterMenuItem::Command { id, checked: false, .. }
+                        if *id == MENU_CMD_TOGGLE_VIRTUAL_DISPLAY
+                ));
             }
             other => panic!("expected Display submenu, got {other:?}"),
         }

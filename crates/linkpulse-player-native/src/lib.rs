@@ -92,7 +92,162 @@ impl NativeVideoCodec {
     }
 }
 
-/// Control actions emitted by the native floating HUD pill or native window lifecycle.
+/// Resolution mode for physical and virtual displays (`跟随当前显示屏` / `跟随被控端` / `其他分辨率`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum ResolutionMode {
+    FollowController = 0,
+    FollowHost = 1,
+    Custom = 2,
+}
+
+impl ResolutionMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::FollowController,
+            1 => Self::FollowHost,
+            _ => Self::Custom,
+        }
+    }
+}
+
+/// Host privacy screen mode (`被控端防窥模式`: `不启用` / `黑屏防护` / `关闭显示屏`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum PrivacyScreenMode {
+    Off = 0,
+    BlankScreen = 1,
+    CloseDisplay = 2,
+}
+
+impl PrivacyScreenMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::BlankScreen,
+            2 => Self::CloseDisplay,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Streaming quality presets (`画质`: 自动 / 省流 / 高清 / 超清 / 蓝光 / 原画).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum StreamQualityMode {
+    Auto = 0,
+    Smooth = 1,
+    Hd = 2,
+    UltraHd = 3,
+    Bluray = 4,
+    Original = 5,
+}
+
+impl StreamQualityMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Smooth,
+            2 => Self::Hd,
+            3 => Self::UltraHd,
+            4 => Self::Bluray,
+            5 => Self::Original,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_proto_preset(preset: QualityPreset) -> Self {
+        match preset {
+            QualityPreset::Smooth => Self::Hd,
+            QualityPreset::Balanced => Self::UltraHd,
+            QualityPreset::Original => Self::Original,
+        }
+    }
+
+    /// Default preset bitrate in kbps when custom bitrate is disabled (`None` for `Auto`).
+    pub fn preset_bitrate_kbps(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Smooth => Some(8_000),
+            Self::Hd => Some(15_000),
+            Self::UltraHd => Some(35_000),
+            Self::Bluray => Some(60_000),
+            Self::Original => Some(90_000),
+        }
+    }
+}
+
+/// Video color pipeline mode (`常规色彩 4:2:0` / `真彩 4:4:4` / `HDR 10-bit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum ColorMode {
+    Standard420 = 0,
+    TrueColor444 = 1,
+    Hdr10 = 2,
+}
+
+impl ColorMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::TrueColor444,
+            2 => Self::Hdr10,
+            _ => Self::Standard420,
+        }
+    }
+}
+
+/// Preferred hardware video codec (`自动` / `H.264` / `H.265` / `AV1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum CodecPreference {
+    Auto = 0,
+    H264 = 1,
+    Hevc = 2,
+    Av1 = 3,
+}
+
+impl CodecPreference {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::H264,
+            2 => Self::Hevc,
+            3 => Self::Av1,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Complete live stream configuration snapshot pushed from the Rust session controller
+/// into the native macOS/Windows toolbar, popovers, and Control Center menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeStreamState {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub controller_width: u32,
+    pub controller_height: u32,
+    pub host_native_width: u32,
+    pub host_native_height: u32,
+    pub resolution_mode: ResolutionMode,
+    pub virtual_display: bool,
+    pub virtual_display_supported: bool,
+    pub quality_mode: StreamQualityMode,
+    pub custom_bitrate_enabled: bool,
+    pub custom_bitrate_kbps: u32,
+    pub codec: NativeVideoCodec,
+    pub codec_preference: CodecPreference,
+    pub color_mode: ColorMode,
+    pub privacy_mode: PrivacyScreenMode,
+    pub host_muted: bool,
+    pub auto_lock_on_disconnect: bool,
+    pub reconfiguring: bool,
+}
+
+/// Control actions emitted by the native top bar / control center or native window lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerControlEvent {
     Disconnect,
@@ -103,6 +258,27 @@ pub enum PlayerControlEvent {
     SendCtrlAltDel,
     FirstFramePresented,
     WindowClosed,
+    OpenFileTransfer,
+    OpenTerminal,
+    OpenPortForwarding,
+    SetResolution {
+        mode: ResolutionMode,
+        width: u32,
+        height: u32,
+        virtual_display: Option<bool>,
+        fps: Option<u32>,
+    },
+    SetFps(u32),
+    SetQualityMode(StreamQualityMode),
+    SetBitrate {
+        custom: bool,
+        bitrate_kbps: u32,
+    },
+    SetCodecPreference(CodecPreference),
+    SetColorMode(ColorMode),
+    SetPrivacyMode(PrivacyScreenMode),
+    SetHostMuted(bool),
+    SetAutoLockOnDisconnect(bool),
 }
 
 /// Native keyboard, mouse, and scroll input events captured by the native GPU window.
@@ -225,6 +401,24 @@ pub fn primary_display_refresh_hz() -> Option<u32> {
     }
 }
 
+/// Returns the local primary display's physical pixel resolution `(width, height)`
+/// (e.g. `(2560, 1600)` on Retina MacBook or `(3840, 2160)` on 4K Windows monitors)
+/// so `跟随当前显示屏` matches the controller's real display natively.
+pub fn primary_display_resolution() -> Option<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        sys_macos::primary_display_resolution()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sys_windows::primary_display_resolution()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Prepares the session descriptor and selects the active native GPU backend contract.
 pub fn prepare_native_session(
     request: &SessionRequest,
@@ -291,6 +485,8 @@ mod stub_backend {
         pub(crate) fn set_view_only(&self, _view_only: bool) {}
 
         pub(crate) fn set_audio_enabled(&self, _enabled: bool) {}
+
+        pub(crate) fn sync_stream_state(&self, _state: crate::NativeStreamState) {}
 
         pub(crate) fn rendered_frame_count(&self) -> Option<u64> {
             None
@@ -404,6 +600,12 @@ impl NativePlayerWindow {
     /// Enables or mutes native remote audio playback.
     pub fn set_audio_enabled(&self, enabled: bool) {
         self.inner.set_audio_enabled(enabled);
+    }
+
+    /// Synchronizes full live stream configuration (resolution mode, virtual display, bitrate,
+    /// FPS, color mode, codec, privacy screen, host mute, auto-lock) into native OS chrome.
+    pub fn sync_stream_state(&self, state: NativeStreamState) {
+        self.inner.sync_stream_state(state);
     }
 
     /// Returns the cumulative number of frames presented by the native GPU renderer,

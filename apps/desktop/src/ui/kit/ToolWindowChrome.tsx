@@ -6,12 +6,15 @@ import { isMacPlatform } from "./platform";
 export function ToolWindowChrome({
   title,
   rightSlot,
+  tone = "light",
 }: {
   title: string;
   rightSlot?: ReactNode;
+  tone?: "light" | "dark";
 }) {
   const isMac = isMacPlatform();
   const showWinControls = !isMac && isTauriRuntime();
+  const isLight = tone === "light";
 
   const handleWindowAction = async (action: "minimize" | "toggleMaximize" | "close") => {
     if (!isTauriRuntime()) return;
@@ -28,12 +31,15 @@ export function ToolWindowChrome({
 
   return (
     <header
-      className={`lp-global-nav ${isMac ? "mac-tool-nav" : ""}`}
+      className={`lp-global-nav ${isLight ? "lp-global-nav-light" : ""} ${isMac ? "mac-tool-nav" : ""}`}
       data-tauri-drag-region=""
     >
       <div className="lp-brand truncate">
-        <span className="lp-brand-mark" aria-hidden="true">
-          <Activity size={13} strokeWidth={2.2} />
+        <span
+          className={`lp-brand-mark ${isLight ? "lp-brand-mark-accent" : ""}`}
+          aria-hidden="true"
+        >
+          <Activity size={12} strokeWidth={2.3} />
         </span>
         <span className="truncate">{title}</span>
       </div>

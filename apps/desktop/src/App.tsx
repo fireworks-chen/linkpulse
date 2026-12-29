@@ -487,6 +487,47 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     };
   }, []);
 
+  // Open or focus standalone tool windows (File Transfer / Terminal / Port Forwarding) requested
+  // from the native GPU streaming window's Control Center `工具` submenu.
+  useEffect(() => {
+    if (!isTauriRuntime() || standaloneTool) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    void listen<{
+      kind: StandaloneToolWindowKind;
+      device_id: string;
+      device_name?: string;
+    }>("linkpulse://open-tool-window", (event) => {
+      if (!active) return;
+      const payload = event.payload;
+      if (
+        payload &&
+        payload.device_id &&
+        (payload.kind === "file-transfer" ||
+          payload.kind === "terminal" ||
+          payload.kind === "port-forwarding")
+      ) {
+        void openOrFocusStandaloneToolWindow(
+          payload.kind,
+          payload.device_id,
+          payload.device_name || payload.device_id
+        );
+      }
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [standaloneTool]);
+
   // Automatically refresh connected clients & track controlled duration whenever active_sessions changes
   useEffect(() => {
     const activeCount =
