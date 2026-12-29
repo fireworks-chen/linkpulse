@@ -43,11 +43,13 @@ pub use crate::host_control::{
 };
 pub use crate::keychain::{MacKeychainVault, KEYCHAIN_SERVICE_NAME};
 pub use crate::native_bridge::{
-    LiveMacPlatformAdapter, MacPlatformAdapter, NativeScreenLockObserver, NativeVirtualDisplay,
+    LiveMacPlatformAdapter, MacBundleInfo, MacPlatformAdapter, NativeScreenLockObserver,
+    NativeVirtualDisplay,
 };
 pub use crate::permissions::{
-    evaluate_permissions, is_sck_monthly_recheck_error, request_mac_permission,
-    request_permission_with_adapter, CaptureHealthSnapshot, PermissionEvaluation,
+    evaluate_permissions, is_sck_monthly_recheck_error, probe_mac_permission_status,
+    probe_mac_permission_status_with_adapter, request_mac_permission, request_mac_permissions,
+    request_mac_permissions_with_adapter, CaptureHealthSnapshot, PermissionEvaluation,
     PermissionSnapshot, PermissionTier, DEFAULT_ACCESSIBILITY_POLL_INTERVAL,
     DEFAULT_P0_HEALTH_POLL_INTERVAL, SCK_ERROR_MONTHLY_RECHECK, SCK_ERROR_USER_DECLINED,
 };

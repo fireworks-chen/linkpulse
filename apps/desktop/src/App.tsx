@@ -41,12 +41,15 @@ import {
   disconnectHostSession,
   favoriteAdd,
   favoriteRemove,
+  getMacPermissionStatus,
   isTauriRuntime,
   listTrustedClients,
   listTrustedHosts,
   openPermissionSettings,
   recheckHost,
+  relaunchApp,
   removeTrustedHost,
+  requestMacPermissions,
   revokeClient,
   saveServerUrl,
   sendWakeOnLan,
@@ -69,6 +72,7 @@ import {
   type HostRuntimeStatus,
   type LinkPulsePermission,
   type LocalHostState,
+  type MacPermissionStatus,
   type PairedEngineClient,
   type PartnerFavorite,
   type PermissionKind,
@@ -80,6 +84,10 @@ import {
   type WakeDeviceResponse,
 } from "./types";
 import { AppShell } from "./ui/AppShell";
+import {
+  hasMissingMacPermissions,
+  MacPermissionModal,
+} from "./components/MacPermissionModal";
 import {
   DEFAULT_DESKTOP_SHORTCUTS,
   deriveTargetHostCapabilities,
@@ -416,6 +424,12 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     store.desktopPrefs
   );
   const [clientLockState, setClientLockState] = useState<ClientLockStatus | null>(store.clientLock);
+  const [macPermissionState, setMacPermissionState] = useState<MacPermissionStatus | null>(null);
+  const [macPermissionModal, setMacPermissionModal] = useState<{
+    open: boolean;
+    autoRequest: boolean;
+    enableAllowRemoteOnConfirm: boolean;
+  }>({ open: false, autoRequest: true, enableAllowRemoteOnConfirm: false });
 
   const [recentAssistIds, setRecentAssistIds] = useState<string[]>(loadRecentAssistIds);
   const [overlay, setOverlay] = useState<ConnectionOverlayState>(null);
@@ -548,6 +562,25 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     lastIncomingPairIdRef.current = reqId;
   }, [store.incomingLanPair]);
 
+  // Silently probe live macOS TCC permission status on startup & window focus (zero OS prompts).
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const probeQuietly = () => {
+      void getMacPermissionStatus()
+        .then((snap) => {
+          if (active) setMacPermissionState(snap);
+        })
+        .catch(() => {});
+    };
+    probeQuietly();
+    window.addEventListener("focus", probeQuietly);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", probeQuietly);
+    };
+  }, []);
+
   // Sync light/dark theme to documentElement
   useEffect(() => {
     const root = document.documentElement;
@@ -624,7 +657,57 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     }
   }, [showToast]);
 
-  const toggleAllowRemote = useCallback(
+  const refreshMacPermissionStatus = useCallback(async (): Promise<MacPermissionStatus | null> => {
+    try {
+      const snap = await getMacPermissionStatus();
+      setMacPermissionState(snap);
+      return snap;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const requestMacPermissionAction = useCallback(
+    async (
+      kinds: PermissionKind[] = [],
+      openSettings = false
+    ): Promise<MacPermissionStatus | null> => {
+      try {
+        const snap = await requestMacPermissions(kinds, openSettings);
+        setMacPermissionState(snap);
+        return snap;
+      } catch (err) {
+        showToast(formatError(err, "申请 macOS 系统权限失败"), { type: "error" });
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const openMacPermissionModal = useCallback(
+    (opts?: { autoRequest?: boolean; enableAllowRemoteOnConfirm?: boolean }) => {
+      setMacPermissionModal({
+        open: true,
+        autoRequest: opts?.autoRequest ?? true,
+        enableAllowRemoteOnConfirm: opts?.enableAllowRemoteOnConfirm ?? false,
+      });
+    },
+    []
+  );
+
+  const closeMacPermissionModal = useCallback(() => {
+    setMacPermissionModal((prev) => ({ ...prev, open: false }));
+  }, []);
+
+  const relaunchDesktopApp = useCallback(async () => {
+    try {
+      await relaunchApp();
+    } catch (err) {
+      showToast(formatError(err, "重启应用失败，请手动退出并重新打开瞬连"), { type: "error" });
+    }
+  }, [showToast]);
+
+  const applyAllowRemoteNow = useCallback(
     async (allow: boolean) => {
       try {
         await desktopStore.setAllowRemote(allow);
@@ -637,6 +720,20 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
       }
     },
     [showToast]
+  );
+
+  const toggleAllowRemote = useCallback(
+    async (allow: boolean) => {
+      if (allow && isTauriRuntime()) {
+        const latestPerm = await refreshMacPermissionStatus();
+        if (hasMissingMacPermissions(latestPerm)) {
+          openMacPermissionModal({ autoRequest: true, enableAllowRemoteOnConfirm: true });
+          return;
+        }
+      }
+      await applyAllowRemoteNow(allow);
+    },
+    [applyAllowRemoteNow, openMacPermissionModal, refreshMacPermissionStatus]
   );
 
   const selectQualityPreset = useCallback(
@@ -1453,6 +1550,11 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
       removeTrustedHostRecord,
       disconnectActiveHostSession,
       openHostPermissionSettings,
+      macPermissionState,
+      openMacPermissionModal,
+      refreshMacPermissionStatus,
+      requestMacPermissionAction,
+      relaunchDesktopApp,
       updateAssistConfig,
       createAssistCodeTicket,
       revokeAssistCodeTicket,
@@ -1487,17 +1589,22 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
       lanPairIncomingHidden,
       lanPairModal,
       lockClientNowAction,
+      macPermissionState,
       openHostPermissionSettings,
       openLanPairModal,
+      openMacPermissionModal,
       preferVirtualDisplay,
       qualityPresetState,
       recheckHostStatus,
       redeemAssistCode,
       refreshDevicesList,
+      refreshMacPermissionStatus,
       refreshTrustedLists,
+      relaunchDesktopApp,
       remarksState,
       removePartnerFavorite,
       removeTrustedHostRecord,
+      requestMacPermissionAction,
       retryLastConnection,
       revokeAssistCodeTicket,
       revokeTrustedClient,
@@ -1664,6 +1771,21 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
           </AnimatePresence>
         </AppShell>
         <ConnectionOverlays nav={nav} />
+        {macPermissionState?.is_macos && (
+          <MacPermissionModal
+            open={macPermissionModal.open}
+            status={macPermissionState}
+            autoRequestOnOpen={macPermissionModal.autoRequest}
+            onClose={closeMacPermissionModal}
+            onAutoRequestMissing={() => requestMacPermissionAction([], false)}
+            onRequestPermission={(kind) => requestMacPermissionAction([kind], true)}
+            onRefreshStatus={refreshMacPermissionStatus}
+            onConfirmAllowRemote={async () => {
+              await applyAllowRemoteNow(true);
+            }}
+            onRelaunchApp={relaunchDesktopApp}
+          />
+        )}
       </div>
     </DesktopUiContext.Provider>
   );

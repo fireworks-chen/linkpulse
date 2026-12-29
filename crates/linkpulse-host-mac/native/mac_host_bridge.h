@@ -23,11 +23,19 @@ typedef struct LPMacDisplayModeInfo {
     double refresh_rate;
 } LPMacDisplayModeInfo;
 
+typedef struct LPMacBundleInfo {
+    bool running_in_app_bundle;
+    char bundle_id[256];
+    char executable_path[1024];
+} LPMacBundleInfo;
+
 typedef enum LPMacPrivacyPane {
     LP_MAC_PRIVACY_SCREEN_CAPTURE = 0,
     LP_MAC_PRIVACY_ACCESSIBILITY = 1,
     LP_MAC_PRIVACY_SYSTEM_AUDIO = 2,
     LP_MAC_PRIVACY_LOCAL_NETWORK = 3,
+    LP_MAC_PRIVACY_INPUT_MONITORING = 4,
+    LP_MAC_PRIVACY_FULL_DISK = 5,
 } LPMacPrivacyPane;
 
 typedef struct LPMacVirtualDisplayHandle LPMacVirtualDisplayHandle;
@@ -36,6 +44,9 @@ typedef void (*LPMacScreenLockCallback)(bool is_locked, void *context);
 
 // Hardware / OS baseline probe (sysctlbyname("sysctl.proc_translated" + "hw.optional.arm64") + NSProcessInfo).
 void lp_mac_probe_system_info(LPMacSystemInfo *out_info);
+
+// Main bundle identity probe (NSBundle.mainBundle bundleIdentifier / .app check).
+void lp_mac_probe_bundle_info(LPMacBundleInfo *out_info);
 
 // Main physical display pixel resolution and refresh rate probe.
 bool lp_mac_probe_main_display_mode(LPMacDisplayModeInfo *out_info);

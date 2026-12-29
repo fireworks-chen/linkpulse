@@ -124,6 +124,12 @@ import { LanPairAddDialog } from "../components/LanPairAddDialog";
 import { LanPairConfirmDialog } from "../components/LanPairConfirmDialog";
 import { SettingsDialog } from "../components/SettingsDialog";
 import {
+  canConfirmMacControlled,
+  getMacAccessibilityPermissionTitle,
+  hasMissingMacPermissions,
+  MacPermissionModal,
+} from "../components/MacPermissionModal";
+import {
   assistRedeem,
   DEFAULT_LOCAL_HOST,
   DEFAULT_SERVER_URL,
@@ -131,6 +137,7 @@ import {
   EXISTING_TAURI_COMMANDS,
   HOST_TOOL_CONSENT_OPTIONS,
   isTauriRuntime,
+  MAC_PERMISSION_TAURI_COMMANDS,
   PREVIEW_CONTROLLER_SPKI_SHA256,
   resetBrowserPreviewState,
   respondLanPair,
@@ -736,7 +743,7 @@ describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IP
     expect(violations).toEqual([]);
   });
 
-  it("verifies 100% 1:1 coverage of all 33 existing + 37 v3 = 70 Tauri commands across lib.rs, tauriBridge.ts, and SendFloat.tsx", () => {
+  it("verifies 100% 1:1 coverage of all 33 existing + 3 macOS permission + 37 v3 = 73 Tauri commands across lib.rs, tauriBridge.ts, and SendFloat.tsx", () => {
     const rustLibSource = Object.values(TAURI_RUST_LIB_SOURCES)[0];
     expect(rustLibSource).toBeTruthy();
 
@@ -750,14 +757,23 @@ describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IP
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && !s.startsWith("//"));
 
-    const rustExisting = registeredRaw.filter((entry) => !entry.startsWith("business_commands::"));
+    const rustNonBusiness = registeredRaw.filter(
+      (entry) => !entry.startsWith("business_commands::")
+    );
+    const rustMacPerm = rustNonBusiness.filter((cmd) =>
+      (MAC_PERMISSION_TAURI_COMMANDS as readonly string[]).includes(cmd)
+    );
+    const rustExisting = rustNonBusiness.filter(
+      (cmd) => !(MAC_PERMISSION_TAURI_COMMANDS as readonly string[]).includes(cmd)
+    );
     const rustV3 = registeredRaw
       .filter((entry) => entry.startsWith("business_commands::"))
       .map((entry) => entry.replace(/^business_commands::/, ""));
 
     expect(rustExisting).toHaveLength(33);
+    expect(rustMacPerm).toHaveLength(3);
     expect(rustV3).toHaveLength(37);
-    expect(rustExisting.length + rustV3.length).toBe(70);
+    expect(rustExisting.length + rustMacPerm.length + rustV3.length).toBe(73);
 
     const bridgeSource = PRODUCTION_DESKTOP_SOURCES["../lib/tauriBridge.ts"];
     const sendFloatSource = PRODUCTION_DESKTOP_SOURCES["./SendFloat.tsx"];
@@ -768,6 +784,14 @@ describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IP
     expect(EXISTING_TAURI_COMMANDS).toHaveLength(33);
     for (const cmd of rustExisting) {
       expect(EXISTING_TAURI_COMMANDS).toContain(cmd);
+      expect(bridgeSource).toContain(`"${cmd}"`);
+      expect(bridgeSource).toMatch(new RegExp(`invokeTauriCommand(?:<[^()]+>)?\\(\\s*"${cmd}"`));
+    }
+
+    // All 3 macOS-only permission commands must be bridged in tauriBridge.ts.
+    expect(MAC_PERMISSION_TAURI_COMMANDS).toHaveLength(3);
+    for (const cmd of rustMacPerm) {
+      expect(MAC_PERMISSION_TAURI_COMMANDS).toContain(cmd);
       expect(bridgeSource).toContain(`"${cmd}"`);
       expect(bridgeSource).toMatch(new RegExp(`invokeTauriCommand(?:<[^()]+>)?\\(\\s*"${cmd}"`));
     }
@@ -792,14 +816,15 @@ describe("Static source guard: zero-mock deletion & 33 existing + 37 v3 Tauri IP
       expect(sendFloatSource).toContain(`"${cmd}"`);
     }
 
-    // Total unique commands bridged across tauriBridge.ts (33 + 35) + SendFloat.tsx (2) == 70 (33 + 37).
+    // Total unique commands bridged across tauriBridge.ts (33 + 3 + 35) + SendFloat.tsx (2) == 73.
     const allFrontendCommands = new Set<string>([
       ...EXISTING_TAURI_COMMANDS,
+      ...MAC_PERMISSION_TAURI_COMMANDS,
       ...V3_TAURI_COMMANDS,
       ...sendFloatV3Commands,
     ]);
-    expect(allFrontendCommands.size).toBe(70);
-    for (const cmd of [...rustExisting, ...rustV3]) {
+    expect(allFrontendCommands.size).toBe(73);
+    for (const cmd of [...rustExisting, ...rustMacPerm, ...rustV3]) {
       expect(allFrontendCommands.has(cmd)).toBe(true);
     }
   });
@@ -1253,6 +1278,113 @@ describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts
     expect(securityHtml).not.toContain("本机被控运行态诊断");
     expect(securityHtml).not.toContain("系统权限引导");
     expect(securityHtml).not.toContain("主机工具显式授权");
+    // macOS permission banner stays hidden on non-macOS hosts
+    expect(securityHtml).not.toContain("mac-permission-warning-banner");
+  });
+
+  it("③b macOS-only permission banner and UU-style MacPermissionModal render version-accurate macOS 27.3+ labels and states", () => {
+    expect(getMacAccessibilityPermissionTitle(27, 3)).toBe("系统与 App 保护覆盖");
+    expect(getMacAccessibilityPermissionTitle(28, 0)).toBe("系统与 App 保护覆盖");
+    expect(getMacAccessibilityPermissionTitle(27, 0)).toBe("设备控制和数据访问");
+    expect(getMacAccessibilityPermissionTitle(26, 2)).toBe("辅助功能");
+
+    const macMissingStatus = {
+      is_macos: true,
+      host_eligible: true,
+      os_major: 27,
+      os_minor: 3,
+      os_patch: 1,
+      accessibility_granted: true,
+      screen_recording_granted: false,
+      screen_recording_may_need_restart: true,
+      running_in_app_bundle: true,
+      bundle_id: "io.linkpulse.desktop",
+      executable_path: "/Applications/瞬连 LinkPulse.app/Contents/MacOS/linkpulse-desktop",
+    };
+
+    expect(hasMissingMacPermissions(macMissingStatus)).toBe(true);
+    expect(canConfirmMacControlled(macMissingStatus)).toBe(false);
+    expect(hasMissingMacPermissions({ ...macMissingStatus, is_macos: false })).toBe(false);
+
+    // SettingsPage(security) renders the macOS warning bar ONLY when macOS permissions are missing
+    const macSecurityHtml = renderWithProviders(
+      createElement(SettingsPage, {
+        nav: makeNav({ route: { kind: "settings", tab: "security" } }),
+        initialTab: "security",
+      }),
+      makeUiContext({ macPermissionState: macMissingStatus })
+    );
+    expect(macSecurityHtml).toContain("系统权限未完整配置，无法使用全部远程功能。");
+    expect(macSecurityHtml).toContain("立即配置");
+
+    // MacPermissionModal renders native <dialog>, macOS 27.3 title, 已授权 / 去开启, 重启生效, and disabled 允许被控
+    const modalHtml = renderWithProviders(
+      createElement(MacPermissionModal, {
+        open: true,
+        status: macMissingStatus,
+        onClose: () => {},
+        onAutoRequestMissing: async () => macMissingStatus,
+        onRequestPermission: async () => macMissingStatus,
+        onRefreshStatus: async () => macMissingStatus,
+        onConfirmAllowRemote: async () => {},
+        onRelaunchApp: async () => {},
+      })
+    );
+    expect(modalHtml).toContain("<dialog");
+    expect(modalHtml).toContain("系统权限配置");
+    expect(modalHtml).toContain("系统与 App 保护覆盖");
+    expect(modalHtml).not.toContain("查看教程");
+    expect(modalHtml).toContain("已授权");
+    expect(modalHtml).toContain("录屏与系统录音");
+    expect(modalHtml).toContain("去开启");
+    expect(modalHtml).toContain("重启生效");
+    expect(modalHtml).toContain("允许被控");
+
+    // macOS 27.3+ with missing accessibility shows the "查看教程" helper link
+    const mac273UnauthedHtml = renderWithProviders(
+      createElement(MacPermissionModal, {
+        open: true,
+        status: { ...macMissingStatus, accessibility_granted: false },
+        onClose: () => {},
+        onAutoRequestMissing: async () => macMissingStatus,
+        onRequestPermission: async () => macMissingStatus,
+        onRefreshStatus: async () => macMissingStatus,
+        onConfirmAllowRemote: async () => {},
+        onRelaunchApp: async () => {},
+      })
+    );
+    expect(mac273UnauthedHtml).toContain("查看教程");
+
+    // Pre-27.3 macOS hides the 27.3-specific "查看教程" link and shows "辅助功能"
+    const mac26Html = renderWithProviders(
+      createElement(MacPermissionModal, {
+        open: true,
+        status: { ...macMissingStatus, os_major: 26, os_minor: 2, accessibility_granted: false },
+        onClose: () => {},
+        onAutoRequestMissing: async () => macMissingStatus,
+        onRequestPermission: async () => macMissingStatus,
+        onRefreshStatus: async () => macMissingStatus,
+        onConfirmAllowRemote: async () => {},
+        onRelaunchApp: async () => {},
+      })
+    );
+    expect(mac26Html).toContain("辅助功能");
+    expect(mac26Html).not.toContain("查看教程");
+
+    // Non-macOS status renders nothing
+    const nonMacHtml = renderWithProviders(
+      createElement(MacPermissionModal, {
+        open: true,
+        status: { ...macMissingStatus, is_macos: false },
+        onClose: () => {},
+        onAutoRequestMissing: async () => null,
+        onRequestPermission: async () => null,
+        onRefreshStatus: async () => null,
+        onConfirmAllowRemote: async () => {},
+        onRelaunchApp: async () => {},
+      })
+    );
+    expect(nonMacHtml).toBe("");
   });
 
   it("④ LAN QR / 6-digit trust code modal & SAS confirmation overlay render and generate QR SVG", () => {

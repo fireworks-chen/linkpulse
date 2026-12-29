@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { Badge, Button, Input, Select, Switch, useToast } from "@pikoloo/darwin-ui";
 import { motion } from "motion/react";
 import {
+  AlertTriangle,
   ClipboardCheck,
   Eye,
   EyeOff,
@@ -49,6 +50,7 @@ import {
   Sheet,
   useDesktopUi,
 } from "../OsIcon";
+import { hasMissingMacPermissions } from "../../components/MacPermissionModal";
 import { desktopStore, useDesktopStore, type DesktopStore } from "../store";
 import type { AppNavActions, SettingsTab } from "../types";
 
@@ -829,6 +831,31 @@ export function SettingsPage({
                 />
               </SettingCardRow>
             </div>
+
+            {/* macOS-only system permission warning banner (UU Remote parity) */}
+            {hasMissingMacPermissions(ui.macPermissionState) && (
+              <div
+                role="status"
+                data-testid="mac-permission-warning-banner"
+                className="px-4 py-2.5 rounded-[8px] bg-[#fff7ed] border border-[#fde6c4] flex items-center gap-2 text-[13px] text-[#555c68]"
+              >
+                <AlertTriangle size={15} className="text-[#f59e0b] shrink-0" />
+                <span>系统权限未完整配置，无法使用全部远程功能。</span>
+                <button
+                  type="button"
+                  data-testid="mac-permission-open-modal"
+                  onClick={() =>
+                    ui.openMacPermissionModal?.({
+                      autoRequest: true,
+                      enableAllowRemoteOnConfirm: !allowRemoteOn,
+                    })
+                  }
+                  className="text-[#266eff] hover:text-[#1a5be6] font-medium bg-transparent border-0 p-0"
+                >
+                  立即配置
+                </button>
+              </div>
+            )}
 
             {/* Card 2: 允许他人远程协助 */}
             <div className="uu-card overflow-hidden">

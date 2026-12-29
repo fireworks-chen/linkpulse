@@ -263,6 +263,21 @@ export interface HostRuntimeStatus {
   updated_at: string;
 }
 
+/** macOS-only live TCC privacy permission status snapshot (always `is_macos: false` on non-macOS). */
+export interface MacPermissionStatus {
+  is_macos: boolean;
+  host_eligible: boolean;
+  os_major: number;
+  os_minor: number;
+  os_patch: number;
+  accessibility_granted: boolean;
+  screen_recording_granted: boolean;
+  screen_recording_may_need_restart: boolean;
+  running_in_app_bundle: boolean;
+  bundle_id?: string | null;
+  executable_path?: string | null;
+}
+
 export interface PairedEngineClient {
   uuid: string;
   name: string;

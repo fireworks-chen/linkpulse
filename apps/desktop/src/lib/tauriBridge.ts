@@ -27,6 +27,7 @@ import {
   type LanTrustCodeTicket,
   type LinkPulsePermission,
   type LocalHostState,
+  type MacPermissionStatus,
   type NativeSessionDescriptor,
   type PairedEngineClient,
   type PartnerFavorite,
@@ -162,6 +163,13 @@ export const EXISTING_TAURI_COMMANDS = [
   "start_remote_session",
   "stop_remote_session",
   "wake_device",
+] as const;
+
+/** macOS-only TCC privacy permission & relaunch Tauri commands registered in `lib.rs`. */
+export const MAC_PERMISSION_TAURI_COMMANDS = [
+  "get_mac_permission_status",
+  "request_mac_permissions",
+  "relaunch_app",
 ] as const;
 
 /** Frozen v3 Tauri IPC commands for Wave 2 business modules & preferences. */
@@ -1050,6 +1058,43 @@ export async function sendHostSas(): Promise<void> {
 export async function openPermissionSettings(kind: PermissionKind): Promise<void> {
   if (!isTauriRuntime()) return;
   await invokeTauriCommand<void>("open_permission_settings", { kind });
+}
+
+export async function getMacPermissionStatus(): Promise<MacPermissionStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      is_macos: false,
+      host_eligible: false,
+      os_major: 0,
+      os_minor: 0,
+      os_patch: 0,
+      accessibility_granted: false,
+      screen_recording_granted: false,
+      screen_recording_may_need_restart: false,
+      running_in_app_bundle: false,
+      bundle_id: null,
+      executable_path: null,
+    };
+  }
+  return invokeTauriCommand<MacPermissionStatus>("get_mac_permission_status");
+}
+
+export async function requestMacPermissions(
+  kinds: PermissionKind[] = [],
+  openSettings = false
+): Promise<MacPermissionStatus> {
+  if (!isTauriRuntime()) {
+    return getMacPermissionStatus();
+  }
+  return invokeTauriCommand<MacPermissionStatus>("request_mac_permissions", {
+    kinds,
+    openSettings,
+  });
+}
+
+export async function relaunchApp(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invokeTauriCommand<void>("relaunch_app");
 }
 
 export async function fetchAuthPolicy(): Promise<RemoteAuthPolicy> {
@@ -2105,6 +2150,9 @@ export interface DesktopBridge {
   disconnectHostSession: typeof disconnectHostSession;
   sendHostSas: typeof sendHostSas;
   openPermissionSettings: typeof openPermissionSettings;
+  getMacPermissionStatus?: typeof getMacPermissionStatus;
+  requestMacPermissions?: typeof requestMacPermissions;
+  relaunchApp?: typeof relaunchApp;
   fetchAuthPolicy: typeof fetchAuthPolicy;
   updateAuthPolicy: typeof updateAuthPolicy;
   listTrustedHosts: typeof listTrustedHosts;
@@ -2178,6 +2226,9 @@ export const tauriBridge: DesktopBridge = {
   disconnectHostSession,
   sendHostSas,
   openPermissionSettings,
+  getMacPermissionStatus,
+  requestMacPermissions,
+  relaunchApp,
   fetchAuthPolicy,
   updateAuthPolicy,
   listTrustedHosts,

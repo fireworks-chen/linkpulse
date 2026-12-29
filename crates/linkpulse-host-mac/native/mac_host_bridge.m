@@ -99,6 +99,39 @@ void lp_mac_probe_system_info(LPMacSystemInfo *out_info) {
     }
 }
 
+void lp_mac_probe_bundle_info(LPMacBundleInfo *out_info) {
+    if (out_info == NULL) {
+        return;
+    }
+    memset(out_info, 0, sizeof(LPMacBundleInfo));
+
+    @autoreleasepool {
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *bundlePath = bundle.bundlePath;
+        NSString *bundleId = bundle.bundleIdentifier;
+        NSString *execPath = bundle.executablePath;
+
+        bool hasAppSuffix = (bundlePath != nil && [[bundlePath lowercaseString] hasSuffix:@".app"]);
+        bool hasBundleId = (bundleId != nil && bundleId.length > 0);
+        out_info->running_in_app_bundle = (hasAppSuffix && hasBundleId);
+
+        if (hasBundleId) {
+            const char *utf8 = [bundleId UTF8String];
+            if (utf8 != NULL) {
+                strncpy(out_info->bundle_id, utf8, sizeof(out_info->bundle_id) - 1);
+                out_info->bundle_id[sizeof(out_info->bundle_id) - 1] = '\0';
+            }
+        }
+        if (execPath != nil && execPath.length > 0) {
+            const char *utf8 = [execPath UTF8String];
+            if (utf8 != NULL) {
+                strncpy(out_info->executable_path, utf8, sizeof(out_info->executable_path) - 1);
+                out_info->executable_path[sizeof(out_info->executable_path) - 1] = '\0';
+            }
+        }
+    }
+}
+
 bool lp_mac_probe_main_display_mode(LPMacDisplayModeInfo *out_info) {
     if (out_info == NULL) {
         return false;
@@ -155,7 +188,16 @@ bool lp_mac_preflight_accessibility(void) {
 }
 
 bool lp_mac_request_accessibility(void) {
-    return CGRequestPostEventAccess();
+    @autoreleasepool {
+        // Trigger ApplicationServices AX prompt first (`kAXTrustedCheckOptionPrompt = @YES`) so
+        // macOS displays the native prompt and registers the bundle in System Settings ->
+        // Privacy & Security -> Accessibility / "系统与 App 保护覆盖" (macOS 27.3+).
+        NSDictionary *options = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
+        bool axTrusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options) ? true : false;
+        // Also ensure CoreGraphics PostEvent TCC registration is populated.
+        bool postEventTrusted = CGRequestPostEventAccess();
+        return axTrusted || postEventTrusted;
+    }
 }
 
 bool lp_mac_open_privacy_settings(uint32_t pane) {
@@ -171,6 +213,12 @@ bool lp_mac_open_privacy_settings(uint32_t pane) {
                 break;
             case LP_MAC_PRIVACY_LOCAL_NETWORK:
                 urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
+                break;
+            case LP_MAC_PRIVACY_INPUT_MONITORING:
+                urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+                break;
+            case LP_MAC_PRIVACY_FULL_DISK:
+                urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
                 break;
             default:
                 urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";

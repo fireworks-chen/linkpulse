@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use linkpulse_proto::{
-    AudioCaptureMode, HostDegradationCode, HostSupportLevel, PermissionKind,
+    AudioCaptureMode, HostDegradationCode, HostSupportLevel, MacPermissionStatus, PermissionKind,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::gate::evaluate_with_adapter;
 use crate::native_bridge::{LiveMacPlatformAdapter, MacPlatformAdapter};
 
 /// ScreenCaptureKit error code: user declined or revoked capture permission.
@@ -304,19 +305,160 @@ pub fn request_mac_permission(kind: PermissionKind) -> bool {
     request_permission_with_adapter(&adapter, kind)
 }
 
+/// Probes the current macOS TCC permission snapshot without triggering any interactive OS prompt.
+pub fn probe_mac_permission_status_with_adapter(
+    adapter: &dyn MacPlatformAdapter,
+    screen_recording_prompted_this_session: bool,
+    min_major_override: Option<u32>,
+) -> MacPermissionStatus {
+    let gate = evaluate_with_adapter(adapter, min_major_override);
+    let hw = gate.hardware_info();
+    let perms = adapter.preflight_permissions();
+    let bundle = adapter.probe_bundle_info();
+
+    MacPermissionStatus {
+        is_macos: true,
+        host_eligible: gate.is_eligible(),
+        os_major: hw.os_major,
+        os_minor: hw.os_minor,
+        os_patch: hw.os_patch,
+        accessibility_granted: perms.accessibility,
+        screen_recording_granted: perms.screen_recording,
+        screen_recording_may_need_restart: screen_recording_prompted_this_session
+            && !perms.screen_recording,
+        running_in_app_bundle: bundle.running_in_app_bundle,
+        bundle_id: bundle.bundle_id,
+        executable_path: bundle.executable_path,
+    }
+}
+
+/// Probes the live macOS TCC permission snapshot without prompting the user.
+pub fn probe_mac_permission_status(
+    screen_recording_prompted_this_session: bool,
+) -> MacPermissionStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let adapter = LiveMacPlatformAdapter;
+        probe_mac_permission_status_with_adapter(
+            &adapter,
+            screen_recording_prompted_this_session,
+            None,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = screen_recording_prompted_this_session;
+        MacPermissionStatus::non_macos()
+    }
+}
+
+/// Requests one or more macOS TCC permissions (skipping already-granted items) and optionally
+/// opens the matching macOS System Settings privacy pane.
+///
+/// When `kinds` is empty, defaults to requesting `[Accessibility, ScreenRecording]`.
+/// Returns `(latest_status, screen_recording_was_requested)`.
+pub fn request_mac_permissions_with_adapter(
+    adapter: &dyn MacPlatformAdapter,
+    kinds: &[PermissionKind],
+    open_settings: bool,
+    previously_prompted_screen_recording: bool,
+    min_major_override: Option<u32>,
+) -> (MacPermissionStatus, bool) {
+    let effective_kinds: Vec<PermissionKind> = if kinds.is_empty() {
+        vec![PermissionKind::Accessibility, PermissionKind::ScreenRecording]
+    } else {
+        let mut dedup = Vec::with_capacity(kinds.len());
+        for &k in kinds {
+            if !dedup.contains(&k) {
+                dedup.push(k);
+            }
+        }
+        dedup
+    };
+
+    let mut screen_recording_requested = previously_prompted_screen_recording;
+    let mut pane_to_open: Option<PermissionKind> = None;
+
+    for &kind in &effective_kinds {
+        let preflight = adapter.preflight_permissions();
+        let already_granted = match kind {
+            PermissionKind::Accessibility => preflight.accessibility,
+            PermissionKind::ScreenRecording | PermissionKind::SystemAudio => {
+                preflight.screen_recording
+            }
+            PermissionKind::LocalNetwork => true,
+        };
+        if !already_granted {
+            if pane_to_open.is_none() {
+                pane_to_open = Some(kind);
+            }
+            if matches!(
+                kind,
+                PermissionKind::ScreenRecording | PermissionKind::SystemAudio
+            ) {
+                screen_recording_requested = true;
+            }
+            let _ = request_permission_with_adapter(adapter, kind);
+        }
+    }
+
+    if open_settings {
+        let target_pane = pane_to_open.or_else(|| effective_kinds.first().copied());
+        if let Some(pane) = target_pane {
+            let _ = adapter.open_permission_settings(pane);
+        }
+    }
+
+    let status = probe_mac_permission_status_with_adapter(
+        adapter,
+        screen_recording_requested,
+        min_major_override,
+    );
+    (status, screen_recording_requested)
+}
+
+/// Requests macOS TCC permissions against the live host OS and optionally opens System Settings.
+pub fn request_mac_permissions(
+    kinds: &[PermissionKind],
+    open_settings: bool,
+    previously_prompted_screen_recording: bool,
+) -> (MacPermissionStatus, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let adapter = LiveMacPlatformAdapter;
+        request_mac_permissions_with_adapter(
+            &adapter,
+            kinds,
+            open_settings,
+            previously_prompted_screen_recording,
+            None,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (kinds, open_settings, previously_prompted_screen_recording);
+        (MacPermissionStatus::non_macos(), false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use super::*;
     use crate::gate::HardwareOsInfo;
-    use crate::native_bridge::NativeVirtualDisplay;
+    use crate::native_bridge::{MacBundleInfo, NativeVirtualDisplay};
+    use std::sync::Mutex;
 
     struct MockPermAdapter {
         screen_recording: AtomicBool,
         accessibility: AtomicBool,
         req_sc_calls: AtomicU32,
         req_ax_calls: AtomicU32,
+        os_major: u32,
+        os_minor: u32,
+        os_patch: u32,
+        opened_panes: Mutex<Vec<PermissionKind>>,
     }
 
     impl MockPermAdapter {
@@ -326,6 +468,10 @@ mod tests {
                 accessibility: AtomicBool::new(ax),
                 req_sc_calls: AtomicU32::new(0),
                 req_ax_calls: AtomicU32::new(0),
+                os_major: 27,
+                os_minor: 3,
+                os_patch: 1,
+                opened_panes: Mutex::new(Vec::new()),
             }
         }
     }
@@ -336,10 +482,19 @@ mod tests {
                 arch: "arm64".into(),
                 is_arm64: true,
                 is_rosetta: false,
-                os_major: 26,
-                os_minor: 0,
-                os_patch: 0,
-                chip_brand: None,
+                os_major: self.os_major,
+                os_minor: self.os_minor,
+                os_patch: self.os_patch,
+                chip_brand: Some("Apple M3".into()),
+            }
+        }
+        fn probe_bundle_info(&self) -> MacBundleInfo {
+            MacBundleInfo {
+                running_in_app_bundle: true,
+                bundle_id: Some("io.linkpulse.desktop".into()),
+                executable_path: Some(
+                    "/Applications/瞬连 LinkPulse.app/Contents/MacOS/linkpulse-desktop".into(),
+                ),
             }
         }
         fn preflight_permissions(&self) -> PermissionSnapshot {
@@ -356,7 +511,8 @@ mod tests {
             self.req_ax_calls.fetch_add(1, Ordering::SeqCst);
             self.accessibility.load(Ordering::Acquire)
         }
-        fn open_permission_settings(&self, _kind: PermissionKind) -> bool {
+        fn open_permission_settings(&self, kind: PermissionKind) -> bool {
+            self.opened_panes.lock().unwrap().push(kind);
             true
         }
         fn is_screen_locked(&self) -> bool {
@@ -570,5 +726,58 @@ mod tests {
         let err2 = verify_view_only_readback(false, &vo_true)
             .expect_err("full-control read-back mismatch must fail closed");
         assert!(err2.contains("expected view_only_enforced=false"));
+    }
+
+    #[test]
+    fn mac_permission_status_probe_and_auto_request_work_without_duplicate_prompts() {
+        let missing = MockPermAdapter::new(false, false);
+
+        // Initial probe is strictly read-only (zero TCC prompts, zero restart hint).
+        let snap0 = probe_mac_permission_status_with_adapter(&missing, false, None);
+        assert!(snap0.is_macos);
+        assert!(snap0.host_eligible);
+        assert_eq!((snap0.os_major, snap0.os_minor, snap0.os_patch), (27, 3, 1));
+        assert!(!snap0.accessibility_granted);
+        assert!(!snap0.screen_recording_granted);
+        assert!(!snap0.screen_recording_may_need_restart);
+        assert!(snap0.running_in_app_bundle);
+        assert_eq!(snap0.bundle_id.as_deref(), Some("io.linkpulse.desktop"));
+        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 0);
+
+        // Empty `kinds` auto-requests BOTH Accessibility and Screen Recording without opening System Settings.
+        let (snap1, sc_prompted) =
+            request_mac_permissions_with_adapter(&missing, &[], false, false, None);
+        assert!(sc_prompted);
+        assert!(snap1.screen_recording_may_need_restart);
+        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 1);
+        assert!(missing.opened_panes.lock().unwrap().is_empty());
+
+        // Clicking "去开启" on Accessibility triggers request + opens Privacy_Accessibility.
+        missing.accessibility.store(false, Ordering::Release);
+        let (_, sc_prompted2) = request_mac_permissions_with_adapter(
+            &missing,
+            &[PermissionKind::Accessibility],
+            true,
+            sc_prompted,
+            None,
+        );
+        assert!(sc_prompted2);
+        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *missing.opened_panes.lock().unwrap(),
+            vec![PermissionKind::Accessibility]
+        );
+
+        // Once both are granted, auto-request skips OS prompts and clears restart hint.
+        missing.accessibility.store(true, Ordering::Release);
+        missing.screen_recording.store(true, Ordering::Release);
+        let (snap2, _) =
+            request_mac_permissions_with_adapter(&missing, &[], false, sc_prompted2, None);
+        assert!(snap2.all_required_granted());
+        assert!(!snap2.screen_recording_may_need_restart);
+        assert_eq!(missing.req_ax_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(missing.req_sc_calls.load(Ordering::SeqCst), 1);
     }
 }

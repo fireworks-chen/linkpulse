@@ -145,6 +145,51 @@ pub enum PermissionKind {
     LocalNetwork,
 }
 
+/// macOS-only live TCC privacy permission status snapshot.
+///
+/// Always returns `is_macos = false` on Windows/Linux so the macOS permission banner and
+/// configuration dialog are strictly scoped to macOS hosts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacPermissionStatus {
+    #[serde(default)]
+    pub is_macos: bool,
+    #[serde(default)]
+    pub host_eligible: bool,
+    #[serde(default)]
+    pub os_major: u32,
+    #[serde(default)]
+    pub os_minor: u32,
+    #[serde(default)]
+    pub os_patch: u32,
+    #[serde(default)]
+    pub accessibility_granted: bool,
+    #[serde(default)]
+    pub screen_recording_granted: bool,
+    /// True when Screen Recording was missing and has been requested/opened during this
+    /// process lifetime (macOS TCC commonly requires restarting the app before a newly
+    /// granted Screen Recording switch becomes active in the running process).
+    #[serde(default)]
+    pub screen_recording_may_need_restart: bool,
+    #[serde(default)]
+    pub running_in_app_bundle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+}
+
+impl MacPermissionStatus {
+    /// Clean non-macOS snapshot (`is_macos = false`).
+    pub fn non_macos() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when both Accessibility and Screen Recording are granted.
+    pub const fn all_required_granted(&self) -> bool {
+        self.accessibility_granted && self.screen_recording_granted
+    }
+}
+
 /// Advertised streaming capabilities and port bindings of a LinkPulse host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCapabilities {

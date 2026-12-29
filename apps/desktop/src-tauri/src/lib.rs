@@ -16,7 +16,10 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -39,10 +42,10 @@ use linkpulse_player_native::NativeSessionDescriptor;
 use linkpulse_proto::{
     AuthResponse, DeviceInfo, DeviceOs, HostDegradationCode, HostRuntimeStatus, HostSupportLevel,
     LanPairDecision, LanRedeemRequest, LanTrustCodeTicket, LinkPulsePermission, LocalHostState,
-    PairedEngineClient, PermissionKind, PermissionPreset, QrSessionConfirmResponse,
-    QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset, RemoteAuthPolicy,
-    SessionPermission, SessionRequest, SignalingMessage, ToolPermission, WakeDeviceResponse,
-    DEFAULT_LINKPULSE_LAN_CTRL_PORT,
+    MacPermissionStatus, PairedEngineClient, PermissionKind, PermissionPreset,
+    QrSessionConfirmResponse, QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset,
+    RemoteAuthPolicy, SessionPermission, SessionRequest, SignalingMessage, ToolPermission,
+    WakeDeviceResponse, DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use linkpulse_stream::{ApolloClient, ClientIdentity};
 use serde::Serialize;
@@ -392,6 +395,7 @@ pub(crate) struct DesktopState {
     pub(crate) host_controlled: Arc<host_controlled::HostControlledTracker>,
     #[allow(dead_code)]
     pub(crate) business: Arc<business_commands::BusinessRuntime>,
+    pub(crate) mac_screen_recording_prompted: Arc<AtomicBool>,
 }
 
 impl DesktopState {
@@ -1290,11 +1294,91 @@ async fn open_permission_settings(
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
     state.client_lock.require_unlocked()?;
+    #[cfg(target_os = "macos")]
+    if matches!(
+        kind,
+        PermissionKind::ScreenRecording | PermissionKind::SystemAudio
+    ) {
+        state
+            .mac_screen_recording_prompted
+            .store(true, Ordering::Release);
+    }
     state
         .host_control
         .open_permission_settings(kind)
         .await
         .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn get_mac_permission_status(
+    state: State<'_, DesktopState>,
+) -> Result<MacPermissionStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let prompted = state.mac_screen_recording_prompted.load(Ordering::Acquire);
+        tokio::task::spawn_blocking(move || {
+            linkpulse_host_mac::probe_mac_permission_status(prompted)
+        })
+        .await
+        .map_err(|err| format!("probe macOS permissions failed: {err}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+        Ok(MacPermissionStatus::non_macos())
+    }
+}
+
+#[tauri::command]
+async fn request_mac_permissions(
+    kinds: Option<Vec<PermissionKind>>,
+    open_settings: Option<bool>,
+    app_handle: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<MacPermissionStatus, String> {
+    state.client_lock.require_unlocked()?;
+    #[cfg(target_os = "macos")]
+    {
+        let req_kinds = kinds.unwrap_or_default();
+        let should_open = open_settings.unwrap_or(false);
+        let previously_prompted = state.mac_screen_recording_prompted.load(Ordering::Acquire);
+
+        let (status, sc_prompted) = tokio::task::spawn_blocking(move || {
+            linkpulse_host_mac::request_mac_permissions(
+                &req_kinds,
+                should_open,
+                previously_prompted,
+            )
+        })
+        .await
+        .map_err(|err| format!("request macOS permissions failed: {err}"))?;
+
+        if sc_prompted {
+            state
+                .mac_screen_recording_prompted
+                .store(true, Ordering::Release);
+        }
+
+        if state.engine.local_host_state().allow_remote {
+            if let Ok(runtime_status) = state.host_control.probe(true).await {
+                let _ = app_handle.emit("linkpulse://host-runtime-status", &runtime_status);
+                let _ = state.engine.refresh_host_status().await;
+            }
+        }
+        Ok(status)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (kinds, open_settings, app_handle, state);
+        Ok(MacPermissionStatus::non_macos())
+    }
+}
+
+#[tauri::command]
+fn relaunch_app(app_handle: AppHandle, state: State<'_, DesktopState>) -> Result<(), String> {
+    state.client_lock.require_unlocked()?;
+    app_handle.restart();
 }
 
 #[tauri::command]
@@ -3943,6 +4027,7 @@ pub fn run() {
                 hosted_media_sessions,
                 host_controlled,
                 business,
+                mac_screen_recording_prompted: Arc::new(AtomicBool::new(false)),
             });
             {
                 let managed = app.state::<DesktopState>();
@@ -3977,6 +4062,9 @@ pub fn run() {
             disconnect_host_session,
             send_host_sas,
             open_permission_settings,
+            get_mac_permission_status,
+            request_mac_permissions,
+            relaunch_app,
             get_auth_policy,
             set_auth_policy,
             list_trusted_hosts,

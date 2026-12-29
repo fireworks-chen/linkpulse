@@ -1958,3 +1958,169 @@ progress::-webkit-progress-value {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ============================================================================
+ * macOS-Only System Permission Modal (<dialog> per Modern Web Guidance)
+ * ============================================================================ */
+
+dialog.lp-mac-perm-dialog {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  width: min(656px, calc(100vw - 32px));
+  max-width: 656px;
+  max-height: calc(100vh - 32px);
+  overflow: visible;
+  color: var(--ink-1);
+}
+
+dialog.lp-mac-perm-dialog[open] {
+  display: block;
+}
+
+dialog.lp-mac-perm-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.lp-mac-perm-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.lp-mac-perm-panel {
+  background: #ffffff;
+  border: 1px solid var(--uu-border);
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+}
+
+.lp-mac-perm-visual {
+  position: relative;
+  min-height: 196px;
+  border-radius: 12px;
+  padding: 16px 14px;
+  background: linear-gradient(145deg, #ff968a 0%, #f57a6f 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+}
+
+.lp-mac-perm-window {
+  width: 100%;
+  height: 158px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 10px 26px rgba(133, 39, 31, 0.22);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.lp-mac-perm-window-bar {
+  height: 18px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #f5f6f8;
+  border-bottom: 1px solid #eceef2;
+}
+
+.lp-mac-perm-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.lp-mac-perm-window-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 62px 1fr;
+  min-height: 0;
+}
+
+.lp-mac-perm-window-side {
+  padding: 10px 8px;
+  background: #fafbfc;
+  border-right: 1px solid #eef0f4;
+}
+
+.lp-mac-perm-window-pane {
+  padding: 10px;
+  background: #ffffff;
+}
+
+.lp-mac-perm-callout-top {
+  position: absolute;
+  top: 16px;
+  right: 14px;
+  max-width: 154px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #1f2329;
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.16);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.lp-mac-perm-callout-toggle {
+  position: absolute;
+  left: 36px;
+  right: 12px;
+  top: 84px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: #ffffff;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.18);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lp-mac-perm-mini-switch {
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: #266eff;
+  padding: 2px;
+  display: inline-flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.lp-mac-perm-mini-knob {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+
+.lp-mac-perm-callout-privacy {
+  position: absolute;
+  left: 10px;
+  bottom: 34px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: #266eff;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: 0 6px 14px rgba(38, 110, 255, 0.36);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}

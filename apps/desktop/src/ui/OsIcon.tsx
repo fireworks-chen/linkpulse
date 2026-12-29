@@ -53,6 +53,7 @@ import {
   type HostRuntimeStatus,
   type HostSupportLevel,
   type LinkPulsePermission,
+  type MacPermissionStatus,
   type PairedEngineClient,
   type PartnerFavorite,
   type PermissionKind,
@@ -700,6 +701,17 @@ export interface DesktopUiContextValue {
   removeTrustedHostRecord: (deviceId: string) => Promise<void>;
   disconnectActiveHostSession: (uuid?: string | null) => Promise<void>;
   openHostPermissionSettings: (kind: PermissionKind) => Promise<void>;
+  macPermissionState?: MacPermissionStatus | null;
+  openMacPermissionModal?: (opts?: {
+    autoRequest?: boolean;
+    enableAllowRemoteOnConfirm?: boolean;
+  }) => void;
+  refreshMacPermissionStatus?: () => Promise<MacPermissionStatus | null>;
+  requestMacPermissionAction?: (
+    kinds?: PermissionKind[],
+    openSettings?: boolean
+  ) => Promise<MacPermissionStatus | null>;
+  relaunchDesktopApp?: () => Promise<void>;
   updateAssistConfig: (allowAssist: boolean, codeMode: AssistCodeMode) => Promise<void>;
   createAssistCodeTicket: (
     allowedPermissions?: SessionPermission,

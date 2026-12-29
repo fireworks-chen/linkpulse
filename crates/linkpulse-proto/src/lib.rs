@@ -33,8 +33,8 @@ pub use bus::{
 };
 pub use host_contract::{
     AudioCaptureMode, EngineOtpTicket, EngineReadyHandshake, HostCapabilities, HostDegradationCode,
-    HostRuntimeStatus, HostSupportLevel, PairedEngineClient, PermissionKind, ToolCapabilities,
-    VirtualDisplayCapability, ENGINE_READY_PREFIX, HOST_CONTRACT_VERSION,
+    HostRuntimeStatus, HostSupportLevel, MacPermissionStatus, PairedEngineClient, PermissionKind,
+    ToolCapabilities, VirtualDisplayCapability, ENGINE_READY_PREFIX, HOST_CONTRACT_VERSION,
 };
 pub use lan_pair::{
     EncryptedOtpEnvelope, LanHostBanner, LanPairDecision, LanPairRequest, LanPairRequestResponse,

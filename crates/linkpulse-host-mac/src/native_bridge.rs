@@ -7,6 +7,15 @@ use tokio::sync::mpsc;
 
 use crate::gate::{HardwareOsInfo, MainDisplayMode};
 use crate::permissions::PermissionSnapshot;
+use serde::{Deserialize, Serialize};
+
+/// macOS bundle execution metadata (used to verify responsible TCC bundle identity).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacBundleInfo {
+    pub running_in_app_bundle: bool,
+    pub bundle_id: Option<String>,
+    pub executable_path: Option<String>,
+}
 
 /// Opaque handle representing a soft-reflected macOS virtual display instance.
 #[derive(Debug)]
@@ -114,6 +123,9 @@ extern "C" fn screen_lock_observer_trampoline(is_locked: bool, context: *mut std
 /// Injectable platform abstraction over macOS ObjC/CoreGraphics/IOKit APIs.
 pub trait MacPlatformAdapter: Send + Sync {
     fn probe_system_info(&self) -> HardwareOsInfo;
+    fn probe_bundle_info(&self) -> MacBundleInfo {
+        MacBundleInfo::default()
+    }
     fn probe_main_display_mode(&self) -> Option<MainDisplayMode> {
         None
     }
@@ -192,6 +204,29 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
                 os_patch: 0,
                 chip_brand: None,
             }
+        }
+    }
+
+    fn probe_bundle_info(&self) -> MacBundleInfo {
+        #[cfg(target_os = "macos")]
+        {
+            let mut raw = ffi::LPMacBundleInfo::default();
+            unsafe { ffi::lp_mac_probe_bundle_info(&mut raw) };
+            let read_cstr = |buf: &[std::ffi::c_char]| -> Option<String> {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let bytes: Vec<u8> = buf[..end].iter().map(|&c| c as u8).collect();
+                let s = String::from_utf8_lossy(&bytes).trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            };
+            MacBundleInfo {
+                running_in_app_bundle: raw.running_in_app_bundle,
+                bundle_id: read_cstr(&raw.bundle_id),
+                executable_path: read_cstr(&raw.executable_path),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            MacBundleInfo::default()
         }
     }
 
@@ -444,6 +479,23 @@ pub(crate) mod ffi {
     }
 
     #[repr(C)]
+    pub(crate) struct LPMacBundleInfo {
+        pub running_in_app_bundle: bool,
+        pub bundle_id: [c_char; 256],
+        pub executable_path: [c_char; 1024],
+    }
+
+    impl Default for LPMacBundleInfo {
+        fn default() -> Self {
+            Self {
+                running_in_app_bundle: false,
+                bundle_id: [0; 256],
+                executable_path: [0; 1024],
+            }
+        }
+    }
+
+    #[repr(C)]
     #[derive(Default)]
     pub(crate) struct LPMacDisplayModeInfo {
         pub pixel_width: u32,
@@ -465,6 +517,7 @@ pub(crate) mod ffi {
 
     extern "C" {
         pub(crate) fn lp_mac_probe_system_info(out_info: *mut LPMacSystemInfo);
+        pub(crate) fn lp_mac_probe_bundle_info(out_info: *mut LPMacBundleInfo);
         pub(crate) fn lp_mac_probe_main_display_mode(out_info: *mut LPMacDisplayModeInfo) -> bool;
         pub(crate) fn lp_mac_preflight_screen_capture() -> bool;
         pub(crate) fn lp_mac_request_screen_capture() -> bool;
