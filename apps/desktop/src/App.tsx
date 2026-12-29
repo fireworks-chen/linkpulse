@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { UiKitProvider, useToast, isMacPlatform } from "./ui/kit";
 import {
   buildSessionRequest,
@@ -456,6 +457,47 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
   useEffect(() => {
     setHostStatusState(store.hostRuntimeStatus);
   }, [store.hostRuntimeStatus]);
+
+  // Open or focus standalone tool windows (File Transfer / Terminal / Port Forwarding) requested
+  // from the native GPU streaming window's Control Center `工具` submenu.
+  useEffect(() => {
+    if (!isTauriRuntime() || effectiveStandaloneTool) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    void listen<{
+      kind: StandaloneToolWindowKind;
+      device_id: string;
+      device_name?: string;
+    }>("linkpulse://open-tool-window", (event) => {
+      if (!active) return;
+      const payload = event.payload;
+      if (
+        payload &&
+        payload.device_id &&
+        (payload.kind === "file-transfer" ||
+          payload.kind === "terminal" ||
+          payload.kind === "port-forwarding")
+      ) {
+        void openOrFocusStandaloneToolWindow(
+          payload.kind,
+          payload.device_id,
+          payload.device_name || payload.device_id
+        );
+      }
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [effectiveStandaloneTool]);
 
   // Refresh trustedClients once whenever authoritative `store.hostControlled.active_sessions` changes.
   useEffect(() => {

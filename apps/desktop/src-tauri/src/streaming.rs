@@ -24,8 +24,9 @@ use linkpulse_core::{
     TrustOrigin, TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::{
-    active_backend, NativePlayerConfig, NativePlayerError, NativePlayerWindow,
-    NativeSessionDescriptor, NativeVideoCodec, PlayerControlEvent, PlayerInputEvent,
+    active_backend, CodecPreference, ColorMode, NativePlayerConfig, NativePlayerError,
+    NativePlayerWindow, NativeSessionDescriptor, NativeStreamState, NativeVideoCodec,
+    PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode, ResolutionMode, StreamQualityMode,
 };
 use linkpulse_proto::{
     AccountTrustAssertion, AssistRedeemResponse, CandidateType, ConflictPolicy,
@@ -39,8 +40,9 @@ use linkpulse_proto::{
 use linkpulse_stream::{
     ffi::{
         CONN_STATUS_OKAY, CONN_STATUS_POOR, MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_EXTENDED,
-        SCM_AV1_MAIN10, SCM_AV1_MAIN8, SCM_HEVC, SCM_HEVC_MAIN10, VIDEO_FORMAT_MASK_AV1,
-        VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
+        MODIFIER_META, SCM_AV1_HIGH10_444, SCM_AV1_HIGH8_444, SCM_AV1_MAIN10, SCM_AV1_MAIN8,
+        SCM_H264_HIGH8_444, SCM_HEVC, SCM_HEVC_MAIN10, SCM_HEVC_REXT10_444, SCM_HEVC_REXT8_444,
+        VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
     },
     session::recommended_bitrate_kbps,
     ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
@@ -57,6 +59,13 @@ use crate::otp_cipher::RsaOaepOtpCipher;
 const VK_CONTROL: i16 = 0x11;
 const VK_MENU: i16 = 0x12;
 const VK_DELETE: i16 = 0x2E;
+const VK_LWIN: i16 = 0x5B;
+const VK_LCONTROL: i16 = 0xA2;
+const VK_L: i16 = 0x4C;
+const VK_Q: i16 = 0x51;
+
+const MIN_CUSTOM_BITRATE_KBPS: u32 = 5_000;
+const MAX_CUSTOM_BITRATE_KBPS: u32 = 150_000;
 
 const MIN_STREAM_DIMENSION: u32 = 320;
 const MAX_STREAM_WIDTH: u32 = 7680;
@@ -353,6 +362,15 @@ impl SessionEventEmitter {
         let event = self.build_ended_event(reason, recovery);
         let _ = self.app_handle.emit("linkpulse://session-ended", event);
     }
+
+    fn emit_open_tool(&self, kind: &str, device_name: &str) {
+        let payload = serde_json::json!({
+            "kind": kind,
+            "device_id": self.target_device_id,
+            "device_name": device_name,
+        });
+        let _ = self.app_handle.emit("linkpulse://open-tool-window", payload);
+    }
 }
 
 /// Early-registered attempt cancellation token created before any network or pairing step so
@@ -531,21 +549,19 @@ struct ActiveStreamSession {
     /// Runtime `ToggleViewOnly` only locks input & updates UI state and MUST NOT alter whether
     /// disconnecting cancels the remote host desktop session.
     owns_host_session: bool,
-    launched_virtual_display: bool,
+    launched_virtual_display: Arc<AtomicBool>,
     virtual_display_pref: Arc<AtomicBool>,
+    auto_lock_on_disconnect: Arc<AtomicBool>,
+    target_os: Option<DeviceOs>,
     _route: PreparedRoute,
     telemetry_task: JoinHandle<()>,
 }
 
 impl ActiveStreamSession {
     fn should_cancel_on_disconnect(&self) -> bool {
-        let config_dirty =
-            self.virtual_display_pref.load(Ordering::Acquire) != self.launched_virtual_display;
-        should_cancel_host_on_disconnect(
-            self.owns_host_session,
-            self.launched_virtual_display,
-            config_dirty,
-        )
+        let launched = self.launched_virtual_display.load(Ordering::Acquire);
+        let config_dirty = self.virtual_display_pref.load(Ordering::Acquire) != launched;
+        should_cancel_host_on_disconnect(self.owns_host_session, launched, config_dirty)
     }
 
     fn shutdown_sync(&self) {
@@ -571,6 +587,32 @@ async fn shutdown_active_session(sess: ActiveStreamSession, cancel_host_if_owned
             .business
             .transfers
             .clear_active_window_drop_context_if_session(session_id);
+    }
+
+    // If user enabled `自动锁屏` in the Security Shield panel and this session has input control,
+    // lock the remote desktop BEFORE tearing down Moonlight's input channel.
+    if cancel_host_if_owned
+        && sess.auto_lock_on_disconnect.load(Ordering::Acquire)
+        && should_forward_input(&sess.view_only_flag)
+    {
+        let sent_lock = sess
+            .moonlight
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|ml| send_host_lock_screen_sequence(ml, sess.target_os))
+            })
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        if sent_lock {
+            tracing::info!(
+                %session_id,
+                target_os = ?sess.target_os,
+                "Sent auto-lock screen key chord before disconnecting"
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
     }
 
     let apollo_opt = match tokio::task::spawn_blocking(move || {
@@ -2481,16 +2523,132 @@ impl LiveStreamingController {
         );
 
         let moonlight_slot: Arc<Mutex<Option<MoonlightSession>>> = Arc::new(Mutex::new(None));
+        let active_superseded_slot: Arc<Mutex<Arc<AtomicBool>>> =
+            Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         // Security/memory invariant (P0-7): store a Weak handle in `player_slot` so
         // `player -> on_control -> player_slot` never forms a strong reference cycle.
         let player_slot: Arc<OnceLock<Weak<NativePlayerWindow>>> = Arc::new(OnceLock::new());
         let view_only_flag = Arc::new(AtomicBool::new(effective_view_only));
         let virtual_display_pref = Arc::new(AtomicBool::new(stream_cfg.virtual_display));
+        let launched_virtual_display_flag = Arc::new(AtomicBool::new(stream_cfg.virtual_display));
+        let auto_lock_flag = Arc::new(AtomicBool::new(false));
+        let reconfiguring_flag = Arc::new(AtomicBool::new(false));
         let audio_enabled = Arc::new(AtomicBool::new(stream_cfg.audio_enabled));
         let frame_counter = Arc::new(AtomicU64::new(0));
         let active_width = Arc::new(AtomicU32::new(stream_cfg.width));
         let active_height = Arc::new(AtomicU32::new(stream_cfg.height));
         let recovery_tracker = Arc::new(RecoverySignalTracker::new());
+
+        let (controller_width, controller_height) =
+            linkpulse_player_native::primary_display_resolution()
+                .map(|(w, h)| {
+                    (
+                        clamp_even_dimension(w, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH),
+                        clamp_even_dimension(h, MIN_STREAM_DIMENSION, MAX_STREAM_HEIGHT),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let w = if request.client_width >= MIN_STREAM_DIMENSION {
+                        request.client_width
+                    } else {
+                        stream_cfg.width
+                    };
+                    let h = if request.client_height >= MIN_STREAM_DIMENSION {
+                        request.client_height
+                    } else {
+                        stream_cfg.height
+                    };
+                    (
+                        clamp_even_dimension(w, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH),
+                        clamp_even_dimension(h, MIN_STREAM_DIMENSION, MAX_STREAM_HEIGHT),
+                    )
+                });
+        let (host_native_width, host_native_height) = host_display_caps
+            .filter(|c| c.max_width >= MIN_STREAM_DIMENSION && c.max_height >= MIN_STREAM_DIMENSION)
+            .map(|c| {
+                (
+                    clamp_even_dimension(c.max_width, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH),
+                    clamp_even_dimension(c.max_height, MIN_STREAM_DIMENSION, MAX_STREAM_HEIGHT),
+                )
+            })
+            .unwrap_or((stream_cfg.width, stream_cfg.height));
+        let target_os = target_device.as_ref().map(|d| d.os);
+        let initial_quality_mode = StreamQualityMode::from_proto_preset(request.quality);
+        let live_settings = Arc::new(Mutex::new(LiveStreamSettings {
+            width: stream_cfg.width,
+            height: stream_cfg.height,
+            fps: stream_cfg.fps,
+            bitrate_kbps: stream_cfg.bitrate_kbps,
+            controller_width,
+            controller_height,
+            host_native_width,
+            host_native_height,
+            resolution_mode: if stream_cfg.width == controller_width
+                && stream_cfg.height == controller_height
+            {
+                ResolutionMode::FollowController
+            } else if stream_cfg.width == host_native_width
+                && stream_cfg.height == host_native_height
+            {
+                ResolutionMode::FollowHost
+            } else {
+                ResolutionMode::Custom
+            },
+            custom_width: stream_cfg.width,
+            custom_height: stream_cfg.height,
+            virtual_display: stream_cfg.virtual_display,
+            virtual_display_supported: host_virtual_display_supported,
+            quality_mode: initial_quality_mode,
+            custom_bitrate_enabled: false,
+            custom_bitrate_kbps: stream_cfg
+                .bitrate_kbps
+                .clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS),
+            codec: native_codec,
+            codec_preference: CodecPreference::Auto,
+            color_mode: if stream_cfg.hdr {
+                ColorMode::Hdr10
+            } else if stream_cfg.chroma_444 {
+                ColorMode::TrueColor444
+            } else {
+                ColorMode::Standard420
+            },
+            privacy_mode: PrivacyScreenMode::Off,
+            privacy_forced_virtual_display: false,
+            host_muted: !stream_cfg.local_audio_play_mode,
+            auto_lock_on_disconnect: false,
+            reconfiguring: false,
+        }));
+
+        let reconfig_ctx = Arc::new(ReconfigureContext {
+            session_id,
+            target_device_id: request.target_device_id.clone(),
+            app_id,
+            host_ip: host_ip.clone(),
+            is_remote: prepared_route.is_remote,
+            mtu_packet_size: prepared_route.mtu_packet_size as u32,
+            host_virtual_display_supported,
+            host_display_caps,
+            server_info: server_info.clone(),
+            advertised_codecs: advertised_codecs.map(|slice| slice.to_vec()),
+            apollo: apollo.clone(),
+            player_slot: Arc::clone(&player_slot),
+            moonlight_slot: Arc::clone(&moonlight_slot),
+            active_superseded_slot: Arc::clone(&active_superseded_slot),
+            active_width: Arc::clone(&active_width),
+            active_height: Arc::clone(&active_height),
+            frame_counter: Arc::clone(&frame_counter),
+            audio_enabled: Arc::clone(&audio_enabled),
+            virtual_display_pref: Arc::clone(&virtual_display_pref),
+            launched_virtual_display: Arc::clone(&launched_virtual_display_flag),
+            last_launched_virtual_display: Arc::clone(&self.last_launched_virtual_display),
+            active: Arc::clone(&self.active),
+            recovery: Arc::clone(&recovery_tracker),
+            emitter: emitter.clone(),
+            settings: Arc::clone(&live_settings),
+            reconfig_lock: tokio::sync::Mutex::new(()),
+            reconfig_seq: AtomicU64::new(0),
+            reconfiguring_flag: Arc::clone(&reconfiguring_flag),
+        });
 
         // Wire native OS input events directly to moonlight-common-c (`LiSend*`),
         // strictly hard-gated by `view_only_flag`.
@@ -2557,6 +2715,9 @@ impl LiveStreamingController {
         let host_control_for_ctrl = Arc::clone(host_control);
         let target_spki_for_ctrl = verified_target_spki.clone();
         let client_spki_for_ctrl = client_spki.clone();
+        let device_name_for_ctrl = device_name.clone();
+        let reconfig_for_ctrl = Arc::clone(&reconfig_ctx);
+        let auto_lock_for_ctrl = Arc::clone(&auto_lock_flag);
 
         let on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync> = Arc::new(move |evt| {
             match evt {
@@ -2719,40 +2880,308 @@ impl LiveStreamingController {
                     }
                 }
                 PlayerControlEvent::CycleQuality => {
-                    emitter_for_ctrl.emit_status(
-                        "notice",
-                        "可在主界面切换画质预设后重新连接生效".to_string(),
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    let next_mode = {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        let next = match st.quality_mode {
+                            StreamQualityMode::Auto => StreamQualityMode::Hd,
+                            StreamQualityMode::Smooth => StreamQualityMode::Hd,
+                            StreamQualityMode::Hd => StreamQualityMode::UltraHd,
+                            StreamQualityMode::UltraHd => StreamQualityMode::Bluray,
+                            StreamQualityMode::Bluray => StreamQualityMode::Original,
+                            StreamQualityMode::Original => StreamQualityMode::Auto,
+                        };
+                        st.quality_mode = next;
+                        st.custom_bitrate_enabled = false;
+                        next
+                    };
+                    trigger_live_reconfigure(
+                        ctx,
+                        format!("画质已切换为「{}」", quality_mode_label(next_mode)),
                     );
                 }
                 PlayerControlEvent::ToggleVirtualDisplay(enabled) => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
                     if enabled && !host_virtual_display_supported {
                         virtual_display_for_ctrl.store(false, Ordering::Release);
+                        sync_live_state_to_player(&ctx);
                         emitter_for_ctrl.emit_status(
                             "virtual_display_off",
                             "目标主机暂未启用虚拟屏驱动，当前继续使用物理显示器".to_string(),
                         );
                         return;
                     }
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.virtual_display = enabled;
+                        if !enabled {
+                            st.privacy_mode = PrivacyScreenMode::Off;
+                            st.privacy_forced_virtual_display = false;
+                        }
+                    }
                     virtual_display_for_ctrl.store(enabled, Ordering::Release);
-                    if let Ok(mut guard) = active_for_ctrl.lock() {
-                        if let Some(sess) = guard.as_mut() {
-                            if sess.descriptor.session_id == session_id {
-                                sess.descriptor.virtual_display = enabled;
+                    trigger_live_reconfigure(
+                        ctx,
+                        if enabled {
+                            "已切换至独立虚拟屏".to_string()
+                        } else {
+                            "已切换回被控端物理显示器".to_string()
+                        },
+                    );
+                }
+                PlayerControlEvent::SetResolution {
+                    mode,
+                    width,
+                    height,
+                    virtual_display,
+                    fps,
+                } => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    if virtual_display == Some(true) && !host_virtual_display_supported {
+                        sync_live_state_to_player(&ctx);
+                        emitter_for_ctrl.emit_status(
+                            "notice",
+                            "目标主机暂未启用虚拟屏驱动，无法切换至独立虚拟屏".to_string(),
+                        );
+                        return;
+                    }
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.resolution_mode = mode;
+                        if mode == ResolutionMode::Custom
+                            && width >= MIN_STREAM_DIMENSION
+                            && height >= MIN_STREAM_DIMENSION
+                        {
+                            st.custom_width =
+                                clamp_even_dimension(width, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH);
+                            st.custom_height = clamp_even_dimension(
+                                height,
+                                MIN_STREAM_DIMENSION,
+                                MAX_STREAM_HEIGHT,
+                            );
+                        }
+                        if let Some(vd) = virtual_display {
+                            st.virtual_display = vd;
+                            virtual_display_for_ctrl.store(vd, Ordering::Release);
+                            if !vd {
+                                st.privacy_mode = PrivacyScreenMode::Off;
+                                st.privacy_forced_virtual_display = false;
+                            } else {
+                                st.privacy_forced_virtual_display = false;
+                            }
+                        }
+                        if let Some(req_fps) = fps {
+                            st.fps = req_fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
+                        }
+                    }
+                    let label = match mode {
+                        ResolutionMode::FollowController => "分辨率已设为跟随主控端".to_string(),
+                        ResolutionMode::FollowHost => "分辨率已设为跟随被控端".to_string(),
+                        ResolutionMode::Custom => format!("分辨率已切换为 {width}×{height}"),
+                    };
+                    trigger_live_reconfigure(ctx, label);
+                }
+                PlayerControlEvent::SetFps(req_fps) => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    let clamped = req_fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.fps = clamped;
+                    }
+                    trigger_live_reconfigure(ctx, format!("帧率上限已调整为 {clamped} FPS"));
+                }
+                PlayerControlEvent::SetQualityMode(mode) => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.quality_mode = mode;
+                        st.custom_bitrate_enabled = false;
+                    }
+                    trigger_live_reconfigure(
+                        ctx,
+                        format!("画质预设已切换为「{}」", quality_mode_label(mode)),
+                    );
+                }
+                PlayerControlEvent::SetBitrate {
+                    custom,
+                    bitrate_kbps,
+                } => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    let clamped = bitrate_kbps.clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS);
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.custom_bitrate_enabled = custom;
+                        if custom {
+                            st.custom_bitrate_kbps = clamped;
+                        }
+                    }
+                    let msg = if custom {
+                        format!("自定义码率已调整为 {} Mbps", clamped / 1000)
+                    } else {
+                        "已关闭自定义码率，恢复画质预设".to_string()
+                    };
+                    trigger_live_reconfigure(ctx, msg);
+                }
+                PlayerControlEvent::SetCodecPreference(pref) => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    if let Err(reason) = validate_codec_preference_supported(
+                        pref,
+                        ctx.server_info.server_codec_mode_support,
+                        ctx.advertised_codecs.as_deref(),
+                    ) {
+                        sync_live_state_to_player(&ctx);
+                        emitter_for_ctrl.emit_status("notice", reason);
+                        return;
+                    }
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.codec_preference = pref;
+                    }
+                    let label = match pref {
+                        CodecPreference::Auto => "自动协商",
+                        CodecPreference::H264 => "H.264",
+                        CodecPreference::Hevc => "H.265 (HEVC)",
+                        CodecPreference::Av1 => "AV1",
+                    };
+                    trigger_live_reconfigure(ctx, format!("视频编码格式已切换为 {label}"));
+                }
+                PlayerControlEvent::SetColorMode(color_mode) => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    if let Err(reason) = validate_color_mode_supported(
+                        color_mode,
+                        ctx.server_info.server_codec_mode_support,
+                    ) {
+                        sync_live_state_to_player(&ctx);
+                        emitter_for_ctrl.emit_status("notice", reason);
+                        return;
+                    }
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.color_mode = color_mode;
+                    }
+                    let label = match color_mode {
+                        ColorMode::Standard420 => "常规色彩 (4:2:0)",
+                        ColorMode::TrueColor444 => "真彩 (4:4:4)",
+                        ColorMode::Hdr10 => "HDR (10-bit)",
+                    };
+                    trigger_live_reconfigure(ctx, format!("色彩模式已切换为 {label}"));
+                }
+                PlayerControlEvent::SetPrivacyMode(mode) => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    match mode {
+                        PrivacyScreenMode::Off => {
+                            let need_restore_physical = {
+                                let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                                st.privacy_mode = PrivacyScreenMode::Off;
+                                if st.privacy_forced_virtual_display {
+                                    st.privacy_forced_virtual_display = false;
+                                    st.virtual_display = false;
+                                    virtual_display_for_ctrl.store(false, Ordering::Release);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if need_restore_physical {
+                                trigger_live_reconfigure(
+                                    ctx,
+                                    "被控端防窥模式已关闭，已恢复被控端物理显示屏".to_string(),
+                                );
+                            } else {
+                                sync_live_state_to_player(&ctx);
+                                emitter_for_ctrl.emit_status(
+                                    "notice",
+                                    "被控端防窥模式已关闭".to_string(),
+                                );
+                            }
+                        }
+                        PrivacyScreenMode::BlankScreen | PrivacyScreenMode::CloseDisplay => {
+                            if !host_virtual_display_supported {
+                                {
+                                    let mut st =
+                                        ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.privacy_mode = PrivacyScreenMode::Off;
+                                }
+                                sync_live_state_to_player(&ctx);
+                                emitter_for_ctrl.emit_status(
+                                    "notice",
+                                    "目标主机未启用虚拟屏驱动，暂无法关闭或遮挡被控端物理屏"
+                                        .to_string(),
+                                );
+                                return;
+                            }
+                            let need_enable_vdisp = {
+                                let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                                st.privacy_mode = mode;
+                                if !st.virtual_display {
+                                    st.virtual_display = true;
+                                    st.privacy_forced_virtual_display = true;
+                                    virtual_display_for_ctrl.store(true, Ordering::Release);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            let msg = match mode {
+                                PrivacyScreenMode::CloseDisplay => {
+                                    "被控端显示屏已关闭，仅使用隔离虚拟屏幕防护隐私"
+                                }
+                                PrivacyScreenMode::BlankScreen => {
+                                    "被控端防窥模式已开启黑屏防护（隔离虚拟屏遮挡物理屏幕）"
+                                }
+                                PrivacyScreenMode::Off => "被控端防窥模式已关闭",
+                            };
+                            if need_enable_vdisp {
+                                trigger_live_reconfigure(ctx, msg.to_string());
+                            } else {
+                                sync_live_state_to_player(&ctx);
+                                emitter_for_ctrl.emit_status("notice", msg.to_string());
                             }
                         }
                     }
-                    emitter_for_ctrl.emit_status(
-                        if enabled {
-                            "virtual_display_on"
+                }
+                PlayerControlEvent::SetHostMuted(muted) => {
+                    let ctx = Arc::clone(&reconfig_for_ctrl);
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        st.host_muted = muted;
+                    }
+                    trigger_live_reconfigure(
+                        ctx,
+                        if muted {
+                            "被控端已设为静音（仅本机播放声音）".to_string()
                         } else {
-                            "virtual_display_off"
-                        },
-                        if enabled {
-                            "已开启虚拟屏偏好，重新连接后将自动切换至独立虚拟显示器".to_string()
-                        } else {
-                            "已关闭虚拟屏偏好，重新连接后将使用物理显示器".to_string()
+                            "被控端已取消静音（允许被控端外放）".to_string()
                         },
                     );
+                }
+                PlayerControlEvent::SetAutoLockOnDisconnect(enabled) => {
+                    auto_lock_for_ctrl.store(enabled, Ordering::Release);
+                    {
+                        let mut st = reconfig_for_ctrl
+                            .settings
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        st.auto_lock_on_disconnect = enabled;
+                    }
+                    sync_live_state_to_player(&reconfig_for_ctrl);
+                    emitter_for_ctrl.emit_status(
+                        "notice",
+                        if enabled {
+                            "已开启结束远程自动锁屏".to_string()
+                        } else {
+                            "已关闭结束远程自动锁屏".to_string()
+                        },
+                    );
+                }
+                PlayerControlEvent::OpenFileTransfer => {
+                    emitter_for_ctrl.emit_open_tool("file-transfer", &device_name_for_ctrl);
+                }
+                PlayerControlEvent::OpenTerminal => {
+                    emitter_for_ctrl.emit_open_tool("terminal", &device_name_for_ctrl);
+                }
+                PlayerControlEvent::OpenPortForwarding => {
+                    emitter_for_ctrl.emit_open_tool("port-forwarding", &device_name_for_ctrl);
                 }
             }
         });
@@ -2886,7 +3315,12 @@ impl LiveStreamingController {
             }
         };
         let _ = player_slot.set(Arc::downgrade(&player));
+        sync_live_state_to_player(&reconfig_ctx);
 
+        let initial_superseded = active_superseded_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {
             player: Arc::clone(&player),
             frame_counter: Arc::clone(&frame_counter),
@@ -2906,6 +3340,7 @@ impl LiveStreamingController {
             recovery: Arc::clone(&recovery_tracker),
             active: Arc::clone(&self.active),
             last_conn_status: AtomicI32::new(CONN_STATUS_OKAY),
+            superseded: initial_superseded,
         });
 
         let server_info_owned = server_info.clone();
@@ -2987,6 +3422,7 @@ impl LiveStreamingController {
         let width_for_hud = Arc::clone(&active_width);
         let height_for_hud = Arc::clone(&active_height);
         let recovery_for_hud = Arc::clone(&recovery_tracker);
+        let reconfiguring_for_hud = Arc::clone(&reconfiguring_flag);
         let emitter_for_hud = emitter.clone();
         let telemetry_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -3019,15 +3455,17 @@ impl LiveStreamingController {
                     (Some(c), Some(p)) => Some(c.saturating_sub(p)),
                     _ => None,
                 };
-                if let Some(hint) =
-                    recovery_for_hud.on_telemetry_tick(submitted_delta, rendered_delta)
-                {
-                    tracing::warn!(
-                        signal = hint.signal,
-                        action = hint.action,
-                        "Emitting connection_timeout recovery hint from telemetry watchdog"
-                    );
-                    emitter_for_hud.emit_recovery_hint(&hint);
+                if !reconfiguring_for_hud.load(Ordering::Acquire) {
+                    if let Some(hint) =
+                        recovery_for_hud.on_telemetry_tick(submitted_delta, rendered_delta)
+                    {
+                        tracing::warn!(
+                            signal = hint.signal,
+                            action = hint.action,
+                            "Emitting connection_timeout recovery hint from telemetry watchdog"
+                        );
+                        emitter_for_hud.emit_recovery_hint(&hint);
+                    }
                 }
                 if tick_count <= 5 || (tick_count % 15) == 0 {
                     tracing::info!(
@@ -3070,8 +3508,10 @@ impl LiveStreamingController {
             view_only_flag,
             emitter: emitter.clone(),
             owns_host_session,
-            launched_virtual_display: stream_cfg.virtual_display,
+            launched_virtual_display: launched_virtual_display_flag,
             virtual_display_pref,
+            auto_lock_on_disconnect: auto_lock_flag,
+            target_os,
             _route: prepared_route,
             telemetry_task,
         };
@@ -4881,6 +5321,500 @@ fn send_ctrl_alt_del_sequence(session: &MoonlightSession) -> Result<(), linkpuls
     Ok(())
 }
 
+/// Injects the target OS screen-lock shortcut over the active Moonlight input channel
+/// (`Win + L` on Windows, `Ctrl + Cmd + Q` on macOS) when `自动锁屏` is enabled.
+fn send_host_lock_screen_sequence(
+    session: &MoonlightSession,
+    target_os: Option<DeviceOs>,
+) -> Result<(), linkpulse_stream::StreamError> {
+    if target_os == Some(DeviceOs::Macos) {
+        let ctrl_meta = MODIFIER_CTRL | MODIFIER_META;
+        session.send_keyboard_vk(VK_LCONTROL, true, MODIFIER_CTRL)?;
+        session.send_keyboard_vk(VK_LWIN, true, ctrl_meta)?;
+        session.send_keyboard_vk(VK_Q, true, ctrl_meta)?;
+        session.send_keyboard_vk(VK_Q, false, ctrl_meta)?;
+        session.send_keyboard_vk(VK_LWIN, false, MODIFIER_CTRL)?;
+        session.send_keyboard_vk(VK_LCONTROL, false, 0)?;
+    } else {
+        session.send_keyboard_vk(VK_LWIN, true, MODIFIER_META)?;
+        session.send_keyboard_vk(VK_L, true, MODIFIER_META)?;
+        session.send_keyboard_vk(VK_L, false, MODIFIER_META)?;
+        session.send_keyboard_vk(VK_LWIN, false, 0)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct LiveStreamSettings {
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    controller_width: u32,
+    controller_height: u32,
+    host_native_width: u32,
+    host_native_height: u32,
+    resolution_mode: ResolutionMode,
+    custom_width: u32,
+    custom_height: u32,
+    virtual_display: bool,
+    virtual_display_supported: bool,
+    quality_mode: StreamQualityMode,
+    custom_bitrate_enabled: bool,
+    custom_bitrate_kbps: u32,
+    codec: NativeVideoCodec,
+    codec_preference: CodecPreference,
+    color_mode: ColorMode,
+    privacy_mode: PrivacyScreenMode,
+    privacy_forced_virtual_display: bool,
+    host_muted: bool,
+    auto_lock_on_disconnect: bool,
+    reconfiguring: bool,
+}
+
+impl LiveStreamSettings {
+    fn to_native_stream_state(&self) -> NativeStreamState {
+        NativeStreamState {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bitrate_kbps: self.bitrate_kbps,
+            controller_width: self.controller_width,
+            controller_height: self.controller_height,
+            host_native_width: self.host_native_width,
+            host_native_height: self.host_native_height,
+            resolution_mode: self.resolution_mode,
+            virtual_display: self.virtual_display,
+            virtual_display_supported: self.virtual_display_supported,
+            quality_mode: self.quality_mode,
+            custom_bitrate_enabled: self.custom_bitrate_enabled,
+            custom_bitrate_kbps: self.custom_bitrate_kbps,
+            codec: self.codec,
+            codec_preference: self.codec_preference,
+            color_mode: self.color_mode,
+            privacy_mode: self.privacy_mode,
+            host_muted: self.host_muted,
+            auto_lock_on_disconnect: self.auto_lock_on_disconnect,
+            reconfiguring: self.reconfiguring,
+        }
+    }
+}
+
+struct ReconfigureContext {
+    session_id: Uuid,
+    target_device_id: String,
+    app_id: i32,
+    host_ip: String,
+    is_remote: bool,
+    mtu_packet_size: u32,
+    host_virtual_display_supported: bool,
+    host_display_caps: Option<HostDisplayCaps>,
+    server_info: ServerInfo,
+    advertised_codecs: Option<Vec<VideoCodec>>,
+    apollo: ApolloClient,
+    player_slot: Arc<OnceLock<Weak<NativePlayerWindow>>>,
+    moonlight_slot: Arc<Mutex<Option<MoonlightSession>>>,
+    active_superseded_slot: Arc<Mutex<Arc<AtomicBool>>>,
+    active_width: Arc<AtomicU32>,
+    active_height: Arc<AtomicU32>,
+    frame_counter: Arc<AtomicU64>,
+    audio_enabled: Arc<AtomicBool>,
+    virtual_display_pref: Arc<AtomicBool>,
+    launched_virtual_display: Arc<AtomicBool>,
+    last_launched_virtual_display: Arc<Mutex<HashMap<String, bool>>>,
+    active: Arc<Mutex<Option<ActiveStreamSession>>>,
+    recovery: Arc<RecoverySignalTracker>,
+    emitter: SessionEventEmitter,
+    settings: Arc<Mutex<LiveStreamSettings>>,
+    reconfig_lock: tokio::sync::Mutex<()>,
+    reconfig_seq: AtomicU64,
+    reconfiguring_flag: Arc<AtomicBool>,
+}
+
+fn quality_mode_label(mode: StreamQualityMode) -> &'static str {
+    match mode {
+        StreamQualityMode::Auto => "自动",
+        StreamQualityMode::Smooth => "省流",
+        StreamQualityMode::Hd => "高清",
+        StreamQualityMode::UltraHd => "超清",
+        StreamQualityMode::Bluray => "蓝光",
+        StreamQualityMode::Original => "原画",
+    }
+}
+
+fn validate_codec_preference_supported(
+    pref: CodecPreference,
+    server_codec_mode_support: i32,
+    advertised_codecs: Option<&[VideoCodec]>,
+) -> Result<(), String> {
+    let local_caps = detect_local_decoder_capabilities();
+    match pref {
+        CodecPreference::Auto | CodecPreference::H264 => Ok(()),
+        CodecPreference::Hevc => {
+            if !local_caps.hevc {
+                return Err("当前主控端硬件解码器暂不支持 H.265 (HEVC)".to_string());
+            }
+            if server_codec_mode_support != 0
+                && (server_codec_mode_support & (SCM_HEVC | SCM_HEVC_MAIN10)) == 0
+            {
+                return Err("当前被控端暂不支持 H.265 (HEVC) 编码".to_string());
+            }
+            if server_codec_mode_support == 0 {
+                if let Some(list) = advertised_codecs {
+                    if !list.is_empty() && !list.contains(&VideoCodec::Hevc) {
+                        return Err("当前被控端暂不支持 H.265 (HEVC) 编码".to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
+        CodecPreference::Av1 => {
+            if !local_caps.av1 {
+                return Err("当前主控端硬件解码器暂不支持 AV1（需支持 AV1 硬件解码的显卡/芯片）".to_string());
+            }
+            if server_codec_mode_support != 0
+                && (server_codec_mode_support & (SCM_AV1_MAIN8 | SCM_AV1_MAIN10)) == 0
+            {
+                return Err("当前被控端显卡暂不支持 AV1 编码".to_string());
+            }
+            if server_codec_mode_support == 0 {
+                if let Some(list) = advertised_codecs {
+                    if !list.is_empty() && !list.contains(&VideoCodec::Av1) {
+                        return Err("当前被控端显卡暂不支持 AV1 编码".to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_color_mode_supported(
+    color_mode: ColorMode,
+    server_codec_mode_support: i32,
+) -> Result<(), String> {
+    match color_mode {
+        ColorMode::Standard420 => Ok(()),
+        ColorMode::TrueColor444 => {
+            if server_codec_mode_support != 0 {
+                let mask_444 = SCM_H264_HIGH8_444
+                    | SCM_HEVC_REXT8_444
+                    | SCM_HEVC_REXT10_444
+                    | SCM_AV1_HIGH8_444
+                    | SCM_AV1_HIGH10_444;
+                if (server_codec_mode_support & mask_444) == 0 {
+                    return Err("当前被控端显卡暂不支持真彩 (4:4:4) 编码模式".to_string());
+                }
+            }
+            Ok(())
+        }
+        ColorMode::Hdr10 => {
+            if server_codec_mode_support != 0 {
+                let mask_10bit = SCM_HEVC_MAIN10 | SCM_AV1_MAIN10;
+                if (server_codec_mode_support & mask_10bit) == 0 {
+                    return Err("当前被控端显卡暂不支持 HDR 10-bit 模式".to_string());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn sync_live_state_to_player(ctx: &ReconfigureContext) {
+    let snapshot = ctx
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .to_native_stream_state();
+    if let Some(player) = ctx.player_slot.get().and_then(Weak::upgrade) {
+        player.sync_stream_state(snapshot);
+    }
+}
+
+fn trigger_live_reconfigure(ctx: Arc<ReconfigureContext>, reason: String) {
+    let seq = ctx.reconfig_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    ctx.reconfiguring_flag.store(true, Ordering::Release);
+    {
+        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+        st.reconfiguring = true;
+    }
+    sync_live_state_to_player(&ctx);
+    tauri::async_runtime::spawn(async move {
+        reconfigure_active_stream(ctx, seq, reason).await;
+    });
+}
+
+async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reason: String) {
+    let _guard = ctx.reconfig_lock.lock().await;
+    if ctx.reconfig_seq.load(Ordering::Acquire) != seq {
+        return;
+    }
+    let Some(player) = ctx.player_slot.get().and_then(Weak::upgrade) else {
+        ctx.reconfiguring_flag.store(false, Ordering::Release);
+        return;
+    };
+    if player.is_closed() {
+        ctx.reconfiguring_flag.store(false, Ordering::Release);
+        return;
+    }
+
+    let snapshot = ctx
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    let (mut req_w, mut req_h) = match snapshot.resolution_mode {
+        ResolutionMode::FollowController => {
+            (snapshot.controller_width, snapshot.controller_height)
+        }
+        ResolutionMode::FollowHost => (snapshot.host_native_width, snapshot.host_native_height),
+        ResolutionMode::Custom => (snapshot.custom_width, snapshot.custom_height),
+    };
+    if !snapshot.virtual_display && snapshot.resolution_mode == ResolutionMode::FollowController {
+        if let Some(caps) = ctx.host_display_caps {
+            if caps.max_width >= MIN_STREAM_DIMENSION
+                && caps.max_height >= MIN_STREAM_DIMENSION
+                && (req_w > caps.max_width || req_h > caps.max_height)
+            {
+                let scale = (caps.max_width as f64 / req_w as f64)
+                    .min(caps.max_height as f64 / req_h as f64);
+                req_w = ((req_w as f64 * scale).round() as u32).clamp(2, caps.max_width);
+                req_h = ((req_h as f64 * scale).round() as u32).clamp(2, caps.max_height);
+            }
+        }
+    }
+    let width = clamp_even_dimension(req_w, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH);
+    let height = clamp_even_dimension(req_h, MIN_STREAM_DIMENSION, MAX_STREAM_HEIGHT);
+    let fps = snapshot.fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
+    let chroma_444 = snapshot.color_mode == ColorMode::TrueColor444;
+    let hdr = snapshot.color_mode == ColorMode::Hdr10;
+    let bitrate_kbps = if snapshot.custom_bitrate_enabled {
+        snapshot
+            .custom_bitrate_kbps
+            .clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS)
+    } else if let Some(preset_kbps) = snapshot.quality_mode.preset_bitrate_kbps() {
+        if chroma_444 {
+            preset_kbps.saturating_mul(2).min(MAX_CUSTOM_BITRATE_KBPS)
+        } else {
+            preset_kbps
+        }
+    } else {
+        recommended_bitrate_kbps(width, height, fps, chroma_444)
+            .clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS)
+    };
+
+    let negotiated_codec = match snapshot.codec_preference {
+        CodecPreference::Auto => negotiate_stream_codec(
+            ctx.server_info.server_codec_mode_support,
+            ctx.server_info.max_luma_pixels_hevc,
+            width,
+            height,
+            ctx.advertised_codecs.as_deref(),
+        ),
+        CodecPreference::H264 => VideoCodec::H264,
+        CodecPreference::Hevc => VideoCodec::Hevc,
+        CodecPreference::Av1 => VideoCodec::Av1,
+    };
+    let effective_virtual_display =
+        snapshot.virtual_display && ctx.host_virtual_display_supported;
+
+    let mut new_cfg = StreamConfig::from_preset(ctx.host_ip.clone(), linkpulse_proto::QualityPreset::Balanced)
+        .with_remote_route(ctx.is_remote, Some(ctx.mtu_packet_size));
+    new_cfg.width = width;
+    new_cfg.height = height;
+    new_cfg.fps = fps;
+    new_cfg.bitrate_kbps = bitrate_kbps;
+    new_cfg.codec = negotiated_codec;
+    new_cfg.chroma_444 = chroma_444;
+    new_cfg.hdr = hdr;
+    new_cfg.virtual_display = effective_virtual_display;
+    new_cfg.audio_enabled = ctx.audio_enabled.load(Ordering::Acquire);
+    new_cfg.local_audio_play_mode = !snapshot.host_muted;
+
+    tracing::info!(
+        session_id = %ctx.session_id,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        codec = ?negotiated_codec,
+        chroma_444,
+        hdr,
+        virtual_display = effective_virtual_display,
+        host_muted = snapshot.host_muted,
+        reason = %reason,
+        "Reconfiguring active native stream in place"
+    );
+
+    // 1. Mark previous MoonlightSession's ConnectionEventListener as superseded BEFORE stopping it
+    //    so its `connection_terminated` callback NEVER closes the open NativePlayerWindow!
+    let new_superseded = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = ctx
+            .active_superseded_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.store(true, Ordering::Release);
+        *slot = Arc::clone(&new_superseded);
+    }
+
+    let prev_ml = ctx.moonlight_slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(old_session) = prev_ml {
+        let _ = tokio::task::spawn_blocking(move || old_session.stop()).await;
+    }
+
+    if player.is_closed() {
+        ctx.reconfiguring_flag.store(false, Ordering::Release);
+        return;
+    }
+
+    // 2. Cancel current Apollo session and launch the updated configuration cleanly.
+    let _ = ctx.apollo.cancel_session().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let (rikey, rikey_id) = match PairingCrypto::generate_rikey_and_id() {
+        Ok(pair) => pair,
+        Err(err) => {
+            finish_reconfigure_error(&ctx, format!("重新生成会话密钥失败: {err}"));
+            return;
+        }
+    };
+
+    let launch = match ctx
+        .apollo
+        .launch(ctx.app_id, &new_cfg, &rikey, rikey_id)
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            finish_reconfigure_error(&ctx, format!("切换串流参数失败: {err}"));
+            return;
+        }
+    };
+
+    if player.is_closed() {
+        let _ = ctx.apollo.cancel_session().await;
+        ctx.reconfiguring_flag.store(false, Ordering::Release);
+        return;
+    }
+
+    let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {
+        player: Arc::clone(&player),
+        frame_counter: Arc::clone(&ctx.frame_counter),
+        width: Arc::clone(&ctx.active_width),
+        height: Arc::clone(&ctx.active_height),
+        recovery: Arc::clone(&ctx.recovery),
+        emitter: ctx.emitter.clone(),
+    });
+    let audio_sink: Arc<dyn AudioSampleSink> = Arc::new(NativeAudioBridge {
+        player: Arc::clone(&player),
+        audio_enabled: Arc::clone(&ctx.audio_enabled),
+    });
+    let listener: Arc<dyn ConnectionEventListener> = Arc::new(NativeConnectionBridge {
+        session_id: ctx.session_id,
+        target_device_id: ctx.target_device_id.clone(),
+        emitter: ctx.emitter.clone(),
+        recovery: Arc::clone(&ctx.recovery),
+        active: Arc::clone(&ctx.active),
+        last_conn_status: AtomicI32::new(CONN_STATUS_OKAY),
+        superseded: new_superseded,
+    });
+
+    let server_info_owned = ctx.server_info.clone();
+    let rtsp_url = launch.session_url.clone();
+    let cfg_for_start = new_cfg.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        MoonlightSession::start(
+            &server_info_owned,
+            Some(&rtsp_url),
+            &cfg_for_start,
+            rikey,
+            rikey_id,
+            video_sink,
+            Some(audio_sink),
+            Some(listener),
+        )
+    })
+    .await;
+
+    let new_ml = match started {
+        Ok(Ok(ml)) => ml,
+        Ok(Err(err)) => {
+            finish_reconfigure_error(&ctx, format!("重建串流连接失败: {err}"));
+            return;
+        }
+        Err(err) => {
+            finish_reconfigure_error(&ctx, format!("重建串流线程异常: {err}"));
+            return;
+        }
+    };
+
+    if player.is_closed() {
+        let _ = tokio::task::spawn_blocking(move || new_ml.stop()).await;
+        let _ = ctx.apollo.cancel_session().await;
+        ctx.reconfiguring_flag.store(false, Ordering::Release);
+        return;
+    }
+
+    if let Ok(mut guard) = ctx.moonlight_slot.lock() {
+        *guard = Some(new_ml);
+    }
+    ctx.active_width.store(width, Ordering::Relaxed);
+    ctx.active_height.store(height, Ordering::Relaxed);
+    ctx.virtual_display_pref
+        .store(effective_virtual_display, Ordering::Release);
+    ctx.launched_virtual_display
+        .store(effective_virtual_display, Ordering::Release);
+    if let Ok(mut map) = ctx.last_launched_virtual_display.lock() {
+        map.insert(ctx.target_device_id.clone(), effective_virtual_display);
+    }
+    if let Ok(mut guard) = ctx.active.lock() {
+        if let Some(sess) = guard.as_mut() {
+            if sess.descriptor.session_id == ctx.session_id {
+                sess.descriptor.virtual_display = effective_virtual_display;
+            }
+        }
+    }
+
+    let native_codec =
+        NativeVideoCodec::from_proto_codec(negotiated_codec).unwrap_or(NativeVideoCodec::H264);
+    {
+        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+        st.width = width;
+        st.height = height;
+        st.fps = fps;
+        st.bitrate_kbps = bitrate_kbps;
+        st.codec = native_codec;
+        st.virtual_display = effective_virtual_display;
+        st.reconfiguring = false;
+    }
+    ctx.reconfiguring_flag.store(false, Ordering::Release);
+    sync_live_state_to_player(&ctx);
+
+    let mbps = bitrate_kbps / 1000;
+    let disp_tag = if effective_virtual_display {
+        "虚拟屏"
+    } else {
+        "物理屏"
+    };
+    ctx.emitter.emit_status(
+        "streaming",
+        format!("{reason}（{width}×{height} @ {fps} FPS · {mbps} Mbps · {disp_tag}）"),
+    );
+}
+
+fn finish_reconfigure_error(ctx: &ReconfigureContext, message: String) {
+    tracing::warn!(session_id = %ctx.session_id, error = %message, "Live stream reconfigure failed");
+    {
+        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+        st.reconfiguring = false;
+    }
+    ctx.reconfiguring_flag.store(false, Ordering::Release);
+    sync_live_state_to_player(ctx);
+    ctx.emitter.emit_status("notice", message);
+}
+
 struct NativeVideoBridge {
     player: Arc<NativePlayerWindow>,
     frame_counter: Arc<AtomicU64>,
@@ -5035,10 +5969,14 @@ struct NativeConnectionBridge {
     recovery: Arc<RecoverySignalTracker>,
     active: Arc<Mutex<Option<ActiveStreamSession>>>,
     last_conn_status: AtomicI32,
+    superseded: Arc<AtomicBool>,
 }
 
 impl ConnectionEventListener for NativeConnectionBridge {
     fn stage_failed(&self, _stage: i32, stage_name: &str, error_code: i32) {
+        if self.superseded.load(Ordering::Acquire) {
+            return;
+        }
         tracing::warn!(
             session_id = %self.session_id,
             stage_name,
@@ -5050,6 +5988,9 @@ impl ConnectionEventListener for NativeConnectionBridge {
     }
 
     fn connection_status_update(&self, status: i32) {
+        if self.superseded.load(Ordering::Acquire) {
+            return;
+        }
         let prev = self.last_conn_status.swap(status, Ordering::AcqRel);
         if let Some((phase, message)) = connection_status_notice(prev, status) {
             if status == CONN_STATUS_POOR {
@@ -5070,6 +6011,14 @@ impl ConnectionEventListener for NativeConnectionBridge {
     }
 
     fn connection_terminated(&self, error_code: i32) {
+        if self.superseded.load(Ordering::Acquire) {
+            tracing::debug!(
+                session_id = %self.session_id,
+                error_code,
+                "Ignoring connection_terminated for superseded MoonlightSession during live reconfigure"
+            );
+            return;
+        }
         tracing::info!(
             session_id = %self.session_id,
             error_code,
