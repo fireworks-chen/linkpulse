@@ -9,10 +9,13 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Switch,
+  UtilityCard,
   useToast,
-} from "@pikoloo/darwin-ui";
-import { Popover, PopoverContent, PopoverTrigger } from "../UuPopup";
+} from "../kit";
 import { motion } from "motion/react";
 import {
   Check,
@@ -75,17 +78,31 @@ export function ProgressSteps({
       {steps.map((text, i) => (
         <div key={text} className={step >= i ? "current" : ""}>
           {step > i ? (
-            <Check className="done" />
+            <Check size={16} strokeWidth={2.2} className="done" />
           ) : step === i ? (
-            <LoaderCircle className="animate-spin" />
+            <LoaderCircle size={16} strokeWidth={2} className="animate-spin" />
           ) : (
-            <Circle />
+            <Circle size={16} strokeWidth={1.8} />
           )}
-          {text}
+          <span>{text}</span>
         </div>
       ))}
     </div>
   );
+}
+
+/** Splits a localized diagnostic error into user-facing summary + collapsible raw details. */
+function splitDiagnosticError(raw: string): { summary: string; detail: string | null } {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(.*?)[（(]\s*原始错误[:：]\s*([\s\S]+?)[）)]$/);
+  if (match) {
+    const summary = match[1].trim().replace(/[。；;，,]+$/, "") + "。";
+    const detail = match[2].trim();
+    if (summary.length > 1 && detail.length > 0) {
+      return { summary, detail };
+    }
+  }
+  return { summary: trimmed, detail: null };
 }
 
 function stageToProgressStep(stage: SessionConnectionStage): number {
@@ -248,23 +265,20 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
   };
 
   return (
-    <div className="uu-page max-w-[720px]">
-      <h1 className="uu-page-title text-[22px] font-bold mb-5">远程协助</h1>
+    <div className="lp-page">
+      <h1 className="lp-page-title mb-6">远程协助</h1>
 
       {assistUnavailable && (
-        <div
-          role="status"
-          className="uu-notice-banner mb-4 px-4 py-3 rounded-[8px] bg-[#f7f8fa] border border-[#eef0f4] text-[12.5px] text-[#555c68]"
-        >
+        <UtilityCard role="status" className="mb-5 px-5 py-3.5 lp-caption">
           远程协助服务尚未在当前客户端启用。局域网设备可直接使用 6 位信任码完成直连配对。
-        </div>
+        </UtilityCard>
       )}
 
-      {/* Card 1: 本设备 (1:1 UU Remote) */}
-      <div className="uu-card mb-4 overflow-hidden">
-        <div className="px-5 py-3.5 flex items-center justify-between gap-3">
-          <strong className="text-[15px] font-semibold text-[#1f2329]">本设备</strong>
-          <div className="flex items-center gap-2.5 text-[13px] text-[#555c68]">
+      {/* Stitch 07 Card 1: 本设备 */}
+      <UtilityCard className="mb-5">
+        <div className="px-6 py-4 flex items-center justify-between gap-3 border-b border-[var(--lp-divider-soft)]">
+          <strong className="lp-card-title">本设备</strong>
+          <div className="flex items-center gap-3 text-[13px] text-[var(--lp-ink-48)]">
             <span>允许他人远程协助</span>
             <Switch
               checked={allowAssist}
@@ -275,24 +289,20 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
           </div>
         </div>
 
-        <div className="uu-divider h-px bg-[#eef0f4]" />
-
-        <div className="px-5 py-5 flex flex-wrap items-center justify-between gap-5">
-          {/* Left Column: 9-Digit Assist ID */}
+        <div className="px-6 py-6 flex flex-wrap items-center justify-between gap-5">
           <div>
-            <div className="text-[12px] text-[#8f959e] mb-1.5">本设备 9 位协助 ID</div>
-            <div className="mono text-[24px] font-bold tracking-wider text-[#1f2329]">
+            <div className="lp-fine mb-2">本设备 9 位协助 ID</div>
+            <div className="font-display lp-mono text-[30px] font-semibold tracking-[-0.374px] leading-tight text-[var(--lp-ink)]">
               {selfNineCode || (assistUnavailable ? "— — —" : "获取中…")}
             </div>
           </div>
 
-          {/* Middle/Right Column: Verification Mode + Code + Controls */}
           <div className="min-w-[210px]">
             <button
               type="button"
               disabled={busyConfig || assistUnavailable || controllerOnly}
               onClick={() => void handleToggleCodeMode()}
-              className="text-[12px] text-[#8f959e] hover:text-[#1f2329] mb-1.5 inline-flex items-center gap-1 transition-colors"
+              className="border-0 bg-transparent p-0 text-[12px] text-[var(--lp-ink-48)] hover:text-[var(--lp-ink)] mb-2 inline-flex items-center gap-1"
             >
               <span>
                 验证方式：{codeMode === "manual_only" ? "手动确认连接" : "仅使用临时验证码"}
@@ -305,56 +315,56 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                 <div className="flex items-center gap-2">
                   {ticket ? (
                     <>
-                      <span className="mono text-[20px] font-bold tracking-[0.16em] text-[#1f2329]">
+                      <span className="lp-mono text-[22px] font-semibold tracking-[0.14em] text-[var(--lp-ink)]">
                         {visible ? ticket.temp_code : "••••••"}
                       </span>
-                      <button
-                        type="button"
+                      <Button
+                        variant="circle"
+                        className="!w-8 !h-8"
                         title={visible ? "隐藏验证码" : "显示验证码"}
                         aria-label={visible ? "隐藏验证码" : "显示验证码"}
                         onClick={() => setVisible((v) => !v)}
-                        className="w-7 h-7 rounded-[6px] hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#555c68]"
                       >
-                        {visible ? <EyeOff size={15} /> : <Eye size={15} />}
-                      </button>
-                      <button
-                        type="button"
+                        {visible ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </Button>
+                      <Button
+                        variant="circle"
+                        className="!w-8 !h-8"
                         title="重新签发验证码"
                         aria-label="重新签发验证码"
                         disabled={creatingTicket}
                         onClick={() => void handleCreateTicket()}
-                        className="w-7 h-7 rounded-[6px] hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#555c68]"
                       >
                         <RefreshCw size={14} className={creatingTicket ? "animate-spin" : ""} />
-                      </button>
+                      </Button>
                     </>
                   ) : (
-                    <button
-                      type="button"
+                    <Button
+                      variant="pearl"
+                      size="sm"
                       disabled={assistUnavailable || creatingTicket}
                       onClick={() => void handleCreateTicket()}
-                      className="uu-btn h-8 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] inline-flex items-center gap-1.5"
                     >
                       <KeyRound size={13} />
                       {creatingTicket ? "生成中…" : "生成临时验证码"}
-                    </button>
+                    </Button>
                   )}
 
                   <Popover>
                     <PopoverTrigger asChild>
-                      <button
-                        type="button"
+                      <Button
+                        variant="circle"
+                        className="!w-8 !h-8"
                         title="协助验证码设置"
                         aria-label="协助验证码设置"
-                        className="w-7 h-7 rounded-[6px] hover:bg-[#f2f4f7] inline-flex items-center justify-center text-[#555c68]"
                       >
-                        <Settings size={15} />
-                      </button>
+                        <Settings size={14} />
+                      </Button>
                     </PopoverTrigger>
-                    <PopoverContent align="end" className="w-64 p-3.5 bg-white">
+                    <PopoverContent align="end" className="w-64 p-4">
                       <div className="flex flex-col gap-3 text-[12.5px]">
                         <div className="between">
-                          <span className="text-[#555c68]">票据权限</span>
+                          <span className="text-[var(--lp-ink-48)]">票据权限</span>
                           <Segment
                             items={["仅观看", "完整控制"] as const}
                             value={ticketScope}
@@ -362,8 +372,8 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                           />
                         </div>
                         {ticket && (
-                          <div className="flex items-center justify-between pt-2 border-t border-[#eef0f4]">
-                            <span className="text-[#8f959e]">
+                          <div className="flex items-center justify-between pt-2.5 border-t border-[var(--lp-divider-soft)]">
+                            <span className="text-[var(--lp-ink-48)]">
                               {ticket.allowed_permissions.input ? "完整控制" : "仅观看"} ·{" "}
                               {remainingSecs > 0 ? `${remainingSecs}s` : "已过期"}
                             </span>
@@ -371,7 +381,7 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                               type="button"
                               disabled={revokingTicket}
                               onClick={() => void handleRevokeTicket()}
-                              className="error text-[12px] inline-flex items-center gap-1"
+                              className="border-0 bg-transparent p-0 error text-[12px] inline-flex items-center gap-1"
                             >
                               <ShieldOff size={12} />
                               {revokingTicket ? "撤销中…" : "立即撤销"}
@@ -383,7 +393,7 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                           onClick={() =>
                             ui.openLanPairModal(controllerOnly ? "redeem" : "share")
                           }
-                          className="link justify-start text-[12px] pt-1 border-t border-[#eef0f4]"
+                          className="link justify-start inline-flex items-center gap-1.5 text-[12px] pt-2 border-t border-[var(--lp-divider-soft)]"
                         >
                           <QrCode size={13} />
                           局域网信任码配对
@@ -392,14 +402,14 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                     </PopoverContent>
                   </Popover>
                 </div>
-                <div className="text-[11.5px] text-[#8f959e] mt-1">
+                <div className="lp-fine mt-1.5">
                   {ticket && remainingSecs > 0
                     ? `每次远控结束刷新 · 剩余 ${Math.ceil(remainingSecs / 60)} 分钟`
                     : "每次远控结束刷新"}
                 </div>
               </>
             ) : (
-              <div className="text-[13px] text-[#8f959e] py-1">
+              <div className="lp-caption py-1">
                 {controllerOnly
                   ? "当前仅支持主控模式"
                   : allowAssist
@@ -409,35 +419,33 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
             )}
           </div>
 
-          {/* Right CTA: Copy & Share */}
-          <button
-            type="button"
+          <Button
+            variant="primary"
+            size="md"
             disabled={!selfNineCode}
             onClick={() => void handleShareCopy()}
-            className="uu-btn h-9 px-5 rounded-[6px] border border-[#d8dde6] bg-white text-[13px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
           >
             复制并分享
-          </button>
+          </Button>
         </div>
-      </div>
+      </UtilityCard>
 
-      {/* Card 2: 远控伙伴设备 (1:1 UU Remote) */}
-      <div className="uu-card overflow-hidden">
-        <div className="px-5 py-4">
-          <strong className="text-[15px] font-semibold text-[#1f2329] block">远控伙伴设备</strong>
-          <span className="text-[12.5px] text-[#8f959e] mt-1 block">
+      {/* Stitch 07 Card 2: 远控伙伴设备 */}
+      <UtilityCard>
+        <div className="px-6 py-4 border-b border-[var(--lp-divider-soft)]">
+          <strong className="lp-card-title block">远控伙伴设备</strong>
+          <span className="lp-caption mt-1 block">
             通过其他设备的【设备ID】及【设备验证码】启动远程控制
           </span>
         </div>
 
-        <div className="uu-divider h-px bg-[#eef0f4]" />
-
-        <form onSubmit={(e) => void handleRedeemSubmit(e)} className="px-5 py-4">
+        <form onSubmit={(e) => void handleRedeemSubmit(e)} className="px-6 py-5 border-b border-[var(--lp-divider-soft)]">
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[180px]">
-              <div className="text-[12.5px] text-[#555c68] mb-1.5">伙伴的设备ID</div>
+              <div className="text-[12.5px] font-semibold text-[var(--lp-ink-80)] mb-2">伙伴的设备ID</div>
               <Input
-                className="partner-input h-9"
+                inputSize="lg"
+                className="partner-input"
                 inputMode="numeric"
                 aria-label="伙伴 9 位设备 ID"
                 placeholder="请输入设备ID"
@@ -457,10 +465,11 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                 }}
               />
             </div>
-            <div className="w-[155px] shrink-0">
-              <div className="text-[12.5px] text-[#555c68] mb-1.5">验证码</div>
+            <div className="w-[164px] shrink-0">
+              <div className="text-[12.5px] font-semibold text-[var(--lp-ink-80)] mb-2">验证码</div>
               <Input
-                className="code-input h-9"
+                inputSize="lg"
+                className="code-input"
                 aria-label="6 位临时协助验证码"
                 autoComplete="one-time-code"
                 placeholder="6 位验证码"
@@ -476,37 +485,34 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                 }}
               />
             </div>
-            <button
+            <Button
               type="submit"
+              variant="primary"
+              size="lg"
               disabled={!canSubmitRedeem}
-              className={`uu-btn h-9 px-6 rounded-[6px] text-[13px] font-medium shrink-0 ${
-                canSubmitRedeem
-                  ? "uu-btn-primary bg-[#266eff] hover:bg-[#1a5be6] text-white border-[#266eff]"
-                  : "bg-[#c7ccd4] border-[#c7ccd4] text-white !opacity-100 cursor-default"
-              }`}
+              loading={redeeming}
+              loadingText="连接中…"
             >
-              {redeeming ? "连接中…" : "连接"}
-            </button>
+              连接
+            </Button>
           </div>
 
-          {isSelfCode && <p className="error text-[12px] mt-2">不能输入本机的协助 ID</p>}
+          {isSelfCode && <p className="error text-[12px] mt-2.5 mb-0">不能输入本机的协助 ID</p>}
           {redeemError && (
-            <p role="alert" className="error text-[12px] mt-2 break-words">
+            <p role="alert" className="error text-[12px] mt-2.5 mb-0 break-words">
               {redeemError}
             </p>
           )}
         </form>
 
-        <div className="uu-divider h-px bg-[#eef0f4]" />
-
-        <div className="px-5 py-4">
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[13px] font-medium text-[#1f2329]">最近连接</span>
+        <div className="px-6 py-5">
+          <div className="flex items-center justify-between mb-3.5">
+            <span className="text-[13px] font-semibold text-[var(--lp-ink)]">最近连接</span>
             {nav.recentAssistIds.length > 0 && (
               <button
                 type="button"
                 onClick={nav.clearRecentAssist}
-                className="text-[12.5px] text-[#555c68] hover:text-[#1f2329] inline-flex items-center gap-1"
+                className="border-0 bg-transparent p-0 text-[12.5px] text-[var(--lp-ink-48)] hover:text-[var(--lp-ink)] inline-flex items-center gap-1"
               >
                 <Trash2 size={13} />
                 清除记录
@@ -515,7 +521,7 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
           </div>
 
           {nav.recentAssistIds.length === 0 ? (
-            <p className="text-[12.5px] text-[#8f959e] py-2">
+            <p className="lp-caption py-2 m-0">
               暂无最近连接记录，成功协助后将显示在此处
             </p>
           ) : (
@@ -531,7 +537,7 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                 return (
                   <div
                     key={code}
-                    className="h-8 px-2.5 rounded-[6px] border border-[#e5e7ec] bg-white hover:border-[#c8d0de] flex items-center justify-between gap-1 text-[12px] text-[#1f2329]"
+                    className="h-[38px] px-3.5 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-pearl)] hover:border-[var(--lp-primary-focus)] flex items-center justify-between gap-1.5 text-[12.5px] text-[var(--lp-ink)]"
                   >
                     <button
                       type="button"
@@ -551,9 +557,9 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                             .catch(() => {});
                         }
                       }}
-                      className={
-                        fav ? "text-[#f59e0b]" : "text-[#b8bec8] hover:text-[#f59e0b]"
-                      }
+                      className={`border-0 bg-transparent p-0 inline-flex ${
+                        fav ? "text-[var(--lp-primary)]" : "text-[var(--lp-ink-48)] hover:text-[var(--lp-primary)]"
+                      }`}
                     >
                       <Star size={12} fill={fav ? "currentColor" : "none"} />
                     </button>
@@ -561,7 +567,7 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                       type="button"
                       onClick={() => setPartner(code)}
                       title="填入伙伴设备 ID"
-                      className="mono text-[12px] truncate flex-1 text-center"
+                      className="border-0 bg-transparent p-0 lp-mono text-[12.5px] truncate flex-1 text-center text-[var(--lp-ink)]"
                     >
                       {digits || code}
                     </button>
@@ -570,7 +576,7 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
                       title="移除记录"
                       aria-label="移除记录"
                       onClick={() => nav.removeRecentAssist(code)}
-                      className="text-[#b8bec8] hover:text-[#555c68]"
+                      className="border-0 bg-transparent p-0 text-[var(--lp-ink-48)] hover:text-[var(--lp-ink)] inline-flex"
                     >
                       <X size={12} />
                     </button>
@@ -580,7 +586,7 @@ export function StartAssistPage({ nav }: { nav: AppNavActions }) {
             </div>
           )}
         </div>
-      </div>
+      </UtilityCard>
     </div>
   );
 }
@@ -775,7 +781,7 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                     />
                   </div>
 
-                  <div className="relative w-44 h-44 p-2 rounded-[8px] border border-[#e5e7ec] flex items-center justify-center bg-white">
+                  <div className="relative w-44 h-44 p-2.5 rounded-[14px] border border-[var(--lp-hairline)] flex items-center justify-center bg-[var(--lp-canvas)]">
                     {qrSvg ? (
                       <svg
                         role="img"
@@ -784,7 +790,7 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                         className={`w-full h-full transition-opacity ${
                           loadingTicket || remainingSecs === 0 ? "opacity-30" : "opacity-100"
                         }`}
-                        fill="#1f2329"
+                        fill="var(--lp-ink)"
                         shapeRendering="crispEdges"
                       >
                         <path d={qrSvg.path} />
@@ -796,7 +802,7 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                       <button
                         type="button"
                         onClick={() => void generateTicket(preset)}
-                        className="absolute inset-0 flex items-center justify-center bg-white/90 font-medium text-[#266eff]"
+                        className="absolute inset-0 flex items-center justify-center bg-[var(--lp-canvas)]/90 font-semibold text-[var(--lp-primary)]"
                       >
                         已过期 · 点击刷新
                       </button>
@@ -808,11 +814,11 @@ function LanPairModal({ nav }: { nav: AppNavActions }) {
                       <button
                         type="button"
                         onClick={() => void handleCopy(ticket.code, "6 位信任码")}
-                        className="inline-flex items-center gap-2 px-4 py-1.5 rounded-[8px] border border-[#e5e7ec] bg-[#f7f8fa] mono text-2xl tracking-widest text-[#1f2329]"
+                        className="inline-flex items-center gap-2 px-5 py-2 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] lp-mono text-2xl font-semibold tracking-widest text-[var(--lp-ink)] hover:border-[var(--lp-primary-focus)] transition-colors"
                         title="点击复制 6 位信任码"
                       >
                         <span>{formatSixDigitCode(ticket.code)}</span>
-                        <Copy size={15} className="text-[#555c68]" />
+                        <Copy size={15} className="text-[var(--lp-ink-48)]" />
                       </button>
                       <div className="flex flex-wrap items-center justify-center gap-2 meta mono">
                         <span>{store.localHost.local_ip}</span>
@@ -1042,101 +1048,133 @@ export function ConnectionOverlays({
           if (!open) void handleCancelConnection();
         }}
       >
-        <DialogContent size="sm" className="sheet connect bg-white">
-          {conn && connTargetUi && (
-            <motion.div
-              className="form"
-              key={isFailed ? "failed" : "connecting"}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.16 }}
-            >
-              {isFailed ? (
-                <CircleAlert className="error" />
-              ) : (
-                <OsTile size="lg" os={connTargetRaw?.os ?? connTargetUi.os} />
-              )}
-
-              <DialogTitle>
-                {isFailed
-                  ? "连接失败"
-                  : conn.viewOnly
-                    ? "正在建立连接 · 仅观看"
-                    : "正在建立原生远程连接"}
-              </DialogTitle>
-
-              <p className="meta break-words">
-                {connTargetUi.name} ·{" "}
-                {connTargetUi.ip !== "—" ? connTargetUi.ip : connTargetUi.deviceCode}
-              </p>
-
-              <div className="flex flex-wrap justify-center gap-1.5">
-                <Badge variant="secondary">{conn.viewOnly ? "仅观看" : "完整控制"}</Badge>
-                {conn.virtualDisplay && <Badge variant="info">虚拟屏</Badge>}
-                <Badge variant="secondary">
-                  {isTauriRuntime() ? "原生 GPU 窗口" : "浏览器预览"}
-                </Badge>
-              </div>
-
-              {!isFailed ? (
-                <>
-                  <ProgressSteps step={connStep} />
-                  {conn.message && <p className="meta break-words">{conn.message}</p>}
-                  {!isTauriRuntime() && conn.stage === "streaming" && (
-                    <div className="flex flex-col gap-2">
-                      <small className="meta">
-                        当前为纯浏览器预览模式，不会收到原生 GPU 首帧回执；桌面客户端运行态将在收到
-                        first_frame_presented 后自动关闭此弹窗。
-                      </small>
-                      <Button
-                        variant="primary"
-                        onClick={() => {
-                          nav.connected(connTargetUi, conn.viewOnly);
-                        }}
-                      >
-                        打开浏览器预览视图
-                      </Button>
-                    </div>
-                  )}
-                </>
-              ) : (
-                <>
-                  <p role="alert" className="error break-words text-left">
-                    {conn.error || conn.message || "无法建立远程连接，请检查网络与主机运行态。"}
-                  </p>
-                  <div className="flex gap-2 justify-center">
-                    <Button
-                      variant="primary"
-                      onClick={() => void ui.retryLastConnection()}
-                    >
-                      重试连接
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      onClick={async () => {
-                        const ok = await copyTextToClipboard(conn.error || conn.message);
-                        showToast(ok ? "已复制错误诊断信息" : "复制失败", {
-                          type: ok ? "success" : "error",
-                        });
-                      }}
-                    >
-                      复制诊断
-                    </Button>
-                  </div>
-                </>
-              )}
-
-              <Button
-                variant="secondary"
-                disabled={cancellingConn}
-                loading={cancellingConn}
-                loadingText="正在取消…"
-                onClick={() => void handleCancelConnection()}
+        <DialogContent size="sm" className="connect">
+          <DialogClose />
+          <div className="lp-connect-body">
+            {conn && connTargetUi && (
+              <motion.div
+                className="lp-connect-stack"
+                key={isFailed ? "failed" : "connecting"}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.16 }}
               >
-                {isFailed ? "关闭" : "取消连接"}
-              </Button>
-            </motion.div>
-          )}
+                {isFailed ? (
+                  <span className="lp-connect-icon-circle lp-connect-icon-circle-danger">
+                    <CircleAlert size={24} />
+                  </span>
+                ) : (
+                  <OsTile size="lg" os={connTargetRaw?.os ?? connTargetUi.os} accent />
+                )}
+
+                <div className="flex flex-col items-center gap-1.5">
+                  <DialogTitle>
+                    {isFailed
+                      ? "连接失败"
+                      : conn.viewOnly
+                        ? "正在建立连接 · 仅观看"
+                        : "正在建立原生远程连接"}
+                  </DialogTitle>
+
+                  <p className="meta lp-mono break-words m-0">
+                    {connTargetUi.name} ·{" "}
+                    {connTargetUi.ip !== "—" ? connTargetUi.ip : connTargetUi.deviceCode}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Badge variant="secondary">{conn.viewOnly ? "仅观看" : "完整控制"}</Badge>
+                  {conn.virtualDisplay && <Badge variant="info">虚拟屏</Badge>}
+                  <Badge variant="secondary">
+                    {isTauriRuntime() ? "原生 GPU 窗口" : "浏览器预览"}
+                  </Badge>
+                </div>
+
+                {!isFailed ? (
+                  <>
+                    <div className="lp-connect-steps">
+                      <ProgressSteps step={connStep} />
+                    </div>
+                    {conn.message && (
+                      <p className="meta break-words m-0 px-1">{conn.message}</p>
+                    )}
+                    {!isTauriRuntime() && conn.stage === "streaming" && (
+                      <div className="flex flex-col gap-2.5 w-full">
+                        <small className="meta">
+                          当前为纯浏览器预览模式，不会收到原生 GPU 首帧回执；桌面客户端运行态将在收到
+                          first_frame_presented 后自动关闭此弹窗。
+                        </small>
+                        <Button
+                          variant="primary"
+                          fullWidth
+                          onClick={() => {
+                            nav.connected(connTargetUi, conn.viewOnly);
+                          }}
+                        >
+                          打开浏览器预览视图
+                        </Button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  (() => {
+                    const fullErr =
+                      conn.error || conn.message || "无法建立远程连接，请检查网络与主机运行态。";
+                    const { summary, detail } = splitDiagnosticError(fullErr);
+                    return (
+                      <>
+                        <div role="alert" className="lp-connect-error">
+                          <p className="m-0">{summary}</p>
+                          {detail && (
+                            <details className="lp-connect-error-details">
+                              <summary>
+                                <ChevronDown size={13} />
+                                <span>查看技术详情</span>
+                              </summary>
+                              <pre className="lp-connect-error-raw">{detail}</pre>
+                            </details>
+                          )}
+                        </div>
+                        <div className="flex gap-2.5 w-full">
+                          <Button
+                            variant="primary"
+                            className="flex-1"
+                            onClick={() => void ui.retryLastConnection()}
+                          >
+                            重试连接
+                          </Button>
+                          <Button
+                            variant="pearl"
+                            pill
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(fullErr);
+                              showToast(ok ? "已复制错误诊断信息" : "复制失败", {
+                                type: ok ? "success" : "error",
+                              });
+                            }}
+                          >
+                            复制诊断
+                          </Button>
+                        </div>
+                      </>
+                    );
+                  })()
+                )}
+
+                <Button
+                  variant={isFailed ? "ghost" : "pearl"}
+                  pill
+                  fullWidth
+                  disabled={cancellingConn}
+                  loading={cancellingConn}
+                  loadingText="正在取消…"
+                  onClick={() => void handleCancelConnection()}
+                >
+                  {isFailed ? "关闭" : "取消连接"}
+                </Button>
+              </motion.div>
+            )}
+          </div>
         </DialogContent>
       </Dialog>
 
@@ -1147,99 +1185,111 @@ export function ConnectionOverlays({
           if (!open) ui.setLanPairIncomingHidden(true);
         }}
       >
-        <DialogContent size="sm" className="sheet connect bg-white">
-          {incomingPair && (
-            <motion.div
-              className="form"
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.16 }}
-            >
-              <ShieldCheck className="text-[#266eff]" />
-              <DialogTitle>局域网连接确认</DialogTitle>
-              <div className="flex items-center justify-center gap-2">
-                <OsTile size="sm" os={incomingPair.client_os} />
-                <b>{incomingPair.client_name}</b>
-              </div>
-              <p className="meta mono">
-                证书指纹{" "}
-                {shortSpki(incomingPair.client_spki_sha256) ?? incomingPair.client_spki_sha256}
-              </p>
-
-              <div className="verify-sas rounded-[8px] border border-[#d6e6ff] bg-[#e8f2ff]/60 px-4 py-3">
-                <small>6 位安全核验码（SAS）</small>
-                <b className="mono text-[#1f2329]">{incomingPair.sas_code}</b>
-                <small>请核对对方屏幕显示的 6 位数字与此处完全一致</small>
-              </div>
-
-              <fieldset
-                className="w-full rounded-[8px] border border-[#e5e7ec] bg-[#f7f8fa] p-3 text-left flex flex-col gap-2"
-                data-testid="lan-pair-tool-consent"
+        <DialogContent size="sm" className="connect">
+          <DialogClose />
+          <div className="lp-connect-body">
+            {incomingPair && (
+              <motion.div
+                className="lp-connect-stack"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.16 }}
               >
-                <div className="between gap-2">
-                  <legend className="text-xs font-medium text-[#1f2329]">
-                    主机工具显式授权（默认全部关闭）
-                  </legend>
-                  <small className="meta">最小权限</small>
+                <span className="lp-connect-icon-circle">
+                  <ShieldCheck size={24} />
+                </span>
+                <DialogTitle>局域网连接确认</DialogTitle>
+                <div className="flex items-center justify-center gap-2">
+                  <OsTile size="sm" os={incomingPair.client_os} />
+                  <b className="text-[14.5px] font-semibold text-[var(--lp-ink)]">
+                    {incomingPair.client_name}
+                  </b>
                 </div>
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                  {HOST_TOOL_CONSENT_OPTIONS.map((opt) => (
-                    <label
-                      key={opt.key}
-                      className="flex items-center gap-2 text-xs text-[#1f2329] cursor-pointer select-none"
-                      title={opt.description}
-                    >
-                      <input
-                        type="checkbox"
-                        data-testid={`lan-pair-tool-${opt.key}`}
-                        aria-label={opt.label}
-                        checked={selectedTools[opt.key]}
-                        disabled={pairSubmitting}
-                        onChange={(e) =>
-                          setSelectedTools((prev) =>
-                            toggleLanPairToolConsent(prev, opt.key, e.target.checked)
-                          )
-                        }
-                      />
-                      <span>{opt.label}</span>
-                    </label>
-                  ))}
-                </div>
-                <small className="meta">
-                  仅勾选的工具会在后续 :48191 总线会话中开放，未勾选将默认拒绝。
-                </small>
-              </fieldset>
-
-              {pairError && (
-                <p role="alert" className="error break-words">
-                  {pairError}
+                <p className="meta lp-mono m-0">
+                  证书指纹{" "}
+                  {shortSpki(incomingPair.client_spki_sha256) ?? incomingPair.client_spki_sha256}
                 </p>
-              )}
 
-              <Button
-                variant="primary"
-                disabled={pairSubmitting}
-                onClick={() => void handleLanPairDecision({ action: "approve_full_control" })}
-              >
-                允许完整控制
-              </Button>
-              <Button
-                variant="secondary"
-                disabled={pairSubmitting}
-                onClick={() => void handleLanPairDecision({ action: "approve_view_only" })}
-              >
-                仅允许观看（禁用键鼠输入）
-              </Button>
-              <button
-                type="button"
-                className="error"
-                disabled={pairSubmitting}
-                onClick={() => void handleLanPairDecision({ action: "reject" })}
-              >
-                拒绝本次请求
-              </button>
-            </motion.div>
-          )}
+                <div className="verify-sas w-full">
+                  <small className="lp-fine">6 位安全核验码（SAS）</small>
+                  <b className="lp-mono text-[var(--lp-ink)]">{incomingPair.sas_code}</b>
+                  <small className="lp-fine">请核对对方屏幕显示的 6 位数字与此处完全一致</small>
+                </div>
+
+                <fieldset
+                  className="w-full rounded-[14px] border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] p-3.5 text-left flex flex-col gap-2"
+                  data-testid="lan-pair-tool-consent"
+                >
+                  <div className="between gap-2">
+                    <legend className="text-xs font-semibold text-[var(--lp-ink)]">
+                      主机工具显式授权（默认全部关闭）
+                    </legend>
+                    <small className="meta">最小权限</small>
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                    {HOST_TOOL_CONSENT_OPTIONS.map((opt) => (
+                      <label
+                        key={opt.key}
+                        className="flex items-center gap-2 text-xs text-[var(--lp-ink)] cursor-pointer select-none"
+                        title={opt.description}
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid={`lan-pair-tool-${opt.key}`}
+                          aria-label={opt.label}
+                          checked={selectedTools[opt.key]}
+                          disabled={pairSubmitting}
+                          onChange={(e) =>
+                            setSelectedTools((prev) =>
+                              toggleLanPairToolConsent(prev, opt.key, e.target.checked)
+                            )
+                          }
+                        />
+                        <span>{opt.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <small className="meta">
+                    仅勾选的工具会在后续 :48191 总线会话中开放，未勾选将默认拒绝。
+                  </small>
+                </fieldset>
+
+                {pairError && (
+                  <p role="alert" className="lp-connect-error">
+                    {pairError}
+                  </p>
+                )}
+
+                <div className="flex flex-col gap-2.5 w-full pt-1">
+                  <Button
+                    variant="primary"
+                    fullWidth
+                    disabled={pairSubmitting}
+                    onClick={() => void handleLanPairDecision({ action: "approve_full_control" })}
+                  >
+                    允许完整控制
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    fullWidth
+                    disabled={pairSubmitting}
+                    onClick={() => void handleLanPairDecision({ action: "approve_view_only" })}
+                  >
+                    仅允许观看（禁用键鼠输入）
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    fullWidth
+                    className="!text-[var(--lp-danger)]"
+                    disabled={pairSubmitting}
+                    onClick={() => void handleLanPairDecision({ action: "reject" })}
+                  >
+                    拒绝本次请求
+                  </Button>
+                </div>
+              </motion.div>
+            )}
+          </div>
         </DialogContent>
       </Dialog>
 
@@ -1250,50 +1300,63 @@ export function ConnectionOverlays({
           if (!open) nav.closeOverlay();
         }}
       >
-        <DialogContent size="sm" className="sheet connect bg-white">
-          {assistOverlay && (
-            <form className="form" onSubmit={(e) => void handleAssistOverlaySubmit(e)}>
-              <KeyRound className="text-[#266eff]" />
-              <DialogTitle>输入远程协助验证码</DialogTitle>
-              <p className="meta break-words">
-                {assistOverlay.device.name} · {assistOverlay.device.deviceCode}
-              </p>
-              <Input
-                autoFocus
-                value={assistCode}
-                aria-label="6 位临时协助验证码"
-                autoComplete="one-time-code"
-                placeholder="输入对方 6 位临时验证码"
-                className="code-input"
-                onChange={(e) => {
-                  setAssistCode(
-                    e.target.value
-                      .replace(/[^a-z0-9]/gi, "")
-                      .toUpperCase()
-                      .slice(0, 8)
-                  );
-                  setAssistError("");
-                }}
-              />
-              {assistError && (
-                <p role="alert" className="error break-words">
-                  {assistError}
-                </p>
-              )}
-              <Button
-                variant="primary"
-                type="submit"
-                disabled={assistCode.length < 6 || assistSubmitting}
-                loading={assistSubmitting}
-                loadingText="核验中…"
+        <DialogContent size="sm" className="connect">
+          <DialogClose />
+          <div className="lp-connect-body">
+            {assistOverlay && (
+              <form
+                className="lp-connect-stack"
+                onSubmit={(e) => void handleAssistOverlaySubmit(e)}
               >
-                兑换凭据并连接
-              </Button>
-              <Button variant="secondary" type="button" onClick={nav.closeOverlay}>
-                取消
-              </Button>
-            </form>
-          )}
+                <span className="lp-connect-icon-circle">
+                  <KeyRound size={22} />
+                </span>
+                <div className="flex flex-col items-center gap-1">
+                  <DialogTitle>输入远程协助验证码</DialogTitle>
+                  <p className="meta lp-mono break-words m-0">
+                    {assistOverlay.device.name} · {assistOverlay.device.deviceCode}
+                  </p>
+                </div>
+                <Input
+                  autoFocus
+                  value={assistCode}
+                  aria-label="6 位临时协助验证码"
+                  autoComplete="one-time-code"
+                  placeholder="输入对方 6 位临时验证码"
+                  className="code-input"
+                  onChange={(e) => {
+                    setAssistCode(
+                      e.target.value
+                        .replace(/[^a-z0-9]/gi, "")
+                        .toUpperCase()
+                        .slice(0, 8)
+                    );
+                    setAssistError("");
+                  }}
+                />
+                {assistError && (
+                  <p role="alert" className="lp-connect-error">
+                    {assistError}
+                  </p>
+                )}
+                <div className="flex flex-col gap-2.5 w-full pt-1">
+                  <Button
+                    variant="primary"
+                    fullWidth
+                    type="submit"
+                    disabled={assistCode.length < 6 || assistSubmitting}
+                    loading={assistSubmitting}
+                    loadingText="核验中…"
+                  >
+                    兑换凭据并连接
+                  </Button>
+                  <Button variant="pearl" pill fullWidth type="button" onClick={nav.closeOverlay}>
+                    取消
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
         </DialogContent>
       </Dialog>
 

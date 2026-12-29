@@ -1,11 +1,13 @@
 import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
-import "@pikoloo/darwin-ui/styles.css";
+import { createRoot, type Root } from "react-dom/client";
 import "./base.css";
 import "./index.css";
 import { App, type StandaloneToolWindowKind, type StandaloneToolWindowTarget } from "./App";
 import { HostControlledBar } from "./ui/HostControlledBar";
 import { SendFloat } from "./ui/SendFloat";
+import { syncDocumentPlatform } from "./ui/kit";
+
+type RootHostElement = HTMLElement & { __lpReactRoot?: Root };
 
 /**
  * Returns true when the WebView window was opened as the dedicated host send-float overlay
@@ -58,11 +60,25 @@ export function RootEntry({ search }: { search?: string } = {}) {
   return <App />;
 }
 
-const rootElement = typeof document !== "undefined" ? document.getElementById("root") : null;
-if (rootElement) {
-  createRoot(rootElement).render(
-    <StrictMode>
-      <RootEntry />
-    </StrictMode>
-  );
+if (typeof document !== "undefined") {
+  syncDocumentPlatform();
+  if (isSendFloatWindow() || isHostControlledWindow()) {
+    document.body.dataset.windowTransparent = "true";
+  }
+  const rootElement = document.getElementById("root") as RootHostElement | null;
+  if (rootElement) {
+    // Prevent Vite HMR invalidation of main.tsx from mounting a second parallel React root
+    // (which would leave stale Base UI dialog portals and duplicate store listeners alive).
+    if (!rootElement.__lpReactRoot && rootElement.hasChildNodes()) {
+      window.location.reload();
+    } else {
+      const root = rootElement.__lpReactRoot ?? createRoot(rootElement);
+      rootElement.__lpReactRoot = root;
+      root.render(
+        <StrictMode>
+          <RootEntry />
+        </StrictMode>
+      );
+    }
+  }
 }

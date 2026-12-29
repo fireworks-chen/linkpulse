@@ -11,13 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import {
-  AlertProvider,
-  OverlayProvider,
-  ToastProvider,
-  TooltipProvider,
-  useToast,
-} from "@pikoloo/darwin-ui";
+import { UiKitProvider, useToast, isMacPlatform } from "./ui/kit";
 import {
   buildSessionRequest,
   deviceSupportsVirtualDisplay,
@@ -311,6 +305,7 @@ async function openOrFocusStandaloneToolWindow(
         settled = true;
         resolve(ok);
       };
+      const isMac = isMacPlatform();
       const win = new WebviewWindow(label, {
         url,
         title: meta.title,
@@ -320,7 +315,9 @@ async function openOrFocusStandaloneToolWindow(
         minHeight: meta.minHeight,
         resizable: true,
         center: true,
-        decorations: true,
+        decorations: isMac,
+        titleBarStyle: isMac ? "overlay" : undefined,
+        hiddenTitle: isMac,
         transparent: false,
       });
       void win.once("tauri://created", () => finish(true));
@@ -1637,7 +1634,7 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
       <DesktopUiContext.Provider value={uiContextValue}>
         <div
           className="h-screen w-screen overflow-hidden"
-          style={{ background: "var(--bg-subtle)", color: "var(--ink-1)" }}
+          style={{ background: "var(--lp-parchment)", color: "var(--lp-ink)" }}
           data-testid={`standalone-tool-${effectiveStandaloneTool.kind}`}
         >
           {standaloneLocked ? (
@@ -1794,16 +1791,16 @@ class DesktopErrorBoundary extends Component<
     if (this.state.error) {
       return (
         <div
-          className="h-screen w-screen flex flex-col items-center justify-center gap-3 p-6 text-center"
-          style={{ background: "#ffffff", color: "#1f2329" }}
+          className="h-screen w-screen flex flex-col items-center justify-center gap-4 p-6 text-center"
+          style={{ background: "var(--lp-canvas)", color: "var(--lp-ink)" }}
         >
-          <div className="text-[16px] font-semibold">界面出现异常，已拦截防白屏</div>
-          <div className="text-[12.5px] max-w-md break-words" style={{ color: "#555c68" }}>
+          <div className="text-[17px] font-semibold">界面出现异常，已拦截防白屏</div>
+          <div className="text-[13px] max-w-md break-words" style={{ color: "var(--lp-ink-48)" }}>
             {this.state.error.message || "未知渲染异常"}
           </div>
           <button
             type="button"
-            className="uu-btn-primary"
+            className="lp-btn lp-btn-primary lp-btn-size-md"
             onClick={() => this.setState({ error: null })}
           >
             重新加载界面
@@ -1823,15 +1820,9 @@ export function App({
   return (
     <DesktopErrorBoundary>
       <MotionConfig reducedMotion="user">
-        <OverlayProvider>
-          <TooltipProvider>
-            <AlertProvider>
-              <ToastProvider>
-                <AppContent standaloneTool={standaloneTool} />
-              </ToastProvider>
-            </AlertProvider>
-          </TooltipProvider>
-        </OverlayProvider>
+        <UiKitProvider>
+          <AppContent standaloneTool={standaloneTool} />
+        </UiKitProvider>
       </MotionConfig>
     </DesktopErrorBoundary>
   );

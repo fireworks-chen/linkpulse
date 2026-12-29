@@ -1,15 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Button, Input, useToast } from "@pikoloo/darwin-ui";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "./UuPopup";
 import {
   ArrowUpRight,
   Bell,
@@ -18,12 +8,10 @@ import {
   CircleUserRound,
   Headset,
   Info,
-  LayoutGrid,
   Lock,
   LogOut,
   Menu,
   Minus,
-  Monitor,
   MonitorSmartphone,
   PlusCircle,
   Radio,
@@ -38,6 +26,22 @@ import {
 import { isClientLockedError, isTauriRuntime, logoutAccount } from "../lib/tauriBridge";
 import { formatElapsedDuration } from "./HostControlledBar";
 import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  Input,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  UtilityCard,
+  isMacPlatform,
+  useToast,
+} from "./kit";
+import {
   degradationInfo,
   isHostControllerOnly,
   Mark,
@@ -51,30 +55,25 @@ import type { AppNavActions, UiRoute } from "./types";
 
 function SidebarGroup({
   title,
-  icon,
   children,
 }: {
   title: string;
-  icon: ReactNode;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(true);
   return (
-    <section className="uu-nav-group">
+    <section className="lp-nav-group">
       <button
         type="button"
-        className="uu-nav-group-head"
+        className="lp-grp-hd"
         onClick={() => setOpen((prev) => !prev)}
         aria-expanded={open}
       >
-        <span className="uu-nav-group-title">
-          {icon}
-          <span>{title}</span>
-        </span>
+        <span>{title}</span>
         <ChevronDown
-          size={14}
+          size={13}
           style={{
-            color: "var(--ink-3)",
+            color: "var(--lp-ink-48)",
             transform: open ? "none" : "rotate(-90deg)",
             transition: "transform 140ms ease",
           }}
@@ -177,7 +176,7 @@ export function AppShell({
     return () => window.clearInterval(timer);
   }, [activeHostSessions, hostedSheetOpen]);
 
-  const isMac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
+  const isMac = isMacPlatform();
   const showWinControls = !isMac && isTauriRuntime();
 
   const handleWindowAction = async (action: "minimize" | "toggleMaximize" | "close") => {
@@ -266,7 +265,13 @@ export function AppShell({
     route: UiRoute,
     label: string,
     icon: ReactNode,
-    options?: { offline?: boolean; dotOnline?: boolean; showDotSlot?: boolean; badgeCount?: number }
+    options?: {
+      offline?: boolean;
+      dotOnline?: boolean;
+      showDotSlot?: boolean;
+      badgeCount?: number;
+      glyph?: boolean;
+    }
   ) => {
     const active =
       route.kind === "device"
@@ -278,7 +283,7 @@ export function AppShell({
         type="button"
         title={label}
         aria-current={active ? "page" : undefined}
-        className={`uu-nav-item ${active ? "active" : ""} ${options?.offline ? "offline" : ""}`}
+        className={`lp-nav-item ${active ? "active" : ""} ${options?.offline ? "off" : ""}`}
         onClick={() => nav.navigate(route)}
       >
         {options?.showDotSlot && (
@@ -287,13 +292,15 @@ export function AppShell({
             aria-label={
               options.dotOnline === undefined ? undefined : options.dotOnline ? "在线" : "离线"
             }
-            className={`uu-nav-dot ${options.dotOnline ? "online" : ""}`}
+            className={`lp-nav-dot ${
+              options.dotOnline === undefined ? "" : options.dotOnline ? "on" : "off"
+            }`}
           />
         )}
-        {icon}
-        <span className="truncate flex-1">{label}</span>
+        {options?.glyph ? <span className="lp-nav-ic-glyph">{icon}</span> : icon}
+        <span className="truncate flex-1 min-w-0">{label}</span>
         {options?.badgeCount && options.badgeCount > 0 ? (
-          <span className="uu-nav-ctrl-pill" title="当前正在远程连接">
+          <span className="lp-ctrl-pill" title="当前正在远程连接">
             <Radio size={10} />
             {options.badgeCount}
           </span>
@@ -302,74 +309,58 @@ export function AppShell({
     );
   };
 
-  return (
-    <div className={`uu-shell ${isMac ? "mac" : ""}`}>
-      {/* Topbar: 48px #f4f6f9 — Left brand + Right ONLY 3 icons (Bell, User, Menu) */}
-      <header
-        className="uu-topbar"
-        data-tauri-drag-region=""
-        aria-hidden={clientLocked || undefined}
-        inert={clientLocked}
-      >
-        <div className="uu-topbar-brand">
-          <Mark size={20} />
-          <span>瞬连 LinkPulse</span>
-        </div>
-
-        <div className="uu-topbar-actions">
-          {/* 1. Bell: 消息中心 */}
-          <Popover>
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                className="uu-topbar-btn"
-                aria-label="消息中心"
-                title="消息中心"
-              >
-                <Bell size={16} />
-                {unreadCount > 0 && (
-                  <span className="uu-badge-count">
-                    {unreadCount > 99 ? "99+" : unreadCount}
-                  </span>
-                )}
-              </button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-80 p-3.5 max-h-[70vh] overflow-y-auto">
-              <div className="between pb-2">
-                <strong className="text-[14px]">消息中心</strong>
-                {store.notices.length > 0 && (
-                  <button
-                    type="button"
-                    className="link text-[12px]"
-                    onClick={() => {
-                      for (const n of store.notices) {
-                        storeProp.dismissNotice(n.id);
-                      }
-                    }}
-                  >
-                    全部清空
-                  </button>
-                )}
-              </div>
-
+  /** Shared 3-icon action cluster (Bell / User / Menu ≡) rendered in Windows black nav OR macOS frosted pill */
+  const renderUtilityActions = (surface: "dark" | "light") => {
+    const btnCls = surface === "dark" ? "lp-nav-ic" : "lp-frosted-ic";
+    const badgeCls = surface === "dark" ? "lp-nav-ic-badge" : "lp-frosted-badge";
+    return (
+      <>
+        {/* 1. Bell: 消息中心 */}
+        <Popover>
+          <PopoverTrigger asChild>
+            <button type="button" className={btnCls} aria-label="消息中心" title="消息中心">
+              <Bell size={15} />
+              {unreadCount > 0 && (
+                <span className={badgeCls}>{unreadCount > 99 ? "99+" : unreadCount}</span>
+              )}
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-80 p-0 max-h-[70vh] overflow-y-auto">
+            <div className="between px-4 py-3 border-b border-[var(--lp-divider-soft)] bg-[var(--lp-parchment)]">
+              <strong className="text-[13px] font-semibold text-[var(--lp-ink)]">消息中心</strong>
+              {store.notices.length > 0 && (
+                <button
+                  type="button"
+                  className="link text-[12px]"
+                  onClick={() => {
+                    for (const n of store.notices) {
+                      storeProp.dismissNotice(n.id);
+                    }
+                  }}
+                >
+                  全部清空
+                </button>
+              )}
+            </div>
+            <div className="p-3">
               {store.incomingLanPair && (
                 <button
                   type="button"
-                  className="notice link w-full justify-between"
+                  className="lp-notice w-full text-left flex-row items-center justify-between hover:bg-[var(--lp-pearl)]"
                   onClick={() => ui.setLanPairIncomingHidden(false)}
                 >
-                  <span className="truncate">
+                  <span className="truncate text-[var(--lp-primary)] font-semibold">
                     {store.incomingLanPair.client_name} 请求局域网配对（核验码{" "}
                     {store.incomingLanPair.sas_code}）
                   </span>
-                  <ChevronRight size={14} />
+                  <ChevronRight size={14} className="text-[var(--lp-primary)] shrink-0" />
                 </button>
               )}
 
               {hostDegradation && (
                 <button
                   type="button"
-                  className="notice w-full text-left flex flex-col gap-0.5"
+                  className="lp-notice w-full text-left"
                   onClick={() => nav.navigate({ kind: "settings", tab: "security" })}
                 >
                   <div className="between w-full">
@@ -378,22 +369,22 @@ export function AppShell({
                     </b>
                     <ChevronRight size={14} />
                   </div>
-                  <small>{hostDegradation.message}</small>
+                  <small className="text-[var(--lp-ink-48)]">{hostDegradation.message}</small>
                 </button>
               )}
 
               {store.notices.length === 0 && !store.incomingLanPair && !hostDegradation && (
-                <p className="notice meta text-center py-4">暂无系统通知</p>
+                <p className="lp-fine text-center py-6 m-0">暂无系统通知</p>
               )}
 
               {store.notices.map((n) => (
-                <div className="notice" key={n.id}>
+                <div className="lp-notice" key={n.id}>
                   <div className="between gap-2">
-                    <span className={n.tone === "error" ? "error font-medium" : "font-medium"}>
+                    <span className={n.tone === "error" ? "error font-semibold" : "font-semibold"}>
                       {n.title}
                     </span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <small>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <small className="text-[var(--lp-ink-48)]">
                         {new Date(n.timestamp).toLocaleTimeString("zh-CN", {
                           hour: "2-digit",
                           minute: "2-digit",
@@ -403,189 +394,208 @@ export function AppShell({
                         type="button"
                         title="关闭"
                         aria-label="关闭通知"
+                        className="border-0 bg-transparent text-[var(--lp-ink-48)] hover:text-[var(--lp-ink)] inline-flex"
                         onClick={() => storeProp.dismissNotice(n.id)}
                       >
                         <X size={12} />
                       </button>
                     </div>
                   </div>
-                  <small className="block mt-0.5 break-words">{n.message}</small>
+                  <small className="block break-words text-[var(--lp-ink-48)]">{n.message}</small>
                 </div>
               ))}
-            </PopoverContent>
-          </Popover>
+            </div>
+          </PopoverContent>
+        </Popover>
 
-          {/* 2. User: 账号 */}
-          <Popover open={accountPopoverOpen} onOpenChange={setAccountPopoverOpen}>
-            <PopoverTrigger asChild>
-              <button type="button" className="uu-topbar-btn" aria-label="账号" title="账号">
-                <User size={16} />
-              </button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-60 p-4">
-              <div className="flex flex-col items-center text-center gap-2">
-                <span
-                  className="inline-flex h-11 w-11 items-center justify-center rounded-full border"
-                  style={{
-                    borderColor: "var(--uu-border)",
-                    background: "var(--uu-blue-soft)",
-                    color: "var(--uu-blue)",
+        {/* 2. User: 账号卡 (Stitch 05) */}
+        <Popover open={accountPopoverOpen} onOpenChange={setAccountPopoverOpen}>
+          <PopoverTrigger asChild>
+            <button type="button" className={btnCls} aria-label="账号" title="账号">
+              <User size={15} />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-64 p-5">
+            <div className="flex flex-col items-center text-center gap-2.5">
+              <span className="inline-flex h-[52px] w-[52px] items-center justify-center rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] text-[var(--lp-primary)]">
+                <CircleUserRound size={26} />
+              </span>
+              <div className="w-full min-w-0">
+                <div className="text-[15px] font-semibold text-[var(--lp-ink)] truncate">
+                  {nav.account || "未登录账号"}
+                </div>
+                <div className="text-[12px] text-[var(--lp-ink-48)] mt-1">
+                  {store.auth.authenticated
+                    ? store.auth.connection_state === "connected"
+                      ? "同账号设备已同步"
+                      : "账号已登录（连接同步中）"
+                    : "局域网直连可用 · 登录后可跨网同步"}
+                </div>
+              </div>
+              <div className="w-full h-px bg-[var(--lp-divider-soft)] my-1" />
+              <div className="flex flex-col gap-2 w-full">
+                <Button
+                  variant={store.auth.authenticated ? "pearl" : "primary"}
+                  size="sm"
+                  pill
+                  fullWidth
+                  onClick={() => {
+                    setAccountPopoverOpen(false);
+                    nav.navigate({ kind: "login" });
                   }}
                 >
-                  <CircleUserRound size={24} />
-                </span>
-                <div className="w-full min-w-0">
-                  <div className="text-[14px] font-semibold truncate">
-                    {nav.account || "未登录账号"}
-                  </div>
-                  <div className="text-[12px] mt-0.5" style={{ color: "var(--ink-3)" }}>
-                    {store.auth.authenticated
-                      ? store.auth.connection_state === "connected"
-                        ? "同账号设备已同步"
-                        : "账号已登录（连接同步中）"
-                      : "局域网直连可用 · 登录后可跨网同步"}
-                  </div>
-                </div>
-                <div className="uu-divider my-1" />
-                <div className="flex flex-col gap-2 w-full">
+                  {store.auth.authenticated ? "账号与同步" : "登录账号"}
+                </Button>
+                {store.auth.authenticated && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    fullWidth
+                    disabled={loggingOut}
+                    onClick={() => void handleLogout()}
+                  >
+                    <LogOut size={14} />
+                    <span>{loggingOut ? "退出中…" : "退出登录"}</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
+
+        {/* 3. Menu ≡: 顶部菜单 (Stitch 05) */}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button type="button" className={btnCls} aria-label="菜单" title="菜单">
+              <Menu size={15} />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-48">
+            <DropdownMenuLabel>瞬连 LinkPulse</DropdownMenuLabel>
+            <DropdownMenuItem
+              onSelect={() => {
+                if (clientLockEnabled) {
+                  void ui.lockClientNow();
+                } else {
+                  nav.navigate({ kind: "settings", tab: "security" });
+                }
+              }}
+            >
+              <Lock size={14} />
+              <span>安全锁定</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
+            >
+              <PlusCircle size={14} />
+              <span>如何添加设备</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => void handleCheckUpdate()}>
+              <RefreshCw size={14} />
+              <span>检查更新</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => setAboutOpen(true)}>
+              <Info size={14} />
+              <span>关于瞬连</span>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </>
+    );
+  };
+
+  return (
+    <div className={`lp-shell ${isMac ? "mac" : "win"}`}>
+      {/* Stitch 01: Windows / Cross-platform 44px Pure Black Apple Global Nav */}
+      {!isMac && (
+        <header
+          className="lp-global-nav"
+          data-tauri-drag-region=""
+          aria-hidden={clientLocked || undefined}
+          inert={clientLocked}
+        >
+          <div className="lp-brand">
+            <Mark size={22} surface="dark" />
+            <span>瞬连 LinkPulse</span>
+          </div>
+
+          <div className="lp-nav-actions">
+            {renderUtilityActions("dark")}
+
+            {showWinControls && (
+              <>
+                <span className="lp-nav-sep" aria-hidden="true" />
+                <div className="lp-win-controls">
                   <button
                     type="button"
-                    className={store.auth.authenticated ? "uu-btn w-full" : "uu-btn-primary w-full"}
-                    onClick={() => {
-                      setAccountPopoverOpen(false);
-                      nav.navigate({ kind: "login" });
-                    }}
+                    className="lp-win-btn"
+                    aria-label="最小化"
+                    title="最小化"
+                    onClick={() => void handleWindowAction("minimize")}
                   >
-                    {store.auth.authenticated ? "账号与同步" : "登录账号"}
+                    <Minus size={13} />
                   </button>
-                  {store.auth.authenticated && (
-                    <button
-                      type="button"
-                      className="uu-btn-ghost w-full"
-                      disabled={loggingOut}
-                      onClick={() => void handleLogout()}
-                    >
-                      <LogOut size={14} />
-                      <span>{loggingOut ? "退出中…" : "退出登录"}</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="lp-win-btn"
+                    aria-label="最大化"
+                    title="最大化 / 还原"
+                    onClick={() => void handleWindowAction("toggleMaximize")}
+                  >
+                    <Square size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="lp-win-btn lp-win-btn-close"
+                    aria-label="关闭"
+                    title="关闭"
+                    onClick={() => void handleWindowAction("close")}
+                  >
+                    <X size={14} />
+                  </button>
                 </div>
-              </div>
-            </PopoverContent>
-          </Popover>
+              </>
+            )}
+          </div>
+        </header>
+      )}
 
-          {/* 3. Menu ≡: 菜单 */}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button type="button" className="uu-topbar-btn" aria-label="菜单" title="菜单">
-                <Menu size={16} />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuItem
-                onSelect={() => {
-                  if (clientLockEnabled) {
-                    void ui.lockClientNow();
-                  } else {
-                    nav.navigate({ kind: "settings", tab: "security" });
-                  }
-                }}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Lock size={14} />
-                  <span>安全锁定</span>
-                </span>
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => ui.openLanPairModal(controllerOnly ? "redeem" : "share")}
-              >
-                <span className="flex items-center gap-2.5">
-                  <PlusCircle size={14} />
-                  <span>如何添加设备</span>
-                </span>
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => void handleCheckUpdate()}>
-                <span className="flex items-center gap-2.5">
-                  <RefreshCw size={14} />
-                  <span>检查更新</span>
-                </span>
-              </DropdownMenuItem>
-              <div className="uu-divider my-1" />
-              <DropdownMenuItem onSelect={() => setAboutOpen(true)}>
-                <span className="flex items-center gap-2.5">
-                  <Info size={14} />
-                  <span>关于瞬连</span>
-                </span>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          {showWinControls && (
-            <>
-              <span className="uu-win-divider" aria-hidden="true" />
-              <div className="uu-win-controls">
-                <button
-                  type="button"
-                  className="uu-win-btn"
-                  aria-label="最小化"
-                  title="最小化"
-                  onClick={() => void handleWindowAction("minimize")}
-                >
-                  <Minus size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="uu-win-btn"
-                  aria-label="最大化"
-                  title="最大化 / 还原"
-                  onClick={() => void handleWindowAction("toggleMaximize")}
-                >
-                  <Square size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="uu-win-btn uu-win-btn-close"
-                  aria-label="关闭"
-                  title="关闭"
-                  onClick={() => void handleWindowAction("close")}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </>
-          )}
-        </div>
-      </header>
-
-      {/* Main Split: 228px Sidebar + White Canvas */}
+      {/* Main Split: 248px Pure White Sidebar + #f5f5f7 Apple Parchment Canvas */}
       <div
-        className="uu-shell-body"
+        className="lp-workspace"
         aria-hidden={clientLocked || undefined}
         inert={clientLocked}
       >
-        <aside className="uu-sidebar">
-          <div className="uu-sidebar-scroll">
-            {activeHostSessions > 0 && (
-              <button
-                type="button"
-                className="uu-hosted-banner"
-                data-testid="sidebar-host-controlled-card"
-                onClick={() => setHostedSheetOpen(true)}
-              >
-                <span className="uu-hosted-banner-watermark" aria-hidden="true">
-                  <Monitor size={46} strokeWidth={1.6} />
-                </span>
-                <div className="uu-hosted-banner-title">
-                  <span>本机被控中</span>
-                  <ArrowUpRight size={14} />
-                </div>
-                <div className="uu-hosted-banner-sub">
-                  当前有 {activeHostSessions} 台设备正在控制此电脑
-                </div>
-              </button>
-            )}
+        <aside className="lp-sidebar">
+          {isMac && (
+            <div className="lp-mac-sidebar-head" data-tauri-drag-region="">
+              <span className="lp-mac-sidebar-brand">瞬连 LinkPulse</span>
+            </div>
+          )}
 
-            <SidebarGroup title="我的设备" icon={<Monitor size={14} />}>
+          {/* Stitch 02: Dark #272729 Sidebar Card when Local Host is Controlled */}
+          {activeHostSessions > 0 && (
+            <button
+              type="button"
+              className="lp-side-hosted-card"
+              data-testid="sidebar-host-controlled-card"
+              onClick={() => setHostedSheetOpen(true)}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-display text-[16px] font-semibold tracking-[-0.224px] text-white">
+                  本机被控中
+                </span>
+                <ArrowUpRight size={15} className="text-[var(--lp-primary-on-dark)] shrink-0" />
+              </div>
+              <div className="text-[12px] text-[var(--lp-body-muted)] mt-1.5 leading-snug">
+                当前有 {activeHostSessions} 台设备正在控制此电脑
+              </div>
+            </button>
+          )}
+
+          <div className="lp-side-scroll">
+            <SidebarGroup title="我的设备">
               {computers.map((d) => {
                 const rawDevice = ui.getRawDevice(d.id);
                 const outboundCount = store.activeSession?.target_device_id === d.id ? 1 : 0;
@@ -607,7 +617,7 @@ export function AppShell({
                 );
               })}
               {computers.length === 0 && (
-                <p className="px-3 py-1.5 meta">
+                <p className="px-3 py-1.5 lp-fine m-0">
                   {store.loading ? "正在发现设备…" : "暂未发现电脑设备"}
                 </p>
               )}
@@ -615,156 +625,161 @@ export function AppShell({
                 "all-devices",
                 { kind: "all-devices" },
                 "全部设备",
-                <MonitorSmartphone size={17} style={{ color: "var(--uu-blue)" }} />,
-                { showDotSlot: true }
+                <MonitorSmartphone size={14} />,
+                { showDotSlot: true, glyph: true }
               )}
             </SidebarGroup>
 
-            <SidebarGroup title="远程协助" icon={<LayoutGrid size={14} />}>
+            <SidebarGroup title="远程协助">
               {renderNavItem(
                 "start-assist",
                 { kind: "start-assist" },
                 "开始协助",
-                <Headset size={17} style={{ color: "var(--uu-blue)" }} />,
-                { showDotSlot: true }
+                <Headset size={14} />,
+                { showDotSlot: true, glyph: true }
               )}
               {renderNavItem(
                 "favorites",
                 { kind: "favorites" },
                 "收藏设备",
-                <Star size={17} style={{ color: "var(--uu-blue)" }} />,
-                { showDotSlot: true }
+                <Star size={14} />,
+                { showDotSlot: true, glyph: true }
               )}
             </SidebarGroup>
           </div>
 
-          {/* Footer: ONLY 1 item — 设置 (Strict UU Remote subtraction) */}
-          <footer className="uu-sidebar-footer">
-            {renderNavItem("settings", { kind: "settings" }, "设置", <Settings size={16} />)}
+          <footer className="lp-side-ft">
+            {renderNavItem("settings", { kind: "settings" }, "设置", <Settings size={14} />, {
+              showDotSlot: true,
+              glyph: true,
+            })}
           </footer>
         </aside>
 
-        <main className="uu-main">{children}</main>
+        <div className="lp-main-area">
+          {/* Stitch 02: macOS floating frosted utility capsule topbar */}
+          {isMac && (
+            <div className="lp-mac-topbar" data-tauri-drag-region="">
+              <div className="lp-frosted-pill">{renderUtilityActions("light")}</div>
+            </div>
+          )}
+
+          <main className="flex-1 min-h-0 overflow-hidden">{children}</main>
+        </div>
       </div>
 
-      {/* Hosted session inspection & disconnect sheet (1:1 UU Remote style) */}
+      {/* Hosted session inspection & disconnect sheet (Apple Dark-Header Card) */}
       <Sheet
         title="本机被控中"
         size="md"
         open={hostedSheetOpen}
         close={() => setHostedSheetOpen(false)}
       >
-        <div className="flex flex-col gap-3">
-          <div className="uu-ctrl-banner !mb-0 rounded-[8px] overflow-hidden border border-[#d6e6ff]">
-            <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-[#e8f2ff]">
-              <div className="flex items-center gap-2 text-[13px] min-w-0">
-                <Radio size={15} className="text-[#266eff] shrink-0" />
-                <strong className="text-[#266eff] font-semibold shrink-0">被控中</strong>
-                <span className="w-px h-3.5 bg-[#bdd4fa] shrink-0" />
-                <span className="text-[#266eff] truncate">
-                  当前有 {activeHostSessions} 台设备正在控制此电脑
-                </span>
-              </div>
-              <button
-                type="button"
-                className="uu-btn h-7 px-3 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
-                disabled={disconnectingHost || activeHostSessions <= 0}
-                onClick={() => void handleDisconnectHosted(null)}
-              >
-                {disconnectingHost ? "断开中…" : "断开所有远控"}
-              </button>
+        <UtilityCard>
+          <div className="lp-ctrl-top">
+            <div className="flex items-center gap-2.5 text-[13.5px] min-w-0">
+              <Radio size={15} className="text-[var(--lp-primary-on-dark)] shrink-0" />
+              <strong className="font-semibold text-white shrink-0">被控中</strong>
+              <span className="text-[var(--lp-body-muted)] truncate">
+                当前有 {activeHostSessions} 台设备正在控制此电脑
+              </span>
             </div>
-            <div className="uu-ctrl-banner-body bg-white px-4 py-3 border-t border-[#d6e6ff]">
-              <div className="text-[12px] text-[#8f959e] mb-2.5">当前控制端</div>
-              {connectedControllers.length > 0 ? (
-                <div className="flex flex-col gap-3">
-                  {connectedControllers.map((client) => (
-                    <div
-                      key={client.uuid}
-                      className="flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <OsTile os={client.os} online size="md" />
-                        <div className="min-w-0">
-                          <div className="text-[14px] font-medium text-[#1f2329] truncate">
-                            {client.name}
-                          </div>
-                          <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[#8f959e]">
-                            <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
-                              {client.viewOnly ? "观看模式" : "远程控制"}
-                            </span>
-                            <span className="mono">
-                              连接时长 {formatElapsedDuration(effectiveHostControlledSinceMs, nowMs)}
-                            </span>
-                          </div>
+            <Button
+              variant="pearl"
+              size="xs"
+              disabled={disconnectingHost || activeHostSessions <= 0}
+              onClick={() => void handleDisconnectHosted(null)}
+            >
+              {disconnectingHost ? "断开中…" : "断开所有远控"}
+            </Button>
+          </div>
+          <div className="lp-ctrl-body">
+            <div className="lp-fine mb-3">当前控制端</div>
+            {connectedControllers.length > 0 ? (
+              <div className="flex flex-col gap-3">
+                {connectedControllers.map((client) => (
+                  <div key={client.uuid} className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <OsTile os={client.os} online size="md" />
+                      <div className="min-w-0">
+                        <div className="text-[14px] font-semibold text-[var(--lp-ink)] truncate">
+                          {client.name}
+                        </div>
+                        <div className="flex items-center gap-2 mt-1 text-[12px] text-[var(--lp-ink-48)]">
+                          <span className="px-2 py-0.5 rounded-full border border-[var(--lp-hairline)] text-[11px] text-[var(--lp-ink-80)]">
+                            {client.viewOnly ? "观看模式" : "远程控制"}
+                          </span>
+                          <span className="lp-mono">
+                            连接时长 {formatElapsedDuration(effectiveHostControlledSinceMs, nowMs)}
+                          </span>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="uu-btn h-7 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
-                        disabled={disconnectingHost}
-                        onClick={() => void handleDisconnectHosted(client.uuid)}
-                      >
-                        断开远控
-                      </button>
                     </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <OsTile os="windows" online size="md" />
-                    <div className="min-w-0">
-                      <div className="text-[14px] font-medium text-[#1f2329]">远程控制端</div>
-                      <div className="flex items-center gap-2 mt-0.5 text-[12px] text-[#8f959e]">
-                        <span className="px-1.5 py-0.5 border border-[#e5e7ec] rounded text-[11px] text-[#555c68]">
-                          {hostStatus?.view_only_enforced ? "观看模式" : "远程控制"}
-                        </span>
-                        <span className="mono">
-                          连接时长 {formatElapsedDuration(effectiveHostControlledSinceMs, nowMs)}
-                        </span>
-                      </div>
+                    <Button
+                      variant="pearl"
+                      size="xs"
+                      disabled={disconnectingHost}
+                      onClick={() => void handleDisconnectHosted(client.uuid)}
+                    >
+                      断开远控
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <OsTile os="windows" online size="md" />
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-semibold text-[var(--lp-ink)]">远程控制端</div>
+                    <div className="flex items-center gap-2 mt-1 text-[12px] text-[var(--lp-ink-48)]">
+                      <span className="px-2 py-0.5 rounded-full border border-[var(--lp-hairline)] text-[11px] text-[var(--lp-ink-80)]">
+                        {hostStatus?.view_only_enforced ? "观看模式" : "远程控制"}
+                      </span>
+                      <span className="lp-mono">
+                        连接时长 {formatElapsedDuration(effectiveHostControlledSinceMs, nowMs)}
+                      </span>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="uu-btn h-7 px-3.5 rounded-[6px] border border-[#d8dde6] bg-white text-[12.5px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
-                    disabled={disconnectingHost}
-                    onClick={() => void handleDisconnectHosted(null)}
-                  >
-                    断开远控
-                  </button>
                 </div>
-              )}
-            </div>
+                <Button
+                  variant="pearl"
+                  size="xs"
+                  disabled={disconnectingHost}
+                  onClick={() => void handleDisconnectHosted(null)}
+                >
+                  断开远控
+                </Button>
+              </div>
+            )}
           </div>
-        </div>
+        </UtilityCard>
       </Sheet>
 
       {/* About LinkPulse sheet */}
       <Sheet title="关于瞬连" open={aboutOpen} close={() => setAboutOpen(false)}>
-        <div className="flex flex-col gap-3">
-          <div className="flex items-center gap-3">
-            <Mark size={36} />
+        <div className="flex flex-col gap-4">
+          <div className="flex items-center gap-3.5">
+            <Mark size={38} surface="light" />
             <div>
-              <div className="text-[15px] font-semibold">瞬连 LinkPulse</div>
-              <small>版本 v0.1.0 · 低延迟局域网与跨网原生远程控制</small>
+              <div className="text-[16px] font-semibold text-[var(--lp-ink)]">瞬连 LinkPulse</div>
+              <div className="lp-fine mt-0.5">版本 v0.1.0 · 低延迟局域网与跨网原生远程控制</div>
             </div>
           </div>
-          <div className="uu-card overflow-hidden">
-            <div className="uu-card-row">
-              <span style={{ color: "var(--ink-2)" }}>本机名称</span>
-              <span className="font-medium">{store.localHost.device_name}</span>
+          <div className="grouped">
+            <div className="between">
+              本机名称
+              <span className="font-semibold">{store.localHost.device_name}</span>
             </div>
-            <div className="uu-card-row">
-              <span style={{ color: "var(--ink-2)" }}>局域网地址</span>
-              <span className="mono">{store.localHost.local_ip}</span>
+            <div className="between">
+              局域网地址
+              <span className="lp-mono">{store.localHost.local_ip}</span>
             </div>
           </div>
           <div className="flex justify-end">
-            <button type="button" className="uu-btn" onClick={() => setAboutOpen(false)}>
+            <Button variant="pearl" size="sm" onClick={() => setAboutOpen(false)}>
               关闭
-            </button>
+            </Button>
           </div>
         </div>
       </Sheet>
@@ -780,16 +795,16 @@ export function AppShell({
             data-testid="client-lock-overlay"
             data-corrupted="true"
           >
-            <Mark size={40} />
-            <b>瞬连 LinkPulse 已安全锁定</b>
+            <Mark size={44} surface="light" />
+            <b className="text-[20px] font-semibold">瞬连 LinkPulse 已安全锁定</b>
             <div
               role="alert"
               data-testid="client-lock-corrupted-banner"
-              className="flex items-start gap-2 rounded-lg border px-4 py-3 text-left max-w-md"
+              className="flex items-start gap-2.5 rounded-[14px] border px-4 py-3.5 text-left max-w-md"
               style={{
-                borderColor: "color-mix(in srgb, var(--uu-red) 40%, var(--uu-border))",
-                background: "rgba(224, 70, 60, 0.08)",
-                color: "var(--uu-red)",
+                borderColor: "var(--lp-danger-border)",
+                background: "var(--lp-danger-soft)",
+                color: "var(--lp-danger)",
               }}
             >
               <ShieldAlert size={18} className="mt-0.5 shrink-0" />
@@ -816,14 +831,14 @@ export function AppShell({
             data-corrupted="false"
             onSubmit={(e) => void handleUnlockSubmit(e)}
           >
-            <Mark size={40} />
-            <b>瞬连 LinkPulse 已锁定</b>
-            <small>
+            <Mark size={44} surface="light" />
+            <b className="text-[20px] font-semibold">瞬连 LinkPulse 已锁定</b>
+            <small className="lp-caption">
               {effectiveClientLock?.algorithm === "argon2id"
                 ? "请输入客户端锁定密码（Argon2id 本地校验）"
                 : "请输入客户端锁定密码"}
             </small>
-            <div>
+            <div className="w-72">
               <Input
                 name="password"
                 type="password"

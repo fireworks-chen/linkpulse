@@ -17,7 +17,7 @@ import {
   Signal,
   Wifi,
 } from "lucide-react";
-import { Badge, Button, Input } from "@pikoloo/darwin-ui";
+import { Badge, Button, Input } from "../kit";
 import { motion } from "motion/react";
 import { DesktopScene } from "../DesktopScene";
 import { formatId, OsTile, qualities, Segment, Status } from "../OsIcon";

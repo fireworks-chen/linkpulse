@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useToast } from "@pikoloo/darwin-ui";
+import { Button, DataTableRegion, ToolWindowChrome, UtilityCard, useToast } from "../kit";
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -943,25 +943,31 @@ export function FileTransferPage({
   const canDownloadSelected =
     gates.download.enabled && Boolean(selectedRemote && !selectedRemote.is_dir);
 
+  const isStandaloneWindow =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("window") === "file-transfer";
+
   return (
-    <div className="uu-tool-window h-full min-h-0 flex flex-col gap-3.5 px-5 py-4 bg-[#f5f7fa] text-[#1f2329] overflow-hidden">
+    <div className="lp-tool-shell">
+      {isStandaloneWindow && <ToolWindowChrome title="瞬连 LinkPulse — 文件传输" />}
+      <div className="flex-1 min-h-0 flex flex-col gap-4 px-6 py-5 overflow-hidden">
       {/* Clean Minimal Capability / Preview Gate Banner (only when restricted) */}
       {!isTauri && (
-        <div
+        <UtilityCard
           role="status"
-          className="rounded-lg border border-[#e5e7ec] bg-white px-3.5 py-2 text-[12px] text-[#555c68] flex items-center gap-2 shrink-0"
+          className="px-4 py-2.5 text-[12.5px] text-[var(--lp-ink-80)] flex items-center gap-2 shrink-0"
         >
           <AlertTriangle size={14} className="text-[#d97706] shrink-0" />
           <span>
             纯浏览器预览模式不支持读取本机文件系统、浏览远端目录或发起真实文件传输，请在 Tauri 桌面客户端中运行。
           </span>
-        </div>
+        </UtilityCard>
       )}
 
       {isTauri && !gates.overall.enabled && gates.overall.reason && (
         <div
           role="alert"
-          className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2 text-[12px] text-[#dc2626] flex items-center gap-2 shrink-0"
+          className="rounded-[18px] border border-[var(--lp-danger-border)] bg-[var(--lp-danger-soft)] px-4 py-2.5 text-[12.5px] text-[var(--lp-danger)] flex items-center gap-2 shrink-0"
         >
           <ShieldAlert size={14} className="shrink-0" />
           <span>{gates.overall.reason}</span>
@@ -969,9 +975,9 @@ export function FileTransferPage({
       )}
 
       {isTauri && gates.overall.enabled && (!gates.upload.enabled || !gates.download.enabled) && (
-        <div
+        <UtilityCard
           role="status"
-          className="rounded-lg border border-[#e5e7ec] bg-white px-3.5 py-2 text-[12px] text-[#555c68] flex items-center gap-2 shrink-0"
+          className="px-4 py-2.5 text-[12.5px] text-[var(--lp-ink-80)] flex items-center gap-2 shrink-0"
         >
           <AlertTriangle size={14} className="text-[#d97706] shrink-0" />
           <span>
@@ -979,29 +985,23 @@ export function FileTransferPage({
             {!gates.upload.enabled && !gates.download.enabled ? " · " : ""}
             {!gates.download.enabled && gates.download.reason}
           </span>
-        </div>
+        </UtilityCard>
       )}
 
-      {/* Dual-Pane Explorer Grid (1:1 UU Remote Proportions) */}
-      <div className="uu-ft-grid flex-1 grid grid-cols-1 md:grid-cols-2 gap-4 min-h-0">
+      {/* Stitch 15 Dual-Pane Explorer Grid */}
+      <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-5 min-h-0">
         {/* Left Column: Local Host */}
         <div className="flex flex-col min-h-0">
-          <div className="uu-tool-header flex items-center justify-between gap-3 mb-2.5 p-0 border-0 bg-transparent shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <strong className="text-[18px] font-bold tracking-tight text-[#1f2329] truncate">
-                {localHostName}
-              </strong>
-              <span className="uu-tag-local inline-flex items-center px-2 py-0.5 rounded bg-[#e8f2ff] text-[#266eff] text-[11.5px] font-medium shrink-0">
+          <div className="flex items-center justify-between gap-3 mb-3 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <strong className="lp-section-title truncate">{localHostName}</strong>
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[var(--lp-canvas)] border border-[var(--lp-hairline)] text-[var(--lp-ink-80)] text-[11.5px] font-semibold shrink-0">
                 本机
               </span>
             </div>
-            <button
-              type="button"
-              className={`uu-btn inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md border text-[12.5px] font-medium shrink-0 transition-colors ${
-                canUploadSelected
-                  ? "uu-btn-primary bg-[#266eff] border-[#266eff] text-white hover:bg-[#1a5be6]"
-                  : "border-[#d8dde6] bg-white text-[#8f959e]"
-              }`}
+            <Button
+              variant="primary"
+              size="sm"
               disabled={!canUploadSelected}
               title={
                 !gates.upload.enabled
@@ -1012,12 +1012,12 @@ export function FileTransferPage({
             >
               <span>发送</span>
               <ArrowRight size={13} />
-            </button>
+            </Button>
           </div>
 
-          <section className="uu-card uu-ft-pane flex-1 flex flex-col bg-white border border-[#e5e7ec] rounded-lg overflow-hidden min-h-[220px]">
-            {/* Local Toolbar: File Picker + Path Add + Search */}
-            <div className="uu-ft-toolbar h-10 px-2.5 border-b border-[#eef0f4] flex items-center gap-1.5 shrink-0">
+          <UtilityCard className="flex-1 flex flex-col min-h-[220px]">
+            {/* Local Toolbar: File Picker + Pill Path Add + Search */}
+            <div className="h-12 px-3.5 border-b border-[var(--lp-divider-soft)] flex items-center gap-2 shrink-0">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1028,18 +1028,19 @@ export function FileTransferPage({
                   e.currentTarget.value = "";
                 }}
               />
-              <button
-                type="button"
-                className="uu-btn inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-[#dcdfe6] bg-white text-[12px] text-[#1f2329] hover:bg-[#f6f8fb] shrink-0"
+              <Button
+                variant="pearl"
+                size="xs"
+                pill
                 disabled={!gates.upload.enabled}
                 onClick={() => fileInputRef.current?.click()}
                 title="选择本地文件加入待发列表"
               >
                 <FolderOpen size={13} />
                 <span>选择文件</span>
-              </button>
+              </Button>
               <form
-                className="flex items-center gap-1 flex-1 min-w-0"
+                className="flex items-center gap-1.5 flex-1 min-w-0"
                 onSubmit={(e) => {
                   e.preventDefault();
                   addStagedLocalPath(localPathDraft);
@@ -1055,80 +1056,78 @@ export function FileTransferPage({
                       : (gates.upload.reason ?? "上传不可用")
                   }
                   onChange={(e) => setLocalPathDraft(e.target.value)}
-                  className="mono flex-1 min-w-0 h-7 px-2 rounded-md border border-[#dcdfe6] bg-white text-[12px] text-[#1f2329] placeholder:text-[#8f959e] focus:outline-none focus:border-[#266eff]"
+                  className="lp-mono flex-1 min-w-0 h-[30px] px-3.5 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-pearl)] text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none focus:border-[var(--lp-primary-focus)]"
                 />
-                <button
+                <Button
                   type="submit"
-                  className="uu-btn-ghost w-7 h-7 rounded-md border border-[#dcdfe6] bg-white flex items-center justify-center text-[#555c68] hover:bg-[#f2f4f7] shrink-0"
+                  variant="circle"
+                  className="!w-[30px] !h-[30px]"
                   disabled={!gates.upload.enabled || !localPathDraft.trim()}
                   title="添加到待发送列表"
                 >
                   <Plus size={13} />
-                </button>
+                </Button>
               </form>
-              <label className="hidden sm:flex items-center gap-1 h-7 px-2 rounded-md border border-[#eef0f4] bg-[#f7f8fa] text-[#8f959e] w-[112px] shrink-0">
+              <label className="hidden sm:flex items-center gap-1.5 h-[30px] px-3 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] text-[var(--lp-ink-48)] w-[114px] shrink-0">
                 <Search size={12} />
                 <input
                   value={localFilter}
                   placeholder="筛选"
                   onChange={(e) => setLocalFilter(e.target.value)}
-                  className="w-full bg-transparent text-[12px] text-[#1f2329] placeholder:text-[#8f959e] focus:outline-none"
+                  className="w-full bg-transparent text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none"
                 />
               </label>
             </div>
 
             {/* Compact Receive Path Strip */}
-            <div className="h-8 px-3 border-b border-[#eef0f4] bg-[#fafbfc] flex items-center gap-2 text-[11.5px] text-[#8f959e] shrink-0">
-              <span className="shrink-0">接收路径</span>
+            <div className="h-9 px-3.5 border-b border-[var(--lp-divider-soft)] bg-[var(--lp-pearl)] flex items-center gap-2 text-[11.5px] text-[var(--lp-ink-48)] shrink-0">
+              <span className="shrink-0 font-semibold">接收路径</span>
               <input
                 aria-label="本机接收目录"
                 value={localReceiveDir}
                 onChange={(e) => setLocalReceiveDir(e.target.value)}
                 placeholder="~/Downloads/LinkPulse"
-                className="mono flex-1 min-w-0 bg-transparent text-[11.5px] text-[#555c68] focus:outline-none focus:text-[#1f2329]"
+                className="lp-mono flex-1 min-w-0 bg-transparent text-[11.5px] text-[var(--lp-ink-80)] focus:outline-none focus:text-[var(--lp-ink)]"
               />
             </div>
 
             {/* Local Staged Files Table */}
-            <div className="flex-1 overflow-auto min-h-0">
-              <table className="uu-table w-full text-[12.5px] border-collapse">
-                <thead className="sticky top-0 bg-[#fafbfc] text-[#8f959e] text-left border-b border-[#eef0f4]">
+            <DataTableRegion label="本机待发送文件列表" className="flex-1 min-h-0">
+              <table className="lp-table">
+                <thead>
                   <tr>
-                    <th className="py-2 pl-3 pr-2 font-normal">名称</th>
-                    <th className="py-2 px-2 font-normal w-[132px]">修改日期</th>
-                    <th className="py-2 px-2 font-normal w-[78px]">类型</th>
-                    <th className="py-2 pl-2 pr-3 font-normal text-right w-[90px]">大小</th>
+                    <th>名称</th>
+                    <th className="w-[132px]">修改日期</th>
+                    <th className="w-[78px]">类型</th>
+                    <th className="text-right w-[90px]">大小</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#f3f4f6]">
+                <tbody>
                   {visibleLocalFiles.map((f) => {
                     const selected = selectedLocalId === f.id;
                     return (
                       <tr
                         key={f.id}
                         aria-selected={selected}
+                        data-selected={selected ? "true" : "false"}
                         onClick={() => setSelectedLocalId(f.id)}
                         onDoubleClick={() => void handleStartUpload(f)}
                         title={f.localPath}
-                        className={`cursor-pointer transition-colors ${
-                          selected ? "bg-[#e8f2ff] text-[#1f2329]" : "hover:bg-[#f5f8ff]"
-                        }`}
+                        className="cursor-pointer"
                       >
-                        <td className="py-2 pl-3 pr-2 font-medium text-[#1f2329] max-w-[180px]">
+                        <td className="max-w-[180px]">
                           <div className="flex items-center gap-2 min-w-0">
-                            <File size={14} className="text-[#555c68] shrink-0" />
+                            <span className="inline-flex w-[22px] h-[22px] rounded-[6px] bg-[var(--lp-parchment)] text-[var(--lp-ink)] items-center justify-center shrink-0">
+                              <File size={13} />
+                            </span>
                             <span className="truncate">{f.name}</span>
                           </div>
                         </td>
-                        <td className="py-2 px-2 text-[#555c68] whitespace-nowrap">
-                          {formatModifiedTime(f.modifiedAt)}
-                        </td>
-                        <td className="py-2 px-2 text-[#555c68] whitespace-nowrap">
-                          {formatLocalFileType(f.name)}
-                        </td>
-                        <td className="py-2 pl-2 pr-3 text-right text-[#555c68] whitespace-nowrap">
+                        <td className="whitespace-nowrap">{formatModifiedTime(f.modifiedAt)}</td>
+                        <td className="whitespace-nowrap">{formatLocalFileType(f.name)}</td>
+                        <td className="text-right whitespace-nowrap">
                           <span className="inline-flex items-center gap-1.5">
-                            <span className="mono">
+                            <span className="lp-mono">
                               {f.sizeBytes !== undefined ? formatByteSize(f.sizeBytes) : "--"}
                             </span>
                             <button
@@ -1142,7 +1141,7 @@ export function FileTransferPage({
                                 );
                                 if (selectedLocalId === f.id) setSelectedLocalId(null);
                               }}
-                              className="w-4 h-4 rounded hover:bg-[#e5e7eb] inline-flex items-center justify-center text-[#8f959e] hover:text-[#1f2329]"
+                              className="w-5 h-5 rounded-full border-0 bg-transparent hover:bg-[var(--lp-parchment)] inline-flex items-center justify-center text-[var(--lp-ink-48)] hover:text-[var(--lp-ink)]"
                             >
                               <X size={11} />
                             </button>
@@ -1154,7 +1153,7 @@ export function FileTransferPage({
                 </tbody>
               </table>
               {!visibleLocalFiles.length && (
-                <p className="empty py-10 px-4 text-center text-[12px] text-[#8f959e]">
+                <p className="empty py-10 px-4 text-center lp-caption">
                   {isTauri
                     ? gates.upload.enabled
                       ? "暂无待发送文件，点击「选择文件」或输入本机绝对路径添加"
@@ -1162,20 +1161,16 @@ export function FileTransferPage({
                     : "纯浏览器预览模式不读取本机文件"}
                 </p>
               )}
-            </div>
-          </section>
+            </DataTableRegion>
+          </UtilityCard>
         </div>
 
         {/* Right Column: Remote Device */}
         <div className="flex flex-col min-h-0">
-          <div className="uu-tool-header flex items-center justify-between gap-3 mb-2.5 p-0 border-0 bg-transparent shrink-0">
-            <button
-              type="button"
-              className={`uu-btn inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md border text-[12.5px] font-medium shrink-0 transition-colors ${
-                canDownloadSelected
-                  ? "uu-btn-primary bg-[#266eff] border-[#266eff] text-white hover:bg-[#1a5be6]"
-                  : "border-[#d8dde6] bg-white text-[#8f959e]"
-              }`}
+          <div className="flex items-center justify-between gap-3 mb-3 shrink-0">
+            <Button
+              variant="primary"
+              size="sm"
               disabled={!canDownloadSelected}
               title={
                 !gates.download.enabled
@@ -1186,62 +1181,63 @@ export function FileTransferPage({
             >
               <ArrowLeft size={13} />
               <span>发送</span>
-            </button>
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="uu-tag-remote inline-flex items-center px-2 py-0.5 rounded bg-[#e6f7f1] text-[#0d9f6e] text-[11.5px] font-medium shrink-0">
+            </Button>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[var(--lp-ink)] text-[var(--lp-on-dark)] text-[11.5px] font-semibold shrink-0">
                 远端
               </span>
-              <strong className="text-[18px] font-bold tracking-tight text-[#1f2329] truncate">
-                {device.name}
-              </strong>
+              <strong className="lp-section-title truncate">{device.name}</strong>
             </div>
           </div>
 
-          <section className="uu-card uu-ft-pane flex-1 flex flex-col bg-white border border-[#e5e7ec] rounded-lg overflow-hidden min-h-[220px]">
-            {/* Remote Toolbar: ← ↑ ↻ | Path Breadcrumb | Search */}
-            <div className="uu-ft-toolbar h-10 px-2.5 border-b border-[#eef0f4] flex items-center gap-1 text-[#555c68] shrink-0">
-              <button
-                type="button"
+          <UtilityCard className="flex-1 flex flex-col min-h-[220px]">
+            {/* Remote Toolbar: ← ↑ ↻ | Pill Breadcrumb | Search */}
+            <div className="h-12 px-3.5 border-b border-[var(--lp-divider-soft)] flex items-center gap-1.5 text-[var(--lp-ink-48)] shrink-0">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="!w-7 !h-7"
                 title="返回上一目录"
                 aria-label="返回上一目录"
                 disabled={remoteHistory.length === 0 || !gates.browse.enabled}
                 onClick={navigateRemoteBack}
-                className="uu-btn-ghost w-7 h-7 rounded-md flex items-center justify-center hover:bg-[#f2f4f7] shrink-0"
               >
                 <ArrowLeft size={14} />
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="!w-7 !h-7"
                 title="上一级目录"
                 aria-label="上一级目录"
                 disabled={!remotePath || !gates.browse.enabled}
                 onClick={() => navigateRemoteTo(parentRemotePath(remotePath), true)}
-                className="uu-btn-ghost w-7 h-7 rounded-md flex items-center justify-center hover:bg-[#f2f4f7] shrink-0"
               >
                 <ArrowUp size={14} />
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="!w-7 !h-7"
                 title="刷新远端目录"
                 aria-label="刷新远端目录"
                 disabled={!gates.browse.enabled || loadingRemote}
                 onClick={() => void loadRemoteDir(remotePath)}
-                className="uu-btn-ghost w-7 h-7 rounded-md flex items-center justify-center hover:bg-[#f2f4f7] shrink-0"
               >
                 <RefreshCw size={13} className={loadingRemote ? "animate-spin" : ""} />
-              </button>
-              <span className="w-px h-4 bg-[#e5e7ec] mx-0.5 shrink-0" />
+              </Button>
+              <span className="w-px h-4 bg-[var(--lp-hairline)] mx-0.5 shrink-0" />
 
-              {/* Remote Path Breadcrumb */}
+              {/* Remote Path Pill Breadcrumb */}
               <div
-                className="flex items-center gap-1 flex-1 min-w-0 h-7 px-2 rounded-md border border-[#dcdfe6] bg-white text-[12px] text-[#1f2329] overflow-hidden"
+                className="flex items-center gap-1 flex-1 min-w-0 h-[30px] px-3.5 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-pearl)] text-[12px] text-[var(--lp-ink)] overflow-hidden"
                 title={remotePath ? `根目录 / ${remotePath}` : "根目录"}
               >
                 <button
                   type="button"
                   disabled={!remotePath || !gates.browse.enabled}
                   onClick={() => navigateRemoteTo("", true)}
-                  className="hover:text-[#266eff] shrink-0 disabled:opacity-100"
+                  className="border-0 bg-transparent p-0 text-[var(--lp-ink)] hover:text-[var(--lp-primary)] shrink-0 disabled:opacity-100"
                 >
                   根目录
                 </button>
@@ -1250,13 +1246,15 @@ export function FileTransferPage({
                   const isLast = idx === remoteSegments.length - 1;
                   return (
                     <span key={target} className="inline-flex items-center gap-1 min-w-0">
-                      <span className="text-[#8f959e]">/</span>
+                      <span className="text-[var(--lp-ink-48)]">/</span>
                       <button
                         type="button"
                         disabled={isLast || !gates.browse.enabled}
                         onClick={() => navigateRemoteTo(target, true)}
-                        className={`truncate disabled:opacity-100 ${
-                          isLast ? "font-medium text-[#1f2329]" : "text-[#555c68] hover:text-[#266eff]"
+                        className={`border-0 bg-transparent p-0 truncate disabled:opacity-100 ${
+                          isLast
+                            ? "font-semibold text-[var(--lp-ink)]"
+                            : "text-[var(--lp-ink-80)] hover:text-[var(--lp-primary)]"
                         }`}
                       >
                         {seg}
@@ -1266,13 +1264,13 @@ export function FileTransferPage({
                 })}
               </div>
 
-              <label className="hidden sm:flex items-center gap-1 h-7 px-2 rounded-md border border-[#eef0f4] bg-[#f7f8fa] text-[#8f959e] w-[112px] shrink-0">
+              <label className="hidden sm:flex items-center gap-1.5 h-[30px] px-3 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-parchment)] text-[var(--lp-ink-48)] w-[114px] shrink-0">
                 <Search size={12} />
                 <input
                   value={remoteFilter}
                   placeholder="筛选"
                   onChange={(e) => setRemoteFilter(e.target.value)}
-                  className="w-full bg-transparent text-[12px] text-[#1f2329] placeholder:text-[#8f959e] focus:outline-none"
+                  className="w-full bg-transparent text-[12px] text-[var(--lp-ink)] placeholder:text-[var(--lp-ink-48)] focus:outline-none"
                 />
               </label>
             </div>
@@ -1280,24 +1278,24 @@ export function FileTransferPage({
             {remoteError && (
               <div
                 role="alert"
-                className="px-3 py-1.5 text-[12px] text-[#dc2626] bg-[#fef2f2] border-b border-[#fecaca] shrink-0"
+                className="px-4 py-2 text-[12px] text-[var(--lp-danger)] bg-[var(--lp-danger-soft)] border-b border-[var(--lp-danger-border)] shrink-0"
               >
                 {remoteError}
               </div>
             )}
 
             {/* Remote Directory Entries Table */}
-            <div className="flex-1 overflow-auto min-h-0">
-              <table className="uu-table w-full text-[12.5px] border-collapse">
-                <thead className="sticky top-0 bg-[#fafbfc] text-[#8f959e] text-left border-b border-[#eef0f4]">
+            <DataTableRegion label="远端目录文件列表" className="flex-1 min-h-0">
+              <table className="lp-table">
+                <thead>
                   <tr>
-                    <th className="py-2 pl-3 pr-2 font-normal">名称</th>
-                    <th className="py-2 px-2 font-normal w-[132px]">修改日期</th>
-                    <th className="py-2 px-2 font-normal w-[78px]">类型</th>
-                    <th className="py-2 pl-2 pr-3 font-normal text-right w-[84px]">大小</th>
+                    <th>名称</th>
+                    <th className="w-[132px]">修改日期</th>
+                    <th className="w-[78px]">类型</th>
+                    <th className="text-right w-[84px]">大小</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#f3f4f6]">
+                <tbody>
                   {visibleRemoteEntries.map((entry) => {
                     const selected = selectedRemotePath === entry.path;
                     const Icon = entry.is_dir
@@ -1310,6 +1308,7 @@ export function FileTransferPage({
                         key={entry.path || entry.name}
                         tabIndex={0}
                         aria-selected={selected}
+                        data-selected={selected ? "true" : "false"}
                         onClick={() => setSelectedRemotePath(entry.path)}
                         onDoubleClick={() =>
                           entry.is_dir
@@ -1321,27 +1320,25 @@ export function FileTransferPage({
                             navigateIntoFolder(entry);
                           }
                         }}
-                        className={`cursor-pointer transition-colors ${
-                          selected ? "bg-[#e8f2ff] text-[#1f2329]" : "hover:bg-[#f5f8ff]"
-                        }`}
+                        className="cursor-pointer"
                       >
-                        <td className="py-2 pl-3 pr-2 font-medium text-[#1f2329] max-w-[180px]">
+                        <td className="max-w-[180px]">
                           <div className="flex items-center gap-2 min-w-0">
-                            <Icon
-                              size={15}
-                              className={entry.is_dir ? "text-[#3b82f6] shrink-0" : "text-[#555c68] shrink-0"}
-                              fill={entry.is_dir ? "#bfdbfe" : "none"}
-                            />
+                            <span
+                              className={`inline-flex w-[22px] h-[22px] rounded-[6px] bg-[var(--lp-parchment)] items-center justify-center shrink-0 ${
+                                entry.is_dir ? "text-[var(--lp-primary)]" : "text-[var(--lp-ink)]"
+                              }`}
+                            >
+                              <Icon size={13} />
+                            </span>
                             <span className="truncate">{entry.name}</span>
                           </div>
                         </td>
-                        <td className="py-2 px-2 text-[#555c68] whitespace-nowrap">
+                        <td className="whitespace-nowrap">
                           {formatModifiedTime(entry.modified_at)}
                         </td>
-                        <td className="py-2 px-2 text-[#555c68] whitespace-nowrap">
-                          {formatEntryType(entry)}
-                        </td>
-                        <td className="py-2 pl-2 pr-3 text-right mono text-[#555c68] whitespace-nowrap">
+                        <td className="whitespace-nowrap">{formatEntryType(entry)}</td>
+                        <td className="text-right lp-mono whitespace-nowrap">
                           {entry.is_dir ? "--" : formatByteSize(entry.size_bytes)}
                         </td>
                       </tr>
@@ -1350,7 +1347,7 @@ export function FileTransferPage({
                 </tbody>
               </table>
               {!visibleRemoteEntries.length && (
-                <p className="empty py-10 px-4 text-center text-[12px] text-[#8f959e]">
+                <p className="empty py-10 px-4 text-center lp-caption">
                   {loadingRemote
                     ? "正在读取远端目录…"
                     : !isTauri
@@ -1360,23 +1357,23 @@ export function FileTransferPage({
                         : "当前远端目录为空"}
                 </p>
               )}
-            </div>
-          </section>
+            </DataTableRegion>
+          </UtilityCard>
         </div>
       </div>
 
-      {/* Bottom Transfer Queue Card (1:1 UU Remote — ZERO VIP Banner!) */}
-      <section className="uu-card uu-ft-queue h-[220px] flex flex-col bg-white border border-[#e5e7ec] rounded-lg overflow-hidden shrink-0">
-        <div className="min-h-[40px] px-4 py-1.5 border-b border-[#eef0f4] flex items-center justify-between gap-3 flex-wrap shrink-0">
+      {/* Stitch 15 Bottom Transfer Queue Card */}
+      <UtilityCard className="h-[228px] flex flex-col shrink-0">
+        <div className="min-h-[48px] px-5 py-2 border-b border-[var(--lp-divider-soft)] flex items-center justify-between gap-3 flex-wrap shrink-0">
           <div className="flex items-center gap-2.5 flex-wrap">
-            <strong className="text-[13.5px] font-semibold text-[#1f2329]">
+            <strong className="lp-card-title !text-[15px]">
               传输列表{queue.length > 0 ? ` (${visibleQueue.length})` : ""}
             </strong>
             <select
               aria-label="同名文件冲突策略"
               value={conflictPolicy}
               onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
-              className="h-6 px-2 rounded border border-[#dcdfe6] bg-white text-[11.5px] text-[#555c68] focus:outline-none focus:border-[#266eff]"
+              className="h-7 px-3 rounded-full border border-[var(--lp-hairline)] bg-[var(--lp-pearl)] text-[12px] text-[var(--lp-ink-80)] focus:outline-none focus:border-[var(--lp-primary-focus)]"
             >
               {CONFLICT_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -1385,16 +1382,15 @@ export function FileTransferPage({
               ))}
             </select>
 
-            {/* Unified 4-Source Filter Pills (shown when multiple sources are active) */}
             {activeSourceKindsCount > 1 && (
-              <div className="flex items-center gap-1 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
                   onClick={() => setSourceFilter("all")}
-                  className={`px-2 h-6 rounded text-[11px] border transition-colors ${
+                  className={`px-2.5 h-6 rounded-full text-[11px] border transition-colors ${
                     sourceFilter === "all"
-                      ? "border-[#266eff] bg-[#e8f2ff] text-[#266eff] font-medium"
-                      : "border-[#e5e7ec] bg-white text-[#555c68] hover:bg-[#f7f8fa]"
+                      ? "border-[var(--lp-ink)] bg-[var(--lp-ink)] text-white font-semibold"
+                      : "border-[var(--lp-hairline)] bg-[var(--lp-canvas)] text-[var(--lp-ink-80)]"
                   }`}
                 >
                   全部 ({queue.length})
@@ -1407,10 +1403,10 @@ export function FileTransferPage({
                       type="button"
                       title={TRANSFER_SOURCE_META[kind].description}
                       onClick={() => setSourceFilter(kind)}
-                      className={`px-2 h-6 rounded text-[11px] border transition-colors ${
+                      className={`px-2.5 h-6 rounded-full text-[11px] border transition-colors ${
                         sourceFilter === kind
-                          ? "border-[#266eff] bg-[#e8f2ff] text-[#266eff] font-medium"
-                          : "border-[#e5e7ec] bg-white text-[#555c68] hover:bg-[#f7f8fa]"
+                          ? "border-[var(--lp-ink)] bg-[var(--lp-ink)] text-white font-semibold"
+                          : "border-[var(--lp-hairline)] bg-[var(--lp-canvas)] text-[var(--lp-ink-80)]"
                       }`}
                     >
                       {TRANSFER_SOURCE_META[kind].shortLabel} ({sourceCounts[kind]})
@@ -1420,12 +1416,12 @@ export function FileTransferPage({
             )}
           </div>
 
-          <div className="flex items-center gap-3.5 text-[12px] text-[#555c68] shrink-0">
+          <div className="flex items-center gap-3.5 text-[12px] text-[var(--lp-ink-80)] shrink-0">
             <button
               type="button"
               disabled={!isTauri || !gates.overall.enabled || pausableCount === 0 || batchBusy}
               onClick={() => void handleBatchPause()}
-              className="inline-flex items-center gap-1 hover:text-[#1f2329] disabled:text-[#b8bec8]"
+              className="border-0 bg-transparent p-0 inline-flex items-center gap-1 hover:text-[var(--lp-primary)] disabled:text-[var(--lp-chip-translucent)]"
             >
               <Pause size={12} />
               <span>全部暂停</span>
@@ -1434,7 +1430,7 @@ export function FileTransferPage({
               type="button"
               disabled={!isTauri || !gates.overall.enabled || resumableCount === 0 || batchBusy}
               onClick={() => void handleBatchResume()}
-              className="inline-flex items-center gap-1 hover:text-[#1f2329] disabled:text-[#b8bec8]"
+              className="border-0 bg-transparent p-0 inline-flex items-center gap-1 hover:text-[var(--lp-primary)] disabled:text-[var(--lp-chip-translucent)]"
             >
               <Play size={12} />
               <span>全部开始</span>
@@ -1443,7 +1439,7 @@ export function FileTransferPage({
               type="button"
               disabled={!isTauri || cancellableCount === 0 || batchBusy}
               onClick={() => void handleBatchCancel()}
-              className="inline-flex items-center gap-1 hover:text-[#dc2626] disabled:text-[#b8bec8]"
+              className="border-0 bg-transparent p-0 inline-flex items-center gap-1 hover:text-[var(--lp-danger)] disabled:text-[var(--lp-chip-translucent)]"
             >
               <X size={13} />
               <span>全部取消</span>
@@ -1452,47 +1448,48 @@ export function FileTransferPage({
               type="button"
               disabled={finishedCount === 0}
               onClick={handleClearFinished}
-              className="inline-flex items-center gap-1 hover:text-[#1f2329] disabled:text-[#b8bec8]"
+              className="border-0 bg-transparent p-0 inline-flex items-center gap-1 hover:text-[var(--lp-ink)] disabled:text-[var(--lp-chip-translucent)]"
             >
               <Trash2 size={12} />
               <span>清除完结任务</span>
             </button>
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="icon"
+              className="!w-7 !h-7"
               title="刷新传输列表"
               aria-label="刷新传输列表"
               disabled={loadingQueue || (isTauri && !gates.overall.enabled)}
               onClick={() => void loadQueue()}
-              className="inline-flex items-center justify-center w-6 h-6 rounded hover:bg-[#f2f4f7] text-[#555c68] disabled:text-[#b8bec8]"
             >
               <RefreshCw size={12} className={loadingQueue ? "animate-spin" : ""} />
-            </button>
+            </Button>
           </div>
         </div>
 
         {queueError && (
           <div
             role="alert"
-            className="px-4 py-1.5 text-[12px] text-[#dc2626] bg-[#fef2f2] border-b border-[#fecaca] flex items-center gap-2 shrink-0"
+            className="px-5 py-1.5 text-[12px] text-[var(--lp-danger)] bg-[var(--lp-danger-soft)] border-b border-[var(--lp-danger-border)] flex items-center gap-2 shrink-0"
           >
             <ShieldAlert size={13} />
             <span>{queueError}</span>
           </div>
         )}
 
-        <div className="flex-1 overflow-auto min-h-0">
-          <table className="uu-table w-full text-[12px] border-collapse">
-            <thead className="sticky top-0 bg-[#fafbfc] text-[#8f959e] text-left border-b border-[#eef0f4]">
+        <DataTableRegion label="文件传输队列" className="flex-1 min-h-0">
+          <table className="lp-table">
+            <thead>
               <tr>
-                <th className="py-1.5 pl-4 pr-2 font-normal w-[24%]">名称</th>
-                <th className="py-1.5 px-2 font-normal w-[22%]">状态</th>
-                <th className="py-1.5 px-2 font-normal w-[14%]">大小</th>
-                <th className="py-1.5 px-2 font-normal w-[16%]">发送路径</th>
-                <th className="py-1.5 px-2 font-normal w-[16%]">接收路径</th>
-                <th className="py-1.5 pl-2 pr-4 font-normal text-right w-[8%]">操作</th>
+                <th className="w-[24%]">名称</th>
+                <th className="w-[22%]">状态</th>
+                <th className="w-[14%]">大小</th>
+                <th className="w-[16%]">发送路径</th>
+                <th className="w-[16%]">接收路径</th>
+                <th className="text-right w-[8%]">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#f3f4f6]">
+            <tbody>
               {visibleQueue.map((item) => {
                 const pct = computeTransferPercent(item);
                 const sourceMeta =
@@ -1515,49 +1512,44 @@ export function FileTransferPage({
                   item.direction === "upload" ? item.remote_path : item.local_path;
 
                 return (
-                  <tr key={item.transfer_id} className="hover:bg-[#fafbfc]">
-                    <td className="py-2 pl-4 pr-2 max-w-[220px]">
+                  <tr key={item.transfer_id}>
+                    <td className="max-w-[220px]">
                       <div className="flex items-center gap-1.5 min-w-0">
                         {item.direction === "upload" ? (
-                          <Upload size={13} className="text-[#266eff] shrink-0" />
+                          <Upload size={13} className="text-[var(--lp-primary)] shrink-0" />
                         ) : (
-                          <ArrowDownToLine size={13} className="text-[#0d9f6e] shrink-0" />
+                          <ArrowDownToLine size={13} className="text-[var(--lp-ink)] shrink-0" />
                         )}
-                        <span
-                          className="font-medium text-[#1f2329] truncate"
-                          title={item.file_name}
-                        >
+                        <span className="truncate" title={item.file_name}>
                           {item.file_name}
                         </span>
                         <span
                           title={sourceMeta.description}
-                          className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#f2f4f7] text-[#555c68] text-[10.5px] shrink-0"
+                          className="inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--lp-parchment)] text-[var(--lp-ink-80)] text-[10.5px] font-normal shrink-0"
                         >
                           {sourceMeta.label}
                         </span>
                       </div>
                     </td>
 
-                    <td className="py-2 px-2">
+                    <td>
                       <div className="flex flex-col gap-1">
                         <div className="flex items-center gap-2">
                           <span
-                            className={`font-medium ${
-                              stateMeta.tone === "success"
-                                ? "text-[#16a34a]"
-                                : stateMeta.tone === "error"
-                                  ? "text-[#dc2626]"
-                                  : stateMeta.tone === "warning"
-                                    ? "text-[#d97706]"
-                                    : stateMeta.tone === "active"
-                                      ? "text-[#266eff]"
-                                      : "text-[#555c68]"
+                            className={`font-semibold ${
+                              stateMeta.tone === "error"
+                                ? "text-[var(--lp-danger)]"
+                                : stateMeta.tone === "warning"
+                                  ? "text-[#d97706]"
+                                  : stateMeta.tone === "success" || stateMeta.tone === "active"
+                                    ? "text-[var(--lp-primary)]"
+                                    : "text-[var(--lp-ink-80)]"
                             }`}
                           >
                             {stateMeta.label}
                           </span>
                           {!isTerminal && (
-                            <span className="mono text-[11px] text-[#8f959e]">{pct}%</span>
+                            <span className="lp-mono text-[11px] text-[var(--lp-ink-48)]">{pct}%</span>
                           )}
                         </div>
                         {!isTerminal && (
@@ -1565,7 +1557,7 @@ export function FileTransferPage({
                         )}
                         {item.state === "completed" && item.sha256 && (
                           <span
-                            className="inline-flex items-center gap-1 text-[11px] text-[#16a34a] mono"
+                            className="inline-flex items-center gap-1 text-[11px] text-[var(--lp-primary)] lp-mono"
                             title={`SHA-256 校验通过: ${item.sha256}`}
                           >
                             <CheckCircle2 size={11} />
@@ -1579,55 +1571,57 @@ export function FileTransferPage({
                           </span>
                         )}
                         {item.state === "failed" && (
-                          <span className="text-[11px] text-[#dc2626] truncate max-w-[180px]">
+                          <span className="text-[11px] text-[var(--lp-danger)] truncate max-w-[180px]">
                             {item.error || "传输中断或校验失败"}
                           </span>
                         )}
                       </div>
                     </td>
 
-                    <td className="py-2 px-2 mono text-[#555c68] whitespace-nowrap">
+                    <td className="lp-mono whitespace-nowrap">
                       {formatByteSize(item.transferred_bytes)} / {formatByteSize(item.total_bytes)}
                     </td>
 
-                    <td className="py-2 px-2 mono text-[#555c68] max-w-[150px]">
+                    <td className="lp-mono max-w-[150px]">
                       <span className="block truncate" title={sendPath}>
                         {sendPath}
                       </span>
                     </td>
 
-                    <td className="py-2 px-2 mono text-[#555c68] max-w-[150px]">
+                    <td className="lp-mono max-w-[150px]">
                       <span className="block truncate" title={recvPath}>
                         {recvPath}
                       </span>
                     </td>
 
-                    <td className="py-2 pl-2 pr-4 text-right whitespace-nowrap">
+                    <td className="text-right whitespace-nowrap">
                       {!isTerminal ? (
                         <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="!w-6 !h-6"
                             title={item.state === "paused" ? "继续传输" : "暂停传输"}
                             aria-label={item.state === "paused" ? "继续传输" : "暂停传输"}
                             disabled={!canPauseOrResume}
                             onClick={() => void handlePauseOrResume(item)}
-                            className="w-6 h-6 rounded hover:bg-[#eef0f4] inline-flex items-center justify-center text-[#555c68] hover:text-[#1f2329]"
                           >
                             {item.state === "paused" ? <Play size={12} /> : <Pause size={12} />}
-                          </button>
-                          <button
-                            type="button"
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="!w-6 !h-6 hover:!text-[var(--lp-danger)]"
                             title="取消传输"
                             aria-label="取消传输"
                             disabled={!isTauri || busy}
                             onClick={() => void handleCancel(item)}
-                            className="w-6 h-6 rounded hover:bg-[#fee2e2] inline-flex items-center justify-center text-[#555c68] hover:text-[#dc2626]"
                           >
                             <X size={13} />
-                          </button>
+                          </Button>
                         </div>
                       ) : (
-                        <span className="text-[#b8bec8]">--</span>
+                        <span className="text-[var(--lp-chip-translucent)]">--</span>
                       )}
                     </td>
                   </tr>
@@ -1636,12 +1630,13 @@ export function FileTransferPage({
             </tbody>
           </table>
           {!visibleQueue.length && (
-            <p className="empty py-8 text-center text-[12.5px] text-[#b8bec8]">
+            <p className="empty py-8 text-center lp-caption">
               {loadingQueue ? "正在加载传输列表…" : "暂无传输任务"}
             </p>
           )}
-        </div>
-      </section>
+        </DataTableRegion>
+      </UtilityCard>
+      </div>
     </div>
   );
 }
