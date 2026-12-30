@@ -11198,6 +11198,8 @@ mod tests {
                 allow_remote: true,
                 last_seen: None,
                 probe_port: None,
+                lan_ctrl_port: Some(48191),
+                host_capabilities: None,
                 is_self: false,
                 apollo_http_port: Some(48189),
                 apollo_https_port: Some(48184),

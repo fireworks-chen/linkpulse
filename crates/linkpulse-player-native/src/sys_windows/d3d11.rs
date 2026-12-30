@@ -3,14 +3,16 @@
 //! device-lost (TDR) recovery.
 
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use windows::core::{s, Interface, BOOL, HRESULT, PCSTR};
-use windows::Win32::Foundation::{HMODULE, HWND, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, S_OK};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, ID3DInclude, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -38,10 +40,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGIOutput, IDXGISwapChain1,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    IDXGISwapChain2, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::System::Threading::{
+    DeleteCriticalSection, EnterCriticalSection, InitializeCriticalSectionEx, LeaveCriticalSection,
+    WaitForSingleObjectEx, CRITICAL_SECTION,
 };
 
 use crate::geometry::compute_video_viewport;
@@ -49,10 +56,125 @@ use crate::sys_windows::hud_d2d::{HudD2d, HudRenderState};
 use crate::{NativePlayerError, PlayerControlEvent};
 
 const SHADER_SOURCE: &str = include_str!("../../shaders/nv12_p010.hlsl");
-/// Upstream `moonlight-qt` uses 5 swapchain buffers with Flip-Discard to avoid AMD buffer
-/// starvation and UI-thread stalls without relying on a frame-latency waitable handle.
-pub(crate) const SWAP_CHAIN_BUFFER_COUNT: u32 = 5;
+/// 3-buffer Flip-Discard SwapChain paired with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+/// and `SetMaximumFrameLatency(1)`: 1 displayed + 1 queued + 1 being drawn, cutting 4K swapchain
+/// VRAM while preventing Flip-Discard buffer starvation.
+pub(crate) const SWAP_CHAIN_BUFFER_COUNT: u32 = 3;
 const MAX_CACHED_2D_SRVS: usize = 8;
+const D3D11_CONTEXT_LOCK_SPIN_COUNT: u32 = 4000;
+
+/// Reentrant spin-guarded Win32 `CRITICAL_SECTION` shared between `D3d11Renderer` (Immediate
+/// Context video + Direct2D draw) and FFmpeg's `AVD3D11VADeviceContext.{lock, unlock, lock_ctx}`.
+///
+/// Lock discipline:
+/// - Acquired around D3D11 Immediate Context submission (`draw_video_frame`, `hud.draw`,
+///   `ResizeBuffers`, and inside FFmpeg's D3D11VA `DecoderBeginFrame..DecoderEndFrame`).
+/// - NEVER held across `WaitForSingleObjectEx(frame_latency_waitable)` or `SwapChain::Present()`.
+pub(crate) struct D3d11ContextLock {
+    cs: UnsafeCell<CRITICAL_SECTION>,
+}
+
+// SAFETY: Win32 `CRITICAL_SECTION` is specifically designed for cross-thread mutual exclusion.
+unsafe impl Send for D3d11ContextLock {}
+unsafe impl Sync for D3d11ContextLock {}
+
+impl D3d11ContextLock {
+    pub(crate) fn new() -> Self {
+        let mut cs = CRITICAL_SECTION::default();
+        unsafe {
+            let _ = InitializeCriticalSectionEx(&mut cs, D3D11_CONTEXT_LOCK_SPIN_COUNT, 0);
+        }
+        Self {
+            cs: UnsafeCell::new(cs),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> D3d11ContextLockGuard<'_> {
+        unsafe {
+            EnterCriticalSection(self.cs.get());
+        }
+        D3d11ContextLockGuard { lock: self }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn lock_raw(&self) {
+        EnterCriticalSection(self.cs.get());
+    }
+
+    #[inline]
+    pub(crate) unsafe fn unlock_raw(&self) {
+        LeaveCriticalSection(self.cs.get());
+    }
+}
+
+impl Drop for D3d11ContextLock {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteCriticalSection(self.cs.get());
+        }
+    }
+}
+
+/// RAII guard for [`D3d11ContextLock`].
+pub(crate) struct D3d11ContextLockGuard<'a> {
+    lock: &'a D3d11ContextLock,
+}
+
+impl Drop for D3d11ContextLockGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            LeaveCriticalSection(self.lock.cs.get());
+        }
+    }
+}
+
+/// C-ABI `lock` callback wired into FFmpeg's `AVD3D11VADeviceContext.lock`.
+///
+/// # Safety
+/// `lock_ctx` must be a valid pointer to a live [`D3d11ContextLock`] (retained by the chained
+/// `AVHWDeviceContext.free` callback until after `device_uninit`).
+pub(crate) unsafe extern "C" fn d3d11_context_lock_cb(lock_ctx: *mut c_void) {
+    if !lock_ctx.is_null() {
+        let lock = &*(lock_ctx as *const D3d11ContextLock);
+        lock.lock_raw();
+    }
+}
+
+/// C-ABI `unlock` callback wired into FFmpeg's `AVD3D11VADeviceContext.unlock`.
+///
+/// # Safety
+/// `lock_ctx` must match the prior [`d3d11_context_lock_cb`] call on this thread.
+pub(crate) unsafe extern "C" fn d3d11_context_unlock_cb(lock_ctx: *mut c_void) {
+    if !lock_ctx.is_null() {
+        let lock = &*(lock_ctx as *const D3d11ContextLock);
+        lock.unlock_raw();
+    }
+}
+
+/// RAII wrapper around a Win32 `HANDLE` (such as DXGI's Frame Latency Waitable Object).
+struct OwnedWaitHandle(HANDLE);
+
+unsafe impl Send for OwnedWaitHandle {}
+unsafe impl Sync for OwnedWaitHandle {}
+
+impl OwnedWaitHandle {
+    #[inline]
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedWaitHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
 
 /// YUV-to-RGB color matrix matching `shaders/nv12_p010.hlsl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,25 +234,68 @@ impl FramePixelFormat {
     }
 }
 
-/// Thread-safe wrapper around a multithread-protected `ID3D11Device`.
+/// Thread-safe bundle carrying a multithread-protected `ID3D11Device`, its shared Immediate
+/// `ID3D11DeviceContext`, the shared [`D3d11ContextLock`] synchronizing FFmpeg D3D11VA against
+/// `RenderPacerThread`, and the renderer's monotonic `device_generation`.
 ///
 /// SAFETY: Only constructed after `ID3D10Multithread::SetMultithreadProtected(true)` succeeds on
 /// the underlying device, so COM AddRef/Release and D3D11 calls are synchronized across threads.
 #[derive(Clone)]
-pub(crate) struct SendD3d11Device(ID3D11Device);
+pub(crate) struct SendD3d11Device {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    context_lock: Arc<D3d11ContextLock>,
+    generation: u64,
+}
 
 unsafe impl Send for SendD3d11Device {}
 unsafe impl Sync for SendD3d11Device {}
 
 impl SendD3d11Device {
-    #[inline]
     pub(crate) fn new(device: ID3D11Device) -> Self {
-        Self(device)
+        let context = unsafe { device.GetImmediateContext() }
+            .expect("ID3D11Device::GetImmediateContext must return immediate context");
+        Self {
+            device,
+            context,
+            context_lock: Arc::new(D3d11ContextLock::new()),
+            generation: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_shared_context(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        context_lock: Arc<D3d11ContextLock>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            device,
+            context,
+            context_lock,
+            generation,
+        }
     }
 
     #[inline]
     pub(crate) fn inner(&self) -> &ID3D11Device {
-        &self.0
+        &self.device
+    }
+
+    #[inline]
+    pub(crate) fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
+    }
+
+    #[inline]
+    pub(crate) fn context_lock(&self) -> &Arc<D3d11ContextLock> {
+        &self.context_lock
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -180,6 +345,16 @@ pub(crate) struct DecodedVideoFrame {
     pub color_matrix: ColorMatrix,
     pub color_range: ColorRange,
     pub source: DecodedFrameSource,
+    /// Host presentation timestamp in microseconds (0 when synthetic/unpaced).
+    pub pts_us: u64,
+    /// Host processing latency in 1/10 ms units (0 when unavailable).
+    pub host_processing_latency_100us: u16,
+    /// Monotonic client instant when decoding completed (used for pacer queue-age telemetry).
+    pub decode_done_at: Option<Instant>,
+    /// Renderer `device_generation` this GPU texture belongs to (`0` for CPU-staged frames).
+    pub device_generation: u64,
+    /// Monotonic decoder pool generation so SRV caches clear immediately on codec/decoder reset.
+    pub decoder_pool_gen: u64,
 }
 
 /// Outcome of presenting a frame to the DXGI SwapChain.
@@ -615,11 +790,14 @@ struct D3d11GpuState {
     rtv: Option<ID3D11RenderTargetView>,
     hud: HudD2d,
     pipeline: D3d11Pipeline,
+    frame_latency_waitable: Option<OwnedWaitHandle>,
     swap_chain: IDXGISwapChain1,
     context: ID3D11DeviceContext,
     device: ID3D11Device,
+    context_lock: Arc<D3d11ContextLock>,
     allow_tearing: bool,
     swap_flags: DXGI_SWAP_CHAIN_FLAG,
+    active_pool_gen: u64,
 }
 
 impl D3d11GpuState {
@@ -630,6 +808,7 @@ impl D3d11GpuState {
         safe_dpi: f32,
     ) -> Result<Self, NativePlayerError> {
         let (device, context, _is_warp) = create_d3d11_device()?;
+        let context_lock = Arc::new(D3d11ContextLock::new());
         let pipeline = create_pipeline(&device)?;
 
         let dxgi_device: IDXGIDevice = device.cast().map_err(|e| {
@@ -658,13 +837,14 @@ impl D3d11GpuState {
             }
         }
 
-        let swap_flags = if allow_tearing {
+        let base_flags = if allow_tearing {
             DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
         } else {
             DXGI_SWAP_CHAIN_FLAG(0)
         };
+        let waitable_flags = base_flags | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
-        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+        let make_desc = |flags: DXGI_SWAP_CHAIN_FLAG| DXGI_SWAP_CHAIN_DESC1 {
             Width: safe_w,
             Height: safe_h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -678,21 +858,55 @@ impl D3d11GpuState {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: swap_flags.0 as u32,
+            Flags: flags.0 as u32,
         };
 
-        let swap_chain = unsafe {
+        // Prefer waitable SwapChain (`FRAME_LATENCY_WAITABLE_OBJECT`) + `SetMaximumFrameLatency(1)`
+        // to strictly bound GPU flip-queue depth to 1 frame; fall back gracefully on drivers that
+        // disallow waitable objects.
+        let (swap_chain, swap_flags) = match unsafe {
             factory2.CreateSwapChainForHwnd(
                 &device,
                 hwnd,
-                &sc_desc,
+                &make_desc(waitable_flags),
                 None,
                 None::<&IDXGIOutput>,
             )
+        } {
+            Ok(sc) => (sc, waitable_flags),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "CreateSwapChainForHwnd with FRAME_LATENCY_WAITABLE_OBJECT fell back to non-waitable swapchain"
+                );
+                let sc = unsafe {
+                    factory2.CreateSwapChainForHwnd(
+                        &device,
+                        hwnd,
+                        &make_desc(base_flags),
+                        None,
+                        None::<&IDXGIOutput>,
+                    )
+                }
+                .map_err(|e| {
+                    NativePlayerError::InitFailed(format!("CreateSwapChainForHwnd failed: {e}"))
+                })?;
+                (sc, base_flags)
+            }
+        };
+
+        let mut frame_latency_waitable = None;
+        if (swap_flags.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0) != 0 {
+            if let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>() {
+                unsafe {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let wait_handle = sc2.GetFrameLatencyWaitableObject();
+                    if !wait_handle.is_invalid() && !wait_handle.0.is_null() {
+                        frame_latency_waitable = Some(OwnedWaitHandle(wait_handle));
+                    }
+                }
+            }
         }
-        .map_err(|e| {
-            NativePlayerError::InitFailed(format!("CreateSwapChainForHwnd failed: {e}"))
-        })?;
 
         // Disable DXGI Alt+Enter exclusive fullscreen hijacking (we use borderless fullscreen).
         unsafe {
@@ -711,11 +925,14 @@ impl D3d11GpuState {
             rtv: Some(rtv),
             hud,
             pipeline,
+            frame_latency_waitable,
             swap_chain,
             context,
             device,
+            context_lock,
             allow_tearing,
             swap_flags,
+            active_pool_gen: 0,
         })
     }
 }
@@ -723,7 +940,9 @@ impl D3d11GpuState {
 impl Drop for D3d11GpuState {
     fn drop(&mut self) {
         // Explicitly release cached SRVs/textures, D2D backbuffer target, RTV, and clear context
-        // state + flush so DXGI detaches the old FLIP_DISCARD SwapChain from HWND immediately.
+        // state + flush under the shared D3D11 context lock so DXGI detaches the old FLIP_DISCARD
+        // SwapChain from HWND immediately without racing any lingering FFmpeg teardown.
+        let _guard = self.context_lock.lock();
         self.direct_array_srv_cache = None;
         self.direct_2d_srv_cache.clear();
         self.vram_copy_cache = None;
@@ -742,16 +961,26 @@ impl Drop for D3d11GpuState {
 }
 
 /// Complete Direct3D 11 + Direct2D 1.1 SwapChain renderer bound to a native Win32 `HWND`.
+///
+/// Exclusively owned by `RenderPacerThread` during live streaming (`#14` Phase 5).
 pub(crate) struct D3d11Renderer {
     hwnd: HWND,
     width: u32,
     height: u32,
     dpi: f32,
+    device_generation: u64,
+    last_render_us: u32,
+    last_present_us: u32,
     rendered_frames: Arc<AtomicU64>,
     first_frame_presented: Arc<AtomicBool>,
     on_control: Option<Arc<dyn Fn(PlayerControlEvent) + Send + Sync>>,
     gpu: Option<D3d11GpuState>,
 }
+
+// SAFETY: `D3d11Renderer` is exclusively owned by a single rendering thread at a time
+// (`RenderPacerThread`), and all shared `ID3D11Device` / `ID3D11DeviceContext` access is guarded
+// by `ID3D10Multithread` + `D3d11ContextLock`.
+unsafe impl Send for D3d11Renderer {}
 
 impl D3d11Renderer {
     #[allow(dead_code)]
@@ -792,6 +1021,9 @@ impl D3d11Renderer {
             width: safe_w,
             height: safe_h,
             dpi: safe_dpi,
+            device_generation: 0,
+            last_render_us: 0,
+            last_present_us: 0,
             rendered_frames,
             first_frame_presented,
             on_control,
@@ -799,20 +1031,56 @@ impl D3d11Renderer {
         })
     }
 
-    /// Returns a thread-safe clone of the underlying `ID3D11Device` for zero-copy decoding.
+    /// Returns a thread-safe clone of the underlying `ID3D11Device`, Immediate Context, shared
+    /// `D3d11ContextLock`, and active `device_generation` for zero-copy hardware decoding.
     pub(crate) fn shared_device(&self) -> SendD3d11Device {
         let gpu = self
             .gpu
             .as_ref()
             .expect("D3d11Renderer::shared_device called while GPU state is absent");
-        SendD3d11Device::new(gpu.device.clone())
+        SendD3d11Device::with_shared_context(
+            gpu.device.clone(),
+            gpu.context.clone(),
+            Arc::clone(&gpu.context_lock),
+            self.device_generation,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn device_generation(&self) -> u64 {
+        self.device_generation
     }
 
     pub(crate) fn set_dpi(&mut self, dpi: f32) {
         self.dpi = dpi.max(96.0);
     }
 
-    /// Resizes the SwapChain backbuffers cleanly (releasing Direct2D and RTV references first).
+    /// Clears cached decoder texture SRVs/VRAM staging copies (called on decoder pool resets or
+    /// stream teardown so old 4K decoder `Texture2DArray` surfaces are never pinned).
+    pub(crate) fn clear_decoder_caches(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            let _guard = gpu.context_lock.lock();
+            gpu.direct_array_srv_cache = None;
+            gpu.direct_2d_srv_cache.clear();
+            gpu.vram_copy_cache = None;
+            gpu.active_pool_gen = 0;
+        }
+    }
+
+    /// Waits on DXGI's Frame Latency Waitable Object strictly OUTSIDE `D3d11ContextLock` so GPU
+    /// flip queue depth stays bounded to 1 frame without stalling FFmpeg D3D11VA decoding.
+    pub(crate) fn wait_for_frame_latency(&self, timeout_ms: u32) {
+        if let Some(gpu) = self.gpu.as_ref() {
+            if let Some(ref handle) = gpu.frame_latency_waitable {
+                unsafe {
+                    let _ = WaitForSingleObjectEx(handle.raw(), timeout_ms, false);
+                }
+            }
+        }
+    }
+
+    /// Resizes the SwapChain backbuffers cleanly (releasing Direct2D and RTV references first
+    /// under `D3d11ContextLock`, preserving `swap_flags` including waitable/tearing flags).
     pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), NativePlayerError> {
         let safe_w = width.max(1);
         let safe_h = height.max(1);
@@ -825,31 +1093,36 @@ impl D3d11Renderer {
             return Ok(());
         }
 
-        unsafe {
-            gpu.hud.release_target();
-            gpu.context
-                .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-            gpu.rtv = None;
-            gpu.context.Flush();
+        {
+            let _ctx_guard = gpu.context_lock.lock();
+            unsafe {
+                gpu.hud.release_target();
+                gpu.context
+                    .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+                gpu.rtv = None;
+                gpu.context.Flush();
 
-            gpu.swap_chain
-                .ResizeBuffers(
-                    SWAP_CHAIN_BUFFER_COUNT,
-                    safe_w,
-                    safe_h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    gpu.swap_flags,
-                )
-                .map_err(|e| {
-                    NativePlayerError::InitFailed(format!("SwapChain::ResizeBuffers failed: {e}"))
-                })?;
+                gpu.swap_chain
+                    .ResizeBuffers(
+                        SWAP_CHAIN_BUFFER_COUNT,
+                        safe_w,
+                        safe_h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        gpu.swap_flags,
+                    )
+                    .map_err(|e| {
+                        NativePlayerError::InitFailed(format!(
+                            "SwapChain::ResizeBuffers failed: {e}"
+                        ))
+                    })?;
+            }
+
+            self.width = safe_w;
+            self.height = safe_h;
+            let rtv = Self::create_backbuffer_rtv(&gpu.device, &gpu.swap_chain)?;
+            gpu.rtv = Some(rtv);
+            gpu.hud.attach_backbuffer(&gpu.swap_chain, self.dpi)?;
         }
-
-        self.width = safe_w;
-        self.height = safe_h;
-        let rtv = Self::create_backbuffer_rtv(&gpu.device, &gpu.swap_chain)?;
-        gpu.rtv = Some(rtv);
-        gpu.hud.attach_backbuffer(&gpu.swap_chain, self.dpi)?;
         Ok(())
     }
 
@@ -861,15 +1134,29 @@ impl D3d11Renderer {
         // chain with DXGI_ERROR_INVALID_CALL.
         self.gpu = None;
 
+        self.device_generation = self.device_generation.wrapping_add(1);
         let fresh_gpu = D3d11GpuState::new(self.hwnd, self.width, self.height, self.dpi)?;
-        let new_dev = SendD3d11Device::new(fresh_gpu.device.clone());
+        let new_dev = SendD3d11Device::with_shared_context(
+            fresh_gpu.device.clone(),
+            fresh_gpu.context.clone(),
+            Arc::clone(&fresh_gpu.context_lock),
+            self.device_generation,
+        );
         self.gpu = Some(fresh_gpu);
         Ok(new_dev)
+    }
+
+    /// Returns `(render_us, present_us)` recorded by the most recent [`Self::render_and_present`].
+    #[inline]
+    pub(crate) fn last_frame_timings_us(&self) -> (u32, u32) {
+        (self.last_render_us, self.last_present_us)
     }
 
     /// Renders the latest decoded video frame (if any) plus the Direct2D capsule HUD onto the
     /// backbuffer and presents via Flip-Discard SwapChain.
     ///
+    /// Strictly holds `D3d11ContextLock` ONLY across Immediate Context submission (`ClearRTV` +
+    /// video draw + D2D HUD draw) and RELEASES it BEFORE `SwapChain::Present()`.
     /// Only increments `rendered_frames` when `is_new_video_frame` is true so static-desktop HUD
     /// repaints do not manufacture fake FPS readings.
     pub(crate) fn render_and_present(
@@ -881,6 +1168,7 @@ impl D3d11Renderer {
         let width = self.width;
         let height = self.height;
         let dpi = self.dpi;
+        let expected_dev_gen = self.device_generation;
         let Some(gpu) = self.gpu.as_mut() else {
             return PresentOutcome::DeviceResetNeedIdr;
         };
@@ -892,43 +1180,75 @@ impl D3d11Renderer {
         let top_offset_px = hud_state.video_top_offset_px(height, dpi);
         let video_h = height.saturating_sub(top_offset_px).max(1);
 
+        // Guard against stale-generation D3D11 textures from a pre-TDR device entering the new
+        // renderer's Immediate Context.
+        let safe_frame = frame.filter(|f| match &f.source {
+            DecodedFrameSource::D3d11Texture { .. } => f.device_generation == expected_dev_gen,
+            DecodedFrameSource::CpuPlanes { .. } => true,
+        });
+
+        let render_start = Instant::now();
         let mut video_drawn = false;
-        unsafe {
-            gpu.context
-                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
-            // Deep charcoal slate (#0E1117) letterbox canvas instead of stark CMD pitch-black.
-            gpu.context
-                .ClearRenderTargetView(&rtv, &[0.055, 0.067, 0.090, 1.0]);
+        let ctx_lock = Arc::clone(&gpu.context_lock);
+        let (swap_chain, allow_tearing) = {
+            let _ctx_guard = ctx_lock.lock();
 
-            let viewport = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: top_offset_px as f32,
-                Width: width as f32,
-                Height: video_h as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            };
-            gpu.context.RSSetViewports(Some(&[viewport]));
-
-            if let Some(video) = frame {
-                video_drawn = Self::draw_video_frame(gpu, width, video_h, video);
+            if let Some(video) = safe_frame {
+                if video.decoder_pool_gen != 0 && video.decoder_pool_gen != gpu.active_pool_gen {
+                    gpu.direct_array_srv_cache = None;
+                    gpu.direct_2d_srv_cache.clear();
+                    gpu.vram_copy_cache = None;
+                    gpu.active_pool_gen = video.decoder_pool_gen;
+                }
             }
 
-            // Unbind RTV before Direct2D draws onto the same DXGI backbuffer surface.
-            gpu.context
-                .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-        }
+            unsafe {
+                gpu.context
+                    .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None::<&ID3D11DepthStencilView>);
+                // Deep charcoal slate (#0E1117) letterbox canvas instead of stark CMD pitch-black.
+                gpu.context
+                    .ClearRenderTargetView(&rtv, &[0.055, 0.067, 0.090, 1.0]);
 
-        // Direct2D 1.1 HUD (34px UU top bar + bottom-right stats overlay) drawn directly on the
-        // same SwapChain backbuffer (0 cost when both overlays are inactive).
-        gpu.hud.draw(hud_state, width, height, dpi);
+                let viewport = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: top_offset_px as f32,
+                    Width: width as f32,
+                    Height: video_h as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                gpu.context.RSSetViewports(Some(&[viewport]));
 
-        let present_flags = if gpu.allow_tearing {
+                if let Some(video) = safe_frame {
+                    video_drawn = Self::draw_video_frame(gpu, width, video_h, video);
+                }
+
+                // Unbind RTV before Direct2D draws onto the same DXGI backbuffer surface.
+                gpu.context
+                    .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            }
+
+            // Direct2D 1.1 HUD (40 DIP UU top bar + bottom-right stats overlay) drawn directly on
+            // the same SwapChain backbuffer (0 cost when both overlays are inactive).
+            gpu.hud.draw(hud_state, width, height, dpi);
+
+            (gpu.swap_chain.clone(), gpu.allow_tearing)
+        }; // <-- `D3d11ContextLock` DROPPED strictly BEFORE `SwapChain::Present`!
+        let render_us = render_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+
+        // Capability-gated ALLOW_TEARING: enabled in borderless fullscreen for VRR / 160 Hz
+        // ultra-low-latency scanout; windowed mode uses Present(0, 0) (DWM tear-free).
+        let present_flags = if allow_tearing && hud_state.fullscreen {
             DXGI_PRESENT_ALLOW_TEARING
         } else {
             DXGI_PRESENT(0)
         };
-        let hr = unsafe { gpu.swap_chain.Present(0, present_flags) };
+        let present_start = Instant::now();
+        let hr = unsafe { swap_chain.Present(0, present_flags) };
+        let present_us = present_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        self.last_render_us = render_us;
+        self.last_present_us = present_us;
+
         if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
             tracing::warn!(
                 hresult = format_args!("0x{:08X}", hr.0 as u32),

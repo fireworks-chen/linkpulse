@@ -11,7 +11,8 @@ use chrono::{DateTime, Utc};
 use linkpulse_proto::{
     AuthResponse, CandidateType, ConnectionCandidate, ConnectionState, ConsumeSessionRequest,
     ConsumeSessionResponse, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceStatus,
-    HostRuntimeStatus, LanPairDecision, LanPairStatusResponse, LanTrustCodeTicket,
+    HostCapabilities, HostRuntimeStatus, LanHostBanner, LanPairDecision, LanPairStatusResponse,
+    LanTrustCodeTicket,
     LinkPulsePermission, LocalHostState, LoginRequest, PermissionPreset, QrSessionConfirmResponse,
     QrSessionCreateResponse, QrSessionStatusResponse, QualityPreset, RegisterRequest, RelayTicket,
     RelayTicketRequest, RemoteAuthPolicy, SessionGrant, SessionRequest, SignalingMessage,
@@ -50,8 +51,8 @@ use crate::{
     },
     host_control::{HostControlContract, HostControlError, NoopHostControl},
     lan_pair::{
-        compute_account_hash, LanPairError, LanPairHostMetadata, LanPairIncomingEvent,
-        LanPairingServer, OtpEnvelopeCipher,
+        compute_account_hash, fetch_lan_host_banner_pinned, LanPairError, LanPairHostMetadata,
+        LanPairIncomingEvent, LanPairingServer, OtpEnvelopeCipher,
     },
     network::LocalMachineProfile,
     rtt::{probe_device_rtt, RttResponder},
@@ -397,6 +398,8 @@ struct SharedState {
     server_devices: HashMap<String, DeviceInfo>,
     server_updated_at: HashMap<String, DateTime<Utc>>,
     rtt_map: HashMap<String, u32>,
+    host_capabilities_cache: HashMap<String, HostCapabilities>,
+    local_host_capabilities: Option<HostCapabilities>,
     qr_poll_tokens: HashMap<String, String>,
     active_sessions: u32,
 }
@@ -1046,6 +1049,8 @@ impl LinkPulseEngine {
             server_devices: HashMap::new(),
             server_updated_at: HashMap::new(),
             rtt_map: HashMap::new(),
+            host_capabilities_cache: HashMap::new(),
+            local_host_capabilities: None,
             qr_poll_tokens: HashMap::new(),
             active_sessions: 0,
         }));
@@ -2018,6 +2023,56 @@ impl LinkPulseEngine {
         Ok(merged)
     }
 
+    /// Records a live authenticated `/lp/v1/info` [`LanHostBanner`] so its `lan_ctrl_port` and
+    /// `host_capabilities` immediately propagate onto merged [`DeviceInfo`] snapshots.
+    pub fn record_host_banner(&self, device_id: &str, banner: &LanHostBanner) {
+        let mut caps = banner.capabilities.clone();
+        if banner.lan_ctrl_port > 0 {
+            caps.lan_ctrl_port = banner.lan_ctrl_port;
+        }
+        let changed = {
+            let mut guard = self.shared.write().expect("shared state poisoned");
+            let mut any = false;
+            for key in [device_id.trim(), banner.device_id.trim()] {
+                if key.is_empty() {
+                    continue;
+                }
+                if guard.host_capabilities_cache.get(key) != Some(&caps) {
+                    guard
+                        .host_capabilities_cache
+                        .insert(key.to_string(), caps.clone());
+                    any = true;
+                }
+            }
+            any
+        };
+        if changed {
+            self.emit_devices_updated();
+        }
+    }
+
+    /// Updates cached live [`HostCapabilities`] for `device_id` and notifies listeners on change.
+    pub fn update_device_host_capabilities(&self, device_id: &str, caps: HostCapabilities) {
+        let key = device_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut guard = self.shared.write().expect("shared state poisoned");
+            if guard.host_capabilities_cache.get(key) == Some(&caps) {
+                false
+            } else {
+                guard
+                    .host_capabilities_cache
+                    .insert(key.to_string(), caps);
+                true
+            }
+        };
+        if changed {
+            self.emit_devices_updated();
+        }
+    }
+
     /// Returns the rich three-source merged device views (`TrustStore ∪ LanDiscovery ∪ Option<ServerDevices>`).
     pub fn device_views(&self) -> Vec<MergedDeviceView> {
         self.sync_protected_discovery_hosts();
@@ -2029,14 +2084,50 @@ impl LinkPulseEngine {
             .unwrap_or_default();
 
         let guard = self.shared.read().expect("shared state poisoned");
-        DeviceRegistry::merge(
+        let mut views = DeviceRegistry::merge(
             &trusted_hosts,
             &lan_peers,
             &guard.server_devices,
             &guard.server_updated_at,
             &guard.rtt_map,
             &guard.profile.device_id,
-        )
+        );
+        for view in &mut views {
+            if view.device.is_self {
+                if guard.lan_ctrl_port > 0 {
+                    view.lan_ctrl_port = guard.lan_ctrl_port;
+                    view.device.lan_ctrl_port = Some(guard.lan_ctrl_port);
+                }
+                if let Some(ref local_caps) = guard.local_host_capabilities {
+                    view.device.host_capabilities = Some(local_caps.clone());
+                }
+            } else if let Some(cached_caps) =
+                guard.host_capabilities_cache.get(&view.device.device_id)
+            {
+                if cached_caps.lan_ctrl_port > 0 {
+                    view.lan_ctrl_port = cached_caps.lan_ctrl_port;
+                    view.device.lan_ctrl_port = Some(cached_caps.lan_ctrl_port);
+                }
+                if cached_caps.max_width > 0 && cached_caps.max_height > 0 {
+                    view.device.capabilities.max_resolution =
+                        format!("{}x{}", cached_caps.max_width, cached_caps.max_height);
+                    if cached_caps.max_fps > 0 {
+                        view.device.capabilities.max_fps = cached_caps.max_fps;
+                        view.device.display_label = format!(
+                            "{}×{} {}Hz",
+                            cached_caps.max_width, cached_caps.max_height, cached_caps.max_fps
+                        );
+                    }
+                }
+                if !cached_caps.codecs.is_empty() {
+                    view.device.capabilities.codecs = cached_caps.codecs.clone();
+                    view.device.codec_label =
+                        codec_label_from_list(&cached_caps.codecs).to_string();
+                }
+                view.device.host_capabilities = Some(cached_caps.clone());
+            }
+        }
+        views
     }
 
     /// Returns the merged `DeviceInfo` list (fully available with zero account login & zero Control Server).
@@ -2144,6 +2235,7 @@ impl LinkPulseEngine {
 
         if let Some(ref server) = self.lan_pair_server {
             server.set_allow_remote(allow);
+            server.set_low_power_mode(runtime_status.low_power_mode_enabled);
             server.update_host_runtime_info(
                 runtime_status.host_spki_sha256.clone(),
                 (runtime_status.engine_installed || runtime_status.engine_running)
@@ -2200,6 +2292,21 @@ impl LinkPulseEngine {
                     guard.profile.capabilities.codecs = status.capabilities.codecs.clone();
                 }
             }
+            let mut local_caps = status.capabilities.clone();
+            local_caps.support_level = status.support_level;
+            if guard.lan_ctrl_port > 0 {
+                local_caps.lan_ctrl_port = guard.lan_ctrl_port;
+            }
+            if self
+                .lan_pair_server
+                .as_ref()
+                .map(|s| s.is_bus_enabled())
+                .unwrap_or(false)
+                && local_caps.lan_ctrl_port > 0
+            {
+                local_caps.tools = default_tool_capabilities();
+            }
+            guard.local_host_capabilities = Some(local_caps);
             let host_state = LocalHostState {
                 allow_remote: guard.role.can_host() && guard.persisted.allow_remote,
                 local_ip: guard.profile.local_ip.clone(),
@@ -2222,6 +2329,7 @@ impl LinkPulseEngine {
         };
 
         if let Some(ref server) = self.lan_pair_server {
+            server.set_low_power_mode(status.low_power_mode_enabled);
             server.update_host_runtime_info(
                 status.host_spki_sha256.clone(),
                 Some(status.capabilities.clone()),
@@ -3357,9 +3465,44 @@ impl LinkPulseEngine {
         let measured =
             probe_device_rtt(&view.device.candidates, view.device.probe_port, mdns_ep).await;
 
+        let mut banner_changed = false;
+        let has_cached_caps = self
+            .shared
+            .read()
+            .expect("shared state poisoned")
+            .host_capabilities_cache
+            .contains_key(device_id);
+        if !has_cached_caps && view.is_trusted && view.lan_ctrl_port > 0 {
+            if let (Some((peer_ip, _)), Some(verified_spki)) =
+                (mdns_ep, view.verified_host_spki())
+            {
+                if measured.is_some() || peer_ip.is_loopback() {
+                    let host_str = peer_ip.to_string();
+                    if let Ok(Ok(banner)) = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        fetch_lan_host_banner_pinned(&host_str, view.lan_ctrl_port, verified_spki),
+                    )
+                    .await
+                    {
+                        let mut caps = banner.capabilities;
+                        if banner.lan_ctrl_port > 0 {
+                            caps.lan_ctrl_port = banner.lan_ctrl_port;
+                        }
+                        let mut guard = self.shared.write().expect("shared state poisoned");
+                        if guard.host_capabilities_cache.get(device_id) != Some(&caps) {
+                            guard
+                                .host_capabilities_cache
+                                .insert(device_id.to_string(), caps);
+                            banner_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut guard = self.shared.write().expect("shared state poisoned");
         let prev = guard.rtt_map.get(device_id).copied();
-        match measured {
+        let rtt_changed = match measured {
             Some(ms) => {
                 guard.rtt_map.insert(device_id.to_string(), ms);
                 prev != Some(ms)
@@ -3368,7 +3511,8 @@ impl LinkPulseEngine {
                 guard.rtt_map.remove(device_id);
                 prev.is_some()
             }
-        }
+        };
+        rtt_changed || banner_changed
     }
 
     async fn probe_all_online_once(&self) -> bool {
@@ -3474,6 +3618,8 @@ pub fn merge_device_registry(
             allow_remote: true,
             last_seen: host.last_connected_at.or(Some(host.trusted_at)),
             probe_port: None,
+            lan_ctrl_port: Some(lan_ctrl_port),
+            host_capabilities: None,
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),
@@ -3578,6 +3724,9 @@ pub fn merge_device_registry(
             dev.apollo_http_port = Some(peer.host_port);
             dev.apollo_https_port = Some(peer.https_port);
             dev.probe_port = peer.probe_port.or(dev.probe_port);
+            if peer.lan_ctrl_port > 0 {
+                dev.lan_ctrl_port = Some(peer.lan_ctrl_port);
+            }
             dev.last_seen = Some(peer.last_seen);
             if let Some(ref mac) = peer.mac_address {
                 dev.mac_address = Some(mac.clone());
@@ -3612,6 +3761,8 @@ pub fn merge_device_registry(
                 allow_remote: peer.allow_remote,
                 last_seen: Some(peer.last_seen),
                 probe_port: peer.probe_port,
+                lan_ctrl_port: (peer.lan_ctrl_port > 0).then_some(peer.lan_ctrl_port),
+                host_capabilities: None,
                 is_self: false,
                 apollo_http_port: Some(peer.host_port),
                 apollo_https_port: Some(peer.https_port),
@@ -3723,6 +3874,12 @@ pub fn merge_device_registry(
                 if dev.probe_port.is_none() {
                     dev.probe_port = sdev.probe_port;
                 }
+                if dev.lan_ctrl_port.is_none() {
+                    dev.lan_ctrl_port = sdev.lan_ctrl_port;
+                }
+                if dev.host_capabilities.is_none() {
+                    dev.host_capabilities = sdev.host_capabilities.clone();
+                }
                 // Only merge candidates from matching/online server rows so stale offline ports
                 // (e.g. legacy 47989) don't pollute a live 48189 LAN peer.
                 if !merged_via_mac_alias || server_is_online {
@@ -3792,6 +3949,9 @@ pub fn merge_device_registry(
                 .trust_origin
                 .map(|o| trust_origin_wire_name(o).to_string());
             dev.spki_sha256 = view.host_spki_sha256.clone();
+            if dev.lan_ctrl_port.is_none() && view.lan_ctrl_port > 0 {
+                dev.lan_ctrl_port = Some(view.lan_ctrl_port);
+            }
 
             let measured_rtt = rtt_map
                 .get(&dev.device_id)
@@ -3901,7 +4061,7 @@ fn os_display_version(os: DeviceOs) -> &'static str {
 fn default_display_label(os: DeviceOs) -> &'static str {
     match os {
         DeviceOs::Windows => "3840×2160 120Hz",
-        DeviceOs::Macos => "3024×1964 120Hz",
+        DeviceOs::Macos => "2560×1600 60Hz",
         DeviceOs::Ios | DeviceOs::Android => "1920×1080 60Hz",
     }
 }
@@ -3918,8 +4078,8 @@ fn default_caps_for_os(os: DeviceOs) -> DeviceCapabilities {
         },
         DeviceOs::Macos => DeviceCapabilities {
             os,
-            max_resolution: "3024x1964".to_string(),
-            max_fps: 120,
+            max_resolution: "2560x1600".to_string(),
+            max_fps: 60,
             codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
             chroma_444: false,
             virtual_display: false,
@@ -4160,6 +4320,8 @@ mod tests {
                 allow_remote: true,
                 last_seen: Some(Utc::now()),
                 probe_port: Some(47990),
+                lan_ctrl_port: None,
+                host_capabilities: None,
                 is_self: false,
                 apollo_http_port: Some(47989),
                 apollo_https_port: Some(47984),
@@ -4499,6 +4661,8 @@ mod tests {
                     allow_remote: true,
                     last_seen: Some(Utc::now()),
                     probe_port: None,
+                    lan_ctrl_port: None,
+                    host_capabilities: None,
                     is_self: false,
                     apollo_http_port: Some(48189),
                     apollo_https_port: Some(48184),
@@ -4635,6 +4799,8 @@ mod tests {
                     allow_remote: true,
                     last_seen: Some(Utc::now()),
                     probe_port: None,
+                    lan_ctrl_port: None,
+                    host_capabilities: None,
                     is_self: false,
                     apollo_http_port: Some(48189),
                     apollo_https_port: Some(48184),
@@ -5505,6 +5671,108 @@ mod tests {
                 && perms == allowed_permissions
                 && exp == expires_at
         ));
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn macos_fallback_caps_and_live_banner_propagation_on_device_info() {
+        let mac_caps = default_caps_for_os(DeviceOs::Macos);
+        assert_eq!(mac_caps.max_resolution, "2560x1600");
+        assert_eq!(mac_caps.max_fps, 60);
+        assert_eq!(default_display_label(DeviceOs::Macos), "2560×1600 60Hz");
+
+        let dir = std::env::temp_dir().join(format!("lp-banner-prop-{}", Uuid::new_v4()));
+        let mut cfg = EngineConfig::new(dir.clone());
+        cfg.enable_mdns = false;
+        cfg.enable_udp_discovery = false;
+        cfg.enable_lan_pair_server = false;
+
+        let engine = LinkPulseEngine::start_with_store(
+            cfg,
+            Arc::new(crate::storage::MemoryCredentialStore::default()),
+        )
+        .await
+        .expect("start engine");
+
+        let host_spki =
+            "spki-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        engine
+            .trust_store()
+            .upsert_host(TrustedHostRecord {
+                device_id: "mac-host-1".to_string(),
+                name: "Mac Studio".to_string(),
+                os: DeviceOs::Macos,
+                spki_sha256: host_spki.to_string(),
+                media_spki_sha256: None,
+                origin: TrustOrigin::LanInteractive,
+                last_known_addr: Some("192.168.1.50".to_string()),
+                stream_http_port: Some(48189),
+                stream_https_port: Some(48184),
+                lan_ctrl_port: Some(48191),
+                mac_address: None,
+                account_id: None,
+                trusted_at: Utc::now(),
+                last_connected_at: None,
+            })
+            .expect("upsert trusted host");
+
+        // Before live banner, trust store seeds lan_ctrl_port and 2560x1600@60 fallback.
+        let before = engine
+            .devices()
+            .into_iter()
+            .find(|d| d.device_id == "mac-host-1")
+            .expect("trusted mac host");
+        assert_eq!(before.lan_ctrl_port, Some(48191));
+        assert_eq!(before.capabilities.max_resolution, "2560x1600");
+        assert_eq!(before.capabilities.max_fps, 60);
+        assert!(before.host_capabilities.is_none());
+
+        // After recording a live `/lp/v1/info` banner, DeviceInfo reflects real port & tools.
+        let mut live_caps = HostCapabilities::default();
+        live_caps.support_level = linkpulse_proto::HostSupportLevel::FullHost;
+        live_caps.max_width = 3456;
+        live_caps.max_height = 2234;
+        live_caps.max_fps = 120;
+        live_caps.lan_ctrl_port = 48291;
+        live_caps.tools = default_tool_capabilities();
+        let banner = LanHostBanner {
+            contract_version: linkpulse_proto::HOST_CONTRACT_VERSION,
+            device_id: "mac-host-1".to_string(),
+            device_name: "Mac Studio".to_string(),
+            os: DeviceOs::Macos,
+            arch: "aarch64".to_string(),
+            allow_remote: true,
+            low_power_mode_enabled: false,
+            auth_policy: RemoteAuthPolicy::LanLocalTrust,
+            account_hash: None,
+            host_spki_sha256: host_spki.to_string(),
+            stream_http_port: 48189,
+            stream_https_port: 48184,
+            lan_ctrl_port: 48291,
+            engine_running: Some(true),
+            capabilities: live_caps.clone(),
+        };
+        engine.record_host_banner("mac-host-1", &banner);
+
+        let after = engine
+            .devices()
+            .into_iter()
+            .find(|d| d.device_id == "mac-host-1")
+            .expect("trusted mac host after banner");
+        assert_eq!(after.lan_ctrl_port, Some(48291));
+        assert_eq!(after.capabilities.max_resolution, "3456x2234");
+        assert_eq!(after.capabilities.max_fps, 120);
+        assert_eq!(after.host_capabilities.as_ref(), Some(&live_caps));
+        assert!(
+            after
+                .host_capabilities
+                .as_ref()
+                .unwrap()
+                .tools
+                .bus_tls_h2
+        );
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

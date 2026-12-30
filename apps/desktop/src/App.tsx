@@ -84,6 +84,7 @@ import {
   DEFAULT_DESKTOP_SHORTCUTS,
   deriveTargetHostCapabilities,
   DesktopUiContext,
+  resolveTargetSessionGrant,
   formatId,
   PRESET_TO_QUALITY_LABEL,
   QUALITY_LABEL_TO_PRESET,
@@ -1663,13 +1664,37 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
     );
 
     const renderStandaloneTool = () => {
+      const rawTarget = store.devices.find((item) => item.device_id === target.id);
+      const targetCaps = deriveTargetHostCapabilities(rawTarget, store, hostStatusState);
+      const targetGrant = resolveTargetSessionGrant(rawTarget, store);
       if (effectiveStandaloneTool.kind === "terminal") {
-        return <TerminalPage device={target} nav={nav} />;
+        return (
+          <TerminalPage
+            device={target}
+            nav={nav}
+            hostCapabilities={targetCaps}
+            sessionGrant={targetGrant}
+          />
+        );
       }
       if (effectiveStandaloneTool.kind === "port-forwarding") {
-        return <PortForwardingPage device={target} nav={nav} />;
+        return (
+          <PortForwardingPage
+            device={target}
+            nav={nav}
+            hostCapabilities={targetCaps}
+            sessionGrant={targetGrant}
+          />
+        );
       }
-      return <FileTransferPage device={target} nav={nav} />;
+      return (
+        <FileTransferPage
+          device={target}
+          nav={nav}
+          hostCapabilities={targetCaps}
+          sessionGrant={targetGrant}
+        />
+      );
     };
 
     return (
@@ -1754,10 +1779,37 @@ function AppContent({ standaloneTool }: { standaloneTool?: StandaloneToolWindowT
           uiDevices.find((d) => d.id === route.deviceId) ??
           uiDevices[0] ??
           nav.target(route.deviceId);
-        if (route.kind === "terminal") return <TerminalPage device={target} nav={nav} />;
-        if (route.kind === "port-forwarding")
-          return <PortForwardingPage device={target} nav={nav} />;
-        return <FileTransferPage device={target} nav={nav} />;
+        const rawTarget = store.devices.find((item) => item.device_id === target.id);
+        const targetCaps = deriveTargetHostCapabilities(rawTarget, store, hostStatusState);
+        const targetGrant = resolveTargetSessionGrant(rawTarget, store);
+        if (route.kind === "terminal") {
+          return (
+            <TerminalPage
+              device={target}
+              nav={nav}
+              hostCapabilities={targetCaps}
+              sessionGrant={targetGrant}
+            />
+          );
+        }
+        if (route.kind === "port-forwarding") {
+          return (
+            <PortForwardingPage
+              device={target}
+              nav={nav}
+              hostCapabilities={targetCaps}
+              sessionGrant={targetGrant}
+            />
+          );
+        }
+        return (
+          <FileTransferPage
+            device={target}
+            nav={nav}
+            hostCapabilities={targetCaps}
+            sessionGrant={targetGrant}
+          />
+        );
       }
       case "mobile-preview":
         return <MobilePreviewPage nav={nav} />;

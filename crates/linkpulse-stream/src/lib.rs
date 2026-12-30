@@ -25,8 +25,9 @@ pub use otp_cipher::{
     RsaOaepEnvelopeCipher, SealedOtpCiphertext, ZeroizingBytes, RSA_OAEP_HYBRID_OTP_ALG,
 };
 pub use session::{
-    AudioSampleSink, ConnectionEventListener, MoonlightSession, OpusAudioConfig, StreamConfig,
-    StreamTelemetry, VideoFrameSink, VideoFrameType, VideoSetupInfo, DEFAULT_LAN_MTU_PACKET_SIZE,
+    AudioSampleSink, ConnectionEventListener, MoonlightSession, OpusAudioConfig, PaddedAccessUnit,
+    StreamConfig, StreamTelemetry, VideoDecodeUnitMeta, VideoDeliveryMode, VideoFrameSink,
+    VideoFrameType, VideoSetupInfo, AV_INPUT_BUFFER_PADDING_BYTES, DEFAULT_LAN_MTU_PACKET_SIZE,
     DEFAULT_REMOTE_MTU_PACKET_SIZE, DR_NEED_IDR, DR_OK,
 };
 

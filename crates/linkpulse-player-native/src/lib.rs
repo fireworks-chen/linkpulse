@@ -355,6 +355,110 @@ pub fn active_backend() -> NativeGpuBackend {
     }
 }
 
+/// Probed local GPU hardware decoder + shader capabilities for negotiating safe stream formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalVideoDecoderCapabilities {
+    pub h264: bool,
+    pub hevc_8bit: bool,
+    pub hevc_10bit: bool,
+    pub av1_8bit: bool,
+    pub av1_10bit: bool,
+    pub yuv444_8bit: bool,
+    pub yuv444_10bit: bool,
+    pub hdr10: bool,
+    pub ffmpeg_available: bool,
+}
+
+impl LocalVideoDecoderCapabilities {
+    /// Returns whether the local native decoder can decode `codec` (8-bit 4:2:0 baseline).
+    pub fn supports_codec(&self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H264 => self.h264,
+            VideoCodec::Hevc => self.hevc_8bit,
+            VideoCodec::Av1 => self.av1_8bit,
+        }
+    }
+
+    /// Returns whether the local native decoder + shader pipeline supports `color_mode`.
+    pub fn supports_color_mode(&self, mode: ColorMode) -> bool {
+        match mode {
+            ColorMode::Standard420 => true,
+            ColorMode::TrueColor444 => self.yuv444_8bit || self.yuv444_10bit,
+            ColorMode::Hdr10 => self.hdr10,
+        }
+    }
+}
+
+/// Per-frame timing & depacketizer provenance metadata forwarded alongside Annex-B payloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoFrameTimingMeta {
+    pub pts_us: u64,
+    pub receive_time_us: u64,
+    pub enqueue_time_us: u64,
+    /// Host processing latency in 1/10 ms units (`DECODE_UNIT.frameHostProcessingLatency`).
+    pub host_processing_latency_100us: u16,
+    /// `true` when delivered directly from `moonlight-common-c`'s validated depacketizer.
+    pub trusted_depacketizer: bool,
+}
+
+/// Extended per-stage telemetry snapshot surfaced into the native player HUD & stats card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamTelemetryMetrics {
+    pub rtt_ms: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Actual measured incoming video wire bitrate in kbps (from `LiGetRTPVideoStats`).
+    pub rx_bitrate_kbps: u32,
+    /// Rolling EWMA decode time in tenths of a millisecond (`15` = `1.5 ms`).
+    pub decode_ms_tenths: u32,
+    /// Rolling EWMA pacer queue wait time in tenths of a millisecond.
+    pub queue_ms_tenths: u32,
+    /// Rolling EWMA D3D11/D2D render submission time in tenths of a millisecond.
+    pub render_ms_tenths: u32,
+    /// Rolling EWMA `SwapChain::Present` duration in tenths of a millisecond.
+    pub present_ms_tenths: u32,
+    /// Rolling EWMA host capture+encode processing latency in tenths of a millisecond.
+    pub host_proc_ms_tenths: u32,
+}
+
+/// Returns the probed local GPU decoder & pixel-format capability matrix (cached per adapter).
+pub fn local_video_decoder_capabilities() -> LocalVideoDecoderCapabilities {
+    #[cfg(target_os = "macos")]
+    {
+        let av1 = sys_macos::supports_hardware_av1();
+        LocalVideoDecoderCapabilities {
+            h264: true,
+            hevc_8bit: true,
+            hevc_10bit: true,
+            av1_8bit: av1,
+            av1_10bit: av1,
+            yuv444_8bit: false,
+            yuv444_10bit: false,
+            hdr10: true,
+            ffmpeg_available: false,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sys_windows::local_video_decoder_capabilities()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        LocalVideoDecoderCapabilities {
+            h264: true,
+            hevc_8bit: true,
+            hevc_10bit: false,
+            av1_8bit: false,
+            av1_10bit: false,
+            yuv444_8bit: false,
+            yuv444_10bit: false,
+            hdr10: false,
+            ffmpeg_available: false,
+        }
+    }
+}
+
 /// Returns whether the local native GPU player backend can currently decode `codec`.
 ///
 /// On Windows, H.264 is always supported via the built-in Media Foundation D3D11VA MFT, while
@@ -362,24 +466,7 @@ pub fn active_backend() -> NativeGpuBackend {
 /// `avutil-59.dll`) to be present. Stream negotiation MUST query this so clients without
 /// FFmpeg DLLs cleanly negotiate H.264 instead of requesting an undecodable HEVC stream.
 pub fn supports_video_codec(codec: VideoCodec) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        match codec {
-            VideoCodec::H264 | VideoCodec::Hevc => true,
-            VideoCodec::Av1 => sys_macos::supports_hardware_av1(),
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        match codec {
-            VideoCodec::H264 => true,
-            VideoCodec::Hevc | VideoCodec::Av1 => sys_windows::is_ffmpeg_d3d11va_available(),
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        matches!(codec, VideoCodec::H264 | VideoCodec::Hevc)
-    }
+    local_video_decoder_capabilities().supports_codec(codec)
 }
 
 /// Returns the local primary display's hardware refresh rate in Hz (e.g. `60`, `120`, `144`).
@@ -473,6 +560,17 @@ mod stub_backend {
             Ok(())
         }
 
+        pub(crate) fn submit_video_padded_annex_b(
+            &self,
+            codec: NativeVideoCodec,
+            is_idr: bool,
+            data: &[u8],
+            _padded_ptr: Option<*const u8>,
+            timing: crate::VideoFrameTimingMeta,
+        ) -> Result<(), NativePlayerError> {
+            self.submit_video_annex_b(codec, is_idr, data, timing.pts_us)
+        }
+
         pub(crate) fn submit_opus_packet(&self, _data: &[u8]) -> Result<(), NativePlayerError> {
             if self.closed.load(Ordering::Acquire) {
                 return Err(NativePlayerError::Closed);
@@ -481,6 +579,12 @@ mod stub_backend {
         }
 
         pub(crate) fn update_telemetry(&self, _rtt_ms: u32, _fps: u32, _width: u32, _height: u32) {}
+
+        pub(crate) fn update_telemetry_extended(&self, _metrics: crate::StreamTelemetryMetrics) {}
+
+        pub(crate) fn pipeline_timing_snapshot(&self) -> Option<crate::StreamTelemetryMetrics> {
+            None
+        }
 
         pub(crate) fn set_view_only(&self, _view_only: bool) {}
 
@@ -582,6 +686,24 @@ impl NativePlayerWindow {
         self.inner.submit_video_annex_b(codec, is_idr, data, pts_us)
     }
 
+    /// Submits a zero-copy padded Annex-B access unit with per-frame timing & depacketizer
+    /// provenance metadata.
+    ///
+    /// # Safety
+    /// When `padded_ptr` is `Some(ptr)`, `ptr` MUST point to the exact same bytes as `data`
+    /// followed by at least `64` readable zero bytes (`AV_INPUT_BUFFER_PADDING_SIZE`).
+    pub unsafe fn submit_video_padded_annex_b(
+        &self,
+        codec: NativeVideoCodec,
+        is_idr: bool,
+        data: &[u8],
+        padded_ptr: Option<*const u8>,
+        timing: VideoFrameTimingMeta,
+    ) -> Result<(), NativePlayerError> {
+        self.inner
+            .submit_video_padded_annex_b(codec, is_idr, data, padded_ptr, timing)
+    }
+
     /// Submits a 48kHz stereo Opus audio packet for low-latency native decoding and playback.
     pub fn submit_opus_packet(&self, data: &[u8]) -> Result<(), NativePlayerError> {
         self.inner.submit_opus_packet(data)
@@ -590,6 +712,16 @@ impl NativePlayerWindow {
     /// Updates the native floating HUD telemetry readout (`"{rtt}ms · {fps} FPS · {w}×{h}"`).
     pub fn update_telemetry(&self, rtt_ms: u32, fps: u32, width: u32, height: u32) {
         self.inner.update_telemetry(rtt_ms, fps, width, height);
+    }
+
+    /// Updates the native HUD with extended per-stage timings and real measured wire bitrate.
+    pub fn update_telemetry_extended(&self, metrics: StreamTelemetryMetrics) {
+        self.inner.update_telemetry_extended(metrics);
+    }
+
+    /// Returns the native pipeline's live EWMA decode/queue/render/present timing snapshot.
+    pub fn pipeline_timing_snapshot(&self) -> Option<StreamTelemetryMetrics> {
+        self.inner.pipeline_timing_snapshot()
     }
 
     /// Enables or disables view-only mode (suppressing remote mouse & keyboard forwarding).

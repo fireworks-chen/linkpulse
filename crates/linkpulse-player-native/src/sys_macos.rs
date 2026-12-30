@@ -546,10 +546,29 @@ impl MacosPlayerInner {
         }
     }
 
+    pub(crate) fn submit_video_padded_annex_b(
+        &self,
+        codec: NativeVideoCodec,
+        is_idr: bool,
+        data: &[u8],
+        _padded_ptr: Option<*const u8>,
+        timing: crate::VideoFrameTimingMeta,
+    ) -> Result<(), NativePlayerError> {
+        self.submit_video_annex_b(codec, is_idr, data, timing.pts_us)
+    }
+
     pub(crate) fn update_telemetry(&self, rtt_ms: u32, fps: u32, width: u32, height: u32) {
         if !self.bridge.closed.load(Ordering::Acquire) {
             unsafe { lp_player_update_telemetry(self.handle, rtt_ms, fps, width, height) };
         }
+    }
+
+    pub(crate) fn update_telemetry_extended(&self, metrics: crate::StreamTelemetryMetrics) {
+        self.update_telemetry(metrics.rtt_ms, metrics.fps, metrics.width, metrics.height);
+    }
+
+    pub(crate) fn pipeline_timing_snapshot(&self) -> Option<crate::StreamTelemetryMetrics> {
+        None
     }
 
     pub(crate) fn set_view_only(&self, view_only: bool) {

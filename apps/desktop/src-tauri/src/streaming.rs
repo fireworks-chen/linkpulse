@@ -6,9 +6,9 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
@@ -24,9 +24,10 @@ use linkpulse_core::{
     TrustOrigin, TrustStore, TrustedHostRecord,
 };
 use linkpulse_player_native::{
-    active_backend, CodecPreference, ColorMode, NativePlayerConfig, NativePlayerError,
-    NativePlayerWindow, NativeSessionDescriptor, NativeStreamState, NativeVideoCodec,
-    PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode, ResolutionMode, StreamQualityMode,
+    active_backend, local_video_decoder_capabilities, CodecPreference, ColorMode,
+    NativePlayerConfig, NativePlayerError, NativePlayerWindow, NativeSessionDescriptor,
+    NativeStreamState, NativeVideoCodec, PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode,
+    ResolutionMode, StreamQualityMode, StreamTelemetryMetrics, VideoFrameTimingMeta,
 };
 use linkpulse_proto::{
     AccountTrustAssertion, AssistRedeemResponse, CandidateType, ConflictPolicy,
@@ -46,8 +47,8 @@ use linkpulse_stream::{
     },
     session::recommended_bitrate_kbps,
     ApolloClient, AudioSampleSink, ClientIdentity, ConnectionEventListener, MoonlightSession,
-    PairingCrypto, ServerInfo, StreamConfig, StreamError, VideoFrameSink, VideoFrameType,
-    VideoSetupInfo, DR_NEED_IDR, DR_OK,
+    PaddedAccessUnit, PairingCrypto, ServerInfo, StreamConfig, StreamError, VideoDecodeUnitMeta,
+    VideoDeliveryMode, VideoFrameSink, VideoFrameType, VideoSetupInfo, DR_NEED_IDR, DR_OK,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -541,7 +542,7 @@ struct ActiveStreamSession {
     file_upload_granted: bool,
     moonlight_epoch: u64,
     player: Arc<NativePlayerWindow>,
-    moonlight: Arc<Mutex<Option<MoonlightSession>>>,
+    moonlight: Arc<RwLock<Option<Arc<MoonlightSession>>>>,
     apollo: ApolloClient,
     view_only_flag: Arc<AtomicBool>,
     emitter: SessionEventEmitter,
@@ -566,10 +567,13 @@ impl ActiveStreamSession {
 
     fn shutdown_sync(&self) {
         self.telemetry_task.abort();
-        if let Ok(mut guard) = self.moonlight.lock() {
-            if let Some(session) = guard.take() {
-                session.stop();
-            }
+        let taken = self
+            .moonlight
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(session) = taken {
+            session.stop();
         }
         self.player.close();
     }
@@ -595,14 +599,10 @@ async fn shutdown_active_session(sess: ActiveStreamSession, cancel_host_if_owned
         && sess.auto_lock_on_disconnect.load(Ordering::Acquire)
         && should_forward_input(&sess.view_only_flag)
     {
-        let sent_lock = sess
-            .moonlight
-            .lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .map(|ml| send_host_lock_screen_sequence(ml, sess.target_os))
-            })
+        let ml_arc = sess.moonlight.read().ok().and_then(|g| g.clone());
+        let sent_lock = ml_arc
+            .as_deref()
+            .map(|ml| send_host_lock_screen_sequence(ml, sess.target_os))
             .map(|r| r.is_ok())
             .unwrap_or(false);
         if sent_lock {
@@ -1504,10 +1504,10 @@ impl LiveStreamingController {
             }
         }
 
-        let sent = moonlight_slot
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(send_ctrl_alt_del_sequence))
+        let ml_arc = moonlight_slot.read().ok().and_then(|g| g.clone());
+        let sent = ml_arc
+            .as_deref()
+            .map(send_ctrl_alt_del_sequence)
             .transpose()
             .map_err(|err| format!("发送 Ctrl+Alt+Del 失败: {err}"))?
             .is_some();
@@ -1760,6 +1760,21 @@ impl LiveStreamingController {
             }
         };
 
+        // Propagate live `:48191` LanHostBanner capabilities immediately into the engine device
+        // store so the desktop UI reflects truthful bus & tool capabilities instead of stale nulls.
+        if let Some(ref banner) = host_banner {
+            engine.record_host_banner(&request.target_device_id, banner);
+            let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+            if banner.low_power_mode_enabled {
+                emitter.emit_status(
+                    "notice",
+                    format!(
+                        "{device_name} 当前开启了系统「低电量模式」，可能限制编码与捕获帧率，建议在被控端关闭低电量模式以获得最佳流畅度"
+                    ),
+                );
+            }
+        }
+
         // Re-check AuthGate if the live host banner advertises a stricter policy (e.g. SameAccountRequired),
         // and verify account_hash consistency when SameAccountRequired is active.
         if let Some(ref banner) = host_banner {
@@ -1870,56 +1885,35 @@ impl LiveStreamingController {
             }
             Ok(Err(err)) => {
                 let err_str = err.to_string();
-                let is_refused = err_str.contains("ConnectionRefused")
-                    || err_str.contains("10061")
-                    || err_str.contains("拒绝");
-                if host_banner.is_some()
-                    || fetch_lan_host_banner_tls(&host_ip, prepared_route.lan_ctrl_port)
-                        .await
-                        .is_ok()
+                // Always re-fetch a fresh live `/lp/v1/info` banner on `:48189` failure (800 ms
+                // timeout) instead of reusing a potentially stale pre-`/serverinfo` banner.
+                let fresh_banner = match tokio::time::timeout(
+                    Duration::from_millis(800),
+                    fetch_lan_host_banner_tls(&host_ip, prepared_route.lan_ctrl_port),
+                )
+                .await
                 {
-                    if is_refused {
-                        let hint = RecoveryHint {
-                            signal: "engine_exited",
-                            action: "check_host_engine_or_reconnect",
-                            message: format!(
-                                "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流引擎端口 :{} 被拒绝连接（目标机器的内置串流引擎尚未安装或未启动；若对方是在源码 dev 模式运行，请先部署本机串流引擎二进制，并在对方「偏好设置」里查看本机被控状态/权限）。（原始错误: {err}）",
-                                prepared_route.lan_ctrl_port, prepared_route.stream_http_port
-                            ),
-                        };
-                        emitter.emit_recovery_hint(&hint);
-                        emitter.emit_ended(hint.message.clone(), Some(&hint));
-                        return Err(hint.message);
+                    Ok(Ok(banner)) => {
+                        engine.record_host_banner(&request.target_device_id, &banner);
+                        let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+                        Some(banner)
                     }
-                    let target_is_windows = target_device
-                        .as_ref()
-                        .map(|d| d.os == DeviceOs::Windows)
-                        .unwrap_or(true);
-                    let fw_hint = if target_is_windows {
-                        "Windows 防火墙在「公用网络」下拦截了内置串流引擎端口 48189/48184。请在被控 Windows 上将当前网络改为「专用网络」，或以管理员 PowerShell 放行 TCP 48184,48189,48210 与 UDP 48198-48200,48210 后重试"
-                    } else {
-                        "目标主机防火墙可能拦截了串流端口 48189/48184，请检查对方系统防火墙设置后重试"
-                    };
-                    let hint = RecoveryHint {
-                        signal: "connection_timeout",
-                        action: "check_firewall_or_reconnect",
-                        message: format!(
-                            "目标主机 {device_name}（{host_ip}）控制口 :{} 可达，但串流口 :{} 连接超时（{fw_hint}）。（原始错误: {err}）",
-                            prepared_route.lan_ctrl_port, prepared_route.stream_http_port
-                        ),
-                    };
-                    emitter.emit_recovery_hint(&hint);
-                    emitter.emit_ended(hint.message.clone(), Some(&hint));
-                    return Err(hint.message);
-                }
-                let hint = RecoveryHint {
-                    signal: "connection_timeout",
-                    action: "retry_or_wake_device",
-                    message: format!(
-                        "无法连接目标主机的远程串流服务 ({host_ip}:{}): {err}",
-                        prepared_route.stream_http_port
-                    ),
+                    _ => host_banner.clone(),
                 };
+                let target_is_windows = target_device
+                    .as_ref()
+                    .map(|d| d.os == DeviceOs::Windows)
+                    .or_else(|| fresh_banner.as_ref().map(|b| b.os == DeviceOs::Windows))
+                    .unwrap_or(true);
+                let hint = classify_stream_info_unreachable_hint(
+                    &device_name,
+                    &host_ip,
+                    prepared_route.lan_ctrl_port,
+                    prepared_route.stream_http_port,
+                    target_is_windows,
+                    fresh_banner.as_ref(),
+                    &err_str,
+                );
                 emitter.emit_recovery_hint(&hint);
                 emitter.emit_ended(hint.message.clone(), Some(&hint));
                 return Err(hint.message);
@@ -2006,7 +2000,7 @@ impl LiveStreamingController {
                     .and_then(|d| d.mac_address.clone())
                     .or_else(|| trusted_host.as_ref().and_then(|h| h.mac_address.clone()));
 
-                let _ = trust_store.upsert_host(TrustedHostRecord {
+                match trust_store.upsert_host(TrustedHostRecord {
                     device_id: request.target_device_id.clone(),
                     name: device_name.clone(),
                     os: host_os,
@@ -2021,8 +2015,18 @@ impl LiveStreamingController {
                     account_id: None,
                     trusted_at: Utc::now(),
                     last_connected_at: Some(Utc::now()),
-                });
-                let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+                }) {
+                    Ok(()) => {
+                        let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target_device = %request.target_device_id,
+                            error = %err,
+                            "Failed to persist LAN interactive host trust record; skipping devices-updated emission"
+                        );
+                    }
+                }
             } else {
                 emitter.emit_status(
                     "pairing",
@@ -2123,7 +2127,7 @@ impl LiveStreamingController {
                         .map(ToOwned::to_owned)
                 });
                 let media_spki = pairing.server_spki_sha256;
-                let _ = trust_store.upsert_host(TrustedHostRecord {
+                match trust_store.upsert_host(TrustedHostRecord {
                     device_id: request.target_device_id.clone(),
                     name: device_name.clone(),
                     os: host_os,
@@ -2138,8 +2142,18 @@ impl LiveStreamingController {
                     account_id: engine.auth_state().user.map(|u| u.user_id),
                     trusted_at: Utc::now(),
                     last_connected_at: Some(Utc::now()),
-                });
-                let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+                }) {
+                    Ok(()) => {
+                        let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target_device = %request.target_device_id,
+                            error = %err,
+                            "Failed to persist SameAccount host trust record; skipping devices-updated emission"
+                        );
+                    }
+                }
             }
         }
 
@@ -2165,7 +2179,7 @@ impl LiveStreamingController {
                         .filter(|s| is_valid_spki_pin(s))
                         .map(ToOwned::to_owned)
                 });
-                let _ = trust_store.upsert_host(TrustedHostRecord {
+                match trust_store.upsert_host(TrustedHostRecord {
                     device_id: request.target_device_id.clone(),
                     name: device_name.clone(),
                     os: host_os,
@@ -2188,8 +2202,18 @@ impl LiveStreamingController {
                     },
                     trusted_at: Utc::now(),
                     last_connected_at: Some(Utc::now()),
-                });
-                let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+                }) {
+                    Ok(()) => {
+                        let _ = app_handle.emit("linkpulse://devices-updated", engine.devices());
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target_device = %request.target_device_id,
+                            error = %err,
+                            "Failed to persist verified host trust record; skipping devices-updated emission"
+                        );
+                    }
+                }
             }
         }
 
@@ -2522,7 +2546,8 @@ impl LiveStreamingController {
             "Host accepted desktop launch/resume"
         );
 
-        let moonlight_slot: Arc<Mutex<Option<MoonlightSession>>> = Arc::new(Mutex::new(None));
+        let moonlight_slot: Arc<RwLock<Option<Arc<MoonlightSession>>>> =
+            Arc::new(RwLock::new(None));
         let active_superseded_slot: Arc<Mutex<Arc<AtomicBool>>> =
             Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         // Security/memory invariant (P0-7): store a Weak handle in `player_slot` so
@@ -2645,23 +2670,28 @@ impl LiveStreamingController {
             recovery: Arc::clone(&recovery_tracker),
             emitter: emitter.clone(),
             settings: Arc::clone(&live_settings),
+            last_committed: Mutex::new(
+                live_settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
             reconfig_lock: tokio::sync::Mutex::new(()),
             reconfig_seq: AtomicU64::new(0),
             reconfiguring_flag: Arc::clone(&reconfiguring_flag),
         });
 
         // Wire native OS input events directly to moonlight-common-c (`LiSend*`),
-        // strictly hard-gated by `view_only_flag`.
+        // strictly hard-gated by `view_only_flag`, using a shared read lock on `moonlight_slot`
+        // so high-rate input dispatch never contends with telemetry reads.
         let input_session = Arc::clone(&moonlight_slot);
         let view_only_for_input = Arc::clone(&view_only_flag);
         let on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync> = Arc::new(move |evt| {
             if !should_forward_input(&view_only_for_input) {
                 return;
             }
-            let Ok(guard) = input_session.lock() else {
-                return;
-            };
-            let Some(ref session) = *guard else {
+            let session = input_session.read().ok().and_then(|g| g.clone());
+            let Some(session) = session else {
                 return;
             };
             match evt {
@@ -2855,10 +2885,10 @@ impl LiveStreamingController {
                             );
                             return;
                         }
-                        let sent = ml_slot
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().map(send_ctrl_alt_del_sequence))
+                        let ml_arc = ml_slot.read().ok().and_then(|g| g.clone());
+                        let sent = ml_arc
+                            .as_deref()
+                            .map(send_ctrl_alt_del_sequence)
                             .map(|res| res.is_ok())
                             .unwrap_or(false);
                         emitter_sas.emit_status(
@@ -3410,12 +3440,13 @@ impl LiveStreamingController {
             return Err("远程会话在建立完成前已取消".to_string());
         }
 
-        if let Ok(mut guard) = moonlight_slot.lock() {
-            *guard = Some(moonlight);
+        if let Ok(mut guard) = moonlight_slot.write() {
+            *guard = Some(Arc::new(moonlight));
         }
 
         // Background 1 Hz telemetry loop updating the native floating HUD pill with real metrics
-        // and monitoring first-frame / stream-stall timeouts for three-signal recovery hints.
+        // (QPC RTT, wire rx_mbps from `LiGetRTPVideoStats`, and per-stage decode/queue/render/
+        // present EWMA timings) and monitoring first-frame / stream-stall recovery timeouts.
         let player_for_hud = Arc::clone(&player);
         let moonlight_for_hud = Arc::clone(&moonlight_slot);
         let frames_for_hud = Arc::clone(&frame_counter);
@@ -3428,6 +3459,7 @@ impl LiveStreamingController {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             let mut prev_rendered = player_for_hud.rendered_frame_count();
             let mut prev_submitted = frames_for_hud.load(Ordering::Relaxed);
+            let mut prev_rx_bytes: Option<(u32, Instant)> = None;
             let mut tick_count: u32 = 0;
             ticker.tick().await;
             loop {
@@ -3436,12 +3468,31 @@ impl LiveStreamingController {
                     break;
                 }
                 tick_count = tick_count.saturating_add(1);
+                let now = Instant::now();
                 let current_rendered = player_for_hud.rendered_frame_count();
                 let current_submitted = frames_for_hud.load(Ordering::Relaxed);
-                let measured_rtt = moonlight_for_hud
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().and_then(|s| s.estimated_rtt_ms()));
+                let ml_arc = moonlight_for_hud.read().ok().and_then(|g| g.clone());
+                let measured_rtt = ml_arc.as_deref().and_then(|s| s.estimated_rtt_ms());
+                let rtp_video_stats = ml_arc.as_deref().and_then(|s| s.rtp_video_stats());
+
+                let rx_bitrate_kbps = if let Some(stats) = rtp_video_stats {
+                    let rate = if let Some((prev_bytes, prev_at)) = prev_rx_bytes {
+                        let dt_ms = now.saturating_duration_since(prev_at).as_millis() as u64;
+                        if dt_ms >= 200 {
+                            let delta_bytes = stats.byte_count_received.wrapping_sub(prev_bytes) as u64;
+                            ((delta_bytes * 8) / dt_ms).min(u32::MAX as u64) as u32
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    prev_rx_bytes = Some((stats.byte_count_received, now));
+                    rate
+                } else {
+                    prev_rx_bytes = None;
+                    0
+                };
 
                 let (rtt, fps) = compute_hud_telemetry(
                     measured_rtt,
@@ -3467,11 +3518,18 @@ impl LiveStreamingController {
                         emitter_for_hud.emit_recovery_hint(&hint);
                     }
                 }
+                let stage_snapshot = player_for_hud.pipeline_timing_snapshot();
                 if tick_count <= 5 || (tick_count % 15) == 0 {
                     tracing::info!(
                         tick = tick_count,
                         rtt_ms = rtt,
                         fps,
+                        rx_kbps = rx_bitrate_kbps,
+                        decode_ms_tenths = stage_snapshot.map(|s| s.decode_ms_tenths).unwrap_or(0),
+                        queue_ms_tenths = stage_snapshot.map(|s| s.queue_ms_tenths).unwrap_or(0),
+                        render_ms_tenths = stage_snapshot.map(|s| s.render_ms_tenths).unwrap_or(0),
+                        present_ms_tenths = stage_snapshot.map(|s| s.present_ms_tenths).unwrap_or(0),
+                        host_proc_ms_tenths = stage_snapshot.map(|s| s.host_proc_ms_tenths).unwrap_or(0),
                         submitted_delta,
                         rendered_delta = ?rendered_delta,
                         total_submitted = current_submitted,
@@ -3484,7 +3542,14 @@ impl LiveStreamingController {
 
                 let w = width_for_hud.load(Ordering::Relaxed);
                 let h = height_for_hud.load(Ordering::Relaxed);
-                player_for_hud.update_telemetry(rtt, fps, w, h);
+                player_for_hud.update_telemetry_extended(StreamTelemetryMetrics {
+                    rtt_ms: rtt,
+                    fps,
+                    width: w,
+                    height: h,
+                    rx_bitrate_kbps,
+                    ..stage_snapshot.unwrap_or_default()
+                });
             }
         });
 
@@ -4610,6 +4675,76 @@ fn local_device_os() -> DeviceOs {
     }
 }
 
+fn is_connection_refused_error(err_str: &str) -> bool {
+    let lower = err_str.to_ascii_lowercase();
+    lower.contains("connectionrefused")
+        || lower.contains("connection refused")
+        || lower.contains("10061")
+        || lower.contains("os error 61")
+        || lower.contains("os error 111")
+        || err_str.contains("拒绝")
+}
+
+fn classify_stream_info_unreachable_hint(
+    device_name: &str,
+    host_ip: &str,
+    lan_ctrl_port: u16,
+    stream_http_port: u16,
+    target_is_windows: bool,
+    live_banner: Option<&linkpulse_proto::LanHostBanner>,
+    err_str: &str,
+) -> RecoveryHint {
+    if let Some(banner) = live_banner {
+        if !banner.allow_remote {
+            return RecoveryHint {
+                signal: "host_disabled",
+                action: "enable_host_remote_control",
+                message: format!(
+                    "目标主机 {device_name}（{host_ip}）已关闭「允许本机被远程」，请在对方「设置」中开启后重试。（原始错误: {err_str}）"
+                ),
+            };
+        }
+        if banner.engine_running == Some(false) {
+            return RecoveryHint {
+                signal: "engine_exited",
+                action: "check_host_engine_or_reconnect",
+                message: format!(
+                    "目标主机 {device_name}（{host_ip}）控制口 :{lan_ctrl_port} 可达，但对方内置串流引擎当前未运行（可能已异常退出或尚未启动）。请在目标主机「设置」中重新检测被控状态，或重新开启「允许本机被远程」后重试。（原始错误: {err_str}）"
+                ),
+            };
+        }
+        if is_connection_refused_error(err_str) {
+            return RecoveryHint {
+                signal: "engine_exited",
+                action: "check_host_engine_or_reconnect",
+                message: format!(
+                    "目标主机 {device_name}（{host_ip}）控制口 :{lan_ctrl_port} 可达，但串流引擎端口 :{stream_http_port} 被拒绝连接（目标机器的内置串流引擎尚未安装或未启动；若对方是在源码 dev 模式运行，请先部署本机串流引擎二进制，并在对方「设置」里查看本机被控状态/权限）。（原始错误: {err_str}）"
+                ),
+            };
+        }
+        let fw_hint = if target_is_windows {
+            "Windows 防火墙在「公用网络」下拦截了内置串流引擎端口 48189/48184。请在被控 Windows 上将当前网络改为「专用网络」，或以管理员 PowerShell 放行 TCP 48184,48189,48210 与 UDP 48198-48200,48210 后重试"
+        } else {
+            "目标主机防火墙可能拦截了串流端口 48189/48184，请检查对方系统防火墙设置后重试"
+        };
+        return RecoveryHint {
+            signal: "connection_timeout",
+            action: "check_firewall_or_reconnect",
+            message: format!(
+                "目标主机 {device_name}（{host_ip}）控制口 :{lan_ctrl_port} 可达，但串流口 :{stream_http_port} 连接超时（{fw_hint}）。（原始错误: {err_str}）"
+            ),
+        };
+    }
+
+    RecoveryHint {
+        signal: "connection_timeout",
+        action: "retry_or_wake_device",
+        message: format!(
+            "无法连接目标主机的远程串流服务 ({host_ip}:{stream_http_port}): {err_str}"
+        ),
+    }
+}
+
 async fn fetch_server_info_tracking_mtls(
     apollo: &ApolloClient,
 ) -> Result<(ServerInfo, bool), StreamError> {
@@ -5163,37 +5298,16 @@ struct LocalDecoderCapabilities {
 }
 
 fn detect_local_decoder_capabilities() -> LocalDecoderCapabilities {
+    let probed = local_video_decoder_capabilities();
     #[cfg(target_os = "windows")]
-    {
-        // Built-in Media Foundation MFT fallback only supports H.264; only negotiate HEVC/AV1
-        // when FFmpeg D3D11VA DLLs are confirmed available.
-        let has_ffmpeg_d3d11va =
-            linkpulse_player_native::sys_windows::is_ffmpeg_d3d11va_available();
-        if !has_ffmpeg_d3d11va {
-            tracing::warn!(
-                "FFmpeg D3D11VA DLLs unavailable on Windows; forcing H.264 for Media Foundation MFT"
-            );
-        }
-        LocalDecoderCapabilities {
-            hevc: has_ffmpeg_d3d11va,
-            av1: has_ffmpeg_d3d11va,
-        }
+    if !probed.ffmpeg_available {
+        tracing::warn!(
+            "FFmpeg D3D11VA DLLs unavailable on Windows; forcing H.264 for Media Foundation MFT"
+        );
     }
-    #[cfg(target_os = "macos")]
-    {
-        // Probe actual VideoToolbox hardware AV1 decode availability (M3+ returns true,
-        // while M1/M2 safely stay on HEVC).
-        LocalDecoderCapabilities {
-            hevc: true,
-            av1: linkpulse_player_native::sys_macos::supports_hardware_av1(),
-        }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        LocalDecoderCapabilities {
-            hevc: true,
-            av1: false,
-        }
+    LocalDecoderCapabilities {
+        hevc: probed.hevc_8bit,
+        av1: probed.av1_8bit,
     }
 }
 
@@ -5413,7 +5527,7 @@ struct ReconfigureContext {
     advertised_codecs: Option<Vec<VideoCodec>>,
     apollo: ApolloClient,
     player_slot: Arc<OnceLock<Weak<NativePlayerWindow>>>,
-    moonlight_slot: Arc<Mutex<Option<MoonlightSession>>>,
+    moonlight_slot: Arc<RwLock<Option<Arc<MoonlightSession>>>>,
     active_superseded_slot: Arc<Mutex<Arc<AtomicBool>>>,
     active_width: Arc<AtomicU32>,
     active_height: Arc<AtomicU32>,
@@ -5426,6 +5540,8 @@ struct ReconfigureContext {
     recovery: Arc<RecoverySignalTracker>,
     emitter: SessionEventEmitter,
     settings: Arc<Mutex<LiveStreamSettings>>,
+    /// Authoritative last successfully committed stream settings used for transactional rollback.
+    last_committed: Mutex<LiveStreamSettings>,
     reconfig_lock: tokio::sync::Mutex<()>,
     reconfig_seq: AtomicU64,
     reconfiguring_flag: Arc<AtomicBool>,
@@ -5493,9 +5609,13 @@ fn validate_color_mode_supported(
     color_mode: ColorMode,
     server_codec_mode_support: i32,
 ) -> Result<(), String> {
+    let local_caps = local_video_decoder_capabilities();
     match color_mode {
         ColorMode::Standard420 => Ok(()),
         ColorMode::TrueColor444 => {
+            if !local_caps.supports_color_mode(ColorMode::TrueColor444) {
+                return Err("当前主控端渲染管线暂不支持真彩 (4:4:4) 色彩模式".to_string());
+            }
             if server_codec_mode_support != 0 {
                 let mask_444 = SCM_H264_HIGH8_444
                     | SCM_HEVC_REXT8_444
@@ -5509,6 +5629,9 @@ fn validate_color_mode_supported(
             Ok(())
         }
         ColorMode::Hdr10 => {
+            if !local_caps.supports_color_mode(ColorMode::Hdr10) {
+                return Err("当前主控端硬件解码器暂不支持 HDR 10-bit 模式".to_string());
+            }
             if server_codec_mode_support != 0 {
                 let mask_10bit = SCM_HEVC_MAIN10 | SCM_AV1_MAIN10;
                 if (server_codec_mode_support & mask_10bit) == 0 {
@@ -5518,6 +5641,172 @@ fn validate_color_mode_supported(
             Ok(())
         }
     }
+}
+
+/// Builds a validated `StreamConfig` from a `LiveStreamSettings` snapshot, intersecting with
+/// BOTH local GPU decoder capabilities AND remote host display caps (clamping width, height, FPS).
+fn build_reconfigure_stream_config(
+    ctx: &ReconfigureContext,
+    snapshot: &LiveStreamSettings,
+) -> Result<(StreamConfig, u32, u32, u32, u32, VideoCodec, bool), String> {
+    validate_codec_preference_supported(
+        snapshot.codec_preference,
+        ctx.server_info.server_codec_mode_support,
+        ctx.advertised_codecs.as_deref(),
+    )?;
+    validate_color_mode_supported(
+        snapshot.color_mode,
+        ctx.server_info.server_codec_mode_support,
+    )?;
+
+    let (mut req_w, mut req_h) = match snapshot.resolution_mode {
+        ResolutionMode::FollowController => {
+            (snapshot.controller_width, snapshot.controller_height)
+        }
+        ResolutionMode::FollowHost => (snapshot.host_native_width, snapshot.host_native_height),
+        ResolutionMode::Custom => (snapshot.custom_width, snapshot.custom_height),
+    };
+    let mut req_fps = snapshot.fps;
+    if !snapshot.virtual_display {
+        if let Some(caps) = ctx.host_display_caps {
+            if snapshot.resolution_mode == ResolutionMode::FollowController
+                && caps.max_width >= MIN_STREAM_DIMENSION
+                && caps.max_height >= MIN_STREAM_DIMENSION
+                && (req_w > caps.max_width || req_h > caps.max_height)
+            {
+                let scale = (caps.max_width as f64 / req_w as f64)
+                    .min(caps.max_height as f64 / req_h as f64);
+                req_w = ((req_w as f64 * scale).round() as u32).clamp(2, caps.max_width);
+                req_h = ((req_h as f64 * scale).round() as u32).clamp(2, caps.max_height);
+            }
+            if caps.max_fps >= MIN_STREAM_FPS {
+                req_fps = req_fps.min(caps.max_fps);
+            }
+        }
+    }
+    let width = clamp_even_dimension(req_w, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH);
+    let height = clamp_even_dimension(req_h, MIN_STREAM_DIMENSION, MAX_STREAM_HEIGHT);
+    let fps = req_fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
+    let local_caps = local_video_decoder_capabilities();
+    let chroma_444 = snapshot.color_mode == ColorMode::TrueColor444
+        && local_caps.supports_color_mode(ColorMode::TrueColor444);
+    let hdr = snapshot.color_mode == ColorMode::Hdr10
+        && local_caps.supports_color_mode(ColorMode::Hdr10);
+    let bitrate_kbps = if snapshot.custom_bitrate_enabled {
+        snapshot
+            .custom_bitrate_kbps
+            .clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS)
+    } else if let Some(preset_kbps) = snapshot.quality_mode.preset_bitrate_kbps() {
+        if chroma_444 {
+            preset_kbps.saturating_mul(2).min(MAX_CUSTOM_BITRATE_KBPS)
+        } else {
+            preset_kbps
+        }
+    } else {
+        recommended_bitrate_kbps(width, height, fps, chroma_444)
+            .clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS)
+    };
+
+    let negotiated_codec = match snapshot.codec_preference {
+        CodecPreference::Auto => negotiate_stream_codec(
+            ctx.server_info.server_codec_mode_support,
+            ctx.server_info.max_luma_pixels_hevc,
+            width,
+            height,
+            ctx.advertised_codecs.as_deref(),
+        ),
+        CodecPreference::H264 => VideoCodec::H264,
+        CodecPreference::Hevc => VideoCodec::Hevc,
+        CodecPreference::Av1 => VideoCodec::Av1,
+    };
+    let effective_virtual_display =
+        snapshot.virtual_display && ctx.host_virtual_display_supported;
+
+    let mut cfg =
+        StreamConfig::from_preset(ctx.host_ip.clone(), linkpulse_proto::QualityPreset::Balanced)
+            .with_remote_route(ctx.is_remote, Some(ctx.mtu_packet_size));
+    cfg.width = width;
+    cfg.height = height;
+    cfg.fps = fps;
+    cfg.bitrate_kbps = bitrate_kbps;
+    cfg.codec = negotiated_codec;
+    cfg.chroma_444 = chroma_444;
+    cfg.hdr = hdr;
+    cfg.virtual_display = effective_virtual_display;
+    cfg.audio_enabled = ctx.audio_enabled.load(Ordering::Acquire);
+    cfg.local_audio_play_mode = !snapshot.host_muted;
+
+    Ok((
+        cfg,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        negotiated_codec,
+        effective_virtual_display,
+    ))
+}
+
+async fn launch_and_start_reconfigured_session(
+    ctx: &ReconfigureContext,
+    player: &Arc<NativePlayerWindow>,
+    cfg: &StreamConfig,
+    new_superseded: Arc<AtomicBool>,
+) -> Result<MoonlightSession, String> {
+    let (rikey, rikey_id) =
+        PairingCrypto::generate_rikey_and_id().map_err(|err| format!("重新生成会话密钥失败: {err}"))?;
+    let launch = ctx
+        .apollo
+        .launch(ctx.app_id, cfg, &rikey, rikey_id)
+        .await
+        .map_err(|err| format!("切换串流参数失败: {err}"))?;
+
+    if player.is_closed() {
+        let _ = ctx.apollo.cancel_session().await;
+        return Err("窗口已关闭".to_string());
+    }
+
+    let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {
+        player: Arc::clone(player),
+        frame_counter: Arc::clone(&ctx.frame_counter),
+        width: Arc::clone(&ctx.active_width),
+        height: Arc::clone(&ctx.active_height),
+        recovery: Arc::clone(&ctx.recovery),
+        emitter: ctx.emitter.clone(),
+    });
+    let audio_sink: Arc<dyn AudioSampleSink> = Arc::new(NativeAudioBridge {
+        player: Arc::clone(player),
+        audio_enabled: Arc::clone(&ctx.audio_enabled),
+    });
+    let listener: Arc<dyn ConnectionEventListener> = Arc::new(NativeConnectionBridge {
+        session_id: ctx.session_id,
+        target_device_id: ctx.target_device_id.clone(),
+        emitter: ctx.emitter.clone(),
+        recovery: Arc::clone(&ctx.recovery),
+        active: Arc::clone(&ctx.active),
+        last_conn_status: AtomicI32::new(CONN_STATUS_OKAY),
+        superseded: new_superseded,
+    });
+
+    let server_info_owned = ctx.server_info.clone();
+    let rtsp_url = launch.session_url.clone();
+    let cfg_for_start = cfg.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        MoonlightSession::start(
+            &server_info_owned,
+            Some(&rtsp_url),
+            &cfg_for_start,
+            rikey,
+            rikey_id,
+            video_sink,
+            Some(audio_sink),
+            Some(listener),
+        )
+    })
+    .await
+    .map_err(|err| format!("重建串流线程异常: {err}"))?;
+
+    started.map_err(|err| format!("重建串流连接失败: {err}"))
 }
 
 fn sync_live_state_to_player(ctx: &ReconfigureContext) {
@@ -5563,74 +5852,29 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let prev_committed = ctx
+        .last_committed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
-    let (mut req_w, mut req_h) = match snapshot.resolution_mode {
-        ResolutionMode::FollowController => {
-            (snapshot.controller_width, snapshot.controller_height)
-        }
-        ResolutionMode::FollowHost => (snapshot.host_native_width, snapshot.host_native_height),
-        ResolutionMode::Custom => (snapshot.custom_width, snapshot.custom_height),
-    };
-    if !snapshot.virtual_display && snapshot.resolution_mode == ResolutionMode::FollowController {
-        if let Some(caps) = ctx.host_display_caps {
-            if caps.max_width >= MIN_STREAM_DIMENSION
-                && caps.max_height >= MIN_STREAM_DIMENSION
-                && (req_w > caps.max_width || req_h > caps.max_height)
-            {
-                let scale = (caps.max_width as f64 / req_w as f64)
-                    .min(caps.max_height as f64 / req_h as f64);
-                req_w = ((req_w as f64 * scale).round() as u32).clamp(2, caps.max_width);
-                req_h = ((req_h as f64 * scale).round() as u32).clamp(2, caps.max_height);
+    // 0. Pre-validate new configuration strictly BEFORE stopping the active session so invalid
+    //    requests (e.g. unsupported 4:4:4 or codec) never interrupt live streaming!
+    let (new_cfg, width, height, fps, bitrate_kbps, negotiated_codec, effective_virtual_display) =
+        match build_reconfigure_stream_config(&ctx, &snapshot) {
+            Ok(built) => built,
+            Err(err) => {
+                {
+                    let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                    *st = prev_committed;
+                    st.reconfiguring = false;
+                }
+                ctx.reconfiguring_flag.store(false, Ordering::Release);
+                sync_live_state_to_player(&ctx);
+                ctx.emitter.emit_status("notice", err);
+                return;
             }
-        }
-    }
-    let width = clamp_even_dimension(req_w, MIN_STREAM_DIMENSION, MAX_STREAM_WIDTH);
-    let height = clamp_even_dimension(req_h, MIN_STREAM_DIMENSION, MAX_STREAM_HEIGHT);
-    let fps = snapshot.fps.clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
-    let chroma_444 = snapshot.color_mode == ColorMode::TrueColor444;
-    let hdr = snapshot.color_mode == ColorMode::Hdr10;
-    let bitrate_kbps = if snapshot.custom_bitrate_enabled {
-        snapshot
-            .custom_bitrate_kbps
-            .clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS)
-    } else if let Some(preset_kbps) = snapshot.quality_mode.preset_bitrate_kbps() {
-        if chroma_444 {
-            preset_kbps.saturating_mul(2).min(MAX_CUSTOM_BITRATE_KBPS)
-        } else {
-            preset_kbps
-        }
-    } else {
-        recommended_bitrate_kbps(width, height, fps, chroma_444)
-            .clamp(MIN_CUSTOM_BITRATE_KBPS, MAX_CUSTOM_BITRATE_KBPS)
-    };
-
-    let negotiated_codec = match snapshot.codec_preference {
-        CodecPreference::Auto => negotiate_stream_codec(
-            ctx.server_info.server_codec_mode_support,
-            ctx.server_info.max_luma_pixels_hevc,
-            width,
-            height,
-            ctx.advertised_codecs.as_deref(),
-        ),
-        CodecPreference::H264 => VideoCodec::H264,
-        CodecPreference::Hevc => VideoCodec::Hevc,
-        CodecPreference::Av1 => VideoCodec::Av1,
-    };
-    let effective_virtual_display =
-        snapshot.virtual_display && ctx.host_virtual_display_supported;
-
-    let mut new_cfg = StreamConfig::from_preset(ctx.host_ip.clone(), linkpulse_proto::QualityPreset::Balanced)
-        .with_remote_route(ctx.is_remote, Some(ctx.mtu_packet_size));
-    new_cfg.width = width;
-    new_cfg.height = height;
-    new_cfg.fps = fps;
-    new_cfg.bitrate_kbps = bitrate_kbps;
-    new_cfg.codec = negotiated_codec;
-    new_cfg.chroma_444 = chroma_444;
-    new_cfg.hdr = hdr;
-    new_cfg.virtual_display = effective_virtual_display;
-    new_cfg.audio_enabled = ctx.audio_enabled.load(Ordering::Acquire);
-    new_cfg.local_audio_play_mode = !snapshot.host_muted;
+        };
 
     tracing::info!(
         session_id = %ctx.session_id,
@@ -5639,8 +5883,8 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
         fps,
         bitrate_kbps,
         codec = ?negotiated_codec,
-        chroma_444,
-        hdr,
+        chroma_444 = new_cfg.chroma_444,
+        hdr = new_cfg.hdr,
         virtual_display = effective_virtual_display,
         host_muted = snapshot.host_muted,
         reason = %reason,
@@ -5659,7 +5903,7 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
         *slot = Arc::clone(&new_superseded);
     }
 
-    let prev_ml = ctx.moonlight_slot.lock().ok().and_then(|mut g| g.take());
+    let prev_ml = ctx.moonlight_slot.write().ok().and_then(|mut g| g.take());
     if let Some(old_session) = prev_ml {
         let _ = tokio::task::spawn_blocking(move || old_session.stop()).await;
     }
@@ -5673,79 +5917,105 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
     let _ = ctx.apollo.cancel_session().await;
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    let (rikey, rikey_id) = match PairingCrypto::generate_rikey_and_id() {
-        Ok(pair) => pair,
-        Err(err) => {
-            finish_reconfigure_error(&ctx, format!("重新生成会话密钥失败: {err}"));
-            return;
-        }
-    };
-
-    let launch = match ctx
-        .apollo
-        .launch(ctx.app_id, &new_cfg, &rikey, rikey_id)
-        .await
+    let new_ml = match launch_and_start_reconfigured_session(
+        &ctx,
+        &player,
+        &new_cfg,
+        Arc::clone(&new_superseded),
+    )
+    .await
     {
-        Ok(res) => res,
-        Err(err) => {
-            finish_reconfigure_error(&ctx, format!("切换串流参数失败: {err}"));
-            return;
-        }
-    };
+        Ok(ml) => ml,
+        Err(primary_err) => {
+            if player.is_closed() {
+                ctx.reconfiguring_flag.store(false, Ordering::Release);
+                return;
+            }
+            tracing::warn!(
+                session_id = %ctx.session_id,
+                error = %primary_err,
+                "Live reconfigure failed; attempting one-shot transactional rollback to previous stream settings"
+            );
+            let _ = ctx.apollo.cancel_session().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
 
-    if player.is_closed() {
-        let _ = ctx.apollo.cancel_session().await;
-        ctx.reconfiguring_flag.store(false, Ordering::Release);
-        return;
-    }
+            let rollback_res = match build_reconfigure_stream_config(&ctx, &prev_committed) {
+                Ok((prev_cfg, pw, ph, pfps, pbr, pcodec, pvd)) => {
+                    let rb_superseded = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut slot = ctx
+                            .active_superseded_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        slot.store(true, Ordering::Release);
+                        *slot = Arc::clone(&rb_superseded);
+                    }
+                    launch_and_start_reconfigured_session(&ctx, &player, &prev_cfg, rb_superseded)
+                        .await
+                        .map(|ml| (ml, pw, ph, pfps, pbr, pcodec, pvd))
+                }
+                Err(e) => Err(e),
+            };
 
-    let video_sink: Arc<dyn VideoFrameSink> = Arc::new(NativeVideoBridge {
-        player: Arc::clone(&player),
-        frame_counter: Arc::clone(&ctx.frame_counter),
-        width: Arc::clone(&ctx.active_width),
-        height: Arc::clone(&ctx.active_height),
-        recovery: Arc::clone(&ctx.recovery),
-        emitter: ctx.emitter.clone(),
-    });
-    let audio_sink: Arc<dyn AudioSampleSink> = Arc::new(NativeAudioBridge {
-        player: Arc::clone(&player),
-        audio_enabled: Arc::clone(&ctx.audio_enabled),
-    });
-    let listener: Arc<dyn ConnectionEventListener> = Arc::new(NativeConnectionBridge {
-        session_id: ctx.session_id,
-        target_device_id: ctx.target_device_id.clone(),
-        emitter: ctx.emitter.clone(),
-        recovery: Arc::clone(&ctx.recovery),
-        active: Arc::clone(&ctx.active),
-        last_conn_status: AtomicI32::new(CONN_STATUS_OKAY),
-        superseded: new_superseded,
-    });
-
-    let server_info_owned = ctx.server_info.clone();
-    let rtsp_url = launch.session_url.clone();
-    let cfg_for_start = new_cfg.clone();
-    let started = tokio::task::spawn_blocking(move || {
-        MoonlightSession::start(
-            &server_info_owned,
-            Some(&rtsp_url),
-            &cfg_for_start,
-            rikey,
-            rikey_id,
-            video_sink,
-            Some(audio_sink),
-            Some(listener),
-        )
-    })
-    .await;
-
-    let new_ml = match started {
-        Ok(Ok(ml)) => ml,
-        Ok(Err(err)) => {
-            finish_reconfigure_error(&ctx, format!("重建串流连接失败: {err}"));
-            return;
-        }
-        Err(err) => {
-            finish_reconfigure_error(&ctx, format!("重建串流线程异常: {err}"));
+            match rollback_res {
+                Ok((rb_ml, pw, ph, pfps, pbr, pcodec, pvd)) => {
+                    if player.is_closed() {
+                        let _ = tokio::task::spawn_blocking(move || rb_ml.stop()).await;
+                        let _ = ctx.apollo.cancel_session().await;
+                        ctx.reconfiguring_flag.store(false, Ordering::Release);
+                        return;
+                    }
+                    if let Ok(mut guard) = ctx.moonlight_slot.write() {
+                        *guard = Some(Arc::new(rb_ml));
+                    }
+                    ctx.active_width.store(pw, Ordering::Relaxed);
+                    ctx.active_height.store(ph, Ordering::Relaxed);
+                    ctx.virtual_display_pref.store(pvd, Ordering::Release);
+                    ctx.launched_virtual_display.store(pvd, Ordering::Release);
+                    let native_codec =
+                        NativeVideoCodec::from_proto_codec(pcodec).unwrap_or(NativeVideoCodec::H264);
+                    {
+                        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
+                        *st = prev_committed;
+                        st.width = pw;
+                        st.height = ph;
+                        st.fps = pfps;
+                        st.bitrate_kbps = pbr;
+                        st.codec = native_codec;
+                        st.virtual_display = pvd;
+                        st.reconfiguring = false;
+                    }
+                    ctx.reconfiguring_flag.store(false, Ordering::Release);
+                    sync_live_state_to_player(&ctx);
+                    ctx.emitter.emit_status(
+                        "notice",
+                        format!("{primary_err}，已自动恢复原画质配置"),
+                    );
+                }
+                Err(rb_err) => {
+                    tracing::error!(
+                        session_id = %ctx.session_id,
+                        primary_error = %primary_err,
+                        rollback_error = %rb_err,
+                        "Transactional rollback also failed; closing native player cleanly to prevent zombie window"
+                    );
+                    ctx.reconfiguring_flag.store(false, Ordering::Release);
+                    let taken = take_active_session_if_matching(
+                        &ctx.active,
+                        ctx.session_id,
+                        |s| s.descriptor.session_id,
+                    );
+                    if let Some(sess) = taken {
+                        shutdown_active_session(sess, false).await;
+                    } else {
+                        player.close();
+                    }
+                    ctx.emitter.emit_ended(
+                        format!("切换串流参数失败且恢复失败：{primary_err}"),
+                        None,
+                    );
+                }
+            }
             return;
         }
     };
@@ -5757,8 +6027,8 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
         return;
     }
 
-    if let Ok(mut guard) = ctx.moonlight_slot.lock() {
-        *guard = Some(new_ml);
+    if let Ok(mut guard) = ctx.moonlight_slot.write() {
+        *guard = Some(Arc::new(new_ml));
     }
     ctx.active_width.store(width, Ordering::Relaxed);
     ctx.active_height.store(height, Ordering::Relaxed);
@@ -5779,7 +6049,7 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
 
     let native_codec =
         NativeVideoCodec::from_proto_codec(negotiated_codec).unwrap_or(NativeVideoCodec::H264);
-    {
+    let committed_snapshot = {
         let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
         st.width = width;
         st.height = height;
@@ -5788,6 +6058,10 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
         st.codec = native_codec;
         st.virtual_display = effective_virtual_display;
         st.reconfiguring = false;
+        st.clone()
+    };
+    if let Ok(mut lc) = ctx.last_committed.lock() {
+        *lc = committed_snapshot;
     }
     ctx.reconfiguring_flag.store(false, Ordering::Release);
     sync_live_state_to_player(&ctx);
@@ -5804,17 +6078,6 @@ async fn reconfigure_active_stream(ctx: Arc<ReconfigureContext>, seq: u64, reaso
     );
 }
 
-fn finish_reconfigure_error(ctx: &ReconfigureContext, message: String) {
-    tracing::warn!(session_id = %ctx.session_id, error = %message, "Live stream reconfigure failed");
-    {
-        let mut st = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
-        st.reconfiguring = false;
-    }
-    ctx.reconfiguring_flag.store(false, Ordering::Release);
-    sync_live_state_to_player(ctx);
-    ctx.emitter.emit_status("notice", message);
-}
-
 struct NativeVideoBridge {
     player: Arc<NativePlayerWindow>,
     frame_counter: Arc<AtomicU64>,
@@ -5824,44 +6087,26 @@ struct NativeVideoBridge {
     emitter: SessionEventEmitter,
 }
 
-impl VideoFrameSink for NativeVideoBridge {
-    fn setup(&self, info: VideoSetupInfo) -> i32 {
-        tracing::info!(
-            video_format = format_args!("0x{:x}", info.video_format),
-            width = info.width,
-            height = info.height,
-            redraw_rate = info.redraw_rate,
-            "Moonlight video decoder setup"
-        );
-        self.width.store(info.width, Ordering::Relaxed);
-        self.height.store(info.height, Ordering::Relaxed);
-        0
+impl NativeVideoBridge {
+    fn decode_codec(video_format: i32) -> Option<NativeVideoCodec> {
+        if (video_format & VIDEO_FORMAT_MASK_AV1) != 0 {
+            Some(NativeVideoCodec::Av1)
+        } else if (video_format & VIDEO_FORMAT_MASK_H265) != 0 {
+            Some(NativeVideoCodec::Hevc)
+        } else if (video_format & VIDEO_FORMAT_MASK_H264) != 0 {
+            Some(NativeVideoCodec::H264)
+        } else {
+            None
+        }
     }
 
-    fn submit_decode_unit(
+    fn handle_submit_result(
         &self,
-        video_format: i32,
+        codec: NativeVideoCodec,
         frame_type: VideoFrameType,
-        payload: &[u8],
-        pts_us: u64,
+        payload_len: usize,
+        result: Result<(), NativePlayerError>,
     ) -> i32 {
-        let codec = if (video_format & VIDEO_FORMAT_MASK_AV1) != 0 {
-            NativeVideoCodec::Av1
-        } else if (video_format & VIDEO_FORMAT_MASK_H265) != 0 {
-            NativeVideoCodec::Hevc
-        } else if (video_format & VIDEO_FORMAT_MASK_H264) != 0 {
-            NativeVideoCodec::H264
-        } else {
-            tracing::warn!(
-                video_format = format_args!("0x{:x}", video_format),
-                "Unrecognized Moonlight video_format"
-            );
-            return DR_OK;
-        };
-
-        let result = self
-            .player
-            .submit_video_annex_b(codec, frame_type.is_idr(), payload, pts_us);
         let prev = self.frame_counter.load(Ordering::Relaxed);
         match result {
             Ok(()) => {
@@ -5872,7 +6117,7 @@ impl VideoFrameSink for NativeVideoBridge {
                         frame = n,
                         ?codec,
                         is_idr = frame_type.is_idr(),
-                        bytes = payload.len(),
+                        bytes = payload_len,
                         "Submitted video frame to native GPU decoder"
                     );
                 }
@@ -5895,7 +6140,7 @@ impl VideoFrameSink for NativeVideoBridge {
                         tracing::info!(
                             ?codec,
                             is_idr = frame_type.is_idr(),
-                            bytes = payload.len(),
+                            bytes = payload_len,
                             "Decoder requested IDR keyframe"
                         );
                     }
@@ -5906,7 +6151,7 @@ impl VideoFrameSink for NativeVideoBridge {
                         tracing::warn!(
                             ?codec,
                             is_idr = frame_type.is_idr(),
-                            bytes = payload.len(),
+                            bytes = payload_len,
                             dr_code,
                             error = %err,
                             "Native GPU video frame submit failed; requesting IDR recovery when applicable"
@@ -5916,6 +6161,80 @@ impl VideoFrameSink for NativeVideoBridge {
                 dr_code
             }
         }
+    }
+}
+
+impl VideoFrameSink for NativeVideoBridge {
+    /// Desktop native hardware decoders pull frames via `CAPABILITY_PULL_RENDERER` on a dedicated
+    /// Rust `VideoDecodeThread`, completely decoupling UDP receive/FEC from GPU decode (`#14` Phase 3).
+    fn delivery_mode(&self) -> VideoDeliveryMode {
+        VideoDeliveryMode::PullDecode
+    }
+
+    fn setup(&self, info: VideoSetupInfo) -> i32 {
+        tracing::info!(
+            video_format = format_args!("0x{:x}", info.video_format),
+            width = info.width,
+            height = info.height,
+            redraw_rate = info.redraw_rate,
+            "Moonlight video decoder setup"
+        );
+        self.width.store(info.width, Ordering::Relaxed);
+        self.height.store(info.height, Ordering::Relaxed);
+        0
+    }
+
+    fn submit_decode_unit(
+        &self,
+        video_format: i32,
+        frame_type: VideoFrameType,
+        payload: &[u8],
+        pts_us: u64,
+    ) -> i32 {
+        let Some(codec) = Self::decode_codec(video_format) else {
+            tracing::warn!(
+                video_format = format_args!("0x{:x}", video_format),
+                "Unrecognized Moonlight video_format"
+            );
+            return DR_OK;
+        };
+        let result = self
+            .player
+            .submit_video_annex_b(codec, frame_type.is_idr(), payload, pts_us);
+        self.handle_submit_result(codec, frame_type, payload.len(), result)
+    }
+
+    fn submit_decode_unit_padded(
+        &self,
+        video_format: i32,
+        frame_type: VideoFrameType,
+        unit: &PaddedAccessUnit,
+        meta: VideoDecodeUnitMeta,
+    ) -> i32 {
+        let Some(codec) = Self::decode_codec(video_format) else {
+            tracing::warn!(
+                video_format = format_args!("0x{:x}", video_format),
+                "Unrecognized Moonlight video_format"
+            );
+            return DR_OK;
+        };
+        let timing = VideoFrameTimingMeta {
+            pts_us: meta.presentation_time_us,
+            receive_time_us: meta.receive_time_us,
+            enqueue_time_us: meta.enqueue_time_us,
+            host_processing_latency_100us: meta.host_processing_latency_100us,
+            trusted_depacketizer: meta.trusted_depacketizer,
+        };
+        let result = unsafe {
+            self.player.submit_video_padded_annex_b(
+                codec,
+                frame_type.is_idr(),
+                unit.as_slice(),
+                Some(unit.padded_ptr()),
+                timing,
+            )
+        };
+        self.handle_submit_result(codec, frame_type, unit.valid_len(), result)
     }
 }
 
@@ -8819,5 +9138,125 @@ mod tests {
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_stream_info_distinguishes_stopped_engine_from_firewall_timeout() {
+        let make_banner = |allow_remote: bool, engine_running: Option<bool>| {
+            linkpulse_proto::LanHostBanner {
+                contract_version: linkpulse_proto::HOST_CONTRACT_VERSION,
+                device_id: "win-host".to_string(),
+                device_name: "fireworks".to_string(),
+                os: DeviceOs::Windows,
+                arch: "x86_64".to_string(),
+                allow_remote,
+                auth_policy: linkpulse_proto::RemoteAuthPolicy::SameAccountPreferred,
+                account_hash: None,
+                host_spki_sha256: "spki-1234".to_string(),
+                stream_http_port: 48189,
+                stream_https_port: 48184,
+                lan_ctrl_port: 48191,
+                engine_running,
+                low_power_mode_enabled: false,
+                capabilities: linkpulse_proto::HostCapabilities::default(),
+            }
+        };
+
+        // 1. Windows Stealth Mode drops SYN on closed :48189 when engine crashed -> timeout error,
+        //    but live banner reports engine_running == Some(false) -> MUST report engine_exited,
+        //    NOT misleading Windows Firewall Public profile error.
+        let stopped_banner = make_banner(true, Some(false));
+        let hint = classify_stream_info_unreachable_hint(
+            "fireworks",
+            "192.168.5.8",
+            48191,
+            48189,
+            true,
+            Some(&stopped_banner),
+            "operation timed out",
+        );
+        assert_eq!(hint.signal, "engine_exited");
+        assert!(hint.message.contains("内置串流引擎当前未运行"));
+        assert!(!hint.message.contains("防火墙"));
+
+        // 2. Host disabled remote control -> host_disabled.
+        let disabled_banner = make_banner(false, Some(false));
+        let hint = classify_stream_info_unreachable_hint(
+            "fireworks",
+            "192.168.5.8",
+            48191,
+            48189,
+            true,
+            Some(&disabled_banner),
+            "operation timed out",
+        );
+        assert_eq!(hint.signal, "host_disabled");
+        assert!(hint.message.contains("已关闭「允许本机被远程」"));
+
+        // 3. macOS lowercase "Connection refused (os error 61)" -> engine_exited.
+        let unknown_banner = make_banner(true, None);
+        let hint = classify_stream_info_unreachable_hint(
+            "fireworks",
+            "192.168.5.8",
+            48191,
+            48189,
+            true,
+            Some(&unknown_banner),
+            "tcp connect error: Connection refused (os error 61)",
+        );
+        assert_eq!(hint.signal, "engine_exited");
+
+        // 4. Engine IS running on Windows host but :48189 timed out -> genuine firewall hint.
+        let running_banner = make_banner(true, Some(true));
+        let hint = classify_stream_info_unreachable_hint(
+            "fireworks",
+            "192.168.5.8",
+            48191,
+            48189,
+            true,
+            Some(&running_banner),
+            "operation timed out",
+        );
+        assert_eq!(hint.signal, "connection_timeout");
+        assert!(hint.message.contains("Windows 防火墙"));
+
+        // 5. Neither :48191 nor :48189 reachable -> generic offline/wake hint.
+        let hint = classify_stream_info_unreachable_hint(
+            "fireworks",
+            "192.168.5.8",
+            48191,
+            48189,
+            true,
+            None,
+            "operation timed out",
+        );
+        assert_eq!(hint.action, "retry_or_wake_device");
+    }
+
+    #[test]
+    fn validate_color_mode_rejects_local_unsupported_yuv444_even_when_host_advertises_444() {
+        let res = validate_color_mode_supported(
+            ColorMode::TrueColor444,
+            SCM_H264_HIGH8_444 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444,
+        );
+        assert!(
+            res.is_err(),
+            "local NV12/P010 renderer must reject 4:4:4 before starting or reconfiguring stream"
+        );
+        assert!(validate_color_mode_supported(ColorMode::Standard420, 0).is_ok());
+    }
+
+    #[test]
+    fn desktop_native_video_bridge_uses_pull_decode_delivery_mode() {
+        assert_eq!(
+            VideoDeliveryMode::PullDecode.renderer_capabilities()
+                & linkpulse_stream::ffi::CAPABILITY_PULL_RENDERER,
+            linkpulse_stream::ffi::CAPABILITY_PULL_RENDERER
+        );
+        assert_eq!(
+            VideoDeliveryMode::PullDecode.renderer_capabilities()
+                & linkpulse_stream::ffi::CAPABILITY_DIRECT_SUBMIT,
+            0
+        );
     }
 }

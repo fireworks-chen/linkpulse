@@ -20,6 +20,49 @@ typedef UINT32 *PQOS_FLOWID;
 #endif
 
 static enet_uint32 timeBase = 0;
+static LARGE_INTEGER qpcFrequency = { 0 };
+static LARGE_INTEGER qpcStart = { 0 };
+static volatile LONG qpcInitState = 0;
+
+static void
+enet_qpc_init (void)
+{
+    if (InterlockedCompareExchange (&qpcInitState, 1, 0) == 0)
+    {
+        QueryPerformanceFrequency (&qpcFrequency);
+        QueryPerformanceCounter (&qpcStart);
+        InterlockedExchange (&qpcInitState, 2);
+    }
+    else
+    {
+        while (InterlockedCompareExchange (&qpcInitState, 2, 2) != 2)
+        {
+            SwitchToThread ();
+        }
+    }
+}
+
+static enet_uint32
+enet_qpc_millis (void)
+{
+    LARGE_INTEGER now;
+    LONGLONG elapsed;
+    LONGLONG freq;
+
+    if (InterlockedCompareExchange (&qpcInitState, 2, 2) != 2)
+        enet_qpc_init ();
+
+    freq = qpcFrequency.QuadPart;
+    if (freq <= 0)
+        return (enet_uint32) GetTickCount ();
+
+    QueryPerformanceCounter (&now);
+    elapsed = now.QuadPart - qpcStart.QuadPart;
+    if (elapsed < 0)
+        elapsed = 0;
+
+    return (enet_uint32) ((elapsed / freq) * 1000 + ((elapsed % freq) * 1000) / freq);
+}
 
 #if !(defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_APP)
 # define HAS_QWAVE
@@ -62,6 +105,8 @@ enet_initialize (void)
 
        return -1;
     }
+
+    enet_qpc_init ();
 
 #ifdef HAS_QWAVE
     QwaveLibraryHandle = LoadLibraryA("qwave.dll");
@@ -112,19 +157,22 @@ enet_deinitialize (void)
 enet_uint32
 enet_host_random_seed (void)
 {
+    LARGE_INTEGER now;
+    if (QueryPerformanceCounter (&now))
+        return (enet_uint32) (now.LowPart ^ GetCurrentProcessId ());
     return (enet_uint32) GetTickCount ();
 }
 
 enet_uint32
 enet_time_get (void)
 {
-    return (enet_uint32) GetTickCount () - timeBase;
+    return enet_qpc_millis () - timeBase;
 }
 
 void
 enet_time_set (enet_uint32 newTimeBase)
 {
-    timeBase = (enet_uint32) GetTickCount () - newTimeBase;
+    timeBase = enet_qpc_millis () - newTimeBase;
 }
 
 int

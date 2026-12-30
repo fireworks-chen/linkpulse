@@ -42,7 +42,8 @@ use crate::{
     foundation::{
         bus::{
             h2_send_bytes_and_finish, serve_unified_tls_h2_connection, BusServer, BusServerConfig,
-            BusServerHandle,
+            BusServerHandle, ConnectionAdmissionLimiter, BUS_MAX_GLOBAL_CONNECTIONS,
+            BUS_MAX_PER_IP_CONNECTIONS, HANDSHAKE_TIMEOUT,
         },
         tls::{
             extract_peer_spki_sha256, normalize_spki_sha256, parse_identity_cert_and_key,
@@ -465,6 +466,7 @@ pub struct LanPairHostMetadata {
     pub arch: String,
     pub local_ip: String,
     pub allow_remote: bool,
+    pub low_power_mode_enabled: bool,
     pub host_spki_sha256: String,
     pub stream_http_port: u16,
     pub stream_https_port: u16,
@@ -493,6 +495,7 @@ impl LanPairHostMetadata {
             arch: std::env::consts::ARCH.to_string(),
             local_ip: local_ip.into(),
             allow_remote: true,
+            low_power_mode_enabled: false,
             host_spki_sha256: host_spki_sha256.into(),
             stream_http_port: DEFAULT_LINKPULSE_HTTP_PORT,
             stream_https_port: DEFAULT_LINKPULSE_HTTPS_PORT,
@@ -1163,6 +1166,10 @@ impl LanPairingServer {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let state_loop = Arc::clone(&state);
         let bus_loop = Arc::clone(&bus_handle);
+        let admission = ConnectionAdmissionLimiter::new(
+            BUS_MAX_GLOBAL_CONNECTIONS,
+            BUS_MAX_PER_IP_CONNECTIONS,
+        );
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1176,12 +1183,21 @@ impl LanPairingServer {
                                 continue;
                             }
                         };
+                        let Some(admission_guard) = admission.try_acquire(peer_addr.ip()) else {
+                            tracing::warn!(%peer_addr, "Unified TLS :48191 connection rejected by global/per-IP admission limit");
+                            drop(tcp_stream);
+                            continue;
+                        };
                         let _ = tcp_stream.set_nodelay(true);
                         let acceptor_c = acceptor.clone();
                         let state_c = Arc::clone(&state_loop);
                         let bus_c = Arc::clone(&bus_loop);
                         tokio::spawn(async move {
-                            let Ok(tls_stream) = acceptor_c.accept(tcp_stream).await else {
+                            let _admission_guard = admission_guard;
+                            let Ok(Ok(tls_stream)) =
+                                tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor_c.accept(tcp_stream))
+                                    .await
+                            else {
                                 return;
                             };
                             let on_non_bus = Arc::new(
@@ -1288,6 +1304,10 @@ impl LanPairingServer {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let state_loop = Arc::clone(&state);
+        let admission = ConnectionAdmissionLimiter::new(
+            BUS_MAX_GLOBAL_CONNECTIONS,
+            BUS_MAX_PER_IP_CONNECTIONS,
+        );
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1301,11 +1321,20 @@ impl LanPairingServer {
                                 continue;
                             }
                         };
+                        let Some(admission_guard) = admission.try_acquire(peer_addr.ip()) else {
+                            tracing::warn!(%peer_addr, "TLS LAN pairing connection rejected by global/per-IP admission limit");
+                            drop(tcp_stream);
+                            continue;
+                        };
                         let _ = tcp_stream.set_nodelay(true);
                         let acceptor_c = acceptor.clone();
                         let state_c = Arc::clone(&state_loop);
                         tokio::spawn(async move {
-                            let Ok(tls_stream) = acceptor_c.accept(tcp_stream).await else {
+                            let _admission_guard = admission_guard;
+                            let Ok(Ok(tls_stream)) =
+                                tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor_c.accept(tcp_stream))
+                                    .await
+                            else {
                                 return;
                             };
                             if verify_tls13_h2_negotiated(tls_stream.get_ref().1).is_err() {
@@ -1438,6 +1467,15 @@ impl LanPairingServer {
         guard.meta.allow_remote = allow;
     }
 
+    pub fn set_low_power_mode(&self, enabled: bool) {
+        let mut guard = self
+            .state
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.meta.low_power_mode_enabled = enabled;
+    }
+
     pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) {
         let mut guard = self
             .state
@@ -1490,7 +1528,7 @@ impl LanPairingServer {
         }
         if let Some(mut caps) = capabilities {
             caps.lan_ctrl_port = self.local_addr.port();
-            if self.state.bus_enabled {
+            if self.state.bus_enabled && self.local_addr.port() > 0 {
                 caps.tools = default_tool_capabilities();
             }
             if caps.media_spki_sha256.is_none() {
@@ -1948,7 +1986,18 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
         guard.meta.clone()
     };
 
+    let mut engine_running = None;
     if let Ok(runtime_status) = state.host_control.status().await {
+        meta.allow_remote = runtime_status.allow_remote;
+        meta.low_power_mode_enabled = runtime_status.low_power_mode_enabled;
+        meta.capabilities.support_level = runtime_status.support_level;
+        if !matches!(
+            runtime_status.support_level,
+            linkpulse_proto::HostSupportLevel::Unsupported
+                | linkpulse_proto::HostSupportLevel::ControllerOnlyFallback
+        ) {
+            engine_running = Some(runtime_status.engine_running);
+        }
         let prev_media_spki = meta.capabilities.media_spki_sha256.clone();
         let status_media_spki = runtime_status
             .host_spki_sha256
@@ -1963,10 +2012,8 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
         }
         if runtime_status.engine_installed || runtime_status.engine_running {
             let mut caps = runtime_status.capabilities;
+            caps.support_level = runtime_status.support_level;
             caps.lan_ctrl_port = meta.lan_ctrl_port;
-            if state.bus_enabled {
-                caps.tools = default_tool_capabilities();
-            }
             if caps.media_spki_sha256.is_none() {
                 caps.media_spki_sha256 = status_media_spki.or(prev_media_spki);
             }
@@ -1978,6 +2025,11 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
         }
     }
 
+    meta.capabilities.lan_ctrl_port = meta.lan_ctrl_port;
+    if state.bus_enabled && meta.lan_ctrl_port > 0 {
+        meta.capabilities.tools = default_tool_capabilities();
+    }
+
     Json(LanHostBanner {
         contract_version: HOST_CONTRACT_VERSION,
         device_id: meta.device_id,
@@ -1985,12 +2037,14 @@ async fn handle_info(State(state): State<Arc<LanPairState>>) -> Json<LanHostBann
         os: meta.os,
         arch: meta.arch,
         allow_remote: meta.allow_remote,
+        low_power_mode_enabled: meta.low_power_mode_enabled,
         auth_policy: meta.auth_policy,
         account_hash: meta.account_hash,
         host_spki_sha256: meta.host_spki_sha256,
         stream_http_port: meta.stream_http_port,
         stream_https_port: meta.stream_https_port,
         lan_ctrl_port: meta.lan_ctrl_port,
+        engine_running,
         capabilities: meta.capabilities,
     })
 }
@@ -4806,6 +4860,244 @@ mod tests {
             Some(media_spki.as_str())
         );
 
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handle_info_syncs_truthful_runtime_status_controller_only_and_bus_tools() {
+        use tokio::sync::Mutex as TokioMutex;
+
+        struct ConfigurableHostControl {
+            status: TokioMutex<HostRuntimeStatus>,
+        }
+
+        #[async_trait]
+        impl HostControlContract for ConfigurableHostControl {
+            async fn status(&self) -> Result<HostRuntimeStatus, HostControlError> {
+                Ok(self.status.lock().await.clone())
+            }
+            async fn probe(&self, _allow: bool) -> Result<HostRuntimeStatus, HostControlError> {
+                self.status().await
+            }
+            async fn set_allow_remote(
+                &self,
+                allow: bool,
+            ) -> Result<HostRuntimeStatus, HostControlError> {
+                let mut guard = self.status.lock().await;
+                guard.allow_remote = allow;
+                Ok(guard.clone())
+            }
+            async fn issue_engine_otp(
+                &self,
+                _client_name: &str,
+            ) -> Result<EngineOtpTicket, HostControlError> {
+                Err(HostControlError::Unsupported)
+            }
+            async fn submit_engine_pin(
+                &self,
+                _pin: &str,
+                _client_name: &str,
+            ) -> Result<(), HostControlError> {
+                Err(HostControlError::Unsupported)
+            }
+            async fn list_clients(&self) -> Result<Vec<PairedEngineClient>, HostControlError> {
+                Ok(Vec::new())
+            }
+            async fn update_client_permission(
+                &self,
+                _uuid: &str,
+                _perm: LinkPulsePermission,
+                _vd: bool,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn revoke_client(&self, _uuid: &str) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn disconnect_session(
+                &self,
+                _uuid: Option<&str>,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn send_sas(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn open_permission_settings(
+                &self,
+                _kind: PermissionKind,
+            ) -> Result<(), HostControlError> {
+                Ok(())
+            }
+            async fn shutdown(&self) -> Result<(), HostControlError> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lp-info-truth-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(TrustStore::open(&dir).unwrap());
+        let host_id = crate::foundation::tls::generate_self_signed_identity(
+            "info-truth-host",
+            &["127.0.0.1"],
+        )
+        .unwrap();
+
+        let mut initial_status = HostRuntimeStatus::unsupported("controller-only");
+        initial_status.support_level = HostSupportLevel::ControllerOnlyFallback;
+        initial_status.allow_remote = false;
+        initial_status.low_power_mode_enabled = true;
+        initial_status.engine_installed = false;
+        initial_status.engine_running = false;
+        let host_ctrl = Arc::new(ConfigurableHostControl {
+            status: TokioMutex::new(initial_status),
+        });
+
+        let meta = LanPairHostMetadata::new(
+            "info-truth-host",
+            "Info Truth Host",
+            DeviceOs::Macos,
+            "127.0.0.1",
+            host_id.spki_sha256.clone(),
+        );
+        let authority = Arc::new(crate::foundation::auth::DefaultSessionAuthority::new(
+            "info-truth-host",
+            Arc::clone(&store),
+        ));
+        let server = LanPairingServer::bind_tls_with_bus(
+            "127.0.0.1:0".parse().unwrap(),
+            BusTlsServerConfig {
+                identity: host_id.clone(),
+                require_client_auth: false,
+            },
+            meta,
+            Arc::clone(&store),
+            host_ctrl.clone(),
+            None,
+            None,
+            None,
+            authority,
+            Arc::new(BusinessRegistry::new()),
+            None,
+        )
+        .await
+        .expect("start unified server");
+
+        // 1. ControllerOnlyFallback: engine_running MUST be None, allow_remote=false,
+        //    low_power_mode_enabled=true, and bus tools STILL advertised since bus_enabled=true.
+        let banner1 =
+            fetch_lan_host_banner_pinned("127.0.0.1", server.port(), &host_id.spki_sha256)
+                .await
+                .expect("fetch banner 1");
+        assert_eq!(banner1.engine_running, None);
+        assert!(!banner1.allow_remote);
+        assert!(banner1.low_power_mode_enabled);
+        assert_eq!(
+            banner1.capabilities.support_level,
+            HostSupportLevel::ControllerOnlyFallback
+        );
+        assert!(
+            banner1.capabilities.tools.bus_tls_h2,
+            "bus tools must be advertised when bus_enabled && lan_ctrl_port > 0 regardless of media engine state"
+        );
+        assert!(banner1.capabilities.tools.file_transfer);
+
+        // 2. FullHost with engine stopped: engine_running MUST be Some(false), allow_remote synced.
+        {
+            let mut st = host_ctrl.status.lock().await;
+            st.support_level = HostSupportLevel::FullHost;
+            st.allow_remote = true;
+            st.low_power_mode_enabled = false;
+            st.engine_installed = true;
+            st.engine_running = false;
+        }
+        let banner2 =
+            fetch_lan_host_banner_pinned("127.0.0.1", server.port(), &host_id.spki_sha256)
+                .await
+                .expect("fetch banner 2");
+        assert_eq!(banner2.engine_running, Some(false));
+        assert!(banner2.allow_remote);
+        assert!(!banner2.low_power_mode_enabled);
+        assert_eq!(
+            banner2.capabilities.support_level,
+            HostSupportLevel::FullHost
+        );
+        assert!(banner2.capabilities.tools.bus_tls_h2);
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unified_tls_server_enforces_per_ip_connection_cap_before_spawn() {
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = std::env::temp_dir().join(format!("lp-dos-cap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(TrustStore::open(&dir).unwrap());
+        let host_id = crate::foundation::tls::generate_self_signed_identity(
+            "dos-cap-host",
+            &["127.0.0.1"],
+        )
+        .unwrap();
+        let meta = LanPairHostMetadata::new(
+            "dos-cap-host",
+            "DoS Cap Host",
+            DeviceOs::Windows,
+            "127.0.0.1",
+            host_id.spki_sha256.clone(),
+        );
+        let host_ctrl = Arc::new(MockHostControl::new(&host_id.spki_sha256));
+        let authority = Arc::new(crate::foundation::auth::DefaultSessionAuthority::new(
+            "dos-cap-host",
+            Arc::clone(&store),
+        ));
+
+        let server = LanPairingServer::bind_tls_with_bus(
+            "127.0.0.1:0".parse().unwrap(),
+            BusTlsServerConfig {
+                identity: host_id,
+                require_client_auth: false,
+            },
+            meta,
+            Arc::clone(&store),
+            host_ctrl,
+            None,
+            None,
+            None,
+            authority,
+            Arc::new(BusinessRegistry::new()),
+            None,
+        )
+        .await
+        .expect("start unified server");
+
+        // Open BUS_MAX_PER_IP_CONNECTIONS (16) silent TCP sockets stalled before TLS ClientHello.
+        let mut held = Vec::with_capacity(BUS_MAX_PER_IP_CONNECTIONS);
+        for _ in 0..BUS_MAX_PER_IP_CONNECTIONS {
+            let tcp = TcpStream::connect(server.local_addr())
+                .await
+                .expect("connect within per-IP cap");
+            held.push(tcp);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // The 17th connection from the same loopback IP must be dropped immediately by the
+        // pre-spawn limiter rather than hanging until the 5s TLS timeout.
+        let mut overflow = TcpStream::connect(server.local_addr())
+            .await
+            .expect("tcp connect for overflow");
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_millis(500), overflow.read(&mut buf))
+            .await
+            .expect("overflow connection must be closed immediately before spawn");
+        match res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("expected immediate EOF/reset on :48191 cap overflow, got {n} bytes"),
+        }
+
+        drop(held);
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -17,6 +17,7 @@ pub mod wol;
 use linkpulse_proto::{
     CandidateType, ConnectionCandidate, DeviceCapabilities, DeviceInfo, DeviceOs, DeviceStatus,
     VideoCodec, DEFAULT_LINKPULSE_HTTPS_PORT, DEFAULT_LINKPULSE_HTTP_PORT,
+    DEFAULT_LINKPULSE_LAN_CTRL_PORT,
 };
 use thiserror::Error;
 
@@ -120,6 +121,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             allow_remote: true,
             last_seen: None,
             probe_port: Some(47990),
+            lan_ctrl_port: Some(DEFAULT_LINKPULSE_LAN_CTRL_PORT),
+            host_capabilities: None,
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),
@@ -154,6 +157,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             allow_remote: true,
             last_seen: None,
             probe_port: Some(47990),
+            lan_ctrl_port: Some(DEFAULT_LINKPULSE_LAN_CTRL_PORT),
+            host_capabilities: None,
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),
@@ -188,6 +193,8 @@ pub fn demo_devices() -> Vec<DeviceInfo> {
             allow_remote: true,
             last_seen: None,
             probe_port: Some(47990),
+            lan_ctrl_port: Some(DEFAULT_LINKPULSE_LAN_CTRL_PORT),
+            host_capabilities: None,
             is_self: false,
             apollo_http_port: Some(http_port),
             apollo_https_port: Some(https_port),

@@ -251,6 +251,7 @@ export interface HostRuntimeStatus {
   contract_version: number;
   support_level: HostSupportLevel;
   allow_remote: boolean;
+  low_power_mode_enabled?: boolean;
   engine_installed: boolean;
   engine_running: boolean;
   view_only_enforced: boolean;
@@ -375,6 +376,8 @@ export interface DeviceInfo {
   allow_remote?: boolean;
   last_seen?: string | null;
   probe_port?: number | null;
+  lan_ctrl_port?: number | null;
+  host_capabilities?: HostCapabilities | null;
   is_self?: boolean;
   apollo_http_port?: number | null;
   apollo_https_port?: number | null;

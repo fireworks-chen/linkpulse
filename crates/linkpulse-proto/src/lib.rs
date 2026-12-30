@@ -144,6 +144,10 @@ pub struct DeviceInfo {
     pub last_seen: Option<DateTime<Utc>>,
     #[serde(default)]
     pub probe_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ctrl_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capabilities: Option<HostCapabilities>,
     #[serde(default)]
     pub is_self: bool,
     #[serde(default)]
@@ -479,4 +483,66 @@ pub enum InputEvent {
     MouseButton { button: u8, pressed: bool },
     MouseWheel { delta_x: i16, delta_y: i16 },
     Key { scancode: u32, pressed: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_info_lan_ctrl_port_and_host_capabilities_wire_compat() {
+        let dev = DeviceInfo {
+            device_id: "dev-1".to_string(),
+            name: "Dev 1".to_string(),
+            os: DeviceOs::Windows,
+            os_version: "Windows 11".to_string(),
+            status: DeviceStatus::Online,
+            latency_ms: Some(2),
+            connection_label: "LAN".to_string(),
+            display_label: "1080P 60Hz".to_string(),
+            codec_label: "HEVC".to_string(),
+            capabilities: DeviceCapabilities {
+                os: DeviceOs::Windows,
+                max_resolution: "1920x1080".to_string(),
+                max_fps: 60,
+                codecs: vec![VideoCodec::Hevc],
+                chroma_444: false,
+                virtual_display: true,
+            },
+            candidates: Vec::new(),
+            mac_address: None,
+            allow_remote: true,
+            last_seen: None,
+            probe_port: Some(47990),
+            lan_ctrl_port: None,
+            host_capabilities: None,
+            is_self: false,
+            apollo_http_port: Some(48189),
+            apollo_https_port: Some(48184),
+            is_trusted: true,
+            trust_origin: Some("lan_pair".to_string()),
+            spki_sha256: None,
+        };
+
+        let val = serde_json::to_value(&dev).expect("serialize DeviceInfo");
+        let obj = val.as_object().expect("json object");
+        assert!(!obj.contains_key("lan_ctrl_port"));
+        assert!(!obj.contains_key("host_capabilities"));
+        assert_eq!(obj.get("probe_port").and_then(|v| v.as_u64()), Some(47990));
+
+        let decoded: DeviceInfo = serde_json::from_value(val).expect("deserialize DeviceInfo");
+        assert_eq!(decoded.lan_ctrl_port, None);
+        assert_eq!(decoded.host_capabilities, None);
+        assert_eq!(decoded.probe_port, Some(47990));
+
+        let mut dev_with_caps = dev;
+        dev_with_caps.lan_ctrl_port = Some(48191);
+        dev_with_caps.host_capabilities = Some(HostCapabilities::default());
+        let roundtrip: DeviceInfo = serde_json::from_str(
+            &serde_json::to_string(&dev_with_caps).expect("serialize populated DeviceInfo"),
+        )
+        .expect("deserialize populated DeviceInfo");
+        assert_eq!(roundtrip.lan_ctrl_port, Some(48191));
+        assert!(roundtrip.host_capabilities.is_some());
+    }
 }

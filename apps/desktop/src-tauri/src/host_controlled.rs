@@ -565,6 +565,7 @@ mod tests {
             engine_installed: true,
             engine_running,
             view_only_enforced: false,
+            low_power_mode_enabled: false,
             active_sessions,
             host_spki_sha256: None,
             degradation: None,

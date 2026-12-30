@@ -31,6 +31,7 @@
 //! - Zero Direct2D `BeginDraw` overhead in fullscreen when floating ball is tucked and stats
 //!   overlay is disabled.
 
+use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 
 use windows::core::{w, Interface};
@@ -355,6 +356,12 @@ pub struct HudRenderState {
     pub video_width: u32,
     pub video_height: u32,
     pub bitrate_kbps: u32,
+    pub rx_bitrate_kbps: u32,
+    pub decode_ms_tenths: u32,
+    pub queue_ms_tenths: u32,
+    pub render_ms_tenths: u32,
+    pub present_ms_tenths: u32,
+    pub host_proc_ms_tenths: u32,
     pub controller_width: u32,
     pub controller_height: u32,
     pub host_native_width: u32,
@@ -406,6 +413,12 @@ impl HudRenderState {
             video_width: safe_w,
             video_height: safe_h,
             bitrate_kbps: 35_000,
+            rx_bitrate_kbps: 0,
+            decode_ms_tenths: 0,
+            queue_ms_tenths: 0,
+            render_ms_tenths: 0,
+            present_ms_tenths: 0,
+            host_proc_ms_tenths: 0,
             controller_width: safe_w,
             controller_height: safe_h,
             host_native_width: safe_w,
@@ -632,6 +645,18 @@ impl HudRenderState {
             rtt,
             format_resolution_badge(self.video_width, self.video_height),
         ];
+        if self.rx_bitrate_kbps > 0 {
+            lines.push(format!("{:.1} Mbps", self.rx_bitrate_kbps as f32 / 1000.0));
+        }
+        if self.decode_ms_tenths > 0 || self.render_ms_tenths > 0 || self.host_proc_ms_tenths > 0 {
+            lines.push(format!(
+                "h{:.1} d{:.1} q{:.1} r{:.1}",
+                self.host_proc_ms_tenths as f32 / 10.0,
+                self.decode_ms_tenths as f32 / 10.0,
+                self.queue_ms_tenths as f32 / 10.0,
+                (self.render_ms_tenths + self.present_ms_tenths) as f32 / 10.0,
+            ));
+        }
         if self.mouse_locked {
             lines.push(mouse_lock_shortcut_badge());
         }
@@ -1223,6 +1248,8 @@ pub(crate) struct HudD2d {
     card_value_format: IDWriteTextFormat,
     brush: ID2D1SolidColorBrush,
     target_bitmap: Option<ID2D1Bitmap1>,
+    /// Reusable UTF-16 encoding scratch buffer so `draw_text_clip` performs zero per-frame heap allocs.
+    utf16_scratch: RefCell<Vec<u16>>,
 }
 
 impl HudD2d {
@@ -1338,6 +1365,7 @@ impl HudD2d {
                 card_value_format,
                 brush,
                 target_bitmap: None,
+                utf16_scratch: RefCell::new(Vec::with_capacity(128)),
             })
         }
     }
@@ -2742,10 +2770,12 @@ impl HudD2d {
         rect: D2D_RECT_F,
         color: D2D1_COLOR_F,
     ) {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let mut scratch = self.utf16_scratch.borrow_mut();
+        scratch.clear();
+        scratch.extend(text.encode_utf16());
         self.set_color(color);
         self.dc.DrawText(
-            &utf16,
+            &scratch,
             format,
             &rect,
             &self.brush,

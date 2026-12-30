@@ -16,6 +16,8 @@ pub struct LanHostBanner {
     pub os: DeviceOs,
     pub arch: String,
     pub allow_remote: bool,
+    #[serde(default)]
+    pub low_power_mode_enabled: bool,
     pub auth_policy: RemoteAuthPolicy,
     #[serde(default)]
     pub account_hash: Option<String>,
@@ -23,6 +25,10 @@ pub struct LanHostBanner {
     pub stream_http_port: u16,
     pub stream_https_port: u16,
     pub lan_ctrl_port: u16,
+    /// Whether the host's built-in streaming engine (`linkpulse-engine`) is currently running.
+    /// `None` when omitted by older hosts or unsupported/mock host controllers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_running: Option<bool>,
     pub capabilities: HostCapabilities,
 }
 
@@ -174,5 +180,38 @@ mod tests {
         assert!(json.contains("\"action\":\"approve_custom\""));
         let decoded: LanPairDecision = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn lan_host_banner_low_power_mode_wire_compat() {
+        let banner = LanHostBanner {
+            contract_version: crate::HOST_CONTRACT_VERSION,
+            device_id: "host-1".to_string(),
+            device_name: "Host 1".to_string(),
+            os: DeviceOs::Macos,
+            arch: "aarch64".to_string(),
+            allow_remote: true,
+            low_power_mode_enabled: true,
+            auth_policy: RemoteAuthPolicy::LanLocalTrust,
+            account_hash: None,
+            host_spki_sha256: "spki-00".to_string(),
+            stream_http_port: 48189,
+            stream_https_port: 48184,
+            lan_ctrl_port: 48191,
+            engine_running: Some(true),
+            capabilities: HostCapabilities::default(),
+        };
+        let json = serde_json::to_string(&banner).expect("serialize banner");
+        let decoded: LanHostBanner = serde_json::from_str(&json).expect("deserialize banner");
+        assert!(decoded.low_power_mode_enabled);
+
+        let mut legacy = serde_json::to_value(&banner).expect("banner to value");
+        legacy
+            .as_object_mut()
+            .expect("json object")
+            .remove("low_power_mode_enabled");
+        let legacy_decoded: LanHostBanner =
+            serde_json::from_value(legacy).expect("deserialize legacy banner");
+        assert!(!legacy_decoded.low_power_mode_enabled);
     }
 }

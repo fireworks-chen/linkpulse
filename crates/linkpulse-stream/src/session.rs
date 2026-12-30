@@ -24,14 +24,174 @@ pub const DEFAULT_LAN_MTU_PACKET_SIZE: u32 = 1392;
 /// Default UDP video packet size for remote / tunnel links (avoids WAN fragmentation).
 pub const DEFAULT_REMOTE_MTU_PACKET_SIZE: u32 = 1024;
 
-/// Video renderer capabilities advertised to `moonlight-common-c`.
-///
-/// Matches upstream `moonlight-qt` (`vt_metal.mm` / `d3d11va.cpp`): deliberately disables
-/// `CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC` (multi-ref H.264 RFI triggers corruption
-/// on packet loss) while enabling HEVC and AV1 reference frame invalidation.
-pub(crate) const VIDEO_RENDERER_CAPABILITIES: c_int = ffi::CAPABILITY_DIRECT_SUBMIT
-    | ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
-    | ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
+/// Required trailing zero padding for FFmpeg `AVPacket` SIMD bitstream readers
+/// (`AV_INPUT_BUFFER_PADDING_SIZE = 64` in FFmpeg 7.1).
+pub const AV_INPUT_BUFFER_PADDING_BYTES: usize = 64;
+
+/// Video frame delivery strategy negotiated with `moonlight-common-c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoDeliveryMode {
+    /// Deliver frames synchronously on `moonlight-common-c`'s UDP receive thread
+    /// (`CAPABILITY_DIRECT_SUBMIT`). Only safe for non-blocking passthrough sinks such as
+    /// mobile FFI bridges (`linkpulse-ffi`).
+    #[default]
+    DirectSubmit,
+    /// Decouple UDP receive/FEC/depacketization from hardware video decode using
+    /// `CAPABILITY_PULL_RENDERER` (`LiWaitForNextVideoFrame` / `LiCompleteVideoFrame`)
+    /// driven by a dedicated Rust `VideoDecodeThread`.
+    PullDecode,
+}
+
+impl VideoDeliveryMode {
+    /// Computes the `DECODER_RENDERER_CALLBACKS.capabilities` bitmask for this delivery mode.
+    ///
+    /// Matches upstream `moonlight-qt` (`vt_metal.mm` / `d3d11va.cpp`): deliberately disables
+    /// `CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC` (multi-ref H.264 RFI triggers corruption
+    /// on packet loss) while enabling HEVC and AV1 reference frame invalidation.
+    pub const fn renderer_capabilities(self) -> c_int {
+        let base = ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
+            | ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
+        match self {
+            Self::DirectSubmit => ffi::CAPABILITY_DIRECT_SUBMIT | base,
+            Self::PullDecode => ffi::CAPABILITY_PULL_RENDERER | base,
+        }
+    }
+}
+
+/// Video renderer capabilities advertised to `moonlight-common-c` in direct-submit mode.
+#[allow(dead_code)]
+pub(crate) const VIDEO_RENDERER_CAPABILITIES: c_int =
+    VideoDeliveryMode::DirectSubmit.renderer_capabilities();
+
+/// Contiguous Annex-B access unit buffer carrying `AV_INPUT_BUFFER_PADDING_BYTES` zeroed tail
+/// bytes strictly after `valid_len` so FFmpeg hardware/software decoders can consume the buffer
+/// directly without a second per-frame `memcpy`.
+#[derive(Debug, Clone)]
+pub struct PaddedAccessUnit {
+    storage: Vec<u8>,
+    valid_len: usize,
+}
+
+impl PaddedAccessUnit {
+    /// Creates an empty reusable padded buffer pre-allocated for `capacity` payload bytes.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            storage: Vec::with_capacity(capacity.saturating_add(AV_INPUT_BUFFER_PADDING_BYTES)),
+            valid_len: 0,
+        }
+    }
+
+    /// Creates a padded access unit copied from an unpadded byte slice.
+    pub fn from_slice(data: &[u8]) -> Self {
+        let mut unit = Self::with_capacity(data.len());
+        unit.copy_from_slice(data);
+        unit
+    }
+
+    /// Replaces the payload with `data` and guarantees `AV_INPUT_BUFFER_PADDING_BYTES` trailing zeroes.
+    pub fn copy_from_slice(&mut self, data: &[u8]) {
+        self.storage.clear();
+        let total = data.len().saturating_add(AV_INPUT_BUFFER_PADDING_BYTES);
+        self.storage.reserve(total);
+        self.storage.extend_from_slice(data);
+        self.storage.resize(total, 0);
+        self.valid_len = data.len();
+    }
+
+    /// Reassembles a `DECODE_UNIT`'s linked `LENTRY` chain directly into this buffer with
+    /// `AV_INPUT_BUFFER_PADDING_BYTES` trailing zero bytes.
+    ///
+    /// # Safety
+    /// `du` must have valid `buffer_list` pointers with valid `data` and `length` fields.
+    pub unsafe fn reassemble_from_decode_unit(&mut self, du: &ffi::DecodeUnit) -> usize {
+        self.storage.clear();
+        let expected = du.full_length.max(0) as usize;
+        self.storage
+            .reserve(expected.saturating_add(AV_INPUT_BUFFER_PADDING_BYTES));
+
+        let mut entry = du.buffer_list;
+        while !entry.is_null() {
+            let e = &*entry;
+            if !e.data.is_null() && e.length > 0 {
+                let slice = std::slice::from_raw_parts(e.data as *const u8, e.length as usize);
+                self.storage.extend_from_slice(slice);
+            }
+            entry = e.next;
+        }
+
+        let payload_len = self.storage.len();
+        self.storage
+            .resize(payload_len.saturating_add(AV_INPUT_BUFFER_PADDING_BYTES), 0);
+        self.valid_len = payload_len;
+        payload_len
+    }
+
+    /// Returns the exact valid bitstream payload slice (excluding trailing zero padding).
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.storage[..self.valid_len]
+    }
+
+    /// Returns the full backing slice including `AV_INPUT_BUFFER_PADDING_BYTES` trailing zeroes.
+    #[inline]
+    pub fn as_padded_slice(&self) -> &[u8] {
+        &self.storage
+    }
+
+    /// Returns a pointer to the start of the payload guaranteed to have at least
+    /// `valid_len + AV_INPUT_BUFFER_PADDING_BYTES` readable bytes with zeroed tail padding.
+    #[inline]
+    pub fn padded_ptr(&self) -> *const u8 {
+        self.storage.as_ptr()
+    }
+
+    /// Returns the payload length in bytes (excluding zero padding).
+    #[inline]
+    pub fn valid_len(&self) -> usize {
+        self.valid_len
+    }
+
+    /// Returns `true` when the payload length is zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.valid_len == 0
+    }
+}
+
+/// Per-frame timing, transport, and depacketizer metadata extracted from `DECODE_UNIT`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoDecodeUnitMeta {
+    pub frame_number: i32,
+    pub receive_time_us: u64,
+    pub enqueue_time_us: u64,
+    pub presentation_time_us: u64,
+    /// Host capture+encode latency in 1/10 ms units (`DECODE_UNIT.frameHostProcessingLatency`).
+    pub host_processing_latency_100us: u16,
+    pub rtp_timestamp: u32,
+    pub hdr_active: bool,
+    pub colorspace: u8,
+    /// Number of additional frames still queued in `moonlight-common-c`'s decode unit queue.
+    pub pending_frames: u32,
+    /// `true` when validated by `moonlight-common-c`'s depacketizer (`validateDecodeUnitForPlayback`).
+    pub trusted_depacketizer: bool,
+}
+
+impl VideoDecodeUnitMeta {
+    fn from_ffi(du: &ffi::DecodeUnit, pending_frames: u32) -> Self {
+        Self {
+            frame_number: du.frame_number,
+            receive_time_us: du.receive_time_us,
+            enqueue_time_us: du.enqueue_time_us,
+            presentation_time_us: du.presentation_time_us,
+            host_processing_latency_100us: du.frame_host_processing_latency,
+            rtp_timestamp: du.rtp_timestamp,
+            hdr_active: du.hdr_active,
+            colorspace: du.colorspace,
+            pending_frames,
+            trusted_depacketizer: true,
+        }
+    }
+}
 
 /// Audio renderer capabilities advertised to `moonlight-common-c`.
 ///
@@ -452,6 +612,12 @@ impl From<ffi::RtpAudioStats> for RtpAudioStatsSnapshot {
 
 /// Sink receiving reassembled Annex-B video decode units from `moonlight-common-c`.
 pub trait VideoFrameSink: Send + Sync {
+    /// Selects whether this sink receives frames directly on `moonlight-common-c`'s UDP receive
+    /// thread (`DirectSubmit`, mobile passthrough) or via a dedicated Rust pull-decode thread
+    /// (`PullDecode`, desktop hardware decoders).
+    fn delivery_mode(&self) -> VideoDeliveryMode {
+        VideoDeliveryMode::DirectSubmit
+    }
     fn setup(&self, _info: VideoSetupInfo) -> i32 {
         0
     }
@@ -467,6 +633,22 @@ pub trait VideoFrameSink: Send + Sync {
         payload: &[u8],
         pts_us: u64,
     ) -> i32;
+    /// Delivers a zero-padded Annex-B access unit with full `DECODE_UNIT` timing metadata.
+    /// Defaults to forwarding `unit.as_slice()` to [`Self::submit_decode_unit`].
+    fn submit_decode_unit_padded(
+        &self,
+        video_format: i32,
+        frame_type: VideoFrameType,
+        unit: &PaddedAccessUnit,
+        meta: VideoDecodeUnitMeta,
+    ) -> i32 {
+        self.submit_decode_unit(
+            video_format,
+            frame_type,
+            unit.as_slice(),
+            meta.presentation_time_us,
+        )
+    }
 }
 
 /// Sink receiving Opus audio configuration and encoded Opus packets from `moonlight-common-c`.
@@ -494,11 +676,38 @@ pub trait ConnectionEventListener: Send + Sync {
 
 struct ActiveCallbacks {
     epoch: u64,
+    delivery_mode: VideoDeliveryMode,
     stopping: AtomicBool,
+    pull_stopping: AtomicBool,
+    pull_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     video_sink: Arc<dyn VideoFrameSink>,
     audio_sink: Option<Arc<dyn AudioSampleSink>>,
     listener: Option<Arc<dyn ConnectionEventListener>>,
     negotiated_video_format: AtomicI32,
+}
+
+impl ActiveCallbacks {
+    fn signal_pull_stop(&self) {
+        self.pull_stopping.store(true, Ordering::Release);
+        if self.delivery_mode == VideoDeliveryMode::PullDecode {
+            unsafe {
+                ffi::LiWakeWaitForVideoFrame();
+            }
+        }
+    }
+
+    fn join_pull_thread(&self) {
+        let handle = self
+            .pull_thread
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = handle {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 /// Synchronizes concurrent `Li*` FFI calls against `LiStopConnection()` teardown.
@@ -650,7 +859,8 @@ fn clear_active_callbacks_for_epoch(epoch: u64) {
 }
 
 thread_local! {
-    static FRAME_REASSEMBLY_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256 * 1024));
+    static FRAME_REASSEMBLY_BUF: RefCell<PaddedAccessUnit> =
+        RefCell::new(PaddedAccessUnit::with_capacity(256 * 1024));
 }
 
 /// Reassembles a `DECODE_UNIT`'s linked `LENTRY` buffer chain into a single contiguous
@@ -752,9 +962,13 @@ impl MoonlightSession {
         let session_epoch = next_session_epoch();
         let termination_cb = register_termination_slot(session_epoch);
 
+        let delivery_mode = video_sink.delivery_mode();
         let callbacks = Arc::new(ActiveCallbacks {
             epoch: session_epoch,
+            delivery_mode,
             stopping: AtomicBool::new(false),
+            pull_stopping: AtomicBool::new(false),
+            pull_thread: Mutex::new(None),
             video_sink,
             audio_sink: if config.audio_enabled {
                 audio_sink
@@ -806,8 +1020,13 @@ impl MoonlightSession {
         dr_callbacks.start = Some(cb_video_start);
         dr_callbacks.stop = Some(cb_video_stop);
         dr_callbacks.cleanup = Some(cb_video_cleanup);
-        dr_callbacks.submit_decode_unit = Some(cb_video_submit_decode_unit);
-        dr_callbacks.capabilities = VIDEO_RENDERER_CAPABILITIES;
+        // `Limelight.h`: Setting `CAPABILITY_PULL_RENDERER` while also providing
+        // `submitDecodeUnit` is disallowed.
+        dr_callbacks.submit_decode_unit = match delivery_mode {
+            VideoDeliveryMode::DirectSubmit => Some(cb_video_submit_decode_unit),
+            VideoDeliveryMode::PullDecode => None,
+        };
+        dr_callbacks.capabilities = delivery_mode.renderer_capabilities();
 
         ar_callbacks.init = Some(cb_audio_init);
         ar_callbacks.start = Some(cb_audio_start);
@@ -840,6 +1059,8 @@ impl MoonlightSession {
 
         if err != 0 {
             callbacks.stopping.store(true, Ordering::Release);
+            callbacks.signal_pull_stop();
+            callbacks.join_pull_thread();
             invalidate_termination_slot(session_epoch);
             clear_active_callbacks_for_epoch(session_epoch);
             release_session_slot();
@@ -1221,11 +1442,13 @@ impl MoonlightSession {
     pub fn stop(&self) {
         self.lifecycle.stop_with(|| {
             self.callbacks.stopping.store(true, Ordering::Release);
+            self.callbacks.signal_pull_stop();
             invalidate_termination_slot(self.epoch);
             unsafe {
                 ffi::LiInterruptConnection();
                 ffi::LiStopConnection();
             }
+            self.callbacks.join_pull_thread();
             clear_active_callbacks_for_epoch(self.epoch);
             release_session_slot();
         });
@@ -1413,10 +1636,236 @@ unsafe extern "C" fn cb_video_setup(
     .unwrap_or(-1)
 }
 
+/// RAII guard guaranteeing `LiCompleteVideoFrame` is invoked exactly once for every handle
+/// dequeued via `LiWaitForNextVideoFrame`, even if downstream code unwinds.
+struct VideoFrameHandleGuard {
+    handle: ffi::VideoFrameHandle,
+    status: c_int,
+    complete_fn: unsafe extern "C" fn(ffi::VideoFrameHandle, c_int),
+}
+
+impl VideoFrameHandleGuard {
+    #[inline]
+    fn new(handle: ffi::VideoFrameHandle) -> Self {
+        Self {
+            handle,
+            status: ffi::DR_NEED_IDR,
+            complete_fn: ffi::LiCompleteVideoFrame,
+        }
+    }
+
+    #[inline]
+    fn set_status(&mut self, status: c_int) {
+        self.status = status;
+    }
+}
+
+impl Drop for VideoFrameHandleGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = std::ptr::null_mut();
+            unsafe {
+                (self.complete_fn)(h, self.status);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct PullDecodeThreadPlatformGuard {
+    com_initialized: bool,
+    mmcss_handle: *mut c_void,
+    avrt_module: *mut c_void,
+    av_revert_fn: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
+}
+
+#[cfg(target_os = "windows")]
+impl PullDecodeThreadPlatformGuard {
+    fn enter() -> Self {
+        const COINIT_MULTITHREADED: u32 = 0x0;
+        const S_OK: i32 = 0;
+        const S_FALSE: i32 = 1;
+        const AVRT_PRIORITY_HIGH: i32 = 1;
+
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        }
+        extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+            fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        }
+
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+        let com_initialized = hr == S_OK || hr == S_FALSE;
+
+        let mut mmcss_handle = std::ptr::null_mut();
+        let mut avrt_module = std::ptr::null_mut();
+        let mut av_revert_fn: Option<unsafe extern "system" fn(*mut c_void) -> i32> = None;
+
+        unsafe {
+            let hmod = LoadLibraryA(c"avrt.dll".as_ptr());
+            if !hmod.is_null() {
+                let set_chars_ptr = GetProcAddress(hmod, c"AvSetMmThreadCharacteristicsW".as_ptr());
+                let set_prio_ptr = GetProcAddress(hmod, c"AvSetMmThreadPriority".as_ptr());
+                let revert_ptr = GetProcAddress(hmod, c"AvRevertMmThreadCharacteristics".as_ptr());
+
+                if !set_chars_ptr.is_null() && !revert_ptr.is_null() {
+                    let set_chars: unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void =
+                        std::mem::transmute(set_chars_ptr);
+                    let revert: unsafe extern "system" fn(*mut c_void) -> i32 =
+                        std::mem::transmute(revert_ptr);
+                    // UTF-16 "Playback\0"
+                    let task_name: [u16; 9] = [
+                        b'P' as u16,
+                        b'l' as u16,
+                        b'a' as u16,
+                        b'y' as u16,
+                        b'b' as u16,
+                        b'a' as u16,
+                        b'c' as u16,
+                        b'k' as u16,
+                        0,
+                    ];
+                    let mut task_idx: u32 = 0;
+                    let handle = set_chars(task_name.as_ptr(), &mut task_idx);
+                    if !handle.is_null() {
+                        if !set_prio_ptr.is_null() {
+                            let set_prio: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+                                std::mem::transmute(set_prio_ptr);
+                            let _ = set_prio(handle, AVRT_PRIORITY_HIGH);
+                        }
+                        mmcss_handle = handle;
+                        avrt_module = hmod;
+                        av_revert_fn = Some(revert);
+                    } else {
+                        let _ = FreeLibrary(hmod);
+                    }
+                } else {
+                    let _ = FreeLibrary(hmod);
+                }
+            }
+        }
+
+        Self {
+            com_initialized,
+            mmcss_handle,
+            avrt_module,
+            av_revert_fn,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PullDecodeThreadPlatformGuard {
+    fn drop(&mut self) {
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoUninitialize();
+        }
+        extern "system" {
+            fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        }
+        unsafe {
+            if !self.mmcss_handle.is_null() {
+                if let Some(revert) = self.av_revert_fn {
+                    let _ = revert(self.mmcss_handle);
+                }
+                self.mmcss_handle = std::ptr::null_mut();
+            }
+            if !self.avrt_module.is_null() {
+                let _ = FreeLibrary(self.avrt_module);
+                self.avrt_module = std::ptr::null_mut();
+            }
+            if self.com_initialized {
+                CoUninitialize();
+                self.com_initialized = false;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct PullDecodeThreadPlatformGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl PullDecodeThreadPlatformGuard {
+    fn enter() -> Self {
+        Self
+    }
+}
+
+fn run_pull_decode_loop(cbs: Arc<ActiveCallbacks>) {
+    let _platform_guard = PullDecodeThreadPlatformGuard::enter();
+    let mut padded_unit = PaddedAccessUnit::with_capacity(256 * 1024);
+
+    while !cbs.pull_stopping.load(Ordering::Acquire) {
+        let mut handle: ffi::VideoFrameHandle = std::ptr::null_mut();
+        let mut du_ptr: *mut ffi::DecodeUnit = std::ptr::null_mut();
+
+        let got_frame = unsafe { ffi::LiWaitForNextVideoFrame(&mut handle, &mut du_ptr) };
+        if !got_frame {
+            // `LiWaitForNextVideoFrame` has no timeout; returning `false` means the C queue was
+            // interrupted or user-woken during teardown. Exit immediately instead of busy-spinning.
+            break;
+        }
+
+        let mut guard = VideoFrameHandleGuard::new(handle);
+        if du_ptr.is_null() {
+            guard.set_status(ffi::DR_OK);
+            continue;
+        }
+
+        if cbs.pull_stopping.load(Ordering::Acquire) {
+            guard.set_status(ffi::DR_OK);
+            break;
+        }
+
+        let dr_status = catch_unwind(AssertUnwindSafe(|| {
+            let du = unsafe { &*du_ptr };
+            let video_format = cbs.negotiated_video_format.load(Ordering::Acquire);
+            let frame_type = VideoFrameType::from_ffi(du.frame_type);
+            let pending = unsafe { ffi::LiGetPendingVideoFrames().max(0) as u32 };
+            let meta = VideoDecodeUnitMeta::from_ffi(du, pending);
+            unsafe {
+                padded_unit.reassemble_from_decode_unit(du);
+            }
+            cbs.video_sink
+                .submit_decode_unit_padded(video_format, frame_type, &padded_unit, meta)
+        }))
+        .unwrap_or(ffi::DR_NEED_IDR);
+
+        guard.set_status(dr_status);
+    }
+}
+
 unsafe extern "C" fn cb_video_start() {
     let _ = catch_unwind(|| {
         if let Some(cbs) = get_active_callbacks() {
             cbs.video_sink.start();
+            if cbs.delivery_mode == VideoDeliveryMode::PullDecode
+                && !cbs.pull_stopping.load(Ordering::Acquire)
+            {
+                let cbs_thread = Arc::clone(&cbs);
+                match std::thread::Builder::new()
+                    .name("lp-video-decode".to_string())
+                    .spawn(move || run_pull_decode_loop(cbs_thread))
+                {
+                    Ok(handle) => {
+                        if let Ok(mut guard) = cbs.pull_thread.lock() {
+                            *guard = Some(handle);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "Failed to spawn dedicated Rust VideoDecodeThread for CAPABILITY_PULL_RENDERER"
+                        );
+                    }
+                }
+            }
         }
     });
 }
@@ -1424,6 +1873,9 @@ unsafe extern "C" fn cb_video_start() {
 unsafe extern "C" fn cb_video_stop() {
     let _ = catch_unwind(|| {
         if let Some(cbs) = get_active_callbacks() {
+            // Signal pull loop + wake `LiWaitForNextVideoFrame` BEFORE `stopVideoDepacketizer()`
+            // runs (`VideoStream.c:270-292`). Thread join happens strictly in `cb_video_cleanup()`.
+            cbs.signal_pull_stop();
             cbs.video_sink.stop();
         }
     });
@@ -1432,6 +1884,8 @@ unsafe extern "C" fn cb_video_stop() {
 unsafe extern "C" fn cb_video_cleanup() {
     let _ = catch_unwind(|| {
         if let Some(cbs) = get_active_callbacks() {
+            cbs.signal_pull_stop();
+            cbs.join_pull_thread();
             cbs.video_sink.cleanup();
         }
     });
@@ -1449,13 +1903,14 @@ unsafe extern "C" fn cb_video_submit_decode_unit(decode_unit: *mut ffi::DecodeUn
         let du = &*decode_unit;
         let video_format = cbs.negotiated_video_format.load(Ordering::Acquire);
         let frame_type = VideoFrameType::from_ffi(du.frame_type);
-        let pts_us = du.presentation_time_us;
+        let pending = ffi::LiGetPendingVideoFrames().max(0) as u32;
+        let meta = VideoDecodeUnitMeta::from_ffi(du, pending);
 
         FRAME_REASSEMBLY_BUF.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            reassemble_decode_unit_into(du, &mut buf);
+            let mut unit = cell.borrow_mut();
+            unit.reassemble_from_decode_unit(du);
             cbs.video_sink
-                .submit_decode_unit(video_format, frame_type, &buf, pts_us)
+                .submit_decode_unit_padded(video_format, frame_type, &unit, meta)
         })
     })
     .unwrap_or(ffi::DR_NEED_IDR)
@@ -1749,7 +2204,10 @@ mod tests {
         let term_cb1 = register_termination_slot(epoch1);
         let cbs1 = Arc::new(ActiveCallbacks {
             epoch: epoch1,
+            delivery_mode: VideoDeliveryMode::DirectSubmit,
             stopping: AtomicBool::new(false),
+            pull_stopping: AtomicBool::new(false),
+            pull_thread: Mutex::new(None),
             video_sink: Arc::new(NoopVideoSink),
             audio_sink: None,
             listener: Some(listener1.clone()),
@@ -1777,7 +2235,10 @@ mod tests {
         let term_cb2 = register_termination_slot(epoch2);
         let cbs2 = Arc::new(ActiveCallbacks {
             epoch: epoch2,
+            delivery_mode: VideoDeliveryMode::DirectSubmit,
             stopping: AtomicBool::new(false),
+            pull_stopping: AtomicBool::new(false),
+            pull_thread: Mutex::new(None),
             video_sink: Arc::new(NoopVideoSink),
             audio_sink: None,
             listener: Some(listener2.clone()),
@@ -1900,7 +2361,10 @@ mod tests {
     fn stopped_moonlight_session_rejects_all_ffi_calls_without_invoking_c() {
         let callbacks = Arc::new(ActiveCallbacks {
             epoch: 0,
+            delivery_mode: VideoDeliveryMode::DirectSubmit,
             stopping: AtomicBool::new(true),
+            pull_stopping: AtomicBool::new(true),
+            pull_thread: Mutex::new(None),
             video_sink: Arc::new(NoopVideoSink),
             audio_sink: None,
             listener: None,
@@ -2101,5 +2565,108 @@ mod tests {
             events[1].2,
             "Failed to decrypt audio packet (sequence number: 42)"
         );
+    }
+
+    #[test]
+    fn video_delivery_mode_capabilities_separate_direct_and_pull() {
+        let direct = VideoDeliveryMode::DirectSubmit.renderer_capabilities();
+        let pull = VideoDeliveryMode::PullDecode.renderer_capabilities();
+
+        assert_ne!(direct & ffi::CAPABILITY_DIRECT_SUBMIT, 0);
+        assert_eq!(direct & ffi::CAPABILITY_PULL_RENDERER, 0);
+        assert_eq!(pull & ffi::CAPABILITY_DIRECT_SUBMIT, 0);
+        assert_ne!(pull & ffi::CAPABILITY_PULL_RENDERER, 0);
+        // Both disable AVC RFI and enable HEVC + AV1 RFI.
+        assert_eq!(pull & ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC, 0);
+        assert_ne!(pull & ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, 0);
+        assert_ne!(pull & ffi::CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1, 0);
+    }
+
+    #[test]
+    fn padded_access_unit_reassembles_with_exact_zero_tail() {
+        let mut frag1 = [0x00u8, 0x00, 0x00, 0x01, 0x67, 0x42];
+        let mut frag2 = [0x00u8, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C];
+        let mut e2 = ffi::LEntry {
+            next: std::ptr::null_mut(),
+            data: frag2.as_mut_ptr() as *mut c_char,
+            length: frag2.len() as c_int,
+            buffer_type: ffi::BUFFER_TYPE_PPS,
+        };
+        let mut e1 = ffi::LEntry {
+            next: &mut e2,
+            data: frag1.as_mut_ptr() as *mut c_char,
+            length: frag1.len() as c_int,
+            buffer_type: ffi::BUFFER_TYPE_SPS,
+        };
+        let du = ffi::DecodeUnit {
+            frame_number: 7,
+            frame_type: ffi::FRAME_TYPE_IDR,
+            frame_host_processing_latency: 45,
+            receive_time_us: 1000,
+            enqueue_time_us: 1500,
+            presentation_time_us: 2000,
+            rtp_timestamp: 90000,
+            full_length: (frag1.len() + frag2.len()) as c_int,
+            buffer_list: &mut e1,
+            hdr_active: false,
+            colorspace: ffi::COLORSPACE_REC_709 as u8,
+        };
+
+        let mut unit = PaddedAccessUnit::with_capacity(4);
+        // Dirty existing storage to prove tail padding is always freshly zeroed.
+        unit.storage = vec![0xFFu8; 256];
+        let len = unsafe { unit.reassemble_from_decode_unit(&du) };
+        assert_eq!(len, frag1.len() + frag2.len());
+        assert_eq!(unit.valid_len(), len);
+        assert_eq!(
+            unit.as_slice(),
+            &[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C]
+        );
+        assert_eq!(
+            unit.as_padded_slice().len(),
+            len + AV_INPUT_BUFFER_PADDING_BYTES
+        );
+        assert!(unit.as_padded_slice()[len..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn video_frame_handle_guard_completes_once_including_on_unwind() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
+
+        static COMPLETE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_STATUS: AtomicI32 = AtomicI32::new(0);
+
+        unsafe extern "C" fn fake_complete(_h: ffi::VideoFrameHandle, status: c_int) {
+            COMPLETE_CALLS.fetch_add(1, Ordering::SeqCst);
+            LAST_STATUS.store(status, Ordering::SeqCst);
+        }
+
+        COMPLETE_CALLS.store(0, Ordering::SeqCst);
+        LAST_STATUS.store(0, Ordering::SeqCst);
+
+        // Normal DR_OK path.
+        {
+            let mut guard = VideoFrameHandleGuard {
+                handle: 0x1234usize as ffi::VideoFrameHandle,
+                status: ffi::DR_NEED_IDR,
+                complete_fn: fake_complete,
+            };
+            guard.set_status(ffi::DR_OK);
+        }
+        assert_eq!(COMPLETE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_STATUS.load(Ordering::SeqCst), ffi::DR_OK);
+
+        // Unwind path must still complete once with DR_NEED_IDR.
+        let panicked = catch_unwind(|| {
+            let _guard = VideoFrameHandleGuard {
+                handle: 0x5678usize as ffi::VideoFrameHandle,
+                status: ffi::DR_NEED_IDR,
+                complete_fn: fake_complete,
+            };
+            panic!("simulated decoder unwind");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(COMPLETE_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(LAST_STATUS.load(Ordering::SeqCst), ffi::DR_NEED_IDR);
     }
 }

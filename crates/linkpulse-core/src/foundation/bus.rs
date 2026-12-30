@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -15,7 +16,7 @@ use linkpulse_proto::{
 use rustls::ProtocolVersion;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
@@ -43,6 +44,98 @@ const HEADER_REVOKED: &str = "x-linkpulse-revoked";
 
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 const EVENT_BROADCAST_CAPACITY: usize = 128;
+
+/// Global concurrent connection cap for `:48191` TLS/H2 pairing & business bus listeners.
+pub(crate) const BUS_MAX_GLOBAL_CONNECTIONS: usize = 128;
+/// Per-source-IP concurrent connection cap for `:48191` listeners.
+pub(crate) const BUS_MAX_PER_IP_CONNECTIONS: usize = 16;
+/// Global concurrent connection cap for Relay endpoints & bridges.
+pub(crate) const RELAY_MAX_GLOBAL_CONNECTIONS: usize = 256;
+/// Per-source-IP concurrent connection cap for Relay endpoints & bridges.
+pub(crate) const RELAY_MAX_PER_IP_CONNECTIONS: usize = 32;
+/// Hard timeout for TLS 1.3 and HTTP/2 server-side handshakes (slowloris protection).
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Pre-spawn connection admission limiter enforcing a global semaphore cap and an RAII per-IP cap.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionAdmissionLimiter {
+    global: Arc<Semaphore>,
+    per_ip_limit: usize,
+    per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+/// RAII guard releasing both the global semaphore permit and per-IP counter entry on drop.
+#[derive(Debug)]
+pub(crate) struct ConnectionAdmissionGuard {
+    _global_permit: OwnedSemaphorePermit,
+    ip: IpAddr,
+    per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for ConnectionAdmissionGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .per_ip_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl ConnectionAdmissionLimiter {
+    pub(crate) fn new(global_limit: usize, per_ip_limit: usize) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(global_limit.max(1))),
+            per_ip_limit: per_ip_limit.max(1),
+            per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Synchronously tries to acquire both a global slot and a per-IP slot before spawning a task.
+    pub(crate) fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionAdmissionGuard> {
+        let global_permit = Arc::clone(&self.global).try_acquire_owned().ok()?;
+        let mut counts = self
+            .per_ip_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= self.per_ip_limit {
+            if *entry == 0 {
+                counts.remove(&ip);
+            }
+            return None;
+        }
+        *entry += 1;
+        Some(ConnectionAdmissionGuard {
+            _global_permit: global_permit,
+            ip,
+            per_ip_counts: Arc::clone(&self.per_ip_counts),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_for_ip(&self, ip: IpAddr) -> usize {
+        self.per_ip_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ip)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_ip_count(&self) -> usize {
+        self.per_ip_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
 
 /// Optional structured credential envelope serialized into `ControlMessage::AuthorizeSession::grant_token`
 /// when a controller needs to carry an [`AccountTrustAssertion`] alongside an optional `grant_token`
@@ -277,6 +370,10 @@ impl BusServer {
 
         let tls_acceptor = TlsAcceptor::from(rustls_cfg);
         let shared_loop = Arc::clone(&handle.state);
+        let admission = ConnectionAdmissionLimiter::new(
+            BUS_MAX_GLOBAL_CONNECTIONS,
+            BUS_MAX_PER_IP_CONNECTIONS,
+        );
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -292,10 +389,16 @@ impl BusServer {
                                 continue;
                             }
                         };
+                        let Some(admission_guard) = admission.try_acquire(peer_addr.ip()) else {
+                            tracing::warn!(%peer_addr, "BusServer connection rejected by global/per-IP admission limit");
+                            drop(tcp_stream);
+                            continue;
+                        };
                         let _ = tcp_stream.set_nodelay(true);
                         let acceptor = tls_acceptor.clone();
                         let state = Arc::clone(&shared_loop);
                         tokio::spawn(async move {
+                            let _admission_guard = admission_guard;
                             if let Err(err) = serve_tls_h2_connection(acceptor, tcp_stream, peer_addr, state).await {
                                 tracing::debug!(%peer_addr, error = %err, "BusServer connection closed");
                             }
@@ -1131,11 +1234,15 @@ where
     let tls_peer_spki = extract_peer_spki_sha256(server_conn)?;
 
     let max_streams = state.scheduler.config().max_concurrent_streams as u32;
-    let mut h2_conn = h2::server::Builder::new()
-        .max_concurrent_streams(max_streams)
-        .handshake::<_, Bytes>(tls_stream)
-        .await
-        .map_err(|err| FoundationError::Transport(format!("HTTP/2 服务端握手失败: {err}")))?;
+    let mut h2_conn = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        h2::server::Builder::new()
+            .max_concurrent_streams(max_streams)
+            .handshake::<_, Bytes>(tls_stream),
+    )
+    .await
+    .map_err(|_| FoundationError::Transport("HTTP/2 服务端握手超时".to_string()))?
+    .map_err(|err| FoundationError::Transport(format!("HTTP/2 服务端握手失败: {err}")))?;
 
     let mut cleanup_guard: Option<ConnectionCleanupGuard> = None;
     if let Some(ref spki) = tls_peer_spki {
@@ -1227,9 +1334,9 @@ async fn serve_tls_h2_connection(
     peer_addr: SocketAddr,
     state: Arc<BusServerState>,
 ) -> Result<(), FoundationError> {
-    let tls_stream = acceptor
-        .accept(tcp_stream)
+    let tls_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream))
         .await
+        .map_err(|_| FoundationError::Transport("TLS 1.3 服务端握手超时".to_string()))?
         .map_err(|err| FoundationError::Transport(format!("TLS 1.3 服务端握手失败: {err}")))?;
 
     let (_, server_conn) = tls_stream.get_ref();
@@ -1242,11 +1349,15 @@ async fn serve_tls_h2_connection(
     }
 
     let max_streams = state.scheduler.config().max_concurrent_streams as u32;
-    let mut h2_conn = h2::server::Builder::new()
-        .max_concurrent_streams(max_streams)
-        .handshake::<_, Bytes>(tls_stream)
-        .await
-        .map_err(|err| FoundationError::Transport(format!("HTTP/2 服务端握手失败: {err}")))?;
+    let mut h2_conn = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        h2::server::Builder::new()
+            .max_concurrent_streams(max_streams)
+            .handshake::<_, Bytes>(tls_stream),
+    )
+    .await
+    .map_err(|_| FoundationError::Transport("HTTP/2 服务端握手超时".to_string()))?
+    .map_err(|err| FoundationError::Transport(format!("HTTP/2 服务端握手失败: {err}")))?;
 
     let (session, mut event_rx) = ConnectionSession::new(tls_peer_spki.clone());
     if let Some(ref spki) = tls_peer_spki {
@@ -2672,5 +2783,49 @@ fn format_host_port(host: &str, port: u16) -> String {
         format!("[{trimmed}]:{port}")
     } else {
         format!("{trimmed}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn connection_admission_limiter_enforces_global_and_per_ip_caps_with_raii_cleanup() {
+        let limiter = ConnectionAdmissionLimiter::new(3, 2);
+        let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        let g1 = limiter.try_acquire(ip1).expect("ip1 #1");
+        let g2 = limiter.try_acquire(ip1).expect("ip1 #2");
+        assert!(
+            limiter.try_acquire(ip1).is_none(),
+            "per-IP cap must reject 3rd connection from ip1"
+        );
+        assert_eq!(limiter.active_for_ip(ip1), 2);
+
+        let g3 = limiter.try_acquire(ip2).expect("ip2 #1 fills global cap 3");
+        assert!(
+            limiter.try_acquire(ip2).is_none(),
+            "global cap must reject 4th connection across all IPs"
+        );
+
+        drop(g1);
+        assert_eq!(limiter.active_for_ip(ip1), 1);
+        let g4 = limiter.try_acquire(ip2).expect("ip2 #2 after ip1 release");
+        assert_eq!(limiter.active_for_ip(ip2), 2);
+
+        drop(g2);
+        drop(g3);
+        drop(g4);
+        assert_eq!(limiter.active_for_ip(ip1), 0);
+        assert_eq!(limiter.active_for_ip(ip2), 0);
+        assert_eq!(
+            limiter.tracked_ip_count(),
+            0,
+            "per-IP map must prune zero entries on RAII drop"
+        );
     }
 }

@@ -1270,6 +1270,16 @@ impl Win32InputManager {
         }
     }
 
+    /// Clears all global low-level hook key-up suppression flags atomically so session teardown
+    /// or unhooking never leaks suppressed `Q`/`M`/`Z`/`F`/`G` key-up states into later sessions.
+    fn reset_all_hook_suppress_flags() {
+        HOOK_SUPPRESS_Q_UP.store(false, Ordering::Release);
+        HOOK_SUPPRESS_M_UP.store(false, Ordering::Release);
+        HOOK_SUPPRESS_Z_UP.store(false, Ordering::Release);
+        HOOK_SUPPRESS_F_UP.store(false, Ordering::Release);
+        HOOK_SUPPRESS_G_UP.store(false, Ordering::Release);
+    }
+
     /// Releases mouse lock, tears down `WH_KEYBOARD_LL`, and flushes `KEY_UP` for every held key.
     pub(crate) fn release_all_and_unhook<F>(&mut self, mut emit: F)
     where
@@ -1277,9 +1287,7 @@ impl Win32InputManager {
     {
         self.set_mouse_lock(false);
         self.sync_keyboard_hook(false);
-        HOOK_SUPPRESS_Q_UP.store(false, Ordering::Release);
-        HOOK_SUPPRESS_M_UP.store(false, Ordering::Release);
-        HOOK_SUPPRESS_Z_UP.store(false, Ordering::Release);
+        Self::reset_all_hook_suppress_flags();
         self.key_tracker.clear_suppressed_ups();
         for ev in self.key_tracker.release_all_pressed() {
             emit(ev);
@@ -1291,9 +1299,7 @@ impl Drop for Win32InputManager {
     fn drop(&mut self) {
         self.set_mouse_lock(false);
         self.sync_keyboard_hook(false);
-        HOOK_SUPPRESS_Q_UP.store(false, Ordering::Release);
-        HOOK_SUPPRESS_M_UP.store(false, Ordering::Release);
-        HOOK_SUPPRESS_Z_UP.store(false, Ordering::Release);
+        Self::reset_all_hook_suppress_flags();
         if HOOK_TARGET_HWND.load(Ordering::Acquire) == self.hwnd.0 as isize {
             HOOK_TARGET_HWND.store(0, Ordering::Release);
         }
@@ -1305,4 +1311,32 @@ impl Drop for Win32InputManager {
 pub fn normalize_wheel_delta(raw_delta: i16) -> i16 {
     let _ = WHEEL_DELTA;
     raw_delta
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_all_hook_suppress_flags_clears_all_five_q_m_z_f_g() {
+        HOOK_SUPPRESS_Q_UP.store(true, Ordering::Release);
+        HOOK_SUPPRESS_M_UP.store(true, Ordering::Release);
+        HOOK_SUPPRESS_Z_UP.store(true, Ordering::Release);
+        HOOK_SUPPRESS_F_UP.store(true, Ordering::Release);
+        HOOK_SUPPRESS_G_UP.store(true, Ordering::Release);
+
+        let mut mgr = Win32InputManager::new(HWND::default());
+        mgr.release_all_and_unhook(|_| {});
+        assert!(!HOOK_SUPPRESS_Q_UP.load(Ordering::Acquire));
+        assert!(!HOOK_SUPPRESS_M_UP.load(Ordering::Acquire));
+        assert!(!HOOK_SUPPRESS_Z_UP.load(Ordering::Acquire));
+        assert!(!HOOK_SUPPRESS_F_UP.load(Ordering::Acquire));
+        assert!(!HOOK_SUPPRESS_G_UP.load(Ordering::Acquire));
+
+        HOOK_SUPPRESS_F_UP.store(true, Ordering::Release);
+        HOOK_SUPPRESS_G_UP.store(true, Ordering::Release);
+        drop(mgr);
+        assert!(!HOOK_SUPPRESS_F_UP.load(Ordering::Acquire));
+        assert!(!HOOK_SUPPRESS_G_UP.load(Ordering::Acquire));
+    }
 }

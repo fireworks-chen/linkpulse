@@ -49,7 +49,7 @@ import {
   type DesktopBridge,
   type EngineEventHandlers,
 } from "../lib/tauriBridge";
-import { buildSessionRequest } from "../lib/streamNegotiation";
+import { buildSessionRequest, negotiateStreamConfig } from "../lib/streamNegotiation";
 import {
   DEFAULT_TOOL_CAPABILITIES,
   SESSION_PERMISSION_CONTROL_ONLY,
@@ -79,6 +79,7 @@ import {
   useDesktopSelector,
   useDesktopStore,
 } from "./store";
+import { deriveTargetHostCapabilities, resolveTargetSessionGrant } from "./OsIcon";
 
 function makeHostCaps(overrides: Partial<HostCapabilities> = {}): HostCapabilities {
   return {
@@ -472,6 +473,110 @@ describe("capabilitiesGate (HostCapabilities + SessionGrant)", () => {
     const fallbackGates = capabilitiesGate(controllerOnly, null, { nowMs: fixedNowMs });
     expect(fallbackGates.remoteDesktop.enabled).toBe(false);
     expect(fallbackGates.viewOnly.enabled).toBe(false);
+  });
+
+  it("separates :48191 host bus capability from authorization, ignores probe_port, and unlocks paired LAN hosts", () => {
+    const emptyStore = createDesktopStore({ bridge: createMockBridge().bridge }).getSnapshot();
+
+    // 1. Legacy probe_port alone NEVER fabricates :48191 bus capability.
+    const probeOnlyDevice: DeviceInfo = {
+      device_id: "legacy-probe-only",
+      name: "Legacy Probe",
+      os: "windows",
+      os_version: "Windows 11",
+      status: "online",
+      latency_ms: 4,
+      connection_label: "4ms",
+      display_label: "1080P 60Hz",
+      codec_label: "HEVC",
+      capabilities: {
+        os: "windows",
+        max_resolution: "1920x1080",
+        max_fps: 60,
+        codecs: ["hevc"],
+        chroma_444: false,
+        virtual_display: true,
+      },
+      candidates: [],
+      allow_remote: true,
+      probe_port: 47990,
+      lan_ctrl_port: null,
+      host_capabilities: null,
+      is_trusted: true,
+    };
+    const probeCaps = deriveTargetHostCapabilities(probeOnlyDevice, emptyStore);
+    expect(probeCaps?.tools?.bus_tls_h2).toBe(false);
+    expect(resolveTargetSessionGrant(probeOnlyDevice, emptyStore)).toBeNull();
+
+    // 2. Unpaired LAN host with :48191 port advertises bus capability, while staying fail-closed
+    //    on authorization (reason says authorization missing, NOT ":48191 bus disabled").
+    const unpairedLanDevice: DeviceInfo = {
+      ...probeOnlyDevice,
+      device_id: "unpaired-lan-host",
+      lan_ctrl_port: 48191,
+      is_trusted: false,
+    };
+    const unpairedCaps = deriveTargetHostCapabilities(unpairedLanDevice, emptyStore);
+    expect(unpairedCaps?.tools?.bus_tls_h2).toBe(true);
+    const unpairedGrant = resolveTargetSessionGrant(unpairedLanDevice, emptyStore);
+    expect(unpairedGrant).toBeNull();
+    const unpairedGates = capabilitiesGate(unpairedCaps, unpairedGrant, { nowMs: fixedNowMs });
+    expect(unpairedGates.fileTransfer.enabled).toBe(false);
+    expect(unpairedGates.fileTransfer.reason).not.toContain("未启用 :48191");
+    expect(unpairedGates.fileTransfer.reason).toContain("尚未获得");
+    expect(unpairedGates.terminal.enabled).toBe(false);
+    expect(unpairedGates.terminal.reason).not.toContain("未启用 :48191");
+
+    // 3. Paired LAN trusted host unlocks :48191 tools without a cloud Control Server activeGrant.
+    const pairedLanDevice: DeviceInfo = {
+      ...unpairedLanDevice,
+      device_id: "paired-lan-host",
+      is_trusted: true,
+      trust_origin: "lan_interactive",
+      host_capabilities: makeHostCaps({ lan_ctrl_port: 48191 }),
+    };
+    const pairedCaps = deriveTargetHostCapabilities(pairedLanDevice, emptyStore);
+    const pairedGrant = resolveTargetSessionGrant(pairedLanDevice, emptyStore);
+    expect(pairedGrant).not.toBeNull();
+    const pairedGates = capabilitiesGate(pairedCaps, pairedGrant, { nowMs: fixedNowMs });
+    expect(pairedGates.fileTransfer.enabled).toBe(true);
+    expect(pairedGates.terminal.enabled).toBe(true);
+    expect(pairedGates.portMapping.enabled).toBe(true);
+  });
+
+  it("clamps negotiated stream width/height against targetDevice.capabilities.max_resolution", () => {
+    const macTarget: DeviceInfo = {
+      device_id: "mac-studio",
+      name: "Mac Studio",
+      os: "macos",
+      os_version: "macOS 15",
+      status: "online",
+      latency_ms: 3,
+      connection_label: "LAN",
+      display_label: "2560×1600 60Hz",
+      codec_label: "HEVC",
+      capabilities: {
+        os: "macos",
+        max_resolution: "2560x1600",
+        max_fps: 60,
+        codecs: ["hevc", "h264"],
+        chroma_444: false,
+        virtual_display: false,
+      },
+      candidates: [],
+      allow_remote: true,
+    };
+
+    const negotiated = negotiateStreamConfig("original", macTarget, {
+      logicalWidth: 3840,
+      logicalHeight: 2160,
+      devicePixelRatio: 1,
+    });
+    expect(negotiated.width).toBeLessThanOrEqual(2560);
+    expect(negotiated.height).toBeLessThanOrEqual(1600);
+    expect(negotiated.width).toBe(2560);
+    expect(negotiated.height).toBe(1440);
+    expect(negotiated.fps).toBe(60);
   });
 });
 

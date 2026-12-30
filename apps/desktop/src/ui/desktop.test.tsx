@@ -1124,6 +1124,23 @@ describe("6 restored admin surfaces & SendFloat.tsx exports and render contracts
     expect(panelHtml).toContain("撤权安全隔离已触发");
     expect(panelHtml).toContain("48189");
     expect(typeof DiagnosticBanner).toBe("function");
+
+    // Non-blocking Low Power Mode advisory surfaces when `low_power_mode_enabled` is true.
+    const lpmUi = makeUiContext({
+      hostStatusState: makeHostStatus({
+        degradation: null,
+        missing_permissions: [],
+        low_power_mode_enabled: true,
+      }),
+    });
+    const lpmBannerHtml = renderWithProviders(
+      createElement(HostDegradationBanner, { onOpenSecuritySettings: vi.fn() }),
+      lpmUi
+    );
+    expect(lpmBannerHtml).toContain("host-low-power-mode-banner");
+    expect(lpmBannerHtml).toContain("系统已开启低电量模式");
+    const lpmPanelHtml = renderWithProviders(createElement(HostDiagnosticsPanel), lpmUi);
+    expect(lpmPanelHtml).toContain("host-low-power-mode-advisory");
   });
 
   it("② macOS TCC 4-permission guide card renders P1 → P0 guidance and all 4 permissions", () => {

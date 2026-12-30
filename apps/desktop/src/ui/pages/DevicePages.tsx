@@ -50,6 +50,7 @@ import {
   formatTrustOrigin,
   isHostControllerOnly,
   OsTile,
+  resolveTargetSessionGrant,
   selectHostControlledSummary,
   Segment,
   Sheet,
@@ -191,8 +192,10 @@ export function DeviceDetailPage({ device: d, nav }: DetailProps) {
     () => deriveTargetHostCapabilities(rawDevice, store, hostStatus),
     [rawDevice, store, hostStatus]
   );
-  const targetGrant =
-    d && store.activeGrant?.target_device_id === d.id ? store.activeGrant : null;
+  const targetGrant = useMemo(
+    () => resolveTargetSessionGrant(rawDevice, store),
+    [rawDevice, store]
+  );
   const gates = useMemo(
     () => capabilitiesGate(targetCaps, targetGrant),
     [targetCaps, targetGrant]

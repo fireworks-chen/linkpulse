@@ -39,6 +39,7 @@ import { DeviceOsIcon } from "../components/BrandMark";
 import { copyTextToClipboard } from "../lib/streamNegotiation";
 import {
   DEFAULT_TOOL_CAPABILITIES,
+  TOOL_PERMISSION_ALL,
   type AssistCodeMode,
   type AssistCodeTicket,
   type AssistDeviceIdentity,
@@ -72,7 +73,7 @@ import {
   type WakeDeviceResponse,
 } from "../types";
 import { capabilitiesGate, desktopStore, useDesktopStore } from "./store";
-import type { DesktopStoreSnapshot, MockOs, Quality } from "./types";
+import type { DesktopStoreSnapshot, MockOs, Quality, SessionGrantLike } from "./types";
 
 export function Mark({
   size = 22,
@@ -681,16 +682,17 @@ function parseResolutionPair(raw: string | undefined): [number, number] {
 }
 
 /**
- * Derives truthful `HostCapabilities` for `capabilitiesGate(hostCaps, grant)`.
+ * Derives truthful **host capability** (`HostCapabilities`) for `capabilitiesGate(hostCaps, grant)`
+ * strictly separated from authorization (`SessionGrant`):
  * - Local host (`is_self`) reads directly from real `hostRuntimeStatus.capabilities`.
- * - Remote devices stay strictly fail-closed for `:48191` tools unless an active
- *   `SessionGrant` authorizes them over a bus-capable target.
+ * - Remote devices prefer live `/lp/v1/info` `device.host_capabilities`, falling back to
+ *   authenticated `device.lan_ctrl_port` / `trustedHost.lan_ctrl_port` (NEVER `device.probe_port`).
  */
 export function deriveTargetHostCapabilities(
   device: DeviceInfo | null | undefined,
   store: DesktopStoreSnapshot,
   hostStatusOverride?: HostRuntimeStatus | null,
-  grantOverride?: SessionGrant | null
+  _grantOverride?: SessionGrant | null
 ): HostCapabilities | null {
   if (!device) return null;
   if (device.is_self) {
@@ -698,11 +700,34 @@ export function deriveTargetHostCapabilities(
   }
 
   const trustedHost = store.trustedHosts.find((h) => h.device_id === device.device_id);
-  const candidateGrant = grantOverride !== undefined ? grantOverride : store.activeGrant;
-  const matchingGrant =
-    candidateGrant?.target_device_id === device.device_id ? candidateGrant : null;
   const activeOnTarget =
     store.activeSession?.target_device_id === device.device_id ? store.activeSession : null;
+
+  const liveCaps = device.host_capabilities ?? null;
+  const resolvedLanCtrlPort =
+    (liveCaps?.lan_ctrl_port && liveCaps.lan_ctrl_port > 0 ? liveCaps.lan_ctrl_port : null) ??
+    (device.lan_ctrl_port && device.lan_ctrl_port > 0 ? device.lan_ctrl_port : null) ??
+    (trustedHost?.lan_ctrl_port && trustedHost.lan_ctrl_port > 0
+      ? trustedHost.lan_ctrl_port
+      : null) ??
+    0;
+
+  if (liveCaps) {
+    const liveTools: ToolCapabilities = liveCaps.tools
+      ? { ...DEFAULT_TOOL_CAPABILITIES, ...liveCaps.tools }
+      : { ...DEFAULT_TOOL_CAPABILITIES };
+    return {
+      ...liveCaps,
+      support_level:
+        device.allow_remote === false
+          ? "controller_only_fallback"
+          : activeOnTarget?.view_only && liveCaps.support_level === "full_host"
+            ? "view_only_host"
+            : liveCaps.support_level,
+      lan_ctrl_port: resolvedLanCtrlPort,
+      tools: liveTools,
+    };
+  }
 
   const supportLevel: HostSupportLevel =
     device.allow_remote === false
@@ -712,26 +737,20 @@ export function deriveTargetHostCapabilities(
         : "full_host";
 
   const [maxWidth, maxHeight] = parseResolutionPair(device.capabilities?.max_resolution);
-  const hasBusPort = Boolean(trustedHost?.lan_ctrl_port || device.probe_port);
-  const grantTools = matchingGrant?.allowed_permissions.tools;
+  const hasLiveBus = resolvedLanCtrlPort > 0;
 
-  // Never fabricate unopened `:48191` tools when no grant/bus exists.
-  const tools: ToolCapabilities =
-    hasBusPort && matchingGrant && grantTools
-      ? {
-          bus_tls_h2: true,
-          terminal: Boolean(grantTools.terminal),
-          port_mapping: Boolean(grantTools.port_mapping),
-          clipboard_text: Boolean(grantTools.clipboard_read || grantTools.clipboard_write),
-          clipboard_files: Boolean(
-            (grantTools.clipboard_read || grantTools.clipboard_write) &&
-              (grantTools.file_upload || grantTools.file_download)
-          ),
-          file_transfer: Boolean(grantTools.file_upload || grantTools.file_download),
-          drag_drop: Boolean(grantTools.file_upload),
-          host_send_float: Boolean(grantTools.file_download),
-        }
-      : { ...DEFAULT_TOOL_CAPABILITIES };
+  const tools: ToolCapabilities = hasLiveBus
+    ? {
+        bus_tls_h2: true,
+        terminal: true,
+        port_mapping: true,
+        clipboard_text: true,
+        clipboard_files: true,
+        file_transfer: true,
+        drag_drop: true,
+        host_send_float: true,
+      }
+    : { ...DEFAULT_TOOL_CAPABILITIES };
 
   return {
     contract_version: 1,
@@ -761,9 +780,63 @@ export function deriveTargetHostCapabilities(
     max_fps: device.capabilities?.max_fps ?? 60,
     stream_http_port: device.apollo_http_port ?? trustedHost?.stream_http_port ?? 48189,
     stream_https_port: device.apollo_https_port ?? trustedHost?.stream_https_port ?? 48184,
-    lan_ctrl_port: trustedHost?.lan_ctrl_port ?? 48191,
+    lan_ctrl_port: resolvedLanCtrlPort,
     rtsp_port: 48210,
     tools,
+  };
+}
+
+/**
+ * Resolves the effective authorization grant for UI gating, separating **host capability**
+ * from **authorization**:
+ * - Uses explicit `grantOverride` or matching `store.activeGrant` when present.
+ * - For paired/trusted LAN hosts (which authenticate over mTLS `:48191` without a cloud
+ *   `SessionGrant`), supplies a local LAN paired-host authorization scope so `:48191` tools
+ *   unlock in the UI (the host's `SessionAuthority` still enforces persisted `TrustStore` caps).
+ * - Returns `null` for unpaired hosts so `capabilitiesGate(caps, null)` remains strictly fail-closed.
+ */
+export function resolveTargetSessionGrant(
+  device: DeviceInfo | null | undefined,
+  store: DesktopStoreSnapshot,
+  grantOverride?: (SessionGrantLike & { target_device_id?: string }) | null
+): SessionGrantLike | null {
+  if (!device) return null;
+  if (grantOverride !== undefined) {
+    if (!grantOverride) return null;
+    return !grantOverride.target_device_id || grantOverride.target_device_id === device.device_id
+      ? grantOverride
+      : null;
+  }
+  if (store.activeGrant?.target_device_id === device.device_id) {
+    return store.activeGrant;
+  }
+  if (device.is_self || device.allow_remote === false) {
+    return null;
+  }
+  const trustedHost = store.trustedHosts.find((h) => h.device_id === device.device_id);
+  const isPairedTrustedHost = Boolean(device.is_trusted || trustedHost);
+  if (!isPairedTrustedHost) {
+    return null;
+  }
+  const hasBus = Boolean(
+    device.host_capabilities?.tools?.bus_tls_h2 ||
+      (device.host_capabilities?.lan_ctrl_port ?? 0) > 0 ||
+      (device.lan_ctrl_port ?? 0) > 0 ||
+      (trustedHost?.lan_ctrl_port ?? 0) > 0
+  );
+  if (!hasBus) {
+    return null;
+  }
+  const activeOnTarget =
+    store.activeSession?.target_device_id === device.device_id ? store.activeSession : null;
+  return {
+    expires_at: "",
+    revoked: false,
+    allowed_permissions: {
+      view: true,
+      input: !activeOnTarget?.view_only,
+      tools: { ...TOOL_PERMISSION_ALL },
+    },
   };
 }
 
@@ -869,9 +942,10 @@ export function HostDegradationBanner({
   const hostStatus = ui.hostStatusState ?? store.hostRuntimeStatus;
   const degradation = degradationInfo(hostStatus?.degradation);
   const missingPerms = hostStatus?.missing_permissions ?? [];
+  const lowPowerModeEnabled = Boolean(hostStatus?.low_power_mode_enabled);
   const topAlertNotice = store.notices.find((n) => n.tone === "error" || n.tone === "warning");
 
-  if (!degradation && missingPerms.length === 0 && !topAlertNotice) {
+  if (!degradation && missingPerms.length === 0 && !lowPowerModeEnabled && !topAlertNotice) {
     return null;
   }
 
@@ -953,6 +1027,27 @@ export function HostDegradationBanner({
         </div>
       )}
 
+      {lowPowerModeEnabled && (
+        <div
+          role="status"
+          data-testid="host-low-power-mode-banner"
+          className="rounded-[18px] border px-5 py-3.5 flex flex-col gap-1.5"
+          style={{
+            borderColor: "var(--lp-hairline)",
+            background: "var(--lp-canvas)",
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <AlertTriangle size={16} style={{ color: "var(--blue)" }} className="shrink-0" />
+            <b className="truncate">系统已开启低电量模式</b>
+            <Badge variant="secondary">性能提示</Badge>
+          </div>
+          <p className="meta leading-relaxed">
+            当前主机启用了低电量模式，系统可能会限制硬件编码与屏幕采集调度频率。此提示不会阻止远程连接，建议在系统「电池」设置中关闭低电量模式以获得最佳流畅度。
+          </p>
+        </div>
+      )}
+
       {topAlertNotice && (
         <div
           role={topAlertNotice.tone === "error" ? "alert" : "status"}
@@ -1010,8 +1105,7 @@ export function ActiveNativeSessionBar() {
     targetRaw?.name ||
     session.target_device_id;
   const targetCaps = deriveTargetHostCapabilities(targetRaw, store, ui.hostStatusState);
-  const targetGrant =
-    store.activeGrant?.target_device_id === session.target_device_id ? store.activeGrant : null;
+  const targetGrant = resolveTargetSessionGrant(targetRaw, store);
   const gates = capabilitiesGate(targetCaps, targetGrant);
 
   const backendLabel =
@@ -1221,6 +1315,23 @@ export function HostDiagnosticsPanel() {
           >
             <b className={degradation.tone === "error" ? "error" : ""}>{degradation.title}</b>
             <p className="meta leading-relaxed">{degradation.message}</p>
+          </div>
+        )}
+
+        {hostStatus?.low_power_mode_enabled && (
+          <div
+            role="status"
+            data-testid="host-low-power-mode-advisory"
+            className="rounded-lg border px-3 py-2.5 flex flex-col gap-1"
+            style={{
+              borderColor: "color-mix(in srgb, var(--blue) 30%, var(--line))",
+              background: "var(--tint)",
+            }}
+          >
+            <b>低电量模式性能提示</b>
+            <p className="meta leading-relaxed">
+              主机当前处于低电量模式，可能影响高帧率串流调度，但不阻止远程连接。
+            </p>
           </div>
         )}
 

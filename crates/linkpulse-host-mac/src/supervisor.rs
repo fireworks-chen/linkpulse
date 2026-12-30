@@ -156,6 +156,8 @@ pub struct EngineHealthResponse {
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
+    pub engine_git_rev: Option<String>,
+    #[serde(default)]
     pub active_sessions: u32,
     #[serde(default)]
     pub view_only_enforced: bool,
@@ -167,6 +169,20 @@ pub struct EngineHealthResponse {
     pub audio_degraded: bool,
     #[serde(default)]
     pub spki_sha256: Option<String>,
+    #[serde(default)]
+    pub capture_fps: Option<f64>,
+    #[serde(default)]
+    pub duplicate_fps: Option<f64>,
+    #[serde(default)]
+    pub vt_drop_count: Option<u64>,
+    #[serde(default)]
+    pub enobufs_drop_count: Option<u64>,
+    #[serde(default)]
+    pub capture_age_ms: Option<f64>,
+    #[serde(default)]
+    pub encode_ms: Option<f64>,
+    #[serde(default)]
+    pub pacer_ms: Option<f64>,
 }
 
 impl EngineHealthResponse {
@@ -865,21 +881,29 @@ impl ProcessEngineSpawner {
         });
 
         // Verify the engine actually accepted our stdin / 0600 file token by probing
-        // `/internal/health`. If it responds with 401/403, the external binary does not support
-        // hardened non-env token handoff — fail closed with EngineUpgradeRequired.
+        // `/internal/health`. Fail closed on ANY startup probe error: 401/403 maps to
+        // EngineUpgradeRequired, and any transport/5xx/timeout error tears down the child
+        // process cleanly instead of falsely reporting the engine as healthy.
         let probe_client = LoopbackEngineClient::new(handshake.port, token.to_string(), None)?;
         if let Err(err) = probe_client.health().await {
             let err_msg = err.to_string();
+            drop(stdin_keepalive);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             if err_msg.contains("loopback auth rejected") {
-                drop(stdin_keepalive);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
                 tracing::error!(
                     reason = %err_msg,
                     "linkpulse-mac-engine rejected hardened stdin/0600 token on /internal/health; env token fallback is forbidden"
                 );
                 return Err(engine_upgrade_required_error(err_msg));
             }
+            tracing::error!(
+                reason = %err_msg,
+                "linkpulse-mac-engine failed startup /internal/health verification; stopping child fail-closed"
+            );
+            return Err(HostControlError::Unavailable(format!(
+                "linkpulse-mac-engine startup /internal/health probe failed: {err_msg}"
+            )));
         }
 
         tracing::info!(
@@ -1564,5 +1588,86 @@ mod tests {
             .verify_client_permission("c-direct", vo)
             .await
             .expect("verify direct array"));
+    }
+
+    #[test]
+    fn engine_health_response_parses_extended_macos_telemetry_and_legacy_payloads() {
+        let extended = r#"{
+            "ok": true,
+            "engine_git_rev": "b945811",
+            "active_sessions": 1,
+            "view_only_enforced": false,
+            "last_sc_error_code": 0,
+            "audio_state": "running",
+            "audio_degraded": false,
+            "spki_sha256": "spki-abc",
+            "capture_fps": 59.8,
+            "duplicate_fps": 0.2,
+            "vt_drop_count": 0,
+            "enobufs_drop_count": 2,
+            "capture_age_ms": 3.4,
+            "encode_ms": 4.1,
+            "pacer_ms": 1.8
+        }"#;
+        let parsed: EngineHealthResponse =
+            serde_json::from_str(extended).expect("parse extended health");
+        assert_eq!(parsed.engine_git_rev.as_deref(), Some("b945811"));
+        assert_eq!(parsed.capture_fps, Some(59.8));
+        assert_eq!(parsed.duplicate_fps, Some(0.2));
+        assert_eq!(parsed.vt_drop_count, Some(0));
+        assert_eq!(parsed.enobufs_drop_count, Some(2));
+        assert_eq!(parsed.capture_age_ms, Some(3.4));
+        assert_eq!(parsed.encode_ms, Some(4.1));
+        assert_eq!(parsed.pacer_ms, Some(1.8));
+
+        let legacy = r#"{"ok": true, "active_sessions": 0}"#;
+        let legacy_parsed: EngineHealthResponse =
+            serde_json::from_str(legacy).expect("parse legacy health");
+        assert!(legacy_parsed.ok);
+        assert_eq!(legacy_parsed.engine_git_rev, None);
+        assert_eq!(legacy_parsed.capture_fps, None);
+        assert_eq!(legacy_parsed.enobufs_drop_count, None);
+    }
+
+    #[tokio::test]
+    async fn process_spawner_fails_closed_when_startup_health_probe_returns_500() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 500 listener");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let app = Router::new()
+                .route("/internal/health", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("lp-mac-500-health-{}", Uuid::new_v4()));
+        let win_script = format!(
+            "@echo off\r\necho LINKPULSE_CORE_READY {{\"port\":{port},\"pid\":1234,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-test\"}}\r\nping -n 6 127.0.0.1 >nul\r\n",
+        );
+        let unix_script = format!(
+            "#!/bin/sh\necho 'LINKPULSE_CORE_READY {{\"port\":{port},\"pid\":1234,\"http_port\":48189,\"https_port\":48184,\"spki_sha256\":\"spki-test\"}}'\nsleep 5\n",
+        );
+        let script_path = write_test_script(&dir, "health_500_engine", &win_script, &unix_script);
+        let spawner = ProcessEngineSpawner::new(dir.clone(), Some(script_path));
+        let token = generate_core_token();
+
+        let err = spawner
+            .spawn(&token, &dir)
+            .await
+            .err()
+            .expect("500 health response at startup must fail closed");
+        assert!(
+            matches!(err, HostControlError::Unavailable(ref msg) if msg.contains("startup /internal/health probe failed")),
+            "expected Unavailable startup health error, got: {err}"
+        );
+        assert!(
+            !is_engine_upgrade_required_error(&err),
+            "non-401 error must not be misclassified as EngineUpgradeRequired"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -134,6 +134,9 @@ pub trait MacPlatformAdapter: Send + Sync {
     fn request_accessibility(&self) -> bool;
     fn open_permission_settings(&self, kind: PermissionKind) -> bool;
     fn is_screen_locked(&self) -> bool;
+    fn is_low_power_mode_enabled(&self) -> bool {
+        false
+    }
     fn active_display_count(&self) -> u32;
     fn wake_display(&self) -> bool;
     fn release_wake_assertion(&self) {}
@@ -314,6 +317,17 @@ impl MacPlatformAdapter for LiveMacPlatformAdapter {
         #[cfg(target_os = "macos")]
         {
             unsafe { ffi::lp_mac_is_screen_locked() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn is_low_power_mode_enabled(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { ffi::lp_mac_is_low_power_mode_enabled() }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -525,6 +539,7 @@ pub(crate) mod ffi {
         pub(crate) fn lp_mac_request_accessibility() -> bool;
         pub(crate) fn lp_mac_open_privacy_settings(pane: u32) -> bool;
         pub(crate) fn lp_mac_is_screen_locked() -> bool;
+        pub(crate) fn lp_mac_is_low_power_mode_enabled() -> bool;
         pub(crate) fn lp_mac_active_display_count() -> u32;
         pub(crate) fn lp_mac_wake_display() -> bool;
         pub(crate) fn lp_mac_release_wake_assertion();

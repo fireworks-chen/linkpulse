@@ -228,7 +228,9 @@ bool lp_mac_open_privacy_settings(uint32_t pane) {
 bool lp_mac_is_screen_locked(void) {
     CFDictionaryRef sessionDict = CGSessionCopyCurrentDictionary();
     if (sessionDict == NULL) {
-        return false;
+        // Fail-closed: if no active GUI Console/WindowServer session dictionary is available,
+        // treat the session as locked rather than silently allowing capture attempts.
+        return true;
     }
     bool locked = false;
     CFTypeRef lockedVal = CFDictionaryGetValue(sessionDict, CFSTR("CGSSessionScreenIsLocked"));
@@ -237,6 +239,15 @@ bool lp_mac_is_screen_locked(void) {
     }
     CFRelease(sessionDict);
     return locked;
+}
+
+bool lp_mac_is_low_power_mode_enabled(void) {
+    @autoreleasepool {
+        if (@available(macOS 12.0, *)) {
+            return [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? true : false;
+        }
+        return false;
+    }
 }
 
 uint32_t lp_mac_active_display_count(void) {
@@ -669,6 +680,7 @@ int32_t lp_mac_keychain_set(
                 (__bridge id)kSecAttrAccount: accountStr,
             };
             NSDictionary *updateAttrs = @{
+                (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
                 (__bridge id)kSecValueData: payload,
             };
             status = SecItemUpdate(

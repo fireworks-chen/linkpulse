@@ -8,9 +8,11 @@
 //!   (`HTCAPTION` / `HTTOP*`) + DWM frame extension & rounded corners so the single 34px UU
 //!   Direct2D top bar provides native drag, double-click maximize/restore, Aero Snap, Win+Arrow
 //!   snap, resize borders, drop shadow, and maximized monitor-work-area inset with zero double bar.
-//! - Runs an input-prioritized Win32 message loop (`drain_priority_input_messages` ahead of
-//!   `WM_APP_PRESENT`) with `RefCell<WindowRuntime>` + deferred `PostActions` eliminating all
-//!   re-entrant `&mut` aliasing and `WM_NCDESTROY` UAF hazards.
+//! - Decouples presentation onto a dedicated MMCSS `RenderPacerThread` (`pacer.rs`) owning
+//!   `D3d11Renderer` (`IDXGISwapChain1/2`, `RTV`, `HudD2d`, SRVs) and coalesces continuous mouse
+//!   input at 125 Hz onto a dedicated `InputDispatcher` thread so Win32 `WndProc` never blocks on
+//!   GPU presentation or ENet locks (`RefCell<WindowRuntime>` + deferred `PostActions` eliminate
+//!   all re-entrant `&mut` aliasing and `WM_NCDESTROY` UAF hazards).
 //! - Implements flicker-free Borderless Fullscreen toggling (preserves DWM DirectFlip).
 //! - Owns `D3d11Renderer` (and its Direct2D 1.1 same-SwapChain HUD) + `Win32InputManager`.
 //! - Auto-hides the local OS cursor over the active remote video canvas (restoring immediately on
@@ -62,26 +64,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPlacement, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_HREDRAW,
     CS_OWNDC, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HMENU, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, SET_WINDOW_POS_FLAGS,
-    SIZE_MAXIMIZED, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TPM_TOPALIGN, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_INPUT, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEFIRST,
-    WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_VISIBLE, XBUTTON1,
+    LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE,
+    PM_REMOVE, SET_WINDOW_POS_FLAGS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
+    SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_LEFTBUTTON,
+    TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE,
+    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEFIRST, WM_MOUSEHWHEEL,
+    WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
 };
 
 use crate::geometry::{map_view_point_to_video, MappedVideoPoint};
-use crate::sys_windows::d3d11::{
-    D3d11Renderer, DecodedVideoFrame, PresentOutcome, SendD3d11Device,
-};
+use crate::sys_windows::d3d11::{D3d11Renderer, SendD3d11Device};
 use crate::sys_windows::hud_d2d::{
     compute_top_bar_offset_px, FloatingBallLayout, HudButton, HudHoverController, HudLayout,
     HudPopoverKind, HudRenderState, PopoverLayout, WIN_FPS_PRESETS, WIN_RES_PRESETS,
@@ -91,14 +90,15 @@ use crate::sys_windows::input_raw::{
     WM_APP_DRAIN_KEY_HOOK, WM_APP_ESCAPE_CHORD, WM_APP_TOGGLE_FLOATING_BALL,
     WM_APP_TOGGLE_FULLSCREEN, WM_APP_TOGGLE_MOUSE_LOCK,
 };
+use crate::sys_windows::pacer::{InputDispatcher, RenderMailbox, RenderPacerHandle};
 use crate::{
-    CodecPreference, ColorMode, NativePlayerConfig, NativePlayerError, NativeStreamState,
-    PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode, ResolutionMode, StreamQualityMode,
-    MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_X1, MOUSE_BUTTON_X2,
+    local_video_decoder_capabilities, CodecPreference, ColorMode, NativePlayerConfig,
+    NativePlayerError, NativeStreamState, PlayerControlEvent, PlayerInputEvent, PrivacyScreenMode,
+    ResolutionMode, StreamQualityMode, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT,
+    MOUSE_BUTTON_X1, MOUSE_BUTTON_X2,
 };
 
 /// Custom window messages posted asynchronously from other threads to the Win32 UI thread.
-pub const WM_APP_PRESENT: u32 = WM_APP + 1;
 pub const WM_APP_TELEMETRY: u32 = WM_APP + 2;
 pub const WM_APP_SYNC_STATE: u32 = WM_APP + 3;
 pub const WM_APP_CLOSE: u32 = WM_APP + 4;
@@ -294,6 +294,7 @@ pub enum ControlCenterMenuItem {
         id: u32,
         label: String,
         checked: bool,
+        enabled: bool,
     },
     Submenu {
         label: String,
@@ -302,8 +303,30 @@ pub enum ControlCenterMenuItem {
     Separator,
 }
 
-/// Builds the exact 1:1 UU/macOS cascading `控制中心` menu hierarchy with zero VIP/限免 items.
+impl ControlCenterMenuItem {
+    fn cmd(id: u32, label: impl Into<String>, checked: bool) -> Self {
+        Self::Command {
+            id,
+            label: label.into(),
+            checked,
+            enabled: true,
+        }
+    }
+
+    fn cmd_enabled(id: u32, label: impl Into<String>, checked: bool, enabled: bool) -> Self {
+        Self::Command {
+            id,
+            label: label.into(),
+            checked,
+            enabled,
+        }
+    }
+}
+
+/// Builds the exact 1:1 UU/macOS cascading `控制中心` menu hierarchy with zero VIP/限免 items,
+/// disabling locally unsupported color/codec options based on probed GPU decoder capabilities.
 pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<ControlCenterMenuItem> {
+    let local_caps = local_video_decoder_capabilities();
     let resolution_label = if snap.video_width > 0 && snap.video_height > 0 {
         format!("{}×{}", snap.video_width, snap.video_height)
     } else {
@@ -323,12 +346,14 @@ pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<C
     let other_res_children: Vec<ControlCenterMenuItem> = WIN_RES_PRESETS
         .iter()
         .enumerate()
-        .map(|(i, &(w, h, lbl))| ControlCenterMenuItem::Command {
-            id: MENU_CMD_RES_CUSTOM_BASE + i as u32,
-            label: lbl.to_string(),
-            checked: snap.resolution_mode == ResolutionMode::Custom
-                && snap.video_width == w
-                && snap.video_height == h,
+        .map(|(i, &(w, h, lbl))| {
+            ControlCenterMenuItem::cmd(
+                MENU_CMD_RES_CUSTOM_BASE + i as u32,
+                lbl,
+                snap.resolution_mode == ResolutionMode::Custom
+                    && snap.video_width == w
+                    && snap.video_height == h,
+            )
         })
         .collect();
 
@@ -342,10 +367,12 @@ pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<C
     ];
     let mut qual_children: Vec<ControlCenterMenuItem> = qual_presets
         .iter()
-        .map(|&(mode, lbl)| ControlCenterMenuItem::Command {
-            id: MENU_CMD_QUALITY_BASE + mode as u32,
-            label: lbl.to_string(),
-            checked: !snap.custom_bitrate_enabled && snap.quality_mode == mode,
+        .map(|&(mode, lbl)| {
+            ControlCenterMenuItem::cmd(
+                MENU_CMD_QUALITY_BASE + mode as u32,
+                lbl,
+                !snap.custom_bitrate_enabled && snap.quality_mode == mode,
+            )
         })
         .collect();
 
@@ -353,72 +380,99 @@ pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<C
     let mut bitrate_children: Vec<ControlCenterMenuItem> = WIN_BITRATE_PRESETS_MBPS
         .iter()
         .enumerate()
-        .map(|(i, &mbps)| ControlCenterMenuItem::Command {
-            id: MENU_CMD_BITRATE_MBPS_BASE + i as u32,
-            label: format!("{mbps} Mbps"),
-            checked: snap.custom_bitrate_enabled && cur_custom_mbps == mbps,
+        .map(|(i, &mbps)| {
+            ControlCenterMenuItem::cmd(
+                MENU_CMD_BITRATE_MBPS_BASE + i as u32,
+                format!("{mbps} Mbps"),
+                snap.custom_bitrate_enabled && cur_custom_mbps == mbps,
+            )
         })
         .collect();
     bitrate_children.push(ControlCenterMenuItem::Separator);
-    bitrate_children.push(ControlCenterMenuItem::Command {
-        id: MENU_CMD_BITRATE_DISABLE_CUSTOM,
-        label: "关闭自定义码率（恢复画质预设）".to_string(),
-        checked: !snap.custom_bitrate_enabled,
-    });
+    bitrate_children.push(ControlCenterMenuItem::cmd(
+        MENU_CMD_BITRATE_DISABLE_CUSTOM,
+        "关闭自定义码率（恢复画质预设）",
+        !snap.custom_bitrate_enabled,
+    ));
 
     let fps_children: Vec<ControlCenterMenuItem> = WIN_FPS_PRESETS
         .iter()
         .enumerate()
-        .map(|(i, &hz)| ControlCenterMenuItem::Command {
-            id: MENU_CMD_FPS_BASE + i as u32,
-            label: if hz == 60 {
-                "60 帧 (推荐)".to_string()
-            } else {
-                format!("{hz} 帧")
-            },
-            checked: snap.target_fps == hz,
+        .map(|(i, &hz)| {
+            ControlCenterMenuItem::cmd(
+                MENU_CMD_FPS_BASE + i as u32,
+                if hz == 60 {
+                    "60 帧 (推荐)".to_string()
+                } else {
+                    format!("{hz} 帧")
+                },
+                snap.target_fps == hz,
+            )
         })
         .collect();
 
+    let supports_444 = local_caps.supports_color_mode(ColorMode::TrueColor444);
+    let supports_hdr = local_caps.supports_color_mode(ColorMode::Hdr10);
     let color_children = vec![
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_COLOR_BASE,
-            label: "常规色彩 (4:2:0)".to_string(),
-            checked: snap.color_mode == ColorMode::Standard420,
-        },
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_COLOR_BASE + 1,
-            label: "真彩 (4:4:4)".to_string(),
-            checked: snap.color_mode == ColorMode::TrueColor444,
-        },
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_COLOR_BASE + 2,
-            label: "HDR (10-bit)".to_string(),
-            checked: snap.color_mode == ColorMode::Hdr10,
-        },
+        ControlCenterMenuItem::cmd(
+            MENU_CMD_COLOR_BASE,
+            "常规色彩 (4:2:0)",
+            snap.color_mode == ColorMode::Standard420,
+        ),
+        ControlCenterMenuItem::cmd_enabled(
+            MENU_CMD_COLOR_BASE + 1,
+            if supports_444 {
+                "真彩 (4:4:4)"
+            } else {
+                "真彩 (4:4:4) · 本机暂不支持"
+            },
+            supports_444 && snap.color_mode == ColorMode::TrueColor444,
+            supports_444,
+        ),
+        ControlCenterMenuItem::cmd_enabled(
+            MENU_CMD_COLOR_BASE + 2,
+            if supports_hdr {
+                "HDR (10-bit)"
+            } else {
+                "HDR (10-bit) · 本机暂不支持"
+            },
+            supports_hdr && snap.color_mode == ColorMode::Hdr10,
+            supports_hdr,
+        ),
     ];
 
     let codec_children = vec![
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_CODEC_BASE,
-            label: "自动协商 (推荐)".to_string(),
-            checked: snap.codec_preference == CodecPreference::Auto,
-        },
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_CODEC_BASE + 1,
-            label: "H.264".to_string(),
-            checked: snap.codec_preference == CodecPreference::H264,
-        },
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_CODEC_BASE + 2,
-            label: "H.265 (HEVC)".to_string(),
-            checked: snap.codec_preference == CodecPreference::Hevc,
-        },
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_CODEC_BASE + 3,
-            label: "AV1".to_string(),
-            checked: snap.codec_preference == CodecPreference::Av1,
-        },
+        ControlCenterMenuItem::cmd(
+            MENU_CMD_CODEC_BASE,
+            "自动协商 (推荐)",
+            snap.codec_preference == CodecPreference::Auto,
+        ),
+        ControlCenterMenuItem::cmd_enabled(
+            MENU_CMD_CODEC_BASE + 1,
+            "H.264",
+            snap.codec_preference == CodecPreference::H264,
+            local_caps.h264,
+        ),
+        ControlCenterMenuItem::cmd_enabled(
+            MENU_CMD_CODEC_BASE + 2,
+            if local_caps.hevc_8bit {
+                "H.265 (HEVC)"
+            } else {
+                "H.265 (HEVC) · 缺少解码器"
+            },
+            snap.codec_preference == CodecPreference::Hevc,
+            local_caps.hevc_8bit,
+        ),
+        ControlCenterMenuItem::cmd_enabled(
+            MENU_CMD_CODEC_BASE + 3,
+            if local_caps.av1_8bit {
+                "AV1"
+            } else {
+                "AV1 · 本机硬件不支持"
+            },
+            snap.codec_preference == CodecPreference::Av1,
+            local_caps.av1_8bit,
+        ),
     ];
 
     qual_children.push(ControlCenterMenuItem::Separator);
@@ -447,36 +501,36 @@ pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<C
         ControlCenterMenuItem::Submenu {
             label: display_root_label,
             children: vec![
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_RES_FOLLOW_CONTROLLER,
-                    label: format!(
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_RES_FOLLOW_CONTROLLER,
+                    format!(
                         "跟随当前显示屏 ({}×{})",
                         snap.controller_width, snap.controller_height
                     ),
-                    checked: snap.resolution_mode == ResolutionMode::FollowController,
-                },
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_RES_FOLLOW_HOST,
-                    label: format!(
+                    snap.resolution_mode == ResolutionMode::FollowController,
+                ),
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_RES_FOLLOW_HOST,
+                    format!(
                         "跟随被控端 ({}×{})",
                         snap.host_native_width, snap.host_native_height
                     ),
-                    checked: snap.resolution_mode == ResolutionMode::FollowHost,
-                },
+                    snap.resolution_mode == ResolutionMode::FollowHost,
+                ),
                 ControlCenterMenuItem::Submenu {
                     label: "其他分辨率".to_string(),
                     children: other_res_children,
                 },
                 ControlCenterMenuItem::Separator,
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_TOGGLE_VIRTUAL_DISPLAY,
-                    label: if snap.virtual_display {
-                        "关闭虚拟屏（切回物理屏）".to_string()
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_TOGGLE_VIRTUAL_DISPLAY,
+                    if snap.virtual_display {
+                        "关闭虚拟屏（切回物理屏）"
                     } else {
-                        "切换至独立虚拟屏".to_string()
+                        "切换至独立虚拟屏"
                     },
-                    checked: snap.virtual_display,
-                },
+                    snap.virtual_display,
+                ),
             ],
         },
         ControlCenterMenuItem::Submenu {
@@ -486,31 +540,31 @@ pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<C
         ControlCenterMenuItem::Submenu {
             label: "窗口".to_string(),
             children: vec![
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_TOGGLE_FULLSCREEN,
-                    label: "全屏 / 窗口化\tCtrl+Alt+F".to_string(),
-                    checked: snap.fullscreen,
-                },
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_TOGGLE_HIDE_FLOATING_BALL,
-                    label: "全屏状态隐藏悬浮球\tCtrl+Alt+G".to_string(),
-                    checked: snap.hide_floating_ball_in_fullscreen,
-                },
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_TOGGLE_FULLSCREEN,
+                    "全屏 / 窗口化\tCtrl+Alt+F",
+                    snap.fullscreen,
+                ),
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_TOGGLE_HIDE_FLOATING_BALL,
+                    "全屏状态隐藏悬浮球\tCtrl+Alt+G",
+                    snap.hide_floating_ball_in_fullscreen,
+                ),
             ],
         },
         ControlCenterMenuItem::Submenu {
             label: "声音".to_string(),
             children: vec![
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_TOGGLE_AUDIO,
-                    label: "本机播放被控端声音".to_string(),
-                    checked: snap.audio_enabled,
-                },
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_TOGGLE_HOST_MUTED,
-                    label: "被控端静音（禁止被控端外放）".to_string(),
-                    checked: snap.host_muted,
-                },
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_TOGGLE_AUDIO,
+                    "本机播放被控端声音",
+                    snap.audio_enabled,
+                ),
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_TOGGLE_HOST_MUTED,
+                    "被控端静音（禁止被控端外放）",
+                    snap.host_muted,
+                ),
             ],
         },
         ControlCenterMenuItem::Submenu {
@@ -519,88 +573,68 @@ pub fn build_control_center_menu_items(snap: ControlCenterMenuSnapshot) -> Vec<C
                 ControlCenterMenuItem::Submenu {
                     label: "防窥模式".to_string(),
                     children: vec![
-                        ControlCenterMenuItem::Command {
-                            id: MENU_CMD_PRIVACY_BASE,
-                            label: "不启用".to_string(),
-                            checked: snap.privacy_mode == PrivacyScreenMode::Off,
-                        },
-                        ControlCenterMenuItem::Command {
-                            id: MENU_CMD_PRIVACY_BASE + 1,
-                            label: "黑屏防护".to_string(),
-                            checked: snap.privacy_mode == PrivacyScreenMode::BlankScreen,
-                        },
-                        ControlCenterMenuItem::Command {
-                            id: MENU_CMD_PRIVACY_BASE + 2,
-                            label: "关闭显示屏".to_string(),
-                            checked: snap.privacy_mode == PrivacyScreenMode::CloseDisplay,
-                        },
+                        ControlCenterMenuItem::cmd(
+                            MENU_CMD_PRIVACY_BASE,
+                            "不启用",
+                            snap.privacy_mode == PrivacyScreenMode::Off,
+                        ),
+                        ControlCenterMenuItem::cmd(
+                            MENU_CMD_PRIVACY_BASE + 1,
+                            "黑屏防护",
+                            snap.privacy_mode == PrivacyScreenMode::BlankScreen,
+                        ),
+                        ControlCenterMenuItem::cmd(
+                            MENU_CMD_PRIVACY_BASE + 2,
+                            "关闭显示屏",
+                            snap.privacy_mode == PrivacyScreenMode::CloseDisplay,
+                        ),
                     ],
                 },
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_TOGGLE_AUTO_LOCK,
-                    label: "结束远程自动锁屏".to_string(),
-                    checked: snap.auto_lock_on_disconnect,
-                },
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_TOGGLE_AUTO_LOCK,
+                    "结束远程自动锁屏",
+                    snap.auto_lock_on_disconnect,
+                ),
                 ControlCenterMenuItem::Separator,
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_TOGGLE_VIEW_ONLY,
-                    label: "仅观看模式".to_string(),
-                    checked: snap.view_only,
-                },
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_SEND_CTRL_ALT_DEL,
-                    label: "发送 Ctrl+Alt+Del".to_string(),
-                    checked: false,
-                },
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_TOGGLE_VIEW_ONLY,
+                    "仅观看模式",
+                    snap.view_only,
+                ),
+                ControlCenterMenuItem::cmd(
+                    MENU_CMD_SEND_CTRL_ALT_DEL,
+                    "发送 Ctrl+Alt+Del",
+                    false,
+                ),
             ],
         },
         ControlCenterMenuItem::Submenu {
             label: "外设".to_string(),
-            children: vec![ControlCenterMenuItem::Command {
-                id: MENU_CMD_TOGGLE_MOUSE_LOCK,
-                label: "锁定 / 解锁鼠标\tCtrl+Alt+Shift+M".to_string(),
-                checked: snap.mouse_locked,
-            }],
+            children: vec![ControlCenterMenuItem::cmd(
+                MENU_CMD_TOGGLE_MOUSE_LOCK,
+                "锁定 / 解锁鼠标\tCtrl+Alt+Shift+M",
+                snap.mouse_locked,
+            )],
         },
         ControlCenterMenuItem::Submenu {
             label: "工具".to_string(),
             children: vec![
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_OPEN_FILE_TRANSFER,
-                    label: "文件传输".to_string(),
-                    checked: false,
-                },
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_OPEN_TERMINAL,
-                    label: "远程终端".to_string(),
-                    checked: false,
-                },
-                ControlCenterMenuItem::Command {
-                    id: MENU_CMD_OPEN_PORT_FORWARDING,
-                    label: "端口映射".to_string(),
-                    checked: false,
-                },
+                ControlCenterMenuItem::cmd(MENU_CMD_OPEN_FILE_TRANSFER, "文件传输", false),
+                ControlCenterMenuItem::cmd(MENU_CMD_OPEN_TERMINAL, "远程终端", false),
+                ControlCenterMenuItem::cmd(MENU_CMD_OPEN_PORT_FORWARDING, "端口映射", false),
             ],
         },
         ControlCenterMenuItem::Submenu {
             label: "更多".to_string(),
-            children: vec![ControlCenterMenuItem::Command {
-                id: MENU_CMD_TOGGLE_SHOW_STATS,
-                label: "常驻显示网络状态".to_string(),
-                checked: snap.show_stats,
-            }],
+            children: vec![ControlCenterMenuItem::cmd(
+                MENU_CMD_TOGGLE_SHOW_STATS,
+                "常驻显示网络状态",
+                snap.show_stats,
+            )],
         },
         ControlCenterMenuItem::Separator,
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_TOGGLE_FULLSCREEN,
-            label: fullscreen_root_label.to_string(),
-            checked: false,
-        },
-        ControlCenterMenuItem::Command {
-            id: MENU_CMD_DISCONNECT,
-            label: "退出远控".to_string(),
-            checked: false,
-        },
+        ControlCenterMenuItem::cmd(MENU_CMD_TOGGLE_FULLSCREEN, fullscreen_root_label, false),
+        ControlCenterMenuItem::cmd(MENU_CMD_DISCONNECT, "退出远控", false),
     ]
 }
 
@@ -640,13 +674,21 @@ unsafe fn populate_win32_menu(hmenu: HMENU, items: &[ControlCenterMenuItem]) -> 
                     return false;
                 }
             }
-            ControlCenterMenuItem::Command { id, label, checked } => {
+            ControlCenterMenuItem::Command {
+                id,
+                label,
+                checked,
+                enabled,
+            } => {
                 let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-                let flags: MENU_ITEM_FLAGS = if *checked {
+                let mut flags: MENU_ITEM_FLAGS = if *checked {
                     MF_STRING | MF_CHECKED
                 } else {
                     MF_STRING | MF_UNCHECKED
                 };
+                if !*enabled {
+                    flags |= MF_GRAYED | MF_DISABLED;
+                }
                 if AppendMenuW(hmenu, flags, *id as usize, PCWSTR(wide.as_ptr())).is_err() {
                     return false;
                 }
@@ -1427,24 +1469,24 @@ impl Drop for WmDropFilesTarget {
     }
 }
 
-/// Shared cross-thread state synchronized between `WindowsPlayerInner` and the Win32 UI thread.
+/// Shared cross-thread state synchronized between `WindowsPlayerInner`, `Win32UiThread`,
+/// `RenderPacerThread`, and `InputDispatcher`.
 pub(crate) struct SharedWindowState {
     pub closed: AtomicBool,
     pub view_only: AtomicBool,
     pub virtual_display: AtomicBool,
     pub audio_enabled: AtomicBool,
-    pub present_pending: AtomicBool,
     pub video_width: AtomicU32,
     pub video_height: AtomicU32,
     pub rtt_ms: AtomicU32,
     pub fps: AtomicU32,
     pub rendered_frames: Arc<AtomicU64>,
     pub first_frame_presented: Arc<AtomicBool>,
-    pub device_generation: AtomicU64,
-    pub active_device: Mutex<Option<SendD3d11Device>>,
-    pub latest_frame: Mutex<Option<DecodedVideoFrame>>,
+    pub device_generation: Arc<AtomicU64>,
+    pub active_device: Arc<Mutex<Option<SendD3d11Device>>>,
+    pub render_mailbox: Arc<RenderMailbox>,
     pub stream_state: Mutex<Option<NativeStreamState>>,
-    pub on_input: Arc<dyn Fn(PlayerInputEvent) + Send + Sync>,
+    pub input_dispatcher: InputDispatcher,
     pub on_control: Arc<dyn Fn(PlayerControlEvent) + Send + Sync>,
     pub on_file_drop: Option<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
     pub device_name: String,
@@ -1453,23 +1495,36 @@ pub(crate) struct SharedWindowState {
 
 impl SharedWindowState {
     pub(crate) fn new(config: NativePlayerConfig) -> Self {
+        let mut initial_hud = HudRenderState::new(
+            config.device_name.clone(),
+            config.width,
+            config.height,
+            config.fps,
+            config.view_only,
+        );
+        initial_hud.virtual_display = config.virtual_display;
+        let render_mailbox = Arc::new(
+            RenderMailbox::new(initial_hud)
+                .expect("CreateEventW for RenderMailbox should succeed on Windows"),
+        );
+        let input_dispatcher = InputDispatcher::spawn(Arc::clone(&config.on_input));
+
         Self {
             closed: AtomicBool::new(false),
             view_only: AtomicBool::new(config.view_only),
             virtual_display: AtomicBool::new(config.virtual_display),
             audio_enabled: AtomicBool::new(true),
-            present_pending: AtomicBool::new(false),
             video_width: AtomicU32::new(config.width),
             video_height: AtomicU32::new(config.height),
             rtt_ms: AtomicU32::new(0),
             fps: AtomicU32::new(config.fps),
             rendered_frames: Arc::new(AtomicU64::new(0)),
             first_frame_presented: Arc::new(AtomicBool::new(false)),
-            device_generation: AtomicU64::new(0),
-            active_device: Mutex::new(None),
-            latest_frame: Mutex::new(None),
+            device_generation: Arc::new(AtomicU64::new(0)),
+            active_device: Arc::new(Mutex::new(None)),
+            render_mailbox,
             stream_state: Mutex::new(None),
-            on_input: config.on_input,
+            input_dispatcher,
             on_control: config.on_control,
             on_file_drop: config.on_file_drop,
             device_name: config.device_name,
@@ -1479,8 +1534,18 @@ impl SharedWindowState {
 
     pub(crate) fn emit_input(&self, ev: PlayerInputEvent) {
         if !self.closed.load(Ordering::Acquire) && !self.view_only.load(Ordering::Acquire) {
-            (self.on_input)(ev);
+            self.input_dispatcher.enqueue(ev);
         }
+    }
+
+    /// Enqueues stuck-key / button release events even while transitioning into view-only,
+    /// focus-loss, or close without blocking `WndProc` on ENet locks.
+    pub(crate) fn emit_input_release(&self, ev: PlayerInputEvent) {
+        self.input_dispatcher.enqueue(ev);
+    }
+
+    pub(crate) fn shutdown_input(&self) {
+        self.input_dispatcher.shutdown();
     }
 
     pub(crate) fn emit_control(&self, ev: PlayerControlEvent) {
@@ -1598,14 +1663,14 @@ impl PostActions {
 struct WindowRuntime {
     hwnd: HWND,
     shared: Arc<SharedWindowState>,
-    renderer: D3d11Renderer,
+    /// Dedicated MMCSS render/pacer thread handle (joined strictly BEFORE `DestroyWindow`).
+    render_pacer: Option<RenderPacerHandle>,
     input: Win32InputManager,
     file_drop: Box<dyn NativeFileDropTarget>,
     mouse_state: AbsoluteMouseState,
     hud_hover: HudHoverController,
     hud_state: HudRenderState,
     hud_dirty: bool,
-    current_frame: Option<DecodedVideoFrame>,
     client_width: u32,
     client_height: u32,
     dpi: u32,
@@ -1685,17 +1750,9 @@ impl WindowRuntime {
         self.hud_state.elapsed_secs = self.session_started_at.elapsed().as_secs();
     }
 
-    fn schedule_present(&self) {
-        if !self.shared.present_pending.swap(true, Ordering::AcqRel) {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_APP_PRESENT, WPARAM(0), LPARAM(0));
-            }
-        }
-    }
-
     fn mark_hud_dirty_and_schedule(&mut self) {
         self.hud_dirty = true;
-        self.schedule_present();
+        self.render_now(false);
     }
 
     fn ensure_hud_timer(&mut self) {
@@ -1746,53 +1803,23 @@ impl WindowRuntime {
         self.shared.emit_input(ev);
     }
 
+    /// Publishes latest HUD snapshot & optional redraw trigger to `RenderPacerThread`
+    /// without ever performing GPU / DXGI work on the Win32 UI thread.
     fn render_now(&mut self, force_present: bool) {
-        if self.client_width == 0 || self.client_height == 0 {
+        if self.shared.closed.load(Ordering::Acquire)
+            || self.client_width == 0
+            || self.client_height == 0
+        {
             return;
         }
-
-        // Pull the latest decoded frame (if a newer one arrived) before presenting.
-        let mut is_new_video_frame = false;
-        if let Ok(mut guard) = self.shared.latest_frame.lock() {
-            if let Some(new_frame) = guard.take() {
-                self.current_frame = Some(new_frame);
-                is_new_video_frame = true;
-            }
-        }
-
-        if !is_new_video_frame && !self.hud_dirty && !force_present {
+        if !self.hud_dirty && !force_present {
             return;
         }
         self.hud_dirty = false;
-
         self.sync_hud_state_from_shared();
-        let outcome = self.renderer.render_and_present(
-            self.current_frame.as_ref(),
-            &self.hud_state,
-            is_new_video_frame,
-        );
-
-        if outcome == PresentOutcome::DeviceResetNeedIdr {
-            // Drop any frame and shared device ref tied to the lost D3D11 device before rebuilding.
-            self.current_frame = None;
-            if let Ok(mut guard) = self.shared.latest_frame.lock() {
-                *guard = None;
-            }
-            if let Ok(mut dev_guard) = self.shared.active_device.lock() {
-                *dev_guard = None;
-            }
-            match self.renderer.rebuild_after_device_lost() {
-                Ok(new_dev) => {
-                    if let Ok(mut dev_guard) = self.shared.active_device.lock() {
-                        *dev_guard = Some(new_dev);
-                    }
-                    self.shared.device_generation.fetch_add(1, Ordering::AcqRel);
-                }
-                Err(err) => {
-                    tracing::error!("Failed to rebuild D3D11 renderer after device loss: {err}");
-                }
-            }
-        }
+        self.shared
+            .render_mailbox
+            .update_hud(self.hud_state.clone(), force_present);
     }
 
     /// Prepares borderless fullscreen enter/exit without invoking re-entrant Win32 APIs while
@@ -1857,7 +1884,7 @@ impl WindowRuntime {
         }
         let (released_events, was_captured) = self.mouse_state.release_all();
         for ev in released_events {
-            (self.shared.on_input)(ev);
+            self.shared.emit_input_release(ev);
         }
         if request_win32_release && was_captured {
             CaptureAction::ReleaseCapture
@@ -2284,7 +2311,8 @@ impl WindowRuntime {
                     capture = self.release_mouse_capture_and_buttons(true);
                     self.last_sent_mouse_xy = None;
                     let shared = Arc::clone(&self.shared);
-                    self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                    self.input
+                        .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 } else {
                     self.sync_hook_state();
                 }
@@ -2326,10 +2354,12 @@ impl WindowRuntime {
             }
             HudButton::WindowClose => {
                 self.shared.closed.store(true, Ordering::Release);
+                self.shared.render_mailbox.signal_shutdown();
                 let capture = self.release_mouse_capture_and_buttons(true);
                 self.last_sent_mouse_xy = None;
                 let shared = Arc::clone(&self.shared);
-                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.input
+                    .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 self.shared.emit_control(PlayerControlEvent::WindowClosed);
                 PostActions {
                     capture,
@@ -2340,10 +2370,12 @@ impl WindowRuntime {
             HudButton::Disconnect => {
                 self.shared.emit_control(PlayerControlEvent::Disconnect);
                 self.shared.closed.store(true, Ordering::Release);
+                self.shared.render_mailbox.signal_shutdown();
                 let capture = self.release_mouse_capture_and_buttons(true);
                 self.last_sent_mouse_xy = None;
                 let shared = Arc::clone(&self.shared);
-                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.input
+                    .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 PostActions {
                     capture,
                     window: WindowAction::DestroyWindow,
@@ -2622,14 +2654,6 @@ impl WindowRuntime {
         mut lparam: LPARAM,
     ) -> (Option<LRESULT>, PostActions) {
         match msg {
-            WM_APP_PRESENT => {
-                // Clear coalescing flag BEFORE reading `latest_frame` so any frame arriving
-                // concurrently either gets picked up now or schedules another WM_APP_PRESENT.
-                self.shared.present_pending.store(false, Ordering::Release);
-                self.render_now(false);
-                (Some(LRESULT(0)), PostActions::none())
-            }
-
             WM_APP_TELEMETRY => {
                 self.sync_hud_state_from_shared();
                 if self.hud_state.has_visible_overlay() {
@@ -2644,7 +2668,8 @@ impl WindowRuntime {
                     capture = self.release_mouse_capture_and_buttons(true);
                     self.last_sent_mouse_xy = None;
                     let shared = Arc::clone(&self.shared);
-                    self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                    self.input
+                        .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 } else {
                     self.sync_hook_state();
                 }
@@ -2658,10 +2683,12 @@ impl WindowRuntime {
 
             WM_APP_CLOSE => {
                 self.shared.closed.store(true, Ordering::Release);
+                self.shared.render_mailbox.signal_shutdown();
                 let capture = self.release_mouse_capture_and_buttons(true);
                 self.last_sent_mouse_xy = None;
                 let shared = Arc::clone(&self.shared);
-                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.input
+                    .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 (
                     Some(LRESULT(0)),
                     PostActions {
@@ -2762,10 +2789,14 @@ impl WindowRuntime {
             }
 
             WM_SIZE => {
+                if self.shared.closed.load(Ordering::Acquire) {
+                    return (Some(LRESULT(0)), PostActions::none());
+                }
                 let size_type = wparam.0 as u32;
                 if size_type == SIZE_MINIMIZED {
                     self.client_width = 0;
                     self.client_height = 0;
+                    self.shared.render_mailbox.post_resize(0, 0, true);
                     return (Some(LRESULT(0)), PostActions::none());
                 }
                 self.maximized = !self.fullscreen && (size_type == SIZE_MAXIMIZED);
@@ -2778,9 +2809,9 @@ impl WindowRuntime {
                     !self.fullscreen && unsafe { IsZoomed(self.hwnd).as_bool() };
                 self.hud_state.active_popover = HudPopoverKind::None;
                 if new_w > 0 && new_h > 0 {
-                    if let Err(err) = self.renderer.resize(new_w, new_h) {
-                        tracing::warn!("D3D11 SwapChain resize failed: {err}");
-                    }
+                    self.shared
+                        .render_mailbox
+                        .post_resize(new_w, new_h, false);
                     if self.input.is_mouse_locked() {
                         self.input.update_clip_cursor(true);
                     }
@@ -2790,10 +2821,13 @@ impl WindowRuntime {
             }
 
             WM_DPICHANGED => {
+                if self.shared.closed.load(Ordering::Acquire) {
+                    return (Some(LRESULT(0)), PostActions::none());
+                }
                 let new_dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if new_dpi >= 96 {
                     self.dpi = new_dpi;
-                    self.renderer.set_dpi(new_dpi as f32);
+                    self.shared.render_mailbox.post_dpi(new_dpi as f32);
                 }
                 let suggested = if lparam.0 != 0 {
                     Some(unsafe { *(lparam.0 as *const RECT) })
@@ -3214,7 +3248,8 @@ impl WindowRuntime {
                 self.last_sent_mouse_xy = None;
                 let capture = self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
-                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.input
+                    .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 self.apply_cursor_for_current_pos();
                 (Some(LRESULT(0)), PostActions::capture(capture))
             }
@@ -3226,7 +3261,8 @@ impl WindowRuntime {
                     self.last_sent_mouse_xy = None;
                     let cap = self.release_mouse_capture_and_buttons(true);
                     let shared = Arc::clone(&self.shared);
-                    self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                    self.input
+                        .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                     cap
                 } else {
                     self.focused = true;
@@ -3255,11 +3291,15 @@ impl WindowRuntime {
             }
 
             WM_CLOSE => {
+                // Step 1: Reject all new render commands & decoded frame pushes immediately.
                 self.shared.closed.store(true, Ordering::Release);
+                // Step 3: Signal RenderPacerThread shutdown early; join runs before DestroyWindow.
+                self.shared.render_mailbox.signal_shutdown();
                 let capture = self.release_mouse_capture_and_buttons(true);
                 self.last_sent_mouse_xy = None;
                 let shared = Arc::clone(&self.shared);
-                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.input
+                    .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 self.shared.emit_control(PlayerControlEvent::WindowClosed);
                 (
                     Some(LRESULT(0)),
@@ -3272,6 +3312,11 @@ impl WindowRuntime {
             }
 
             WM_DESTROY => {
+                self.shared.closed.store(true, Ordering::Release);
+                self.shared.render_mailbox.signal_shutdown();
+                if let Some(mut pacer) = self.render_pacer.take() {
+                    pacer.shutdown_and_join();
+                }
                 self.file_drop.detach();
                 if self.hud_timer_active {
                     unsafe {
@@ -3288,7 +3333,8 @@ impl WindowRuntime {
                 self.last_sent_mouse_xy = None;
                 let capture = self.release_mouse_capture_and_buttons(true);
                 let shared = Arc::clone(&self.shared);
-                self.input.release_all_and_unhook(|ev| (shared.on_input)(ev));
+                self.input
+                    .release_all_and_unhook(|ev| shared.emit_input_release(ev));
                 unsafe {
                     PostQuitMessage(0);
                 }
@@ -3329,6 +3375,17 @@ unsafe fn execute_post_actions(hwnd: HWND, actions: PostActions) {
     match actions.window {
         WindowAction::None => {}
         WindowAction::DestroyWindow => {
+            // Exact 6-step shutdown (`#14` #5): signal & join RenderPacerThread strictly BEFORE
+            // DestroyWindow so all DXGI SwapChain/D3D11/D2D GPU resources drop before HWND teardown.
+            let mut pacer_to_join = None;
+            with_runtime(hwnd, |rt| {
+                rt.shared.closed.store(true, Ordering::Release);
+                rt.shared.render_mailbox.signal_shutdown();
+                pacer_to_join = rt.render_pacer.take();
+            });
+            if let Some(mut pacer) = pacer_to_join {
+                pacer.shutdown_and_join();
+            }
             let _ = DestroyWindow(hwnd);
         }
         WindowAction::MinimizeWindow => {
@@ -3516,7 +3573,11 @@ unsafe extern "system" fn player_wnd_proc(
         let mut ps = PAINTSTRUCT::default();
         let _ = BeginPaint(hwnd, &mut ps);
         let _ = EndPaint(hwnd, &ps);
-        with_runtime(hwnd, |rt| rt.render_now(true));
+        with_runtime(hwnd, |rt| {
+            if !rt.shared.closed.load(Ordering::Acquire) {
+                rt.shared.render_mailbox.request_redraw();
+            }
+        });
         return LRESULT(0);
     }
 
@@ -3785,20 +3846,40 @@ fn run_ui_thread(
         shared.view_only.load(Ordering::Acquire),
     );
     hud_state.virtual_display = shared.virtual_display.load(Ordering::Acquire);
+    shared
+        .render_mailbox
+        .update_hud(hud_state.clone(), true);
+
+    // Transfer exclusive ownership of `D3d11Renderer` to the dedicated MMCSS RenderPacerThread.
+    let render_pacer = match RenderPacerHandle::spawn(
+        renderer,
+        Arc::clone(&shared.render_mailbox),
+        Arc::clone(&shared.active_device),
+        Arc::clone(&shared.device_generation),
+        shared.fps.load(Ordering::Acquire).max(30),
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            let _ = ready_tx.send(Err(err));
+            return;
+        }
+    };
 
     let hud_hover = HudHoverController::new();
 
     let mut runtime = WindowRuntime {
         hwnd,
         shared: Arc::clone(&shared),
-        renderer,
+        render_pacer: Some(render_pacer),
         input: Win32InputManager::new(hwnd),
         file_drop,
         mouse_state: AbsoluteMouseState::new(),
         hud_hover,
         hud_state,
         hud_dirty: true,
-        current_frame: None,
         client_width: client_w,
         client_height: client_h,
         dpi,
@@ -3836,85 +3917,20 @@ fn run_ui_thread(
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
-        // Perform initial canvas/HUD present immediately so window shows cleanly.
-        if !shared.present_pending.swap(true, Ordering::AcqRel) {
-            let _ = PostMessageW(Some(hwnd), WM_APP_PRESENT, WPARAM(0), LPARAM(0));
-        }
     }
+    shared.render_mailbox.request_redraw();
 
     let _ = ready_tx.send(Ok((hwnd.0 as isize, shared_device)));
 
-    // Input-prioritized Win32 UI message loop: before presenting a frame, drain all pending
-    // raw input, keyboard, and mouse messages so high-FPS rendering never starves pointer/key input.
+    // Clean pure-UI Win32 message loop: GPU presentation runs independently on RenderPacerThread
+    // and input forwarding runs on InputDispatcher, so UI messages never starve rendering or I/O.
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_APP_PRESENT && !drain_priority_input_messages() {
-                break;
-            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-}
-
-/// Drains all queued `WM_INPUT`, `WM_KEYFIRST..=WM_KEYLAST`, hook chord messages, and
-/// `WM_MOUSEFIRST..=WM_MOUSELAST` ahead of `WM_APP_PRESENT`.
-/// Returns `false` if `WM_QUIT` was observed.
-fn drain_priority_input_messages() -> bool {
-    let mut input_msg = MSG::default();
-    for _ in 0..256 {
-        let mut drained_any = false;
-        unsafe {
-            while PeekMessageW(&mut input_msg, None, WM_INPUT, WM_INPUT, PM_REMOVE).as_bool() {
-                if input_msg.message == WM_QUIT {
-                    PostQuitMessage(input_msg.wParam.0 as i32);
-                    return false;
-                }
-                DispatchMessageW(&input_msg);
-                drained_any = true;
-            }
-            while PeekMessageW(&mut input_msg, None, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE).as_bool() {
-                if input_msg.message == WM_QUIT {
-                    PostQuitMessage(input_msg.wParam.0 as i32);
-                    return false;
-                }
-                let _ = TranslateMessage(&input_msg);
-                DispatchMessageW(&input_msg);
-                drained_any = true;
-            }
-            while PeekMessageW(
-                &mut input_msg,
-                None,
-                WM_APP_DRAIN_KEY_HOOK,
-                WM_APP_TOGGLE_FLOATING_BALL,
-                PM_REMOVE,
-            )
-            .as_bool()
-            {
-                if input_msg.message == WM_QUIT {
-                    PostQuitMessage(input_msg.wParam.0 as i32);
-                    return false;
-                }
-                DispatchMessageW(&input_msg);
-                drained_any = true;
-            }
-            while PeekMessageW(&mut input_msg, None, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)
-                .as_bool()
-            {
-                if input_msg.message == WM_QUIT {
-                    PostQuitMessage(input_msg.wParam.0 as i32);
-                    return false;
-                }
-                DispatchMessageW(&input_msg);
-                drained_any = true;
-            }
-        }
-        if !drained_any {
-            break;
-        }
-    }
-    true
 }
 
 /// Computes centered outer window geometry `(x, y, width, height)` fitting ~84% of `work_rc`

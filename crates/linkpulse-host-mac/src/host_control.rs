@@ -794,6 +794,8 @@ async fn reconcile_allow_remote_inner(
     };
 
     // Step 5: If clamshell fallback created an experimental virtual display, inform the engine.
+    // Fail-closed: if the engine rejects the virtual display target, stop the engine and release
+    // the virtual display instead of silently capturing a nonexistent/wrong display.
     if let DisplayGuardState::Ready {
         used_virtual_display: true,
         virtual_display_id: Some(vd_id),
@@ -801,7 +803,30 @@ async fn reconcile_allow_remote_inner(
     } = display_state
     {
         if let Err(err) = client.set_display_target(vd_id).await {
-            tracing::warn!(error = %err, display_id = vd_id, "failed to apply virtual display target");
+            tracing::error!(
+                error = %err,
+                display_id = vd_id,
+                "failed to apply virtual display target; stopping engine fail-closed"
+            );
+            stop_runtime_monitor_inner(inner).await;
+            stop_screen_lock_watcher_inner(inner).await;
+            inner.supervisor.stop_engine().await;
+            inner.display_guard.release();
+            {
+                let mut st = inner.state.lock().await;
+                st.paused_for_screen_lock = false;
+                st.last_health = None;
+            }
+            let mut status =
+                build_live_status_with_display(inner, true, None, display_state).await;
+            status.view_only_enforced = false;
+            status.degradation = Some(HostDegradationCode::NoActiveDisplay);
+            status.summary = format!("无法将 macOS 虚拟显示器 ({vd_id}) 绑定至被控引擎，已安全停止引擎: {err}");
+            drop(_op);
+            emit_status_inner(inner, &status);
+            return Err(HostControlError::Ipc(format!(
+                "failed to apply virtual display target ({vd_id}): {err}"
+            )));
         }
     }
 
@@ -931,6 +956,7 @@ async fn build_live_status_with_display(
     let perm_eval = evaluate_permissions(allow_remote, perms, health.as_ref());
     let vd_cap = inner.display_guard.virtual_display_capability();
     let display_mode = inner.adapter.probe_main_display_mode();
+    let low_power_mode_enabled = inner.adapter.is_low_power_mode_enabled();
 
     if !allow_remote {
         let capabilities = build_apple_silicon_capabilities_with_display(
@@ -956,6 +982,7 @@ async fn build_live_status_with_display(
             engine_installed,
             engine_running: false,
             view_only_enforced: false,
+            low_power_mode_enabled,
             active_sessions: 0,
             host_spki_sha256: None,
             degradation,
@@ -1058,6 +1085,7 @@ async fn build_live_status_with_display(
         engine_installed,
         engine_running,
         view_only_enforced,
+        low_power_mode_enabled,
         active_sessions,
         host_spki_sha256,
         degradation,
@@ -1297,6 +1325,7 @@ mod tests {
         screen_recording: AtomicBool,
         accessibility: AtomicBool,
         screen_locked: AtomicBool,
+        low_power_mode: AtomicBool,
         active_displays: AtomicU32,
         wake_brings_display: AtomicBool,
         vd_available: AtomicBool,
@@ -1329,6 +1358,7 @@ mod tests {
                 screen_recording: AtomicBool::new(true),
                 accessibility: AtomicBool::new(true),
                 screen_locked: AtomicBool::new(false),
+                low_power_mode: AtomicBool::new(false),
                 active_displays: AtomicU32::new(1),
                 wake_brings_display: AtomicBool::new(false),
                 vd_available: AtomicBool::new(false),
@@ -1376,6 +1406,9 @@ mod tests {
         }
         fn is_screen_locked(&self) -> bool {
             self.screen_locked.load(Ordering::Acquire)
+        }
+        fn is_low_power_mode_enabled(&self) -> bool {
+            self.low_power_mode.load(Ordering::Acquire)
         }
         fn active_display_count(&self) -> u32 {
             self.active_displays.load(Ordering::Acquire)
@@ -1431,6 +1464,7 @@ mod tests {
         fail_revoke: AtomicBool,
         silent_noop_revoke: AtomicBool,
         fail_health: AtomicBool,
+        fail_display_target: AtomicBool,
         active_sessions: AtomicU32,
         last_sc_error_code: StdMutex<Option<i32>>,
         audio_degraded: AtomicBool,
@@ -1453,6 +1487,7 @@ mod tests {
                 fail_revoke: AtomicBool::new(false),
                 silent_noop_revoke: AtomicBool::new(false),
                 fail_health: AtomicBool::new(false),
+                fail_display_target: AtomicBool::new(false),
                 active_sessions: AtomicU32::new(1),
                 last_sc_error_code: StdMutex::new(None),
                 audio_degraded: AtomicBool::new(false),
@@ -1633,6 +1668,9 @@ mod tests {
         Json(body): Json<Value>,
     ) -> Result<Json<Value>, StatusCode> {
         verify_bearer(&headers, &st)?;
+        if st.fail_display_target.load(Ordering::Acquire) {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         let display_id = body
             .get("display_id")
             .and_then(|v| v.as_u64())
@@ -2875,5 +2913,85 @@ mod tests {
                 "[{label}] status callback must emit EngineIsolatedAfterRevokeFailure"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn low_power_mode_is_surfaced_without_downgrading_support_level() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        adapter.low_power_mode.store(true, Ordering::Release);
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        let ctrl: Arc<dyn HostControlContract> = Arc::new(MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir()),
+            adapter.clone(),
+            spawner.clone(),
+        ));
+
+        let idle_status = ctrl.status().await.expect("idle status");
+        assert!(idle_status.low_power_mode_enabled);
+        assert_eq!(idle_status.support_level, HostSupportLevel::FullHost);
+        assert_eq!(idle_status.degradation, None);
+
+        let active_status = ctrl.set_allow_remote(true).await.expect("enable remote");
+        assert!(active_status.engine_running);
+        assert!(active_status.low_power_mode_enabled);
+        assert_eq!(active_status.support_level, HostSupportLevel::FullHost);
+        assert_eq!(active_status.degradation, None);
+
+        adapter.low_power_mode.store(false, Ordering::Release);
+        let cleared_status = ctrl.status().await.expect("status after LPM off");
+        assert!(!cleared_status.low_power_mode_enabled);
+
+        ctrl.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn virtual_display_target_ipc_failure_stops_engine_fail_closed() {
+        let adapter = Arc::new(MockMacAdapter::apple_silicon_26());
+        adapter.active_displays.store(0, Ordering::Release);
+        adapter.vd_available.store(true, Ordering::Release);
+        adapter.vd_succeeds.store(true, Ordering::Release);
+
+        let spawner = Arc::new(MockLoopbackEngineSpawner::new());
+        spawner
+            .state
+            .fail_display_target
+            .store(true, Ordering::Release);
+
+        let events: Arc<StdMutex<Vec<HostRuntimeStatus>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let ctrl: Arc<dyn HostControlContract> = Arc::new(MacHostController::with_adapters(
+            MacHostConfig::new(temp_data_dir())
+                .with_virtual_display_opt_in(true)
+                .with_status_callback(Arc::new(move |st| {
+                    events_cb.lock().unwrap().push(st);
+                })),
+            adapter.clone(),
+            spawner.clone(),
+        ));
+
+        let err = ctrl
+            .set_allow_remote(true)
+            .await
+            .expect_err("set_display_target failure must fail closed");
+        assert!(
+            matches!(err, HostControlError::Ipc(ref msg) if msg.contains("failed to apply virtual display target")),
+            "unexpected error: {err}"
+        );
+
+        let st = ctrl.status().await.expect("status after display target fail");
+        assert!(!st.engine_running, "engine must be stopped fail-closed");
+        assert_eq!(
+            adapter.assertions_created.load(Ordering::SeqCst),
+            0,
+            "display sleep assertion must not be acquired when virtual display binding fails"
+        );
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.degradation == Some(HostDegradationCode::NoActiveDisplay)),
+            "status callback must emit NoActiveDisplay on virtual display target failure"
+        );
     }
 }

@@ -274,6 +274,8 @@ pub struct HostRuntimeStatus {
     #[serde(default)]
     pub allow_remote: bool,
     #[serde(default)]
+    pub low_power_mode_enabled: bool,
+    #[serde(default)]
     pub engine_installed: bool,
     #[serde(default)]
     pub engine_running: bool,
@@ -307,6 +309,7 @@ impl HostRuntimeStatus {
             contract_version: HOST_CONTRACT_VERSION,
             support_level: HostSupportLevel::ControllerOnlyFallback,
             allow_remote: false,
+            low_power_mode_enabled: false,
             engine_installed: false,
             engine_running: false,
             view_only_enforced: false,
@@ -396,9 +399,31 @@ mod tests {
             decoded.support_level,
             HostSupportLevel::ControllerOnlyFallback
         );
+        assert!(!decoded.low_power_mode_enabled);
         assert_eq!(
             decoded.degradation,
             Some(HostDegradationCode::UnsupportedHardwareOrOs)
         );
+    }
+
+    #[test]
+    fn host_runtime_status_low_power_mode_wire_compat() {
+        // Older payloads without `low_power_mode_enabled` must default to false.
+        let mut val = serde_json::to_value(HostRuntimeStatus::unsupported("test"))
+            .expect("serialize status to value");
+        val.as_object_mut()
+            .expect("json object")
+            .remove("low_power_mode_enabled");
+        let decoded: HostRuntimeStatus =
+            serde_json::from_value(val).expect("deserialize legacy status without low_power_mode");
+        assert!(!decoded.low_power_mode_enabled);
+
+        let mut lpm_status = HostRuntimeStatus::unsupported("lpm");
+        lpm_status.low_power_mode_enabled = true;
+        let roundtrip: HostRuntimeStatus = serde_json::from_str(
+            &serde_json::to_string(&lpm_status).expect("serialize lpm status"),
+        )
+        .expect("deserialize lpm status");
+        assert!(roundtrip.low_power_mode_enabled);
     }
 }

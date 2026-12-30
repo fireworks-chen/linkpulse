@@ -23,6 +23,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::client::ControlClient;
+use crate::foundation::bus::{
+    ConnectionAdmissionLimiter, RELAY_MAX_GLOBAL_CONNECTIONS, RELAY_MAX_PER_IP_CONNECTIONS,
+};
 use crate::foundation::tls::{
     constant_time_eq, normalize_spki_sha256, verify_spki_sha256_constant_time,
 };
@@ -2368,6 +2371,10 @@ impl AuthenticatedRelayEndpoint {
         let bridged_loop = Arc::clone(&bridged_bytes);
         let active_loop = Arc::clone(&active_connections);
         let shutdown_tx_loop = shutdown_tx.clone();
+        let admission = ConnectionAdmissionLimiter::new(
+            RELAY_MAX_GLOBAL_CONNECTIONS,
+            RELAY_MAX_PER_IP_CONNECTIONS,
+        );
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -2378,7 +2385,13 @@ impl AuthenticatedRelayEndpoint {
                         break;
                     }
                     accepted = listener.accept() => {
-                        let Ok((downstream, _)) = accepted else {
+                        let Ok((downstream, peer_addr)) = accepted else {
+                            continue;
+                        };
+                        let Some(admission_guard) = admission.try_acquire(peer_addr.ip()) else {
+                            rejected_loop.fetch_add(1, Ordering::AcqRel);
+                            tracing::warn!(%peer_addr, "AuthenticatedRelayEndpoint connection rejected by global/per-IP admission limit");
+                            drop(downstream);
                             continue;
                         };
                         let _ = downstream.set_nodelay(true);
@@ -2390,6 +2403,7 @@ impl AuthenticatedRelayEndpoint {
                         let conn_shutdown = shutdown_tx_loop.subscribe();
 
                         tokio::spawn(async move {
+                            let _admission_guard = admission_guard;
                             handle_authenticated_relay_client(
                                 downstream,
                                 target_bus_addr,
@@ -2933,6 +2947,10 @@ impl RelayBusBridge {
             dial_timeout
         };
 
+        let admission = ConnectionAdmissionLimiter::new(
+            RELAY_MAX_GLOBAL_CONNECTIONS,
+            RELAY_MAX_PER_IP_CONNECTIONS,
+        );
         let accept_task = tokio::spawn(async move {
             let deadline_sleep = tokio::time::sleep(initial_remaining);
             tokio::pin!(deadline_sleep);
@@ -2967,6 +2985,11 @@ impl RelayBusBridge {
                             drop(listener);
                             break;
                         }
+                        let Some(admission_guard) = admission.try_acquire(peer_addr.ip()) else {
+                            tracing::warn!(%peer_addr, "RelayBusBridge connection rejected by global/per-IP admission limit");
+                            drop(local_stream);
+                            continue;
+                        };
                         let _ = local_stream.set_nodelay(true);
                         let inner_conn = Arc::clone(&inner_loop);
                         let endpoint_conn = endpoint_loop.clone();
@@ -2974,6 +2997,7 @@ impl RelayBusBridge {
                         let verifier_conn = verifier_loop.clone();
                         let conn_shutdown = inner_loop.shutdown_tx.subscribe();
                         let task = tokio::spawn(async move {
+                            let _admission_guard = admission_guard;
                             let _guard = ActiveConnectionGuard::new(Arc::clone(&inner_conn));
                             if let Err(err) = relay_connection(
                                 local_stream,
@@ -4674,5 +4698,63 @@ mod tests {
             "unanchored standalone P2pRelayTransport must make ZERO outbound dials"
         );
         trap_task.abort();
+    }
+
+    #[tokio::test]
+    async fn authenticated_relay_endpoint_enforces_per_ip_admission_cap_before_spawn() {
+        let dummy_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = dummy_upstream.local_addr().unwrap();
+
+        #[derive(Debug)]
+        struct RejectAllVerifier;
+        #[async_trait]
+        impl RelayTicketVerifier for RejectAllVerifier {
+            async fn verify_handshake(
+                &self,
+                _handshake: &ParsedLpRelayHandshake,
+            ) -> Result<VerifiedRelayTicket, TransportError> {
+                Err(TransportError::DialFailed("rejected".to_string()))
+            }
+        }
+
+        let endpoint = AuthenticatedRelayEndpoint::start(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            Arc::new(RejectAllVerifier),
+        )
+        .await
+        .expect("start relay endpoint");
+
+        // Hold RELAY_MAX_PER_IP_CONNECTIONS (32) silent connections open from loopback without
+        // sending the preamble; the 33rd connection must be rejected immediately before spawn.
+        let mut held = Vec::with_capacity(RELAY_MAX_PER_IP_CONNECTIONS);
+        for _ in 0..RELAY_MAX_PER_IP_CONNECTIONS {
+            let stream = TcpStream::connect(endpoint.local_addr())
+                .await
+                .expect("connect within per-IP relay cap");
+            held.push(stream);
+        }
+
+        // Give the accept loop a moment to register all 32 guards.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut overflow = TcpStream::connect(endpoint.local_addr())
+            .await
+            .expect("tcp connect for overflow test");
+        let mut buf = [0u8; 32];
+        let read_res = tokio::time::timeout(Duration::from_millis(500), overflow.read(&mut buf))
+            .await
+            .expect("overflow connection must be dropped immediately without waiting 5s handshake timeout");
+        match read_res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("expected immediate EOF/reset on relay cap overflow, read {n} bytes"),
+        }
+        assert!(
+            endpoint.rejected_handshakes() >= 1,
+            "admission rejection must increment rejected_handshakes counter"
+        );
+
+        drop(held);
+        endpoint.shutdown();
     }
 }

@@ -12,9 +12,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use linkpulse_core::business::clipboard::{
     compute_text_sha256, AntiLoopGuard, LoopDecision, DEFAULT_MAX_TEXT_BYTES,
@@ -44,6 +44,7 @@ const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const TERMINAL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIPBOARD_CMD_CAPACITY: usize = 32;
+const MAX_PENDING_CLIPBOARD_PUSHES: usize = 64;
 
 /// Detached active session context passed into tool operations (never holds client state locks).
 #[derive(Clone)]
@@ -389,19 +390,51 @@ impl TerminalSessionHandle {
 
 enum ClipboardCommand {
     PushText {
+        seq: u64,
         text: String,
         reply: oneshot::Sender<Result<ClipboardSyncReceipt, LpFfiStatus>>,
+    },
+    CancelPending {
+        seq: u64,
     },
 }
 
 struct PendingClipboardPush {
     sha256: String,
     byte_len: usize,
+    sent_at: Instant,
     reply: oneshot::Sender<Result<ClipboardSyncReceipt, LpFfiStatus>>,
+}
+
+fn prune_pending_clipboard_pushes(
+    pending: &mut HashMap<u64, PendingClipboardPush>,
+    now: Instant,
+    ack_timeout: Duration,
+) {
+    let stale_keys: Vec<u64> = pending
+        .iter()
+        .filter_map(|(&seq, push)| {
+            if push.reply.is_closed() || now.saturating_duration_since(push.sent_at) >= ack_timeout {
+                Some(seq)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for seq in stale_keys {
+        if let Some(push) = pending.remove(&seq) {
+            if !push.reply.is_closed() {
+                let _ = push.reply.send(Err(LpFfiStatus::ErrNotConnected));
+            }
+        }
+    }
 }
 
 struct ClipboardSessionHandle {
     cmd_tx: mpsc::Sender<ClipboardCommand>,
+    next_seq: AtomicU64,
+    #[allow(dead_code)]
+    pending_count: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -410,11 +443,22 @@ impl ClipboardSessionHandle {
     fn spawn(
         local_device_id: String,
         session: &ActiveSessionContext,
+        stream: BusStream,
+    ) -> Arc<Self> {
+        Self::spawn_with_timeout(local_device_id, session, stream, CLIPBOARD_ACK_TIMEOUT)
+    }
+
+    fn spawn_with_timeout(
+        local_device_id: String,
+        session: &ActiveSessionContext,
         mut stream: BusStream,
+        ack_timeout: Duration,
     ) -> Arc<Self> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClipboardCommand>(CLIPBOARD_CMD_CAPACITY);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_ref = Arc::clone(&closed);
+        let pending_count = Arc::new(AtomicUsize::new(0));
+        let pending_count_ref = Arc::clone(&pending_count);
         let callbacks = Arc::clone(&session.callbacks);
         let tracker = Arc::clone(&session.tracker);
         let session_id = session.session_id;
@@ -424,7 +468,6 @@ impl ClipboardSessionHandle {
 
         let task = tokio::spawn(async move {
             let mut guard = AntiLoopGuard::new(local_device_id.clone());
-            let mut outbound_seq: u64 = 0;
             let mut pending: HashMap<u64, PendingClipboardPush> = HashMap::new();
 
             loop {
@@ -436,11 +479,16 @@ impl ClipboardSessionHandle {
                             break;
                         };
                         match cmd {
-                            ClipboardCommand::PushText { text, reply } => {
+                            ClipboardCommand::PushText { seq, text, reply } => {
+                                let now = Instant::now();
+                                prune_pending_clipboard_pushes(&mut pending, now, ack_timeout);
+                                pending_count_ref.store(pending.len(), Ordering::Release);
+                                if pending.len() >= MAX_PENDING_CLIPBOARD_PUSHES {
+                                    let _ = reply.send(Err(LpFfiStatus::ErrInternal));
+                                    continue;
+                                }
                                 let sha256 = compute_text_sha256(&text);
                                 let byte_len = text.len();
-                                outbound_seq = outbound_seq.saturating_add(1);
-                                let seq = outbound_seq;
                                 let frame = BusFrame::Clipboard(ClipboardMessage::TextUpdate {
                                     origin_device_id: local_device_id.clone(),
                                     seq,
@@ -456,9 +504,20 @@ impl ClipboardSessionHandle {
                                     PendingClipboardPush {
                                         sha256,
                                         byte_len,
+                                        sent_at: Instant::now(),
                                         reply,
                                     },
                                 );
+                                pending_count_ref.store(pending.len(), Ordering::Release);
+                            }
+                            ClipboardCommand::CancelPending { seq } => {
+                                pending.remove(&seq);
+                                prune_pending_clipboard_pushes(
+                                    &mut pending,
+                                    Instant::now(),
+                                    ack_timeout,
+                                );
+                                pending_count_ref.store(pending.len(), Ordering::Release);
                             }
                         }
                     }
@@ -472,6 +531,7 @@ impl ClipboardSessionHandle {
                         match msg {
                             ClipboardMessage::Ack { seq, accepted, reason } => {
                                 if let Some(push) = pending.remove(&seq) {
+                                    pending_count_ref.store(pending.len(), Ordering::Release);
                                     if accepted {
                                         guard.record_outbound(push.sha256.clone());
                                         let _ = push.reply.send(Ok(ClipboardSyncReceipt {
@@ -586,13 +646,25 @@ impl ClipboardSessionHandle {
             for (_, push) in pending.drain() {
                 let _ = push.reply.send(Err(LpFfiStatus::ErrNotConnected));
             }
+            pending_count_ref.store(0, Ordering::Release);
         });
 
         Arc::new(Self {
             cmd_tx,
+            next_seq: AtomicU64::new(1),
+            pending_count,
             closed,
             task: Mutex::new(Some(task)),
         })
+    }
+
+    fn next_outbound_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending_count.load(Ordering::Acquire)
     }
 
     fn is_closed(&self) -> bool {
@@ -656,10 +728,12 @@ impl MobileToolsBridge {
         }
 
         let handle = self.get_or_open_clipboard_session(&session).await?;
+        let seq = handle.next_outbound_seq();
         let (reply_tx, reply_rx) = oneshot::channel();
         if handle
             .cmd_tx
             .send(ClipboardCommand::PushText {
+                seq,
                 text: text.to_string(),
                 reply: reply_tx,
             })
@@ -673,7 +747,10 @@ impl MobileToolsBridge {
         let mut cancel_rx = session.cancel_rx.clone();
         let waited = tokio::select! {
             biased;
-            _ = wait_watch_true(&mut cancel_rx) => return Err(LpFfiStatus::ErrNotConnected),
+            _ = wait_watch_true(&mut cancel_rx) => {
+                let _ = handle.cmd_tx.try_send(ClipboardCommand::CancelPending { seq });
+                return Err(LpFfiStatus::ErrNotConnected);
+            }
             res = tokio::time::timeout(CLIPBOARD_ACK_TIMEOUT, reply_rx) => res,
         };
 
@@ -683,7 +760,10 @@ impl MobileToolsBridge {
                 self.evict_closed_clipboard(session.session_id, &handle);
                 Err(LpFfiStatus::ErrNotConnected)
             }
-            Err(_) => Err(LpFfiStatus::ErrNotConnected),
+            Err(_) => {
+                let _ = handle.cmd_tx.try_send(ClipboardCommand::CancelPending { seq });
+                Err(LpFfiStatus::ErrNotConnected)
+            }
         }
     }
 
@@ -1360,4 +1440,313 @@ pub(crate) fn decode_base64_strict(input: &str) -> Result<Vec<u8>, ()> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use super::*;
+
+    #[test]
+    fn clipboard_pending_prune_evicts_closed_and_expired_entries_and_respects_cap() {
+        let base = Instant::now();
+        let timeout = Duration::from_millis(200);
+        let mut pending: HashMap<u64, PendingClipboardPush> = HashMap::new();
+
+        // 1. Entry whose caller dropped its oneshot receiver (closed).
+        let (tx_closed, rx_closed) = oneshot::channel();
+        drop(rx_closed);
+        pending.insert(
+            1,
+            PendingClipboardPush {
+                sha256: "closed".to_string(),
+                byte_len: 4,
+                sent_at: base,
+                reply: tx_closed,
+            },
+        );
+
+        // 2. Entry that is still open, later expires.
+        let (tx_expired, mut rx_expired) = oneshot::channel();
+        pending.insert(
+            2,
+            PendingClipboardPush {
+                sha256: "expired".to_string(),
+                byte_len: 4,
+                sent_at: base,
+                reply: tx_expired,
+            },
+        );
+
+        // 3. Fresh entry sent later that must survive pruning at base + 250ms.
+        let (tx_fresh, mut rx_fresh) = oneshot::channel();
+        pending.insert(
+            3,
+            PendingClipboardPush {
+                sha256: "fresh".to_string(),
+                byte_len: 4,
+                sent_at: base + Duration::from_millis(150),
+                reply: tx_fresh,
+            },
+        );
+
+        // Before timeout: only closed entry (seq 1) is pruned.
+        prune_pending_clipboard_pushes(&mut pending, base + Duration::from_millis(50), timeout);
+        assert!(!pending.contains_key(&1));
+        assert!(pending.contains_key(&2));
+        assert!(pending.contains_key(&3));
+
+        // After timeout for seq 2 (at base + 250ms): seq 2 is pruned with ErrNotConnected,
+        // while seq 3 (only 100ms old) remains pending.
+        prune_pending_clipboard_pushes(&mut pending, base + Duration::from_millis(250), timeout);
+        assert!(!pending.contains_key(&2));
+        assert_eq!(rx_expired.try_recv(), Ok(Err(LpFfiStatus::ErrNotConnected)));
+        assert!(pending.contains_key(&3));
+        assert!(rx_fresh.try_recv().is_err());
+
+        assert_eq!(MAX_PENDING_CLIPBOARD_PUSHES, 64);
+    }
+
+    #[tokio::test]
+    async fn clipboard_session_timeout_cancel_and_pending_cap_cleanup() {
+        let dir = std::env::temp_dir().join(format!("lp-ffi-clip-cap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(linkpulse_core::TrustStore::open(&dir).unwrap());
+        let host_id = linkpulse_core::foundation::tls::generate_self_signed_identity(
+            "clip-cap-host",
+            &["127.0.0.1"],
+        )
+        .unwrap();
+        let ctrl_id = linkpulse_core::foundation::tls::generate_self_signed_identity(
+            "clip-cap-ctrl",
+            &["127.0.0.1"],
+        )
+        .unwrap();
+
+        struct SilentClipboardHandler;
+        impl linkpulse_core::foundation::BusinessModule for SilentClipboardHandler {
+            fn stream_kind(&self) -> BusStreamKind {
+                BusStreamKind::Clipboard
+            }
+            fn handle<'life0, 'async_trait>(
+                &'life0 self,
+                _ctx: Arc<linkpulse_core::foundation::BusinessContext>,
+                mut stream: BusStream,
+            ) -> Pin<Box<dyn Future<Output = Result<(), FoundationError>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    while stream.recv().await.is_some() {
+                        // Intentionally swallow frames without replying Ack to simulate peer stall.
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        let mut registry = linkpulse_core::foundation::BusinessRegistry::new();
+        registry.register(Arc::new(SilentClipboardHandler));
+        let authority = Arc::new(linkpulse_core::foundation::auth::DefaultSessionAuthority::new(
+            "clip-cap-host",
+            Arc::clone(&store),
+        ));
+        store
+            .upsert_controller_with_tools(
+                linkpulse_core::trust_store::TrustedControllerRecord {
+                    client_device_id: "clip-cap-ctrl".to_string(),
+                    client_name: "Clip Ctrl".to_string(),
+                    client_os: linkpulse_proto::DeviceOs::Ios,
+                    client_spki_sha256: ctrl_id.spki_sha256.clone(),
+                    engine_client_uuid: None,
+                    permission: linkpulse_proto::LinkPulsePermission::full_control(),
+                    always_use_virtual_display: false,
+                    origin: linkpulse_core::TrustOrigin::LanInteractive,
+                    account_id: None,
+                    trusted_at: linkpulse_proto::HostRuntimeStatus::unsupported("").updated_at,
+                    last_seen_at: None,
+                },
+                linkpulse_proto::ToolPermission::all_enabled(),
+            )
+            .unwrap();
+
+        let bus_server = linkpulse_core::foundation::BusServer::new(
+            linkpulse_core::foundation::BusServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                tls: linkpulse_core::foundation::tls::BusTlsServerConfig {
+                    identity: host_id.clone(),
+                    require_client_auth: true,
+                },
+            },
+            Arc::new(registry),
+        )
+        .with_authority(authority)
+        .start()
+        .await
+        .expect("start bus server");
+
+        let bus_port = bus_server.local_addr().port();
+        let route = linkpulse_core::PreparedRoute {
+            dial_host: "127.0.0.1".to_string(),
+            stream_http_port: 48189,
+            stream_https_port: 48184,
+            lan_ctrl_port: bus_port,
+            kind: linkpulse_core::RouteKind::LanDirect,
+            is_remote: false,
+            mtu_packet_size: 1392,
+            candidate: linkpulse_proto::ConnectionCandidate {
+                candidate_type: linkpulse_proto::CandidateType::LanIpv4,
+                addr: format!("127.0.0.1:{bus_port}"),
+                priority: 100,
+            },
+            transport_name: "test-loopback",
+            lease: Box::new(linkpulse_core::NoopRouteLease),
+        };
+        let client = Arc::new(
+            BusClient::connect_pinned(&route, &ctrl_id, &host_id.spki_sha256)
+                .await
+                .expect("connect bus client"),
+        );
+
+        let session_id = Uuid::new_v4();
+        let mut ctrl_stream = client.open_stream(BusStreamKind::Control).await.unwrap();
+        let _ = client
+            .hello(&mut ctrl_stream, linkpulse_proto::HostCapabilities::default())
+            .await
+            .unwrap();
+        let auth_reply = client
+            .authorize_session(
+                &mut ctrl_stream,
+                session_id,
+                None,
+                SessionPermission {
+                    view: true,
+                    input: true,
+                    tools: linkpulse_proto::ToolPermission::all_enabled(),
+                },
+            )
+            .await
+            .unwrap();
+        let effective_permissions = match auth_reply {
+            linkpulse_proto::ControlMessage::AuthorizeResult {
+                allowed: true,
+                effective_permissions,
+                ..
+            } => effective_permissions,
+            other => panic!("expected allowed AuthorizeResult, got {other:?}"),
+        };
+
+        let clip_stream = client.open_stream(BusStreamKind::Clipboard).await.unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let ctx = ActiveSessionContext {
+            session_id,
+            attempt_id: Uuid::new_v4(),
+            target_device_id: "clip-cap-host".to_string(),
+            view_only: false,
+            effective_permissions,
+            bus_client: Arc::clone(&client),
+            cancel_rx,
+            tracker: Arc::new(MobileLifecycleTracker::new(Uuid::new_v4(), session_id)),
+            callbacks: Arc::new(CallbackRegistry::new()),
+        };
+
+        let ack_timeout = Duration::from_millis(80);
+        let handle = ClipboardSessionHandle::spawn_with_timeout(
+            "clip-cap-ctrl".to_string(),
+            &ctx,
+            clip_stream,
+            ack_timeout,
+        );
+
+        // 1. Push + caller timeout + CancelPending cleans up pending map to 0.
+        let seq1 = handle.next_outbound_seq();
+        let (tx1, rx1) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(ClipboardCommand::PushText {
+                seq: seq1,
+                text: "hello-timeout".to_string(),
+                reply: tx1,
+            })
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), rx1)
+            .await
+            .is_err());
+        handle
+            .cmd_tx
+            .send(ClipboardCommand::CancelPending { seq: seq1 })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            handle.pending_len(),
+            0,
+            "CancelPending after timeout must clean up pending map"
+        );
+
+        // 2. Fill pending map to MAX_PENDING_CLIPBOARD_PUSHES (64); 65th push fails fast,
+        //    and after ack_timeout elapses, pruning clears all 64 expired entries so a new push succeeds.
+        let mut live_rxs = Vec::with_capacity(MAX_PENDING_CLIPBOARD_PUSHES);
+        for i in 0..MAX_PENDING_CLIPBOARD_PUSHES {
+            let seq = handle.next_outbound_seq();
+            let (tx, rx) = oneshot::channel();
+            handle
+                .cmd_tx
+                .send(ClipboardCommand::PushText {
+                    seq,
+                    text: format!("msg-{i}"),
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            live_rxs.push(rx);
+        }
+        for _ in 0..20 {
+            if handle.pending_len() == MAX_PENDING_CLIPBOARD_PUSHES {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(handle.pending_len(), MAX_PENDING_CLIPBOARD_PUSHES);
+
+        // 65th push while all 64 are fresh must be rejected immediately.
+        let (tx_over, rx_over) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(ClipboardCommand::PushText {
+                seq: handle.next_outbound_seq(),
+                text: "overflow".to_string(),
+                reply: tx_over,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rx_over.await.unwrap(), Err(LpFfiStatus::ErrInternal));
+
+        // After ack_timeout elapses, next push prunes all 64 expired entries and inserts itself.
+        tokio::time::sleep(ack_timeout + Duration::from_millis(30)).await;
+        let (tx_after, _rx_after) = oneshot::channel();
+        handle
+            .cmd_tx
+            .send(ClipboardCommand::PushText {
+                seq: handle.next_outbound_seq(),
+                text: "after-prune".to_string(),
+                reply: tx_after,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            handle.pending_len(),
+            1,
+            "expired pending pushes must be pruned on subsequent push"
+        );
+
+        handle.close_now();
+        bus_server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

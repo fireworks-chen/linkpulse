@@ -35,25 +35,32 @@ pub mod d3d11;
 pub mod decoder_d3d11va;
 pub mod hud_d2d;
 pub mod input_raw;
+pub mod pacer;
 pub mod window;
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 pub use audio_wasapi::probe_opus_decoder;
 pub use d3d11::probe_d3d11_pipeline;
-pub use decoder_d3d11va::{is_ffmpeg_d3d11va_available, probe_mf_h264_mft};
+pub use decoder_d3d11va::{
+    is_ffmpeg_d3d11va_available, local_video_decoder_capabilities, probe_mf_h264_mft,
+};
 pub use hud_d2d::probe_d2d_hud_resources;
 pub use window::{primary_display_refresh_hz, primary_display_resolution};
 
 use crate::sys_windows::audio_wasapi::WasapiAudioPlayer;
 use crate::sys_windows::decoder_d3d11va::VideoDecoder;
 use crate::sys_windows::window::{
-    post_ui_message, spawn_win32_ui_thread, SharedWindowState, WM_APP_CLOSE, WM_APP_PRESENT,
-    WM_APP_SYNC_STATE, WM_APP_TELEMETRY,
+    post_ui_message, spawn_win32_ui_thread, SharedWindowState, WM_APP_CLOSE, WM_APP_SYNC_STATE,
+    WM_APP_TELEMETRY,
 };
-use crate::{NativePlayerConfig, NativePlayerError, NativeStreamState, NativeVideoCodec};
+use crate::{
+    NativePlayerConfig, NativePlayerError, NativeStreamState, NativeVideoCodec,
+    StreamTelemetryMetrics, VideoFrameTimingMeta,
+};
 
 /// Thread-safe handle owning the pure-native Windows GPU streaming window and pipelines.
 pub(crate) struct WindowsPlayerInner {
@@ -108,14 +115,35 @@ impl WindowsPlayerInner {
         data: &[u8],
         pts_us: u64,
     ) -> Result<(), NativePlayerError> {
+        self.submit_video_padded_annex_b(
+            codec,
+            is_idr,
+            data,
+            None,
+            VideoFrameTimingMeta {
+                pts_us,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn submit_video_padded_annex_b(
+        &self,
+        codec: NativeVideoCodec,
+        is_idr: bool,
+        data: &[u8],
+        padded_ptr: Option<*const u8>,
+        timing: VideoFrameTimingMeta,
+    ) -> Result<(), NativePlayerError> {
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(NativePlayerError::Closed);
         }
 
+        let decode_start = Instant::now();
         let decoded = {
             let mut dec = self.decoder.lock().unwrap_or_else(|e| e.into_inner());
 
-            // Check if the UI thread rebuilt D3D11 after DXGI_ERROR_DEVICE_REMOVED/RESET.
+            // Check if RenderPacerThread rebuilt D3D11 after DXGI_ERROR_DEVICE_REMOVED/RESET.
             let device_gen = self.shared.device_generation.load(Ordering::Acquire);
             if let Ok(dev_guard) = self.shared.active_device.lock() {
                 if let Some(ref active_dev) = *dev_guard {
@@ -125,20 +153,29 @@ impl WindowsPlayerInner {
                 }
             }
 
-            dec.submit_annex_b(codec, is_idr, data, pts_us)?
+            dec.submit_padded_access_unit(
+                codec,
+                is_idr,
+                data,
+                padded_ptr,
+                timing.pts_us,
+                timing.host_processing_latency_100us,
+                timing.trusted_depacketizer,
+            )?
         };
+        let decode_us = decode_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         if let Some(frame) = decoded {
+            self.shared
+                .render_mailbox
+                .timings
+                .record_decode_us(decode_us);
             self.shared.video_width.store(frame.width, Ordering::Release);
-            self.shared.video_height.store(frame.height, Ordering::Release);
-            if let Ok(mut slot) = self.shared.latest_frame.lock() {
-                *slot = Some(frame);
-            }
-            // Coalesce WM_APP_PRESENT so back-to-back decoded frames never flood the UI message
-            // queue and delay mouse/keyboard input dispatch.
-            if !self.shared.present_pending.swap(true, Ordering::AcqRel) {
-                post_ui_message(self.hwnd_raw.load(Ordering::Acquire), WM_APP_PRESENT);
-            }
+            self.shared
+                .video_height
+                .store(frame.height, Ordering::Release);
+            // Push directly into RenderPacerThread's bounded FramePacerQueue (never blocks UI!).
+            self.shared.render_mailbox.push_decoded_frame(frame);
         }
 
         Ok(())
@@ -162,6 +199,26 @@ impl WindowsPlayerInner {
             self.shared.video_height.store(height, Ordering::Release);
         }
         post_ui_message(self.hwnd_raw.load(Ordering::Acquire), WM_APP_TELEMETRY);
+    }
+
+    pub(crate) fn update_telemetry_extended(&self, metrics: StreamTelemetryMetrics) {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.shared
+            .render_mailbox
+            .timings
+            .rx_bitrate_kbps
+            .store(metrics.rx_bitrate_kbps, Ordering::Relaxed);
+        self.update_telemetry(metrics.rtt_ms, metrics.fps, metrics.width, metrics.height);
+    }
+
+    pub(crate) fn pipeline_timing_snapshot(&self) -> Option<StreamTelemetryMetrics> {
+        let rtt = self.shared.rtt_ms.load(Ordering::Acquire);
+        let fps = self.shared.fps.load(Ordering::Acquire);
+        let w = self.shared.video_width.load(Ordering::Acquire);
+        let h = self.shared.video_height.load(Ordering::Acquire);
+        Some(self.shared.render_mailbox.timings.snapshot(rtt, fps, w, h))
     }
 
     pub(crate) fn set_view_only(&self, view_only: bool) {
@@ -204,6 +261,7 @@ impl WindowsPlayerInner {
 
     pub(crate) fn close(&self) {
         self.shared.closed.store(true, Ordering::Release);
+        self.shared.render_mailbox.signal_shutdown();
         self.audio.stop();
         let hwnd_raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if hwnd_raw != 0 {
@@ -226,6 +284,7 @@ impl Drop for WindowsPlayerInner {
                 }
             }
         }
+        self.shared.shutdown_input();
     }
 }
 
@@ -320,7 +379,7 @@ mod tests {
         MENU_CMD_TOGGLE_AUDIO, MENU_CMD_TOGGLE_AUTO_LOCK, MENU_CMD_TOGGLE_FULLSCREEN,
         MENU_CMD_TOGGLE_HIDE_FLOATING_BALL, MENU_CMD_TOGGLE_HOST_MUTED, MENU_CMD_TOGGLE_MOUSE_LOCK,
         MENU_CMD_TOGGLE_SHOW_STATS, MENU_CMD_TOGGLE_VIEW_ONLY, MENU_CMD_TOGGLE_VIRTUAL_DISPLAY,
-        WM_APP_CLOSE, WM_APP_PRESENT,
+        WM_APP_CLOSE,
     };
     use crate::{
         CodecPreference, ColorMode, NativePlayerConfig, NativePlayerError, NativeVideoCodec,
@@ -548,7 +607,7 @@ mod tests {
         assert!(hud_state.telemetry_text().starts_with("14ms · 60 FPS"));
 
         // 8. Half-texel UV clamping bounds for 1080p inside 1088p macroblock-aligned surface
-        assert_eq!(SWAP_CHAIN_BUFFER_COUNT, 5);
+        assert_eq!(SWAP_CHAIN_BUFFER_COUNT, 3);
         let (uv_scale, y_uv_max, c_uv_max) = compute_uv_bounds(1920, 1080, 1920, 1088);
         assert!((uv_scale[1] - 1080.0 / 1088.0).abs() < 1e-6);
         assert!((y_uv_max[1] - 1079.5 / 1088.0).abs() < 1e-6);
@@ -1463,6 +1522,11 @@ mod tests {
                 uv_plane: vec![128u8; 64 * 32],
                 uv_stride: 64,
             },
+            pts_us: 0,
+            host_processing_latency_100us: 0,
+            decode_done_at: None,
+            device_generation: 0,
+            decoder_pool_gen: 1,
         };
 
         // Part A: Direct D3d11Renderer + SwapChain::Present verification.
@@ -1568,6 +1632,11 @@ mod tests {
                     array_slice: 0,
                     _keep_alive: Box::new(()),
                 },
+                pts_us: 0,
+                host_processing_latency_100us: 0,
+                decode_done_at: None,
+                device_generation: renderer.device_generation(),
+                decoder_pool_gen: 1,
             };
             assert_eq!(
                 renderer.render_and_present(Some(&bad_frame), &hud, true),
@@ -1639,19 +1708,17 @@ mod tests {
         let (hwnd_raw, _dev, ui_thread) =
             spawn_win32_ui_thread(Arc::clone(&shared)).expect("spawn_win32_ui_thread");
 
-        // Submit frame 1 to UI thread and wait for real FirstFramePresented after SwapChain::Present.
-        *shared.latest_frame.lock().unwrap() = Some(make_nv12_frame());
-        post_ui_message(hwnd_raw, WM_APP_PRESENT);
+        // Submit frame 1 directly to RenderPacerThread and wait for real FirstFramePresented.
+        shared.render_mailbox.push_decoded_frame(make_nv12_frame());
         let ev = ffp_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("expected FirstFramePresented from Win32 UI thread after real Present");
+            .expect("expected FirstFramePresented from RenderPacerThread after real Present");
         assert_eq!(ev, PlayerControlEvent::FirstFramePresented);
         assert!(shared.first_frame_presented.load(Ordering::Acquire));
         assert!(shared.rendered_frames.load(Ordering::Acquire) >= 1);
 
         // Submit frame 2 and confirm rendered_frames advances while FirstFramePresented stays 1.
-        *shared.latest_frame.lock().unwrap() = Some(make_nv12_frame());
-        post_ui_message(hwnd_raw, WM_APP_PRESENT);
+        shared.render_mailbox.push_decoded_frame(make_nv12_frame());
         for _ in 0..100 {
             if shared.rendered_frames.load(Ordering::Acquire) >= 2 {
                 break;
@@ -1663,6 +1730,7 @@ mod tests {
 
         post_ui_message(hwnd_raw, WM_APP_CLOSE);
         ui_thread.join().expect("UI thread exit cleanly");
+        shared.shutdown_input();
     }
 
     #[test]
@@ -2650,5 +2718,302 @@ mod tests {
 
         post_ui_message(hwnd_raw, WM_APP_CLOSE);
         ui_thread.join().expect("UI thread exit cleanly");
+        shared.shutdown_input();
+    }
+
+    #[test]
+    fn test_local_decoder_caps_gate_yuv444_off_and_disable_control_center_item() {
+        let caps = super::local_video_decoder_capabilities();
+        assert!(caps.h264, "H.264 must always be supported on Windows");
+        assert!(
+            !caps.yuv444_8bit && !caps.yuv444_10bit,
+            "Windows NV12/P010 shader must truthfully report yuv444 unsupported"
+        );
+        assert!(caps.supports_color_mode(ColorMode::Standard420));
+        assert!(!caps.supports_color_mode(ColorMode::TrueColor444));
+
+        let snap = ControlCenterMenuSnapshot {
+            anchor_screen_x: 0,
+            anchor_screen_y: 0,
+            align_left: true,
+            video_width: 1920,
+            video_height: 1080,
+            target_fps: 60,
+            bitrate_kbps: 35_000,
+            controller_width: 1920,
+            controller_height: 1080,
+            host_native_width: 1920,
+            host_native_height: 1080,
+            resolution_mode: ResolutionMode::FollowHost,
+            quality_mode: StreamQualityMode::UltraHd,
+            custom_bitrate_enabled: false,
+            custom_bitrate_kbps: 35_000,
+            color_mode: ColorMode::Standard420,
+            codec_preference: CodecPreference::Auto,
+            privacy_mode: PrivacyScreenMode::Off,
+            host_muted: true,
+            auto_lock_on_disconnect: false,
+            audio_enabled: true,
+            view_only: false,
+            virtual_display: false,
+            fullscreen: false,
+            hide_floating_ball_in_fullscreen: false,
+            mouse_locked: false,
+            show_stats: false,
+        };
+        let items = build_control_center_menu_items(snap);
+        fn find_cmd_enabled(items: &[ControlCenterMenuItem], target_id: u32) -> Option<bool> {
+            for item in items {
+                match item {
+                    ControlCenterMenuItem::Command { id, enabled, .. } if *id == target_id => {
+                        return Some(*enabled);
+                    }
+                    ControlCenterMenuItem::Submenu { children, .. } => {
+                        if let Some(found) = find_cmd_enabled(children, target_id) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        assert_eq!(find_cmd_enabled(&items, MENU_CMD_COLOR_BASE), Some(true));
+        assert_eq!(
+            find_cmd_enabled(&items, MENU_CMD_COLOR_BASE + 1),
+            Some(false),
+            "4:4:4 option must be disabled in Windows Control Center when unsupported"
+        );
+    }
+
+    #[test]
+    fn test_d3d11_context_lock_reentrant_and_c_callbacks() {
+        use super::d3d11::{d3d11_context_lock_cb, d3d11_context_unlock_cb, D3d11ContextLock};
+        let lock = Arc::new(D3d11ContextLock::new());
+        // Reentrant lock on same thread must not deadlock.
+        {
+            let _g1 = lock.lock();
+            let _g2 = lock.lock();
+            unsafe {
+                let raw = Arc::as_ptr(&lock) as *mut c_void;
+                d3d11_context_lock_cb(raw);
+                d3d11_context_unlock_cb(raw);
+            }
+        }
+        // Cross-thread mutual exclusion stress.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let l = Arc::clone(&lock);
+            let c = Arc::clone(&counter);
+            handles.push(thread::spawn(move || {
+                let raw = Arc::as_ptr(&l) as *mut c_void;
+                for _ in 0..250 {
+                    unsafe {
+                        d3d11_context_lock_cb(raw);
+                    }
+                    c.fetch_add(1, Ordering::Relaxed);
+                    unsafe {
+                        d3d11_context_unlock_cb(raw);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("lock stress worker");
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 1000);
+    }
+
+    #[test]
+    fn test_render_pacer_resize_dpi_and_input_coalesce_clean_shutdown_stress() {
+        let dispatched_inputs = Arc::new(Mutex::new(Vec::<PlayerInputEvent>::new()));
+        let dispatched_cb = Arc::clone(&dispatched_inputs);
+        let cfg = NativePlayerConfig {
+            session_id: uuid::Uuid::new_v4(),
+            device_name: "pacer-stress".to_string(),
+            width: 128,
+            height: 128,
+            fps: 60,
+            codec: NativeVideoCodec::H264,
+            view_only: false,
+            virtual_display: false,
+            on_input: Arc::new(move |ev| {
+                dispatched_cb.lock().unwrap().push(ev);
+            }),
+            on_control: Arc::new(|_| {}),
+            on_file_drop: None,
+        };
+        let shared = Arc::new(SharedWindowState::new(cfg));
+        let (hwnd_raw, _dev, ui_thread) =
+            spawn_win32_ui_thread(Arc::clone(&shared)).expect("spawn_win32_ui_thread");
+
+        // Interleave rapid decoded frames, resizes, DPI changes, and coalesced mouse+click events.
+        for i in 0..10u64 {
+            shared.render_mailbox.post_resize(320 + (i as u32) * 16, 240 + (i as u32) * 8, false);
+            shared.render_mailbox.post_dpi(if i % 2 == 0 { 96.0 } else { 144.0 });
+            shared.render_mailbox.push_decoded_frame(DecodedVideoFrame {
+                width: 64,
+                height: 64,
+                format: FramePixelFormat::Nv12,
+                color_matrix: ColorMatrix::Bt709,
+                color_range: ColorRange::Limited,
+                source: DecodedFrameSource::CpuPlanes {
+                    y_plane: vec![200u8; 64 * 64],
+                    y_stride: 64,
+                    uv_plane: vec![128u8; 64 * 32],
+                    uv_stride: 64,
+                },
+                pts_us: (i + 1) * 16_666,
+                host_processing_latency_100us: 30,
+                decode_done_at: Some(std::time::Instant::now()),
+                device_generation: 0,
+                decoder_pool_gen: 1,
+            });
+            shared.emit_input(PlayerInputEvent::MouseMoveRelative { dx: 4, dy: -2 });
+        }
+        shared.emit_input(PlayerInputEvent::MouseButton {
+            button: MOUSE_BUTTON_LEFT,
+            pressed: true,
+        });
+
+        for _ in 0..100 {
+            if shared.rendered_frames.load(Ordering::Acquire) >= 1
+                && dispatched_inputs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, PlayerInputEvent::MouseButton { .. }))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shared.rendered_frames.load(Ordering::Acquire) >= 1);
+
+        // Verify clean 6-step shutdown without any SendMessage/DestroyWindow deadlock.
+        post_ui_message(hwnd_raw, WM_APP_CLOSE);
+        ui_thread.join().expect("UI thread + RenderPacerThread must exit cleanly");
+        shared.shutdown_input();
+
+        let events = dispatched_inputs.lock().unwrap();
+        let click_pos = events
+            .iter()
+            .position(|e| matches!(e, PlayerInputEvent::MouseButton { pressed: true, .. }))
+            .expect("mouse click must be dispatched");
+        let total_dx: i32 = events[..click_pos]
+            .iter()
+            .filter_map(|e| match e {
+                PlayerInputEvent::MouseMoveRelative { dx, .. } => Some(*dx as i32),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            total_dx, 40,
+            "all coalesced relative mouse deltas must flush strictly before the click"
+        );
+    }
+
+    #[test]
+    fn test_d3d11_renderer_drops_stale_device_generation_texture() {
+        unsafe extern "system" fn test_gen_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let hmod = GetModuleHandleW(PCWSTR::null()).expect("GetModuleHandleW");
+            let hinst = HINSTANCE(hmod.0);
+            let cls_name = w!("LinkPulseStaleGenTestWnd");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(test_gen_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: cls_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                cls_name,
+                w!("LinkPulseStaleGenTest"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                256,
+                256,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("CreateWindowExW");
+
+            let rendered = Arc::new(AtomicU64::new(0));
+            let mut renderer = D3d11Renderer::new(hwnd, 256, 256, 96.0, Arc::clone(&rendered))
+                .expect("D3d11Renderer::new");
+            let old_dev = renderer.shared_device();
+            let old_gen = old_dev.generation();
+
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 64,
+                Height: 64,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut old_tex: Option<ID3D11Texture2D> = None;
+            old_dev
+                .inner()
+                .CreateTexture2D(&desc, None, Some(&mut old_tex))
+                .expect("CreateTexture2D(NV12)");
+
+            // Rebuild renderer (bumps device_generation -> old_gen + 1).
+            let _new_dev = renderer.rebuild_after_device_lost().expect("TDR rebuild");
+            assert_eq!(renderer.device_generation(), old_gen + 1);
+
+            let stale_frame = DecodedVideoFrame {
+                width: 64,
+                height: 64,
+                format: FramePixelFormat::Nv12,
+                color_matrix: ColorMatrix::Bt709,
+                color_range: ColorRange::Limited,
+                source: DecodedFrameSource::D3d11Texture {
+                    texture: SendD3d11Texture::new(old_tex.unwrap()),
+                    array_slice: 0,
+                    _keep_alive: Box::new(()),
+                },
+                pts_us: 1000,
+                host_processing_latency_100us: 0,
+                decode_done_at: None,
+                device_generation: old_gen,
+                decoder_pool_gen: 1,
+            };
+            let hud = HudRenderState::new("stale-gen".to_string(), 64, 64, 60, false);
+            assert_eq!(
+                renderer.render_and_present(Some(&stale_frame), &hud, true),
+                PresentOutcome::Presented
+            );
+            assert_eq!(
+                rendered.load(Ordering::Acquire),
+                0,
+                "stale pre-TDR GPU texture must be rejected without binding or counting as rendered"
+            );
+
+            drop(renderer);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

@@ -321,6 +321,10 @@ pub type DecoderRendererCleanup = Option<unsafe extern "C" fn()>;
 pub type DecoderRendererSubmitDecodeUnit =
     Option<unsafe extern "C" fn(*mut DecodeUnit) -> c_int>;
 
+/// Opaque handle to a queued video decode unit returned by `LiWaitForNextVideoFrame` /
+/// `LiPollNextVideoFrame` and released via `LiCompleteVideoFrame` (`Limelight.h`).
+pub type VideoFrameHandle = *mut c_void;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecoderRendererCallbacks {
@@ -527,6 +531,16 @@ extern "C" {
     pub fn LiGetHostFeatureFlags() -> u32;
     pub fn LiGetMillis() -> u64;
     pub fn LiGetMicroseconds() -> u64;
+    pub fn LiWaitForNextVideoFrame(
+        frame_handle: *mut VideoFrameHandle,
+        decode_unit: *mut *mut DecodeUnit,
+    ) -> bool;
+    pub fn LiPollNextVideoFrame(
+        frame_handle: *mut VideoFrameHandle,
+        decode_unit: *mut *mut DecodeUnit,
+    ) -> bool;
+    pub fn LiWakeWaitForVideoFrame();
+    pub fn LiCompleteVideoFrame(handle: VideoFrameHandle, dr_status: c_int);
     pub fn LiGetPendingVideoFrames() -> c_int;
     pub fn LiGetPendingAudioDuration() -> c_int;
     pub fn LiGetRTPAudioStats(stats: *mut RtpAudioStats);

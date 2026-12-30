@@ -157,8 +157,14 @@ impl Default for TrustStoreSnapshot {
 }
 
 /// Thread-safe, atomically persisted trust store backed by `linkpulse_trust.json`.
+///
+/// Writers serialize on `write_mutex`, clone-and-mutate a Copy-on-Write snapshot, perform atomic
+/// disk persistence completely outside `state: RwLock<...>`, and swap the new snapshot into RAM
+/// only after disk persistence succeeds (zero reader stalls during `sync_all` and zero RAM drift
+/// on disk failure).
 pub struct TrustStore {
     path: PathBuf,
+    write_mutex: Mutex<()>,
     state: RwLock<TrustStoreSnapshot>,
 }
 
@@ -176,8 +182,94 @@ impl TrustStore {
 
         Ok(Self {
             path,
+            write_mutex: Mutex::new(()),
             state: RwLock::new(snapshot),
         })
+    }
+
+    fn mutate_and_persist<T, F>(&self, mutate: F) -> Result<T, TrustStoreError>
+    where
+        F: FnOnce(&mut TrustStoreSnapshot) -> Result<(bool, T), TrustStoreError>,
+    {
+        let _write_guard = self
+            .write_mutex
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("trust store write lock poisoned".to_string()))?;
+        let mut next = self
+            .state
+            .read()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?
+            .clone();
+        let (changed, output) = mutate(&mut next)?;
+        if changed {
+            write_json_atomic(&self.path, &next)?;
+            let mut state_guard = self
+                .state
+                .write()
+                .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+            *state_guard = next;
+        }
+        Ok(output)
+    }
+
+    /// Fail-closed Copy-on-Write persistence for security revocations (`P0-4`):
+    /// performs disk I/O completely outside `state: RwLock<...>` (zero reader stall),
+    /// always commits the revoked/narrowed state into RAM so a revoked controller cannot
+    /// remain trusted in memory if disk persistence fails, and still propagates the I/O error.
+    fn mutate_and_persist_fail_closed<T, F>(&self, mutate: F) -> Result<T, TrustStoreError>
+    where
+        F: FnOnce(&mut TrustStoreSnapshot) -> Result<(bool, T), TrustStoreError>,
+    {
+        let _write_guard = self
+            .write_mutex
+            .lock()
+            .map_err(|_| TrustStoreError::Vault("trust store write lock poisoned".to_string()))?;
+        let mut next = self
+            .state
+            .read()
+            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?
+            .clone();
+        let (changed, output) = mutate(&mut next)?;
+        if changed {
+            let io_res = write_json_atomic(&self.path, &next);
+            let mut state_guard = self
+                .state
+                .write()
+                .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
+            *state_guard = next;
+            drop(state_guard);
+            io_res?;
+        }
+        Ok(output)
+    }
+
+    fn canonical_spki_key(spki_sha256: &str) -> String {
+        let trimmed = spki_sha256.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let hex = trimmed
+            .strip_prefix("spki-")
+            .or_else(|| trimmed.strip_prefix("SPKI-"))
+            .unwrap_or(trimmed);
+        format!("spki-{}", hex.to_ascii_lowercase())
+    }
+
+    fn spki_matches(lhs: &str, rhs: &str) -> bool {
+        let l = lhs.trim();
+        let r = rhs.trim();
+        if l.is_empty() || r.is_empty() {
+            return false;
+        }
+        let lh = l
+            .strip_prefix("spki-")
+            .or_else(|| l.strip_prefix("SPKI-"))
+            .unwrap_or(l);
+        let rh = r
+            .strip_prefix("spki-")
+            .or_else(|| r.strip_prefix("SPKI-"))
+            .unwrap_or(r);
+        lh.eq_ignore_ascii_case(rh)
     }
 
     pub fn path(&self) -> &Path {
@@ -199,12 +291,10 @@ impl TrustStore {
     }
 
     pub fn set_auth_policy(&self, policy: RemoteAuthPolicy) -> Result<(), TrustStoreError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        guard.auth_policy = policy;
-        write_json_atomic(&self.path, &*guard)
+        self.mutate_and_persist(|snap| {
+            snap.auth_policy = policy;
+            Ok((true, ()))
+        })
     }
 
     pub fn list_hosts(&self) -> Vec<TrustedHostRecord> {
@@ -232,32 +322,25 @@ impl TrustStore {
             .unwrap_or_else(|e| e.into_inner())
             .trusted_hosts
             .values()
-            .find(|r| r.spki_sha256 == spki_sha256)
+            .find(|r| Self::spki_matches(&r.spki_sha256, spki_sha256))
             .cloned()
     }
 
     pub fn upsert_host(&self, record: TrustedHostRecord) -> Result<(), TrustStoreError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        guard.trusted_hosts.insert(record.device_id.clone(), record);
-        write_json_atomic(&self.path, &*guard)
+        self.mutate_and_persist(|snap| {
+            snap.trusted_hosts.insert(record.device_id.clone(), record);
+            Ok((true, ()))
+        })
     }
 
     pub fn remove_host(
         &self,
         device_id: &str,
     ) -> Result<Option<TrustedHostRecord>, TrustStoreError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        let removed = guard.trusted_hosts.remove(device_id);
-        if removed.is_some() {
-            write_json_atomic(&self.path, &*guard)?;
-        }
-        Ok(removed)
+        self.mutate_and_persist(|snap| {
+            let removed = snap.trusted_hosts.remove(device_id);
+            Ok((removed.is_some(), removed))
+        })
     }
 
     pub fn list_controllers(&self) -> Vec<TrustedControllerRecord> {
@@ -271,45 +354,93 @@ impl TrustStore {
     }
 
     pub fn get_controller_by_spki(&self, spki_sha256: &str) -> Option<TrustedControllerRecord> {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .trusted_controllers
-            .get(spki_sha256)
-            .cloned()
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let key = Self::resolve_controller_key(&guard.trusted_controllers, spki_sha256)?;
+        guard.trusted_controllers.get(&key).cloned()
     }
 
     pub fn upsert_controller(
         &self,
-        record: TrustedControllerRecord,
+        mut record: TrustedControllerRecord,
     ) -> Result<(), TrustStoreError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        guard
-            .trusted_controllers
-            .insert(record.client_spki_sha256.clone(), record);
-        write_json_atomic(&self.path, &*guard)
+        self.mutate_and_persist(|snap| {
+            let canonical = Self::canonical_spki_key(&record.client_spki_sha256);
+            let key = if canonical.is_empty() {
+                record.client_spki_sha256.clone()
+            } else {
+                record.client_spki_sha256 = canonical.clone();
+                canonical
+            };
+            // Remove any non-canonical alias keys and migrate existing tool grants to canonical key.
+            let stale_ctrl_keys: Vec<String> = snap
+                .trusted_controllers
+                .keys()
+                .filter(|k| *k != &key && Self::spki_matches(k, &key))
+                .cloned()
+                .collect();
+            for stale in stale_ctrl_keys {
+                snap.trusted_controllers.remove(&stale);
+            }
+            let stale_tool_keys: Vec<String> = snap
+                .controller_tool_permissions
+                .keys()
+                .filter(|k| *k != &key && Self::spki_matches(k, &key))
+                .cloned()
+                .collect();
+            let mut migrated_perm = None;
+            for stale in stale_tool_keys {
+                if let Some(perm) = snap.controller_tool_permissions.remove(&stale) {
+                    migrated_perm.get_or_insert(perm);
+                }
+            }
+            if let Some(perm) = migrated_perm {
+                snap.controller_tool_permissions
+                    .entry(key.clone())
+                    .or_insert(perm);
+            }
+            snap.trusted_controllers.insert(key, record);
+            Ok((true, ()))
+        })
     }
 
     /// Atomically persists a trusted controller alongside its explicit ordinary-user
     /// [`ToolPermission`] ceiling in a single `linkpulse_trust.json` write.
     pub fn upsert_controller_with_tools(
         &self,
-        record: TrustedControllerRecord,
+        mut record: TrustedControllerRecord,
         tool_permission: ToolPermission,
     ) -> Result<(), TrustStoreError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        let spki = record.client_spki_sha256.clone();
-        guard.trusted_controllers.insert(spki.clone(), record);
-        guard
-            .controller_tool_permissions
-            .insert(spki, tool_permission);
-        write_json_atomic(&self.path, &*guard)
+        self.mutate_and_persist(|snap| {
+            let canonical = Self::canonical_spki_key(&record.client_spki_sha256);
+            let key = if canonical.is_empty() {
+                record.client_spki_sha256.clone()
+            } else {
+                record.client_spki_sha256 = canonical.clone();
+                canonical
+            };
+            let stale_ctrl_keys: Vec<String> = snap
+                .trusted_controllers
+                .keys()
+                .filter(|k| *k != &key && Self::spki_matches(k, &key))
+                .cloned()
+                .collect();
+            for stale in stale_ctrl_keys {
+                snap.trusted_controllers.remove(&stale);
+            }
+            let stale_tool_keys: Vec<String> = snap
+                .controller_tool_permissions
+                .keys()
+                .filter(|k| *k != &key && Self::spki_matches(k, &key))
+                .cloned()
+                .collect();
+            for stale in stale_tool_keys {
+                snap.controller_tool_permissions.remove(&stale);
+            }
+            snap.trusted_controllers.insert(key.clone(), record);
+            snap.controller_tool_permissions
+                .insert(key, tool_permission);
+            Ok((true, ()))
+        })
     }
 
     /// Resolves the canonical key stored in `trusted_controllers` for `spki_sha256` (exact or
@@ -325,19 +456,9 @@ impl TrustStore {
         if controllers.contains_key(trimmed) {
             return Some(trimmed.to_string());
         }
-        let target_hex = trimmed
-            .strip_prefix("spki-")
-            .or_else(|| trimmed.strip_prefix("SPKI-"))
-            .unwrap_or(trimmed);
         controllers
             .keys()
-            .find(|k| {
-                let key_hex = k
-                    .strip_prefix("spki-")
-                    .or_else(|| k.strip_prefix("SPKI-"))
-                    .unwrap_or(k.as_str());
-                key_hex.eq_ignore_ascii_case(target_hex)
-            })
+            .find(|k| Self::spki_matches(k, trimmed))
             .cloned()
     }
 
@@ -354,6 +475,13 @@ impl TrustStore {
         guard
             .controller_tool_permissions
             .get(&key)
+            .or_else(|| {
+                guard
+                    .controller_tool_permissions
+                    .iter()
+                    .find(|(k, _)| Self::spki_matches(k, &key))
+                    .map(|(_, perm)| perm)
+            })
             .copied()
             .unwrap_or_else(ToolPermission::none)
     }
@@ -365,7 +493,7 @@ impl TrustStore {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut out = HashMap::new();
         for (spki_key, rec) in &guard.trusted_controllers {
-            let canonical = rec.client_spki_sha256.trim().to_ascii_lowercase();
+            let canonical = Self::canonical_spki_key(&rec.client_spki_sha256);
             if canonical.is_empty() {
                 continue;
             }
@@ -373,6 +501,13 @@ impl TrustStore {
                 .controller_tool_permissions
                 .get(spki_key)
                 .or_else(|| guard.controller_tool_permissions.get(&canonical))
+                .or_else(|| {
+                    guard
+                        .controller_tool_permissions
+                        .iter()
+                        .find(|(k, _)| Self::spki_matches(k, &canonical))
+                        .map(|(_, p)| p)
+                })
                 .copied()
                 .unwrap_or_else(ToolPermission::none);
             out.insert(canonical, perm);
@@ -403,21 +538,17 @@ impl TrustStore {
         spki_sha256: &str,
         tool_permission: ToolPermission,
     ) -> Result<ToolPermission, TrustStoreError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        let Some(key) = Self::resolve_controller_key(&guard.trusted_controllers, spki_sha256)
-        else {
-            return Err(TrustStoreError::Vault(format!(
-                "cannot update tool permissions for untrusted controller: {spki_sha256}"
-            )));
-        };
-        guard
-            .controller_tool_permissions
-            .insert(key, tool_permission);
-        write_json_atomic(&self.path, &*guard)?;
-        Ok(tool_permission)
+        self.mutate_and_persist(|snap| {
+            let Some(key) = Self::resolve_controller_key(&snap.trusted_controllers, spki_sha256)
+            else {
+                return Err(TrustStoreError::Vault(format!(
+                    "cannot update tool permissions for untrusted controller: {spki_sha256}"
+                )));
+            };
+            snap.controller_tool_permissions
+                .insert(key, tool_permission);
+            Ok((true, tool_permission))
+        })
     }
 
     /// Resets explicit ordinary-user [`ToolPermission`] consent for a trusted controller back to
@@ -426,7 +557,17 @@ impl TrustStore {
         &self,
         spki_sha256: &str,
     ) -> Result<(), TrustStoreError> {
-        self.set_controller_tool_permission(spki_sha256, ToolPermission::none())
+        self.mutate_and_persist_fail_closed(|snap| {
+            let Some(key) = Self::resolve_controller_key(&snap.trusted_controllers, spki_sha256)
+            else {
+                return Err(TrustStoreError::Vault(format!(
+                    "cannot update tool permissions for untrusted controller: {spki_sha256}"
+                )));
+            };
+            snap.controller_tool_permissions
+                .insert(key, ToolPermission::none());
+            Ok((true, ()))
+        })
     }
 
     /// Computes the full [`SessionPermission`] ceiling (`media view/input + tool cap`) for a
@@ -438,6 +579,13 @@ impl TrustStore {
         let tools = guard
             .controller_tool_permissions
             .get(&key)
+            .or_else(|| {
+                guard
+                    .controller_tool_permissions
+                    .iter()
+                    .find(|(k, _)| Self::spki_matches(k, &key))
+                    .map(|(_, perm)| perm)
+            })
             .copied()
             .unwrap_or_else(ToolPermission::none);
         Some(rec.session_permission_cap(tools))
@@ -447,16 +595,41 @@ impl TrustStore {
         &self,
         spki_sha256: &str,
     ) -> Result<Option<TrustedControllerRecord>, TrustStoreError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TrustStoreError::Vault("trust store lock poisoned".to_string()))?;
-        let removed_ctrl = guard.trusted_controllers.remove(spki_sha256);
-        let removed_tools = guard.controller_tool_permissions.remove(spki_sha256);
-        if removed_ctrl.is_some() || removed_tools.is_some() {
-            write_json_atomic(&self.path, &*guard)?;
-        }
-        Ok(removed_ctrl)
+        self.mutate_and_persist_fail_closed(|snap| {
+            let mut removed_ctrl = None;
+            if let Some(resolved_key) =
+                Self::resolve_controller_key(&snap.trusted_controllers, spki_sha256)
+            {
+                removed_ctrl = snap.trusted_controllers.remove(&resolved_key);
+            }
+            let extra_ctrl_keys: Vec<String> = snap
+                .trusted_controllers
+                .keys()
+                .filter(|k| Self::spki_matches(k, spki_sha256))
+                .cloned()
+                .collect();
+            for k in extra_ctrl_keys {
+                let extra = snap.trusted_controllers.remove(&k);
+                if removed_ctrl.is_none() {
+                    removed_ctrl = extra;
+                }
+            }
+
+            let matching_tool_keys: Vec<String> = snap
+                .controller_tool_permissions
+                .keys()
+                .filter(|k| Self::spki_matches(k, spki_sha256))
+                .cloned()
+                .collect();
+            let mut removed_tools = false;
+            for k in matching_tool_keys {
+                if snap.controller_tool_permissions.remove(&k).is_some() {
+                    removed_tools = true;
+                }
+            }
+
+            Ok((removed_ctrl.is_some() || removed_tools, removed_ctrl))
+        })
     }
 }
 
@@ -1563,6 +1736,178 @@ mod tests {
             after_revoke.get_controller_by_spki(spki).is_some(),
             "revoking tool permissions must preserve paired media controller record"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow_disk_failure_leaves_in_memory_snapshot_untouched() {
+        let dir = std::env::temp_dir().join(format!("lp-trust-cow-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let store = TrustStore::open(&dir).expect("open store");
+
+        let host = TrustedHostRecord {
+            device_id: "host-initial".to_string(),
+            name: "Initial Host".to_string(),
+            os: DeviceOs::Windows,
+            spki_sha256: "spki-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            media_spki_sha256: None,
+            origin: TrustOrigin::LanInteractive,
+            last_known_addr: None,
+            stream_http_port: Some(48189),
+            stream_https_port: Some(48184),
+            lan_ctrl_port: Some(48191),
+            mac_address: None,
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_connected_at: None,
+        };
+        let ctrl_spki = "spki-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let ctrl = TrustedControllerRecord {
+            client_device_id: "ctrl-initial".to_string(),
+            client_name: "Initial Controller".to_string(),
+            client_os: DeviceOs::Macos,
+            client_spki_sha256: ctrl_spki.to_string(),
+            engine_client_uuid: None,
+            permission: LinkPulsePermission::full_control(),
+            always_use_virtual_display: false,
+            origin: TrustOrigin::LanInteractive,
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_seen_at: None,
+        };
+        store.upsert_host(host.clone()).expect("save host");
+        store
+            .upsert_controller_with_tools(ctrl.clone(), ToolPermission::all_enabled())
+            .expect("save controller");
+        let snapshot_before = store.snapshot();
+
+        // Replace `linkpulse_trust.json` with a non-empty directory so atomic replacement fails
+        // deterministically on Windows, macOS, and Linux.
+        let trust_file = store.path().to_path_buf();
+        fs::remove_file(&trust_file).expect("remove file");
+        fs::create_dir_all(&trust_file).expect("replace file with blocking directory");
+        fs::write(trust_file.join("blocker"), b"block").expect("populate blocking dir");
+
+        // Non-revocation mutations MUST leave RAM snapshot 100% untouched on disk failure.
+        assert!(store
+            .set_auth_policy(RemoteAuthPolicy::SameAccountRequired)
+            .is_err());
+        assert!(store.remove_host("host-initial").is_err());
+        let extra_host = TrustedHostRecord {
+            device_id: "host-unpersisted".to_string(),
+            ..host.clone()
+        };
+        assert!(store.upsert_host(extra_host).is_err());
+        assert!(store
+            .grant_controller_tool_permission(ctrl_spki, ToolPermission::none())
+            .is_err());
+
+        assert_eq!(store.snapshot(), snapshot_before);
+        assert_eq!(store.auth_policy(), RemoteAuthPolicy::LanLocalTrust);
+        assert_eq!(store.get_host("host-initial"), Some(host));
+        assert!(store.get_host("host-unpersisted").is_none());
+        assert_eq!(store.get_controller_by_spki(ctrl_spki), Some(ctrl));
+        assert_eq!(
+            store.get_controller_tool_permission(ctrl_spki),
+            ToolPermission::all_enabled()
+        );
+
+        // Security revocation (`P0-4`) MUST still propagate the disk error while failing closed
+        // in RAM so a revoked controller cannot remain trusted in memory.
+        assert!(store.remove_controller_by_spki(ctrl_spki).is_err());
+        assert!(store.get_controller_by_spki(ctrl_spki).is_none());
+        assert_eq!(
+            store.get_controller_tool_permission(ctrl_spki),
+            ToolPermission::none()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spki_normalization_canonicalizes_on_insert_and_revokes_legacy_casing() {
+        let dir = std::env::temp_dir().join(format!("lp-trust-spki-norm-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let bare_hex = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        let upper_spki = format!("SPKI-{bare_hex}");
+        let canonical = format!("spki-{}", bare_hex.to_ascii_lowercase());
+
+        // 1. Canonicalization on insert + normalized lookup & revoke via bare/uppercase SPKI.
+        let store = TrustStore::open(&dir).expect("open store");
+        let ctrl = TrustedControllerRecord {
+            client_device_id: "ctrl-norm".to_string(),
+            client_name: "Normalized Ctrl".to_string(),
+            client_os: DeviceOs::Windows,
+            client_spki_sha256: upper_spki.clone(),
+            engine_client_uuid: None,
+            permission: LinkPulsePermission::full_control(),
+            always_use_virtual_display: false,
+            origin: TrustOrigin::LanOtpQr,
+            account_id: None,
+            trusted_at: Utc::now(),
+            last_seen_at: None,
+        };
+        store
+            .upsert_controller_with_tools(ctrl, ToolPermission::all_enabled())
+            .expect("upsert with uppercase SPKI");
+
+        let snap = store.snapshot();
+        assert!(
+            snap.trusted_controllers.contains_key(&canonical),
+            "controller key must be canonicalized to lowercase spki- prefix on insert"
+        );
+        assert!(snap.controller_tool_permissions.contains_key(&canonical));
+        assert!(store.get_controller_by_spki(bare_hex).is_some());
+        assert_eq!(
+            store.get_controller_tool_permission(&upper_spki),
+            ToolPermission::all_enabled()
+        );
+
+        // Revoke using bare hex (no `spki-` prefix, uppercase): must purge both maps.
+        let removed = store
+            .remove_controller_by_spki(bare_hex)
+            .expect("revoke via bare hex SPKI");
+        assert!(removed.is_some());
+        assert!(store.get_controller_by_spki(&canonical).is_none());
+        assert!(store.snapshot().trusted_controllers.is_empty());
+        assert!(store.snapshot().controller_tool_permissions.is_empty());
+
+        // 2. Legacy on-disk JSON containing mixed-case non-canonical keys must also revoke cleanly.
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "auth_policy": "lan_local_trust",
+            "trusted_hosts": {},
+            "trusted_controllers": {
+                upper_spki.clone(): {
+                    "client_device_id": "legacy-ctrl",
+                    "client_name": "Legacy",
+                    "client_os": "macos",
+                    "client_spki_sha256": upper_spki.clone(),
+                    "permission": LinkPulsePermission::full_control(),
+                    "origin": "lan_interactive",
+                    "trusted_at": "2026-12-27T00:00:00Z"
+                }
+            },
+            "controller_tool_permissions": {
+                upper_spki.clone(): ToolPermission::all_enabled()
+            }
+        });
+        fs::write(
+            dir.join(TRUST_STORE_FILENAME),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .expect("write legacy store");
+
+        let legacy_store = TrustStore::open(&dir).expect("reopen legacy store");
+        let removed_legacy = legacy_store
+            .remove_controller_by_spki(&canonical)
+            .expect("revoke legacy mixed-case entry via canonical lowercase SPKI");
+        assert!(removed_legacy.is_some());
+        assert!(legacy_store.snapshot().trusted_controllers.is_empty());
+        assert!(legacy_store.snapshot().controller_tool_permissions.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

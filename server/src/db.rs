@@ -2266,6 +2266,8 @@ fn map_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceInfo> {
         is_self: false,
         apollo_http_port: Some(http_port),
         apollo_https_port: Some(https_port),
+        lan_ctrl_port: None,
+        host_capabilities: None,
         is_trusted: true,
         trust_origin: Some("same_account".to_string()),
         spki_sha256: None,

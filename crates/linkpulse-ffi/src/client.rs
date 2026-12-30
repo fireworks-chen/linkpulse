@@ -39,14 +39,15 @@
 //! - Callbacks are stopped atomically before teardown (`seal_and_clear`) and never invoked while
 //!   holding internal state mutexes (zero UAF, zero lock-order deadlocks).
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void, CString};
 use std::fs;
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use linkpulse_core::discovery::DeviceRole;
@@ -104,18 +105,78 @@ const MAX_STREAM_HEIGHT: u32 = 7680;
 const MIN_STREAM_FPS: u32 = 15;
 const MAX_STREAM_FPS: u32 = 240;
 
-#[derive(Default)]
-struct CallbackSlot {
+static NEXT_CALLBACK_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MOBILE_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Per-(registry_id, generation_id) reentrant callback depth on the current OS thread.
+    static CALLBACK_DEPTHS: RefCell<HashMap<(u64, u64), usize>> = RefCell::new(HashMap::new());
+    /// Identifies when the current OS thread belongs to a specific `MobileClient`'s Tokio runtime.
+    static OWNED_RUNTIME_ID: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+struct CallbackGeneration {
+    id: u64,
     user_data: usize,
     on_event: LpEventCallback,
     on_video: LpVideoFrameCallback,
     on_audio: LpAudioPacketCallback,
+    in_flight: AtomicUsize,
 }
 
-/// Thread-safe callback registry supporting atomic teardown sealing to prevent UAF.
+impl CallbackGeneration {
+    fn empty(id: u64) -> Self {
+        Self {
+            id,
+            user_data: 0,
+            on_event: None,
+            on_video: None,
+            on_audio: None,
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct CallbackInvocationGuard<'a> {
+    registry: &'a CallbackRegistry,
+    generation: Arc<CallbackGeneration>,
+    depth_key: (u64, u64),
+}
+
+impl Drop for CallbackInvocationGuard<'_> {
+    fn drop(&mut self) {
+        CALLBACK_DEPTHS.with(|depths| {
+            let mut map = depths.borrow_mut();
+            if let Some(count) = map.get_mut(&self.depth_key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.depth_key);
+                }
+            }
+        });
+        self.generation.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.registry.drain_waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .registry
+                .drain_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.registry.drain_cv.notify_all();
+        }
+    }
+}
+
+/// Thread-safe callback registry supporting generation-drained callback replacement and atomic
+/// teardown sealing without holding `slot` locks across C callbacks or deadlocking on reentrant
+/// `set_callbacks` / `destroy`.
 pub(crate) struct CallbackRegistry {
+    id: u64,
     sealed: AtomicBool,
-    slot: RwLock<CallbackSlot>,
+    next_gen_id: AtomicU64,
+    slot: RwLock<Arc<CallbackGeneration>>,
+    drain_waiters: AtomicUsize,
+    drain_mu: Mutex<Vec<Arc<CallbackGeneration>>>,
+    drain_cv: Condvar,
 }
 
 impl Default for CallbackRegistry {
@@ -127,8 +188,88 @@ impl Default for CallbackRegistry {
 impl CallbackRegistry {
     pub(crate) fn new() -> Self {
         Self {
+            id: NEXT_CALLBACK_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
             sealed: AtomicBool::new(false),
-            slot: RwLock::new(CallbackSlot::default()),
+            next_gen_id: AtomicU64::new(1),
+            slot: RwLock::new(Arc::new(CallbackGeneration::empty(0))),
+            drain_waiters: AtomicUsize::new(0),
+            drain_mu: Mutex::new(Vec::new()),
+            drain_cv: Condvar::new(),
+        }
+    }
+
+    fn local_depth_for(&self, generation_id: u64) -> usize {
+        CALLBACK_DEPTHS.with(|depths| {
+            depths
+                .borrow()
+                .get(&(self.id, generation_id))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    fn acquire_invocation(&self) -> Option<CallbackInvocationGuard<'_>> {
+        if self.sealed.load(Ordering::Acquire) {
+            return None;
+        }
+        let generation = {
+            let guard = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            if self.sealed.load(Ordering::Acquire) {
+                return None;
+            }
+            let gen = Arc::clone(&*guard);
+            // Increment `in_flight` while holding `slot.read()` so any subsequent `set()` or
+            // `seal_and_clear()` acquiring `slot.write()` is guaranteed to observe this call.
+            gen.in_flight.fetch_add(1, Ordering::SeqCst);
+            gen
+        };
+        let depth_key = (self.id, generation.id);
+        CALLBACK_DEPTHS.with(|depths| {
+            *depths.borrow_mut().entry(depth_key).or_insert(0) += 1;
+        });
+        Some(CallbackInvocationGuard {
+            registry: self,
+            generation,
+            depth_key,
+        })
+    }
+
+    fn enqueue_and_drain_prior(&self, old_gen: Arc<CallbackGeneration>) {
+        {
+            let mut draining = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if old_gen.in_flight.load(Ordering::SeqCst) > 0 {
+                draining.push(old_gen);
+            }
+            draining.retain(|g| g.in_flight.load(Ordering::SeqCst) > 0);
+            if draining.iter().all(|g| {
+                g.in_flight.load(Ordering::SeqCst) <= self.local_depth_for(g.id)
+            }) {
+                return;
+            }
+        }
+
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.drain_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = WaiterGuard(&self.drain_waiters);
+
+        let mut draining = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            draining.retain(|g| g.in_flight.load(Ordering::SeqCst) > 0);
+            let all_external_done = draining.iter().all(|g| {
+                g.in_flight.load(Ordering::SeqCst) <= self.local_depth_for(g.id)
+            });
+            if all_external_done {
+                break;
+            }
+            draining = self
+                .drain_cv
+                .wait(draining)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -139,36 +280,45 @@ impl CallbackRegistry {
         on_video: LpVideoFrameCallback,
         on_audio: LpAudioPacketCallback,
     ) {
-        let mut guard = self.slot.write().unwrap_or_else(|e| e.into_inner());
-        if self.sealed.load(Ordering::Acquire) {
-            return;
-        }
-        guard.user_data = user_data as usize;
-        guard.on_event = on_event;
-        guard.on_video = on_video;
-        guard.on_audio = on_audio;
+        let old_gen = {
+            let mut guard = self.slot.write().unwrap_or_else(|e| e.into_inner());
+            if self.sealed.load(Ordering::Acquire) {
+                return;
+            }
+            let next_id = self.next_gen_id.fetch_add(1, Ordering::Relaxed);
+            let next = Arc::new(CallbackGeneration {
+                id: next_id,
+                user_data: user_data as usize,
+                on_event,
+                on_video,
+                on_audio,
+                in_flight: AtomicUsize::new(0),
+            });
+            std::mem::replace(&mut *guard, next)
+        };
+        // Wait outside `slot.write()` until every external-thread callback using prior
+        // `user_data` has completed so callers can safely free old context pointers immediately.
+        self.enqueue_and_drain_prior(old_gen);
     }
 
-    /// Permanently disables all callbacks and blocks until every in-flight callback invocation
-    /// completes before returning, eliminating any post-destroy UAF on `user_data`.
+    /// Permanently disables all callbacks and blocks until every external-thread in-flight
+    /// callback invocation completes before returning, eliminating post-destroy UAF on `user_data`
+    /// while never self-deadlocking on reentrant destroy.
     pub(crate) fn seal_and_clear(&self) {
         self.sealed.store(true, Ordering::SeqCst);
-        let mut guard = self.slot.write().unwrap_or_else(|e| e.into_inner());
-        guard.user_data = 0;
-        guard.on_event = None;
-        guard.on_video = None;
-        guard.on_audio = None;
+        let old_gen = {
+            let mut guard = self.slot.write().unwrap_or_else(|e| e.into_inner());
+            let next_id = self.next_gen_id.fetch_add(1, Ordering::Relaxed);
+            std::mem::replace(&mut *guard, Arc::new(CallbackGeneration::empty(next_id)))
+        };
+        self.enqueue_and_drain_prior(old_gen);
     }
 
     pub(crate) fn emit_event_json(&self, event_json: &str) {
-        if self.sealed.load(Ordering::Acquire) {
+        let Some(guard) = self.acquire_invocation() else {
             return;
-        }
-        let guard = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        if self.sealed.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(callback) = guard.on_event else {
+        };
+        let Some(callback) = guard.generation.on_event else {
             return;
         };
         let sanitized = if event_json.as_bytes().contains(&0) {
@@ -177,26 +327,26 @@ impl CallbackRegistry {
             event_json.to_string()
         };
         if let Ok(cstr) = CString::new(sanitized) {
-            // SAFETY: Callback pointer and user_data remain valid while holding the read lock;
-            // `seal_and_clear` acquires the write lock before `lp_ffi_client_destroy` returns.
+            // SAFETY: `slot` read lock is already released; `guard` holds `generation.in_flight`
+            // incremented so `set()` and `seal_and_clear()` wait for this external call to return
+            // before returning to the foreign caller.
             unsafe {
-                callback(guard.user_data as *mut c_void, cstr.as_ptr());
+                callback(guard.generation.user_data as *mut c_void, cstr.as_ptr());
             }
         }
     }
 
     pub(crate) fn emit_video_frame(&self, annex_b: &[u8], pts_us: u64, is_idr: bool) {
-        if self.sealed.load(Ordering::Acquire) || annex_b.is_empty() {
+        if annex_b.is_empty() {
             return;
         }
-        let guard = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        if self.sealed.load(Ordering::Acquire) {
+        let Some(guard) = self.acquire_invocation() else {
             return;
-        }
-        if let Some(callback) = guard.on_video {
+        };
+        if let Some(callback) = guard.generation.on_video {
             unsafe {
                 callback(
-                    guard.user_data as *mut c_void,
+                    guard.generation.user_data as *mut c_void,
                     annex_b.as_ptr(),
                     annex_b.len(),
                     pts_us,
@@ -207,17 +357,16 @@ impl CallbackRegistry {
     }
 
     pub(crate) fn emit_audio_packet(&self, opus: &[u8], pts_us: u64) {
-        if self.sealed.load(Ordering::Acquire) || opus.is_empty() {
+        if opus.is_empty() {
             return;
         }
-        let guard = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        if self.sealed.load(Ordering::Acquire) {
+        let Some(guard) = self.acquire_invocation() else {
             return;
-        }
-        if let Some(callback) = guard.on_audio {
+        };
+        if let Some(callback) = guard.generation.on_audio {
             unsafe {
                 callback(
-                    guard.user_data as *mut c_void,
+                    guard.generation.user_data as *mut c_void,
                     opus.as_ptr(),
                     opus.len(),
                     pts_us,
@@ -828,6 +977,7 @@ impl TrustMutationState {
 /// Thread-safe (`Send + Sync`) mobile controller client behind opaque `LpClientHandle`.
 pub(crate) struct MobileClient {
     runtime: Option<tokio::runtime::Runtime>,
+    runtime_id: u64,
     #[allow(dead_code)]
     data_dir: PathBuf,
     device_id: String,
@@ -896,10 +1046,17 @@ impl MobileClient {
         let (identity, stream_identity) =
             load_or_generate_controller_identities(&data_dir, &device_id)?;
 
+        let runtime_id = NEXT_MOBILE_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .thread_name("linkpulse-ffi")
+            .on_thread_start(move || {
+                OWNED_RUNTIME_ID.with(|cell| cell.set(Some(runtime_id)));
+            })
+            .on_thread_stop(|| {
+                OWNED_RUNTIME_ID.with(|cell| cell.set(None));
+            })
             .build()
             .map_err(|_| LpFfiStatus::ErrInternal)?;
 
@@ -910,6 +1067,7 @@ impl MobileClient {
 
         Ok(Self {
             runtime: Some(runtime),
+            runtime_id,
             data_dir,
             device_id,
             device_name,
@@ -938,7 +1096,8 @@ impl MobileClient {
         }
         self.tools.destroy_all_resources();
         if let Some(rt) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
+            let on_own_runtime = OWNED_RUNTIME_ID.with(|c| c.get()) == Some(self.runtime_id);
+            if on_own_runtime || tokio::runtime::Handle::try_current().is_ok() {
                 rt.shutdown_background();
             } else {
                 rt.shutdown_timeout(Duration::from_secs(2));
@@ -952,14 +1111,28 @@ impl MobileClient {
         T: Send + 'static,
     {
         let rt = self.runtime.as_ref().ok_or(LpFfiStatus::ErrInternal)?;
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            rt.spawn(async move {
-                let _ = tx.send(fut.await);
-            });
-            rx.recv().map_err(|_| LpFfiStatus::ErrInternal)
-        } else {
-            Ok(rt.block_on(fut))
+        // Reject calls originating from inside `self.runtime`'s own worker threads to prevent
+        // self-deadlock or runtime-drop panics.
+        if OWNED_RUNTIME_ID.with(|c| c.get()) == Some(self.runtime_id) {
+            return Err(LpFfiStatus::ErrInternal);
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(current_handle) => {
+                if current_handle.id() == rt.handle().id() {
+                    return Err(LpFfiStatus::ErrInternal);
+                }
+                match current_handle.runtime_flavor() {
+                    tokio::runtime::RuntimeFlavor::MultiThread => {
+                        Ok(tokio::task::block_in_place(|| rt.block_on(fut)))
+                    }
+                    _ => {
+                        // Calling `block_in_place` panics on `CurrentThread` runtimes and blocking
+                        // a single-threaded executor risks deadlock; return a clean error instead.
+                        Err(LpFfiStatus::ErrInternal)
+                    }
+                }
+            }
+            Err(_) => Ok(rt.block_on(fut)),
         }
     }
 
@@ -4722,5 +4895,219 @@ mod tests {
             ),
             Err(LpFfiStatus::ErrUnauthorized)
         );
+    }
+
+    #[test]
+    fn callback_registry_reentrant_seal_and_set_never_deadlock() {
+        use std::ffi::c_char;
+
+        struct ReentrantCtx {
+            registry: Arc<CallbackRegistry>,
+            entered: AtomicBool,
+            sealed_inside: AtomicBool,
+        }
+
+        unsafe extern "C" fn on_event_reentrant_seal(
+            user_data: *mut c_void,
+            _event_json: *const c_char,
+        ) {
+            let ctx = &*(user_data as *const ReentrantCtx);
+            ctx.entered.store(true, Ordering::SeqCst);
+            // Must NOT deadlock when sealing or replacing callbacks reentrantly on the same thread.
+            ctx.registry.set(std::ptr::null_mut(), None, None, None);
+            ctx.registry.seal_and_clear();
+            ctx.sealed_inside.store(true, Ordering::SeqCst);
+        }
+
+        let reg = Arc::new(CallbackRegistry::new());
+        let ctx = Box::new(ReentrantCtx {
+            registry: Arc::clone(&reg),
+            entered: AtomicBool::new(false),
+            sealed_inside: AtomicBool::new(false),
+        });
+        let raw_ctx = Box::into_raw(ctx);
+
+        reg.set(
+            raw_ctx as *mut c_void,
+            Some(on_event_reentrant_seal),
+            None,
+            None,
+        );
+        reg.emit_event_json(r#"{"type":"reentrant"}"#);
+
+        let ctx = unsafe { Box::from_raw(raw_ctx) };
+        assert!(ctx.entered.load(Ordering::SeqCst));
+        assert!(ctx.sealed_inside.load(Ordering::SeqCst));
+        assert!(reg.sealed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn callback_registry_set_and_seal_drain_external_in_flight_callbacks() {
+        use std::ffi::c_char;
+        use std::sync::Barrier;
+
+        struct ExternalCtx {
+            entered: Barrier,
+            release: Barrier,
+            finished: AtomicBool,
+        }
+
+        unsafe extern "C" fn on_event_blocking(
+            user_data: *mut c_void,
+            _event_json: *const c_char,
+        ) {
+            let ctx = &*(user_data as *const ExternalCtx);
+            ctx.entered.wait();
+            ctx.release.wait();
+            ctx.finished.store(true, Ordering::SeqCst);
+        }
+
+        // 1. `set()` must wait until external thread's prior-generation callback finishes.
+        let reg = Arc::new(CallbackRegistry::new());
+        let ctx = Arc::new(ExternalCtx {
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+            finished: AtomicBool::new(false),
+        });
+        reg.set(
+            Arc::as_ptr(&ctx) as *mut c_void,
+            Some(on_event_blocking),
+            None,
+            None,
+        );
+
+        let reg_emit = Arc::clone(&reg);
+        let emit_thread = std::thread::spawn(move || {
+            reg_emit.emit_event_json(r#"{"type":"slow"}"#);
+        });
+        ctx.entered.wait();
+
+        let reg_set = Arc::clone(&reg);
+        let set_done = Arc::new(AtomicBool::new(false));
+        let set_done_t = Arc::clone(&set_done);
+        let set_thread = std::thread::spawn(move || {
+            reg_set.set(std::ptr::null_mut(), None, None, None);
+            set_done_t.store(true, Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !set_done.load(Ordering::SeqCst),
+            "set_callbacks must wait for external in-flight callback to drain"
+        );
+        ctx.release.wait();
+        set_thread.join().expect("set thread join");
+        emit_thread.join().expect("emit thread join");
+        assert!(ctx.finished.load(Ordering::SeqCst));
+        assert!(set_done.load(Ordering::SeqCst));
+
+        // 2. Multi-instance isolation: callback running in reg_a must NOT bypass wait in reg_b.
+        let reg_a = Arc::new(CallbackRegistry::new());
+        let reg_b = Arc::new(CallbackRegistry::new());
+        let ctx_b = Arc::new(ExternalCtx {
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+            finished: AtomicBool::new(false),
+        });
+        reg_b.set(
+            Arc::as_ptr(&ctx_b) as *mut c_void,
+            Some(on_event_blocking),
+            None,
+            None,
+        );
+        let reg_b_emit = Arc::clone(&reg_b);
+        let emit_b = std::thread::spawn(move || {
+            reg_b_emit.emit_event_json(r#"{"type":"slow-b"}"#);
+        });
+        ctx_b.entered.wait();
+
+        // Seal reg_b from inside a callback running on reg_a on a separate thread;
+        // reg_b must still wait for emit_b rather than treating reg_a's depth as reg_b's.
+        struct CrossCtx {
+            reg_b: Arc<CallbackRegistry>,
+            seal_done: Arc<AtomicBool>,
+        }
+        unsafe extern "C" fn on_event_seal_b(
+            user_data: *mut c_void,
+            _event_json: *const c_char,
+        ) {
+            let c = &*(user_data as *const CrossCtx);
+            c.reg_b.seal_and_clear();
+            c.seal_done.store(true, Ordering::SeqCst);
+        }
+        let seal_done = Arc::new(AtomicBool::new(false));
+        let cross_ctx = Box::new(CrossCtx {
+            reg_b: Arc::clone(&reg_b),
+            seal_done: Arc::clone(&seal_done),
+        });
+        let raw_cross = Box::into_raw(cross_ctx);
+        reg_a.set(raw_cross as *mut c_void, Some(on_event_seal_b), None, None);
+
+        let reg_a_emit = Arc::clone(&reg_a);
+        let cross_thread = std::thread::spawn(move || {
+            reg_a_emit.emit_event_json(r#"{"type":"cross"}"#);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !seal_done.load(Ordering::SeqCst),
+            "reg_b.seal_and_clear must wait for reg_b's external callback even when called from reg_a's callback"
+        );
+        ctx_b.release.wait();
+        cross_thread.join().expect("cross thread join");
+        emit_b.join().expect("emit_b join");
+        let _ = unsafe { Box::from_raw(raw_cross) };
+        assert!(ctx_b.finished.load(Ordering::SeqCst));
+        assert!(seal_done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn block_on_future_handles_external_multi_thread_and_rejects_current_thread_or_own_runtime() {
+        let dir = std::env::temp_dir().join(format!("lp-ffi-rt-check-{}", Uuid::new_v4()));
+        let client = Arc::new(
+            MobileClient::create(dir.to_str().unwrap(), Some("RT Test")).expect("create client"),
+        );
+
+        // 1. Plain non-Tokio thread succeeds.
+        assert_eq!(client.block_on_future(async { 42u32 }), Ok(42));
+
+        // 2. External MultiThread Tokio worker succeeds via `block_in_place`.
+        let ext_mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("ext mt");
+        let c_mt = Arc::clone(&client);
+        let mt_res = ext_mt.block_on(async move {
+            tokio::spawn(async move { c_mt.block_on_future(async { 77u32 }) })
+                .await
+                .expect("join ext mt")
+        });
+        assert_eq!(mt_res, Ok(77));
+
+        // 3. External CurrentThread Tokio runtime fails cleanly without panicking.
+        let ext_ct = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("ext ct");
+        let c_ct = Arc::clone(&client);
+        let ct_res = ext_ct.block_on(async move { c_ct.block_on_future(async { 99u32 }) });
+        assert_eq!(ct_res, Err(LpFfiStatus::ErrInternal));
+
+        // 4. Calling from inside `client.runtime` fails cleanly without self-deadlocking.
+        let c_own = Arc::clone(&client);
+        let own_res = client
+            .runtime
+            .as_ref()
+            .unwrap()
+            .block_on(async move {
+                tokio::spawn(async move { c_own.block_on_future(async { 11u32 }) })
+                    .await
+                    .expect("join own rt")
+            });
+        assert_eq!(own_res, Err(LpFfiStatus::ErrInternal));
+
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

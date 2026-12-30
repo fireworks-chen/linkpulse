@@ -52,9 +52,10 @@ binary corresponding-source manifests**:
      complete Rust/TypeScript source, `Cargo.lock`, `pnpm-lock.yaml`, NSIS/macOS packaging scripts,
      and CI workflow definitions are verified directly at the tagged commit SHA.
    - **`moonlight-common-c`** (`GPL-3.0-or-later`, vendored at `third_party/moonlight-common-c`):
-     upstream provenance pinned and verified against approved git tree object SHA
-     `5836567e1c5e3412bf6ded4ddd67658767b16172` with clean working tree and `0` custom C patches
-     (enforced by `scripts/verify-release.ps1` `RL-07` & `RL-09`).
+     upstream base tree object SHA `5836567e1c5e3412bf6ded4ddd67658767b16172` with `1` minimal
+     Windows clock-precision patch in `enet/win32.c` (replacing coarse 15.625 ms `GetTickCount()`
+     with overflow-safe `QueryPerformanceCounter` in `enet_time_get()` / `enet_time_set()` /
+     `enet_host_random_seed()` so Windows ENet RTT and RTO timers achieve true 1 ms resolution).
 2. **CI-Bundled External Engines & Self-Built FFmpeg Corresponding-Source Manifests (Verified at Release Time)**:
    - External engine archives (`fireworks-chen/linkpulse-engine-win` derived from Apollo/Sunshine,
      `fireworks-chen/linkpulse-engine-mac` derived from Sunshine) are **not** stored as source trees
@@ -108,16 +109,14 @@ binary corresponding-source manifests**:
 
 ## 3. Moonlight Streaming Protocol Libraries (`moonlight-common-c`)
 
-- **Component**: `moonlight-common-c` (vendored unmodified in `third_party/moonlight-common-c`)
+- **Component**: `moonlight-common-c` (vendored in `third_party/moonlight-common-c`)
 - **Upstream Repository**: <https://github.com/moonlight-stream/moonlight-common-c>
 - **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
-- **Pinned Provenance**: In-repo verified git tree object SHA
-  `5836567e1c5e3412bf6ded4ddd67658767b16172` (recorded in
-  `docs/compliance/corresponding_source_manifest.json` and enforced by `scripts/verify-release.ps1`
-  `RL-07`).
-- **Patch Hygiene**: `third_party/moonlight-common-c` carries **0 custom C network-layer patches**;
-  all LinkPulse signaling, authentication, HTTP/2/TLS host-bus, and session orchestration live in
-  Rust workspace crates.
+- **Pinned Upstream Base**: Git tree object SHA `5836567e1c5e3412bf6ded4ddd67658767b16172`.
+- **Patch Hygiene**: `third_party/moonlight-common-c` carries `0` custom protocol/network patches
+  and `1` targeted Win32 clock fix (`enet/win32.c`: `QueryPerformanceCounter` monotonic millisecond
+  clock replacing coarse 15.625 ms `GetTickCount()`); all LinkPulse signaling, authentication,
+  HTTP/2/TLS host-bus, and session orchestration live in Rust workspace crates.
 - **Subcomponents included inside `moonlight-common-c`**:
   - **ENet** (custom Moonlight fork, `third_party/moonlight-common-c/enet`) — MIT License
   - **nanors** Reed-Solomon FEC (`third_party/moonlight-common-c/nanors`) — ISC / MIT License

@@ -240,12 +240,12 @@ pub fn detect_os_version() -> String {
 fn default_capabilities_for_os(os: DeviceOs) -> (String, String, DeviceCapabilities) {
     match os {
         DeviceOs::Macos => (
-            "3024×1964 120Hz".to_string(),
+            "2560×1600 60Hz".to_string(),
             "HEVC 硬件".to_string(),
             DeviceCapabilities {
                 os,
-                max_resolution: "3024x1964".to_string(),
-                max_fps: 120,
+                max_resolution: "2560x1600".to_string(),
+                max_fps: 60,
                 codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
                 chroma_444: false,
                 virtual_display: false,

@@ -251,6 +251,7 @@ impl WindowsHostControlClient {
             engine_installed,
             engine_running: false,
             view_only_enforced: false,
+            low_power_mode_enabled: false,
             active_sessions: 0,
             host_spki_sha256: None,
             degradation: Some(degradation),

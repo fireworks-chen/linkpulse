@@ -43,6 +43,23 @@ function alignEven(value: number, minVal: number, maxVal: number): number {
   return Math.min(safeMax, Math.max(minVal, rounded));
 }
 
+function parseResolutionBounds(raw: string | undefined | null): [number, number] | null {
+  if (!raw) return null;
+  const match = raw.match(/(\d{3,5})\s*[x×]\s*(\d{3,5})/i);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width < MIN_STREAM_WIDTH ||
+    height < MIN_STREAM_HEIGHT
+  ) {
+    return null;
+  }
+  return [width, height];
+}
+
 export function readLocalDisplayMetrics(): LocalDisplayMetrics {
   if (typeof window === "undefined") {
     return { logicalWidth: 1920, logicalHeight: 1080, devicePixelRatio: 1 };
@@ -88,8 +105,24 @@ export function negotiateStreamConfig(
   }
 
   const isPortrait = physH > physW;
-  const capW = isPortrait ? bounds.maxShortEdge : bounds.maxLongEdge;
-  const capH = isPortrait ? bounds.maxLongEdge : bounds.maxShortEdge;
+  let capW = isPortrait ? bounds.maxShortEdge : bounds.maxLongEdge;
+  let capH = isPortrait ? bounds.maxLongEdge : bounds.maxShortEdge;
+
+  // Clamp requested dimensions against the target host's advertised max resolution.
+  const liveHostCaps = targetDevice?.host_capabilities;
+  const targetResBounds: [number, number] | null =
+    liveHostCaps &&
+    Number.isFinite(liveHostCaps.max_width) &&
+    Number.isFinite(liveHostCaps.max_height) &&
+    liveHostCaps.max_width >= MIN_STREAM_WIDTH &&
+    liveHostCaps.max_height >= MIN_STREAM_HEIGHT
+      ? [liveHostCaps.max_width, liveHostCaps.max_height]
+      : parseResolutionBounds(targetDevice?.capabilities?.max_resolution);
+
+  if (targetResBounds) {
+    capW = Math.min(capW, targetResBounds[0]);
+    capH = Math.min(capH, targetResBounds[1]);
+  }
 
   // Preserve exact local aspect ratio and avoid upscaling beyond the local display.
   const scale = Math.min(1, capW / physW, capH / physH);
@@ -99,7 +132,9 @@ export function negotiateStreamConfig(
   const width = alignEven(physW * scale, minW, capW);
   const height = alignEven(physH * scale, minH, capH);
 
-  const rawTargetFps = targetDevice?.capabilities?.max_fps;
+  const rawTargetFps =
+    (liveHostCaps && liveHostCaps.max_fps > 0 ? liveHostCaps.max_fps : null) ??
+    targetDevice?.capabilities?.max_fps;
   const targetMaxFps =
     typeof rawTargetFps === "number" && Number.isFinite(rawTargetFps) && rawTargetFps > 0
       ? Math.max(30, Math.min(240, Math.round(rawTargetFps)))

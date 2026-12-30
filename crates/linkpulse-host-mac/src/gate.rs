@@ -150,6 +150,7 @@ impl HostGateDecision {
             engine_installed: false,
             engine_running: false,
             view_only_enforced: false,
+            low_power_mode_enabled: false,
             active_sessions: 0,
             host_spki_sha256: None,
             degradation: Some(HostDegradationCode::UnsupportedHardwareOrOs),
