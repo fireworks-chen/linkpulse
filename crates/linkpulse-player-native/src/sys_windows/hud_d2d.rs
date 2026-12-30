@@ -1054,11 +1054,38 @@ pub struct StatsOverlayLayout {
 
 impl StatsOverlayLayout {
     pub fn compute(dip_width: f32, dip_height: f32, mouse_locked: bool, line_count: usize) -> Self {
+        Self::compute_with_min_width(
+            dip_width,
+            dip_height,
+            line_count,
+            if mouse_locked { 194.0 } else { 98.0 },
+        )
+    }
+
+    pub fn compute_for_lines(
+        dip_width: f32,
+        dip_height: f32,
+        mouse_locked: bool,
+        lines: &[String],
+    ) -> Self {
+        const PAD_X: f32 = 10.0;
+        const CHAR_W_DIP: f32 = 6.8;
+        let max_chars = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+        let text_needed_w = (max_chars as f32) * CHAR_W_DIP + PAD_X * 2.0 + 8.0;
+        let base_w: f32 = if mouse_locked { 194.0 } else { 98.0 };
+        Self::compute_with_min_width(dip_width, dip_height, lines.len(), base_w.max(text_needed_w))
+    }
+
+    fn compute_with_min_width(
+        dip_width: f32,
+        dip_height: f32,
+        line_count: usize,
+        card_w: f32,
+    ) -> Self {
         const PAD_X: f32 = 10.0;
         const PAD_Y: f32 = 7.0;
         const LINE_H: f32 = 15.5;
 
-        let card_w = if mouse_locked { 194.0 } else { 98.0 };
         let card_h = PAD_Y * 2.0 + (line_count.max(1) as f32) * LINE_H;
 
         let right = (dip_width - STATS_OVERLAY_MARGIN_DIP).max(card_w + 4.0);
@@ -2730,7 +2757,8 @@ impl HudD2d {
 
     unsafe fn draw_stats_overlay(&self, state: &HudRenderState, dip_w: f32, dip_h: f32) {
         let lines = state.stats_overlay_lines();
-        let layout = StatsOverlayLayout::compute(dip_w, dip_h, state.mouse_locked, lines.len());
+        let layout =
+            StatsOverlayLayout::compute_for_lines(dip_w, dip_h, state.mouse_locked, &lines);
 
         let card_rr = D2D1_ROUNDED_RECT {
             rect: layout.card.to_d2d(),
